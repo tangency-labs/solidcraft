@@ -25,6 +25,13 @@
 //! left unsettled and the query refuses ([`QueryFailure::ExtremeUnsettled`]), never naming a
 //! point the box does not prove is the top.
 //!
+//! Where several parts reach the top, [`refine`] keeps those that reach farthest along a further
+//! direction, and [`extreme`] asks up to three directions in turn, each one the earlier ones do
+//! not span: after three, the parts left meet in one point. A part that reached a top offers
+//! itself to the next direction as it is: a point its own level, a whole edge the points its
+//! tight box takes its top from, a whole face its boundary edges (a linear function's greatest
+//! on a flat region is on its boundary), a ring its point farthest along the new direction.
+//!
 //! Known limit: on a surface that is none of the analytic kinds above, two equal peaks inside
 //! one face are told apart only by the surface solve, which may return one of them (#20438).
 //!
@@ -32,7 +39,7 @@
 //!
 //! | Rust | Upstream |
 //! |------|----------|
-//! | [`support`], [`Support`], [`Touch`] | (none) |
+//! | [`support`], [`Support`], [`Touch`], [`refine`], [`extreme`], [`Extreme`] | (none) |
 //!
 //! Deviations: no upstream counterpart.
 
@@ -143,14 +150,13 @@ impl Support {
     /// Whether the top is reached at exactly one point.
     #[must_use]
     pub fn is_one_point(&self) -> bool {
-        !self.touches.iter().any(Touch::is_continuum)
-            && self.touches.iter().filter_map(Touch::point).count() == 1
+        one_point(&self.touches)
     }
 }
 
 /// Where `b` reaches farthest along `direction`, and which of its parts reach it within `tol`
-/// (module notes). `b` is the caller's copy: it is turned rigidly so `direction` becomes +z
-/// and left turned; the points returned are in the frame `b` was given in, and the ids are
+/// (module notes). `b` is the caller's copy: it is turned rigidly so `direction` becomes +z,
+/// then turned back; the points returned are in the frame `b` was given in, and the ids are
 /// `b`'s.
 ///
 /// # Errors
@@ -161,24 +167,14 @@ impl Support {
 /// of the transform, the tight boxes, the curve and surface solves and the face
 /// classification.
 pub fn support(k: &mut Kernel, b: &mut Brep, direction: Vec3, tol: f64) -> Result<Support> {
-    if !(tol.is_finite() && tol > 0.0) {
-        return Err(SolidError::invalid_input(
-            OP,
-            "the tolerance must be finite and positive",
-        ));
-    }
-    if !finite3(direction) {
-        return Err(SolidError::invalid_input(OP, "the direction is not finite"));
-    }
-    let up = direction
-        .unitize()
-        .map_err(|_| SolidError::invalid_input(OP, "the direction has no length"))?;
-    let to_up = frame_up(up)?;
-    let back = to_up.inverse()?;
-    transform_matrix(k, b, &to_up.m, true)?;
-    b.refresh_cached_topology();
-    let k = &*k;
+    check_tolerance(tol)?;
+    let up = unit_direction(direction)?;
+    turned(k, b, up, |k, b, _, back| top_turned(k, b, tol, back))
+}
 
+/// [`support`] in the frame `b` is turned to, its direction +z; the touches are taken back to
+/// the caller's frame by `back`.
+fn top_turned(k: &Kernel, b: &mut Brep, tol: f64, back: &Transform) -> Result<Support> {
     // The tops and bottoms of the parts, in the turned frame.
     let faces: Vec<(FaceId, Extent3d)> = b
         .face_list()
@@ -301,12 +297,334 @@ pub fn support(k: &mut Kernel, b: &mut Brep, direction: Vec3, tol: f64) -> Resul
     if !reached {
         return Err(SolidError::query(OP, QueryFailure::ExtremeUnsettled));
     }
-    let touches = found
-        .touches
-        .into_iter()
-        .map(|t| placed(&back, t))
-        .collect();
+    let touches = found.touches.into_iter().map(|t| placed(back, t)).collect();
     Ok(Support { level, touches })
+}
+
+/// Where a body reaches farthest along up to three directions, one after another
+/// ([`extreme`]): its top along each, and the parts that reach the last.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Extreme {
+    /// The top along each direction in turn, among the parts that reached the top along the
+    /// directions before it.
+    pub levels: Vec<f64>,
+    /// The parts that reach every top in turn, in the caller's frame.
+    pub touches: Vec<Touch>,
+}
+
+impl Extreme {
+    /// Whether the last top is reached at exactly one point.
+    #[must_use]
+    pub fn is_one_point(&self) -> bool {
+        one_point(&self.touches)
+    }
+}
+
+/// How close to parallel (as the sine of the angle between them) two directions may come
+/// before the later one is refused: it would separate nothing the earlier one left tied.
+const PARALLEL: f64 = 1e-6;
+
+/// The most directions [`extreme`] takes: after three independent ones one point is left.
+const MOST_DIRECTIONS: usize = 3;
+
+/// Where `b` reaches farthest along `directions[0]`, then, among the parts that reach that
+/// top, farthest along `directions[1]`, then `directions[2]` ([`support`], then [`refine`]).
+/// Each direction must add one the earlier ones do not span: the second is not parallel to the
+/// first, and the third does not lie in their plane. After three such directions the parts
+/// left meet in one point.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for no direction or more than three, a direction of no
+/// length or not finite, a second direction parallel to the first or a third in their plane
+/// (within [`PARALLEL`]), or a tolerance that is not finite and positive; those of
+/// [`support`] and [`refine`].
+pub fn extreme(k: &mut Kernel, b: &mut Brep, directions: &[Vec3], tol: f64) -> Result<Extreme> {
+    check_tolerance(tol)?;
+    let ups = independent(directions)?;
+    let Some((&first, rest)) = ups.split_first() else {
+        return Err(SolidError::invalid_input(OP, "no direction given"));
+    };
+    let s = support(k, b, first, tol)?;
+    let mut levels = vec![s.level];
+    let mut touches = s.touches;
+    for &up in rest {
+        let s = refine(k, b, &touches, up, tol)?;
+        levels.push(s.level);
+        touches = s.touches;
+    }
+    Ok(Extreme { levels, touches })
+}
+
+/// `directions` made unit, each checked to add a direction the earlier ones do not span.
+fn independent(directions: &[Vec3]) -> Result<Vec<Vec3>> {
+    if directions.len() > MOST_DIRECTIONS {
+        return Err(SolidError::invalid_input(OP, "at most three directions"));
+    }
+    let ups = directions
+        .iter()
+        .map(|&d| unit_direction(d))
+        .collect::<Result<Vec<_>>>()?;
+    if let [a, b, ..] = ups.as_slice() {
+        if a.cross(*b).length() <= PARALLEL {
+            return Err(SolidError::invalid_input(
+                OP,
+                "the second direction is parallel to the first",
+            ));
+        }
+    }
+    if let [a, b, c] = ups.as_slice() {
+        let normal = a.cross(*b).unitize().map_err(|_| {
+            SolidError::invalid_input(OP, "the second direction is parallel to the first")
+        })?;
+        if c.dot(normal).abs() <= PARALLEL {
+            return Err(SolidError::invalid_input(
+                OP,
+                "the third direction lies in the plane of the first two",
+            ));
+        }
+    }
+    Ok(ups)
+}
+
+/// Among `touches`, the parts of `b` that reached a top (in the caller's frame, as [`support`]
+/// or an earlier [`refine`] gave them), those that reach farthest along `direction`, within
+/// `tol`:
+/// - a point keeps its own level;
+/// - a whole edge offers the points its tight box takes its top from along `direction`, and
+///   stays whole where it is level along `direction` too;
+/// - a whole face offers its boundary edges as a whole edge does (the top of a level face's
+///   part along another direction is on its boundary), and stays whole only where it is level
+///   along `direction` too;
+/// - a ring offers its point farthest along `direction` where that lies in its face (the ends
+///   of a ring's part inside its face lie on the face's edges, which reached the top too).
+///
+/// `b` is turned so `direction` becomes +z, then turned back.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a direction of no length or not finite, or a tolerance
+/// that is not finite and positive; [`QueryFailure::ExtremeUnsettled`] where no touch is
+/// given; those of the transform, the tight boxes, the curve solves and the face
+/// classification.
+pub fn refine(
+    k: &mut Kernel,
+    b: &mut Brep,
+    touches: &[Touch],
+    direction: Vec3,
+    tol: f64,
+) -> Result<Support> {
+    check_tolerance(tol)?;
+    let up = unit_direction(direction)?;
+    turned(k, b, up, |k, b, to_up, back| {
+        refine_turned(k, b, touches, tol, to_up, back)
+    })
+}
+
+/// A part offered to [`refine`], in the turned frame, with its level there.
+struct Offer {
+    touch: Touch,
+    level: f64,
+}
+
+/// [`refine`] in the frame `b` is turned to (`to_up` from the caller's, `back` to it).
+fn refine_turned(
+    k: &Kernel,
+    b: &mut Brep,
+    touches: &[Touch],
+    tol: f64,
+    to_up: &Transform,
+    back: &Transform,
+) -> Result<Support> {
+    let mut offers: Vec<Offer> = Vec::new();
+    let mut seen_edges: Vec<EdgeId> = Vec::new();
+    for t in touches {
+        match *t {
+            Touch::Vertex { vertex, .. } => {
+                let point = b.vertex(vertex)?.point;
+                offers.push(Offer {
+                    touch: Touch::Vertex { vertex, point },
+                    level: point.z,
+                });
+            }
+            Touch::EdgePoint { edge, point } => {
+                let point = to_up.transform_point(point);
+                offers.push(Offer {
+                    touch: Touch::EdgePoint { edge, point },
+                    level: point.z,
+                });
+            }
+            Touch::FacePoint { face, point } => {
+                let point = to_up.transform_point(point);
+                offers.push(Offer {
+                    touch: Touch::FacePoint { face, point },
+                    level: point.z,
+                });
+            }
+            Touch::Edge { edge } => offer_edge(k, b, edge, tol, &mut seen_edges, &mut offers)?,
+            Touch::Face { face } => {
+                for edge in face_edges(b, face)? {
+                    offer_edge(k, b, edge, tol, &mut seen_edges, &mut offers)?;
+                }
+                let x = crate::query::face::p3::calculate_tight_bounding_box(k, &*b, face)?;
+                if x.max().z - x.min().z <= tol {
+                    offers.push(Offer {
+                        touch: Touch::Face { face },
+                        level: x.max().z,
+                    });
+                }
+            }
+            Touch::Ring {
+                face,
+                centre,
+                axis,
+                radius,
+            } => {
+                let c = to_up.transform_point(centre);
+                let a = to_up.transform_point(centre + axis) - c;
+                let z = Vec3::new(0.0, 0.0, 1.0);
+                let across = z - a * z.dot(a);
+                let reach = across.length();
+                if reach <= EFF_ZERO_SQRT {
+                    offers.push(Offer {
+                        touch: Touch::Ring {
+                            face,
+                            centre: c,
+                            axis: a,
+                            radius,
+                        },
+                        level: c.z,
+                    });
+                } else {
+                    let point = c + across * (radius / reach);
+                    let zone = b.face(face)?.tolerance.max(EFF_ZERO_SQRT);
+                    if face_parameters_at_point(k, b, face, point, zone)?.is_some() {
+                        offers.push(Offer {
+                            touch: Touch::FacePoint { face, point },
+                            level: point.z,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let level = offers
+        .iter()
+        .map(|o| o.level)
+        .filter(|z| z.is_finite())
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !level.is_finite() {
+        return Err(SolidError::query(OP, QueryFailure::ExtremeUnsettled));
+    }
+    let mut found = Found {
+        touches: Vec::new(),
+        tol,
+    };
+    for o in offers {
+        if o.level < level - tol {
+            continue;
+        }
+        if o.touch.point().is_some() {
+            found.point(o.touch);
+        } else if !found.touches.contains(&o.touch) {
+            found.touches.push(o.touch);
+        }
+    }
+    let touches = found.touches.into_iter().map(|t| placed(back, t)).collect();
+    Ok(Support { level, touches })
+}
+
+/// What a whole edge offers [`refine`] in the turned frame: its ends, the points its tight box
+/// takes its top from, and the edge itself where it is level. An edge already offered (two
+/// level faces share it) is offered once.
+fn offer_edge(
+    k: &Kernel,
+    b: &Brep,
+    edge: EdgeId,
+    tol: f64,
+    seen: &mut Vec<EdgeId>,
+    offers: &mut Vec<Offer>,
+) -> Result<()> {
+    if seen.contains(&edge) {
+        return Ok(());
+    }
+    seen.push(edge);
+    let e = b.edge(edge)?;
+    for &vertex in &e.vertices {
+        let point = b.vertex(vertex)?.point;
+        offers.push(Offer {
+            touch: Touch::Vertex { vertex, point },
+            level: point.z,
+        });
+    }
+    let Some(curve) = e.curve.as_ref() else {
+        return Ok(());
+    };
+    for point in Curve::top_candidates(curve, k, &e.interval)? {
+        if finite3(point) {
+            offers.push(Offer {
+                touch: Touch::EdgePoint { edge, point },
+                level: point.z,
+            });
+        }
+    }
+    if let Some(x) = crate::query::edge::calculate_tight_bounding_box(k, b, edge)? {
+        if x.max().z - x.min().z <= tol {
+            offers.push(Offer {
+                touch: Touch::Edge { edge },
+                level: x.max().z,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether `touches` meet in exactly one point: no whole part, and one point.
+fn one_point(touches: &[Touch]) -> bool {
+    !touches.iter().any(Touch::is_continuum) && touches.iter().filter_map(Touch::point).count() == 1
+}
+
+/// A tolerance that is finite and positive, else the refusal.
+fn check_tolerance(tol: f64) -> Result<()> {
+    if tol.is_finite() && tol > 0.0 {
+        Ok(())
+    } else {
+        Err(SolidError::invalid_input(
+            OP,
+            "the tolerance must be finite and positive",
+        ))
+    }
+}
+
+/// `direction` made unit, else the refusal: one not finite or of no length.
+fn unit_direction(direction: Vec3) -> Result<Vec3> {
+    if !finite3(direction) {
+        return Err(SolidError::invalid_input(OP, "the direction is not finite"));
+    }
+    direction
+        .unitize()
+        .map_err(|_| SolidError::invalid_input(OP, "the direction has no length"))
+}
+
+/// Runs `f` on `b` turned rigidly so the unit `up` becomes +z ([`frame_up`]), with the map
+/// into that frame and the one back, then turns `b` back. `f`'s error comes first; else the
+/// error of turning back.
+fn turned<T>(
+    k: &mut Kernel,
+    b: &mut Brep,
+    up: Vec3,
+    f: impl FnOnce(&Kernel, &mut Brep, &Transform, &Transform) -> Result<T>,
+) -> Result<T> {
+    let to_up = frame_up(up)?;
+    let back = to_up.inverse()?;
+    transform_matrix(k, b, &to_up.m, true)?;
+    b.refresh_cached_topology();
+    let found = f(&*k, b, &to_up, &back);
+    let restored = transform_matrix(k, b, &back.m, true);
+    b.refresh_cached_topology();
+    let found = found?;
+    restored?;
+    Ok(found)
 }
 
 /// The rigid map that turns the unit `up` into +z, about the origin: a point's z after it is
@@ -675,6 +993,128 @@ mod tests {
                 && (radius - 10.0).abs() <= 1e-9,
             "{s:?}"
         );
+    }
+
+    /// [`extreme`] of a body `make` builds afresh, along `directions` in turn.
+    fn tops(
+        k: &mut Kernel,
+        make: impl Fn(&mut Kernel) -> Result<Brep>,
+        directions: &[Vec3],
+    ) -> Result<Extreme> {
+        let mut b = make(k).unwrap();
+        extreme(k, &mut b, directions, TOL)
+    }
+
+    const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
+    const Y: Vec3 = Vec3::new(0.0, 1.0, 0.0);
+    const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
+    /// The 10 x 20 x 30 box's top face along z (level 30); along x its edge at x = 10 is left
+    /// whole (level 10), with its ends (10, 0, 30) and (10, 20, 30); along y that edge's end
+    /// (10, 20, 30) is the one point left (level 20). Along (1, 1, 0) after z the corner is
+    /// left at once, level 30 / sqrt 2.
+    #[test]
+    fn further_directions_take_a_box_from_its_top_face_to_one_corner() {
+        let mut k = kernel();
+        let body = |k: &mut Kernel| create_box(k, p(0.0, 0.0, 0.0), 10.0, 20.0, 30.0);
+
+        let e = tops(&mut k, body, &[Z, X]).unwrap();
+        assert_eq!(e.levels.len(), 2);
+        assert!(
+            (e.levels[0] - 30.0).abs() <= 1e-9 && (e.levels[1] - 10.0).abs() <= 1e-9,
+            "{e:?}"
+        );
+        assert!(!e.is_one_point(), "{e:?}");
+        assert_eq!(
+            e.touches
+                .iter()
+                .filter(|t| matches!(t, Touch::Edge { .. }))
+                .count(),
+            1,
+            "{e:?}"
+        );
+        let pts: Vec<Point3> = e.touches.iter().filter_map(Touch::point).collect();
+        assert!(
+            pts.iter().any(|q| near(*q, p(10.0, 0.0, 30.0)))
+                && pts.iter().any(|q| near(*q, p(10.0, 20.0, 30.0))),
+            "{e:?}"
+        );
+
+        let e = tops(&mut k, body, &[Z, X, Y]).unwrap();
+        assert!((e.levels[2] - 20.0).abs() <= 1e-9, "{e:?}");
+        assert!(e.is_one_point(), "{e:?}");
+        assert!(
+            near(
+                e.touches.iter().find_map(Touch::point).unwrap(),
+                p(10.0, 20.0, 30.0)
+            ),
+            "{e:?}"
+        );
+
+        let e = tops(&mut k, body, &[Z, Vec3::new(1.0, 1.0, 0.0)]).unwrap();
+        assert!((e.levels[1] - 30.0 / 2f64.sqrt()).abs() <= 1e-9, "{e:?}");
+        assert!(e.is_one_point(), "{e:?}");
+        assert!(
+            near(
+                e.touches.iter().find_map(Touch::point).unwrap(),
+                p(10.0, 20.0, 30.0)
+            ),
+            "{e:?}"
+        );
+    }
+
+    /// The upright cylinder (radius 2, height 10): along x its side line, then along z its top
+    /// end (2, 0, 10), level 10. Along z its top disc, then along x the same point, level 2. A
+    /// torus (ring 10, tube 2) along z its top ring, then along x the ring's point (10, 0, 2),
+    /// level 10.
+    #[test]
+    fn further_directions_take_a_line_a_disc_or_a_ring_to_one_point() {
+        let mut k = kernel();
+        let cylinder = |k: &mut Kernel| create_cylinder(k, p(0.0, 0.0, 0.0), 2.0, 10.0);
+        let torus = |k: &mut Kernel| create_torus(k, p(0.0, 0.0, 0.0), 10.0, 2.0);
+        for (make, directions, end, level) in [
+            (
+                cylinder as fn(&mut Kernel) -> Result<Brep>,
+                [X, Z],
+                p(2.0, 0.0, 10.0),
+                10.0,
+            ),
+            (cylinder, [Z, X], p(2.0, 0.0, 10.0), 2.0),
+            (torus, [Z, X], p(10.0, 0.0, 2.0), 10.0),
+        ] {
+            let e = tops(&mut k, make, &directions).unwrap();
+            assert!((e.levels[1] - level).abs() <= 1e-6, "{directions:?}: {e:?}");
+            assert!(e.is_one_point(), "{directions:?}: {e:?}");
+            assert!(
+                near(e.touches.iter().find_map(Touch::point).unwrap(), end),
+                "{directions:?}: {e:?}"
+            );
+        }
+    }
+
+    /// A second direction parallel to the first (either way round), a third in the plane of the
+    /// first two, four directions and none at all are refused as input: none could leave one
+    /// point the earlier ones did not.
+    #[test]
+    fn directions_that_cannot_separate_a_tie_are_refused() {
+        let mut k = kernel();
+        let body = |k: &mut Kernel| create_box(k, p(0.0, 0.0, 0.0), 1.0, 1.0, 1.0);
+        let diagonal = Vec3::new(1.0, 1.0, 0.0);
+        let cases: [&[Vec3]; 5] = [
+            &[Z, Z * -2.0],
+            &[Z, X, X + Z * 2.0],
+            &[X, Y, X + Y * 3.0],
+            &[Z, X, Y, diagonal],
+            &[],
+        ];
+        for directions in cases {
+            let e = tops(&mut k, body, directions).unwrap_err();
+            assert_eq!(
+                e.kind(),
+                crate::error::ErrorKind::InvalidInput,
+                "{directions:?}: {e}"
+            );
+        }
     }
 
     /// A direction of no length or not finite, and a tolerance not finite and positive, are
