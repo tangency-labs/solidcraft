@@ -1092,6 +1092,7 @@ fn feature_result_serializes_like_the_old_reply() {
             component: None,
             notice: None,
             note: None,
+            picks: vec![],
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
     }
@@ -1204,12 +1205,13 @@ fn chamfer_check_takes_what_the_schema_allows() {
 
 /// #12884: Chamfer replies with `FeatureResult`, with the keys it gave before, in each of its
 /// forms: one distance, two, a distance and an angle, flipped, an edge by index, and every
-/// optional key `null`. In Warn, without warnings, so its contract takes each call.
+/// optional key `null`. In Warn, without warnings, so its contract takes each call. Since #31962
+/// the reply also has `picks`, the edge each pick took.
 #[test]
 fn chamfer_replies_with_feature_result() {
     let schema = output_schema_for::<FeatureResult>();
     let schema = schema.as_value();
-    let before = BTreeSet::from(["feature", "name", "bodies", "created_bodies", "changed_bodies", "removed_bodies", "warning", "ms"]);
+    let before = BTreeSet::from(["feature", "name", "bodies", "created_bodies", "changed_bodies", "removed_bodies", "warning", "ms", "picks"]);
     // A 40 x 30 x 10 plate with a 10 x 10 x 5 boss on it, whose top edges `boss` are.
     let run = |p: Value| {
         let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
