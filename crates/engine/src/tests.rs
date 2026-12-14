@@ -14202,3 +14202,25 @@ pub(crate) fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str
     assert!(runs.is_empty(), "unexpected words on table {table}");
     assert!(!built.scene.fonts.is_empty());
 }
+
+/// Folding the history's top steps into the first one makes it a new step, with a new serial,
+/// under the label given; a single step keeps its serial and label, and a fold past the end
+/// changes nothing (#25482).
+#[test]
+fn fold_undo_gives_a_folded_step_a_new_serial() {
+    let doc = Arc::new(Document::new("fold"));
+    let mut undo: Vec<Snapshot> = (0..4).map(|_| Snapshot::with_doc(doc.clone())).collect();
+    let serials: Vec<u64> = undo.iter().map(|step| step.serial).collect();
+    let folded = fold_undo(&mut undo, 1, Some("Merged")).map(|step| (step.serial, step.label.clone()));
+    assert_eq!(undo.len(), 2);
+    assert_eq!(undo[0].serial, serials[0], "the step below the fold keeps its serial");
+    let (serial, label) = folded.expect("a folded step");
+    assert_eq!(label, "Merged");
+    assert!(!serials.contains(&serial), "the folded step kept an old serial: {serial} ({serials:?})");
+
+    let only = undo[1].serial;
+    assert_eq!(fold_undo(&mut undo, 1, None).map(|step| step.serial), Some(only), "a single step keeps its serial");
+    assert_eq!(undo[1].label, "Merged");
+    assert!(fold_undo(&mut undo, 2, Some("Past")).is_none());
+    assert_eq!(undo.len(), 2);
+}

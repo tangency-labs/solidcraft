@@ -1057,6 +1057,13 @@ impl Snapshot {
             evaluated: None,
         }
     }
+
+    /// This step now also takes back later steps that were dropped: it is a new step, with a new
+    /// serial, so an app that recorded the serial it had no longer takes it for its own (#25482).
+    /// [`fold_undo`] does it when it folds the history's top steps into one.
+    pub fn renew_serial(&mut self) {
+        self.serial = next_step_serial();
+    }
 }
 
 /// A Section Analysis as an undo step keeps it. View state, never saved with the design.
@@ -1269,6 +1276,24 @@ static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 fn next_step_serial() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Make the steps of `undo` from `first` on one step: the one at `first`, which holds the design
+/// from before them all, relabelled `label` when one is given. When it takes in later steps it is
+/// a new step ([`Snapshot::renew_serial`]); a single step keeps its serial. Returns that step, for
+/// the caller to finish (its `steps`, its section), or none when `undo` has no step at `first`.
+/// The places that fold steps into their first one go through here (#25482).
+pub fn fold_undo<'a>(undo: &'a mut Vec<Snapshot>, first: usize, label: Option<&str>) -> Option<&'a mut Snapshot> {
+    let taken = undo.len().checked_sub(first).filter(|&n| n > 0)?;
+    undo.truncate(first + 1);
+    let step = undo.last_mut()?;
+    if taken > 1 {
+        step.renew_serial();
+    }
+    if let Some(label) = label {
+        step.label = label.to_string();
+    }
+    Some(step)
 }
 
 /// Commands evaluated in isolation, ready for an atomic handoff to their source session.
