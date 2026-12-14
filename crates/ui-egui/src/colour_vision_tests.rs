@@ -288,6 +288,8 @@ fn groups(t: &Tokens) -> Vec<Group> {
         group("card text", &[("form_ink", t.form_ink), ("form_error", t.form_error)], &[("dialog_body", t.dialog_body)]),
         group("card hints", &[("form_dim", t.form_dim)], &[("dialog_body", t.dialog_body)]),
         group("card primary", &[("form_primary", t.form_primary)], &[("dialog_body", t.dialog_body)]),
+        // The Edit Plate window draws the member face a Mating Surface bolts to beside the plate's own lines.
+        group("end plate mating face", &[("end_plate_mating", t.end_plate_mating), ("form_ink", t.form_ink)], &[("dialog_body", t.dialog_body)]),
         group("navigation status", &[("form_primary", t.form_primary), ("warning", t.warning)], &[("dialog_body", t.dialog_body)]),
         // NAVIGATOR_AXES draws all three axes on the figure ground; its filled tips have letters.
         group(
@@ -681,6 +683,12 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("navigator_border", "labelled"),
     ("navigator_text", "labelled"),
     ("navigator_hover", "hover highlight"),
+    // Surface Types: each kind of face in a Component Colors hue. Labelled: the legend names every
+    // kind the model has beside its swatch, and the tooltip names the kind of the face under the
+    // pointer, so the colour never carries the kind alone. Measured as a group, 12 hues of that
+    // palette fall under the floor for every colour vision mode (as low as 1.3 to 1.7), and the
+    // owner chose these hues so the view reads like Component Colors.
+    ("kernel_kinds", "labelled: the legend and the face tooltip name each kind"),
     // Not a colour.
     ("analysis.hatch", "a flag: stripes on the failing faces"),
     // Icon colours that are a shade of a measured one, or one mark alone.

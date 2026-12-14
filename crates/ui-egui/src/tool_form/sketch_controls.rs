@@ -53,7 +53,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             });
         }
         Control::Playback { playing, action } => {
-            use solidcraft_panel_layout::form::Transport::*;
+            use solidcraft_ui_intent::form::Transport::*;
             let toggle = if playing { (Stop, "Stop") } else { (Play, "Play") };
             ui.horizontal_wrapped(|ui| {
                 for (what, label) in [(Start, "To the start"), (Back, "Step back"), toggle, (Forward, "Step on"), (End, "To the end")] {
@@ -105,7 +105,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             });
         }
         Control::Results { id, columns: [first, second], groups } => {
-            use solidcraft_panel_layout::form::ResultSeverity;
+            use solidcraft_ui_intent::form::ResultSeverity;
             let t = solidcraft_theme::Tokens::get();
             let columns = [ui_kit::Column::new(first, 1.5).flex(), ui_kit::Column::new(second, 1.0).flex()];
             ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
@@ -184,6 +184,11 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                 ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             let response = ui_kit::multiline_text_field(ui, label, id, value).backing_on_hover_text(help);
             crate::scenario::publish_handle(handle, response.rect.center());
+            // Words that start with `=` are an expression of parameters (sketch text): the box
+            // lists their names as a value field does (#29737). Plain words list nothing.
+            if value.trim_start().starts_with('=') {
+                crate::expression_complete::complete_text(ui, &response, value);
+            }
             if *focus_all {
                 response.request_focus();
                 let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -234,7 +239,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             return ui_kit::count_row(ui, label, value, &ui_kit::Count { min: *range.start(), max: *range.end(), eval: evaluate });
         }
         Control::Pair { label, values, axes, names } => return ui_kit::value_pair(ui, label, values, axes, names),
-        Control::TextPair { label, values, names, hints } => return ui_kit::text_pair(ui, label, values, names, hints),
+        Control::TextPair { label, values, captions, names, hints } => return ui_kit::text_pair(ui, label, values, captions, names, hints),
         Control::Icons { label, selected, labels, icons, leading } => {
             let segments = labels
                 .iter()

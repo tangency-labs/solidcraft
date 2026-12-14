@@ -5,7 +5,7 @@ use super::{
     BodyRenameParams, BodyRenamed, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade, BrowserGroupParams, BrowserGroupRenamed,
     BrowserMoveParams, BrowserMoved, BrowserOrderParams, BrowserOrdered, BrowserRenameGroupParams, BrowserUngroupParams, BrowserUngrouped,
     BrowserVisibilityParams, BrowserVisibilityResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, RedefineSketchParams,
-    RedefineSketchResult, RepairParams, RepairResult, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult,
+    RedefineSketchResult, RepairParams, RepairResult, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult, ViewHome,
     ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewSaveParams, ViewSaved, VisibilityState,
 };
 use crate::Session;
@@ -807,6 +807,32 @@ fn view_and_redefine_replies_match_the_output_schema() {
     assert_eq!(r, json!({"sketch": sk, "attachment": "fixed", "frame": "world"}));
     let r = run("sketch.redefine", json!({"sketch": sk, "plane": explicit, "frame": "component"}));
     assert_eq!(r, json!({"sketch": sk, "attachment": "fixed", "frame": "component"}));
+}
+
+/// A named view or Home saved in a design frame keeps that frame, and `view.list`'s and
+/// `view.set_home`'s output schemas describe it: every key of a listed view is one the schema
+/// names.
+#[test]
+fn a_view_saved_in_a_design_frame_has_its_frame_described() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    let frame = json!({"front": [1.0, 0.0, 0.0], "top": [0.0, 0.0, 1.0]});
+    let camera = json!({"target": [1, 2, 3], "yaw": 0.5, "pitch": -0.6, "distance": 150, "frame": frame});
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run("view.save", json!({"camera": camera, "name": "Framed"}));
+    let listed = run("view.list", json!({}));
+    let home = run("view.set_home", json!({"camera": camera}));
+    for (reply, view, schema) in
+        [(&listed, &listed["views"][0], output_schema_for::<ViewListResult>()), (&home, &home["home"], output_schema_for::<ViewHome>())]
+    {
+        assert_eq!(view["frame"], frame, "{reply}");
+        let schema = schema.as_value();
+        assert!(conforms(schema, schema, reply), "{reply}");
+        let described = schema["$defs"]["ViewEntry"]["properties"].as_object().map(|p| p.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+        for key in view.as_object().into_iter().flat_map(|o| o.keys()) {
+            assert!(described.contains(key), "`{key}` of {view} is not in the schema's {described:?}");
+        }
+        assert!(conforms(schema, &schema["$defs"]["ViewEntry"]["properties"]["frame"], &view["frame"]), "{view}");
+    }
 }
 
 /// A face of a body that comes before the sketch: the sketch follows it, or stays where the face

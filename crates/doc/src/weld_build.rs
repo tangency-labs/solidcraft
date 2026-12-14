@@ -65,6 +65,9 @@ const FUSION_DEPTH: f64 = 0.5;
 /// A convex or concave face's height when the weld gives no `h`: 1 mm (decided for fillet and
 /// plug welds).
 const FACE_HEIGHT: f64 = 1.0;
+/// A half's face height when none is saved, on a fillet whose face is two halves (design owner,
+/// #29353).
+const HALF_FACE_HEIGHT: f64 = 0.5;
 /// A surfacing row's overlap when the weld gives none: half a bead (Q197).
 const ROW_OVERLAP: f64 = 0.5;
 /// A point this near a part lies on it (mm).
@@ -99,6 +102,12 @@ pub enum WeldNotice {
     PlugGap {
         gap: f64,
     },
+    /// A hole lies under a toe of joint `joint`'s bead in the part named `part`, without crossing
+    /// the joint: the bead is built over it (#24180 W19 item 2).
+    HoleUnderToe {
+        joint: usize,
+        part: String,
+    },
     /// The weld asks for its passes, which are shown on straight grooves only for now.
     PassesNotShown,
     /// A resistance spot's, seam's or projection's sheets as found (#24180 W24): part `part` (its
@@ -116,6 +125,40 @@ pub enum WeldNotice {
     /// its builder lays its bead along a span; a spot, plug, stud or surfacing weld has no length
     /// to lay them along, and a tack weld is laid out by its own length and pitch or count.
     SpansNotShown,
+}
+
+/// A notice as the user is told it ([`WeldNotice::told`]): a stable code the panel words, and the
+/// numbers its words take, by name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Told {
+    pub code: &'static str,
+    pub values: Vec<(&'static str, f64)>,
+    /// The words its text takes, by name (a part's name).
+    pub words: Vec<(&'static str, String)>,
+}
+
+impl WeldNotice {
+    /// This notice as the user is told it, for the notices the weld panel words (#24180 W19);
+    /// `None` for the others, which `weld.status` leaves out of its notes (they stay in the
+    /// weld's build result, in the builder's words).
+    pub fn told(&self) -> Option<Told> {
+        match self {
+            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { joint, stretches, length }) => Some(Told {
+                code: "stops_at_gap",
+                values: vec![("joint", *joint as f64), ("stretches", *stretches as f64), ("length", *length)],
+                words: Vec::new(),
+            }),
+            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::ConcavityPastStandard { joint, throat, size, source }) => Some(Told {
+                code: "concavity_past_standard",
+                values: vec![("joint", *joint as f64), ("throat", *throat), ("size", *size)],
+                words: vec![("source", (*source).to_owned())],
+            }),
+            WeldNotice::HoleUnderToe { joint, part } => {
+                Some(Told { code: "hole_under_toe", values: vec![("joint", *joint as f64)], words: vec![("part", part.clone())] })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Why a weld does not build: its picks, or its builder's refusal.
@@ -605,11 +648,21 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
             given.ok_or(WeldBuildRefusal::NoSize("a or z"))?
         }
     };
-    let h = s.size.get("h").copied().unwrap_or(FACE_HEIGHT);
-    let face = match s.face.as_str() {
+    let face_of = |face: &str, h: f64| match face {
         "convex" => FilletFace::Convex { height: h },
         "concave" => FilletFace::Concave { depth: h },
         _ => FilletFace::Flat,
+    };
+    // each half its own face (W23), only when a second half is saved: the first at `h`, the
+    // second `face2` (else the first's shape) at `h2` (else the first's height), each
+    // HALF_FACE_HEIGHT when none is saved; `different_halves` alone builds the one arc
+    let h = s.size.get("h").copied();
+    let halves = s.different_halves && (s.face2.is_some() || s.size.contains_key("h2"));
+    let (face, second) = if halves {
+        let h = h.unwrap_or(HALF_FACE_HEIGHT);
+        (face_of(&s.face, h), Some(face_of(s.face2.as_deref().unwrap_or(&s.face), s.size.get("h2").copied().unwrap_or(h))))
+    } else {
+        (face_of(&s.face, h.unwrap_or(FACE_HEIGHT)), None)
     };
     let end = match s.ends.as_str() {
         "tapered" => End::Taper,
@@ -629,6 +682,8 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         ends: [end; 2],
         family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
         level,
+        concavity: s.tolerances.get(crate::weld_tolerance::Deviation::Concavity.key()).copied(),
+        second,
     };
     use crate::weld_fillet::FilletRefusal as R;
     match fillet_weld(&weld) {
@@ -647,13 +702,26 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
                     source: None,
                 })
             });
-            Ok((BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::Fillet).collect() }, start))
+            // a hole under a toe named by its part's name, as the weld knows it
+            let named = |at: usize| order.get(at).and_then(|&i| parts.get(i)).map(|(name, _)| (*name).to_owned()).unwrap_or_default();
+            let notices = f
+                .notices
+                .into_iter()
+                .map(|n| match n {
+                    crate::weld_fillet::FilletNotice::HoleUnderToe { joint, part } => WeldNotice::HoleUnderToe { joint, part: named(part) },
+                    n => WeldNotice::Fillet(n),
+                })
+                .collect();
+            Ok((BuiltWeld { bodies: vec![f.body], notices }, start))
         }
         // two parts apart: the fillet across the gap between them along each joint picked (flat
         // faces only for now), the joints' beads one body wrapped round the corners they meet at
         Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 => {
             if row.is_some() {
                 return Err(WeldBuildRefusal::NotBuiltYet("intermittent lengths on a fillet across a gap between two parts"));
+            }
+            if second.is_some() {
+                return Err(WeldBuildRefusal::NotBuiltYet("a face set on each half, across a gap between two parts"));
             }
             let pair = [parts[order[0]].1, parts[order[1]].1];
             let legs = match size {

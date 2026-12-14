@@ -25,7 +25,7 @@ uses those, never its own string.
 | Path in | Where |
 |---|---|
 | Extension → design format | `crates/io/src/lib.rs` (`DESIGN_EXTS`, `is_design_ext`, `is_design_path`, format detection) |
-| Open dialog filters (desktop and browser) | `crates/io/src/formats.rs` (the design row lists every entry of `DESIGN_EXTS`), shown by `apps/solidcraft/src/main.rs` (`services`) |
+| Open dialog filters (desktop and browser) | `crates/io/src/formats.rs` (the design row lists every entry of `DESIGN_EXTS`), shown by `apps/solidcraft/src/lib.rs` (`services`) |
 | Drag-drop, recent files, `doc.open`, MCP `open`, CLI `eval`/`run`, Insert/Link/Relink design | go through the same format detection in `solidcraft_io` (`is_design_container_path` for links) |
 | Browser file picker | `apps/solidcraft-web/src/disk.rs` (`open_options`, `opens_design`) |
 | Windows | `assets/platforms/windows/solidcraft.wxs`: `.sc` is the design ProgId's extension; `.solidcraft` points at the same ProgId and is in `SupportedTypes` |
@@ -212,6 +212,15 @@ it tell apart (`F2:bottom#[F2:side:r3]`) is named as before. Tests:
 `every_flat_face_of_a_folded_round_sheet_takes_an_attached_sketch`,
 `a_reference_saved_under_a_numbered_piece_of_a_folded_round_cap_finds_that_piece`
 (`crates/engine/src/cmd/sheet_tests.rs`).
+
+Numbered sheet faces with neighbours (#18807): releases up to 0.44.1 named a sheet feature's
+faces by number, and a face told apart by the faces around it (a hole on a face that earlier holes
+had cut) was saved with them, `F2:face:0#[F4:face:4,F4:face:5]`. A sheet feature now names its
+faces after what made each, and the neighbours' numbers name no face. Such a reference finds the
+face of that sheet feature its saved point lies on, as a plain `F2:face:0` does; a point on no
+face of that feature, or on two, asks to be picked again. Test:
+`holes_saved_on_a_sheets_numbered_face_with_its_neighbours_open_on_that_face`
+(`crates/engine/tests/unit/cmd/sheet_upgrade_tests.rs`).
 
 Tie numbers (#22230): faces that nothing else tells apart share a name and are numbered by where
 they lie (`F44:top#1`, `F44:top#2`: both caps of an extrude with a start offset), and builds have
