@@ -1663,7 +1663,10 @@ fn foot_on(line: ([f64; 2], [f64; 2]), m: [f64; 2]) -> [f64; 2] {
 /// to a point at `t0 = -R_e / g` (`g` that slope) and leaves the resolution at
 /// `r_i(t) = 2 tol R_e / C_e`. A rail at a point to rounding (`|r_i| <= EFF_ZERO (1 +
 /// R_e)`: the ball's centre on the axis, a chamfer as wide as the round it runs round)
-/// is not refused: it builds as the cone's apex. A rail on the far side of the axis from
+/// is not refused: it builds as the cone's apex. Nor is the rail of a round of circular
+/// section whose ends the part's own tolerance `t_p` makes one vertex (`C_e |r_i| / R_e <=
+/// 2 t_p`) and which the generator puts on the axis (`|r_i| < tol`): it builds as that point,
+/// the ball's pole (#31946). A rail on the far side of the axis from
 /// the edge (`r_i < 0`: the ball's section runs through the axis, a chamfer wider than the
 /// round it runs round) is no blend of the edge whatever its length: it is reported
 /// `past_axis`, with `t0` as its fit, the largest size that keeps the rail on the edge's
@@ -1708,7 +1711,12 @@ pub fn rail_below_resolution(
         .clone();
     let ivl = edge::interval(b, e)?;
     let tol = b.tolerance();
-    let resolution = 2.0 * ops.solver().approx_tol_3d;
+    let approx = ops.solver().approx_tol_3d;
+    let resolution = 2.0 * approx;
+    let circular = ops.solver().chamfer.is_none()
+        && ops.solver().fsg.as_ref().is_some_and(|fsg| {
+            fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+        });
     let start = curve.evaluate_point(k, ivl.min())?;
     let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
     let end = curve.evaluate_point(k, ivl.max())?;
@@ -1789,6 +1797,10 @@ pub fn rail_below_resolution(
         let chord = edge_chord * r.abs() / edge_radius;
         let past_axis = r < 0.0;
         if r.abs() <= point_zero || (!past_axis && chord > resolution) {
+            continue;
+        }
+        // (#31946) one vertex to the part, and put on the axis by the generator
+        if circular && !past_axis && chord <= 2.0 * tol && r < approx {
             continue;
         }
         let slope = (r - edge_radius) / d;
