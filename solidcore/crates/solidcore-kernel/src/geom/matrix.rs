@@ -1364,4 +1364,86 @@ mod tests {
         let e = nan.eigen_system_jacobi().unwrap();
         assert!(e.values[0].is_nan());
     }
+
+    /// `cad_geom::eigen::symmetric3` is this solver on a 3x3 matrix: the same values, vectors,
+    /// rotation count and refusals, bit for bit.
+    #[test]
+    #[allow(clippy::needless_range_loop)] // fills the upper triangle and mirrors it
+    fn cad_geom_symmetric3_matches_eigen_system_jacobi_bit_for_bit() {
+        use cad_geom::eigen::{symmetric3, EigenRefused};
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let unit = (seed >> 11) as f64 / (1u64 << 53) as f64;
+            let scale = [1e-9, 1e-3, 1.0, 1e3, 1e8][(seed % 5) as usize];
+            (unit * 2.0 - 1.0) * scale
+        };
+        let mut checked = 0;
+        for case in 0..20_000 {
+            let mut a = [[0.0; 3]; 3];
+            for i in 0..3 {
+                for j in i..3 {
+                    a[i][j] = next();
+                    a[j][i] = a[i][j];
+                }
+            }
+            match case % 10 {
+                // repeated eigenvalues and zero entries
+                1 => {
+                    a = [
+                        [a[0][0], 0.0, 0.0],
+                        [0.0, a[0][0], 0.0],
+                        [0.0, 0.0, a[2][2]],
+                    ];
+                }
+                // a covariance-like matrix, as Form projection builds one
+                2 => {
+                    let q = [next(), next(), next()];
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            a[i][j] = q[i] * q[j] / 3.0;
+                        }
+                    }
+                }
+                // not symmetric past the tolerance, or within it
+                3 => a[0][2] += 1e-6,
+                4 => a[1][2] += 5e-13,
+                5 => a[2][1] = f64::NAN,
+                _ => {}
+            }
+            let mut matrix = m(3, 3, &a.concat());
+            let kernel = matrix.eigen_system_jacobi();
+            match (kernel, symmetric3(a)) {
+                (Ok(k), Ok(c)) => {
+                    assert_eq!(
+                        k.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        c.values.map(f64::to_bits)
+                    );
+                    for (row, c_row) in c.vectors.iter().enumerate() {
+                        for (col, value) in c_row.iter().enumerate() {
+                            assert_eq!(
+                                k.vectors.at(row, col).unwrap().to_bits(),
+                                value.to_bits(),
+                                "{a:?}"
+                            );
+                        }
+                    }
+                    assert_eq!(k.rotations, c.rotations);
+                    checked += 1;
+                }
+                (Err(k), Err(c)) => {
+                    let words = k.to_string();
+                    assert!(words.ends_with(&c.to_string()), "{words} / {c}");
+                    assert!(matches!(
+                        c,
+                        EigenRefused::NotSymmetric | EigenRefused::NotConverged { .. }
+                    ));
+                }
+                (k, c) => panic!("{a:?}: kernel {k:?}, cad-geom {c:?}"),
+            }
+        }
+        assert!(checked > 15_000);
+    }
 }

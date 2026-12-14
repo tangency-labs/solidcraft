@@ -134,17 +134,22 @@ fn finish_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// The thickness a KiCad board may take, as `doc.open` reads it.
-const KICAD_THICKNESS_MAX: f64 = 1000.0;
+pub(crate) const KICAD_THICKNESS_MAX: f64 = 1000.0;
+
+/// What a thickness outside the command's range says, in one wording for the check and for both
+/// routes of the handler: a set of board files takes at most 20 mm and a KiCad board at most 1000,
+/// and the check sees no route, so it names both (#26309).
+pub(crate) const THICKNESS_RANGE: &str = "`thickness` must be a number of mm, more than 0 and at most 1000, or at most 20 for a set of board files";
 
 /// The board's thickness as the handler reads it, `null` as the default. The check keeps the range
 /// a KiCad board takes, so a board is not refused by the narrower bound of a set of files: the
-/// handler refuses more than 20 mm for a set, in these very words, so a value that fails the check
-/// for either route reads the same with the check on and off.
+/// handler refuses more than 20 mm for a set, in the same words, so a value that fails the check
+/// reads the same with the check on and off.
 fn thickness<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
         Value::Number(n) if n.as_f64().is_some_and(|t| t > 0.0 && t <= KICAD_THICKNESS_MAX) => Ok(n.as_f64()),
-        _ => Err(D::Error::custom(whole("`thickness` must be a number of mm, more than 0 and at most 20"))),
+        _ => Err(D::Error::custom(whole(THICKNESS_RANGE))),
     }
 }
 
@@ -296,7 +301,3 @@ pub enum PcbInserted {
     /// A KiCad board, read and linked to its file.
     Kicad(KicadInserted),
 }
-
-#[cfg(test)]
-#[path = "board_import_tests.rs"]
-mod tests;

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use web_time::Instant;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::{apply_point, apply_vector};
 use solidcraft_geom::{Aabb3, Mesh};
 
@@ -821,6 +821,7 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_viewport::Camera;
     #[test]
     fn coverage_handles_disjoint_spans_and_early_complete_coverage() {
@@ -845,7 +846,7 @@ mod tests {
             Vec3::new(-1., 8., 0.),
             Vec3::new(-1., 3., 0.),
         ];
-        let view = View::orthographic(&solidcore_record::Plane::XY);
+        let view = View::orthographic(&cad_values::Plane::XY);
         for closed in [false, true] {
             let parts = [Part { points: points.clone(), closed, on_top: false }];
             let paths = drawing(&scene, &parts, &view).unwrap().sketch;
@@ -892,7 +893,7 @@ mod tests {
     }
 
     fn canonical(lines: Vec<Line>) -> Vec<([i64; 2], [i64; 2], bool)> {
-        let k = |p: solidcore_record::Vec2| [(p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64];
+        let k = |p: cad_values::Vec2| [(p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64];
         let mut result = lines
             .into_iter()
             .map(|l| {
@@ -1005,8 +1006,8 @@ mod tests {
             for a in angles {
                 let a = a * std::f64::consts::PI / N as f64;
                 row.push((a, mesh.positions.len() as u32));
-                mesh.positions.push(Vec3::new(5. * a.cos(), y, 5. * a.sin()));
-                mesh.normals.push(Vec3::new(a.cos(), 0., a.sin()));
+                mesh.positions.push(Vec3::new(5. * a.det_cos(), y, 5. * a.det_sin()));
+                mesh.normals.push(Vec3::new(a.det_cos(), 0., a.det_sin()));
             }
             rows.push(row);
         }

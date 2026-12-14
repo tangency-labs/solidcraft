@@ -3,6 +3,7 @@
 //!
 //! Curved operands are built on solidcore itself.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::mpsc;
@@ -693,7 +694,7 @@ fn tagged_owned_and_union_all_join_coincident_cut_tubes() {
                 make_cylinder([0.0, 0.0, -20.0], radius, 20.0).unwrap()
             } else {
                 let raw = make_cylinder([0.0, 0.0, -25.0], radius, 30.0).unwrap();
-                let (s, c) = tilt_deg.to_radians().sin_cos();
+                let (s, c) = tilt_deg.to_radians().det_sin_cos();
                 let tilted =
                     super::transform::transform(&raw, &[[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
                 let cut_halfspace = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();

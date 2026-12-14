@@ -3,9 +3,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::dialogs::{Kind, face_sel};
 use crate::scenario::Harness;
@@ -445,4 +445,47 @@ fn choosing_at_top_edge_in_a_pop_out_window_keeps_it_open_and_its_icons_drawn() 
     });
     assert!(out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Mesh(_))), "an icon still paints");
     out.textures_delta.clear();
+}
+
+/// The Search commands box in a view window (#26848): with the window's ribbon hidden, the window
+/// draws no box, and revealing its ribbon leaves the main window's stored slot in place.
+#[test]
+fn a_view_window_draws_its_own_search_box_and_leaves_the_main_windows_in_place() {
+    thread_local! {
+        static BOX_SHAPES: RefCell<Vec<usize>> = RefCell::default();
+    }
+    let (mut h, children) = windows(1);
+    let child = children[0];
+    let sbox = egui::LayerId::new(egui::Order::Background, egui::Id::unique("sc_sbox"));
+    egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+        let id = viewport.ids.this;
+        let mut raw = egui::RawInput {
+            viewport_id: id,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            time: Some(ctx.input(|i| i.time)),
+            events: PENDING.with(|p| p.borrow_mut().remove(&id).unwrap_or_default()),
+            ..Default::default()
+        };
+        raw.viewports.insert(id, info(false));
+        let mut cb = viewport.viewport_ui_cb;
+        let mut out = ctx.run_ui(raw, |ui| {
+            cb(ui);
+            let shapes = ui.ctx().graphics(|g| g.get(sbox).map(|l| l.next_idx().0).unwrap_or(0));
+            BOX_SHAPES.with(|b| b.borrow_mut().push(shapes));
+        });
+        out.textures_delta.clear();
+    });
+    let anchor = egui::Id::unique("sc_ribbon_search");
+    frame(&mut h, Vec::new());
+    let main_slot = h.ctx.data(|d| d.get_temp::<egui::Rect>(anchor));
+    assert!(main_slot.is_some(), "the main window's ribbon has a Search commands slot");
+    BOX_SHAPES.with(|b| b.borrow_mut().clear());
+    frame(&mut h, Vec::new());
+    assert_eq!(BOX_SHAPES.with(|b| b.borrow().clone()), vec![0], "a view window with its ribbon hidden draws no Search commands box");
+    for i in 0..6 {
+        send(child, vec![egui::Event::PointerMoved(egui::pos2(500.0, 20.0 + 4.0 * i as f32))]);
+        frame(&mut h, Vec::new());
+        assert_eq!(h.ctx.data(|d| d.get_temp::<egui::Rect>(anchor)), main_slot, "the view window's ribbon leaves the main window's slot in place");
+    }
+    assert!(BOX_SHAPES.with(|b| b.borrow().last().copied()).unwrap_or(0) > 0, "the revealed ribbon draws the view window's own box");
 }

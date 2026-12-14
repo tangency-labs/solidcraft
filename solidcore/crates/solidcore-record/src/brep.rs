@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 pub mod blend;
 mod curve2;
 pub mod envelope;
-pub mod history;
+mod footprint;
+/// A body's face and edge history: plain data in `cad-values`, under the record's path.
+pub use cad_values::history;
 pub mod part;
 pub mod sweep;
 mod topology;

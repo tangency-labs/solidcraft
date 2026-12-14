@@ -17,7 +17,7 @@
 //!   ([`PixelGrid::window`]), so placing it is a copy of whole pixels.
 
 use crate::Aabb2;
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 /// The longest side a grid may have, in pixels.
 pub const MAX_SIDE_PX: u32 = 65_536;
