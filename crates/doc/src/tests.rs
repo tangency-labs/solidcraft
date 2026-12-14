@@ -27,6 +27,8 @@ mod weld_tests {
                 tail: None,
             }),
             symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
         }
     }
     #[test]
@@ -51,6 +53,35 @@ mod weld_tests {
         let text = serde_json::to_string(&doc).unwrap();
         assert_eq!(crate::format::read(&text).unwrap().welds, doc.welds);
         assert!(crate::format::read(&text.replace(r#""along":0.3"#, r#""along":1.3"#)).is_err());
+    }
+    /// W87: a suppressed weld and a deleted symbol are saved with the weld and read back; a weld
+    /// with neither saves neither key, so older designs read as before.
+    #[test]
+    fn a_suppressed_weld_and_its_deleted_symbol_round_trip() {
+        let mut doc = Document::new("Suppressed");
+        doc.welds.push(record());
+        // The record alone: the rest of the document has its own "suppressed" keys.
+        let plain = serde_json::to_string(&doc.welds[0]).unwrap();
+        assert!(!plain.contains("suppressed") && !plain.contains("symbol_deleted"));
+        doc.welds[0].suppressed = true;
+        doc.welds[0].symbol_deleted = true;
+        let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert!(back.welds[0].suppressed && back.welds[0].symbol_deleted);
+    }
+    /// W41: groups of the Welds folder and of the weld symbols are saved and read back, keeping
+    /// the welds that exist and dropping the ones that are gone (a design is pruned as it opens).
+    #[test]
+    fn weld_groups_round_trip_and_drop_welds_that_are_gone() {
+        use crate::document::{BrowserEntry, BrowserGroup};
+        let mut doc = Document::new("Weld groups");
+        doc.welds.push(record());
+        for (id, folder) in [(7, "welds"), (8, "weld_symbols")] {
+            let items = vec![BrowserEntry::item("42"), BrowserEntry::item("43")];
+            doc.browser_groups.push(BrowserGroup { id, name: "Frame".into(), component: 0, folder: folder.into(), parent: None, items });
+        }
+        let back = Document::from_json(&serde_json::to_string(&doc).unwrap()).unwrap();
+        let kept: Vec<(&str, &[BrowserEntry])> = back.browser_groups.iter().map(|g| (g.folder.as_str(), g.items.as_slice())).collect();
+        assert_eq!(kept, [("welds", &[BrowserEntry::item("42")][..]), ("weld_symbols", &[BrowserEntry::item("42")][..])]);
     }
     #[test]
     fn weld_butt_full_penetration_round_trip() {

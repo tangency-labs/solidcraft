@@ -10421,6 +10421,16 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     {
         hovered.extend(displayed_selection(app, item));
     }
+    // W87: the picked welds' beads and the bead under the pointer are lit whole, as a row under
+    // the pointer lights its weld's; every lit bead is drawn ghostly yellow (below).
+    if !app.session.doc.welds.is_empty() {
+        let lit = crate::browser::lit_welds(app);
+        hovered.extend(app.session.weld_bead_names(&lit).into_iter().map(|name| Sel::Body { name }));
+    }
+    // the Weld panel's preview while its From/To or intermittent arrows are dragged, which is
+    // drawn but never picked (`weld_ghost`)
+    let dragged = crate::dialogs_weld::dragged_preview(app);
+    hovered.extend(dragged.iter().map(|name| Sel::Body { name: name.clone() }));
     // By name, once: a whole assembly holds thousands of bodies, and scanning the list for
     // each of them is quadratic (as is a body lookup by name in the world).
     let hovered_whole: std::collections::HashSet<&str> =
@@ -10439,7 +10449,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             selected_faces.entry(body.as_str()).or_default().insert(*index);
         }
     }
-    for b in st.bodies.iter().filter(|b| crate::viewport::body_shown(app, &b.name)) {
+    for b in st.bodies.iter().filter(|b| crate::viewport::body_shown(app, &b.name) || dragged.contains(&b.name)) {
         let hover_edge = brush_outline.filter(|(name, _)| *name == b.name).map_or(hover_edge, |(_, edge)| edge);
         // A body the preview stands in for is not lit, its old faces fighting with the preview,
         // but outlined by what the preview draws for it where it says (a combine's result, or a
@@ -10470,13 +10480,16 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         let use_outlines = outlines && has_pickable_outline(&m);
         let base = body_color(&s.doc, b).unwrap_or(t.body);
         let k = t.hover_face_lift;
-        let hover_col = [base.r().saturating_add(k), base.g().saturating_add(k), base.b().saturating_add(k), 255];
+        // A lit weld bead (W87) is drawn over in see-through yellow, copied: the GPU's own
+        // highlight tints it in the hover colour, which reads as the bead's own weld blue.
+        let bead = whole && (app.session.weld_of_body(&b.name).is_some() || dragged.contains(&b.name));
+        let hover_col = if bead { c4(t.weld_lit) } else { [base.r().saturating_add(k), base.g().saturating_add(k), base.b().saturating_add(k), 255] };
         let selected_body = selected_whole.contains(b.name.as_str());
         if !selected_body && !use_outlines {
             // A whole body the model draws from a plan is lit by redrawing the plan's own
             // evaluated triangles, not by building every triangle again (see `highlight_plan`).
             let lit = WholeBody { selected: false, colour: hover_col, alone: hovered_whole.len() == 1 };
-            if whole && gpu_lit(b) && light_whole_body(app, b, &active_bodies, lit, &body_slots, &mut feedback, &mut hover_instances) {
+            if whole && !bead && gpu_lit(b) && light_whole_body(app, b, &active_bodies, lit, &body_slots, &mut feedback, &mut hover_instances) {
                 // Drawn again from what the model already has on the GPU.
             } else {
                 let lit = shown(b);
@@ -11989,7 +12002,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             let picked = if weld.is_some() { None } else { picked };
                             let sel = picked.as_ref().map(|(_, sel)| sel.clone());
                             if let Some(id) = weld {
-                                crate::browser::select_weld(app, id);
+                                // Ctrl or Shift adds its weld to the picked welds, or takes it out (W87).
+                                crate::browser::pick_weld(app, id, add);
                                 let name = app.session.doc.welds.iter().find(|w| w.id == id).map(|w| w.name()).unwrap_or_default();
                                 app.set_status(format!("{name} selected in the Welds folder: double-click the bead to edit it"), false);
                             } else {

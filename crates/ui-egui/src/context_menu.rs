@@ -159,6 +159,10 @@ pub enum Target {
     Weld {
         id: u64,
     },
+    /// A weld's symbol in the browser's Annotations folder (its weld's id).
+    WeldSymbol {
+        id: u64,
+    },
     /// A saved section in the browser's Analysis folder (its name).
     SavedSection {
         name: String,
@@ -810,6 +814,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::Section { plane } => crate::browser::section_items(app, *plane),
         Target::Analysis => crate::browser::analysis_items(app),
         Target::Weld { id } => crate::browser::weld_items(app, *id),
+        Target::WeldSymbol { id } => crate::browser::weld_symbol_items(app, *id),
         Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
@@ -3003,16 +3008,29 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::dialogs_weld::edit(app, id);
             }
         }
+        // a weld folder listed by type and size, or by the user's groups again (W41)
+        "ui.weldsByKind" => {
+            if let Some(folder) = p.get("folder").and_then(Value::as_str)
+                && !app.tree.weld_kind_folders.remove(folder)
+            {
+                app.tree.weld_kind_folders.insert(folder.to_string());
+            }
+        }
+        // every weld picked with the one clicked (W87): all shown when any was hidden, else all hidden
         "ui.weldVisible" => {
-            if let Some(id) = p.get("weld").and_then(Value::as_u64) {
-                app.session.set_weld_hidden(id, !app.session.weld_hidden(id));
+            let ids: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+            let hide = ids.iter().all(|id| !app.session.weld_hidden(*id));
+            for id in ids {
+                app.session.set_weld_hidden(id, hide);
             }
         }
         "ui.weldDelete" => {
-            if let Some(id) = p.get("weld").and_then(Value::as_u64)
-                && let Err(why) = app.run("weld.delete", json!({ "id": id }))
-            {
-                app.set_status(why, true);
+            let ids: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+            if !ids.is_empty() {
+                app.tree.selected_weld = None;
+                if let Err(why) = app.run("weld.delete", json!({ "ids": ids })) {
+                    app.set_status(why, true);
+                }
             }
         }
         // One command for the whole selection: all fixed unless all already are.
@@ -3735,8 +3753,10 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             // Notes alone show the root's (they are design-wide).
             let annotations =
                 folder == "annotations" && (doc.annotations.planes.iter().any(|p| p.component == *id) || (*id == 0 && !doc.notes.is_empty()));
+            // the design's weld folders are there while it has a weld (W41)
+            let welds = ["welds", "weld_symbols"].contains(&folder.as_str()) && *id == 0 && !doc.welds.is_empty();
             component(*id)
-                && (["bodies", "sketches", "construction"].contains(&folder.as_str()) || annotations)
+                && (["bodies", "sketches", "construction"].contains(&folder.as_str()) || annotations || welds)
                 && crate::browser::scope_shows(app, scope, *id)
         }
         Target::Joint { id } => doc.assembly.joints.iter().any(|j| j.id == *id),
@@ -3752,6 +3772,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::Section { plane } => app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == *plane),
         Target::Analysis => !app.session.section.is_empty() || !app.session.section_hidden.is_empty() || !doc.saved_sections.is_empty(),
         Target::Weld { id } => doc.welds.iter().any(|w| w.id == *id),
+        Target::WeldSymbol { id } => doc.welds.iter().any(|w| w.id == *id && !w.symbol_deleted),
         Target::SavedSection { name } => doc.saved_sections.iter().any(|s| s.name == *name),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),

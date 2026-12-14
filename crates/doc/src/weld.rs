@@ -809,6 +809,13 @@ pub struct WeldRecord {
     /// [`crate::weld_symbol_place`]); none: the default place. Left out of the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_place: Option<crate::weld_symbol_place::Placement>,
+    /// Suppressed (W87): kept with its settings, but no bead is built or drawn and no symbol shown.
+    /// Left out of the file when not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppressed: bool,
+    /// Its symbol was deleted from the model (W87); the bead stays. Left out of the file when not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub symbol_deleted: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -822,6 +829,10 @@ struct WrittenRecord {
     symbol: Option<Weld>,
     #[serde(default)]
     symbol_place: Option<crate::weld_symbol_place::Placement>,
+    #[serde(default)]
+    suppressed: bool,
+    #[serde(default)]
+    symbol_deleted: bool,
 }
 impl TryFrom<WrittenRecord> for WeldRecord {
     type Error = String;
@@ -837,7 +848,16 @@ impl TryFrom<WrittenRecord> for WeldRecord {
         if let Some(place) = &r.symbol_place {
             place.validate()?;
         }
-        Ok(Self { id: r.id, number: r.number, label: r.label, settings: r.settings, symbol: r.symbol, symbol_place: r.symbol_place })
+        Ok(Self {
+            id: r.id,
+            number: r.number,
+            label: r.label,
+            settings: r.settings,
+            symbol: r.symbol,
+            symbol_place: r.symbol_place,
+            suppressed: r.suppressed,
+            symbol_deleted: r.symbol_deleted,
+        })
     }
 }
 impl WeldRecord {

@@ -46,6 +46,10 @@ pub(crate) struct Shown {
     convention: weld::Convention,
     /// Where it stands now; None: its joint is no longer found between its parts.
     place: Option<Resolved>,
+    /// The weld's type (`ui.weld.type.<type>` names it).
+    weld_type: String,
+    /// Its weld is suppressed (W87): listed, not drawn.
+    pub(crate) suppressed: bool,
 }
 
 thread_local! {
@@ -78,6 +82,8 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let shown: Vec<Shown> = doc
         .welds
         .iter()
+        // a symbol deleted from the model has no row and is not drawn (W87)
+        .filter(|record| !record.symbol_deleted)
         .filter_map(|record| {
             let symbol = record.symbol.clone().or_else(|| record.settings.symbol().ok())?;
             // The parts its picks name, as they are placed now.
@@ -91,7 +97,15 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 .collect();
             let place = weld_tie(&record.settings, &parts).ok().flatten().map(|tie| tie.resolve(&record.symbol_place.unwrap_or_default()));
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
-            Some(Shown { id: record.id, name, symbol, convention: convention(record), place })
+            Some(Shown {
+                id: record.id,
+                name,
+                symbol,
+                convention: convention(record),
+                place,
+                weld_type: record.settings.weld_type.clone(),
+                suppressed: record.suppressed,
+            })
         })
         .collect();
     let shown = Arc::new(shown);
@@ -104,6 +118,56 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
 pub(crate) fn shown(app: &SolveApp) -> bool {
     use crate::model_annotations::{folder_key, kind_key};
     !app.session.folder_hidden(&folder_key(0)) && !app.session.folder_hidden(&kind_key(0, WELDS))
+}
+
+/// The key `browser.visibility` hides weld `id`'s symbol alone by (W18, W87), inside the Weld
+/// Symbols kind's.
+pub(crate) fn hide_key(id: u64) -> String {
+    format!("{}/{id}", crate::model_annotations::kind_key(0, WELDS))
+}
+
+/// The sign the row writes for a symbol's elementary shape (W87), where one reads plainly as text.
+fn sign(kind: weld::Kind) -> Option<&'static str> {
+    use weld::Kind as K;
+    Some(match kind {
+        K::Fillet => "⊿",
+        K::SquareButt => "‖",
+        K::SingleVButt => "V",
+        K::SingleBevelButt | K::BevelBroadRootButt => "∠",
+        K::VBroadRootButt => "Y",
+        K::SingleUButt => "U",
+        K::SingleJButt => "J",
+        K::Plug => "⊓",
+        K::Spot | K::ResistanceSpot => "○",
+        K::Seam | K::ResistanceSeam => "⊖",
+        K::Stud => "⊗",
+        K::Edge | K::Surfacing | K::BackingRun | K::BackingStrip => return None,
+    })
+}
+
+/// What weld symbol `w`'s row says after its weld's name (W87): each side's size, its shape's sign
+/// and its length (count×length (pitch)) as the symbol writes them, then the tail: "a3 ⊿ 5×10 (30)
+/// 135". A sign the font cannot draw (`draws`) is written as the weld type's name.
+pub(crate) fn caption(w: &Shown, draws: impl Fn(&str) -> bool) -> String {
+    // the texts the symbol places, at a size only their order is read from
+    let style = weld::Style { height_mm: 3.5, width_mm: 0.35 };
+    let Ok(drawing) = w.symbol.draw(w.convention, style, format_number, |text, h| text.chars().count() as f64 * h * 0.6) else {
+        return w.name.clone();
+    };
+    let texts = |role: weld::TextRole| drawing.text.iter().filter(move |t| t.role == role).map(|t| t.text.as_str());
+    let mut parts: Vec<String> = vec![w.name.clone()];
+    for (side, shape) in [(weld::Side::Arrow, &w.symbol.arrow_side), (weld::Side::Other, &w.symbol.other_side)] {
+        let Some(shape) = shape else { continue };
+        let mut words: Vec<String> = texts(weld::TextRole::Size(side)).map(str::to_owned).collect();
+        words.push(match sign(shape.kind).filter(|s| draws(s)) {
+            Some(s) => s.to_owned(),
+            None => crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.weld_type)),
+        });
+        words.extend(texts(weld::TextRole::Length(side)).map(str::to_owned));
+        parts.push(words.join(" "));
+    }
+    parts.extend(texts(weld::TextRole::Tail).map(str::to_owned));
+    parts.join(" ")
 }
 
 /// Where weld `id`'s symbol was drawn last (screen).
@@ -125,6 +189,10 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let style = weld::Style { height_mm: height, width_mm: (height / 10.0).clamp(0.01, height / 4.0) };
     let ink = t.text;
     for w in worked(app).iter() {
+        // a suppressed weld's symbol, and one hidden from its row (W87), is not drawn
+        if w.suppressed || app.session.folder_hidden(&hide_key(w.id)) {
+            continue;
+        }
         let Some(place) = w.place else { continue };
         let Some(arrow) = proj.to_screen(Vec3::from(place.arrow)) else { continue };
         // The elbow where its saved place puts it, else up and to the right of the arrow.

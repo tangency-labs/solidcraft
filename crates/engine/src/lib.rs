@@ -1382,7 +1382,7 @@ pub struct Session {
     /// document and model untouched.
     visibility_revision: u64,
     /// [`Document::browser_stamp`] when the browser's groups and order were last checked.
-    browser_stamp: [u64; 6],
+    browser_stamp: [u64; 7],
     /// The open-session design identity for programs that follow it (`document.revision`).
     pub document_id: String,
     /// The current plugin revision, outside authored data and undo snapshots.
@@ -2412,7 +2412,7 @@ impl Session {
             log: Vec::new(),
             revision: 1,
             visibility_revision: 0,
-            browser_stamp: [0; 6],
+            browser_stamp: [0; 7],
             document_id,
             design_revision: solidcraft_doc::ids::new_design_revision(),
             design_state,

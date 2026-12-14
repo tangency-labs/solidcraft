@@ -51,7 +51,7 @@ struct SceneSourceKey {
     session_uid: u64,
     revision: u64,
     doc_ptr: usize,
-    doc_stamp: [u64; 6],
+    doc_stamp: [u64; 7],
     marker: Option<usize>,
     next_component_color_index: u64,
     appearances: solidcraft_doc::appearance::Appearances,

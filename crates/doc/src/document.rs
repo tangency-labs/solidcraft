@@ -6998,8 +6998,9 @@ pub struct NamedSelection {
     pub generated: bool,
 }
 
-/// A browser group: items of one folder (`bodies`, `sketches` or `construction`) of a
-/// component, by key (body name, or the feature id of a sketch or construction plane).
+/// A browser group: items of one folder (`bodies`, `sketches`, `construction`, `welds` or
+/// `weld_symbols`) of a component, by key (body name, the feature id of a sketch or construction
+/// plane, or a weld's id).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BrowserGroup {
     pub id: u64,
@@ -7057,8 +7058,10 @@ impl BrowserEntry {
 /// How many groups may sit inside one another (a top-level group is level 1).
 pub const MAX_GROUP_NESTING: usize = 8;
 
-/// The folders a browser group or order list can be for. `components` only orders sub-components.
-pub const BROWSER_FOLDERS: [&str; 4] = ["bodies", "sketches", "construction", "components"];
+/// The folders a browser group or order list can be for. `components` only orders sub-components;
+/// `welds` (the Welds folder) and `weld_symbols` (the Annotations folder's weld symbols) hold weld
+/// ids, in component 0 (W41).
+pub const BROWSER_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "components", "welds", "weld_symbols"];
 
 impl BrowserGroup {
     /// The keys of the items directly in this group, in order.

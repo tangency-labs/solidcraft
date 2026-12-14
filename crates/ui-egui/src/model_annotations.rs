@@ -450,14 +450,14 @@ pub(crate) fn browser_rows(
     rows: &mut crate::ui_kit::browser::Rows<'_>,
     component: u64,
     depth: usize,
+    acts: &mut crate::browser::Actions,
 ) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     let planes: Vec<AnnotationPlane> = app.session.doc.annotations.planes.iter().filter(|p| p.component == component).cloned().collect();
     // Each note sits in its component's folder: under the plane it lies on, else in Notes.
     let notes = notes_on(app, component, None);
     // Weld symbols are the root's: welds belong to the design.
-    let welds: Vec<(u64, String)> =
-        if component == 0 { crate::model_weld_symbols::worked(app).iter().map(|w| (w.id, w.name.clone())).collect() } else { Vec::new() };
+    let welds = if component == 0 { crate::model_weld_symbols::worked(app) } else { std::sync::Arc::default() };
     if (planes.is_empty() && notes.is_empty() && welds.is_empty()) || app.tree.search.on() {
         return None;
     }
@@ -562,16 +562,25 @@ pub(crate) fn browser_rows(
         menu = note_rows(app, rows, &plane_notes, depth + 2, plane.hidden || !folder_shown || notes_hidden).or(menu);
     }
     menu = notes_rows(app, rows, component, &notes, depth + 1, folder_shown).or(menu);
-    weld_rows(app, rows, &welds, depth + 1, folder_shown);
-    menu
+    weld_rows(app, rows, &welds, depth + 1, folder_shown, acts).or(menu)
 }
 
 /// The Weld Symbols group after Notes (RFC 0025, §5.2): a row per weld with a symbol; the group's
-/// eye shows or hides them all, as the folder menu's Weld Symbols item does.
-fn weld_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, welds: &[(u64, String)], depth: usize, folder_shown: bool) {
+/// eye shows or hides them all, as the folder menu's Weld Symbols item does. Each row (W87) says
+/// the symbol's sizes, has its own eye, is picked with its weld (Ctrl and Shift clicks pick
+/// several) and asks for the symbol's menu; a suppressed weld's reads faded. The user's groups of
+/// folder `weld_symbols`, or a listing by type and size, sort them (W41, [`crate::browser::weld_tree`]).
+fn weld_rows(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    welds: &[crate::model_weld_symbols::Shown],
+    depth: usize,
+    folder_shown: bool,
+    acts: &mut crate::browser::Actions,
+) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     if welds.is_empty() {
-        return;
+        return None;
     }
     let key = kind_key(0, crate::model_weld_symbols::WELDS);
     let open = is_open(app, &key, true);
@@ -594,17 +603,63 @@ fn weld_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, we
     } else if r.fold || r.clicked {
         toggle(app, &key, true);
     }
+    let folder = |at| (at, crate::context_menu::Target::Folder { component: 0, folder: "weld_symbols".into(), scope: "c0".into() });
+    let mut menu = r.secondary.map(folder);
     if !open {
-        return;
+        return menu;
     }
-    for (id, label) in welds {
-        let row_key = format!("weld_symbol:{id}");
-        node_row(
+    let picked = crate::browser::selected_welds(app);
+    let font = egui::FontId::proportional(Tokens::get().font_body);
+    let ctx = rows.ui().ctx().clone();
+    let ids: Vec<u64> = welds.iter().map(|w| w.id).collect();
+    let faded = !shown || !folder_shown;
+    crate::browser::weld_tree(app, rows, "weld_symbols", &ids, depth + 1, faded, acts, &mut |app, rows, acts, id, place| {
+        let Some(w) = welds.iter().find(|w| w.id == id) else { return };
+        let row_key = symbol_row_key(id);
+        let hide = crate::model_weld_symbols::hide_key(id);
+        let visible = !app.session.folder_hidden(&hide);
+        let label = crate::model_weld_symbols::caption(w, |s| ctx.fonts_mut(|f| f.has_glyphs(&font, s)));
+        let r = crate::browser::weld_item_row(
+            app,
             rows,
-            Spec { key: &row_key, ..Default::default() },
-            Row { depth: depth + 1, icon: "weld", label, name: true, dim: !shown || !folder_shown, ..Default::default() },
+            acts,
+            id,
+            place,
+            &row_key,
+            Row {
+                depth: place.depth,
+                eye: Some(visible),
+                icon: "weld",
+                label: &label,
+                // automation finds it by its weld's name, whatever its sizes say
+                handle: Some(&w.name),
+                name: true,
+                selected: picked.contains(&id),
+                dim: !visible || place.faded || w.suppressed,
+                ..Default::default()
+            },
         );
-    }
+        if r.hovered {
+            crate::browser::hover_weld(app, id);
+        }
+        if r.eye {
+            let _ = app.run("browser.visibility", serde_json::json!({"tree_folders": [hide], "visible": !visible}));
+        } else if r.clicked {
+            crate::browser::pick_weld_row(app, id, r.how.as_ref(), symbol_row_key);
+        }
+        if let Some(at) = r.secondary {
+            if !picked.contains(&id) {
+                crate::browser::select_weld(app, id);
+            }
+            menu = Some((at, crate::context_menu::Target::WeldSymbol { id }));
+        }
+    });
+    menu
+}
+
+/// The Weld Symbols group's row key of weld `id`'s symbol.
+fn symbol_row_key(id: u64) -> String {
+    format!("weld_symbol:{id}")
 }
 
 /// The Notes group after the planes (RFC 0025, §5.2): each note a row with its eye, so a hidden

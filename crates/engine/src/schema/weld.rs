@@ -353,6 +353,61 @@ mod tests {
         assert!(note["values"]["size"].as_f64().is_some_and(|z| (z - 4.5 / 2.0_f64.sqrt()).abs() < 1e-6), "{reply}");
         assert!(note["words"]["source"].as_str().is_some_and(|w| w.contains("ISO 5817")), "{reply}");
     }
+    /// W87: several welds are suppressed and brought back, their symbols deleted and brought back,
+    /// and they are deleted, one undo step each; a suppressed weld's status says so; a list naming
+    /// a weld that does not exist changes nothing.
+    #[test]
+    fn weld_suppress_and_symbol_delete() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        // no picks: a point alone is refused (the weld must say where it goes), none is a weld still to place
+        let mut weld = || s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap()["id"].as_u64().unwrap();
+        let (a, b) = (weld(), weld());
+        let schema = serde_json::to_value(output_schema_for::<WeldSuppressed>()).unwrap();
+        let reply = s.execute("weld.suppress", &json!({"ids":[a,b],"suppressed":true})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        assert!(s.doc.welds.iter().all(|w| w.suppressed));
+        let status = s.execute("weld.status", &json!({"id":a})).unwrap();
+        assert_eq!(status["welds"][0]["status"], "suppressed", "{status}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.welds.iter().all(|w| !w.suppressed), "one undo step");
+        let reply = s.execute("weld.symbol.delete", &json!({"ids":[b]})).unwrap();
+        assert_eq!(reply["deleted"], true, "{reply}");
+        assert!(s.doc.welds.iter().any(|w| w.id == b && w.symbol_deleted) && s.doc.welds.iter().any(|w| w.id == a && !w.symbol_deleted));
+        s.execute("weld.symbol.delete", &json!({"ids":[b],"restore":true})).unwrap();
+        assert!(s.doc.welds.iter().all(|w| !w.symbol_deleted));
+        for bad in [
+            json!({"ids":[a, a + 1000],"suppressed":true}),
+            json!({"ids":[],"suppressed":true}),
+            json!({"ids":[a]}),
+            json!({"ids":[a],"suppressed":true,"spin":1}),
+        ] {
+            assert!(s.execute("weld.suppress", &bad).is_err(), "{bad}");
+        }
+        assert!(s.doc.welds.iter().all(|w| !w.suppressed), "a refused list changes nothing");
+        let reply = s.execute("weld.delete", &json!({"ids":[a,b]})).unwrap();
+        assert_eq!(reply["all"], json!([a, b]), "{reply}");
+        assert!(s.doc.welds.is_empty());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.welds.len(), 2, "both come back in one undo step");
+    }
+    /// W41: the browser's group commands group, move and order welds in the Welds folder and the
+    /// weld symbols; a key that is no weld is refused, and a deleted weld leaves its groups.
+    #[test]
+    fn weld_browser_groups() {
+        use solidcraft_doc::BrowserEntry;
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let mut weld = || s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap()["id"].as_u64().unwrap().to_string();
+        let (a, b) = (weld(), weld());
+        let g = s.execute("browser.group", &json!({"folder":"welds","items":[a],"name":"Frame"})).unwrap()["group"].as_u64().unwrap();
+        s.execute("browser.move", &json!({"folder":"welds","items":[b],"group":g,"before":a})).unwrap();
+        let items = |s: &Session, g: u64| s.doc.browser_group(g).map(|g| g.items.clone()).unwrap_or_default();
+        assert_eq!(items(&s, g), [BrowserEntry::item(&b), BrowserEntry::item(&a)]);
+        let symbols = s.execute("browser.group", &json!({"folder":"weld_symbols","items":[b]})).unwrap()["group"].as_u64().unwrap();
+        assert_eq!(items(&s, g).len(), 2, "a symbol's group is apart from its weld's");
+        assert!(s.execute("browser.group", &json!({"folder":"welds","items":["999999"]})).is_err(), "no such weld");
+        s.execute("weld.delete", &json!({"ids":[b.parse::<u64>().unwrap()]})).unwrap();
+        assert_eq!((items(&s, g), items(&s, symbols)), (vec![BrowserEntry::item(&a)], Vec::new()), "a deleted weld leaves its groups");
+    }
     /// T309: a weld's 3D symbol place is set, partly changed and put back by command, as one undo
     /// step each; hostile places and unknown welds are refused.
     #[test]
@@ -700,12 +755,19 @@ pub struct WeldCreated {
 #[schemars(deny_unknown_fields)]
 pub struct WeldDeleteParams {
     /// Weld identity returned by weld.create.
-    pub id: u64,
+    pub id: Option<u64>,
+    /// Several welds removed in one undo step (the Welds folder's picked rows), with `id` if given.
+    #[serde(default)]
+    pub ids: Vec<u64>,
 }
 /// Identity of the removed graphic.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WeldDeleted {
+    /// The first weld removed.
     pub deleted: u64,
+    /// Every weld removed, when there were several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -771,6 +833,41 @@ pub struct WeldSymbolPlaceParams {
     /// True: back to the default place (the arrow mid-run, the symbol beside it) before applying
     /// `offset` and `along`.
     pub reset: Option<bool>,
+}
+/// Suppress welds or bring them back (W87): a suppressed weld keeps its settings, but no bead is
+/// built or drawn and its symbol is not shown.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldSuppressParams {
+    /// Weld identities returned by weld.create.
+    pub ids: Vec<u64>,
+    /// True: suppress them; false: build and show them again.
+    pub suppressed: bool,
+}
+/// The welds now suppressed or not.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldSuppressed {
+    pub ids: Vec<u64>,
+    pub suppressed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// Delete welds' symbols from the model, or bring them back (W87): the beads stay.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldSymbolDeleteParams {
+    /// Weld identities returned by weld.create.
+    pub ids: Vec<u64>,
+    /// True: the symbols come back instead.
+    pub restore: Option<bool>,
+}
+/// The welds whose symbols are now deleted or back.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldSymbolDeleted {
+    pub ids: Vec<u64>,
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 /// Where the symbol now sits; a field left out is at its default.
 #[derive(Debug, Serialize, JsonSchema)]
