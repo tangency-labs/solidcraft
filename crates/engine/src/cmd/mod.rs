@@ -147,6 +147,7 @@ pub(crate) use face::transform_face_owner;
 pub(crate) use features::EdgeRefForm;
 pub(crate) use features::MAX_LOFT_CONNECTORS;
 pub(crate) use features::PLANE_FORMS;
+pub(crate) use features::active_ancestor_frame;
 pub(crate) use features::and_list;
 pub use features::auto_operation;
 #[cfg(test)]
@@ -162,6 +163,7 @@ pub(crate) use features::copy_sources_of;
 pub(crate) use features::edge_ref_form;
 pub(crate) use features::explicit_plane;
 pub use features::extrude_reach;
+pub(crate) use features::feature_sketch;
 pub use features::feature_to_object_target;
 pub(crate) use features::find_sketch;
 pub use features::head_counterbore;
