@@ -2541,6 +2541,49 @@ mod tests {
         assert_eq!(crate::bead::stretches(&[joint(0.0, 10.0), joint(12.0, 25.0)], 1e-3), (2, 23.0));
     }
 
+    /// A revolve to a plane is unanswered (no axis it can use, so the caller refuses before it
+    /// revolves), its body-sized half-space cut is refused like the plain one, and its end-cap
+    /// test is unanswered false; the build limit is kernel-api's. A query reads its record's
+    /// tolerance, face count and face loops as the solidcore build reads a record, and a body's
+    /// query reads the stub's empty record.
+    #[test]
+    fn revolve_to_plane_refuses_and_queries_read_their_record() {
+        use solidcraft_kernel_api::record::brep;
+        let body = Body::held(std::sync::Arc::new(Held));
+        let o = Vec3::new(0.0, 0.0, 0.0);
+        let plane = Plane::XY;
+        let square = Region2::default();
+        let ask = crate::revolve_plane::sweep_to_plane(&plane, Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), &square, o, Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(ask, crate::revolve_plane::SweepToPlane::Invalid);
+        assert!(crate::half_space_body_sized(&body, &plane, true).is_err());
+        assert!(crate::half_space(&body, &plane, true).is_err());
+        assert!(!crate::has_sweep_end_cap_at(&body, &plane, true));
+        assert_eq!(crate::BUILD_PARAMETER_LIMIT, solidcraft_kernel_api::op_values::BUILD_PARAMETER_LIMIT);
+
+        let face = |loops| brep::Face {
+            surface: brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
+            nurbs: None,
+            domain: [[0.0, 1.0], [0.0, 1.0]],
+            loops,
+        };
+        let record = brep::Brep {
+            version: brep::VERSION,
+            tolerance: 0.25,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: vec![face(Vec::new()), face(vec![brep::Loop::Vertex { vertex: 3 }])],
+            edges: Vec::new(),
+            vertices: Vec::new(),
+        };
+        let query = crate::query::Query::new(&record);
+        assert_eq!(query.tolerance(), 0.25);
+        assert_eq!(query.face_count(), 2);
+        assert_eq!(query.face_loops(1), Some(vec![solidcraft_kernel_api::topology::TopoLoop::Vertex(3)]));
+        assert_eq!(query.face_loops(2), None);
+        let of_body = crate::query::Query::of(&body);
+        assert_eq!((of_body.face_count(), of_body.face_loops(0)), (0, None));
+    }
+
     fn export_mesh_refuses(body: &Body) -> bool {
         body.export_mesh(&MeshSpec::chord(0.01)).is_err() && body.export_mesh_with(&MeshSpec::chord(0.01), PlanarFaces::Compact).is_err()
     }

@@ -16,7 +16,7 @@ use crate::sweep_path::RailFit;
 use crate::{KernelError, Result};
 
 pub(crate) const MAX_SEGS: usize = 20_000;
-pub const BUILD_PARAMETER_LIMIT: f64 = 1e7;
+pub use solidcraft_kernel_api::op_values::BUILD_PARAMETER_LIMIT;
 
 pub(crate) fn build_parameter_in_range(x: f64) -> bool {
     x.is_finite() && x.abs() < BUILD_PARAMETER_LIMIT

@@ -869,6 +869,15 @@ pub fn half_space(_body: &Body, _plane: &Plane, _positive: bool) -> Result<(Opti
     refused("half space")
 }
 
+/// [`half_space`] with a box sized from the body alone, so where the plane's origin sits does not
+/// matter (revolve to a plane cuts with it).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn half_space_body_sized(_body: &Body, _plane: &Plane, _positive: bool) -> Result<(Option<Body>, Body)> {
+    refused("half space")
+}
+
 /// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
 /// construction face roles are cleared before the intersection.
 ///
@@ -1072,6 +1081,44 @@ pub fn face_split_if_on_face(
 #[must_use]
 pub fn has_cap_at(_body: &Body, _plane: &Plane, _height: f64, _span: f64) -> bool {
     unanswered("has_cap_at", false)
+}
+
+/// Whether the swept body's end cap lies on `plane` and faces its `positive` side.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn has_sweep_end_cap_at(_body: &Body, _plane: &Plane, _positive: bool) -> bool {
+    unanswered("has_sweep_end_cap_at", false)
+}
+
+/// The largest length or distance a build takes, kernel-api's in every build.
+pub use solidcraft_kernel_api::op_values::BUILD_PARAMETER_LIMIT;
+
+/// Revolve to a plane: how far a profile revolves before the plane stops it, under the solidcore
+/// build's names.
+pub mod revolve_plane {
+    pub use solidcraft_kernel_api::op_values::{Extremum, Fallback, SweepToPlane};
+    use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
+
+    use super::unanswered;
+
+    /// Where the outer loop of `region` on `sketch`, revolved about the axis through
+    /// `axis_origin` along `axis_dir`, first meets the plane through `target_origin` with unit
+    /// normal `target_normal`.
+    ///
+    /// Unanswered in the stub build (`super::unanswered`): [`SweepToPlane::Invalid`], which a
+    /// caller refuses before it revolves anything.
+    #[must_use]
+    pub fn sweep_to_plane(
+        _sketch: &Plane,
+        _axis_origin: Vec2,
+        _axis_dir: Vec2,
+        _region: &Region2,
+        _target_origin: Vec3,
+        _target_normal: Vec3,
+    ) -> SweepToPlane {
+        unanswered("revolve_plane::sweep_to_plane", SweepToPlane::Invalid)
+    }
 }
 
 /// `tool`, a prism run along `travel`, cut at the surface of face `face` of `sheet` where it

@@ -1613,3 +1613,56 @@ pub enum ToNextEnd<B> {
     /// No solid body lies in the prism's way.
     NoBody,
 }
+
+/// The largest length or distance a build takes (mm, exclusive): a revolve-to-plane tool or a
+/// half-space box past it is refused, and the refusal names it in the design's unit.
+pub const BUILD_PARAMETER_LIMIT: f64 = 1e7;
+
+/// A revolve to the extremum of signed distance from the target plane
+/// (`revolve_plane::sweep_to_plane`), and which side of the plane the profile starts on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Extremum {
+    /// Radians, in `(0, 2π)`.
+    pub radians: f64,
+    /// The profile starts on the positive side of the plane.
+    pub start_positive: bool,
+}
+
+/// What a revolve to a plane builds when neither half-turn through the axis lands its end cap on
+/// the plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fallback {
+    /// Sweep to this extremum and trim.
+    Extremum(Extremum),
+    /// The plane is nearer the profile than a revolve can build.
+    TooClose,
+    /// The profile already lies in the plane.
+    ProfileInPlane,
+    /// The orbit never meets the plane.
+    OutOfReach,
+}
+
+/// How to revolve one outer loop onto a target plane (`revolve_plane::sweep_to_plane`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SweepToPlane {
+    /// The plane contains the axis. `attempts` are `(radians, end cap faces the positive
+    /// normal)`. `fallback` is used when neither end cap lands on the plane.
+    ThroughAxis {
+        /// The two candidate sweeps.
+        attempts: [(f64, bool); 2],
+        /// Used when neither attempt's end cap is on the plane.
+        fallback: Fallback,
+    },
+    /// Sweep to this extremum of signed distance.
+    Extremum(Extremum),
+    /// Every point of the profile is on the axis.
+    OnAxis,
+    /// The profile already lies in the plane.
+    ProfileInPlane,
+    /// The plane is nearer the profile than a revolve can build.
+    TooClose,
+    /// The orbit never meets the plane.
+    OutOfReach,
+    /// The axis direction is zero or not finite.
+    Invalid,
+}
