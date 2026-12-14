@@ -26,14 +26,16 @@
 //!   edge's stored tolerance is its own (the larger of the old edge's and the refit's), not the
 //!   one it is proved to.
 //!
-//! The rows are set held first. Then the faces an inner edge links take one knot vector along it
-//! (the first held row's where one has one; another held row whose knots that changes must still
-//! pass the seam check against the boundary its neighbour shares, or the edit is refused), and
-//! each vertex that seams and inner edges share takes one agreed corner point (a held row's
+//! The rows are set held first. Then the faces an inner edge links take one knot vector along it:
+//! the first held row's own where one has one, untouched. A face being refitted takes it; another
+//! held row must already be on it bit for bit, or the edit is refused
+//! ([`EditRefusal::SpansDiffer`]): a held boundary is never moved, not even its knots by an ulp.
+//! Each vertex that seams and inner edges share takes one agreed corner point (a held row's
 //! corner where one has one: two held corners there at different points are refused,
 //! [`EditRefusal::CornerHeld`]). Only then is each seam's and inner edge's second row made its
 //! first, so rows copied in any order meet at their corners: the shared rows stay one curve, and
-//! each held row keeps its points and stays tied to its neighbour.
+//! every held boundary keeps its points and knots bit for bit, so a held edge's reported movement
+//! of 0 is exact.
 //!
 //! Every face is certified after its rows are set, and the result is spliced into the record by
 //! the move edits' [`splice`]: the faces, edges and vertices stay where they are in the record, so
@@ -55,7 +57,6 @@ use solidcore::nurbs::srf_deviation::certified_distance_in;
 use solidcore::nurbs::srf_rebuild::{
     held_row, knots_match, knots_onto, refit, refit_budget, refit_certificate, HeldRow,
 };
-use solidcore::nurbs::srf_seam::{seam_twins, Seam};
 use solidcore::topology::edgeuse::p3::trim_deviation_bound;
 use solidcore::SolidError;
 use solidcore_record::brep::{Brep, Curve2, Loop, MAX_SPLINE_DEGREE};
@@ -421,7 +422,7 @@ pub fn edit_faces(
         }
         shared.push((e, (f, sf), (g, sg), rf != rg));
     }
-    share_knots(body, &mut picked, &held, &shared)?;
+    share_knots(&mut picked, &held, &shared)?;
     agree_corners(&mut picked, &held, &seams, &shared)?;
     for &(e, f, s1, s2) in &seams {
         let across = matches!(
@@ -858,17 +859,16 @@ fn groups<K: Ord + Copy>(links: &Links<K>) -> Vec<Group<K>> {
 /// Every inner edge's two rows (`shared`: the edge, its two faces' sides, and whether the rows
 /// run opposite ways) put on one knot vector, up to the affine map between the two faces'
 /// domains ([`knots_onto`]). The faces' directions an inner edge links are one group
-/// ([`groups`]), whose knots are its first held member's ([`HeldRow::knots`]) where one has a
-/// held row along it, or else its least member's; every other member takes them, held or not.
-/// A held boundary whose knots that changes must still be the boundary its neighbour shares by
-/// the seam check the body's tied points use ([`seam_twins`]: the knots matched to the kernel's
-/// zero for parameters, each point tied within the larger of the body's and its edges'
-/// tolerance), or the edit is refused ([`EditRefusal::SpansDiffer`], naming the edge that reached
-/// that member). A group whose links run a direction both ways round takes knots that read the
-/// same reversed, or is refused the same way. Degrees and counts are already one along each
-/// link.
+/// ([`groups`]), whose knots are its first held member's own ([`HeldRow::knots`], untouched)
+/// where one has a held row along it, or else its least member's. Every member not held takes
+/// them (it is being refitted, so its knots may move). A held boundary is kept bit for bit, so
+/// another held member keeps its knots only where they are the group's carried onto its domain
+/// exactly; otherwise the edit is refused ([`EditRefusal::SpansDiffer`], naming the face whose
+/// knots the group has and that member's face): two held boundaries even an ulp apart there
+/// disagree, as their neighbours do. A group whose links run a direction both ways round takes
+/// knots that read the same reversed, or is refused the same way. Degrees and counts are already
+/// one along each link.
 fn share_knots(
-    body: &Brep,
     picked: &mut BTreeMap<usize, Picked>,
     held: &[(usize, Boundary, HeldRow)],
     shared: &[Shared],
@@ -881,8 +881,7 @@ fn share_knots(
     }
     let held_along = |(f, d): (usize, usize)| {
         held.iter()
-            .filter(move |(hf, hs, _)| *hf == f && direction(*hs) == d)
-            .map(|(_, side, _)| *side)
+            .any(|(hf, hs, _)| *hf == f && direction(*hs) == d)
     };
     let knots_of = |picked: &BTreeMap<usize, Picked>, (f, d): (usize, usize)| {
         picked
@@ -894,7 +893,7 @@ fn share_knots(
         let Some(&(lead, lead_way, _)) = group
             .members
             .iter()
-            .find(|m| held_along(m.0).next().is_some())
+            .find(|m| held_along(m.0))
             .or_else(|| group.members.first())
         else {
             continue;
@@ -914,33 +913,21 @@ fn share_knots(
             }
             let onto = knots_of(picked, member)?;
             let carried = knots_onto(&knots, &onto, way != lead_way).map_err(status)?;
-            let p = picked.get_mut(&member.0).ok_or(Error::Argument)?;
-            let was = p.fit.clone();
-            set_knots(&mut p.fit, side_along(member.1), &carried).map_err(status)?;
-            // each held boundary along it still the one its neighbour shares
-            for side in held_along(member) {
-                let tol = side_tolerance(body, p, side);
-                let seam = seam_twins(&p.fit, side, &was, side, tol).map_err(status)?;
-                if !matches!(seam, Seam::Tied(_)) {
+            if held_along(member) {
+                // a held boundary keeps its knots: they must be the group's already
+                if carried != onto {
                     return Err(EditRefusal::SpansDiffer {
                         edge: via.unwrap_or_default(),
                         faces: [lead.0, member.0],
                     });
                 }
+                continue;
             }
+            let p = picked.get_mut(&member.0).ok_or(Error::Argument)?;
+            set_knots(&mut p.fit, side_along(member.1), &carried).map_err(status)?;
         }
     }
     Ok(())
-}
-
-/// The tolerance a seam along side `side` of picked face `p` is tied to: the larger of the
-/// body's and that side's edges' own, as the body's tied points take it.
-fn side_tolerance(body: &Brep, p: &Picked, side: Boundary) -> f64 {
-    p.uses
-        .iter()
-        .filter(|u| u.1 == side)
-        .filter_map(|u| body.edges.get(u.0))
-        .fold(body.tolerance, |t, e| t.max(e.tolerance))
 }
 
 /// Every corner of a picked face's net that a seam or an inner edge shares with another
