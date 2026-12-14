@@ -1333,6 +1333,8 @@ solid.fillet .setbacks[]<SetbackParam>.vertex Point3
 solid.fillet .start Point3
 solid.finger_joint .clearance LengthExpr
 solid.finger_joint .edge_offset LengthExpr
+solid.loft .sections[].face Point3
+solid.loft .sections[].profiles<Profiles>[].point Point2
 solid.mirror .plane<PlaneOrFace>.face Point3
 solid.mirror .plane<PlaneOrFace><Plane>.origin PointExpr3
 solid.mirror .plane<PlaneOrFace><Plane>.origin<PointExpr3>.x LengthExpr
