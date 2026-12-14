@@ -917,6 +917,14 @@ impl HeldBody for Loopback {
         }))
     }
 
+    fn face_surface_points(&self, face: u64, points: &[[f64; 3]]) -> Option<Result<Vec<Option<[f64; 3]>>, BackendError>> {
+        // solidcore's nearest points on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        Some(self.body.face_surface_points(face, points).map_err(BackendError::from))
+    }
+
     fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
         let point = usize::try_from(vertex).ok().and_then(|v| self.body.vertex_point(v));
         Some(point.map(|p| [p.x, p.y, p.z]).ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))

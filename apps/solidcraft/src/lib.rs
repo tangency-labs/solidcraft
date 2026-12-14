@@ -1346,6 +1346,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             Box::pin(async move { folder.answer(kind, future.await) })
         })),
         graphics_adapters: Vec::new(),
+        graphics_adapter_at_start: None,
         graphics_backend: None,
         graphics_backend_override: std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty()),
         graphics_restart: graphics_restart_program(
@@ -2840,6 +2841,11 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samp
             (info.name.clone(), format!("{} ({:?}, {:?})", info.name, info.device_type, info.backend))
         })
         .collect();
+    // The card saved when the window's adapter was chosen: read at the first setup and kept for
+    // a new device after a lost one.
+    if app.services.graphics_adapter_at_start.is_none() {
+        app.services.graphics_adapter_at_start = Some(app.preferences.graphics_adapter.clone());
+    }
     let info = rs.adapter.get_info();
     app.services.graphics_backend = match info.backend {
         eframe::wgpu::Backend::Vulkan => Some("vulkan"),
