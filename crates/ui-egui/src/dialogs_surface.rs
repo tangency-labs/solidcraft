@@ -42,19 +42,27 @@ crate::dialog_descriptor::dialog_descriptors! {
             operation: usize = 0 => op_index(operation),
         } => json!({"thickness": thickness, "symmetric": symmetric, "operation": OPS.get(*operation).copied().unwrap_or("new")});
         // `to_object`: the edges go up to the plane, face or body in the To Object input, not a
-        // distance. An extension back to the surface's own bounds shows as Distance.
-        // `mode`: how the surface goes on past its edges, as the Continuity row shows it: 0
-        // natural (the default, not sent), 1 tangent (G1), 2 curvature (G2); a law extension (3)
-        // is kept as stored, with its angle.
+        // distance; `each_other`: the end edges of two faces at a corner are extended at each
+        // other (Each Other, #31078), no distance either. An extension back to the surface's own
+        // bounds shows as Distance (its `up_to` kept as stored).
+        // `mode`: how the surface goes on past its edges: 0 natural (the default, not sent), 1
+        // tangent (G1), 2 curvature (G2), as the Continuity row shows them, or 3 a law extension
+        // (Type: Law), which leaves the edges at `angle` to the surface (#22415). The angle is
+        // sent with a law extension only: the command refuses it with any other mode.
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
-            FeatureKind::SurfaceExtend { distance, up_to, mode, .. }) {
+            FeatureKind::SurfaceExtend { distance, up_to, mode, angle, .. }) {
             distance: String = "10 mm".into() => distance.to_string(),
             to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_))),
+            each_other: bool = false => matches!(up_to, Some(ExtendTo::EachOther)),
             mode: usize = 0 => extend_mode_index(*mode),
+            angle: String = EXTEND_ANGLE.into() => angle.as_ref().map_or_else(|| EXTEND_ANGLE.to_string(), ToString::to_string),
         } => {
-            let mut p = if *to_object { json!({}) } else { json!({"distance": distance}) };
-            if let Some(word) = EXTEND_MODES.get(*mode).filter(|_| (1..EXTEND_LAW).contains(mode)) {
+            let mut p = if *to_object || *each_other { json!({}) } else { json!({"distance": distance}) };
+            if let Some(word) = EXTEND_MODES.get(*mode).filter(|_| *mode > 0) {
                 p["mode"] = json!(word);
+            }
+            if *mode == EXTEND_LAW {
+                p["angle"] = json!(angle);
             }
             p
         };
@@ -138,6 +146,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 axis: Option<Value>,
             },
             Sweep(crate::dialogs_sweep::SweepOpts),
+            /// A curve at a distance along a face, into the sketch being edited (#22414).
+            OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts),
             /// The solid's proposed wall pairs, the limit and the options (#11439).
             Midsurface(crate::dialogs_midsurface::MidOpts),
             /// `rail_fit`: how the guide rails reshape the sections (an index into the sweep dialog's
@@ -207,6 +217,7 @@ impl Surf {
             Surf::Extrude { .. } => "SURFACE EXTRUDE",
             Surf::Revolve { .. } => "SURFACE REVOLVE",
             Surf::Sweep(_) => "SURFACE SWEEP",
+            Surf::OffsetCurve(_) => "OFFSET CURVE",
             Surf::Midsurface(_) => "MIDSURFACE",
             Surf::Loft { .. } => "SURFACE LOFT",
             Surf::Blend { .. } => "BLEND SURFACE",
@@ -227,8 +238,8 @@ impl Surf {
     pub fn primary(&mut self) -> Option<(&'static str, ValueKind, &mut String)> {
         Some(match self {
             Surf::Thicken { thickness, .. } => ("Thickness", ValueKind::Length, thickness),
-            // Extending to an object has no distance to drag.
-            Surf::Extend { to_object: true, .. } => return None,
+            // Extending to an object, or two faces at each other, has no distance to drag.
+            Surf::Extend { to_object: true, .. } | Surf::Extend { each_other: true, .. } => return None,
             Surf::Extrude { to_object: true, to_offset, .. } => ("To Offset", ValueKind::Length, to_offset),
             // To Next has no length to type or drag: the bodies in the way end the walls.
             Surf::Extrude { to_next: true, .. } => return None,
@@ -236,6 +247,7 @@ impl Surf {
                 ("Distance", ValueKind::Length, distance)
             }
             Surf::Revolve { angle, .. } => ("Angle", ValueKind::Angle, angle),
+            Surf::OffsetCurve(o) => ("Distance", ValueKind::Length, &mut o.distance),
             _ => return None,
         })
     }
@@ -444,13 +456,35 @@ const BOUNDARY_OPS: [&str; 2] = ["New Body", "Join"];
 /// Which holes Untrim takes away: every one, the picked ones, or none (the outer boundary only).
 const UNTRIM_HOLES: [&str; 3] = ["All", "Picked", "None"];
 
-/// How far Extend goes: a distance, or up to a picked plane, face or body.
-const EXTENTS: [&str; 2] = ["Distance", "To Object"];
+/// How far Extend goes: a distance, up to a picked plane, face or body, or two faces' end edges
+/// at each other.
+const EXTENTS: [&str; 3] = ["ui.distance", "ui.to_object", "ui.extend_each_other"];
+
+/// Whether Extend's kept `up_to` (in the window's `extra`) is a plane, face or body the window
+/// couldn't pick, which To Object keeps: not a null (one already dropped), nor `bounds`, which
+/// goes with Distance as stored, nor `each_other`, which Each Other shows.
+pub(crate) fn extend_kept_target(v: &Value) -> bool {
+    !v.is_null() && v != "bounds" && v != "each_other"
+}
+
+/// Whether Extend's Distance drops the kept `up_to` (in the window's `extra`): a plane, face or
+/// body the window couldn't pick ([`extend_kept_target`]), or a stored Each Other, so the edit
+/// clears it from the feature; `bounds` goes with Distance as stored.
+pub(crate) fn extend_dropped_by_distance(v: &Value) -> bool {
+    extend_kept_target(v) || v == "each_other"
+}
 
 /// Extend's `mode` words by the dialog's index: natural, then tangent (G1) and curvature (G2), the
-/// Continuity row's levels, then law, which the dialog keeps but does not offer.
+/// Continuity row's levels, then law, which the Type row's Law chooses.
 const EXTEND_MODES: [&str; 4] = ["natural", "tangent", "curvature", "law"];
-const EXTEND_LAW: usize = 3;
+pub(crate) const EXTEND_LAW: usize = 3;
+
+/// Extend's Type row: the surface goes on (as the Continuity row says), or a strip leaves the
+/// edges at an angle (law, #22415).
+const EXTEND_TYPES: [&str; 2] = ["ui.extend_continue", "ui.extend_law"];
+
+/// A law extension's angle when none is given: tangent to the surface, the command's default.
+const EXTEND_ANGLE: &str = "0 deg";
 
 /// The levels an extension offers beside Natural, as the active kernel builds them
 /// (`Construction::Extend`): Tangent (G1) and Curvature (G2) in solidcore. `saved` stays shown.
@@ -521,6 +555,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         Surf::Boundary { .. } => {
             vec![SelInput::new("Curves", CURVES | EDGES, true).chains(), SelInput::new("Cross curves", CURVES | EDGES, true).chains()]
         }
+        Surf::OffsetCurve(_) => crate::dialogs_offset_curve::inputs(),
         Surf::Midsurface(_) => crate::dialogs_midsurface::inputs(),
         Surf::Patch { .. } => {
             vec![
@@ -570,6 +605,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
         "surface.loft" => Surf::Loft { rail_fit: 0, continuity: [Continuity::G0; 2] },
+        "surface.offset_curve" => {
+            Surf::OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts::new(crate::dialogs::length_default(&app.session, "5")))
+        }
         "surface.midsurface" => Surf::Midsurface(crate::dialogs_midsurface::MidOpts::default()),
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false, curves: Vec::new() },
@@ -659,17 +697,28 @@ pub(crate) fn rows(
                 [Field::choice("th_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[crate::dialogs::targets::TARGETS])],
             );
         }
-        Surf::Extend { distance, to_object, mode } => {
-            let mut extent = usize::from(*to_object);
+        Surf::Extend { distance, to_object, each_other, mode, angle } => {
+            let mut extent = if *each_other { 2 } else { usize::from(*to_object) };
             render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO])]);
             *to_object = extent == 1;
+            *each_other = extent == 2;
             drafts.pick(inputs, active, EXTEND_TO, EXTEND_TARGETS, *to_object);
-            if !*to_object {
+            // Each Other has no distance: the two faces go as far as they need to meet.
+            if extent == 0 {
                 enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
             }
-            // The shared continuity picker, with Natural (the surface itself) first. A law
-            // extension has no row and stays as it was.
-            if *mode != EXTEND_LAW {
+            // Type: the surface goes on, as the Continuity row says, or a law strip leaves the edges
+            // at the Angle. Each shows its own row.
+            let mut kind = usize::from(*mode == EXTEND_LAW);
+            render(host, [Field::choice("sx_type", "Type", &mut kind, &EXTEND_TYPES).with_help(tr!("ui.extend_type_tip"))]);
+            if kind == 1 {
+                *mode = EXTEND_LAW;
+                enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
+            } else {
+                if *mode == EXTEND_LAW {
+                    *mode = 0;
+                }
+                // The shared continuity picker, with Natural (the surface itself) first.
                 let mut level = (*mode > 0).then_some(*mode);
                 // Natural's own hover line first, then a line per level.
                 let levels = extend_levels(level);
@@ -813,6 +862,7 @@ pub(crate) fn rows(
             );
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
+        Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
         Surf::Loft { rail_fit, continuity } => {
             crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
             loft_continuity_rows(host, "sl", continuity);
@@ -1397,7 +1447,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             need(0, "the surfaces to thicken")?;
             ("surface.thicken", json!({"bodies": items(inputs, 0).body_names()}))
         }
-        Surf::Extend { to_object, .. } => {
+        Surf::Extend { to_object, each_other, .. } => {
             need(0, "the edges to extend")?;
             let body =
                 items(inputs, 0).iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None }).unwrap_or_default();
@@ -1405,17 +1455,21 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             let mut p = json!({"body": body, "edges": edges});
             let picked = inputs.iter().find(|i| i.label == EXTEND_TO).and_then(|i| i.items.first());
             // A plane or face kept from the feature (one the dialog can't pick); a stored "bounds"
-            // goes with Distance, and a null is one Distance dropped.
-            let kept = extra.get("up_to").is_some_and(|v| !v.is_null() && v != "bounds");
-            match (*to_object, picked) {
-                (true, Some(Sel::Plane { name, feature })) => p["up_to"] = json!(Sel::pick_key(name, *feature)),
-                (true, Some(Sel::Face { body, point, .. })) => p["up_to"] = json!({"body": body, "point": pt(*point)}),
-                (true, Some(Sel::Body { name })) => p["up_to"] = json!({"body": name}),
-                (true, None) if kept => {}
-                (true, _) => return Err("select the plane, face or body to extend up to first".into()),
-                // A distance replaces the kept target.
-                (false, _) if kept => p["up_to"] = Value::Null,
-                (false, _) => {}
+            // goes with Distance, and a null is one Distance dropped. Distance drops a kept target
+            // or a stored Each Other.
+            let kept = extra.get("up_to").is_some_and(extend_kept_target);
+            let dropped = extra.get("up_to").is_some_and(extend_dropped_by_distance);
+            // Each Other sends its word, whatever was stored.
+            match (*each_other, *to_object, picked) {
+                (true, ..) => p["up_to"] = json!("each_other"),
+                (_, true, Some(Sel::Plane { name, feature })) => p["up_to"] = json!(Sel::pick_key(name, *feature)),
+                (_, true, Some(Sel::Face { body, point, .. })) => p["up_to"] = json!({"body": body, "point": pt(*point)}),
+                (_, true, Some(Sel::Body { name })) => p["up_to"] = json!({"body": name}),
+                (_, true, None) if kept => {}
+                (_, true, _) => return Err("select the plane, face or body to extend up to first".into()),
+                // A distance replaces the kept target, or the stored Each Other.
+                (_, false, _) if dropped => p["up_to"] = Value::Null,
+                (_, false, _) => {}
             }
             ("surface.extend", p)
         }
@@ -1509,6 +1563,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.untrim", p)
         }
+        Surf::OffsetCurve(o) => crate::dialogs_offset_curve::command(app, o, inputs)?,
         Surf::Midsurface(o) => crate::dialogs_midsurface::command(o, inputs)?,
         Surf::SplitFace => {
             need(0, "the faces to split")?;
@@ -1561,6 +1616,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
     let edge = |p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel(s, p.0);
     // Stored values the dialog shows no box for, sent back unchanged on OK.
     let mut kept = Map::new();
+    // A stored point is in the feature's component; the command takes it where it is shown.
+    let shown = |p: &solidcraft_engine::doc::Position| pt(solidcraft_engine::doc::apply_point(frame, p.0));
     let (k, fill): (Surf, Vec<Vec<Sel>>) = match kind {
         FeatureKind::SurfaceMidsurface { .. } => {
             // The thinnest wall has no box: the options keep it, for Find Pairs and for OK.
@@ -1636,7 +1693,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             let kept_align = if aligned.len() == 2 { &None } else { align };
             for (key, points) in [("align", kept_align), ("seam", seam)] {
                 if let Some([p, q]) = points {
-                    extra.insert(key.into(), json!([pt(p.0), pt(q.0)]));
+                    extra.insert(key.into(), json!([shown(p), shown(q)]));
                 }
             }
             let mut ins = inputs(&k);
@@ -1798,11 +1855,15 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 }
             }
             if lost {
-                extra.insert("continuity".into(), serde_json::to_value(continuity).unwrap_or(Value::Null));
+                let mut moved = continuity.clone();
+                for e in &mut moved.edges {
+                    e.edge.0 = solidcraft_engine::doc::apply_point(frame, e.edge.0);
+                }
+                extra.insert("continuity".into(), serde_json::to_value(moved).unwrap_or(Value::Null));
                 own.clear();
             }
             if through.len() != points.len() {
-                extra.insert("points".into(), json!(points.iter().map(|p| pt(p.0)).collect::<Vec<_>>()));
+                extra.insert("points".into(), json!(points.iter().map(&shown).collect::<Vec<_>>()));
             }
             let k = Surf::Patch { continuity: continuity.all, edges: own };
             let mut ins = inputs(&k);
@@ -1837,8 +1898,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 inp.items = items;
             }
             let mut extra = Map::new();
+            // Stored in the feature's component, as a kept point is; the command takes it as shown.
             if let Some(d) = direction {
-                extra.insert("direction".into(), pt(d.0));
+                extra.insert("direction".into(), pt(solidcraft_engine::doc::apply_vector(frame, d.0)));
             }
             return Some((Kind::Surface(k), ins, extra));
         }
@@ -1884,7 +1946,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             let mut extra = Map::new();
             if let solidcraft_engine::doc::MorphProjection::Direction { dir } = projection {
                 extra.insert("projection".into(), json!("direction"));
-                extra.insert("direction".into(), json!(dir));
+                extra.insert("direction".into(), pt(solidcraft_engine::doc::apply_vector(frame, dir.0)));
             }
             return Some((Kind::Surface(k), ins, extra));
         }
@@ -1912,17 +1974,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceExtend { edges, mode, angle, up_to, neighbours, .. } => {
-            // The dialog edits the edges, the distance or the plane, face or body they go up to, and
-            // the continuity; the rest (a law extension with its angle too) is kept as it was.
-            // Natural, tangent and curvature are the Continuity row's; a law extension is kept.
+        FeatureKind::SurfaceExtend { edges, up_to, neighbours, .. } => {
+            // The dialog edits the edges, the distance or the plane, face or body they go up to, the
+            // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
-            if *mode == solidcraft_engine::doc::ExtendMode::Law {
-                extra.insert("mode".into(), json!(mode));
-            }
-            if let Some(a) = angle {
-                extra.insert("angle".into(), json!(a));
-            }
             if !*neighbours {
                 extra.insert("neighbours".into(), json!(false));
             }
@@ -1938,9 +1993,14 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 Some(ExtendTo::Bounds) => {
                     extra.insert("up_to".into(), json!("bounds"));
                 }
+                // Two faces at each other show as Each Other; kept here too, so that choosing
+                // Distance drops it from the feature.
+                Some(ExtendTo::EachOther) => {
+                    extra.insert("up_to".into(), json!("each_other"));
+                }
                 _ if to_pick.is_some() => {}
                 Some(ExtendTo::Face(t)) => {
-                    extra.insert("up_to".into(), json!({"body": t.body, "point": pt(t.point.0)}));
+                    extra.insert("up_to".into(), json!({"body": t.body, "point": shown(&t.point)}));
                 }
                 Some(ExtendTo::Plane(PlaneRef::Origin { name })) => {
                     extra.insert("up_to".into(), json!(name));

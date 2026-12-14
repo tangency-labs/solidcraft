@@ -122,6 +122,7 @@
 //! - **Iteration.** No recursion; `JoinTwoFilletVertsByCurves` removes a side edge use
 //!   per step, so it runs at most once per side edge use.
 
+use super::p1::SplitHints;
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_custom_solver::OffsetSurface;
 use crate::blend::fillet_executive::p3::ErrorInfo;
@@ -169,7 +170,7 @@ use crate::topology::topology_traverser::{collect_faces, Entity, FaceTraversalMa
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId};
 
 use super::p1::{
-    classify_face_point, interpolate_endpts_and_tangents, is_order_correct, set_rail_curve,
+    classify_face_point_in, interpolate_endpts_and_tangents, is_order_correct, set_rail_curve,
     FilStatus, FilletBrep, FilletCornerId, FilletCornerType, FilletEdgeType, FilletErrorType,
     FilletGeomId, FilletGeomType, FilletSolverId, FilletVertexType,
 };
@@ -1837,7 +1838,7 @@ impl FilletBrep {
     }
 
     /// Whether every point of rail `e`'s curve lies farther from `new_box` (a proved box
-    /// holding the split-off face) than the zone tolerance [`classify_face_point`] allows,
+    /// holding the split-off face) than the zone tolerance [`classify_face_point`](super::p1::classify_face_point) allows,
     /// so that none of its points can be classified as on `new_face`. `false` when the
     /// curve has no proved box, and then the point is classified as upstream.
     fn rail_is_apart_from(
@@ -1900,7 +1901,15 @@ impl FilletBrep {
         target: &mut Brep,
         corners: &[FilletCorner],
     ) -> Result<bool> {
-        self.should_swap_faces_apart_from(k, e, orig_face, new_face, target, corners, None)
+        self.should_swap_faces_apart_from(
+            k,
+            e,
+            orig_face,
+            new_face,
+            target,
+            corners,
+            SplitHints::default(),
+        )
     }
 
     /// [`Self::should_swap_faces`] with a proved box holding `new_face` (grown by its
@@ -1915,9 +1924,9 @@ impl FilletBrep {
         new_face: FaceId,
         target: &mut Brep,
         corners: &[FilletCorner],
-        new_face_box: Option<&Extent3d>,
+        split: SplitHints<'_>,
     ) -> Result<bool> {
-        if let Some(new_box) = new_face_box {
+        if let Some(new_box) = split.new_face_box {
             if self.rail_is_apart_from(k, e, target, orig_face, new_box)? {
                 return Ok(false);
             }
@@ -1970,7 +1979,8 @@ impl FilletBrep {
                 return Ok(false);
             }
 
-            let which_face = classify_face_point(k, target, test_pt, orig_face, new_face)?;
+            let which_face =
+                classify_face_point_in(k, target, test_pt, orig_face, new_face, split.domains)?;
 
             if which_face == 1 {
                 return Ok(false);

@@ -115,7 +115,12 @@ notch beside the line lost a solid to the outside (refused by the leak check of 
 it already shares with A borders. In a difference, where the region found for an unmated face of B
 is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,
 and the face's region is looked for again among the shared ones
-(`find_brep_region_of_other_face_with_void`). A union and an intersection leave that failure to
+(`find_brep_region_of_other_face_with_void`, checking clear-angle mated edges at the edge before
+stepping off near-tangent ones). When the region found is shared by every mated edge but lies on
+the wrong void/solid side of the operation, `recheck_wrong_void_region` (`merge/p1.rs`) checks
+clear-angle mated edges and, if all mated edges are near-tangent, an unmated edge midpoint or an
+internal point of the face before switching to a shared region on the kept side — leaving genuine
+void-space partition faces in void. A union and an intersection leave that failure to
 the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all` not
 proved apart unite with that lookup from the start (`boolean_union_constrained`). The lookup only
 prefers such a region: with none, the face keeps the region read at one edge. The one-by-one
@@ -687,6 +692,22 @@ along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 ap
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
 
+Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
+points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
+`intersect/curve_class/p3.rs`) is a curve of its own even when it is shorter than the intersector's
+tolerance, when it lies inside both objects. An end piece of that kind that is not kept (outside an
+object) is cut off at the end of an open curve instead of moving the curve's end to its far side. A
+boundary one object finds two points from the other's interval end, inside that interval, with its
+own piece between them inside it, stays a boundary of its own instead of being snapped onto that
+end, when the interval's middle has the end's class (`homogenize_boundaries`, `p6.rs`). When a face
+splits, a definition within the splitting edge's tolerance is on neither child's interior; it
+follows the new child when each of its ends has an imprinted vertex there and one of them only there
+(`final_vertices_child`, `proto_topology/p2.rs`). A plane on the flat top of a faceted body whose
+corner vertex lies 1.4e-5 below it crosses the two thin wall triangles at that corner in pieces 7e-7
+long: each piece's ends are 7e-7 apart with tolerances of 5e-7, two points. Dropped as shorter than
+the 1e-6 tolerance, they left the cut's loop open (`solidcore-ops` `split/tests.rs`,
+`a_faceted_body_cut_on_its_flat_top_splits`).
+
 For a chart vertex on a smooth closed material edge, overlapping crossing regions can
 reach the old rim even when the new intersection lies on a different face. During lookup
 and coalescence the Boolean checks the fixed vertex and its whole material rim against
@@ -994,7 +1015,19 @@ What the port does today:
   line the walls touch along (solidcore's `make_cylinder`; SolidCraft's seam lies 0.6131 rad
   off it) still fails in the intersection before the strips are classified for most of the
   band (status 1001, or a body the check fails), as it did before #24065; and the strips of
-  cones, and of one cylinder inside another, are not merged.
+  cones, and of one cylinder inside another, are not merged, except the bands all round of a
+  ball centred on a cone's or a cylinder's axis.
+  Such a ball (#29896, `band_witness`) whose radius R is a hair δ more than its centre's
+  distance from the wall crosses the wall in two circles about the axis, and the two bands
+  between them took no class in the same way; up to 2.5e-5 past touching the cut and the union
+  were not a closed solid, or the merge put a face in the wrong sector. Where a face of each
+  operand has just the same two whole circles and at most a seam for edges, each is all of its
+  surface between them, and in a plane through the axis the one is a chord c and the other the
+  arc over it, at most the sagitta R − √(R² − c²/4) = δ apart. The circles must be the same and
+  on both surfaces to half of δ (two rims a hair apart are not). Within twice the intersection
+  tolerance each band takes the class of the point a hundred intersection tolerances off its
+  middle, away from the other band. There is no lower bound: the circles are imprinted below the
+  contact tolerance too.
   Two more sites read the same contact where a surface intersection meets such a lens. The
   surface intersection of a curved face with a wall standing on the other face's flat (a
   ball cut flat, or a half torus, under a boss a hair past its rim) finds the lens where it
@@ -1178,7 +1211,11 @@ an edge is still on S, so a trimmed face keeps its definition.
 
 **What keeps it.** A face split by an imprinted edge gets a copy of its surface from
 `Surface::copy_and_add_analytics` (`topology/brep/p9.rs`, `make_edge_in_face_with_vu_with_curve_identity`), and a face
-copied from B into A does too (`merge/p2.rs`, `make_faceuse`). That copy carries the definition
+copied from B into A does too (`merge/p2.rs`, `make_faceuse`). For a B-spline without a procedural
+definition, a vertex surrounded by that face's seams (`vertex::inside_face`) marks a pole. Its
+trim ends can have different parameters at one point. If an analytic fit opens a singular side
+into a ring, or a sphere's analytic generator fails the surface check, the copy keeps the
+original B-spline. The surface copy carries the definition
 (`surface/surface/p2.rs`, `carry_definition`): a `ProceduralBlend` is copied whole, and a
 `KeptDefinition` (an exact round, a corner, a draft) rides on the copy. A sweep's definition is kept
 only on a B-spline piece, since it is read point for point on its net. The test
