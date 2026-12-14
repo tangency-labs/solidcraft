@@ -1927,6 +1927,7 @@ fn map_aux<O: Copy, P>(
 /// The settings and state bits of a [`SurfaceCache`] that are plain values: those a build
 /// of its tree can read, and those it can write.
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // upstream's SmBoolean members
 struct BaseTreeScalars {
     uv_domain: Extent2d,
     opts: SurfaceCacheOptions,
@@ -2012,9 +2013,17 @@ struct BaseTreeParts {
     scalars: BaseTreeScalars,
 }
 
-/// One key's entry of a [`BaseTreeMemo`]: `None` once a build under the key was seen,
-/// the parts once a second one was.
-type BaseTreeEntry = (BaseTreeKey, Option<std::sync::Arc<BaseTreeParts>>);
+/// What a [`BaseTreeMemo`] keeps under a key.
+#[derive(Debug, Clone)]
+enum BaseTreeKept {
+    /// A build under the key was seen.
+    Noted,
+    /// What the second build under the key made.
+    Parts(std::sync::Arc<BaseTreeParts>),
+}
+
+/// One key's entry of a [`BaseTreeMemo`].
+type BaseTreeEntry = (BaseTreeKey, BaseTreeKept);
 
 /// Not upstream (#26359): the decomposition a trimmed cache of a surface starts from (the
 /// tree `SmSurfaceCache::BuildTree` builds for a derived cache, before any face boundary
@@ -2055,25 +2064,24 @@ impl BaseTreeMemo {
         Self(shared)
     }
 
-    /// What is kept under `key`: `None` when no build under it was seen, `Some(None)`
-    /// when one was, the parts when they are kept.
-    fn get(&self, key: &BaseTreeKey) -> Option<Option<std::sync::Arc<BaseTreeParts>>> {
+    /// What is kept under `key`: `None` when no build under it was seen.
+    fn get(&self, key: &BaseTreeKey) -> Option<BaseTreeKept> {
         let slot = self.0.get()?;
         let kept = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         kept.as_ref()
             .filter(|(k, _)| k == key)
-            .map(|(_, parts)| parts.clone())
+            .map(|(_, kept)| kept.clone())
     }
 
-    /// Keeps `parts` (or the note of a build) under `key`, in place of what was kept.
-    fn put(&self, key: BaseTreeKey, parts: Option<std::sync::Arc<BaseTreeParts>>) {
+    /// Keeps `kept` under `key`, in place of what was kept.
+    fn put(&self, key: &BaseTreeKey, kept: BaseTreeKept) {
         let slot = self.0.get_or_init(std::sync::Arc::default);
-        let mut kept = slot
+        let mut slot_kept = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *kept = Some((key, parts));
+        *slot_kept = Some((*key, kept));
     }
 }
 
@@ -2440,7 +2448,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         let kept = key
             .as_ref()
             .and_then(|(key, _)| self.surface.base_tree_memo().get(key));
-        if let (Some((_, handle)), Some(Some(parts))) = (&key, &kept) {
+        if let (Some((_, handle)), Some(BaseTreeKept::Parts(parts))) = (&key, &kept) {
             return self.restore_base_tree(parts, *handle);
         }
         k.work_counters.add_derived_cache_tree_build();
@@ -2452,7 +2460,9 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             } else {
                 None
             };
-            self.surface.base_tree_memo().put(key, parts);
+            self.surface
+                .base_tree_memo()
+                .put(&key, parts.map_or(BaseTreeKept::Noted, BaseTreeKept::Parts));
         }
         Ok(())
     }
