@@ -152,6 +152,7 @@ fn a_callout_on_a_view_of_the_model_reads_the_record() {
         at: [10.0, 10.0],
         content: solidcraft_geom::cell::Content(vec![solidcraft_geom::cell::Part::Text("old".into())]),
         cap_mm: None,
+        wrap_mm: None,
         align: None,
         branches: Vec::new(),
         hardware: Some(solidcraft_doc::drawing::hardware_callout::HardwareRef { feature: first, copy: 0 }),
@@ -457,4 +458,113 @@ fn bench_holes_per_frame() {
         println!("| {name}, {frames} frames, {} holes: flats worked out | {worked_before} | {worked_after} | {speedup} |", after[0].len());
         println!("| {name}, {frames} frames: time (indicative) | {time_before:?} | {time_after:?} | |");
     }
+}
+
+/// `count` flanged plates side by side, each its own sheet metal body (100 x 60 mm, 2 mm thick, a 20 mm
+/// flange on each long edge), the first `nuts` of them with an M5 flush nut in the middle, and a drawing
+/// with a front view of them all, open: the session and the view.
+fn plates(count: u32, nuts: u32) -> (Session, u64) {
+    let mut s = Session::default();
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    for i in 0..count {
+        let x = 150.0 * f64::from(i);
+        let sketch = format!("Base {i}");
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 100.0, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": sketch, "body_name": format!("Plate {i}")}));
+        run(&mut s, "sheet.flange", json!({"edges": [[x + 50.0, 0, 2]], "height": 20}));
+        run(&mut s, "sheet.flange", json!({"edges": [[x + 50.0, 60, 2]], "height": 20}));
+        if i < nuts {
+            run(&mut s, "sheet.hardware", json!({"kind": "flush_nut", "thread": "M5", "position": [x + 50.0, 30, 2]}));
+        }
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let p = json!({"sheet": sheet, "view": "front", "scale": "1:50", "position_mm": [150, 150]});
+    let front = ids::decode(run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap();
+    (s, front)
+}
+
+/// What a view's edit panel works out on every frame for its hardware callout buttons (`holes`), on a front
+/// view of 30 flanged plates, three with a flush nut: the first call, then the time per call over the next
+/// ones, and a digest of the list (the same before and after).
+#[test]
+#[ignore = "measure: cargo test -p solidcraft-engine --lib -- cmd::drawing_hardware_callout::tests::measure_drawunfold --ignored --nocapture"]
+fn measure_drawunfold_holes_per_frame() {
+    let (s, front) = plates(30, 3);
+    assert_eq!(s.model.state().surface_sheets.len(), 30);
+    let d = s.drawing("test").unwrap();
+    let clock = std::time::Instant::now();
+    let first = holes(&s, d, front);
+    let first_us = clock.elapsed().as_micros();
+    let calls: u32 = 60;
+    let clock = std::time::Instant::now();
+    for _ in 0..calls {
+        assert_eq!(holes(&s, d, front), first);
+    }
+    let per_call_us = clock.elapsed().as_micros() / u128::from(calls);
+    assert_eq!(first, holes_before(&s, d, front));
+    let digest = first.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, (f, c, t)| {
+        format!("{f}/{c}/{t};").bytes().fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+    });
+    println!("DRAWUNFOLD sheets=30 holes={} calls={calls} first_us={first_us} per_call_us={per_call_us} digest={digest:016x}", first.len());
+}
+
+/// A view's edit panel asks for its view's holes on every frame: the list is worked out once for a design and
+/// its model, then reused, and worked out again, the same as the old way, after a change to the model, to the
+/// drawing or to the design's rigor, and for another view. A drawing the design doesn't hold is never reused.
+#[test]
+fn the_holes_list_is_kept_until_the_design_changes() {
+    let (mut s, [first, second], flat) = nuts();
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let p = json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [100, 100]});
+    let front = ids::decode(run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap();
+    let read = crate::tests::hardware_holes_read::take;
+    let listed = |s: &Session, view: u64| {
+        let d = s.drawing("test").unwrap();
+        let now = holes(s, d, view);
+        assert_eq!(now, holes_before(s, d, view), "view {view}");
+        now
+    };
+    read();
+    let frames: Vec<_> = (0..10).map(|_| listed(&s, front)).collect();
+    assert_eq!(read(), 1, "worked out on the first frame only");
+    assert!(frames.iter().all(|f| *f == frames[0]));
+    assert_eq!(frames[0], [(first, 0, "2× FLUSH NUT M5".to_string()), (second, 0, "2× FLUSH NUT M5".to_string())]);
+
+    assert_eq!(listed(&s, flat).len(), 2);
+    assert_eq!(read(), 1, "another view is worked out");
+    listed(&s, flat);
+    assert_eq!(read(), 0, "and kept");
+
+    // The model changes: the first nut is an M4 now.
+    let p = json!({"feature": first, "command": "sheet.hardware", "params": {"kind": "flush_nut", "thread": "M4", "position": [20, 30, 2]}});
+    in_the_model(&mut s, "timeline.redefine", p);
+    for _ in 0..3 {
+        assert_eq!(listed(&s, front), [(first, 0, "FLUSH NUT M4".to_string()), (second, 0, "FLUSH NUT M5".to_string())]);
+    }
+    assert_eq!(read(), 1, "the model changed");
+
+    // The drawing changes (a note is added), then the design's rigor.
+    run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [10, 10], "content": "Note"}));
+    listed(&s, front);
+    listed(&s, front);
+    assert_eq!(read(), 1, "the drawing changed");
+    s.doc_mut().certify_geometry = true;
+    listed(&s, front);
+    listed(&s, front);
+    assert_eq!(read(), 1, "the rigor changed");
+
+    // The second nut is deleted.
+    in_the_model(&mut s, "timeline.delete", json!({"feature": second}));
+    assert_eq!(listed(&s, front), [(first, 0, "FLUSH NUT M4".to_string())]);
+    assert_eq!(read(), 1, "the model changed");
+
+    // A copy of the drawing, not the one the design holds, is worked out on each call.
+    let copy = (**s.drawing("test").unwrap()).clone();
+    assert_eq!(holes(&s, &copy, front), listed(&s, front));
+    assert_eq!(holes(&s, &copy, front), listed(&s, front));
+    assert_eq!(read(), 2, "the copy twice, the design's drawing kept");
 }

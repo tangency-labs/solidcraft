@@ -1151,6 +1151,46 @@ fn secondary_alignment_single_inversion_keeps_component_flip_and_clear_saved_ref
     assert!(p["a_alignment"]["face"].is_string());
 }
 
+/// Edit Feature of a Cell Grid with an anchor, in a moved or turned component, sends the anchor
+/// it was saved with: OK on an unchanged form took the typed point (`10 mm`) for a new pick and
+/// mapped it into the component a second time, so the cells moved and the volume changed.
+#[test]
+fn edit_cell_grid_anchor_in_a_moved_component_keeps_its_place() {
+    for (placing, matrix) in
+        [("moved", json!({"translate": [40, 15, 5]})), ("turned", json!({"matrix": [[0, -1, 0, 10], [1, 0, 0, 20], [0, 0, 1, 3]]}))]
+    {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "PB"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Field"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [55, 35]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let id = h
+            .app
+            .run("solid.cell_grid", json!({"sketch": "Field", "shape": "hexagon", "size": 6, "web": 1.5, "anchor": [10, 12, 0], "through_all": true}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let part = occ(&h.app, "Part");
+        let mut mv = matrix.clone();
+        mv["occurrence"] = json!(part);
+        h.app.run("occurrence.move", mv).unwrap();
+        h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+        let shown = |app: &SolveApp| {
+            let state = app.session.world_state().unwrap();
+            let volumes: Vec<_> =
+                state.bodies.iter().map(|b| format!("{}: {:.3}", b.name, solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume)).collect();
+            (serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap().get("anchor").cloned(), volumes)
+        };
+        let before = shown(&h.app);
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap();
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{placing}: {e}"));
+        assert_eq!(shown(&h.app), before, "{placing}: after an unchanged OK");
+    }
+}
+
 fn occ(app: &SolveApp, name: &str) -> u64 {
     let c = app.session.doc.find_component(name).unwrap();
     app.session.doc.occurrence_of(c).unwrap().id
@@ -2243,6 +2283,33 @@ fn new_component_moves_a_body_from_the_picked_nested_placement() {
     assert!(error.contains("no body `Missing`"), "{error}");
     assert_eq!(app.session.doc.to_json(), before);
     assert_eq!((app.session.undo.len(), app.session.redo.len()), (undo, redo));
+}
+
+/// The design's own row picked in the Browser picks no body for New Component: the new
+/// component is made empty, and a body in another component stays there (#31308). A picked
+/// component's own row still starts the window with its bodies.
+#[test]
+fn new_component_with_the_design_row_selected_takes_no_body() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("component.create", json!({"name": "PlaceHolder", "activate": true})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Body1"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let holder = occ(&app, "PlaceHolder");
+    // A click on the design's row picks component 0, as the Browser does.
+    app.tree.picked_components = vec![0];
+    app.start("component.create");
+    let mut d = app.dialog.take().unwrap();
+    assert!(d.inputs[0].items.is_empty(), "the window starts with no body: {:?}", d.inputs[0].items);
+    let Kind::Assembly(Asm::NewComponent { name, .. }) = &mut d.kind else { panic!("expected New Component") };
+    *name = "Frame".into();
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(occurrence_of_body(&app.session, "Body1"), Some(holder), "Body1 stays in PlaceHolder");
+    assert!(app.session.doc.find_component("Frame").is_some());
+
+    app.tree.picked_components = vec![app.session.doc.find_component("PlaceHolder").unwrap()];
+    app.start("component.create");
+    let d = app.dialog.take().unwrap();
+    assert_eq!(d.inputs[0].items, [Sel::Body { name: "Body1".into() }], "PlaceHolder's row offers its body");
 }
 
 /// A move the engine refuses leaves no empty component and no undo step behind, and the window
@@ -3708,6 +3775,165 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
         let feature = h.app.session.execute("timeline.inspect", &json!({"feature": id})).unwrap();
         assert!(feature["error"].is_null(), "{command}: {feature}");
         assert_eq!(feature["definition"]["body"], "Inner", "{command}: the feature stays on its body");
+    }
+}
+
+/// Edit Feature of a circular pattern about an edge, in a moved or turned component, finds the
+/// edge again where it is shown: the saved axis was looked up at a point already in the world and
+/// placed a second time, so OK on an unchanged form picked another edge and turned the copies
+/// about it, where the pattern had put them before.
+#[test]
+fn edit_circular_pattern_about_an_edge_in_a_moved_component_keeps_its_axis() {
+    for (placing, matrix) in
+        [("moved", json!({"translate": [40, 15, 5]})), ("turned", json!({"matrix": [[0, -1, 0, 10], [1, 0, 0, 20], [0, 0, 1, 3]]}))]
+    {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "PB"})).unwrap();
+        h.app
+            .run("solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B2", "operation": "new"}))
+            .unwrap();
+        let id = h.app.run("solid.pattern.circular", json!({"bodies": ["B2"], "axis": {"edge": [60, 0, 10]}, "count": 3})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let part = occ(&h.app, "Part");
+        let mut mv = matrix.clone();
+        mv["occurrence"] = json!(part);
+        h.app.run("occurrence.move", mv).unwrap();
+        h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+        let shown = |app: &SolveApp| {
+            let state = app.session.world_state().unwrap();
+            let bounds: Vec<_> = state.bodies.iter().map(|b| format!("{}: {:?}", b.name, b.mesh().bounds())).collect();
+            bounds
+        };
+        let before = shown(&h.app);
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap();
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{placing}: {e}"));
+        assert_eq!(shown(&h.app), before, "{placing}: after an unchanged OK");
+    }
+}
+
+/// Edit Feature of a turn about a picked edge, in a moved or turned component, keeps the edge it
+/// follows: OK on an unchanged form turned the body about the component's origin instead.
+#[test]
+fn edit_move_about_an_edge_in_a_moved_component_keeps_the_edge() {
+    for (placing, matrix) in
+        [("moved", json!({"translate": [40, 15, 5]})), ("turned", json!({"matrix": [[0, -1, 0, 10], [1, 0, 0, 20], [0, 0, 1, 3]]}))]
+    {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "PB"})).unwrap();
+        h.app
+            .run("solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B2", "operation": "new"}))
+            .unwrap();
+        let id =
+            h.app.run("solid.move", json!({"bodies": ["B2"], "about": {"edge": [110, 0, 0], "body": "B2"}, "axis": [0, 0, 1], "angle": 25})).unwrap()
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let part = occ(&h.app, "Part");
+        let mut mv = matrix.clone();
+        mv["occurrence"] = json!(part);
+        h.app.run("occurrence.move", mv).unwrap();
+        h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+        let shown = |app: &SolveApp| {
+            let state = app.session.world_state().unwrap();
+            let bounds: Vec<_> = state.bodies.iter().map(|b| format!("{}: {:?}", b.name, b.mesh().bounds())).collect();
+            let kind = serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap();
+            (kind["rotate_about"].clone(), bounds)
+        };
+        let before = shown(&h.app);
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap();
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{placing}: {e}"));
+        assert_eq!(shown(&h.app), before, "{placing}: after an unchanged OK");
+    }
+}
+
+/// Edit Feature of a Cone, or of a Scale about a fixed point, in a moved component sends the
+/// placement it was saved with, as a Cylinder's does: OK on an unchanged form left a cone and the
+/// scaled body where the component's move had put them a second time.
+#[test]
+fn edit_cone_and_scale_in_a_moved_component_keep_their_saved_placement() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "PB"})).unwrap();
+    let cone = h
+        .app
+        .run(
+            "solid.cone",
+            json!({"base": [100, 10, 0], "axis": [0, 1, 1], "radius": 5, "top_radius": 2, "height": 10, "operation": "new", "body_name": "Cn"}),
+        )
+        .unwrap();
+    let scale = h.app.run("solid.scale", json!({"bodies": ["PB"], "factor": 1.5, "origin": [5, 5, 5]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let part = occ(&h.app, "Part");
+    h.app.run("occurrence.move", json!({"occurrence": part, "translate": [40, 15, 5]})).unwrap();
+    h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+    let placement = |app: &SolveApp, id: u64| {
+        let f = app.session.doc.feature(id).unwrap();
+        let state = app.session.world_state().unwrap();
+        let bounds: Vec<_> = state.bodies.iter().map(|b| format!("{}: {:?}", b.name, b.mesh().bounds())).collect();
+        (serde_json::to_value(&f.kind).unwrap(), bounds)
+    };
+    let mut problems = vec![];
+    for (command, id) in [("solid.cone", cone["feature"].as_u64().unwrap()), ("solid.scale", scale["feature"].as_u64().unwrap())] {
+        let before = placement(&h.app, id);
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("{command}: no form"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{command}: {e}"));
+        let after = placement(&h.app, id);
+        for key in ["base", "axis", "origin"] {
+            if before.0.get(key) != after.0.get(key) {
+                problems.push(format!("{command}: {key} {:?} became {:?}", before.0.get(key), after.0.get(key)));
+            }
+        }
+        if before.1 != after.1 {
+            problems.push(format!("{command}: the bodies {:?} became {:?}", before.1, after.1));
+        }
+    }
+    assert!(problems.is_empty(), "an unchanged OK changed the placement: {problems:#?}");
+}
+
+/// Edit Feature of a Fold or a Jog given by two points, on a sheet in a moved or turned component,
+/// sends the two points it was saved with: OK on an unchanged form mapped them a second time, off
+/// the sheet, and was refused ("the fold line must lie on a flat face of the sheet").
+#[test]
+fn edit_fold_and_jog_by_points_in_a_moved_component_keep_their_line() {
+    for (placing, matrix) in
+        [("moved", json!({"translate": [40, 15, 5]})), ("turned", json!({"matrix": [[0, -1, 0, 10], [1, 0, 0, 20], [0, 0, 1, 3]]}))]
+    {
+        for (command, params) in [
+            ("sheet.fold", json!({"points": [[50, 0, 0], [50, 60, 0]], "angle": 45})),
+            ("sheet.jog", json!({"points": [[50, 0, 0], [50, 60, 0]], "offset": 20})),
+        ] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+            h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+            let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let part = occ(&h.app, "Part");
+            let mut mv = matrix.clone();
+            mv["occurrence"] = json!(part);
+            h.app.run("occurrence.move", mv).unwrap();
+            h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+            let shown = |app: &SolveApp| {
+                let state = app.session.world_state().unwrap();
+                let bounds: Vec<_> = state.bodies.iter().map(|b| format!("{:?}", b.mesh().bounds())).collect();
+                (serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap().get("a").cloned(), bounds)
+            };
+            let before = shown(&h.app);
+            h.app.edit_feature(id);
+            let d = h.app.dialog.take().unwrap();
+            crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{command}, {placing}: {e}"));
+            assert_eq!(shown(&h.app), before, "{command}, {placing}: after an unchanged OK");
+        }
     }
 }
 
@@ -5789,6 +6015,56 @@ fn interference_results_copy_as_csv() {
     assert!(interference_csv(&json!({"overlaps": [], "near": [], "unchecked": []})).is_none());
 }
 
+/// Edit Feature of a circular pattern about a straight edge keeps the reference to that edge: OK
+/// on an unchanged form sent the edge as a fixed line, so the pattern no longer followed the edge
+/// when it moved.
+#[test]
+fn edit_circular_pattern_about_a_straight_edge_keeps_its_edge_reference() {
+    // The edge picked at its middle and away from it.
+    for height in [10, 5] {
+        for (placing, matrix) in [
+            ("unplaced", None),
+            ("moved", Some(json!({"translate": [40, 15, 5]}))),
+            ("turned", Some(json!({"matrix": [[0, -1, 0, 10], [1, 0, 0, 20], [0, 0, 1, 3]]}))),
+        ] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+            for (corner, name) in [([0, 0, 0], "PB"), ([100, 0, 0], "B2")] {
+                h.app
+                    .run("solid.box", json!({"corner": corner, "length": 60, "width": 40, "height": 20, "body_name": name, "operation": "new"}))
+                    .unwrap();
+            }
+            let id =
+                h.app.run("solid.pattern.circular", json!({"bodies": ["B2"], "axis": {"edge": [60, 0, height]}, "count": 3})).unwrap()["feature"]
+                    .as_u64()
+                    .unwrap();
+            if let Some(mut mv) = matrix {
+                h.app.run("component.activate", json!({"component": "root"})).unwrap();
+                mv["occurrence"] = json!(occ(&h.app, "Part"));
+                h.app.run("occurrence.move", mv).unwrap();
+                h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+            }
+            let saved = |app: &SolveApp| {
+                let axis_ref = match &app.session.doc.feature(id).unwrap().kind {
+                    solidcraft_engine::doc::FeatureKind::Pattern {
+                        pattern: solidcraft_engine::doc::PatternKind::Circular { axis_ref, .. }, ..
+                    } => axis_ref.clone(),
+                    other => panic!("{other:?}"),
+                };
+                let state = app.session.world_state().unwrap();
+                let bounds: Vec<_> = state.bodies.iter().map(|b| format!("{}: {:?}", b.name, b.mesh().bounds())).collect();
+                (axis_ref, bounds)
+            };
+            let before = saved(&h.app);
+            assert!(before.0.is_some(), "{placing}, height {height}: made with a reference to the edge");
+            h.app.edit_feature(id);
+            let d = h.app.dialog.take().unwrap_or_else(|| panic!("{placing}, height {height}: no dialog"));
+            crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{placing}, height {height}: {e}"));
+            assert_eq!(saved(&h.app), before, "{placing}, height {height}: the pattern still follows the edge");
+        }
+    }
+}
+
 /// #26225: the window's own button, after a check that found an overlap.
 #[test]
 fn interference_window_copies_its_results() {
@@ -5803,6 +6079,82 @@ fn interference_window_copies_its_results() {
     h.step(&json!({"widget": "Copy as CSV"})).unwrap();
     h.settle();
     assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Interference results copied as CSV"));
+}
+
+/// Edit Feature of a pattern or a mirror of bodies made before its part was placed: OK on an
+/// unchanged form pinned the feature to the first placement the shown body name resolves to, so
+/// the part's other placements lost their copies.
+#[test]
+fn edit_pattern_and_mirror_of_bodies_keep_copying_every_placement() {
+    for twice in [true, false] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        for (corner, name) in [([0, 0, 0], "PB"), ([100, 0, 0], "B2")] {
+            h.app
+                .run("solid.box", json!({"corner": corner, "length": 20, "width": 20, "height": 20, "body_name": name, "operation": "new"}))
+                .unwrap();
+        }
+        let line = json!({"bodies": ["B2"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 30});
+        let pattern = h.app.run("solid.pattern.rectangular", line.clone()).unwrap()["feature"].as_u64().unwrap();
+        let mirror = h.app.run("solid.mirror", json!({"bodies": ["PB"], "plane": {"origin": [70, 0, 0], "normal": [1, 0, 0]}})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occ(&h.app, "Part"), "translate": [40, 15, 5]})).unwrap();
+        if twice {
+            h.app.run("component.mirror", json!({"components": ["Part"], "plane": "YZ", "symmetry": "X"})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+        let shown = |app: &SolveApp, id: u64| {
+            let state = app.session.world_state().unwrap();
+            let mut bodies: Vec<String> = state.bodies.iter().map(|b| format!("{}: {:?}", b.name, b.mesh().bounds())).collect();
+            bodies.sort();
+            (serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap(), bodies)
+        };
+        for (what, id) in [("pattern", pattern), ("mirror", mirror)] {
+            let before = shown(&h.app, id);
+            h.app.edit_feature(id);
+            let d = h.app.dialog.take().unwrap_or_else(|| panic!("{what}: no dialog"));
+            crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(shown(&h.app, id), before, "{what}, placed twice: {twice}: after an unchanged OK");
+        }
+        // A new count with the same bodies still copies at every placement.
+        let copies = |app: &SolveApp| app.session.world_state().unwrap().bodies.iter().filter(|b| b.name.starts_with("B2")).count();
+        let before = copies(&h.app);
+        let mut longer = line.clone();
+        longer["count1"] = json!(4);
+        h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": longer})).unwrap();
+        assert_eq!(copies(&h.app), before + if twice { 2 } else { 1 }, "placed twice: {twice}: one more copy at each placement");
+        // A copy skipped by that edit is left out at every placement, and stays out after another OK.
+        let places = |app: &SolveApp| {
+            let state = app.session.world_state().unwrap();
+            let mut places: Vec<String> = state.bodies.iter().map(|b| format!("{:?}", b.mesh().bounds())).collect();
+            places.sort();
+            places
+        };
+        h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": line})).unwrap();
+        let mut kept = places(&h.app);
+        // The copies one step along, 30 mm past the bodies at y 15.
+        kept.retain(|at| !at.starts_with("Aabb3 { min: Vec3 { x: 140.0, y: 45.0,") && !at.starts_with("Aabb3 { min: Vec3 { x: -80.0, y: 45.0,"));
+        assert_eq!(places(&h.app).len() - kept.len(), if twice { 2 } else { 1 }, "placed twice: {twice}: the copies to skip");
+        let mut skipping = line.clone();
+        skipping["skip_members"] = json!([[2, 0, 0]]);
+        h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": skipping})).unwrap();
+        assert_eq!(places(&h.app), kept, "placed twice: {twice}: the skipped copy is gone at each placement");
+        let before = shown(&h.app, pattern);
+        h.app.edit_feature(pattern);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("no dialog after a skip"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+        assert_eq!(shown(&h.app, pattern), before, "placed twice: {twice}: an unchanged OK after a skip");
+        if twice {
+            // The body picked at the other placement is a choice of that placement, and is kept.
+            let mut other = line.clone();
+            other["bodies"] = json!(["B2 (Part:2)"]);
+            h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": other})).unwrap();
+            let kind = shown(&h.app, pattern).0.to_string();
+            assert!(kind.contains("\"placements\":[["), "{kind}");
+        }
+    }
 }
 
 /// The Motion Trace dialog's preview, a frame of its rows at a time.

@@ -356,6 +356,10 @@ pub(crate) fn reveal_in_history(app: &mut SolveApp, id: u64) {
 #[path = "browser_model_tests.rs"]
 mod model_tests;
 
+#[cfg(test)]
+#[path = "browser_change_perf_tests.rs"]
+mod change_perf_tests;
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
@@ -364,6 +368,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{BrowserEntry, Document, FeatureKind};
 
+use crate::browser_search::Placed;
 use crate::context_menu::{Target, isolate_bodies_item};
 use crate::ui_kit::Item;
 use solidcraft_theme::Tokens;
@@ -644,11 +649,15 @@ pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
         world.bodies.iter().map(|b| b.name.clone()).collect()
     } else {
         let mut names = Vec::new();
-        let path = app.session.doc.first_path(id);
-        if !path.is_empty()
-            && let Ok(more) = app.session.occurrence_bodies(&path, true)
-        {
-            names.extend(more);
+        // Every placement of the component (#30679): a component shown in several places hides
+        // and shows through all of them, the way its Delete reaches all, not just the first.
+        let paths = app.session.doc.component_placement_paths(id).unwrap_or_else(|| vec![app.session.doc.first_path(id)]);
+        for path in &paths {
+            if !path.is_empty()
+                && let Ok(more) = app.session.occurrence_bodies(path, true)
+            {
+                names.extend(more);
+            }
         }
         names.extend(crate::context_menu::component_bodies(app, id));
         names
@@ -740,15 +749,16 @@ fn offer_bodies(app: &mut SolveApp, names: &[String], take: Take) -> bool {
     true
 }
 
-/// The bodies in a group (none for sketch and plane groups). In a placement (`scope` `o:<ids>`)
-/// they are the bodies that placement shows, under their placed names.
-pub fn group_bodies(app: &SolveApp, id: u64, scope: &str) -> Vec<String> {
+/// The bodies in a group (none for sketch and plane groups). In a placement (`placed`) they are
+/// the bodies that placement shows, under their placed names; `state` is the one `placed` was
+/// indexed from.
+fn group_bodies(app: &SolveApp, state: &solidcraft_engine::doc::ModelState, id: u64, placed: Placed<'_>) -> Vec<String> {
     if find_group(app, id).is_none_or(|g| g.folder != "bodies") {
         return Vec::new();
     }
     // Only bodies the placed world holds: none when it cannot be placed, or the placement is gone.
     let world = crate::open_meshing::session_world(&app.session);
-    let mut bodies = crate::browser_search::group_world_bodies(&app.session, id, &scope_path(scope));
+    let mut bodies = crate::browser_search::group_world_bodies_placed(&app.session, state, id, placed);
     bodies.retain(|b| world.body(b).is_some());
     bodies
 }
@@ -756,12 +766,16 @@ pub fn group_bodies(app: &SolveApp, id: u64, scope: &str) -> Vec<String> {
 /// Whether a group, the groups inside it and every item in them all show. If they do, Alt-click
 /// on the group's eye and the group's menu hide them all. If not, they show them all (#26012).
 pub(crate) fn group_contents_shown(app: &SolveApp, id: u64, scope: &str) -> bool {
-    let doc = &app.session.doc;
     let path = scope_path(scope);
     let state = app.session.model.state();
     // In a placement, one index names every body (`WorldNames`), not a scan of the design each.
-    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(doc, &state));
-    let placed = names.as_ref().map(|names| (names, path.as_slice()));
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
+    group_contents_shown_placed(app, id, scope, names.as_ref().map(|names| (names, path.as_slice())))
+}
+
+/// [`group_contents_shown`] with the placement's names already indexed (`placed`).
+fn group_contents_shown_placed(app: &SolveApp, id: u64, scope: &str, placed: Placed<'_>) -> bool {
+    let doc = &app.session.doc;
     doc.browser_groups
         .iter()
         .filter(|g| doc.group_within(g.id, id))
@@ -771,12 +785,7 @@ pub(crate) fn group_contents_shown(app: &SolveApp, id: u64, scope: &str) -> bool
 /// Whether a group's item shows itself (its own eye), by the key the group lists it under. In a
 /// placement (`placed`: the design's names and the placement's path) a body is the one that
 /// placement shows, under its placed name.
-fn group_item_shown(
-    app: &SolveApp,
-    g: &solidcraft_engine::doc::BrowserGroup,
-    key: &str,
-    placed: Option<(&solidcraft_engine::doc::WorldNames<'_>, &[u64])>,
-) -> bool {
+fn group_item_shown(app: &SolveApp, g: &solidcraft_engine::doc::BrowserGroup, key: &str, placed: Placed<'_>) -> bool {
     let v = &app.session.visibility;
     match (g.folder.as_str(), placed) {
         ("bodies", Some((names, path))) => !v.hidden_bodies.contains(&names.name(key, g.component, path)),
@@ -790,6 +799,42 @@ fn group_item_shown(
 pub fn toggle_group_contents(app: &mut SolveApp, id: u64, scope: &str) {
     let show = !group_contents_shown(app, id, scope);
     let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/g{id}")], "contents": true, "visible": show }));
+}
+
+/// Whether a component's Bodies folder, its groups and every body it lists all show. If they do,
+/// Alt-click on the folder's eye and the folder's menu hide them all. If not, they show them all
+/// (#29120).
+pub(crate) fn bodies_folder_shown(app: &SolveApp, component: u64, scope: &str) -> bool {
+    let doc = &app.session.doc;
+    if app.session.folder_hidden(&format!("{scope}/bodies"))
+        || doc
+            .browser_groups
+            .iter()
+            .filter(|g| g.component == component && g.folder == "bodies")
+            .any(|g| app.session.folder_hidden(&format!("{scope}/g{}", g.id)))
+    {
+        return false;
+    }
+    if app.session.visibility.hidden_bodies.is_empty() {
+        return true;
+    }
+    let path = scope_path(scope);
+    let state = app.session.model.state();
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(doc, &state));
+    let hidden: std::collections::HashSet<&str> = app.session.visibility.hidden_bodies.iter().map(String::as_str).collect();
+    model_body_indices(app, component).into_iter().filter_map(|i| state.bodies.get(i)).filter(|b| !app.session.body_removed_later(&b.name)).all(|b| {
+        match &names {
+            Some(names) => !hidden.contains(names.name(&b.name, component, &path).as_str()),
+            None => !hidden.contains(b.name.as_str()),
+        }
+    })
+}
+
+/// Show every body in a Bodies folder, or hide them all when all of them show, as one undo step
+/// (#29120).
+pub fn toggle_bodies_folder(app: &mut SolveApp, component: u64, scope: &str) {
+    let show = !bodies_folder_shown(app, component, scope);
+    let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/bodies")], "contents": true, "visible": show }));
 }
 
 /// Whether a component's Sketches folder, its groups and every sketch it lists all show. If they
@@ -865,15 +910,20 @@ pub fn group_items(app: &SolveApp, id: u64, scope: &str) -> Vec<Item> {
         // The group itself: its items keep their own state.
         Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/g{id}") })),
     ]);
+    // One index of the design's names serves both the label and Isolate below.
+    let path = scope_path(scope);
+    let state = app.session.model.state();
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
+    let placed = names.as_ref().map(|names| (names, path.as_slice()));
     // Everything in the group at once; Alt-click on the group's eye does the same (#26012).
-    let label = if group_contents_shown(app, id, scope) { tr!("browser.group_contents_hide") } else { tr!("browser.group_contents_show") };
+    let label =
+        if group_contents_shown_placed(app, id, scope, placed) { tr!("browser.group_contents_hide") } else { tr!("browser.group_contents_show") };
     let mut contents = Item::action("ui.groupContentsVisible", label, "eye").with(json!({ "group": id, "scope": scope }));
     contents.tip = Some(tr!("browser.group_contents_tip").into());
     v.push(contents);
     if g.folder == "bodies" {
-        v.push(isolate_bodies_item(app, &group_bodies(app, id, scope)));
+        v.push(isolate_bodies_item(app, &group_bodies(app, &state, id, placed)));
     }
-    let path = scope_path(scope);
     let fold_params = if path.is_empty() { json!({ "group": id }) } else { json!({ "path": path, "group": id }) };
     v.push(Item::sep());
     v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
@@ -922,6 +972,13 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
     }
     v.push(Item::sep());
     v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
+    if folder == "bodies" {
+        // Every body in the folder at once; Alt-click on the folder's eye does the same (#29120).
+        let label = if bodies_folder_shown(app, component, scope) { tr!("browser.bodies_hide_all") } else { tr!("browser.bodies_show_all") };
+        let mut contents = Item::action("ui.bodiesFolderVisible", label, "eye").with(json!({ "component": component, "scope": scope }));
+        contents.tip = Some(tr!("browser.bodies_all_tip").into());
+        v.push(contents);
+    }
     if folder == "sketches" {
         // Every sketch in the folder at once; Alt-click on the folder's eye does the same (#29117).
         let label = if sketches_folder_shown(app, component, scope) { tr!("browser.sketches_hide_all") } else { tr!("browser.sketches_show_all") };
@@ -2965,7 +3022,7 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
     }
     for (k, name, icon, thing) in items {
         // An origin plane by the name the preferences give it; its key stays the id.
-        let label = app.preferences.origin_plane_names.label(k);
+        let label = app.preferences.origin_plane_names.facing(&app.cam).label(k);
         let visible = !app.session.visibility.hidden_origin.contains(&name);
         let sel = match icon {
             "plane" => Some(Sel::Plane { name: name.clone(), feature: None }),
@@ -4094,8 +4151,12 @@ fn folder_rows_at(
             }
         }
         if r.eye {
-            // Alt-click (Option on macOS) shows or hides every sketch in the folder (#29117).
-            if fstatic == "sketches" && rows.ui().input(|i| i.modifiers.alt) {
+            // Alt-click (Option on macOS) shows or hides every item in a Bodies (#29120) or
+            // Sketches (#29117) folder, its groups included.
+            let alt = rows.ui().input(|i| i.modifiers.alt);
+            if alt && fstatic == "bodies" {
+                toggle_bodies_folder(app, comp, prefix);
+            } else if alt && fstatic == "sketches" {
                 toggle_sketches_folder(app, comp, prefix);
             } else {
                 toggle_folder(app, key);
@@ -4515,11 +4576,18 @@ fn entry_row(
         } else {
             click_select(app, r.how.as_ref(), e.sel.clone());
         }
-        // A double-click or a slower second click renames the row (sketch double-clicks edit
-        // instead), like F2.
+        // A double-click on a construction plane, axis or point opens its editor, as its row in
+        // the Features folder does (#30163): an open sketch or tool ends first, and inside a
+        // placement its component is active while it is edited (#12720).
+        let edit = (r.double && !dialog_pick && folder == "construction").then(|| e.key.parse::<u64>().ok()).flatten();
+        if let Some(id) = edit {
+            app.edit_feature_in(id, path.map(|path| (comp, path)));
+        }
+        // A double-click or a slower second click renames the row (sketch and construction
+        // double-clicks edit instead), like F2.
         // Only a rename this click started is edited in the row: a refused one still open belongs
         // to its own row.
-        if (r.double || r.slow_rename)
+        if ((r.double && edit.is_none()) || r.slow_rename)
             && !dialog_pick
             && crate::context_menu::rename_selection(app, r.rect.map(|x| x.left_bottom()).unwrap_or_default())
             && let Some(rename) = app.menu.rename.as_mut()
@@ -4921,8 +4989,20 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 /// Yes while components were moved without capturing their positions, except for the commands
 /// that capture, revert or keep moving, and the ones that join, ground or unjoin parts: putting
 /// an assembly together moves parts, and asking at every joint only got in the way (#26617).
+///
+/// A command that only reads the design never asks (#31977); where a moved component sits makes
+/// no difference to it. That is one its specification declares read-only (Measure, Inspect
+/// Design), or an analysis or report: an `inspect.` command that adds no undo step (Zebra, Draft,
+/// Interference; Section adds one and asks), Component Properties and Check Contact. Other
+/// commands that add no undo step still ask: some end a mode that moved parts (Finish Assemble)
+/// or write the shown model out (Save, the exports).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
+    let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
+        spec.effect == solidcraft_engine::plugin::Effect::Read
+            || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
+    });
     app.session.has_uncaptured_positions()
+        && !reads
         && !matches!(
             what,
             "component.capture_position"

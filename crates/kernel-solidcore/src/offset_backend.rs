@@ -90,7 +90,8 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
             refusal: solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::PastSide { largest }, .. },
             ..
         } if op == "offset faces" => KernelError::Invalid(format!(
-            "{op}: the face would move past the curved face beside it; keep the distance below {largest} mm in magnitude"
+            "{op}: the face would move past the curved face beside it; keep the distance below {} mm in magnitude",
+            crate::blend::trimmed_mm(largest)
         )),
         SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::FaceCloses { largest }, .. })
         | SmError::RefusedWithDiagnostic {
@@ -434,6 +435,11 @@ fn shell_refusal_cause(failure: &SmError) -> String {
             Why::WallsMeetAcross { largest, .. } => format!(
                 "the wall reaches half the width between two opposite faces (of a boss, for example); a wall there must be thinner than {} mm",
                 mm(*largest)
+            ),
+            Why::BossInsetsPart { below, .. } => format!(
+                "the wall parts the insets of two bosses whose sides cross, so the walls do not meet where the sides do; \
+                 a wall there must be thinner than {} mm",
+                mm(*below)
             ),
             Why::LoopsCross { crossing } => format!("the outlines of a face's offset cross in a way the shell cannot resolve: {crossing}"),
             // the kernel's statement only in words: its own, never a cause read into it

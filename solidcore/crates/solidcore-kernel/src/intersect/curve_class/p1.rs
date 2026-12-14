@@ -631,6 +631,13 @@ pub struct CurveClassification<O> {
     /// witness ([`super::witness`]) make a range of the curve on a boundary edge a
     /// single point, where the two faces' surfaces show the contact is one point.
     pub(super) tangency_partner: Option<O>,
+    /// Not upstream: the boundary edge of the classifying face whose own curve is
+    /// classified here, as a topology handle. It is set only by
+    /// [`crate::query::face::p2::curve_on_classify_mut_with_seams_and_own_edge`] for its
+    /// run. It lets a run of the curve along another edge of the face, to the vertex the
+    /// two edges share, be the contact they have at that vertex
+    /// ([`super::shared_vertex_run`]).
+    pub(super) own_edge: Option<O>,
     /// Explicit ordinary face classification policy, retained with that face's result.
     pub(super) native_material_face: Option<O>,
     pub(super) native_foreign_support: Option<NativeForeignSupport<O>>,
@@ -787,6 +794,7 @@ impl<O: ClassObject> CurveClassification<O> {
             source_edge_zone: None,
             seam_hint: None,
             tangency_partner: None,
+            own_edge: None,
             native_material_face: None,
             native_foreign_support: None,
             tgt_loops_only: false,
@@ -871,6 +879,7 @@ impl<O: ClassObject> CurveClassification<O> {
                 .map(|(h, s)| f(h).map(|h| (h, s)))
                 .transpose()?,
             tangency_partner: self.tangency_partner.map(&mut *f).transpose()?,
+            own_edge: self.own_edge.map(&mut *f).transpose()?,
             tgt_loops_only: self.tgt_loops_only,
             tgt_loops,
             other_classification: self.other_classification.map(&mut *f).transpose()?,
@@ -1201,6 +1210,19 @@ impl<O: ClassObject> CurveClassification<O> {
         self.tangency_partner = partner;
     }
 
+    /// Not upstream: the boundary edge of the classifying face whose own curve is
+    /// classified here (see the field).
+    #[must_use]
+    pub const fn own_edge(&self) -> Option<O> {
+        self.own_edge
+    }
+
+    /// Not upstream: sets the boundary edge of the classifying face whose own curve is
+    /// classified here (see the field).
+    pub fn set_own_edge(&mut self, edge: Option<O>) {
+        self.own_edge = edge;
+    }
+
     /// Not upstream: whether the classification's face is known to have no seam edge, so
     /// that none of its edges is a seam and none of its vertices a pole (a pole's edges
     /// are all seams of the face).
@@ -1247,6 +1269,60 @@ impl<O: ClassObject> CurveClassification<O> {
         let tolerance = xsect_tol3d(k, src_zone_tol_3d_of(k, Some(self)));
         let reach = intersection_reach(k, working, &self.interval(), s1, s2, tolerance)?;
         Ok(reach.map_or(SourceReach::Unbounded, SourceReach::Across))
+    }
+
+    /// Crossing reach of the curve's two intersecting surfaces localized to the ball about
+    /// `point` ([`crate::surface::normal_cone::intersection_reach_at_point`]) when the
+    /// whole-curve reach ([`Self::source_reach_in`]) is wider than the local crossing reach
+    /// beyond [`crate::surface::normal_cone::FINE`]'s piece-cone slack. Keeping a whole-curve
+    /// bound that is already within that discretization slack of the local reach keeps
+    /// pole/seam vertex contacts consistent with seam edge intersections (`edge_solutions`);
+    /// localizing when the curve bends toward tangency elsewhere (e.g. a Viviani equator)
+    /// recovers the tight local reach at the pole.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::source_reach_in`].
+    pub fn source_reach_at_point(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        working: &Curve,
+        point: Point3,
+    ) -> Result<SourceReach> {
+        let curve_reach = self.source_reach_in(k, geometry, working)?;
+        if matches!(curve_reach, SourceReach::Boundary | SourceReach::Own) {
+            return Ok(curve_reach);
+        }
+        let surface_of = |h: O| -> Option<&Surface> {
+            geometry.surface(h).or_else(|| {
+                let (b, EntityRef::Face(f)) = geometry.topology_entity(h)? else {
+                    return None;
+                };
+                b.face(f).ok()?.surface.as_ref()
+            })
+        };
+        let pair = self
+            .surface1
+            .zip(self.surface2)
+            .or_else(|| self.face.zip(self.tangency_partner));
+        if let Some((h1, h2)) = pair {
+            if let (Some(s1), Some(s2)) = (surface_of(h1), surface_of(h2)) {
+                let tolerance = xsect_tol3d(k, src_zone_tol_3d_of(k, Some(self)));
+                if let Some(local) = crate::surface::normal_cone::intersection_reach_at_point(
+                    s1, s2, point, tolerance,
+                ) {
+                    let slack = 1.0 + 2.0 * crate::surface::normal_cone::FINE;
+                    if let SourceReach::Across(whole) = curve_reach {
+                        if whole <= local * slack {
+                            return Ok(curve_reach);
+                        }
+                    }
+                    return Ok(SourceReach::Across(local));
+                }
+            }
+        }
+        Ok(curve_reach)
     }
 
     /// Sets the fillet data (`SetFilletData`; upstream default `bDoingFillets = TRUE`).

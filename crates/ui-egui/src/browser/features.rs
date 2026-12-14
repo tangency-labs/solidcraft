@@ -1118,6 +1118,20 @@ mod tests {
         assert!(h.app.session.visibility.hidden_bodies.is_empty());
     }
 
+    /// #31675: V on a selected feature row hides and shows the bodies it made, as its eye does.
+    #[test]
+    fn v_on_a_selected_feature_row_hides_the_bodies_it_made() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
+        h.app.tree.expanded.insert("c0/features".into());
+        h.settle();
+        h.step(&json!({"click":{"handle":"row:Box1"}})).unwrap();
+        h.step(&json!({"key":"V"})).unwrap();
+        assert_eq!(h.app.session.visibility.hidden_bodies, ["Plate"]);
+        h.step(&json!({"key":"V"})).unwrap();
+        assert!(h.app.session.visibility.hidden_bodies.is_empty());
+    }
+
     /// A construction plane feature row has an eye to show and hide it in the viewport.
     #[test]
     fn a_construction_plane_feature_row_has_an_eye_to_show_and_hide_it() {
@@ -1917,6 +1931,28 @@ mod tests {
         h.app.ui.show_browser = false;
         crate::timeline::find_in_browser(&mut h.app, &[feature]);
         assert!(h.app.ui.show_browser);
+        assert!(rows.iter().all(|key| row_open(&h.app, key)), "{rows:?}");
+        assert_eq!(h.app.session.selection, [Sel::Body { name: "Plate".into() }]);
+        h.frames(2);
+        assert!(h.app.tree.reveal.is_none(), "the body row was drawn and scrolled to");
+    }
+
+    /// With the default settings (rows start open), the History's Find in Browser also opens rows
+    /// the user closed, as the 3D view's Find in Browser does (#30594).
+    #[test]
+    fn history_find_in_browser_opens_collapsed_rows_with_the_default_settings() {
+        let mut h = Harness::new();
+        assert!(!h.app.preferences.browser_rows_start_closed);
+        let assembly = h.app.run("component.create", json!({"name":"Assembly"})).unwrap()["occurrence"].as_u64().unwrap();
+        let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+        let feature = h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let path = [assembly, part];
+        let rows = [occurrence_key(&path[..1]), occurrence_key(&path), format!("{}/bodies", occurrence_key(&path))];
+        h.app.run("browser.collapse_all", json!({})).unwrap();
+        h.frames(2);
+        assert!(!row_open(&h.app, &rows[0]), "Collapse All closed the placement");
+        crate::timeline::find_in_browser(&mut h.app, &[feature]);
         assert!(rows.iter().all(|key| row_open(&h.app, key)), "{rows:?}");
         assert_eq!(h.app.session.selection, [Sel::Body { name: "Plate".into() }]);
         h.frames(2);

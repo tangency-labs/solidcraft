@@ -13,7 +13,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
-use cad_values::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace};
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
@@ -124,6 +124,9 @@ struct Piece {
     frame: DimFrame,
     /// Where the layout puts its text, from the frame's own origin.
     at: DimText,
+    /// Optional projected segments for linear extension lines to start from (nearest point on the
+    /// segment + gap) instead of the measured points.
+    reach: [Option<(Vec2, Vec2)>; 2],
     text: Text,
 }
 
@@ -144,8 +147,19 @@ impl Text {
     /// `text` in the drawing's `lettering`, its capitals `cap_mm` high, its lines standing by
     /// `style`'s alignment in a box that starts at 0 along the baseline.
     pub(crate) fn set(text: Option<&str>, cap_mm: f64, lettering: &PaperFonts, style: &TextStyle) -> Text {
+        Text::set_within(text, cap_mm, None, lettering, style)
+    }
+
+    /// [`Text::set`], its lines broken between words to stand at most `wrap_mm` wide when given (a
+    /// word wider than that stands on a line of its own), as a title block's cell breaks them; its
+    /// own line breaks stay either way.
+    pub(crate) fn set_within(text: Option<&str>, cap_mm: f64, wrap_mm: Option<f64>, lettering: &PaperFonts, style: &TextStyle) -> Text {
         let unset = |why, pending| Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::new(0.0, cap_mm * 0.5), why, pending };
-        match text.map(|text| Outcome::from(lettering.text(text, Vec2::ZERO, cap_mm, 0.0, style))) {
+        let laid = |text: &str| match wrap_mm {
+            None => lettering.text(text, Vec2::ZERO, cap_mm, 0.0, style),
+            Some(width) => lettering.lines(text, cap_mm, Some(width), style).and_then(|lines| lines.set(Vec2::ZERO, 0.0)),
+        };
+        match text.map(|text| Outcome::from(laid(text))) {
             None | Some(Outcome::Set(None)) => unset(None, false),
             Some(Outcome::Pending) => unset(None, true),
             Some(Outcome::Refused(why)) => unset(Some(why), false),
@@ -278,6 +292,7 @@ pub fn paper_group(
     let line_mm = LineKind::Thin.width_mm(group);
     let turn = Turn::of(rotation);
     let on = anchor_points(resolved, frame, turn, breaks)?;
+    let reach = reach_segments(resolved, frame, turn, breaks);
     let set = |text: Option<&str>| Text::set(text, text_height_mm, lettering, &TextStyle::default());
     let sizes = text_direction.sizes();
     // Unidirectional text stays horizontal on the sheet even on a rotated view, so non-ordinate
@@ -288,9 +303,9 @@ pub fn paper_group(
         let outline = Outline::of(shape, turn);
         ordinate(&on, *direction, dimension.offset_mm, resolved, &outline, &set, stack_mm_for(text_height_mm), &mut drawn)?;
     } else {
-        for piece in pieces(dimension, resolved, &on, &set, lettering, text_height_mm)? {
+        for piece in pieces(dimension, resolved, &on, reach, &set, lettering, text_height_mm)? {
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
-            let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, [None, None]);
+            let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, piece.reach);
             drawn.text(piece.text, layout.text, layout.text_dir);
             for (i, line) in layout.lines.into_iter().enumerate() {
                 drawn.line(if i < layout.extensions { LineRole::Extension } else { LineRole::Dimension }, line);
@@ -318,21 +333,26 @@ pub fn paper_group(
     Some(OnPaper { group: Group { object: dimension.id, kind: ObjectKind::Dimension, items }, fonts, why, pending, layout: laid })
 }
 
+/// Maps one 3D point in the design's frame onto the view's own 2D axes, applying any view breaks.
+fn point_on_view(point: Vec3, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> Option<Vec2> {
+    let paper = frame.to_paper(point);
+    let shown = match breaks {
+        Some(map) => solidcraft_feature_drawing::view_break::paper_point(frame, map, paper).ok()??,
+        None => paper,
+    };
+    Some(turn.back(shown))
+}
+
 /// Measurements and text come from the original model. Only their anchors move on paper.
 /// A point removed by a cut has no position where an extension line could attach.
 fn anchor_points(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> Option<Vec<Vec2>> {
-    resolved
-        .points
-        .iter()
-        .map(|p| {
-            let paper = frame.to_paper(*p);
-            let shown = match breaks {
-                Some(map) => solidcraft_feature_drawing::view_break::paper_point(frame, map, paper).ok()??,
-                None => paper,
-            };
-            Some(turn.back(shown))
-        })
-        .collect()
+    resolved.points.iter().map(|p| point_on_view(*p, frame, turn, breaks)).collect()
+}
+
+/// Maps optional 3D edge-on reach segments onto the view's own 2D axes; a segment clipped by a view
+/// break falls back to `None` rather than failing the dimension.
+fn reach_segments(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> [Option<(Vec2, Vec2)>; 2] {
+    resolved.reach.map(|seg| seg.and_then(|[a, b]| Some((point_on_view(a, frame, turn, breaks)?, point_on_view(b, frame, turn, breaks)?))))
 }
 
 /// The box of a text `half` in size centred on `centre` and running along `dir`, its corners as
@@ -443,6 +463,7 @@ fn pieces(
     dimension: &Dimension,
     resolved: &Resolved,
     on: &[Vec2],
+    reach: [Option<(Vec2, Vec2)>; 2],
     set: &impl Fn(Option<&str>) -> Text,
     lettering: &PaperFonts,
     cap_mm: f64,
@@ -450,7 +471,20 @@ fn pieces(
     let (offset, place) = (dimension.offset_mm, &dimension.text);
     let text = || set_dimension_text(resolved, lettering, cap_mm);
     match (&dimension.kind, on) {
-        (DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b]) => {
+        (DimensionKind::Linear { direction, .. }, &[a, b]) => {
+            let coords = LineCoords::forward(*direction, b - a)?;
+            // Only reach along a rim projected square to the measurement direction, so each
+            // extension line stays colinear with the measured point and starts a gap past the outer
+            // rim.
+            let reach = reach.map(|seg| {
+                seg.filter(|&(r0, r1)| {
+                    let len = r0.dist(r1);
+                    len > EPS && coords.along(r1 - r0).abs() <= 1e-5 * len
+                })
+            });
+            Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
+        }
+        (DimensionKind::Length { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
             Some(vec![linear(a, b, coords, offset, place, text())])
         }
@@ -682,7 +716,8 @@ fn turn_piece(turn: Turn, rotation: f64, piece: Piece) -> Piece {
         (_, DimText::At(v)) => DimText::At(turn.on(v)),
         (_, at) => at,
     };
-    Piece { frame, at, text: piece.text }
+    let reach = piece.reach.map(|seg| seg.map(|(a, b)| (turn.on(a), turn.on(b))));
+    Piece { frame, at, reach, text: piece.text }
 }
 
 /// A view's turn on paper about its centre, as its picture is turned
@@ -742,13 +777,13 @@ impl Turn {
 /// in the middle when it fits there, or else beyond an arrow ([`DimText::Across`]).
 fn linear(a: Vec2, b: Vec2, coords: LineCoords, across: f64, place: &TextPlace, text: Text) -> Piece {
     let at = at_of(place).map_or(DimText::Across(across), |at| DimText::At(Vec2::new(coords.along(at - (a + b) * 0.5), across)));
-    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, text }
+    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at, reach: [None, None], text }
 }
 
 /// A line from `a` to `b` along `coords`, `across` from their middle, with its text in the middle
 /// whether it fits there or not: a set's member, whose texts beside each other need a rule of their own.
 fn centred(a: Vec2, b: Vec2, coords: LineCoords, across: f64, text: Text) -> Piece {
-    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at: DimText::At(Vec2::new(0.0, across)), text }
+    Piece { frame: DimFrame::Linear { p0: a, p1: b, dir: coords.unit }, at: DimText::At(Vec2::new(0.0, across)), reach: [None, None], text }
 }
 
 /// A chain's members, each a line from one point to the next, all on one line `offset` from the
@@ -1027,7 +1062,7 @@ fn angular(a: [Vec2; 2], b: [Vec2; 2], other_side: bool, offset: f64, place: &Te
     // A place with no direction from the vertex (on it) gives none: the text goes as an unplaced one.
     let towards = at_of(place).and_then(|at| (at - vertex).normalized());
     let at = towards.map_or(DimText::Across(offset.abs()), |u| DimText::At(u * offset.abs()));
-    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, text })
+    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach: [None, None], text })
 }
 
 /// A circle's or an arc's radius or diameter, from its centre and the arc's start, middle and end,
@@ -1049,6 +1084,7 @@ fn radial(centre: Vec2, arc: [Vec2; 3], diameter: bool, offset: f64, place: &Tex
     Some(Piece {
         frame: DimFrame::Radial { center: centre, radius, diameter, arc: turned },
         at: DimText::At(towards * (radius + offset).max(0.0)),
+        reach: [None, None],
         text,
     })
 }
