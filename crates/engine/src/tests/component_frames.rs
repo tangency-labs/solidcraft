@@ -386,6 +386,29 @@ fn sweep_from_root_sketches_keeps_the_captured_position_of_its_component() {
     assert!(near(b.min.x, 38.0) && near(b.max.x, 42.0), "the swept body must keep the captured position: {b:?}");
 }
 
+/// A pipe in a component, along a path of the root, is built where the path is shown. When the
+/// component is moved and the move is captured, the pipe moves with it, as a sweep along the same
+/// path does (#27764), also after the design is saved and reopened.
+#[test]
+fn pipe_from_a_root_path_moves_with_its_component() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -40]], "ids": ["down"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "component.create", json!({"name": "Rail", "activate": true}));
+    let occurrence = made["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "path": ["down"], "diameter": 4, "operation": "new"}));
+    let near = |a: f64, e: f64| (a - e).abs() < 1e-5;
+    let b = s.world_state().unwrap().body("Body1").unwrap().mesh().bounds();
+    assert!(near(b.min.x, -2.0) && near(b.max.x, 2.0), "the pipe is built on its path: {b:?}");
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0], "capture": true, "move_grounded": true}));
+    let b = s.world_state().unwrap().body("Body1").unwrap().mesh().bounds();
+    assert!(near(b.min.x, 48.0) && near(b.max.x, 52.0), "the pipe must move with its component: {b:?}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let b = reopened.world_state().unwrap().body("Body1").unwrap().mesh().bounds();
+    assert!(near(b.min.x, 48.0) && near(b.max.x, 52.0), "the reopened pipe stays with its component: {b:?}");
+}
+
 /// An extrude in a child component from a shared root sketch captures the relative sketch frame
 /// at creation time, so joining or moving that component later moves the extruded body rigidly
 /// with the component instead of pulling it back to the root sketch's world placement.
@@ -644,4 +667,27 @@ fn primitive_axis_letter_and_vector_agree_in_turned_component() {
             && near(cone_letter.max.z, cone_vector.max.z),
         "cone letter axis {cone_letter:?} must match vector axis {cone_vector:?}"
     );
+}
+
+/// #31231: an Extrude From a face whose name two bodies share follows that face when an earlier
+/// height changes, rather than ask for it to be picked again.
+#[test]
+fn extrude_from_a_face_two_bodies_name_follows_it_when_its_height_changes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [-20, 0], "corner": [-10, 5]}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [20, 0], "corner": [30, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "h", "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [-20, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "5", "operation": "join", "from": [-20, 0, 10]}));
+    let top = |s: &Session| s.model.state().bodies.iter().map(|b| b.mesh().bounds().max.z).fold(f64::MIN, f64::max);
+    assert!((top(&s) - 15.0).abs() < 1e-6);
+    for height in [14.0, 8.0] {
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": height.to_string()}));
+        assert!((top(&s) - (height + 5.0)).abs() < 1e-6, "top {} at h {height}", top(&s));
+    }
 }

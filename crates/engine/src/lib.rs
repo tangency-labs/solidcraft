@@ -42,6 +42,7 @@ pub mod fuzz;
 pub mod generator;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpg;
+pub mod kernel_case;
 pub mod licences;
 mod mesh_lines;
 pub mod occurrences;
@@ -100,6 +101,7 @@ pub use cmd::annotation_plane_now;
 pub use cmd::annotation_view_plane;
 pub use cmd::auto_operation;
 pub use cmd::command_specs;
+pub use cmd::dimension_operands;
 pub use cmd::dimension_roles;
 pub use cmd::drawing_export::{PrintedPdf, print_pdf};
 pub use cmd::extrude_reach;
@@ -516,8 +518,10 @@ impl BodyNameChange {
 pub struct CopiedFeatureResult {
     pub skipped: bool,
     pub has_error: bool,
-    /// Body names created by this feature in the source design.
+    /// Body names created by this feature in the source design, apart from `kept_bodies`.
     pub created_bodies: Vec<String>,
+    /// The material this cut kept of what it removed (`Feature::keep_removed`), by name.
+    pub kept_bodies: Vec<String>,
     /// The single body changed by this feature on the full source model, if uniquely identified.
     pub edited_body: Option<String>,
     /// Slim state just after this feature, keeping only externally-transferred bodies needed when
@@ -569,7 +573,7 @@ impl CopiedModel {
     }
 
     pub(crate) fn of(session: &Session, placed: &[(u64, u64, solidcraft_doc::Mat)]) -> CopiedModel {
-        use std::collections::{BTreeMap, BTreeSet};
+        use std::collections::{BTreeMap, BTreeSet, HashMap};
         if placed.is_empty() {
             return CopiedModel::default();
         }
@@ -582,51 +586,223 @@ impl CopiedModel {
                 selected_sets.push(set);
             }
         }
+        let feature_components: HashMap<u64, u64> = session.doc.features.iter().map(|f| (f.id, f.component)).collect();
+        let body_comp = |b: &solidcraft_doc::ModelBody| session.doc.model_body_component_with(b, |id| feature_components.get(&id).copied());
         let owned_all: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_all.contains(&f.component)).map(|f| f.id).collect();
         let full_state = session.model.state();
         let source_body_count = full_state.bodies.len();
-        let slim_bodies: Vec<_> = full_state
-            .bodies
-            .iter()
-            .filter(|b| selected_all.contains(&session.doc.model_body_component(b)) || owned_all.contains(&b.feature))
-            .cloned()
-            .collect();
+        let slim_bodies: Vec<_> =
+            full_state.bodies.iter().filter(|b| selected_all.contains(&body_comp(b)) || owned_all.contains(&b.feature)).cloned().collect();
         let mut external_body_names: BTreeSet<String> = BTreeSet::new();
         for selected_i in &selected_sets {
             let owned_i: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_i.contains(&f.component)).map(|f| f.id).collect();
             for body in &slim_bodies {
-                if selected_i.contains(&session.doc.model_body_component(body)) && !owned_i.contains(&body.feature) {
+                if selected_i.contains(&body_comp(body)) && !owned_i.contains(&body.feature) {
                     external_body_names.insert(body.name.clone());
                 }
             }
+            for f in &session.doc.features {
+                if !f.suppressed
+                    && let solidcraft_doc::FeatureKind::BodyTransfer { bodies, from, to, .. } = &f.kind
+                    && !selected_i.contains(from)
+                    && selected_i.contains(to)
+                {
+                    for name in bodies {
+                        external_body_names.insert(name.as_ref().to_string());
+                    }
+                }
+            }
+        }
+        let mut external_feature_bodies: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+        for f in &session.doc.features {
+            if let Some(r) = session.model.result(f.id)
+                && !r.skipped
+                && r.error.is_none()
+            {
+                let before = session.model.state_before(f.id);
+                if Arc::ptr_eq(&before, &r.state) {
+                    continue;
+                }
+                let before_by_name = before.bodies_by_name();
+                let after_by_name = r.state.bodies_by_name();
+                let mut changed = BTreeSet::new();
+                for b_after in &r.state.bodies {
+                    let comp = body_comp(b_after);
+                    if !selected_all.contains(&comp) || !selected_sets.iter().any(|s| s.contains(&comp) && !s.contains(&f.component)) {
+                        continue;
+                    }
+                    let b_before = before_by_name.get(b_after.name.as_str()).copied();
+                    if b_before.is_none_or(|prev| !prev.body.same(&b_after.body) || body_comp(prev) != comp) {
+                        changed.insert(b_after.name.clone());
+                    }
+                }
+                for b_before in &before.bodies {
+                    let comp = body_comp(b_before);
+                    if !selected_all.contains(&comp) {
+                        continue;
+                    }
+                    let after_comp = after_by_name.get(b_before.name.as_str()).map(|b| body_comp(b));
+                    if selected_sets.iter().any(|s| s.contains(&comp) && !s.contains(&f.component) && after_comp.is_none_or(|ac| !s.contains(&ac))) {
+                        changed.insert(b_before.name.clone());
+                    }
+                }
+                if !changed.is_empty() {
+                    external_body_names.extend(changed.iter().cloned());
+                    if !owned_all.contains(&f.id) {
+                        external_feature_bodies.insert(f.id, changed);
+                    }
+                }
+            }
+        }
+        let mut external_dep_ids: BTreeSet<u64> = BTreeSet::new();
+        let mut frontier: Vec<u64> = external_feature_bodies.keys().copied().collect();
+        for _ in 0..16 {
+            let mut next = Vec::new();
+            for id in frontier {
+                let Some(f) = session.doc.feature(id) else { continue };
+                let mut refs = f.kind.referenced_features();
+                if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
+                    for link in &sketch.links {
+                        for pin in &link.sketch_placements {
+                            refs.push(pin.sketch);
+                        }
+                    }
+                }
+                for dep_id in refs {
+                    if !owned_all.contains(&dep_id)
+                        && !external_feature_bodies.contains_key(&dep_id)
+                        && let Some(dep) = session.doc.feature(dep_id)
+                        && matches!(
+                            dep.kind,
+                            solidcraft_doc::FeatureKind::Sketch { .. }
+                                | solidcraft_doc::FeatureKind::ConstructionPlane { .. }
+                                | solidcraft_doc::FeatureKind::ConstructionAxis { .. }
+                                | solidcraft_doc::FeatureKind::ConstructionPoint { .. }
+                        )
+                        && external_dep_ids.insert(dep_id)
+                    {
+                        next.push(dep_id);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
         }
         let mut results: BTreeMap<u64, CopiedFeatureResult> = BTreeMap::new();
         for f in &session.doc.features {
-            if !owned_all.contains(&f.id) {
-                continue;
-            }
             if let Some(r) = session.model.result(f.id) {
-                let created_bodies = r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
-                let edited_body = cmd::component_clone::edited_body_live(&session.model, f.id);
-                let external_after = Self::filter_bodies(&r.state, &external_body_names);
-                let external_before =
-                    if external_body_names.is_empty() { None } else { Self::filter_bodies(&session.model.state_before(f.id), &external_body_names) };
-                results.insert(
-                    f.id,
-                    CopiedFeatureResult {
-                        skipped: r.skipped,
-                        has_error: r.error.is_some(),
-                        created_bodies,
-                        edited_body,
-                        external_after,
-                        external_before,
-                    },
-                );
+                if owned_all.contains(&f.id) {
+                    let made = |kept: bool| -> Vec<String> {
+                        r.state.bodies.iter().filter(|b| b.feature == f.id && b.kept_removed == kept).map(|b| b.name.clone()).collect()
+                    };
+                    let (created_bodies, kept_bodies) = (made(false), made(true));
+                    let edited_body = cmd::component_clone::edited_body_live(&session.model, f.id);
+                    let external_after = Self::filter_bodies(&r.state, &external_body_names);
+                    let external_before = if external_body_names.is_empty() {
+                        None
+                    } else {
+                        Self::filter_bodies(&session.model.state_before(f.id), &external_body_names)
+                    };
+                    results.insert(
+                        f.id,
+                        CopiedFeatureResult {
+                            skipped: r.skipped,
+                            has_error: r.error.is_some(),
+                            created_bodies,
+                            kept_bodies,
+                            edited_body,
+                            external_after,
+                            external_before,
+                        },
+                    );
+                } else if let Some(changed) = external_feature_bodies.get(&f.id) {
+                    let mut keep_bodies = changed.clone();
+                    let before = session.model.state_before(f.id);
+                    for name in f.kind.input_bodies().into_iter().chain(solidcraft_doc::feature_face_anchor_bodies(f)) {
+                        if before.body(&name).is_some_and(|b| selected_all.contains(&body_comp(b))) {
+                            keep_bodies.insert(name);
+                        }
+                    }
+                    let external_after = Self::filter_bodies(&r.state, &keep_bodies);
+                    let external_before = Self::filter_bodies(&before, &keep_bodies);
+                    results.insert(
+                        f.id,
+                        CopiedFeatureResult {
+                            skipped: false,
+                            has_error: false,
+                            created_bodies: Vec::new(),
+                            kept_bodies: Vec::new(),
+                            edited_body: None,
+                            external_after,
+                            external_before,
+                        },
+                    );
+                } else if external_dep_ids.contains(&f.id) {
+                    let mut dep_bodies: BTreeSet<String> = solidcraft_doc::feature_face_anchor_bodies(f).into_iter().collect();
+                    dep_bodies.extend(f.kind.input_bodies());
+                    if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
+                        for link in &sketch.links {
+                            for b in link.source.bodies() {
+                                dep_bodies.insert(b.to_string());
+                            }
+                        }
+                        for constraint in &sketch.wire_constraints {
+                            if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane() {
+                                for b in plane.source.bodies() {
+                                    dep_bodies.insert(b.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if !dep_bodies.is_empty() {
+                        dep_bodies.extend(external_body_names.iter().cloned());
+                    }
+                    let external_before =
+                        if dep_bodies.is_empty() { None } else { Self::filter_bodies(&session.model.state_before(f.id), &dep_bodies) };
+                    results.insert(
+                        f.id,
+                        CopiedFeatureResult {
+                            skipped: r.skipped,
+                            has_error: r.error.is_some(),
+                            created_bodies: Vec::new(),
+                            kept_bodies: Vec::new(),
+                            edited_body: None,
+                            external_after: None,
+                            external_before,
+                        },
+                    );
+                }
             }
         }
         let state = if slim_bodies.is_empty() { None } else { Some(model_state_with_bodies(slim_bodies)) };
         CopiedModel { state, source_body_count, results }
     }
+}
+
+/// What the copied bodies `names` of `session` are made of and look like, in a design holding
+/// nothing else: each one's material (a material the design defines with its definition) and its
+/// look, its own or else its component's. A pasted body is made of and looks like that.
+fn copied_body_properties(session: &Session, names: &[String]) -> Document {
+    let mut doc = Document::new(&session.doc.name);
+    let state = session.model.state();
+    for name in names {
+        if let Some(material) = session.doc.resolved_body_material(name) {
+            if let Some(defined) = session.doc.user_material(material)
+                && !doc.user_materials.iter().any(|m| m.name == defined.name)
+            {
+                doc.user_materials.push(defined.clone());
+            }
+            doc.materials.insert(name.clone(), material.to_string());
+        }
+        let component = state.body(name).map(|body| session.doc.model_body_component(body)).filter(|c| *c != 0);
+        let look = session.doc.appearances.bodies.get(name).or_else(|| component.and_then(|c| session.doc.appearances.components.get(&c)));
+        if let Some(look) = look {
+            doc.appearances.bodies.insert(name.clone(), look.clone());
+        }
+    }
+    doc
 }
 
 /// Bodies, component placements or timeline features copied in one design, for pasting into another:
@@ -685,7 +861,7 @@ impl ForeignCopy {
         };
         let model = CopiedModel::of(session, &placed);
         let (doc, pending_moves) = if placed.is_empty() {
-            (Arc::new(Document::new(&session.doc.name)), std::collections::BTreeMap::new())
+            (Arc::new(copied_body_properties(session, &names)), std::collections::BTreeMap::new())
         } else {
             (session.doc.clone(), session.pending_moves.clone())
         };
@@ -786,6 +962,8 @@ pub struct Snapshot {
     /// Explicitly owned sheet edit, independent of the model sketch being edited.
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// Which of `pending_moves` an exploded view put there ([`Session::exploded`]).
+    pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -820,6 +998,7 @@ impl Snapshot {
             sketch_entry: s.sketch_entry.clone(),
             active_sheet_sketch: s.active_sheet_sketch.clone(),
             pending_moves: s.pending_moves.clone(),
+            exploded: s.exploded.clone(),
             pending_move_records: s.pending_move_records.clone(),
             pending_joint_bases: s.pending_joint_bases.clone(),
             last_capture_state: s.last_capture_state.clone(),
@@ -842,6 +1021,7 @@ impl Snapshot {
             sketch_entry: None,
             active_sheet_sketch: None,
             pending_moves: Default::default(),
+            exploded: Default::default(),
             pending_move_records: Vec::new(),
             pending_joint_bases: Default::default(),
             last_capture_state: None,
@@ -865,6 +1045,7 @@ impl Snapshot {
             sketch_entry: self.sketch_entry.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             pending_moves: self.pending_moves.clone(),
+            exploded: self.exploded.clone(),
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
@@ -937,6 +1118,7 @@ pub(crate) struct SketchEntry {
     /// A temporary editor rollback, restored by the engine even without a window.
     pub(crate) restore_marker: Option<Option<usize>>,
     pub(crate) pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -1014,6 +1196,8 @@ pub struct Preview {
     /// The document after the commands: for what a front end works out of a previewed feature
     /// (Frame Member's centrelines).
     pub doc: Arc<Document>,
+    /// `doc` with its parts where `after` shows them ([`Session::placed_document`]).
+    pub shown_doc: Arc<Document>,
     /// The evaluation of `doc`, which gives each feature's state before it (`Model::state_before`).
     pub model: Model,
 }
@@ -1024,7 +1208,11 @@ impl Preview {
         let driven = replies.iter().filter_map(|reply| reply.get("joint").and_then(Value::as_u64));
         let joints = cmd::joints::posed_joints(&source.doc, &result.doc, driven);
         let routes = (!result.doc.cable_routes.is_empty()).then(|| result.shown_routes());
-        Self { before, after, shown_sketches, replies, joints, routes, doc: result.doc.clone(), model: result.model.clone() }
+        let shown_doc = match result.placed_document() {
+            std::borrow::Cow::Borrowed(_) => result.doc.clone(),
+            std::borrow::Cow::Owned(doc) => Arc::new(doc),
+        };
+        Self { before, after, shown_sketches, replies, joints, routes, doc: result.doc.clone(), shown_doc, model: result.model.clone() }
     }
 
     fn visible_world(before: &Session, after: &Session, replies: Vec<Value>) -> Result<Self> {
@@ -1273,8 +1461,8 @@ pub struct Session {
     /// Scratch-only owner provenance, independent of the bounded undo vector.
     /// Ordinary sessions keep None; adoption never installs a child's watch map.
     redo_watch: Option<RedoWatch>,
-    /// Only a constructor running inside timeline.redefine may retain the old pattern exclusions.
-    pattern_edit: Option<u64>,
+    /// The feature whose constructor is running in a timeline.redefine trial.
+    redefining: Option<u64>,
     /// A blend constructor running inside timeline.redefine only makes its feature: the trial
     /// builds the edited feature itself at its own place right after, so building the
     /// constructor's temporary copy too would build the same round twice.
@@ -1520,9 +1708,16 @@ pub struct Session {
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
     pub(crate) is_copy: bool,
+    /// The provenance stamp a STEP export of this copy carries instead of its own: the design's,
+    /// made before the copy was edited (#24613, a file with its threads modelled). `None`: the
+    /// session's own stamp.
+    pub(crate) stamp_as: Option<solidcraft_io::export_stamp::ExportStamp>,
     /// A design's refresh shows its results without waiting for the SMLib checks of its last
     /// features ([`Session::set_background_checks`]). Never a copy's.
     background_checks: bool,
+    /// An insert waits for SMLib's check of the parts it read and answers with what it found
+    /// ([`Session::set_answers_import_checks`]). A design's own session does; a copy does not.
+    answers_import_checks: bool,
     /// `timeline.edit` leaves the design to be evaluated with the edits after it
     /// ([`Session::set_defer_edit_refreshes`]): a batch's run of edits evaluates once.
     defer_edit_refresh: bool,
@@ -1564,6 +1759,10 @@ pub struct Session {
     /// and walking the features for each made that cost grow with sketches times features.
     /// Keyed on the design itself, so an edit of any kind builds the set again.
     consumed_sketches_cache: std::sync::Mutex<Option<view::ConsumedSketches>>,
+    /// The press-in hardware holes a drawing view's callouts can name, with the design, the model
+    /// and the view they were read from ([`drawing_hardware_callout::holes`]): a view's edit
+    /// panel asks on every frame, and a view of the model lays out each sheet with hardware.
+    hardware_holes_cache: std::sync::Mutex<Option<drawing_hardware_callout::HolesAnswer>>,
     /// The bodies each feature made, by name, with the state they were read from
     /// ([`Session::pin_body_names`]).
     made_bodies: MadeBodies,
@@ -1746,6 +1945,7 @@ pub(crate) struct Checkpoint {
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub open_drawing: Option<u64>,
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -2169,7 +2369,7 @@ fn collect_doc_import_payloads(
             if let Some(records) = records
                 && seen_records.insert(Arc::as_ptr(records.as_arc()) as usize)
             {
-                let bytes = records.digest().map_or(0, |d| d.bytes);
+                let bytes = solidcraft_kernel::records_digest(records).map_or(0, |d| d.bytes);
                 added = added.saturating_add(bytes);
             }
         }
@@ -2403,7 +2603,9 @@ impl Session {
         let mut session = Session {
             stop: Default::default(),
             is_copy: false,
+            stamp_as: None,
             background_checks: false,
+            answers_import_checks: true,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -2414,7 +2616,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             redo_watch: None,
-            pattern_edit: None,
+            redefining: None,
             construct_only: false,
             active_sketch: None,
             sketching_view: None,
@@ -2507,6 +2709,7 @@ impl Session {
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
+            hardware_holes_cache: Default::default(),
             made_bodies: MadeBodies::new(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
@@ -2996,6 +3199,13 @@ impl Session {
         }
     }
 
+    /// Let the hardware holes' list go before an edit in place: it holds the document weakly too.
+    fn forget_hardware_holes(&self) {
+        if let Ok(mut cache) = self.hardware_holes_cache.lock() {
+            *cache = None;
+        }
+    }
+
     /// The marker an active temporary sketch edit returns to. `Some(None)` means the end of
     /// the timeline; `None` means this sketch was opened without a temporary rollback.
     pub fn sketch_restore_marker(&self) -> Option<Option<usize>> {
@@ -3051,6 +3261,7 @@ impl Session {
             *index = None;
         }
         self.forget_consumed_sketches();
+        self.forget_hardware_holes();
         self.forget_dirty_answer();
         self.model.forget_fingerprints();
         self.refreshed_doc = None;
@@ -3557,6 +3768,38 @@ impl Session {
         }
     }
 
+    /// Builds the design again from its first feature, every result made anew and none reused:
+    /// after the kernel the router asks first changed (Preferences' Kernel,
+    /// `solidcraft_kernel::held_kernel::switch`), so its bodies are the new kernel's. A result
+    /// reused by its fingerprint would stay the old kernel's: the fingerprint does not name a
+    /// kernel.
+    pub fn rebuild_on_kernel(&mut self) {
+        // A rebuild beside the window ran on the kernel before: it is started again on this one
+        // once the design is rebuilt, so it never brings that kernel's model back.
+        let rechecking = self.recheck.take().is_some();
+        self.rebuild_from_nothing();
+        if rechecking {
+            self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
+        }
+    }
+
+    /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
+    /// validation, and nothing taken from the configuration rows built before (`config.activate`)
+    /// or the clearance and interference checks.
+    pub(crate) fn rebuild_from_nothing(&mut self) {
+        let validation = self.validation();
+        self.model = Model::new();
+        self.row_models.clear();
+        if let Ok(mut cache) = self.clearance_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.interference_cache.lock() {
+            cache.clear();
+        }
+        self.set_validation(validation);
+        self.refresh();
+    }
+
     pub fn refresh(&mut self) {
         self.sketch_finish_pending = false;
         self.deferred_dirty = false;
@@ -3619,6 +3862,21 @@ impl Session {
     /// Whether refreshes leave their last features' checks running ([`Session::set_background_checks`]).
     pub fn background_checks(&self) -> bool {
         self.background_checks
+    }
+
+    /// Let `file.insert_step` wait for SMLib's check of the parts it read, which runs on after
+    /// the read (#17697), and name in its warnings each part the check finds needs repair. On by
+    /// default for a design's own session (scripts, the CLI, agents' commands and tests), off for
+    /// a copy ([`Session::scratch`]): a window's file loader turns it on for an agent's insert.
+    pub fn set_answers_import_checks(&mut self, on: bool) {
+        self.answers_import_checks = on;
+    }
+
+    /// Whether an insert answers with what SMLib's check of its parts found
+    /// ([`Session::set_answers_import_checks`]). Never while refreshes leave checks running
+    /// ([`Session::set_background_checks`]): a window's own insert shows at the speed of the read.
+    pub fn answers_import_checks(&self) -> bool {
+        self.answers_import_checks && !self.background_checks
     }
 
     /// Settle the SMLib checks of features the last refresh left running, once they have ended
@@ -4049,8 +4307,7 @@ impl Session {
         // Undo/redo restored visibility in the target document's names already. Remapping
         // those names again can transfer a deleted body's stale hide to the restored body.
         if !visibility_restored {
-            self.follow_plane_renames(previous);
-            self.follow_axis_point_renames(previous);
+            self.follow_construction_renames(previous);
             self.remap_hidden_bodies(previous, &self.model.state(), rename.as_ref().map(|(old, new, _)| (old.as_str(), new.as_str())));
             // Locked bodies follow explicit renames and outside edits too (#9737).
             if let Some((old, new, _)) = &rename {
@@ -4441,9 +4698,11 @@ impl Session {
             // Pin each built body's actual evaluated name in its slot (respecting skipped Import
             // indices), so disambiguated names like `VIS (3)` stay stable when an earlier
             // same-named body or component is deleted or suppressed.
-            // An Endplate Connector keeps its names by end, past the ends it skipped.
+            // An Endplate Connector keeps its names by end, past the ends it skipped, and a Mirror of
+            // bodies by body, past the bodies it left out.
             let has_skip = matches!(&f.kind, solidcraft_doc::FeatureKind::Import { skip, .. } if !skip.is_empty())
-                || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. });
+                || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. })
+                || (matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. }) && !left_out.is_empty());
             if !has_skip {
                 if made.len() <= f.body_names.len() && f.body_names.iter().zip(&made).all(|(slot, &name)| slot == name) {
                     continue;
@@ -4564,25 +4823,37 @@ impl Session {
         self.model.refingerprint_shared(&self.doc, keep);
     }
 
-    /// A hidden construction plane stays hidden when the design renames it, or undo or redo
-    /// gives it another name (#4353): the hidden list keeps planes by name.
-    fn follow_plane_renames(&mut self, previous: &Document) {
+    /// Hidden construction geometry stays hidden when the design renames it, or undo or redo
+    /// gives it another name (#4353): the hidden list keeps it by name. A name another
+    /// construction still has (one in another component) stays listed beside the new one.
+    fn follow_construction_renames(&mut self, previous: &Document) {
         if self.visibility.hidden_origin.is_empty() {
             return;
         }
-        let before: std::collections::HashMap<u64, &str> = previous
-            .features
-            .iter()
-            .filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. }))
-            .map(|f| (f.id, f.name.as_str()))
-            .collect();
-        for f in &self.doc.features {
-            if let Some(old) = before.get(&f.id).filter(|old| **old != f.name) {
-                for n in self.visibility.hidden_origin.iter_mut().filter(|n| *n == old) {
-                    n.clone_from(&f.name);
+        let names: std::collections::HashMap<u64, &str> =
+            self.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| (f.id, f.name.as_str())).collect();
+        let mut renamed: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+        for f in previous.features.iter().filter(|f| f.kind.is_construction()) {
+            if let Some(new) = names.get(&f.id).filter(|new| **new != f.name) {
+                renamed.entry(f.name.as_str()).or_default().push(new);
+            }
+        }
+        if !self.visibility.hidden_origin.iter().any(|h| renamed.contains_key(h.as_str())) {
+            return;
+        }
+        let held: std::collections::HashSet<&str> = names.values().copied().collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut hidden = Vec::new();
+        for name in &self.visibility.hidden_origin {
+            let new = renamed.get(name.as_str());
+            let old = (new.is_none() || held.contains(name.as_str())).then_some(name.as_str());
+            for n in old.into_iter().chain(new.into_iter().flatten().copied()) {
+                if seen.insert(n) {
+                    hidden.push(n.to_string());
                 }
             }
         }
+        self.visibility.hidden_origin = hidden;
     }
 
     /// The body rename that turned `previous` into the design (old name, new name, whether
@@ -4908,8 +5179,20 @@ impl Session {
             }
         }
         for (id, sketch) in updated {
+            // A thin wall follows the copies the pattern makes now, as when the pattern itself is
+            // edited (#30887).
+            let followed = self
+                .doc
+                .features
+                .iter()
+                .any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(_), .. } if sketch.0 == id));
+            let before = if followed { self.doc.sketch(id).map(|old| old.patterns.clone()).unwrap_or_default() } else { Vec::new() };
+            let after = followed.then(|| sketch.clone());
             // design-only: a parameter edit rewrites the design's pattern-quantity sketches.
             *self.doc_mut().sketch_mut(id)? = sketch;
+            if let Some(after) = after {
+                follow_thin_copies(&mut self.doc_mut().features, id, &before, &after);
+            }
         }
         self.sketch_finish_pending = false;
         let token_current = self.design_token_is_current();
@@ -4986,7 +5269,24 @@ impl Session {
                 if keep {
                     continue;
                 }
-                let why = k.report.failure(|f| format!("its constraints would conflict ({f})"));
+                // The solve names the constraints it gave up on, which may take in ones the
+                // conflict does not need: the dimensions the value changed, with the constraints
+                // they conflict with (as a refused edit names them), when that set can be found.
+                let mut report = k.report.clone();
+                let now = own_values(&k.sketch);
+                let changed: Vec<String> = k
+                    .sketch
+                    .constraints
+                    .iter()
+                    .filter(|c| now.get(&c.id).is_some_and(|v| before.get(&c.id) != Some(v)))
+                    .map(|c| c.id.clone())
+                    .collect();
+                let probed = if changed.is_empty() { Vec::new() } else { cmd::conflict_probe(&k.sketch, &changed) };
+                if !probed.is_empty() && report.folded.is_empty() {
+                    report.failing =
+                        k.sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
+                }
+                let why = report.failure(|f| format!("its constraints would conflict ({f})"));
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
             if let Some(w) = k.report.wires.as_ref().filter(|w| !w.ok && wires_held.contains(&r.id)) {
@@ -5021,6 +5321,7 @@ impl Session {
                 *index = None;
             }
             self.forget_consumed_sketches();
+            self.forget_hardware_holes();
             self.forget_dirty_answer();
             self.model.adopt_solved_sketches_shared_except(&mut self.doc, &kept);
         }
@@ -5237,6 +5538,9 @@ impl Session {
             }
             _ => None,
         };
+        // With the history rolled back the features after the marker are not built: a suppress
+        // checks them on the whole history, as a delete does (#3471).
+        let rolled_back_before = (spec.id == "timeline.suppress" && self.doc.marker.is_some()).then(|| (self.doc.clone(), self.model.clone()));
         // Before anything changes: a refusal leaves the session exactly as it was.
         let form_before = (spec.id.starts_with("form.")
             && !matches!(spec.id, "form.prototype.inspect" | "form.prototype.validate" | "form.blend.export"))
@@ -5524,13 +5828,19 @@ impl Session {
                         }
                         None if render_only => self.refresh_render(&previous_doc),
                         None if display_only => self.refresh_display(),
+                        // A save evaluates nothing once its file is written: what it changed (the
+                        // names it pinned, the design's name, a rebuild it waited for) needs no
+                        // evaluation, as a command's own pins need none. A refresh here could
+                        // change the design again (prune the browser, solve the joints) after it
+                        // was marked saved: the design left unsaved, the file without the change.
+                        None if is_save => self.revision += 1,
                         // The next command that reads the model evaluates the design, as after
                         // a finished sketch.
                         None if leaves_evaluation => {
                             self.sketch_finish_pending = true;
                             self.revision += 1;
                         }
-                        None => self.refresh_from(&previous_doc, matches!(spec.id, "edit.undo" | "edit.redo") || is_save),
+                        None => self.refresh_from(&previous_doc, matches!(spec.id, "edit.undo" | "edit.redo")),
                     }
                     // Now that `self.model` holds its new states, drop any kept step evaluation
                     // whose unshared footprint exceeds the byte budget (#29271).
@@ -5567,7 +5877,12 @@ impl Session {
                     self.trim_undo_history();
                     self.redo.retain(|step| step.part != part);
                 }
-                if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
+                if let Some((before_doc, before)) = &rolled_back_before {
+                    let failing = cmd::newly_failing_in_history(self, before_doc, before);
+                    if !failing.is_empty() {
+                        v["failing"] = serde_json::json!(failing);
+                    }
+                } else if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
                     let failing = cmd::newly_failing_features(self, &worked);
                     if !failing.is_empty() {
                         v["failing"] = serde_json::json!(failing);
@@ -5648,6 +5963,7 @@ impl Session {
                     self.doc = before.doc;
                     self.active_sketch = before.active_sketch;
                     self.pending_moves = before.pending_moves;
+                    self.exploded = before.exploded;
                     self.pending_move_records = before.pending_move_records;
                     self.pending_joint_bases = before.pending_joint_bases;
                     self.last_capture_state = before.last_capture_state;
@@ -5805,6 +6121,7 @@ impl Session {
             open_drawing: self.open_drawing,
             undo: self.undo.iter().map(Snapshot::clone_without_evaluated).collect(),
             pending_moves: self.pending_moves.clone(),
+            exploded: self.exploded.clone(),
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
@@ -5878,6 +6195,7 @@ impl Session {
             c.active_sheet_sketch.filter(|entry| self.checked_sheet_sketch_owner(&self.view_context, Some(entry), &self.doc).is_ok());
         self.open_drawing = c.open_drawing;
         self.pending_moves = c.pending_moves;
+        self.exploded = c.exploded;
         self.pending_move_records = c.pending_move_records;
         self.pending_joint_bases = c.pending_joint_bases;
         self.last_capture_state = c.last_capture_state;
@@ -5926,8 +6244,10 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             is_copy: true,
+            stamp_as: None,
             forms_prototype: self.forms_prototype.clone(),
             background_checks: false,
+            answers_import_checks: false,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -5936,7 +6256,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             redo_watch: Some(redo_watch),
-            pattern_edit: None,
+            redefining: None,
             construct_only: false,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
@@ -6039,6 +6359,7 @@ impl Session {
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
+            hardware_holes_cache: Default::default(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
             placement_index_cache: Default::default(),
@@ -6169,8 +6490,10 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             is_copy: true,
+            stamp_as: None,
             forms_prototype: None,
             background_checks: false,
+            answers_import_checks: false,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -6179,7 +6502,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             redo_watch: None,
-            pattern_edit: None,
+            redefining: None,
             construct_only: false,
             active_sketch: None,
             sketching_view: None,
@@ -6279,6 +6602,7 @@ impl Session {
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
+            hardware_holes_cache: Default::default(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
             placement_index_cache: Default::default(),
@@ -7332,6 +7656,23 @@ impl Session {
         Ahead(copy)
     }
 
+    /// [`Session::ahead`] for `commands`: the copy also takes the checkpoints they go back to
+    /// (`edit.restore_checkpoint`), so it restores and evaluates what this session will. Only
+    /// those, as each holds its undo history; a copy has none otherwise.
+    pub fn ahead_for(&self, commands: &[(String, Value)]) -> Ahead {
+        let mut ahead = self.ahead();
+        let restored: Vec<u64> = commands
+            .iter()
+            .filter(|(id, _)| find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint"))
+            .filter_map(|(_, params)| params.get("checkpoint").and_then(Value::as_u64))
+            .collect();
+        if !restored.is_empty() {
+            ahead.0.checkpoints = self.checkpoints.iter().filter(|c| restored.contains(&c.id)).cloned().collect();
+            ahead.0.next_checkpoint = self.next_checkpoint;
+        }
+        ahead
+    }
+
     fn preview_in_place(mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<(Self, Vec<Value>)> {
         self.plugin_state.defer_user_settings();
         if commands.is_empty() {
@@ -7755,6 +8096,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         marker,
         next_id,
         reserved_body_names,
+        first_box_picks,
         components,
         occurrences,
         assembly,
@@ -7770,6 +8112,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         point_clouds,
         param_comments,
         materials,
+        file_materials,
         print_faces,
         plugin_screens,
         collision_shapes,
@@ -7823,6 +8166,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *marker == b.marker
         && *next_id == b.next_id
         && *reserved_body_names == b.reserved_body_names
+        && *first_box_picks == b.first_box_picks
         && *components == b.components
         && *occurrences == b.occurrences
         && *assembly == b.assembly
@@ -7838,6 +8182,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *point_clouds == b.point_clouds
         && *param_comments == b.param_comments
         && *materials == b.materials
+        && *file_materials == b.file_materials
         && *print_faces == b.print_faces
         && *plugin_screens == b.plugin_screens
         && *collision_shapes == b.collision_shapes
@@ -7864,6 +8209,52 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *next_component_color_index == b.next_component_color_index
         && *plane_extents == b.plane_extents
         && *view_frame == b.view_frame
+}
+
+/// The thin extrudes on sketch `sketch` follow its patterns' copies when a pattern makes a
+/// different number of them (#30887): `before` is the patterns as they were, `after` the sketch
+/// now. A wall that ran along every copy of a pattern's curve (or along that curve itself, when
+/// the pattern had no copies) runs along each copy made now as well; the copies no longer made
+/// leave it, instead of failing on an unknown curve. A wall that would follow none keeps its
+/// curves, and its error names the one missing.
+pub(crate) fn follow_thin_copies(
+    features: &mut [solidcraft_doc::Feature],
+    sketch: u64,
+    before: &[solidcraft_sketch::SketchPattern],
+    after: &solidcraft_sketch::Sketch,
+) {
+    for f in features {
+        let solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(thin), .. } = &mut f.kind else { continue };
+        if on.0 != sketch {
+            continue;
+        }
+        let mut curves = thin.curves.clone();
+        for old in before {
+            let Some(new) = after.patterns.iter().find(|p| p.id == old.id) else { continue };
+            // The pattern's own curves, in the order each copy lists its copies of them.
+            let seeds: Vec<&String> = old.entities.iter().filter(|id| after.curve_index(id).is_some()).collect();
+            let slots = old.instances.iter().chain(&new.instances).map(|i| i.curves.len()).max().unwrap_or(0);
+            for slot in 0..slots {
+                let followed = if old.instances.is_empty() {
+                    seeds.get(slot).is_some_and(|seed| thin.curves.contains(seed))
+                } else {
+                    old.instances.iter().all(|i| i.curves.get(slot).is_some_and(|c| thin.curves.contains(c)))
+                };
+                if followed {
+                    for c in new.instances.iter().filter_map(|i| i.curves.get(slot)) {
+                        if !curves.contains(c) {
+                            curves.push(c.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let copied = |c: &String| before.iter().any(|p| p.instances.iter().any(|i| i.curves.contains(c)));
+        let kept: Vec<String> = curves.into_iter().filter(|c| after.curve_index(c).is_some() || !copied(c)).collect();
+        if !kept.is_empty() {
+            thin.curves = kept;
+        }
+    }
 }
 
 /// Store `pins` (sketch, link, vertex name, edge name) on the links they name: a name the link

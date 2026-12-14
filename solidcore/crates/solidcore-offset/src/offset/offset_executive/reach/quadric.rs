@@ -50,7 +50,8 @@ pub(super) fn norm_defect(axis: Vec3) -> Option<Ivl> {
     defect.is_finite().then_some(defect)
 }
 
-/// The polynomial used by `implicit::lies_on`, its exact gradient, and the cone radius.
+/// The polynomial used by `implicit::lies_on`, its exact gradient, and the cone radius (1 for
+/// a sphere or a torus, which have no nappe to keep).
 /// The cone is `v.v - z² - (r + tz)²`: this does not assume that a stored unit axis has
 /// exactly unit squared length. All arithmetic, including its parameter derivative, is
 /// rounded outward.
@@ -90,7 +91,24 @@ fn evaluate(q: &Implicit, x: Dv) -> Option<(Di, Dv, Di)> {
             let r = Di::constant(radius);
             Some((v.dot(v) - r * r, v.scale(two), Di::constant(1.0)))
         }
-        _ => None,
+        // `(|v|² + R² − r²)² − 4R² (|v|² − (v·a)²)`, as `implicit::lies_on` proves it
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } => {
+            let v = x.sub(Dv::constant(centre));
+            let a = Dv::constant(axis);
+            let along = v.dot(a);
+            let g = v.dot(v) + Di::constant(major * major - minor * minor);
+            let rr4 = Di::constant(4.0 * major * major);
+            let radial = v.sub(a.scale(along));
+            let f = g * g - rr4 * (v.dot(v) - along * along);
+            let gradient = v.scale(two * two * g).sub(radial.scale(two * rr4));
+            Some((f, gradient, Di::constant(1.0)))
+        }
+        Implicit::Plane { .. } => None,
     }
 }
 

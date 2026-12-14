@@ -6,7 +6,8 @@
 //! naming the size that builds (T-4583); a crease round too large for the narrow strip of an
 //! earlier round refused naming the size that builds, its sizing's work bounded
 //! (solidcore#3553); a boss's foot round running past the block's rim, trimmed by the block's
-//! side continued (owner 2026-12-06: overflow builds).
+//! side continued (owner 2026-12-06: overflow builds); a concave chamfer at least as wide as
+//! the floor it runs along, built flush with the continued outer wall (#24779).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
@@ -657,4 +658,607 @@ fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
             "r {r}: the rounded body is valid"
         );
     }
+}
+
+/// SolidCraft #31107: an oversize concave round (`r = 50`) on a stepped cylinder pair whose
+/// vertical wall is 40 mm tall rolls its wall rail onto the sharp top circular rim (an edge
+/// support: a torus offset inward by its minor radius, collapsing onto the rim circle).
+/// Sizing the refused round through `fit_size::ball_touching` previously ran 2D global drops
+/// on the singular collapsed offset surface (~100+ s in `ci`, ~8-10 s in `--release` and
+/// thousands of polls). With the edge support's spine and normal fan evaluated in closed form:
+/// - the two-cylinder case is refused as `TooLarge` (`RailLeavesFace`) naming the exact
+///   farthest rim point `(12, 14) + 20 * (1, -14) / sqrt(197)` with few polls;
+/// - the box + two-cylinder case is refused as `TooLarge` (`CornerNotBuilt`) with few polls;
+/// - both leave the body unchanged.
+#[test]
+fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+
+    let smooth = 0.5 * std::f64::consts::PI / 180.0;
+
+    // 1. Two joined cylinders (short wide r=20 h=20, tall narrow r=10 h=60), fillet r=50.
+    {
+        let c1 = make_cylinder([12.0, 14.0, 0.0], 20.0, 20.0).unwrap();
+        let c2 = make_cylinder([11.0, 28.0, 0.0], 10.0, 60.0).unwrap();
+        let body = boolean(c1, c2, BooleanOp::Union).unwrap().unwrap();
+        let before = body.volume(1e-12).unwrap();
+        let picked = pick::edges(&body, &[[10.0, 20.0, 20.0]], 5.0)
+            .unwrap()
+            .unwrap();
+        let chain = tangent_chain(&body, None, &picked, &[], smooth).unwrap();
+        // Measure the pre-session seam cleanup (`chain_off_short_seam_pieces`, run by
+        // `solidcore_ops::blend` before constructing `FilletSession`) separately so the
+        // poll budget bounds the oversize-round refusal (`FilletSession` + `fit_size`)
+        // rather than unrelated seam-join work on `c1`'s cylinder wall.
+        let seam_polls = {
+            let (mut k, mut copy) = kernel_copy(&body);
+            let picked_ids: Vec<_> = chain.members.iter().map(|&i| copy.edge_list()[i]).collect();
+            let seam_tok = cancel::CancelToken::after_polls(u64::MAX);
+            k.set_cancel_token(seam_tok.clone());
+            let sizes = vec![50.0; picked_ids.len()];
+            let _ = solidcore::blend::seam_pieces::chain_off_short_seam_pieces(
+                &mut k,
+                &mut copy,
+                &picked_ids,
+                &sizes,
+                &[],
+            )
+            .unwrap();
+            seam_tok.polls().unwrap()
+        };
+        let counted = cancel::CancelToken::after_polls(u64::MAX);
+        let refused = cancel::within(&counted, || {
+            with_estimated_sizes(|| {
+                blend(
+                    &body,
+                    Blend::Round,
+                    &chain.members,
+                    &[50.0],
+                    &[],
+                    Corners::Filled,
+                )
+            })
+        });
+        let face_pt = match refused {
+            Err(Error::TooLarge {
+                why: Some(RoomReason::RailLeavesFace),
+                face: Some(pt),
+                ..
+            }) => pt,
+            other => panic!("cyl+cyl: expected TooLarge(RailLeavesFace), got {other:?}"),
+        };
+        // Farthest point on c1's top rim (centre (12, 14), r = 20) from c2's axis (11, 28).
+        let d = det::sqrt(1.0 + 14.0 * 14.0);
+        let want = [12.0 + 20.0 / d, 14.0 - 280.0 / d, 20.0];
+        let err = det::sqrt(
+            (face_pt[0] - want[0]) * (face_pt[0] - want[0])
+                + (face_pt[1] - want[1]) * (face_pt[1] - want[1])
+                + (face_pt[2] - want[2]) * (face_pt[2] - want[2]),
+        );
+        assert!(
+            err < 1e-4,
+            "cyl+cyl rim point {face_pt:?} vs {want:?} (err {err})"
+        );
+        let polls = counted.polls().unwrap();
+        let refusal_polls = polls.saturating_sub(seam_polls);
+        assert!(
+            refusal_polls < 5_000,
+            "cyl+cyl refusal made {refusal_polls} polls beyond seam cleanup ({polls} total, {seam_polls} seam)"
+        );
+        assert_eq!(body.volume(1e-12).unwrap().to_bits(), before.to_bits());
+    }
+
+    // 2. Box + both cylinders joined (SolidCraft #31107 case 1), fillet r=50.
+    {
+        let bx = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+        let c1 = make_cylinder([12.0, 14.0, 0.0], 20.0, 20.0).unwrap();
+        let c2 = make_cylinder([11.0, 28.0, 0.0], 10.0, 60.0).unwrap();
+        let u1 = boolean(bx, c2, BooleanOp::Union).unwrap().unwrap();
+        let body = boolean(u1, c1, BooleanOp::Union).unwrap().unwrap();
+        let before = body.volume(1e-12).unwrap();
+        let picked = pick::edges(&body, &[[10.0, 20.0, 20.0]], 5.0)
+            .unwrap()
+            .unwrap();
+        let chain = tangent_chain(&body, None, &picked, &[], smooth).unwrap();
+        let counted = cancel::CancelToken::after_polls(u64::MAX);
+        let refused = cancel::within(&counted, || {
+            with_estimated_sizes(|| {
+                blend(
+                    &body,
+                    Blend::Round,
+                    &chain.members,
+                    &[50.0],
+                    &[],
+                    Corners::Filled,
+                )
+            })
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(Error::TooLarge {
+                    why: Some(RoomReason::CornerNotBuilt),
+                    ..
+                })
+            ),
+            "box+cyl1+cyl2: expected TooLarge(CornerNotBuilt), got {refused:?}"
+        );
+        let polls = counted.polls().unwrap();
+        assert!(polls < 15_000, "box+cyl1+cyl2 refusal made {polls} polls");
+        assert_eq!(body.volume(1e-12).unwrap().to_bits(), before.to_bits());
+    }
+}
+
+/// A tube (radii 3 and 6, z from -10 to 0, revolved so its seam is away from the slot) with a
+/// slot x in [5, 7], z in [-4, 0] cut across it: the slot's floor z = -4 is the circle's
+/// segment past x = 5, 1 wide at y = 0, closing at |y| = sqrt(11).
+fn slotted_revolved_tube() -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{revolve, Curve as Seg};
+    let pts = [
+        [0.0, 3.0, 0.0],
+        [0.0, 6.0, 0.0],
+        [0.0, 6.0, -10.0],
+        [0.0, 3.0, -10.0],
+    ];
+    let profile: Vec<Seg> = (0..4)
+        .map(|i| Seg::Line {
+            start: pts[i],
+            end: pts[(i + 1) % 4],
+        })
+        .collect();
+    let tube = revolve(
+        &profile,
+        [0.0; 3],
+        [0.0, 0.0, -1.0],
+        std::f64::consts::TAU,
+        true,
+    )
+    .unwrap();
+    let slot = make_box([5.0, -8.0, -4.0], [2.0, 16.0, 5.0]).unwrap();
+    boolean(tube, slot, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// #24779: the slot's inner wall x = 5 meets its floor z = -4 in a concave edge; chamfered C
+/// at 45 degrees, the section at y adds C w - w^2 / 2 (the triangle of legs C, cut at the
+/// floor's width w = sqrt(36 - y^2) - 5 by the outer wall), so the chamfer adds
+/// int over |y| <= sqrt(11) of C min(C, w) - min(C, w)^2 / 2. With s = sqrt(36 - y^2), the
+/// antiderivative of (C + 5) s - 5 C - 30.5 + y^2 / 2 (that is C w - w^2 / 2) is
+/// F(y) = (C + 5) (y s + 36 asin(y / 6)) / 2 - (5 C + 30.5) y + y^3 / 6; for C >= 1 (w <= C
+/// everywhere: the floor is consumed) the chamfer adds 2 F(sqrt(11)), and for C < 1 it adds
+/// 2 (C^2 yc / 2 + F(sqrt(11)) - F(yc)), yc = sqrt(36 - (5 + C)^2) where w = C. The body is
+/// 270 pi less 4 (36 acos(5 / 6) - 5 sqrt(11)), the slot's cut. Before, every C from the
+/// floor's width (1) up was refused as a concave overflow; now the chamfer face runs out to
+/// the outer wall, continued, and replaces the floor (6 faces). Below the width it is built as
+/// before (7 faces). A hair under (0.99999) the floor left beside the chamfer is under 1e-5
+/// wide (|y| < yc = 0.011): the chamfer takes the floor's place as from 1 up (6 faces), its edge
+/// on the outer wall split where that sliver's two ends meet the floor's rim (14 edges and 10
+/// vertices, two more of each than from 1 up), its volume still the C < 1 form (the sliver's
+/// share is about 1e-12).
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+fn a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let a = det::sqrt(11.0);
+    let base = 270.0 * pi - 4.0 * (36.0 * det::acos(5.0 / 6.0) - 5.0 * a);
+    let f = |y: f64, c: f64| {
+        let s = det::sqrt(36.0 - y * y);
+        (c + 5.0) * (y * s + 36.0 * det::asin(y / 6.0)) / 2.0 - (5.0 * c + 30.5) * y
+            + y * y * y / 6.0
+    };
+    let want = |c: f64| {
+        if c >= 1.0 {
+            base + 2.0 * f(a, c)
+        } else {
+            let yc = det::sqrt(36.0 - (5.0 + c) * (5.0 + c));
+            base + 2.0 * (c * c * yc / 2.0 + f(a, c) - f(yc, c))
+        }
+    };
+    let up = [0.0, 0.0, 1.0];
+    let at_45 = ChamferSecond::Angle(std::f64::consts::FRAC_PI_4);
+    for (c, faces) in [(0.5, 7), (0.9999, 7), (1.0, 6), (1.2, 6), (1.5, 6)] {
+        let b = slotted_revolved_tube();
+        let v0 = b.volume(1e-12).unwrap();
+        assert!((v0 - base).abs() < 1e-9, "{v0} vs {base}");
+        let e = edge_at(&b, [5.0, 0.0, -4.0]);
+        chamfer_sides_facing(&b, &[e], c, at_45, up).unwrap_or_else(|e| panic!("C {c}: {e:?}"));
+        let v = b.volume(1e-12).unwrap();
+        assert!((v - want(c)).abs() < 1e-9, "C {c}: {v} vs {}", want(c));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "C {c}: valid");
+        assert_eq!(b.counts().unwrap()[0], faces, "C {c}: faces");
+    }
+    // The equal-distance chamfer is the same face.
+    let b = slotted_revolved_tube();
+    let e = edge_at(&b, [5.0, 0.0, -4.0]);
+    blend(&b, Blend::Chamfer, &[e], &[1.2], &[], Corners::Filled).unwrap();
+    let v = b.volume(1e-12).unwrap();
+    assert!(
+        (v - want(1.2)).abs() < 1e-9,
+        "blend C 1.2: {v} vs {}",
+        want(1.2)
+    );
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // A hair under the floor's width: the sliver of floor left is under 1e-5 wide, and the
+    // chamfer takes its place, its edge on the outer wall split at the sliver's two ends.
+    let c = 0.99999;
+    let b = slotted_revolved_tube();
+    let e = edge_at(&b, [5.0, 0.0, -4.0]);
+    chamfer_sides_facing(&b, &[e], c, at_45, up).unwrap_or_else(|e| panic!("C {c}: {e:?}"));
+    let v = b.volume(1e-12).unwrap();
+    assert!((v - want(c)).abs() < 1e-9, "C {c}: {v} vs {}", want(c));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "C {c}: valid");
+    assert_eq!(b.counts().unwrap(), [6, 14, 10], "C {c}: counts");
+    let yc = det::sqrt(36.0 - (5.0 + c) * (5.0 + c));
+    for y in [-yc, yc] {
+        vertex_at(&b, [5.0 + c, y, -4.0]);
+    }
+}
+
+/// Issue #32352: rounding two sets of edges meeting at a corner to the same radius (a block's
+/// upright then top edges, or a pocket's upright then floor edges) must succeed far from the
+/// origin (at `(100000, -200000, 50000)` and `(30000, -60000, 15000)`) across scales 0.01 and
+/// 1, producing a valid solid with exact closed-form volume.
+#[test]
+fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    type CrownCase<'a> = (&'a str, [f64; 3], [f64; 3], f64, Option<f64>);
+    all_fixes();
+
+    let pi = std::f64::consts::PI;
+    let rounded_crown_vol = |a: f64, b: f64, c: f64, r: f64| -> f64 {
+        let lower = (a * b - (4.0 - pi) * r * r) * (c - r);
+        let upper = (a - 2.0 * r) * (b - 2.0 * r) * r
+            + (a + b - 4.0 * r) * (0.5 * pi) * r * r
+            + (2.0 * pi / 3.0) * r * r * r;
+        lower + upper
+    };
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    let mut failures = Vec::new();
+    let check_upright_cyls = |label: &str, body: &Body, r: f64, failures: &mut Vec<String>| {
+        let (_, brep) = kernel_copy(body);
+        let mut cyl_count = 0usize;
+        for &fid in brep.face_list() {
+            if let Ok(Some(surf)) = solidcore::topology::face::surface(&brep, fid) {
+                if let solidcore::surface::surface::SurfaceKind::Cone(c) = surf.kind() {
+                    cyl_count += 1;
+                    if (c.radius(0.0) - r).abs() > 1e-15 || (c.radius(1.0) - r).abs() > 1e-15 {
+                        failures.push(format!(
+                            "{label}: upright cylinder radius drifted: r0={:.17e}, r1={:.17e} vs r={:.17e}",
+                            c.radius(0.0),
+                            c.radius(1.0),
+                            r
+                        ));
+                    }
+                }
+            }
+        }
+        assert_eq!(cyl_count, 4, "{label}: expected 4 upright cylinder faces");
+    };
+
+    // 1. Crown cases: uprights rounded r, then top 8 edges rounded r (and optionally shelled
+    //    from the bottom to wall thickness t).
+    let crown_cases: &[CrownCase<'_>] = &[
+        (
+            "crown s=1 origin",
+            [0.0, 0.0, 0.0],
+            [60.0, 40.0, 25.0],
+            5.0,
+            Some(5.0),
+        ),
+        (
+            "crown s=1 o=30k",
+            [30_000.0, -60_000.0, 15_000.0],
+            [60.0, 40.0, 25.0],
+            5.0,
+            Some(5.0),
+        ),
+        (
+            "crown s=1 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            [60.0, 40.0, 25.0],
+            5.0,
+            Some(5.0),
+        ),
+        (
+            "crown s=1 non-integer far",
+            [100_000.3, -200_000.7, 50_000.1],
+            [60.0, 40.0, 25.0],
+            5.1,
+            None,
+        ),
+        (
+            "crown s=1 r=8 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            [60.0, 40.0, 25.0],
+            8.0,
+            None,
+        ),
+        (
+            "crown s=1 30-cube r=10 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            [30.0, 30.0, 30.0],
+            10.0,
+            None,
+        ),
+        (
+            "crown s=0.01 origin",
+            [0.0, 0.0, 0.0],
+            [0.6, 0.4, 0.25],
+            0.05,
+            Some(0.05),
+        ),
+        (
+            "crown s=0.01 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            [0.6, 0.4, 0.25],
+            0.05,
+            Some(0.05),
+        ),
+        (
+            "crown s=0.01 30-cube r=0.05 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            [0.3, 0.3, 0.3],
+            0.05,
+            None,
+        ),
+    ];
+    for &(label, [x, y, z], [a, b, c], r, shell_t) in crown_cases {
+        let want_solid = rounded_crown_vol(a, b, c, r);
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        let uprights = [
+            [x, y, z + 0.5 * c],
+            [x + a, y, z + 0.5 * c],
+            [x, y + b, z + 0.5 * c],
+            [x + a, y + b, z + 0.5 * c],
+        ];
+        let u_edges = pick::edges(&body, &uprights, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &u_edges, &[r; 4], &[], Corners::Filled).unwrap();
+        check_upright_cyls(label, &body, r, &mut failures);
+        let body = rt(&body);
+        let k = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let tops = [
+            [x + 0.5 * a, y, z + c],
+            [x + 0.5 * a, y + b, z + c],
+            [x, y + 0.5 * b, z + c],
+            [x + a, y + 0.5 * b, z + c],
+            [x + k, y + k, z + c],
+            [x + a - k, y + k, z + c],
+            [x + k, y + b - k, z + c],
+            [x + a - k, y + b - k, z + c],
+        ];
+        let t_edges = pick::edges(&body, &tops, 1e-3 * r).unwrap().unwrap();
+        match blend(&body, Blend::Round, &t_edges, &[r; 8], &[], Corners::Filled) {
+            Ok(_) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    let removed = a * b * c - want_solid;
+                    if !got.is_finite() || (got - want_solid).abs() > 1e-6 * removed {
+                        failures.push(format!("{label}: vol={got:.9} vs want={want_solid:.9}"));
+                    }
+                    if let Some(t) = shell_t {
+                        let bottom = pick::faces(&body, &[[x + 0.5 * a, y + 0.5 * b, z]], 1e-3 * r)
+                            .unwrap()
+                            .unwrap();
+                        let order = body.own_order();
+                        match shell(&body, &order, &bottom, -t) {
+                            Ok(()) => {
+                                let body = rt(&body);
+                                let report = body.check(CheckLevel::All).unwrap();
+                                if report.is_valid() {
+                                    let want_shell =
+                                        want_solid - (a - 2.0 * t) * (b - 2.0 * t) * (c - t);
+                                    let got = body.volume(1e-7).unwrap();
+                                    if !got.is_finite()
+                                        || (got - want_shell).abs() > 1e-6 * want_shell
+                                    {
+                                        failures.push(format!(
+                                            "{label} shell: vol={got:.9} vs want={want_shell:.9}"
+                                        ));
+                                    }
+                                } else {
+                                    failures
+                                        .push(format!("{label} shell: invalid: {}", report.text));
+                                }
+                            }
+                            Err(e) => failures.push(format!("{label} shell failed: {e:?}")),
+                        }
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: second fillet failed: {e:?}")),
+        }
+    }
+
+    // 2. Shell-then-round crown far from origin (s = 0.01).
+    {
+        let label = "crown s=0.01 shell_round far";
+        let ([x, y, z], a, b, c, r) = ([100_000.0, -200_000.0, 50_000.0], 0.6, 0.4, 0.25, 0.05);
+        let want_shell = rounded_crown_vol(a, b, c, r) - (a - 2.0 * r) * (b - 2.0 * r) * (c - r);
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        let bottom = pick::faces(&body, &[[x + 0.5 * a, y + 0.5 * b, z]], 1e-3 * r)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        shell(&body, &order, &bottom, -r).unwrap();
+        let body = rt(&body);
+        let uprights = [
+            [x, y, z + 0.5 * c],
+            [x + a, y, z + 0.5 * c],
+            [x, y + b, z + 0.5 * c],
+            [x + a, y + b, z + 0.5 * c],
+        ];
+        let u_edges = pick::edges(&body, &uprights, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &u_edges, &[r; 4], &[], Corners::Filled).unwrap();
+        check_upright_cyls(label, &body, r, &mut failures);
+        let body = rt(&body);
+        let k = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let tops = [
+            [x + 0.5 * a, y, z + c],
+            [x + 0.5 * a, y + b, z + c],
+            [x, y + 0.5 * b, z + c],
+            [x + a, y + 0.5 * b, z + c],
+            [x + k, y + k, z + c],
+            [x + a - k, y + k, z + c],
+            [x + k, y + b - k, z + c],
+            [x + a - k, y + b - k, z + c],
+        ];
+        let t_edges = pick::edges(&body, &tops, 1e-3 * r).unwrap().unwrap();
+        match blend(&body, Blend::Round, &t_edges, &[r; 8], &[], Corners::Filled) {
+            Ok(_) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want_shell).abs() > 1e-6 * want_shell {
+                        failures.push(format!("{label}: vol={got:.9} vs want={want_shell:.9}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: second fillet failed: {e:?}")),
+        }
+    }
+
+    // 3. Pocket cases: uprights rounded r, then floor 8 edges rounded r.
+    let pocket_cases = [
+        ("pocket s=1 origin", [0.0, 0.0, 0.0], 1.0, 4.0),
+        (
+            "pocket s=1 r=4 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            4.0,
+        ),
+        (
+            "pocket s=1 non-integer far",
+            [100_000.3, -200_000.7, 50_000.1],
+            1.0,
+            4.1,
+        ),
+        (
+            "pocket s=1 r=6 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            6.0,
+        ),
+        ("pocket s=0.01 origin", [0.0, 0.0, 0.0], 0.01, 0.04),
+        (
+            "pocket s=0.01 r=0.04 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.01,
+            0.04,
+        ),
+        (
+            "pocket s=0.01 r=0.06 far",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.01,
+            0.06,
+        ),
+    ];
+    for (label, [x, y, z], s, r) in pocket_cases {
+        let (a, b, c) = (80.0 * s, 60.0 * s, 30.0 * s);
+        let (wx, wy, p) = (50.0 * s, 30.0 * s, 18.0 * s);
+        let (px, py, pz) = (x + 0.5 * (a - wx), y + 0.5 * (b - wy), z + c - p);
+        let want = a * b * c - rounded_crown_vol(wx, wy, p, r);
+        let outer = make_box([x, y, z], [a, b, c]).unwrap();
+        let cut = make_box([px, py, pz], [wx, wy, p + s]).unwrap();
+        let body = rt(&boolean(outer, cut, BooleanOp::Subtract).unwrap().unwrap());
+        let uprights = [
+            [px, py, pz + 0.5 * p],
+            [px + wx, py, pz + 0.5 * p],
+            [px, py + wy, pz + 0.5 * p],
+            [px + wx, py + wy, pz + 0.5 * p],
+        ];
+        let u_edges = pick::edges(&body, &uprights, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &u_edges, &[r; 4], &[], Corners::Filled).unwrap();
+        check_upright_cyls(label, &body, r, &mut failures);
+        let body = rt(&body);
+        let k = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let floors = [
+            [px + 0.5 * wx, py, pz],
+            [px + 0.5 * wx, py + wy, pz],
+            [px, py + 0.5 * wy, pz],
+            [px + wx, py + 0.5 * wy, pz],
+            [px + k, py + k, pz],
+            [px + wx - k, py + k, pz],
+            [px + k, py + wy - k, pz],
+            [px + wx - k, py + wy - k, pz],
+        ];
+        let f_edges = pick::edges(&body, &floors, 1e-3 * r).unwrap().unwrap();
+        match blend(&body, Blend::Round, &f_edges, &[r; 8], &[], Corners::Filled) {
+            Ok(_) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    let added = wx * wy * p - rounded_crown_vol(wx, wy, p, r);
+                    if !got.is_finite() || (got - want).abs() > 1e-6 * added {
+                        failures.push(format!("{label}: vol={got:.9} vs want={want:.9}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: second fillet failed: {e:?}")),
+        }
+    }
+
+    // 4. Negative controls far from origin: a second-stage round genuinely below resolution
+    //    (r_top = 0.04999 on r_upright = 0.05) or past the axis (r_top = 0.051) is still refused.
+    for (tag, r_top) in [("below-resolution", 0.04999), ("past-axis", 0.051)] {
+        let ([x, y, z], a, b, c, r) = ([100_000.0, -200_000.0, 50_000.0], 0.6, 0.4, 0.25, 0.05);
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        let uprights = [
+            [x, y, z + 0.5 * c],
+            [x + a, y, z + 0.5 * c],
+            [x, y + b, z + 0.5 * c],
+            [x + a, y + b, z + 0.5 * c],
+        ];
+        let u_edges = pick::edges(&body, &uprights, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &u_edges, &[r; 4], &[], Corners::Filled).unwrap();
+        let body = rt(&body);
+        let k = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let tops = [
+            [x + 0.5 * a, y, z + c],
+            [x + 0.5 * a, y + b, z + c],
+            [x, y + 0.5 * b, z + c],
+            [x + a, y + 0.5 * b, z + c],
+            [x + k, y + k, z + c],
+            [x + a - k, y + k, z + c],
+            [x + k, y + b - k, z + c],
+            [x + a - k, y + b - k, z + c],
+        ];
+        let t_edges = pick::edges(&body, &tops, 1e-3 * r).unwrap().unwrap();
+        match blend(
+            &body,
+            Blend::Round,
+            &t_edges,
+            &[r_top; 8],
+            &[],
+            Corners::Filled,
+        ) {
+            Err(Error::TooLarge { .. }) => {}
+            other => failures.push(format!(
+                "negative control {tag} (r_top={r_top}): expected TooLarge, got {other:?}"
+            )),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32352 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

@@ -49,6 +49,7 @@ fn clicked_browser_folders_toggle_visibility_with_v() {
 #[test]
 fn v_on_the_clicked_origin_row_hides_the_origin() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"One"})).unwrap();
     h.settle();
@@ -515,6 +516,70 @@ fn a_construction_row_renames_on_a_delayed_second_click() {
         "{:?}",
         h.app.menu.rename.as_ref().map(|r| &r.what)
     );
+}
+
+/// #30163: a double-click on a construction plane's row opens its editor instead of renaming
+/// it, as its row in the Features folder does: an open sketch finishes first, and a plane of a
+/// placed component is edited with that component active, which is given back afterwards.
+#[test]
+fn a_double_click_on_a_construction_row_edits_it() {
+    let mut h = Harness::new();
+    let feature = h.app.run("construct.plane.offset", json!({"base":"XY","offset":20,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.tree.expanded.insert("c0/construction".into());
+    h.settle();
+    let editing = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.editing).map(|(id, _)| id);
+    let close = |h: &mut Harness| {
+        crate::dialogs::cancel(&mut h.app);
+        h.settle();
+        // Long enough that the next click is not a double click.
+        h.frames(40);
+    };
+    let datum = json!({"handle": "row:Datum"});
+    h.step(&json!({"click": datum, "double": true})).unwrap();
+    h.frames(30);
+    assert!(h.app.menu.rename.is_none(), "{:?}", h.app.menu.rename.as_ref().map(|r| &r.what));
+    assert_eq!(editing(&h), Some(feature), "the plane's editor opens");
+    close(&mut h);
+
+    h.app.run("sketch.create", json!({"plane":"YZ"})).unwrap();
+    h.settle();
+    h.step(&json!({"click": datum, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(h.app.session.active_sketch, None, "the open sketch finishes");
+    assert_eq!(editing(&h), Some(feature), "and the plane's editor opens");
+    close(&mut h);
+
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    let component = part["component"].as_u64().unwrap();
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    let placement = occurrence_key(&[occurrence]);
+    let peg = h.app.run("construct.plane.offset", json!({"base":"XY","offset":30,"name":"Peg"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let sketch = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.tree.expanded.insert(placement.clone());
+    h.app.tree.expanded.insert(format!("{placement}/construction"));
+    h.settle();
+    h.step(&json!({"click": {"handle": "row:Peg"}, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(editing(&h), Some(peg), "the component's plane's editor opens");
+    assert_eq!(h.app.session.active_component, component, "with its component active");
+    close(&mut h);
+    assert_eq!(h.app.session.active_component, 0, "the design is active again");
+
+    // The component's sketch, opened from its row, finishes, and the plane is still edited
+    // with the component active.
+    h.app.edit_sketch_in(sketch, Some((component, &[occurrence])));
+    h.settle();
+    assert_eq!((h.app.session.active_sketch, h.app.session.active_component), (Some(sketch), component));
+    h.step(&json!({"click": {"handle": "row:Peg"}, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(h.app.session.active_sketch, None, "the component's sketch finishes");
+    assert_eq!(editing(&h), Some(peg), "the plane's editor opens");
+    assert_eq!(h.app.session.active_component, component, "still with its component active");
+    close(&mut h);
+    assert_eq!(h.app.session.active_component, 0, "the design is active again");
 }
 
 #[test]
@@ -1115,6 +1180,62 @@ fn alt_click_group_eye_shows_or_hides_everything_in_the_group() {
     assert!(!h.app.session.folder_hidden(&outer_key) && h.app.body_visible("One") && h.app.body_visible("Two"));
 }
 
+/// #31170: while the Bodies folder or a group is hidden, the rows of a body in it and of the
+/// feature that made it say so, on the eye and on the row, and leave the folder as it is. A row
+/// whose own eye is off only offers to show it.
+#[test]
+fn eyes_in_a_hidden_folder_name_the_folder() {
+    fn tooltip(h: &mut Harness, at: &str) -> Vec<String> {
+        let mut texts = Vec::new();
+        h.step(&json!({"move":[5,5]})).unwrap();
+        h.frames(3);
+        h.step(&json!({"move":{"handle":at}})).unwrap();
+        h.frames(6);
+        for clipped in &h.shapes {
+            crate::ui_kit::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    texts.push(text.galley.job.text.clone());
+                }
+            });
+        }
+        texts
+    }
+    let mut h = Harness::new();
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    three_bodies(&mut h);
+    let group =
+        h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":["One"],"name":"Frame"})).unwrap()["group"].as_u64().unwrap();
+    h.app.tree.expanded.insert("c0/features".into());
+    h.settle();
+    let says = |texts: &[String], note: &str| texts.iter().any(|text| text.contains(note));
+    for at in ["eye:One", "row:One", "eye:Box1"] {
+        let texts = tooltip(&mut h, at);
+        assert!(!says(&texts, "Hidden by the folder"), "{at}, all shown: {texts:?}");
+    }
+    for (key, name) in [("c0/bodies".to_string(), "Bodies"), (format!("c0/g{group}"), "Frame")] {
+        h.app.run("browser.visibility", json!({"tree_folders":[key],"visible":false})).unwrap();
+        h.settle();
+        let note = format!("Hidden by the folder {name}. Show the folder to see it.");
+        for at in ["eye:One", "row:One", "eye:Box1", "row:Box1"] {
+            let texts = tooltip(&mut h, at);
+            assert!(says(&texts, &note), "{at} in hidden {name}: {texts:?}");
+        }
+        // Off and on again by its own eye: the folder stays hidden, and the eye still says so.
+        h.step(&json!({"click":{"handle":"eye:Box1"}})).unwrap();
+        h.settle();
+        assert!(body_hidden(&h, "One"));
+        let texts = tooltip(&mut h, "eye:Box1");
+        assert!(!says(&texts, &note), "its own eye is off: {texts:?}");
+        h.step(&json!({"click":{"handle":"eye:Box1"}})).unwrap();
+        h.settle();
+        assert!(!body_hidden(&h, "One") && h.app.session.folder_hidden(&key) && !h.app.body_visible("One"));
+        let texts = tooltip(&mut h, "eye:Box1");
+        assert!(says(&texts, &note), "its own eye is on again: {texts:?}");
+        h.app.run("browser.visibility", json!({"tree_folders":[key],"visible":true})).unwrap();
+        h.settle();
+    }
+}
+
 /// Alt-click on the Sketches folder's eye shows every sketch in it, grouped or not, and hides
 /// them all when all of them show; the folder's menu names the same action (#29117).
 #[test]
@@ -1388,6 +1509,7 @@ fn row_drag_held_at_the_rows_bottom_edge_scrolls_them() {
 #[test]
 fn eye_drag_from_the_origin_is_its_own_undo_step_and_leaves_an_earlier_show_alone() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
     h.app.run("browser.visibility", json!({"items":["One"],"visible":false})).unwrap();
     h.app.run("browser.visibility", json!({"items":["One"],"visible":true})).unwrap();

@@ -32,11 +32,12 @@ pub enum Verdict {
 /// Code, Codex and the like, driving the app over MCP) already reads and writes the user's files,
 /// runs code and reaches the network itself, so the gate asks it nothing about files, plugins or
 /// uploads: asking would protect nothing. It is asked only before undoing the user's own work
-/// from before its turn. A model behind an endpoint has no tools but the app's: it is asked about
-/// every file, plugin run and upload, and about any text that reads as a path, so a prompt in a
-/// design or a page can't reach the user's files through the app. Unknown agents are taken to be
-/// endpoints. Malformed requests (parameters that are not named fields, a batch without steps)
-/// are refused for every agent.
+/// from before its turn, or throwing away a design's unsaved changes (`document.close` with
+/// `discard`), which no file of its own brings back. A model behind an endpoint has no tools but
+/// the app's: it is asked about every file, plugin run and upload, and about any text that reads
+/// as a path, so a prompt in a design or a page can't reach the user's files through the app.
+/// Unknown agents are taken to be endpoints. Malformed requests (parameters that are not named
+/// fields, a batch without steps) are refused for every agent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Reach {
     /// The app's tools are its only way to files.
@@ -138,9 +139,25 @@ fn propagate_writes(params: &Value) -> bool {
     !matches!(params.get("dry_run"), None | Some(Value::Null) | Some(Value::Bool(true)))
 }
 
+/// What "Always allow" remembers for `document.close` that throws away unsaved changes: not the
+/// key of a plain close, so an answer given for closing a saved design never covers it.
+const CLOSE_DISCARD_KEY: &str = "document.close (discard)";
+
+/// Whether `document.close` with `params` may throw away unsaved changes: any `discard` but
+/// none, null or false (one of another type is refused by the engine).
+fn close_discards(params: &Value) -> bool {
+    !matches!(params.get("discard"), None | Some(Value::Null) | Some(Value::Bool(false)))
+}
+
 /// The key "Always allow" remembers for the command `id` (registered) run with `params`.
 fn approval_key(id: &str, params: &Value) -> String {
-    if id == "assembly.propagate" && propagate_writes(params) { PROPAGATE_WRITE_KEY.into() } else { id.into() }
+    if id == "assembly.propagate" && propagate_writes(params) {
+        PROPAGATE_WRITE_KEY.into()
+    } else if id == "document.close" && close_discards(params) {
+        CLOSE_DISCARD_KEY.into()
+    } else {
+        id.into()
+    }
 }
 
 /// Parameter names that are a file in some commands and geometry in others (`path`: a sweep's or
@@ -399,6 +416,10 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     // Undo past this turn's first change takes back the user's own work.
     if id == "edit.undo" && undo_left == 0 {
         return Verdict::Ask(format!("{id} (a step from before this message)"));
+    }
+    // So does closing a design and throwing away its unsaved changes, whoever the agent is.
+    if id == "document.close" && close_discards(params) {
+        return Verdict::Ask(format!("{id}: close the design and throw away its unsaved changes"));
     }
     // An agent program has the machine already: files, plugins and uploads are no question.
     if reach == Reach::OwnFiles {
@@ -1434,5 +1455,31 @@ mod tests {
         }
         // The command itself is judged the same way whatever was remembered.
         assert!(matches!(request("engine.execute", &real, 0), Verdict::Ask(_)));
+    }
+
+    /// Closing a design and throwing away its unsaved changes asks every agent, an agent program
+    /// too, alone or as a batch step, under a key of its own: "Always allow" for a plain close
+    /// never covers it. A plain close is judged as before.
+    #[test]
+    fn closing_with_discard_asks_every_agent_under_its_own_key() {
+        solidcraft_engine_app::install();
+        let close = |p: Value| json!({"command": "document.close", "params": p});
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            for p in [json!({"discard": true}), json!({"document_id": "a", "discard": true}), json!({"discard": "yes"})] {
+                let verdict = request_as("engine.execute", &close(p.clone()), 5, reach);
+                assert!(matches!(verdict, Verdict::Ask(ref a) if a.contains("throw away")), "{reach:?} {p}: {verdict:?}");
+                assert_eq!(asking_keys_as("engine.execute", &close(p.clone()), 5, reach), [CLOSE_DISCARD_KEY], "{reach:?} {p}");
+            }
+            let batch = json!({"commands": [{"command": "solid.box"}, close(json!({"discard": true}))]});
+            assert!(matches!(request_as("engine.batch", &batch, 5, reach), Verdict::Ask(_)), "{reach:?}");
+            assert_eq!(asking_keys_as("engine.batch", &batch, 5, reach), [CLOSE_DISCARD_KEY], "{reach:?}");
+        }
+        for p in [json!({}), json!({"discard": false}), json!({"discard": null})] {
+            assert_eq!(tool_key("engine.execute", &close(p.clone())), "document.close", "{p}");
+            assert!(matches!(request("engine.execute", &close(p.clone()), 5), Verdict::Ask(_)), "{p}");
+            assert_eq!(request_as("engine.execute", &close(p.clone()), 5, Reach::OwnFiles), Verdict::Run { change: true }, "{p}");
+        }
+        let spelled = json!({"id": " DOCUMENT.CLOSE ", "params": {"discard": true}});
+        assert_eq!(tool_key("engine.execute", &spelled), CLOSE_DISCARD_KEY);
     }
 }
