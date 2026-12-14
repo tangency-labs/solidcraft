@@ -297,7 +297,7 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], want: Option<&std::collec
         // The same curves can bound another region now (a line moved across a neighbour leaves the
         // piece that was picked without one of its curves and the rest of the disc bounded by all of
         // them): a region lying on the other side of a saved curve is not the one that was picked.
-        let other_side = |profile: &solidcraft_sketch::Profile| match (want, curve_sides(&alone, profile)) {
+        let other_side = |profile: &solidcraft_sketch::Profile| match (want, piece_sides(&alone, profile)) {
             (Some(want), Some(sides)) => want
                 .iter()
                 .any(|(id, saved)| sides.get(*id).is_some_and(|side| saved != side && *saved != CurveSide::Both && *side != CurveSide::Both)),
@@ -330,7 +330,7 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], want: Option<&std::collec
     // side of both. Dropped before counting. A region whose sides cannot be told stays, and so does
     // a side `Both` (a slit ring's), which is never the other side.
     let found: Vec<Option<std::collections::BTreeMap<String, CurveSide>>> =
-        ss.profiles.iter().map(|profile| want.and(curve_sides(sketch, profile))).collect();
+        ss.profiles.iter().map(|profile| want.and(piece_sides(sketch, profile))).collect();
     let differs = |saved: &CurveSide, side: &CurveSide| saved != side && *saved != CurveSide::Both && *side != CurveSide::Both;
     fn shared_with<'a>(stored: &BTreeSet<&str>, profile: &'a solidcraft_sketch::Profile) -> BTreeSet<&'a str> {
         profile.outer_curves.iter().map(String::as_str).filter(|id| stored.contains(id)).collect()
@@ -342,12 +342,10 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], want: Option<&std::collec
         .zip(&found)
         .map(|(profile, sides)| match (want, sides) {
             (Some(want), Some(sides)) => {
-                let shared = shared_with(&stored, profile);
-                shared.len() >= 2
-                    && shared.iter().all(|id| match (want.get(id), sides.get(*id)) {
-                        (Some(saved), Some(side)) => !differs(saved, side),
-                        _ => true,
-                    })
+                // Only curves whose side is told count: one left out is neither kept nor changed.
+                let told: Vec<(&CurveSide, &CurveSide)> =
+                    shared_with(&stored, profile).iter().filter_map(|id| want.get(id).zip(sides.get(*id))).collect();
+                told.len() >= 2 && told.iter().all(|(saved, side)| !differs(saved, side))
             }
             _ => false,
         })
@@ -385,19 +383,6 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], want: Option<&std::collec
             mirrored && lacking_deleted && !rival && end_to_end
         })
         .collect();
-    // A region with more new curves than saved ones is another region altogether (the whole disc
-    // once a line has moved across its neighbour, however many saved curves it also holds). It is
-    // set aside when a region with fewer new curves than saved ones stands beside it, but only
-    // while every saved curve is still in the sketch: a deleted one explains the new curves.
-    let nothing_deleted = stored.iter().all(|id| sketch.curves.iter().any(|curve| curve.id == **id));
-    let mostly_saved = |profile: &solidcraft_sketch::Profile| count(profile, false) < count(profile, true);
-    let eligible: Vec<bool> = if nothing_deleted
-        && ss.profiles.iter().zip(&eligible).any(|(profile, ok)| *ok && mostly_saved(profile) && count(profile, true) * 2 >= stored.len())
-    {
-        ss.profiles.iter().zip(&eligible).map(|(profile, ok)| *ok && mostly_saved(profile)).collect()
-    } else {
-        eligible
-    };
     let live = || ss.profiles.iter().zip(&eligible).filter(|(_, ok)| **ok).map(|(profile, _)| profile);
     let best = live().map(|profile| count(profile, true)).max()?;
     if best == 0 || best.saturating_mul(2) < stored.len() {
@@ -881,6 +866,75 @@ fn text_capture(ss: &SolvedSketch, checked: &[usize]) -> Option<ProfileSel> {
 /// circle and still be a piece of it: the pieces are made from the curves, so only rounding
 /// separates them.
 const SIDE_TOL: f64 = 1e-9;
+
+/// [`curve_sides`] for comparing a region with a saved pick, where a piece that lies on no curve
+/// to the tolerance must not hide the others. Piece `k` of the outer loop belongs to the curve the
+/// region builder named for it (`outer_curves[k]`); geometry only says which side of that one
+/// curve it is on: first to `SIDE_TOL`, then, for a straight piece longer than `PIECE_LONG`, to
+/// `PIECE_MISS` (the builder moves ends by up to 1e-3 to close a corner). A curve with a piece that
+/// cannot be told is left out whole: neither kept nor on the other side. When the two lists differ
+/// in length, or a curve is not a line, arc or circle, this is [`curve_sides`].
+fn piece_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::Profile) -> Option<std::collections::BTreeMap<String, CurveSide>> {
+    use cad_values::Seg2;
+    use solidcraft_kernel::planar;
+    use solidcraft_sketch::CurveKind;
+    const PIECE_MISS: f64 = 1e-3;
+    const PIECE_LONG: f64 = 4e-3;
+    let segs = &profile.region.outer.segs;
+    if segs.len() != profile.outer_curves.len() || segs.len() > 4096 {
+        return curve_sides(sketch, profile);
+    }
+    let ids = solidcraft_sketch::distinct_curves(&profile.outer_curves);
+    if ids.is_empty() || ids.len() > 512 || !ids.iter().all(|id| is_analytic(sketch, id)) {
+        return curve_sides(sketch, profile);
+    }
+    let at = |i: usize| sketch.points.get(i).map(|p| <[f64; 2]>::from(p.pos));
+    let mut sides: std::collections::BTreeMap<String, CurveSide> = std::collections::BTreeMap::new();
+    let mut untold: BTreeSet<&str> = BTreeSet::new();
+    for (seg, id) in segs.iter().zip(&profile.outer_curves) {
+        let Some(curve) = sketch.curves.iter().find(|curve| &curve.id == id) else {
+            return curve_sides(sketch, profile);
+        };
+        let side = match (seg, &curve.kind) {
+            (Seg2::Line { a, b }, CurveKind::Line { a: p, b: q }) => {
+                let (Some(p), Some(q)) = (at(*p), at(*q)) else { return curve_sides(sketch, profile) };
+                let (dx, dy) = (b.x - a.x, b.y - a.y);
+                let length = (dx * dx + dy * dy).sqrt();
+                let ask = |tol: f64| planar::left_side_along_line((*a).into(), (*b).into(), p, q, tol);
+                ask(SIDE_TOL)
+                    .or_else(|| if length > PIECE_LONG { ask(PIECE_MISS) } else { None })
+                    .map(|left| if left { CurveSide::Left } else { CurveSide::Right })
+            }
+            (Seg2::Arc { center, radius, sweep, .. }, CurveKind::Circle { .. } | CurveKind::Arc { .. }) => {
+                let (c, r) = match curve.kind {
+                    CurveKind::Circle { c, r } => (at(c), Some(r)),
+                    CurveKind::Arc { c, a, .. } => match (at(c), at(a)) {
+                        (Some(c), Some(a)) => (Some(c), Some(planar::distance(c, a))),
+                        _ => (None, None),
+                    },
+                    _ => (None, None),
+                };
+                let (Some(c), Some(r)) = (c, r) else { return curve_sides(sketch, profile) };
+                planar::left_side_inside_circle((*center).into(), *radius, *sweep, c, r, SIDE_TOL)
+                    .map(|inside| if inside { CurveSide::Inside } else { CurveSide::Outside })
+            }
+            _ => None,
+        };
+        match side {
+            None => {
+                untold.insert(id.as_str());
+            }
+            Some(side) => {
+                let found = sides.entry(id.clone()).or_insert(side);
+                if *found != side {
+                    *found = CurveSide::Both;
+                }
+            }
+        }
+    }
+    sides.retain(|id, _| !untold.contains(id.as_str()));
+    Some(sides)
+}
 
 /// The side of each curve of `profile`'s outer loop that the profile lies on. The outer loop
 /// runs counter-clockwise, with the region on its left; each piece is matched to the one curve of
