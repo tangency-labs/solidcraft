@@ -769,23 +769,6 @@ impl Bounded {
         Self { f, err }
     }
 
-    /// One half of the square: `[0, 1/2]` or `[1/2, 1]` (`upper`) in the first parameter
-    /// (`along_u`) or in the second, the other parameter whole ([`Bernstein2::restrict`]): one
-    /// de Casteljau split at 1/2 in that parameter, as [`Self::quarter`] in one direction.
-    #[must_use]
-    pub fn half(&self, along_u: bool, upper: bool) -> Self {
-        let (a, b) = if upper { (0.5, 1.0) } else { (0.0, 0.5) };
-        let f = if along_u {
-            self.f.restrict(a, b, 0.0, 1.0)
-        } else {
-            self.f.restrict(0.0, 1.0, a, b)
-        };
-        let (du, dv) = f.degrees();
-        let levels = if along_u { du } else { dv };
-        let err = rounded_up(self.err + gamma(levels) * self.f.max_abs_coefficient());
-        Self { f, err }
-    }
-
     /// `self(v, u)` with the same error bound.
     #[must_use]
     pub fn transpose_uv(&self) -> Self {
