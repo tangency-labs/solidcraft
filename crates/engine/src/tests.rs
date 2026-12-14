@@ -2137,6 +2137,20 @@ fn script_runs_commands() {
     assert!(s.run_script(&json!([{"command": "Nope"}])).is_err());
 }
 
+/// A step's `params` that is text or a list is refused at its step, not run as no parameters.
+#[test]
+fn a_script_step_whose_params_are_not_an_object_is_refused_unrun() {
+    for params in [json!("{\"plane\": \"XZ\"}"), json!([{"plane": "XZ"}]), json!(5), json!(true)] {
+        let mut s = Session::default();
+        let script = json!([{"command": "sketch.create", "params": {"plane": "XY"}}, {"command": "component.create", "params": params}]);
+        let e = s.run_script(&script).unwrap_err().to_string();
+        assert!(e.contains("step 2 (component.create): `params` must be an object"), "{params}: {e}");
+        assert!(s.doc.components.is_empty(), "{params}: the step ran");
+    }
+    let mut s = Session::default();
+    s.run_script(&json!([{"command": "sketch.create", "params": null}])).unwrap();
+}
+
 /// Keys no command's contract allows, which [`hostile_params_never_panic`] gives every command
 /// with a contract alongside its own keys.
 const UNKNOWN_KEYS: [&str; 2] = ["", "not_a_key_of_any_command"];

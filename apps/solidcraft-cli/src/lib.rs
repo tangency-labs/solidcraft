@@ -2165,6 +2165,9 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
         Some(t) => serde_json::from_str(t).map_err(|e| format!("params: {e}"))?,
         None => json!({}),
     };
+    if !p.is_object() && !p.is_null() {
+        return Err("exec: params must be a JSON object, such as '{\"plane\": \"XZ\"}'".into());
+    }
     let mut s = match input {
         Some(path) => load(path)?,
         None => Session::default(),
