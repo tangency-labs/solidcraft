@@ -2322,6 +2322,17 @@ pub fn named_round_radius(doc: &Document, st: &ModelState, o: &JointOrigin) -> O
     face::named_round(doc, st, comp, *pick, name, None).ok().flatten().map(|r| r.cylinder.radius)
 }
 
+/// Whether a circle-centre origin still takes the end it names: `Some(true)` when a rim of its
+/// named round face meets the face its `end` names, `Some(false)` when neither rim does (it then
+/// takes the end nearer its pick, which can be another edge of the hole). `None`: another snap,
+/// no face or no end named, or the named face is gone or not round. By the names alone, as
+/// [`named_round_radius`].
+pub fn named_end_kept(doc: &Document, st: &ModelState, o: &JointOrigin) -> Option<bool> {
+    let Snap::CircleCenter { pick, face: Some(name), end: Some(end), .. } = &o.snap else { return None };
+    let comp = component_of(doc, o.part()).ok()?;
+    face::named_end_meets(doc, st, comp, *pick, name, end)
+}
+
 /// Where a joint origin picked on the placement `path` (occurrence ids from the root) goes: the
 /// deepest occurrence of the path that [`occurrence_world`] places there (every occurrence above
 /// it is its component's first), and the occurrences below it, which the origin is `inside`. A
