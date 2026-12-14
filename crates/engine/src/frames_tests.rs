@@ -3416,9 +3416,9 @@ fn extrude_and_revolve_up_to_a_point_find_the_target_where_it_is_shown() {
 }
 
 /// A face extruded up to a point on a part whose move is not captured: the extrude captures the
-/// position of the face's own part first, and the point stays where it is shown. A 10 x 10 face
-/// run 15 mm up to the ceiling holds 1500 mm3, whether the ceiling is in the face's part (which
-/// is then captured with it) or in another part moved the same way.
+/// position of the face's own part first, and a point on that part stays where it is shown. A
+/// point on another part whose move stays pending is read where the design has that part, as a
+/// sketch profile reads it. A 10 x 10 face run 15 mm up to the ceiling holds 1500 mm3.
 #[test]
 fn a_face_extruded_up_to_a_point_on_a_moved_part_ends_where_it_is_shown() {
     let source = |s: &mut Session| {
@@ -3427,11 +3427,17 @@ fn a_face_extruded_up_to_a_point_on_a_moved_part_ends_where_it_is_shown() {
     let ceiling = |s: &mut Session| {
         run(s, "solid.box", json!({"length": 30, "width": 30, "height": 2, "corner": [-10, -10, 25], "operation": "new", "body_name": "Ceiling"}));
     };
-    let extrude = |s: &mut Session, frame: &solidcraft_doc::Mat, placing: (Active, bool)| {
-        let p = json!({"face": shown(frame, 5.0, 5.0, 10.0), "face_body": "Source", "to": shown(frame, 5.0, 5.0, 25.0), "operation": "new", "body_name": "Rod"});
+    let extrude = |s: &mut Session, face_frame: &solidcraft_doc::Mat, to_frame: &solidcraft_doc::Mat, placing: (Active, bool), what: &str| {
+        let p = json!({
+            "face": shown(face_frame, 5.0, 5.0, 10.0),
+            "face_body": "Source",
+            "to": shown(to_frame, 5.0, 5.0, 25.0),
+            "operation": "new",
+            "body_name": "Rod"
+        });
         run(s, "solid.extrude", p);
         let got = body_volume(s, "Rod");
-        assert!((got - 1500.0).abs() < 1e-3, "{placing:?}: the face ran to {got}, want 1500");
+        assert!((got - 1500.0).abs() < 1e-3, "{placing:?} {what}: the face ran to {got}, want 1500");
     };
     for placing in PLACINGS {
         let both = |s: &mut Session| {
@@ -3439,18 +3445,75 @@ fn a_face_extruded_up_to_a_point_on_a_moved_part_ends_where_it_is_shown() {
             ceiling(s);
         };
         let (mut s, frame) = turned_part(both, true, placing);
-        extrude(&mut s, &frame, placing);
+        extrude(&mut s, &frame, &frame, placing, "ceiling in the face's part");
     }
-    // The ceiling in its own part, moved as far as the face's part and not captured either.
+    // The ceiling in its own part, moved +100 and not captured, while the face's part is not
+    // moved: the point is read where the design has the lid (z 25), not where it is shown
+    // (z 125), so the rod is 15 mm high, not 115 mm.
     let mut s = Session::default();
-    let mut frame = solidcraft_doc::IDENTITY;
-    for (part, body) in [("Part", &source as &dyn Fn(&mut Session)), ("Lid", &ceiling)] {
-        run(&mut s, "component.activate", json!({"component": "root"}));
-        run(&mut s, "component.create", json!({"name": part, "grounded": false}));
-        body(&mut s);
-        run(&mut s, "occurrence.move", json!({"occurrence": format!("{part}:1"), "translate": [0, 0, 100], "capture": false}));
-        frame = s.active_component_frame();
-    }
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    source(&mut s);
     run(&mut s, "component.activate", json!({"component": "root"}));
-    extrude(&mut s, &frame, (Active::Root, false));
+    run(&mut s, "component.create", json!({"name": "Lid", "grounded": false}));
+    ceiling(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Lid:1", "translate": [0, 0, 100], "capture": false}));
+    let lid_frame = s.active_component_frame();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    extrude(&mut s, &solidcraft_doc::IDENTITY, &lid_frame, (Active::Root, false), "ceiling in a moved lid part");
+}
+
+/// A pipe and a sweep along an edge of a block in a part moved and turned in the assembly, with
+/// the part, the root or another component active, the moves captured or left pending: the edge
+/// is picked where the part is shown. With the root or another component active and the moves
+/// pending, it was looked for where the design has the part, and both were refused ("no edge
+/// near a picked point"). A 4 mm tube along the block's 40 mm edge holds pi * 2^2 * 40 mm3. The
+/// point is given as `[x, y, z]` and as `{x, y, z}`.
+///
+/// The tube is a body of the active component, built where the design has the block's edge. It
+/// lies on the edge as shown, except with the root or another component active and the moves
+/// pending: then it lies on the edge once the move is reverted, as a construction picked there does.
+#[test]
+fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
+    let build = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        run(s, "sketch.create", json!({"plane": "YZ", "name": "Prof"}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let want = std::f64::consts::PI * 4.0 * 40.0;
+    for placing in PLACINGS {
+        for object in [false, true] {
+            let (mut s, frame) = turned_part(build, true, placing);
+            let at = shown(&frame, 20.0, 0.0, 0.0);
+            let at = if object { json!({"x": at[0], "y": at[1], "z": at[2]}) } else { at };
+            let edge = json!({"path_body": "Block", "path_edges": [at], "operation": "new"});
+            let mut pipe = edge.clone();
+            pipe["diameter"] = json!(4);
+            pipe["body_name"] = json!("Tube");
+            run(&mut s, "solid.pipe", pipe);
+            let mut sweep = edge;
+            sweep["sketch"] = json!("Prof");
+            sweep["body_name"] = json!("Rail");
+            run(&mut s, "solid.sweep", sweep);
+            for body in ["Tube", "Rail"] {
+                let got = body_volume(&s, body);
+                assert!((got - want).abs() < 1e-3 * want, "{placing:?}: {body} holds {got}, want {want}");
+            }
+            let (active, captured) = placing;
+            let designed = Vec3::new(20.0, 0.0, 0.0);
+            let shown_middle = solidcraft_doc::apply_point(&frame, designed);
+            let lies_about = |s: &Session, about: Vec3| {
+                for body in ["Tube", "Rail"] {
+                    let (lo, hi) = world_bbox(s, body);
+                    let middle = (lo + hi) * 0.5;
+                    assert!(middle.dist(about) < 0.1, "{placing:?}: {body} lies about {middle:?}, want {about:?}");
+                }
+            };
+            lies_about(&s, if captured || matches!(active, Active::Part) { shown_middle } else { designed });
+            if !captured {
+                run(&mut s, "component.revert_position", json!({}));
+                lies_about(&s, designed);
+            }
+        }
+    }
 }
