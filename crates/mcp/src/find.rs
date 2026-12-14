@@ -13,6 +13,8 @@ pub(crate) const DEFAULT_LIMIT: usize = 5;
 pub(crate) const MAX_LIMIT: usize = 25;
 /// How much of a command's parameter notes a match carries unless `detail` asks for all of it.
 const DOC_CHARS: usize = 400;
+/// SPIKE: notes longer than this are not sent whole with `detail` (solid.hole's are 11 KB).
+const LONG_DOC: usize = 2500;
 /// Longest query read; the rest is ignored.
 const MAX_QUERY_CHARS: usize = 200;
 /// Most issues one refused `call_command` names.
@@ -101,6 +103,18 @@ pub(crate) fn find_commands(specs: &[&CommandSpec], a: &Map<String, Value>) -> R
         .into_iter()
         .map(|spec| {
             let mut e = entry(spec, detail);
+            // SPIKE (RFC #32260): full notes longer than this come back as their start plus the
+            // parameter names, asking for the ones needed (`params`), unless `full: true`.
+            let full = a.get("full").and_then(Value::as_bool).unwrap_or(false);
+            if detail && only.is_none() && !full && spec.params.chars().count() > LONG_DOC {
+                e["doc"] = json!(clip(spec.params, DOC_CHARS * 2));
+                e["parameters"] = json!(all_param_names(spec.params));
+                e["more"] = json!(format!(
+                    "{} chars of notes: ask for the ones you need, find_commands {{\"query\": \"{}\", \"params\": [names]}} (or \"full\": true for all)",
+                    spec.params.chars().count(),
+                    spec.id
+                ));
+            }
             if let Some(names) = &only {
                 let (notes, missing) = param_notes(spec.params, names);
                 e["doc"] = json!(notes);
@@ -177,6 +191,39 @@ fn param_notes(params: &str, names: &[String]) -> (String, Vec<String>) {
     }
     let missing = names.iter().zip(found).filter(|(_, f)| !f).map(|(n, _)| n.clone()).collect();
     (out.join("; "), missing)
+}
+
+/// Every parameter name the notes define, in order, once each.
+fn all_param_names(params: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in split_parts(params) {
+        for k in part_keys(part) {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+    }
+    out
+}
+
+/// The notes split at `; ` outside brackets.
+fn split_parts(params: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0i32, 0usize);
+    let bytes = params.as_bytes();
+    for (i, c) in params.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ';' if depth <= 0 && bytes.get(i + 1) == Some(&b' ') => {
+                parts.push(&params[start..i]);
+                start = i + 2;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&params[start..]);
+    parts
 }
 
 /// The parameter names a part of the notes defines: outside brackets, the names before its
