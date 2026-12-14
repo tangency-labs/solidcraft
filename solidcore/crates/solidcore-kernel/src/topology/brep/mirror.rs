@@ -37,6 +37,14 @@
 //! keeps the face's parameters. The debug drawing code is omitted. No recursion is
 //! introduced here.
 //!
+//! A torus stays a torus (not upstream, #26246). `CopyAndAddAnalytics` has no torus, so
+//! upstream's reflected torus face comes back as a surface of revolution or a bare B-spline,
+//! where a reflected plane, cylinder, cone or sphere keeps its kind. For a face whose surface
+//! is a torus the mirrored torus is built from the source's numbers (the mirrored origin and
+//! axis in a right-handed frame, the same radii) on the reflected NURB
+//! ([`AnalyticSupport::build`], which proves the two agree); where it does not prove, the
+//! face takes upstream's copy. Recognition is not changed: no other surface becomes a torus.
+//!
 //! [`transform_matrix`] runs upstream's steps and branches in order: the low-work
 //! test (where its `AngleBetween` fails, `degenerate_low_work_transform` applies
 //! upstream's reading of the matrix only when the result passes the Level 2 check),
@@ -54,7 +62,8 @@ use crate::geom::matrix::Matrix;
 use crate::kernel::Kernel;
 use crate::math::{Vec3, EFF_ZERO, EFF_ZERO_RAD, HALF_PI};
 use crate::query::brep::BrepQuery;
-use crate::surface::surface::p2::SurfaceKind;
+use crate::surface::implicit::AnalyticSupport;
+use crate::surface::surface::p2::{Surface, SurfaceKind};
 use crate::topology::brep::p1::{
     curve_owners, reverse_reflection_edgeuses, surface_owners, swap_reflection_shells,
     SetRegionVoidType,
@@ -183,15 +192,19 @@ fn mirror_in(
         // points at the same parameters, or stays an exact copy, WR-450). So the face keeps
         // the rectangle it had, as `Transform` keeps it when it moves a surface in place.
         let domain = b.face(face)?.uv_domain;
-        let tmp_surface = b
+        let source = b
             .face(face)?
             .surface
             .as_ref()
-            .ok_or_else(|| SolidError::topology(OP, TopologyFailure::FaceWithoutSurface))?
-            .create_mirror_surface(k, mirror_plane)?;
+            .ok_or_else(|| SolidError::topology(OP, TopologyFailure::FaceWithoutSurface))?;
+        let tmp_surface = source.create_mirror_surface(k, mirror_plane)?;
 
         // Copy pTmpSurface for new face, when possible as an analytic surface
-        let new_surface = tmp_surface.copy_and_add_analytics(k)?;
+        // (not upstream, #26246: a torus from the source's own numbers)
+        let new_surface = match mirrored_torus(k, source, &tmp_surface, mirror_plane)? {
+            Some(torus) => torus,
+            None => tmp_surface.copy_and_add_analytics(k)?,
+        };
         drop(tmp_surface);
         let mut modified = Vec::new();
         replace_surface(
@@ -250,6 +263,49 @@ fn mirror_in(
         result?;
     }
     Ok(())
+}
+
+/// Not upstream (#26246): the mirror image of the torus `source` on `mirrored`, its NURB
+/// reflected: the torus about the mirrored origin and axis, in a right-handed frame, with the
+/// source's radii. `None` where `source` is no torus, or the torus does not prove on the
+/// reflected NURB ([`AnalyticSupport::build`]).
+///
+/// # Errors
+///
+/// An unported or cancelled error of [`AnalyticSupport::build`].
+fn mirrored_torus(
+    k: &Kernel,
+    source: &Surface,
+    mirrored: &Surface,
+    mirror_plane: &Axis2Placement,
+) -> Result<Option<Surface>> {
+    let (
+        Some(AnalyticSupport::Torus {
+            placement,
+            major_radius,
+            minor_radius,
+        }),
+        SurfaceKind::BSpline(form),
+    ) = (AnalyticSupport::of(source), mirrored.kind())
+    else {
+        return Ok(None);
+    };
+    // the reflection turns the frame left-handed: the y axis is turned back, so the z axis
+    // is the mirrored axis
+    let support = AnalyticSupport::Torus {
+        placement: Axis2Placement::new(
+            mirror_plane.mirror_point(placement.origin()),
+            mirror_plane.mirror_vector(placement.x_axis()),
+            -mirror_plane.mirror_vector(placement.y_axis()),
+        ),
+        major_radius,
+        minor_radius,
+    };
+    match support.build(k, form.copy()) {
+        Ok(torus) => Ok(Some(torus)),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Replace mapped vertices, edge curves, and face surfaces on `b`, rebuild UV trim curves
@@ -924,6 +980,115 @@ mod tests {
         let volume = brep_volume_default(&k, &mut b, 1e-8).unwrap();
         let want = 2.0 * crate::math::PI * crate::math::PI * 40.0 * 12.0 * 12.0;
         assert!((volume - want).abs() <= 1e-9 * want, "{volume} {want}");
+    }
+
+    /// A sheet of one face: the torus of radii `major` and `minor` about the +x axis through
+    /// (10, 2, 4), over the major and tube angles of `domain` (degrees).
+    fn torus_patch(
+        k: &mut Kernel,
+        major: f64,
+        minor: f64,
+        domain: crate::geom::extent2d::Extent2d,
+        inside_out: bool,
+    ) -> Brep {
+        use crate::surface::surface::p2::Surface;
+        use crate::surface::torus::{Torus, TorusOptions};
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+
+        let frame = Axis2Placement::new(Vec3::new(10.0, 2.0, 4.0), Vec3::Y, Vec3::Z);
+        let options = TorusOptions {
+            swap_uv: false,
+            inside_out,
+            circle_nurb: None,
+        };
+        let torus =
+            Torus::create_canonical(k, &frame, major, minor, options, Some(&domain)).unwrap();
+        assert_eq!(torus.inside_out(), inside_out);
+        let surface = Surface::from(torus);
+        let uv = surface.natural_uv_domain_with_nurb(k).unwrap();
+        let tol = crate::geom::tol::USE_DEFAULT;
+        let mut b = crate::topology::brep::p3::new_brep(k, tol, tol).unwrap();
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let key = |f| arena_identity(CacheObject::Face(f));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &key,
+        };
+        create_face_from_surface(k, &mut b, Some(surface), &uv, &mut fenv).unwrap();
+        b
+    }
+
+    /// Mirrors [`torus_patch`] in x = 0: the face is held as the torus of the same radii
+    /// about the mirrored centre and axis, and at each of its parameters is at the mirror
+    /// image of the source's point. The body stays valid.
+    fn a_mirrored_patch_is_the_torus(k: &mut Kernel, mut b: Brep, major: f64, minor: f64) {
+        assert!(level2_valid(k, &mut b));
+        let face = p1::faces(&b, None).unwrap()[0];
+        let domain = b.face(face).unwrap().uv_domain;
+        let samples: Vec<_> = [0.0, 0.3, 0.5, 0.8, 1.0]
+            .iter()
+            .flat_map(|&u| [0.0, 0.2, 0.55, 1.0].map(|v| domain.evaluate(u, v)))
+            .collect();
+        let at = |k: &Kernel, b: &Brep| -> Vec<Vec3> {
+            let surface = b.face(face).unwrap().surface.as_ref().unwrap();
+            samples
+                .iter()
+                .map(|&uv| surface.evaluate_point(k, uv).unwrap())
+                .collect()
+        };
+        let before = at(k, &b);
+        let matrix = [
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        transform_matrix(k, &mut b, &matrix, true).unwrap();
+        let surface = b.face(face).unwrap().surface.as_ref().unwrap();
+        let SurfaceKind::Torus(torus) = surface.kind() else {
+            panic!("the face is held as {}", surface.type_string());
+        };
+        assert!(
+            (torus.major_radius() - major).abs() < 1e-12
+                && (torus.minor_radius() - minor).abs() < 1e-12
+        );
+        let position = torus.base().position();
+        assert!((position.origin() - Vec3::new(-10.0, 2.0, 4.0)).length() < 1e-12);
+        assert!((position.z_axis() + Vec3::X).length() < 1e-12);
+        assert_eq!(b.face(face).unwrap().uv_domain, domain);
+        for (got, p) in at(k, &b).iter().zip(&before) {
+            let want = Vec3::new(-p.x, p.y, p.z);
+            assert!((*got - want).length() < 1e-9, "{got:?}, expected {want:?}");
+        }
+        assert!(level2_valid(k, &mut b));
+    }
+
+    /// A patch of a ring torus whose tube runs against its frame (inside out), neither angle
+    /// a full turn.
+    #[test]
+    fn a_reflected_inside_out_torus_patch_stays_a_torus() {
+        use crate::geom::extent2d::Extent2d;
+        let mut k = Kernel::default();
+        let domain = Extent2d::from_bounds(20.0, 30.0, 110.0, 140.0);
+        let b = torus_patch(&mut k, 40.0, 12.0, domain, true);
+        a_mirrored_patch_is_the_torus(&mut k, b, 40.0, 12.0);
+    }
+
+    /// A spindle torus (major radius 1, minor radius 2), over the part of its tube that
+    /// lies past the axis from its centre (150 to 210 degrees).
+    #[test]
+    fn a_reflected_spindle_torus_patch_stays_a_torus() {
+        use crate::geom::extent2d::Extent2d;
+        let mut k = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 150.0, 90.0, 210.0);
+        let b = torus_patch(&mut k, 1.0, 2.0, domain, false);
+        a_mirrored_patch_is_the_torus(&mut k, b, 1.0, 2.0);
     }
 
     /// A cylinder of radius 10 and height 100 at x = 50, mirrored in the plane x = 0: its two

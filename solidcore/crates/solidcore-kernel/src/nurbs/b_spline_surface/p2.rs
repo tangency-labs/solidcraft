@@ -85,11 +85,7 @@
 //! - **`SetCanonical`** passes no domain to `CreateCanonical` (as upstream), so the
 //!   [`CanonicalSurfaceData::uv_domain`] of its argument is ignored. As upstream, only
 //!   the NURB is replaced: form and knot type stay those of the surface.
-//! - **Tori.** Not upstream (#26246): `CopyAndAddAnalytics` also tries
-//!   `SmTorus::IsNurbSurfaceTorus`, after the sphere and before the surface of revolution.
-//!   Upstream's list has no torus, so a torus face's reflected NURB (`SmBrep::Mirror`) came
-//!   back as a bare B-spline while a reflected cylinder or sphere stayed one.
-//! - **Back-edges.** `CopyAndAddAnalytics` returns recognised planes, cones, tori, surfaces
+//! - **Back-edges.** `CopyAndAddAnalytics` returns recognised planes, cones, surfaces
 //!   of revolution and extrusions as a [`Surface`]. A recognised sphere retains a
 //!   `surface.surface_p2` dispatch gap;
 //!   `GetMaxAnalyticDomain` nothing unported (`SmSurface::Evaluate1stDerivatives` is
@@ -249,9 +245,8 @@ fn transpose<T: Copy>(a: &mut [T], num_rows: usize) {
 // ---- unported callees ---------------------------------------------------------------
 
 /// The analytic recognisers after the plane: `SmCone::IsNurbSurfaceCone`,
-/// `SmSphere::IsNurbSurfaceSphere`, `SmTorus::IsNurbSurfaceTorus` (not upstream, #26246),
-/// `SmSurfOfRevolution::IsNurbSurfaceSurfOfRevolution` and
-/// `SmSurfOfExtrusion::IsNurbSurfaceSurfOfExtrusion`, in upstream's order otherwise. `None`
+/// `SmSphere::IsNurbSurfaceSphere`, `SmSurfOfRevolution::IsNurbSurfaceSurfOfRevolution`
+/// and `SmSurfOfExtrusion::IsNurbSurfaceSurfOfExtrusion`, in upstream's order. `None`
 /// when none recognises the surface.
 fn recognise_analytic(k: &Kernel, srf: &BSplineSurface) -> Result<Option<Surface>> {
     if let Some(cone) = crate::surface::cone::Cone::is_nurb_surface_cone(k, srf, 1.0)? {
@@ -259,10 +254,6 @@ fn recognise_analytic(k: &Kernel, srf: &BSplineSurface) -> Result<Option<Surface
     }
     if let Some(sphere) = crate::surface::sphere::Sphere::is_nurb_surface_sphere(k, srf, 1.0)? {
         return Ok(Some(Surface::from(sphere)));
-    }
-    // (a torus is a surface of revolution too: the narrower kind first, as the sphere)
-    if let Some(torus) = crate::surface::torus::Torus::is_nurb_surface_torus(k, srf, 1.0)? {
-        return Ok(Some(Surface::from(torus)));
     }
     let test = Surface::from(srf.copy());
     if let Some(rev) = SurfOfRevolution::is_nurb_surface_surf_of_revolution(k, &test, 1.0)? {
@@ -422,7 +413,7 @@ pub(crate) fn expand_by_degree(ivl: &mut Extent1d, deg: usize) {
 
 impl BSplineSurface {
     /// A copy of the surface as an analytic surface when its shape is one (plane,
-    /// cone, sphere, torus, surface of revolution or extrusion), else as a B-spline
+    /// cone, sphere, surface of revolution or extrusion), else as a B-spline
     /// (`CopyAndAddAnalytics`).
     ///
     /// # Errors
@@ -457,7 +448,7 @@ impl BSplineSurface {
     }
 
     /// The analytic surface [`Self::copy_and_add_analytics`] recognises in this surface, a
-    /// plane, else a cone, sphere, torus, surface of revolution or extrusion (`None`: none), before
+    /// plane, else a cone, sphere, surface of revolution or extrusion (`None`: none), before
     /// it chooses between that analytic and an exact copy. (Before the WR-450 retirement,
     /// #18923, the copy was this analytic whenever there was one; tests rebuild that.)
     ///
@@ -465,7 +456,7 @@ impl BSplineSurface {
     ///
     /// Those of the recognisers, as [`Self::copy_and_add_analytics`].
     pub fn recognised_analytic(&self, k: &Kernel) -> Result<Option<Surface>> {
-        // SmPlane, then SmCone, SmSphere, SmTorus, SmSurfOfRevolution, SmSurfOfExtrusion
+        // SmPlane, then SmCone, SmSphere, SmSurfOfRevolution, SmSurfOfExtrusion
         if let Some(plane) = Plane::is_nurb_surface_plane(k, self, 1.0)? {
             Ok(Some(Surface::from(plane)))
         } else {
@@ -2953,6 +2944,40 @@ mod tests {
         let t = r.expect("plane");
         assert!(t.plane.is_bilinear());
         assert!(t.trimming_curves.is_empty());
+    }
+
+    /// #26246 keeps the recognisers as upstream's: a revolved vase's meridian, an arc of
+    /// radius 41.1 about a centre 16 past the axis, is recognised as a surface of
+    /// revolution, not as a spindle torus.
+    #[test]
+    fn a_revolved_arc_is_recognised_as_a_surface_of_revolution() {
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(Point3::new(-16.0, 0.0, 33.0), Vec3::X, Vec3::Z);
+        let meridian = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            41.1,
+            -4.0,
+            41.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let rev = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &meridian,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let found = rev.recognised_analytic(&k).unwrap().unwrap();
+        assert!(
+            matches!(found.kind(), SurfaceKind::SurfOfRevolution(_)),
+            "{}",
+            found.type_string()
+        );
     }
 
     /// Regression for #30054: revolving a generator by 359.995..359.9999 deg must keep the
