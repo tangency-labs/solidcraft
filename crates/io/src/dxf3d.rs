@@ -92,17 +92,11 @@ pub fn read_dxf_3d_counting(text: &str) -> Result<(Vec<Entity3>, Vec<(String, us
                 let (c, r) = (Vec3::new(num(body, 10), num(body, 20), num(body, 30)), num(body, 40));
                 let extrusion = extrusion_of(body);
                 if finite(c) && r.is_finite() && r > 1e-12 {
-                    if name == "ARC" {
-                        let arc = cad_geom::placement3::arc_three_points(c, r, num(body, 50), num(body, 51), extrusion);
+                    // A CIRCLE, and an ARC that turns a full circle, are two half arcs.
+                    let (from, to) = if name == "ARC" { (num(body, 50), num(body, 51)) } else { (0.0, 0.0) };
+                    for arc in cad_geom::placement3::dxf_arc_pieces(c, r, from, to, extrusion) {
                         if let Some(g) = arc_entity(arc) {
                             push(&mut out, on(g))?;
-                        }
-                    } else {
-                        // A full circle is two half arcs: one arc cannot start and end at a point.
-                        for (from, to) in [(0.0, 180.0), (180.0, 360.0)] {
-                            if let Some(g) = arc_entity(cad_geom::placement3::arc_three_points(c, r, from, to, extrusion)) {
-                                push(&mut out, on(g))?;
-                            }
                         }
                     }
                 }

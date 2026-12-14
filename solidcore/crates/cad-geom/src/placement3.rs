@@ -76,6 +76,40 @@ pub fn arc_three_points(
     ]
 }
 
+/// The arcs of a DXF ARC or CIRCLE as three-point arcs: one arc, or two half arcs when the sweep is
+/// a full turn (a circle, or an ARC from an angle to itself or 360 degrees on), because one arc
+/// cannot start and end at the same point. A CIRCLE is the full turn: pass 0 and 0.
+#[must_use]
+pub fn dxf_arc_pieces(
+    center: Vec3,
+    radius: f64,
+    start_deg: f64,
+    end_deg: f64,
+    extrusion: Vec3,
+) -> Vec<[Vec3; 3]> {
+    let sweep = if end_deg > start_deg {
+        end_deg - start_deg
+    } else {
+        end_deg - start_deg + 360.0
+    };
+    if sweep >= 360.0 - 1e-9 {
+        vec![
+            arc_three_points(center, radius, start_deg, start_deg + 180.0, extrusion),
+            arc_three_points(
+                center,
+                radius,
+                start_deg + 180.0,
+                start_deg + 360.0,
+                extrusion,
+            ),
+        ]
+    } else {
+        vec![arc_three_points(
+            center, radius, start_deg, end_deg, extrusion,
+        )]
+    }
+}
+
 /// The point halfway along the arc of a polyline segment with a bulge, in world coordinates. The
 /// segment runs from `from` to `to` in the object coordinate system (same z). The bulge is the
 /// tangent of a quarter of the arc's included angle: positive turns counter-clockwise, which bulges
@@ -128,11 +162,13 @@ fn circle_of(start: Vec3, through: Vec3, end: Vec3) -> Option<(Vec3, Vec3, f64)>
     let len = nn.sqrt();
     let normal = Vec3::new(n.x / len, n.y / len, n.z / len);
     let r = dot(sub(start, center), sub(start, center)).sqrt();
-    (center.x.is_finite() && center.y.is_finite() && center.z.is_finite() && r.is_finite())
+    // The radii a 3D sketch accepts for an arc: a nearly straight run has none, and is a chord.
+    (center.x.is_finite() && center.y.is_finite() && center.z.is_finite() && r > 1e-9 && r < 1e9)
         .then_some((center, normal, r))
 }
 
-/// Whether three points define an arc: they differ and are not collinear.
+/// Whether three points define an arc a 3D sketch accepts: they differ, are not collinear, and the
+/// circle through them has a radius above 1e-9 and below 1e9.
 #[must_use]
 pub fn is_arc(start: Vec3, through: Vec3, end: Vec3) -> bool {
     circle_of(start, through, end).is_some()
@@ -239,6 +275,25 @@ mod tests {
         let [a, m, b] = arc_three_points(Vec3::new(0.0, 0.0, 0.0), 10.0, 10.0, 80.0, up);
         let (lo, hi) = xy_bounds(&arc_extremes(a, m, b)).unwrap_or_default();
         assert!(hi[1] < 10.0 && lo[0] > 0.0, "{lo:?} {hi:?}");
+    }
+
+    #[test]
+    fn a_nearly_straight_run_is_not_an_arc_and_a_full_turn_is_two_halves() {
+        // 100 mm with a bulge of 1e-8: a radius of about 2.5e9, outside what a sketch accepts.
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let (a, b) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 0.0, 0.0));
+        let m = bulge_midpoint(a, b, 1e-8, up).unwrap_or(a);
+        assert!(!is_arc(a, m, b), "{m:?}");
+        let m = bulge_midpoint(a, b, 0.5, up).unwrap_or(a);
+        assert!(is_arc(a, m, b));
+        // 0 to 360, equal angles and a CIRCLE (0, 0) are all full turns; 0 to 359 is one arc.
+        let c = Vec3::new(1.0, 2.0, 3.0);
+        for (from, to) in [(0.0, 360.0), (30.0, 30.0), (0.0, 0.0)] {
+            let halves = dxf_arc_pieces(c, 5.0, from, to, up);
+            assert_eq!(halves.len(), 2, "{from} {to}");
+            assert!(halves.iter().all(|[s, m, e]| is_arc(*s, *m, *e)));
+        }
+        assert_eq!(dxf_arc_pieces(c, 5.0, 0.0, 359.0, up).len(), 1);
     }
 
     #[test]
