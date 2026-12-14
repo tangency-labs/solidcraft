@@ -1178,6 +1178,10 @@ impl Backend for DocumentScopedBackend<'_> {
     fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(crate::backend::ChangeEvent) + Send>) -> crate::backend::SubscribeOutcome {
         self.inner.subscribe_changes(on_event)
     }
+
+    fn disconnect(&mut self) {
+        self.inner.disconnect();
+    }
 }
 
 /// [`call_tool_with`] carrying an MCP [`CallContext`] (progress reporting and out-of-band

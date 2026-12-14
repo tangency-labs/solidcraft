@@ -168,6 +168,8 @@ pub trait Backend {
     fn subscribe_changes(&mut self, _on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
         SubscribeOutcome::Unsupported
     }
+    /// Close any open control connection held by this backend when the MCP session ends (#32652).
+    fn disconnect(&mut self) {}
 }
 
 /// How a tool error starts when a request is still running in the app after the wait: the
