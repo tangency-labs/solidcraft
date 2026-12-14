@@ -788,26 +788,57 @@ fn a_thickened_extruded_spline_gives_the_mean_area() {
     assert!((area - mean).abs() <= 1e-4 * mean, "{area} against {mean}");
 }
 
-/// With "Certify geometry" off (a new design's setting), the thickened face's offset definition
-/// is kept with a sampled bound, not a proved one, so it is not taken as the wall's proof: the
-/// loft is offset and proved against the thickened face instead. The wall is the same, proved
-/// rather than exact, within the tolerance, and its sheet is built.
+/// With "Certify geometry" off (a new design's setting), the thickened face keeps its offset
+/// definition with a sampled bound, not a proved one. The wall's reading proves it (on its own
+/// copy) before it is used, so the wall is exact as with the setting on, and its sheet is built.
 #[test]
-fn a_thickened_spline_loft_without_certified_geometry_is_proved_not_exact() {
+fn a_thickened_spline_loft_without_certified_geometry_is_exact_once_its_sheet_is_proved() {
     solidcraft_engine::kernel::rigor::following_designs(|| {
         let mut s = design(&spline_loft([[0, 6], [10, -9], [20, 12], [30, 3]]));
         assert!(!s.doc.certify_geometry);
         let (pairs, _) = analysed(&mut s, "Body1", json!({}));
-        assert_eq!(pairs.len(), 1, "{pairs:?}");
-        let p = &pairs[0];
-        assert_eq!(p.get("exact").and_then(Value::as_bool), Some(false), "{p}");
-        assert_eq!(p.get("confidence").and_then(Value::as_str), Some("high"), "{p}");
-        assert!((num(p, "thickness") - 2.0).abs() <= 1e-5, "{p}");
-        assert!(num(p, "deviation") <= num(p, "tolerance"), "{p}");
+        let p = one_exact_wall(&pairs, 2.0, 1e-6);
         let (area, _) = midsurface_area(&mut s, "Body1", json!({}));
-        let mean = num(p, "area");
+        let mean = num(&p, "area");
         assert!(area >= mean * (1.0 - 1e-6) && area <= mean * 1.01, "{area} against {mean}");
     });
+}
+
+/// The sheet of a freeform wall is an offset of one face, made within a bound of its own, and the
+/// deviation the build reports covers it: on the thickened loft (exact, so the wall's bound is
+/// nil), the reported `d` is the offset's bound, more than nothing, and at points of the sheet
+/// spread over it, half the difference of the distances to the two faces (how far the point lies
+/// off the true mid-surface along the wall) is within `d`.
+#[test]
+fn a_freeform_sheets_reported_deviation_covers_its_distance_from_the_true_mid_surface() {
+    use solidcraft_kernel::query::FaceSurface;
+    let mut s = design(&spline_loft([[0, 6], [10, -9], [20, 12], [30, 3]]));
+    let (pairs, _) = analysed(&mut s, "Body1", json!({}));
+    let p = one_exact_wall(&pairs, 2.0, 1e-6);
+    let (_, warning) = midsurface_area(&mut s, "Body1", json!({}));
+    let d: f64 =
+        warning.split("within ").nth(1).and_then(|w| w.split(" mm").next()).and_then(|w| w.parse().ok()).unwrap_or_else(|| panic!("{warning}"));
+    assert!(d > 0.0 && d <= num(&p, "tolerance"), "{d}: {p}");
+    let state = s.model.state();
+    let (part, mid) = (state.body("Body1").unwrap(), state.body("Mid").unwrap());
+    let faces: Vec<usize> = p["faces"].as_array().unwrap().iter().map(|f| f.as_u64().unwrap() as usize).collect();
+    let (a, b) = (FaceSurface::of_body(&part.body, faces[0]).unwrap(), FaceSurface::of_body(&mid.body, 0).unwrap());
+    let c = FaceSurface::of_body(&part.body, faces[1]).unwrap();
+    let mid_uv = |f: &FaceSurface| {
+        let [[u0, u1], [v0, v1]] = f.domain();
+        [0.5 * (u0 + u1), 0.5 * (v0 + v1)]
+    };
+    let mut read = 0;
+    for x in [3.0, 8.0, 13.0, 18.0, 23.0, 27.0] {
+        for z in [2.0, 6.0, 10.0, 14.0, 18.0] {
+            let Ok(on) = b.closest_point([x, 0.0, z], mid_uv(&b)) else { continue };
+            let (Ok(pa), Ok(pc)) = (a.closest_point(on.point, mid_uv(&a)), c.closest_point(on.point, mid_uv(&c))) else { continue };
+            let off = 0.5 * (pa.distance - pc.distance).abs();
+            assert!(off <= d, "{off} past {d} at {:?}", on.point);
+            read += 1;
+        }
+    }
+    assert!(read >= 20, "{read}");
 }
 
 /// The commands of a loft from the cubic spline through `[[0, 0], [10, 15], [20, -15], [30, 0]]`

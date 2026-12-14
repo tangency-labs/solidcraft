@@ -26,7 +26,8 @@
 //!   far the two lie from exactly aligned over the wall (0 when they are);
 //! - by definition, when one face carries an [`OffsetDefinition`] whose base is the other face's
 //!   surface, or both carry one on one base (a thicken's or a shell's sheet): exact, within the
-//!   definitions' own certified bounds;
+//!   definitions' own certified bounds. On one base, the two bases' normals' sense comes from the
+//!   proof that they are one surface, never from a reading;
 //! - otherwise by a proof (`A` the face without a definition, where one has one): `G`, the
 //!   certified offset of `A` by the wall's thickness `t`
 //!   ([`certified_offset`]: within `e_G` of `A - t n`), lies within `e_P` of `B`
@@ -53,13 +54,14 @@ use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
 use crate::nurbs::srf_tool::p1::{extract_patch, insert_knots};
 use crate::offset::construction::sheets::certified_offset;
 use crate::surface::bspline_coincide::{
-    certify_nurbs_full_coincidence, certify_nurbs_within_tolerance,
+    certify_nurbs_full_coincidence_map, certify_nurbs_within_tolerance,
 };
 use crate::surface::face_evaluation as fe;
 use crate::surface::face_surface::FaceSurface;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_definition::OffsetDefinition;
-use crate::surface::surface::Surface;
+use crate::surface::procedural_blend::BlendRef;
+use crate::surface::surface::{Surface, SurfaceKind};
 
 const OP_BALL: &str = "surface::offset_wall::medial_ball";
 const OP_RELATION: &str = "surface::offset_wall::offset_relation";
@@ -428,41 +430,142 @@ fn knots_to_add(knots: &[f64], to: &[f64]) -> Vec<f64> {
     out
 }
 
+/// `b`, or `b` with its parameters swapped, each as it is or reversed in u, in v or both: the one
+/// whose corners lie nearest `g`'s. Which correspondence the proximity proof is asked to prove,
+/// not part of the proof: any it proves bounds the two surfaces' distance. `None` where no
+/// corner evaluates.
+fn aligned(g: &Nurb, b: &Nurb) -> Option<Nurb> {
+    use crate::nurbs::knots::Side as End;
+    let corners = |s: &Nurb| -> Option<[Vec3; 4]> {
+        let (u0, u1) = (*s.u_knots().first()?, *s.u_knots().last()?);
+        let (v0, v1) = (*s.v_knots().first()?, *s.v_knots().last()?);
+        Some([
+            s.eval(u0, v0, End::Left, End::Left).ok()?,
+            s.eval(u1, v0, End::Right, End::Left).ok()?,
+            s.eval(u0, v1, End::Left, End::Right).ok()?,
+            s.eval(u1, v1, End::Right, End::Right).ok()?,
+        ])
+    };
+    let target = corners(g)?;
+    let mut best: Option<(f64, Nurb)> = None;
+    for swap in [false, true] {
+        for (ru, rv) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut c = b.clone();
+            if swap {
+                c.swap_uv();
+            }
+            if ru {
+                let Ok(r) = c.reversed(Direction::U) else {
+                    continue;
+                };
+                c = r;
+            }
+            if rv {
+                let Ok(r) = c.reversed(Direction::V) else {
+                    continue;
+                };
+                c = r;
+            }
+            let Some(at) = corners(&c) else {
+                continue;
+            };
+            let gap: f64 = target
+                .iter()
+                .zip(&at)
+                .map(|(x, y)| (*x - *y).length())
+                .sum();
+            if best.as_ref().is_none_or(|(least, _)| gap < *least) {
+                best = Some((gap, c));
+            }
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+/// The most control points a net refined for the proximity proof may hold ([`with_knots_of`]):
+/// a 512 × 512 net, 8 MiB of points. A pair whose refinement would pass it is proved on its nets
+/// as they are.
+const MAX_REFINED_POINTS: usize = 1 << 18;
+
 /// `s` refined, by knot insertion (the same surface, exactly), to break wherever `other` does in
 /// its parameters carried onto `s`'s: two nets with a piece for each other's piece, which the
 /// proximity proof ([`certify_nurbs_within_tolerance`]) needs where one is far finer than the
-/// other (it splits a piece at each of the other's knots, to a set depth). `s` as it is where an
+/// other (it splits a piece at each of the other's knots, to a set depth). `None` where the
+/// refined net would hold more than `cap` control points (checked before anything is made), or an
 /// insertion is refused.
-fn with_knots_of(s: &Nurb, other: &Nurb) -> Nurb {
+fn with_knots_of(s: &Nurb, other: &Nurb, cap: usize) -> Option<Nurb> {
+    let (u, v) = (
+        knots_to_add(other.u_knots(), s.u_knots()),
+        knots_to_add(other.v_knots(), s.v_knots()),
+    );
+    let points = (s.n() + 1 + u.len()).checked_mul(s.m() + 1 + v.len())?;
+    if points > cap {
+        return None;
+    }
     let mut out = s.clone();
-    for (dir, x) in [
-        (Direction::U, knots_to_add(other.u_knots(), s.u_knots())),
-        (Direction::V, knots_to_add(other.v_knots(), s.v_knots())),
-    ] {
-        if x.is_empty() {
-            continue;
-        }
-        if let Ok(refined) = insert_knots(&out, &x, dir) {
-            out = refined;
+    for (dir, x) in [(Direction::U, u), (Direction::V, v)] {
+        if !x.is_empty() {
+            out = insert_knots(&out, &x, dir).ok()?;
         }
     }
-    out
+    Some(out)
 }
 
-/// Whether `x` and `y` are one surface: their NURBS forms over their whole natural domains are
-/// proved identical, exactly ([`certify_nurbs_full_coincidence`], an affine parameter map and a
-/// rational identity of their Bernstein coefficients, no tolerance).
-fn same_surface(k: &Kernel, x: &Surface, y: &Surface) -> bool {
-    let (Some(fx), Some(fy)) = (
-        as_b_spline(k, x).ok().flatten(),
-        as_b_spline(k, y).ok().flatten(),
-    ) else {
-        return false;
+/// Whether `x` and `y` are one surface, and if so which way their normals run: their NURBS forms
+/// over their whole natural domains are proved identical, exactly, through an affine parameter
+/// map ([`certify_nurbs_full_coincidence_map`]: a rational identity of their Bernstein
+/// coefficients, no tolerance), and that map's orientation gives the sense. `Some(1.0)` where
+/// their NURBS normals run the same way, `Some(-1.0)` where they run opposite ways, `None` where
+/// the identity is not proved.
+fn one_surface_sense(k: &Kernel, x: &Surface, y: &Surface) -> Option<f64> {
+    let fx = as_b_spline(k, x).ok().flatten()?;
+    let fy = as_b_spline(k, y).ok().flatten()?;
+    let map = certify_nurbs_full_coincidence_map(fx.gw_nurb()?, fy.gw_nurb()?, false)?;
+    Some(if map.keeps_orientation() { 1.0 } else { -1.0 })
+}
+
+/// Whether `s`'s net lies within a proved bound of the definition it keeps (its
+/// [`Surface::certified_bound`]): true where it keeps none. A blend or offset sheet built with
+/// "Certify geometry" off states a sampled bound, and a weld bead's shaped end states one that is
+/// never proved: neither may enter a wall's bound as proved.
+#[must_use]
+pub fn kept_bound_proved(s: &Surface) -> bool {
+    !s.offset_definition()
+        .is_some_and(OffsetDefinition::is_uncertified)
+        && !matches!(s.procedural_blend(), Some(BlendRef::Procedural(pb)) if pb.is_uncertified())
+        && !s
+            .procedural_blend()
+            .and_then(|b| b.foot_blend())
+            .is_some_and(crate::blend::foot_blend::FootBlendDefinition::is_uncertified)
+}
+
+/// Proves `s`'s kept bound where it was built with "Certify geometry" off (an offset sheet's or a
+/// blend's own proof, [`Surface::prove_offset_in_place`], [`ProceduralBlend::prove_in_place`]),
+/// on this surface, and gives whether it is proved now ([`kept_bound_proved`]). A refused proof
+/// leaves it unproved.
+///
+/// [`ProceduralBlend::prove_in_place`]: crate::surface::procedural_blend::ProceduralBlend::prove_in_place
+///
+/// # Errors
+/// The kernel's cancellation.
+pub fn prove_kept_bound(k: &Kernel, s: &mut Surface) -> Result<bool> {
+    if kept_bound_proved(s) {
+        return Ok(true);
+    }
+    let proved = match s.prove_offset_in_place(k) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => match s.kind_mut() {
+            SurfaceKind::ProceduralBlend(pb) if pb.is_uncertified() => {
+                pb.prove_in_place(k).map(|_| ())
+            }
+            _ => Ok(()),
+        },
+        Err(e) => Err(e),
     };
-    let (Some(nx), Some(ny)) = (fx.gw_nurb(), fy.gw_nurb()) else {
-        return false;
-    };
-    certify_nurbs_full_coincidence(nx, ny, false) == Some(true)
+    match proved {
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Ok(kept_bound_proved(s)),
+    }
 }
 
 /// A certified sheet's definition, when the sheet's net was proved against it (not sampled).
@@ -470,14 +573,18 @@ fn definition(s: &Surface) -> Option<&OffsetDefinition> {
     s.offset_definition().filter(|d| !d.is_uncertified())
 }
 
-/// The thickness `x` and `y`'s definitions give, when one is the other's offset by definition: a
-/// sheet defined as an offset of the other face's surface, or two sheets defined on one base
-/// (their distances along the base's normal differ by the thickness, or add to it where the base's
-/// normal turned with the parameters of one): the one candidate within `budget` and the two
-/// faces' certified bounds of `estimate`, with those bounds. `None` where none is, or more than
-/// one is: the definitions do not say which way the bases' normals run, and the estimate (the
-/// balls' reading) must then tell the sum from the difference, which it cannot when both lie
-/// within the budget of it.
+/// The thickness `x` and `y`'s definitions give, when one is the other's offset by definition,
+/// with the two faces' certified bounds. Each definition is a sheet `S + d n` of its base `S`
+/// along the base's NURBS normal `n`:
+/// - a sheet defined on the other face's surface is `|d|` from it;
+/// - two sheets defined on one base, `S + d_x n` and `S' + d_y n'` with `S'` proved `S` and `n'`
+///   proved `s n` (`s` = ±1, [`one_surface_sense`]), are `|d_x - s d_y|` apart.
+///
+/// Every value is taken from the definitions and the proved identities alone; no reading
+/// chooses between them. Two found for one pair must agree within the bounds, and the value must
+/// lie within `budget` and the bounds of `estimate` (the balls' reading), so a relation never
+/// names a wall other than the one the balls found. `None` otherwise, and where no definition
+/// relates the faces: the pair then goes to the proof.
 fn defined_thickness(
     k: &Kernel,
     x: &Surface,
@@ -486,38 +593,34 @@ fn defined_thickness(
     budget: f64,
 ) -> Option<(f64, f64)> {
     let bounds = x.certified_bound() + y.certified_bound();
-    let mut candidates: Vec<f64> = Vec::new();
+    let mut values: Vec<f64> = Vec::new();
     if let Some(d) = definition(y) {
-        if same_surface(k, d.base(), x) {
-            candidates.push(d.distance().abs());
+        if one_surface_sense(k, d.base(), x).is_some() {
+            values.push(d.distance().abs());
         }
     }
     if let Some(d) = definition(x) {
-        if same_surface(k, d.base(), y) {
-            candidates.push(d.distance().abs());
+        if one_surface_sense(k, d.base(), y).is_some() {
+            values.push(d.distance().abs());
         }
     }
     if let (Some(dx), Some(dy)) = (definition(x), definition(y)) {
-        if same_surface(k, dx.base(), dy.base()) {
-            candidates.push((dx.distance() - dy.distance()).abs());
-            candidates.push((dx.distance() + dy.distance()).abs());
+        if let Some(sense) = one_surface_sense(k, dx.base(), dy.base()) {
+            values.push((dx.distance() - sense * dy.distance()).abs());
         }
     }
-    one_near(&candidates, estimate, budget, bounds).map(|t| (t, bounds))
+    agreed(&values, estimate, budget, bounds).map(|t| (t, bounds))
 }
 
-/// The one of `candidates` (finite and positive) within `budget + bounds` of `estimate`; `None`
-/// with none, or with two that differ by more than `bounds` (the same value found twice is one).
-fn one_near(candidates: &[f64], estimate: f64, budget: f64, bounds: f64) -> Option<f64> {
-    let mut near = candidates
+/// The thickness `values` (each derived exactly) give: the first, where every one is finite and
+/// positive, all agree with it within `bounds`, and it lies within `budget + bounds` of
+/// `estimate`. `None` with no values or any other.
+fn agreed(values: &[f64], estimate: f64, budget: f64, bounds: f64) -> Option<f64> {
+    let first = *values.first()?;
+    let sound = values
         .iter()
-        .copied()
-        .filter(|t| t.is_finite() && *t > 0.0 && (t - estimate).abs() <= budget + bounds);
-    let first = near.next()?;
-    if near.any(|t| (t - first).abs() > bounds) {
-        return None;
-    }
-    Some(first)
+        .all(|t| t.is_finite() && *t > 0.0 && (t - first).abs() <= bounds);
+    (sound && (first - estimate).abs() <= budget + bounds).then_some(first)
 }
 
 /// Whether the wall between `a` and `b` is an offset wall, and how that is known (module docs):
@@ -565,56 +668,97 @@ pub fn offset_relation(
             _ => Relation::Unproved,
         });
     }
+    // a kept bound only stated (not proved) cannot enter a proved one
+    if !(kept_bound_proved(sa) && kept_bound_proved(sb)) {
+        return Ok(Relation::Unproved);
+    }
     if let Some((t, bound)) = defined_thickness(k, sa, sb, thickness, budget) {
-        return Ok(Relation::Exact {
-            thickness: t,
-            bound,
+        // the definitions' bounds are the relation's: within the budget, or nothing is proved
+        return Ok(if bound <= budget {
+            Relation::Exact {
+                thickness: t,
+                bound,
+            }
+        } else {
+            Relation::Unproved
         });
     }
-    // The proof offsets one face's net. A face kept with a definition has a net within its bound
-    // of it in position, but not in normal, so its offset could stray past that: the face without
-    // a definition is the one offset, and with both kept, there is no proof.
-    let (a, b) = match (
-        sa.offset_definition().is_some(),
-        sb.offset_definition().is_some(),
-    ) {
-        (false, _) => (a, b),
-        (true, false) => (b, a),
-        (true, true) => return Ok(Relation::Unproved),
+    // The proof offsets one face: the one without a kept definition where only one has one (its
+    // net is its geometry). Either is sound: the proof bounds distances, and a face's distance
+    // from a point moves by at most its own bound when its net stands for its definition.
+    let (a, b) = if sa.procedural_definition().is_some() && sb.procedural_definition().is_none() {
+        (b, a)
+    } else {
+        (a, b)
     };
-    let (sa, sb) = (&a.face.surface, &b.face.surface);
-    let (Some(pa), Some(pb)) = (
-        patch(k, sa, &a.face.uv_domain),
-        patch(k, sb, &b.face.uv_domain),
-    ) else {
-        return Ok(Relation::Unproved);
+    Ok(match offset_bound(k, a, b.face, thickness, budget)? {
+        Some(bound) => Relation::Certified { thickness, bound },
+        None => Relation::Unproved,
+    })
+}
+
+/// How far `b` lies from `a`'s offset by `depth` into the material (against `a`'s outward
+/// normal), proved within `budget`: `G`, the certified offset of `a`'s patch over its parameter
+/// box ([`certified_offset`], within a quarter of `budget`), is proved within what is left of `b`'s
+/// patch over its box, both ways ([`certify_nurbs_within_tolerance`]), the two refined to each
+/// other's pieces within [`MAX_REFINED_POINTS`] (as they are past it). The bound is `G`'s, the
+/// proof's and the faces' own kept bounds ([`Surface::certified_bound`]), which must be proved
+/// ([`kept_bound_proved`]). `None` where any step is refused or the bound passes `budget`; the
+/// wall's relation ([`offset_relation`]) and a built sheet's distance from the offset it stands
+/// for both read it.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a `depth` or `budget` that is not finite and positive; the
+/// kernel's cancellation.
+pub fn offset_bound(
+    k: &Kernel,
+    a: &Side<'_>,
+    b: &FaceSurface,
+    depth: f64,
+    budget: f64,
+) -> Result<Option<f64>> {
+    if !(depth.is_finite() && depth > 0.0 && budget.is_finite() && budget > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP_RELATION,
+            "a depth and a budget that are finite and positive",
+        ));
+    }
+    k.check_cancelled(OP_RELATION)?;
+    let (sa, sb) = (&a.face.surface, &b.surface);
+    if !(kept_bound_proved(sa) && kept_bound_proved(sb)) {
+        return Ok(None);
+    }
+    let (Some(pa), Some(pb)) = (patch(k, sa, &a.face.uv_domain), patch(k, sb, &b.uv_domain)) else {
+        return Ok(None);
     };
     // into the material: against the outward normal, which is the form's own where outward is 1
-    let d = -a.outward * thickness;
+    let d = -a.outward * depth;
     let g = match certified_offset(k, &pa, d, 0.25 * budget) {
         Ok(g) => g,
         Err(e) if e.is_cancelled() => return Err(e),
-        Err(_) => return Ok(Relation::Unproved),
+        Err(_) => return Ok(None),
     };
     let own = sa.certified_bound() + sb.certified_bound();
     let left = budget - g.bound - own;
     if left.is_nan() || left <= 0.0 {
-        return Ok(Relation::Unproved);
+        return Ok(None);
     }
-    Ok(
-        match certify_nurbs_within_tolerance(
-            &with_knots_of(&g.surface, &pb),
-            &with_knots_of(&pb, &g.surface),
-            left,
-            true,
-        ) {
-            Some(e) => Relation::Certified {
-                thickness,
-                bound: g.bound + e + own,
-            },
-            None => Relation::Unproved,
-        },
-    )
+    // `b`'s net run as `G`'s does (a sheet made by another construction may run its parameters
+    // the other way, or swap them)
+    let Some(pb) = aligned(&g.surface, &pb) else {
+        return Ok(None);
+    };
+    // refined to each other's pieces where that stays within the cap; as they are otherwise
+    let refined = with_knots_of(&g.surface, &pb, MAX_REFINED_POINTS).zip(with_knots_of(
+        &pb,
+        &g.surface,
+        MAX_REFINED_POINTS,
+    ));
+    let (rg, rb) = refined
+        .as_ref()
+        .map_or((&g.surface, &pb), |(rg, rb)| (rg, rb));
+    k.check_cancelled(OP_RELATION)?;
+    Ok(certify_nurbs_within_tolerance(rg, rb, left, true).map(|e| g.bound + e + own))
 }
 
 #[cfg(test)]

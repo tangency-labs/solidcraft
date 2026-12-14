@@ -618,6 +618,14 @@ impl Body {
         refused("walls between faces")
     }
 
+    /// How far a sheet made as a face's offset lies from that offset.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no surface.
+    pub fn offset_sheet_bound(&self, _face: usize, _sheet: &Body, _sheet_face: usize, _depth: f64, _budget: f64) -> Result<Option<f64>> {
+        refused("a sheet's distance from its offset")
+    }
+
     /// Whether points lie in the wall between two record faces.
     ///
     /// # Errors

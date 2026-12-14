@@ -251,11 +251,14 @@ pub struct Free {
     /// cones of one angle, tori of one ring) or by definition (a thickened or shelled sheet).
     /// Otherwise it is proved within `deviation` (a fitted or exchanged face).
     pub exact: bool,
-    /// The proved bound on how far the sheet lies from the wall's true mid-surface (mm): half the
-    /// proved bound on the wall's thickness, plus the sheet's own fit. `None` when nothing was
-    /// proved (the wall varies more than the tolerance takes, or a step was refused): then it is
-    /// not built.
+    /// The bound on how far the sheet lies from the wall's true mid-surface (mm): half the proved
+    /// bound on the wall's thickness, plus the fit asked of the sheet's offset. `None` when nothing
+    /// was proved (the wall varies more than the tolerance takes, or a step was refused): then it
+    /// is not built. The build reports the sheet's own: half that bound plus its offset's proved
+    /// bound ([`sheet_bound`]), and refuses a sheet past the tolerance.
     pub deviation: Option<f64>,
+    /// Half the proved bound on the wall's thickness (mm), where it was proved.
+    pub half_bound: Option<f64>,
     /// The tolerance the wall was proved against (mm): asked for, or the wall's default
     /// ([`free_tolerance`]).
     pub tolerance: f64,
@@ -1352,9 +1355,31 @@ fn free_pair(look: &Look, w: &OffsetWall) -> FreeRead {
         shared: Vec::new(),
         wall: Wall::Flat { face: OutwardPlane { point: origin, outward: [0.0, 0.0, 1.0] }, thickness },
         round: Some(Round { sheet_face: faces[0], whole: whole && deviation.is_some(), full: false, holes: ha }),
-        free: Some(Free { exact, deviation, tolerance: w.tolerance, field: w.field.clone() }),
+        free: Some(Free { exact, deviation, half_bound: relation.map(|(_, bound)| 0.5 * bound), tolerance: w.tolerance, field: w.field.clone() }),
         chords: false,
     }))
+}
+
+/// The proved bound on how far the sheet `made`, face `face` of `body` offset by `depth` into its
+/// material, lies from that face's exact offset (mm), within `budget`: 0 for an analytic face (its
+/// offset is analytic, exact), otherwise the kernel's proof of each of its faces against the
+/// offset ([`Body::offset_sheet_bound`]). `None` where any is not proved within `budget`.
+fn sheet_bound(body: &Body, face: usize, made: &Body, depth: f64, budget: f64) -> std::result::Result<Option<f64>, solidcraft_kernel::KernelError> {
+    use solidcraft_kernel::api::record::brep::Surface as S;
+    let mut most = 0.0_f64;
+    for (i, f) in made.record().faces.iter().enumerate() {
+        if matches!(
+            f.surface,
+            S::Plane { .. } | S::PlaneThrough { .. } | S::Cylinder { .. } | S::Cone { .. } | S::Sphere { .. } | S::Torus { .. } | S::BallPatch { .. }
+        ) {
+            continue;
+        }
+        match body.offset_sheet_bound(face, made, i, depth, budget)? {
+            Some(b) => most = most.max(b),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(most))
 }
 
 /// The tolerance a freeform wall's sheet is fitted within (mm): a quarter of the wall's, within
@@ -3297,10 +3322,32 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
             let fit = p.free.as_ref().map_or(1e-3, |f| free_fit(f.tolerance));
             let made = offset_surface(body, &[round.sheet_face], -(p.thickness * 0.5), fit)
                 .map_err(|e| bad(format!("the {what} wall of faces {:?}: {e}", p.faces)))?;
+            // A freeform sheet's own deviation from the true mid-surface: half the wall's proved
+            // bound, and the sheet's proved distance from the exact offset it stands for.
+            let sheet_deviation = match &p.free {
+                Some(Free { half_bound: Some(half), tolerance, .. }) => {
+                    let budget = tolerance - half;
+                    let proved = if budget > 0.0 {
+                        sheet_bound(body, round.sheet_face, &made, p.thickness * 0.5, budget)
+                            .map_err(|e| bad(format!("the sheet of the freeform wall of faces {:?}: {e}", p.faces)))?
+                    } else {
+                        None
+                    };
+                    let Some(b) = proved else {
+                        return Err(bad(format!(
+                            "the freeform wall of faces {:?}: its sheet is not proved within {:.6} mm of its face's offset, so it is not within the tolerance {tolerance:.6} mm of the true mid-surface; give a larger tolerance or leave the pair out",
+                            p.faces,
+                            budget.max(0.0)
+                        )));
+                    };
+                    Some(half + b)
+                }
+                _ => None,
+            };
             // Its ends at flat walls square to its axis, carried along the axis (the cylinder
             // continued, exactly) to their halfway planes ([`carry_ends`]).
             let (made, mut notes, not_reached) = carry(made, &ends, pairs, i, &joined_to, tol);
-            if let Some(Free { exact, deviation: Some(d), .. }) = &p.free {
+            if let (Some(Free { exact, .. }), Some(d)) = (&p.free, sheet_deviation) {
                 let how = if *exact { "one face is the other's offset exactly" } else { "one face is proved within the bound of the other's offset" };
                 let note = format!("a freeform wall ({how}): the sheet lies within {d:.6} mm of its true mid-surface");
                 if !notes.contains(&note) {

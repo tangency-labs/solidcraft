@@ -345,12 +345,16 @@ fn a_b_spline_and_its_offset_written_as_a_plain_net_are_a_certified_wall() {
         .unwrap()
         .unwrap();
     assert!((ball.radius - 1.0).abs() <= 1e-4, "{ball:?}");
-    match offset_relation(&k, &sa, &sb, 2.0, 0.1).unwrap() {
-        Relation::Certified { thickness, bound } => {
-            assert_eq!(thickness, 2.0);
-            assert!(bound <= 0.1, "{bound}");
+    // either face first: the relation is about the distances between the two, so it holds read
+    // from either, the proof then offsetting the other face
+    for (first, second) in [(&sa, &sb), (&sb, &sa)] {
+        match offset_relation(&k, first, second, 2.0, 0.1).unwrap() {
+            Relation::Certified { thickness, bound } => {
+                assert_eq!(thickness, 2.0);
+                assert!(bound <= 0.1, "{bound}");
+            }
+            other => panic!("{other:?}"),
         }
-        other => panic!("{other:?}"),
     }
     // The same net moved along z, as a re-fitted or exchanged face drifts: the wall is then 2
     // thick within the move (and the fits). At the default tolerance of a 2 mm wall, 1% of it,
@@ -470,15 +474,193 @@ fn knots_are_carried_onto_another_vector_once() {
     assert!(knots_to_add(&[1.0, 1.0], &coarse).is_empty());
 }
 
-/// Of the thicknesses two definitions give, one is taken only when it alone lies within the
-/// budget (and bounds) of the balls' reading: the sum and the difference both near it cannot be
-/// told apart.
+/// The values the definitions give are each exact: they must agree, and the balls' reading only
+/// checks the one they give; it never chooses between values.
 #[test]
-fn a_definition_thickness_is_taken_only_when_one_alone_is_near() {
-    assert_eq!(one_near(&[1.99, 2.01], 2.001, 0.012, 0.0), None);
-    assert_eq!(one_near(&[1.99, 2.01], 1.99, 0.005, 0.0), Some(1.99));
-    assert_eq!(one_near(&[2.0, 2.0], 2.0, 0.01, 0.0), Some(2.0));
-    assert_eq!(one_near(&[2.0, 6.0], 4.0, 0.01, 0.0), None);
-    assert_eq!(one_near(&[], 2.0, 0.01, 0.0), None);
-    assert_eq!(one_near(&[f64::NAN, -2.0, 2.0], 2.0, 0.01, 0.0), Some(2.0));
+fn definition_thicknesses_are_taken_only_when_they_agree_with_each_other_and_the_reading() {
+    assert_eq!(agreed(&[1.99], 1.99, 0.005, 0.0), Some(1.99));
+    assert_eq!(agreed(&[2.0, 2.0], 2.0, 0.01, 0.0), Some(2.0));
+    assert_eq!(agreed(&[2.0, 2.0 + 1e-9], 2.0, 0.01, 1e-8), Some(2.0));
+    assert_eq!(agreed(&[1.99, 2.01], 2.0, 0.1, 0.0), None);
+    assert_eq!(agreed(&[1.99], 2.01, 0.005, 0.0), None);
+    assert_eq!(agreed(&[], 2.0, 0.01, 0.0), None);
+    assert_eq!(agreed(&[f64::NAN], 2.0, 0.01, 0.0), None);
+    assert_eq!(agreed(&[2.0, -2.0], 2.0, 0.01, 0.0), None);
+}
+
+/// The face over the unit box of the bicubic patch `f` lifted by `dz` along z (its points
+/// reversed in u, which turns its normal, where `reversed`), its surface keeping the definition
+/// `base + d n` where one is given.
+fn sheet(k: &Kernel, dz: f64, reversed: bool, definition: Option<(&Surface, f64)>) -> FaceSurface {
+    let mut r = bezier(|u, v| [40.0 * u, 30.0 * v, 6.0 * u * (1.0 - u) + 4.0 * v * v + dz]);
+    if let (true, Record::Spline { points, .. }) = (reversed, &mut r) {
+        points.reverse();
+    }
+    let mut f = face(k, &r, UNIT);
+    if let Some((base, d)) = definition {
+        f.surface
+            .set_offset_definition(OffsetDefinition::new(base.clone(), d, 1e-9).unwrap());
+    }
+    f
+}
+
+/// Two sheets defined on one base, `S + 2 n` and `S + 0.01 n` (#32295's review): the wall between
+/// them is 1.99, taken from the definitions alone. A reading of 2.01 within a budget of 0.005 does
+/// not turn it into 2.01, the sum: it disagrees with the definitions, and the pair falls through
+/// to the proof (here `Unproved`, both faces being kept with definitions). The base given the
+/// other way round (its normal turned, `S'` with `n' = -n`) is read by its proved sense: `S' +
+/// 0.01 n'` lies on the base's far side, 2.01 away, the sum; `S' - 0.01 n'` is the first sheet
+/// again, 1.99. A base not proved the same surface (moved 1e-6) gives no sense, so no exact
+/// thickness: the pair falls through.
+#[test]
+fn two_sheets_on_one_base_take_their_sense_from_the_bases_proof_not_from_the_reading() {
+    let k = Kernel::default();
+    let base = sheet(&k, 0.0, false, None).surface;
+    let turned = sheet(&k, 0.0, true, None).surface;
+    let nudged = sheet(&k, 1e-6, false, None).surface;
+    let far = sheet(&k, 2.0, false, Some((&base, 2.0)));
+    let up = |_: Point3| Vec3::new(0.0, 0.0, 1.0);
+    let down = |_: Point3| Vec3::new(0.0, 0.0, -1.0);
+    let exact = |r: Relation| match r {
+        Relation::Exact { thickness, bound } => {
+            assert!(bound <= 1e-8, "{bound}");
+            Some(thickness)
+        }
+        Relation::Unproved => None,
+        other @ Relation::Certified { .. } => panic!("{other:?}"),
+    };
+    let relation = |near: &FaceSurface, estimate: f64| {
+        offset_relation(
+            &k,
+            &side(&k, &far, up),
+            &side(&k, near, down),
+            estimate,
+            0.005,
+        )
+        .unwrap()
+    };
+    let same = sheet(&k, 0.01, false, Some((&base, 0.01)));
+    let t = exact(relation(&same, 1.99)).unwrap();
+    assert!((t - 1.99).abs() <= 1e-12, "{t}");
+    assert_eq!(exact(relation(&same, 2.01)), None);
+    let below = sheet(&k, -0.01, false, Some((&turned, 0.01)));
+    let t = exact(relation(&below, 2.01)).unwrap();
+    assert!((t - 2.01).abs() <= 1e-12, "{t}");
+    assert_eq!(exact(relation(&below, 1.99)), None);
+    let again = sheet(&k, 0.01, false, Some((&turned, -0.01)));
+    let t = exact(relation(&again, 1.99)).unwrap();
+    assert!((t - 1.99).abs() <= 1e-12, "{t}");
+    let unproved = sheet(&k, 0.01, false, Some((&nudged, 0.01)));
+    assert_eq!(exact(relation(&unproved, 1.99)), None);
+}
+
+/// A kept bound only stated, not proved (a sheet built with "Certify geometry" off), never enters
+/// a wall's bound as proved: the wall between a plane and its sheet 2 above is `Unproved` until
+/// the sheet's bound is proved, and exact, 2, once it is (on the reader's copy).
+#[test]
+fn a_sheet_whose_kept_bound_is_only_stated_is_proved_before_its_wall_is_related() {
+    let k = Kernel::default();
+    // bicubic, as a sheet's net is
+    let plane = |z: f64| bezier(|u, v| [40.0 * u, 20.0 * v, z]);
+    let base = face(&k, &plane(0.0), UNIT);
+    let mut top = face(&k, &plane(2.0), UNIT);
+    let mut stated = OffsetDefinition::new(base.surface.clone(), 2.0, 1e-9).unwrap();
+    crate::surface::offset_definition::mark_uncertified(&mut stated);
+    top.surface.set_offset_definition(stated);
+    assert!(!kept_bound_proved(&top.surface));
+    let up = |_: Point3| Vec3::new(0.0, 0.0, 1.0);
+    let down = |_: Point3| Vec3::new(0.0, 0.0, -1.0);
+    let relation = |top: &FaceSurface| {
+        offset_relation(&k, &side(&k, top, up), &side(&k, &base, down), 2.0, 0.04).unwrap()
+    };
+    assert_eq!(relation(&top), Relation::Unproved);
+    assert!(prove_kept_bound(&k, &mut top.surface).unwrap());
+    assert!(kept_bound_proved(&top.surface));
+    match relation(&top) {
+        Relation::Exact { thickness, bound } => {
+            assert!((thickness - 2.0).abs() <= 1e-12, "{thickness}");
+            assert!(bound <= 1e-8, "{bound}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A net refined to another's knots is made only within the cap on its control points, checked
+/// before anything is made: a bicubic patch (4 × 4) given the nine interior knots of a net broken
+/// at every tenth in u holds 13 × 4 = 52 points, refined at a cap of 52 and not at 51.
+#[test]
+fn a_refinement_past_the_cap_on_control_points_is_not_made() {
+    let k = Kernel::default();
+    let coarse_face = face(
+        &k,
+        &bezier(|u, v| [40.0 * u, 30.0 * v, 6.0 * u * (1.0 - u)]),
+        UNIT,
+    );
+    let SurfaceKind::BSpline(form) = coarse_face.surface.kind() else {
+        panic!("a spline record is a B-spline");
+    };
+    let coarse = form.gw_nurb().unwrap().clone();
+    let tenths: Vec<f64> = (1..10).map(|i| f64::from(i) / 10.0).collect();
+    let fine = insert_knots(&coarse, &tenths, Direction::U).unwrap();
+    assert_eq!((fine.n() + 1, fine.m() + 1), (13, 4));
+    let refined = with_knots_of(&coarse, &fine, 52).unwrap();
+    assert_eq!((refined.n() + 1, refined.m() + 1), (13, 4));
+    assert!(with_knots_of(&coarse, &fine, 51).is_none());
+    // the other way, nothing to add: the net as it is
+    let same = with_knots_of(&fine, &coarse, 52).unwrap();
+    assert_eq!((same.n() + 1, same.m() + 1), (13, 4));
+}
+
+/// A wall known by definition is exact only within the budget: the definition's bound (0.01) is
+/// the relation's, so a budget of 0.001 proves nothing and one of 0.04 the exact wall.
+#[test]
+fn a_definition_whose_bound_passes_the_budget_proves_nothing() {
+    let k = Kernel::default();
+    let plane = |z: f64| bezier(|u, v| [40.0 * u, 20.0 * v, z]);
+    let base = face(&k, &plane(0.0), UNIT);
+    let mut top = face(&k, &plane(2.0), UNIT);
+    top.surface
+        .set_offset_definition(OffsetDefinition::new(base.surface.clone(), 2.0, 0.01).unwrap());
+    let up = |_: Point3| Vec3::new(0.0, 0.0, 1.0);
+    let down = |_: Point3| Vec3::new(0.0, 0.0, -1.0);
+    let relation = |budget: f64| {
+        offset_relation(&k, &side(&k, &top, up), &side(&k, &base, down), 2.0, budget).unwrap()
+    };
+    assert_eq!(relation(0.001), Relation::Unproved);
+    assert_eq!(
+        relation(0.04),
+        Relation::Exact {
+            thickness: 2.0,
+            bound: 0.01
+        }
+    );
+}
+
+/// A net made by another construction may run its parameters the other way or swap them: of the
+/// eight ways to run it, the one whose corners match is taken, so the refinement carries each
+/// net's knots onto the other's matching direction, and the proof is of the same surface. Here
+/// the wavy patch broken at its u-tenths, transposed and reversed in u: aligned, it runs as the
+/// patch does again, its u knots the patch's.
+#[test]
+fn a_net_running_its_parameters_another_way_is_aligned_before_the_proof() {
+    let k = Kernel::default();
+    let wavy = face(
+        &k,
+        &bezier(|u, v| [40.0 * u, 30.0 * v, 6.0 * u * (1.0 - u) + 4.0 * v * v]),
+        UNIT,
+    );
+    let SurfaceKind::BSpline(form) = wavy.surface.kind() else {
+        panic!("a spline record is a B-spline");
+    };
+    let tenths: Vec<f64> = (1..10).map(|i| f64::from(i) / 10.0).collect();
+    let g = insert_knots(form.gw_nurb().unwrap(), &tenths, Direction::U).unwrap();
+    let mut other = g.clone();
+    other.swap_uv();
+    let other = other.reversed(Direction::U).unwrap();
+    assert_ne!(other.u_knots(), g.u_knots());
+    let turned = aligned(&g, &other).unwrap();
+    assert_eq!(turned.u_knots(), g.u_knots());
+    assert_eq!(turned.v_knots(), g.v_knots());
+    let e = certify_nurbs_within_tolerance(&g, &turned, 1e-6, true).unwrap();
+    assert!(e <= 1e-9, "{e}");
 }

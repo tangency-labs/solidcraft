@@ -55,7 +55,9 @@ use crate::query::face::p1::point_on_face;
 use crate::query::face_surface_feet;
 use crate::surface::face_evaluation as fe;
 use crate::surface::face_surface::FaceSurface;
-use crate::surface::offset_wall::{medial_ball, offset_relation, Ball, Relation, Side};
+use crate::surface::offset_wall::{
+    medial_ball, offset_bound, offset_relation, prove_kept_bound, Ball, Relation, Side,
+};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::face::p2::{loops, outer_faceuse};
 use crate::topology::loopuse::loop_edges;
@@ -272,6 +274,44 @@ fn spread<T>(items: &[T], most: usize) -> impl Iterator<Item = &T> {
             false
         }
     })
+}
+
+/// How far face `fs` of `sheet`, a sheet made as face `f` of `b` offset by `depth` into its
+/// material, lies from that exact offset, proved within `budget` ([`offset_bound`], each face's
+/// kept bound proved first on the reader's own copy, [`prove_kept_bound`]): what a sheet built
+/// halfway through a wall adds to its distance from the wall's true mid-surface. `None` where it
+/// is not proved within `budget`, or either face has no surface to read.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a `depth` or `budget` that is not finite and positive; the
+/// kernel's cancellation, and its refusal of the faces.
+pub fn sheet_offset_bound(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    sheet: &Brep,
+    fs: FaceId,
+    depth: f64,
+    budget: f64,
+) -> Result<Option<f64>> {
+    let (Some((mut face, outward)), Some((mut made, _))) =
+        (wall_face(k, b, f)?, wall_face(k, sheet, fs)?)
+    else {
+        return Ok(None);
+    };
+    if !(prove_kept_bound(k, &mut face.surface)? && prove_kept_bound(k, &mut made.surface)?) {
+        return Ok(None);
+    }
+    offset_bound(
+        k,
+        &Side {
+            face: &face,
+            outward,
+        },
+        &made,
+        depth,
+        budget,
+    )
 }
 
 /// Face `f`'s surface over its parameter box, and which way its outward normal runs against the
@@ -886,6 +926,20 @@ pub fn read_wall(
         relation: Relation::Unproved,
     };
     if let Some([mean, ..]) = thickness.filter(|_| reading.whole()) {
+        // a bound built with "Certify geometry" off is proved first, on the reader's own copies
+        let (mut pa, mut pb) = (face_a.clone(), face_b.clone());
+        prove_kept_bound(k, &mut pa.surface)?;
+        prove_kept_bound(k, &mut pb.surface)?;
+        let (sa, sb) = (
+            Side {
+                face: &pa,
+                outward: out_a,
+            },
+            Side {
+                face: &pb,
+                outward: out_b,
+            },
+        );
         reading.relation = offset_relation(k, &sa, &sb, mean, 2.0 * tolerance)?;
     }
     Ok(Some(reading))

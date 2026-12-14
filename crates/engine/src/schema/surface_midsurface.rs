@@ -217,9 +217,11 @@ pub struct MidsurfacePair {
     /// fitted or exchanged face).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact: Option<bool>,
-    /// For a freeform wall one face of which is proved the other's offset: the proved bound on how
-    /// far its sheet lies from the true mid-surface, mm (half the bound on the wall's thickness,
-    /// plus the sheet's own fit). Absent where nothing was proved (`varying`): it is not built.
+    /// For a freeform wall one face of which is proved the other's offset: the bound on how far
+    /// its sheet will lie from the true mid-surface, mm (half the proved bound on the wall's
+    /// thickness, plus the fit asked of the sheet). Absent where nothing was proved (`varying`): it
+    /// is not built. Building proves the sheet itself against the offset it stands for, reports
+    /// half the wall's bound plus that proved distance, and refuses a sheet past the tolerance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deviation: Option<f64>,
     /// For a freeform wall: the tolerance it was proved against, mm (`tolerance`, or its default).

@@ -5,7 +5,7 @@
 //! computes.
 
 use solidcore::query::offset_wall::{
-    read_wall, wall_candidates, wall_holds as kernel_wall_holds, SideReading,
+    read_wall, sheet_offset_bound, wall_candidates, wall_holds as kernel_wall_holds, SideReading,
     WallLimits as KernelLimits, WallReading,
 };
 use solidcore::surface::offset_wall::Relation;
@@ -13,7 +13,7 @@ use solidcore::{FaceId, Point3};
 
 use crate::body::Body;
 use crate::order::{self, Order};
-use crate::session::{with_body, Answer};
+use crate::session::{run_on, with_body, Answer};
 use crate::{Error, Result};
 
 /// What a wall may be ([`solidcore::query::offset_wall::WallLimits`]).
@@ -275,4 +275,38 @@ pub fn offset_wall_holds(
     with_body("offset_wall::offset_wall_holds", body, |k, br| {
         kernel_wall_holds(k, br, ids, thickness, &points, slack)
     })
+}
+
+/// How far face `sheet_face` of `sheet` (record index in `sheet_order`), made as face `face` of
+/// `body` offset by `depth` into its material, lies from that exact offset, proved within `budget`
+/// ([`solidcore::query::offset_wall::sheet_offset_bound`]): `None` where it is not proved.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the faces or one body given twice; the kernel's refusal
+/// of `depth` and `budget` (not finite and positive) and of the faces; its cancellation.
+pub fn offset_sheet_bound(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    sheet: &Body,
+    sheet_order: &Order,
+    sheet_face: usize,
+    depth: f64,
+    budget: f64,
+) -> Result<Option<f64>> {
+    if std::ptr::eq(body, sheet) {
+        return Err(Error::Argument);
+    }
+    let (f, fs) = (
+        order::face(order, face)?,
+        order::face(sheet_order, sheet_face)?,
+    );
+    run_on(
+        "offset_wall::offset_sheet_bound",
+        &[("brep", body), ("sheet", sheet)],
+        |k| {
+            let (b, s) = (body.lock(), sheet.lock());
+            sheet_offset_bound(k, &b, f, &s, fs, depth, budget)
+        },
+    )
 }
