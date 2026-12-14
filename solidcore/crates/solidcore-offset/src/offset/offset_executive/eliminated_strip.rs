@@ -264,11 +264,12 @@ fn meridian_plane(
     f: FaceId,
     origin: Point3,
     axis: Vec3,
+    ang_tol: f64,
 ) -> Result<Option<Plane>> {
     let Some(surface) = face2::surface(b, f)? else {
         return Ok(None);
     };
-    let Some(line) = Meridian::of(surface, origin, axis, b.tolerance()) else {
+    let Some(line) = Meridian::of(surface, origin, axis, b.tolerance(), ang_tol) else {
         return Ok(None);
     };
     let Some(fu) = face2::outer_faceuse(b, f)? else {
@@ -347,10 +348,11 @@ fn closed_section(
     let Some((origin, axis)) = axis else {
         return Ok(None);
     };
+    let ang_tol = Meridian::axis_tol(b, &faces, origin, b.tolerance())?;
     let (Some(strip), Some(n1), Some(n2)) = (
-        meridian_plane(k, b, p, origin, axis)?,
-        meridian_plane(k, b, f1, origin, axis)?,
-        meridian_plane(k, b, f2, origin, axis)?,
+        meridian_plane(k, b, p, origin, axis, ang_tol)?,
+        meridian_plane(k, b, f1, origin, axis, ang_tol)?,
+        meridian_plane(k, b, f2, origin, axis, ang_tol)?,
     ) else {
         return Ok(None);
     };

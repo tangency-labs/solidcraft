@@ -3704,6 +3704,25 @@ impl AnalyticSupport {
         // torus returned above).
         // this support's own numbers on the recognised parametrisation, which the generator
         // and the sweep converter carry, so that `of` reads the support back unchanged
+        // the generator's speed is the semi-angle's, 1/cos (1 for a cylinder; the cone's
+        // own check, "Bad Cone GenCurve LineScale"; `Cone::transform_using` keeps it so,
+        // #3386). `on_axis_from` takes it from the ratio of the form's heights to the
+        // recognised ones, which on a short band far from the origin rounds past 2*EFF_ZERO
+        // (#29944, solidcraft#32347); the line keeps its point at the middle of the heights,
+        // and `evaluates_as` proves the result.
+        let set_gen_line_scale = |c: &mut Cone, speed: f64| {
+            if let Some(crate::curve::curve::CurveKind::Line(line)) = c
+                .rev
+                .gen_curve
+                .as_mut()
+                .map(crate::curve::curve::Curve::kind_mut)
+            {
+                let tol = crate::math::EFF_ZERO * (1.0 + line.line_scale());
+                if !crate::geom::tol::are_same_to_tol(line.line_scale(), speed, tol) {
+                    line.set_line_scale_about_middle(speed);
+                }
+            }
+        };
         match (surface.kind_mut(), *self) {
             (SurfaceKind::Cone(c), Self::Cylinder { placement, radius }) => {
                 on_axis_from(
@@ -3716,6 +3735,7 @@ impl AnalyticSupport {
                 c.base_radius = radius;
                 c.semi_angle_deg = 0.0;
                 c.cylinder = true;
+                set_gen_line_scale(c, 1.0);
                 if about.is_some() {
                     own_converter(k, c, &form)?;
                 } else {
@@ -3739,24 +3759,7 @@ impl AnalyticSupport {
                 )?;
                 c.base_radius = base_radius;
                 c.semi_angle_deg = semi_angle_deg;
-                // the generator's speed is the semi-angle's, 1/cos (the cone's own check, "Bad
-                // Cone GenCurve LineScale"; `Cone::transform_using` keeps it so, #3386).
-                // `on_axis_from` takes it from the ratio of the form's heights to the recognised
-                // ones, which on a band 0.007 mm tall 14 m from the axis rounded 2.5e-10 off it
-                // (#29944); the line keeps its point at the middle of the heights, and
-                // `evaluates_as` proves the result
-                let speed = 1.0 / det::cos(semi_angle_deg * PI / 180.0);
-                if let Some(crate::curve::curve::CurveKind::Line(line)) = c
-                    .rev
-                    .gen_curve
-                    .as_mut()
-                    .map(crate::curve::curve::Curve::kind_mut)
-                {
-                    let tol = crate::math::EFF_ZERO * (1.0 + line.line_scale());
-                    if !crate::geom::tol::are_same_to_tol(line.line_scale(), speed, tol) {
-                        line.set_line_scale_about_middle(speed);
-                    }
-                }
+                set_gen_line_scale(c, 1.0 / det::cos(semi_angle_deg * PI / 180.0));
                 if about.is_some() {
                     own_converter(k, c, &form)?;
                 } else {
