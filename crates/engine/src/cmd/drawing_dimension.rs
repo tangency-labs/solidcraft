@@ -76,7 +76,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              direction?: as a linear one's, aligned being square to a flat one (two curved faces take a direction)}}, \
              {overall: {body: a body's name, path?, direction?: horizontal (its width, default) or vertical (its height): its size in the view with rounded corners included, \
              between the two flat faces that bound it, or to the tangent of a cylinder or sphere where it bounds the body, saved as a faces dimension. \
-             A body bounded on both sides by one whole cylinder or circle takes its diameter (a cylinder or radial diameter dimension).}} or \
+             A body bounded on both sides by one whole cylinder or circle takes its diameter (a cylinder or radial diameter dimension). \
+             Where a corner is the body's extreme on each side instead, as a mitred or slanted end's is, it is measured between those corners (a linear dimension).}} or \
              {chain: {points: [3 to 64 corners, in order along one line], direction?: as a linear one's, aligned being first to \
              last}} or {baseline: {origin: a corner, targets: [2 to 64 corners, in any order], direction?: as a linear one's, aligned \
              being from the origin to the last target, the others running toward the target farthest from it}: a dimension from the origin to each target, stacked 7 mm apart on paper, the \
@@ -265,7 +266,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
 }
 
 /// The kind of an overall width or height of `body` on view `view` of `record`: its two bounding
-/// faces, flat or round, or the diameter of the one round that bounds it
+/// faces, flat or round, the diameter of the one round that bounds it, or its two extreme corners
 /// ([`solidcraft_doc::Document::overall_kind`]), found on the session the view draws from.
 fn overall_kind(s: &mut Session, record: &Drawing, view: u64, body: &str, path: &[u64], vertical: bool) -> Result<DimensionKind> {
     let basis = record.resolve_view(view).map_err(|why| bad(ADD, why.to_string()))?.basis;
