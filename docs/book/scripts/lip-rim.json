@@ -1,0 +1,5 @@
+{"commands": [
+  {"command": "solid.box", "params": {"length": 80, "width": 50, "height": 30}},
+  {"command": "solid.shell", "params": {"faces": [[40, 25, 30]], "thickness": 2}},
+  {"command": "appearance.assign", "params": {"faces": [[1, 25, 30]], "color": "#e8542c"}}
+]}

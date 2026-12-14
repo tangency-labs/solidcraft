@@ -6221,6 +6221,7 @@ dependencies = [
  "solidcore-failure",
  "solidcore-nurbs",
  "solidcore-par",
+ "solidcore-weld-values",
  "spade",
  "thiserror 2.0.21",
 ]
@@ -6275,6 +6276,7 @@ dependencies = [
  "solidcore-failure",
  "solidcore-nurbs",
  "solidcore-record",
+ "solidcore-weld-values",
 ]
 
 [[package]]
@@ -6330,6 +6332,10 @@ version = "1.0.1"
 dependencies = [
  "solidcore-kernel",
 ]
+
+[[package]]
+name = "solidcore-weld-values"
+version = "0.1.0"
 
 [[package]]
 name = "solidcraft"
@@ -6520,6 +6526,7 @@ dependencies = [
  "solidcraft-profile",
  "solidcraft-render",
  "solidcraft-sketch",
+ "solidcraft-testkit",
  "solidcraft-viewport",
  "thiserror 2.0.21",
  "web-time",
@@ -6590,6 +6597,7 @@ dependencies = [
  "solidcraft-profile",
  "solidcraft-render",
  "solidcraft-sketch",
+ "solidcraft-testkit",
  "solidcraft-ui-text",
  "solidcraft-viewport",
  "solidcraft-views",
@@ -6965,6 +6973,7 @@ dependencies = [
  "serde_json",
  "solidcore-failure",
  "solidcore-record",
+ "solidcore-weld-values",
  "thiserror 2.0.21",
 ]
 
