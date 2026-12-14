@@ -26,9 +26,9 @@ fn unfold(h: &mut Harness, title: &str, shown: impl Fn() -> bool) {
     }
 }
 
-/// Unfolds the Master spline section when it is folded: its check box is then not drawn.
+/// Unfolds the ticked Master spline section when it is folded: its angle is then not drawn.
 fn open_master(h: &mut Harness) {
-    unfold(h, "shaft_spline.master", || handle_at("dialog:shaft_spline:master").is_some());
+    unfold(h, "shaft_spline.master", || handle_at("dialog:shaft_spline:master_angle").is_some());
 }
 
 /// Unfolds the Tip corners section when it is folded: its Corners row is then not drawn.
@@ -218,19 +218,24 @@ fn cancel_adds_nothing() {
     assert!(h.app.session.doc.features.is_empty());
 }
 
-/// The master spline's rows come with its check box, and its form and angle reach the command.
+/// The master spline's check box is in its section's heading: unticked, the section stays folded
+/// and its heading does not open it; ticking it opens the section, and its form and angle reach the
+/// command.
 #[test]
 fn the_master_spline_rows_appear_with_the_check_box_and_reach_the_command() {
     let mut h = open();
     spline(&mut h).kind = 2;
     h.frames(3);
-    open_master(&mut h);
-    assert!(handle_at("dialog:shaft_spline:master").is_some());
-    assert!(rect_of("dialog:row:shaft_spline.master_form").is_none() && handle_at("dialog:shaft_spline:master_angle").is_none());
-    h.step(&json!({"click": {"handle": "dialog:shaft_spline:master"}})).unwrap();
+    let rows_shown = || rect_of("dialog:row:shaft_spline.master_form").is_some() && handle_at("dialog:shaft_spline:master_angle").is_some();
+    assert!(rect_of("dialog:section:shaft_spline.master:check").is_some(), "the heading holds the check box");
+    assert!(!rows_shown());
+    h.step(&json!({"click": {"handle": "dialog:section:shaft_spline.master"}})).unwrap();
+    h.frames(3);
+    assert!(!rows_shown(), "an unticked section's heading does not open it");
+    h.step(&json!({"click": {"handle": "dialog:section:shaft_spline.master:check"}})).unwrap();
     h.frames(3);
     assert!(spline(&mut h).master, "the check box sets it");
-    assert!(rect_of("dialog:row:shaft_spline.master_form").is_some() && handle_at("dialog:shaft_spline:master_angle").is_some());
+    assert!(rows_shown(), "ticking opens the section");
     spline(&mut h).form = 1;
     spline(&mut h).master_angle = "90 deg".into();
     h.frames(3);
