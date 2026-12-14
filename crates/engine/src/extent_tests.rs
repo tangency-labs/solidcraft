@@ -447,6 +447,22 @@ fn revolve_to_a_plane_builds_for_a_profile_far_from_the_origin() {
     }
 }
 
+/// One plane, y = 3, given with its origin at the profile and with its origin 2e7 away in the
+/// plane: the cutter is sized from the body and the plane alone, so each builds the same solid,
+/// V = 4·∫₅⁸ r·asin(3/r) dr (`revolve_to_offset_plane_volume`).
+#[test]
+fn revolve_to_a_plane_does_not_depend_on_where_its_origin_sits_in_it() {
+    let want = revolve_to_offset_plane_volume(3.0, 5.0, 8.0);
+    for origin in [json!([0, 3, 0]), json!([20000000, 3, 0]), json!([-20000000, 3, 20000000])] {
+        for plane in [json!({"origin": origin, "normal": [0, 1, 0]}), json!({"origin": origin, "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]})] {
+            let mut s = Session::default();
+            revolve_stop_profile(&mut s);
+            s.execute("solid.revolve", &revolve_stop_params(json!({"plane": plane}))).unwrap_or_else(|e| panic!("{plane}: {e}"));
+            check_revolve_stop(&s, &plane.to_string(), 0.0, 1.0, 0.0, 3.0, want);
+        }
+    }
+}
+
 /// A plane a few tens of micrometres from the profile builds its sliver; nearer than the kernel
 /// resolves, the refusal says the plane is too close, not "out of reach".
 #[test]

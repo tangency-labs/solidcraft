@@ -812,16 +812,17 @@ pub(crate) fn half_box(body: &Body, plane: &solidcore_record::Plane, positive: b
 fn body_sized_half_box(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Body> {
     body.require_brep("split")?;
     let bb = body.exact_bounds()?;
-    let c = plane.to_local(bb.center());
-    // In the plane the square only has to cover the body around its own centre; along the normal
-    // the box has to reach past the body's farthest point. Neither depends on where the plane's
-    // origin sits, so a body far from the origin is not refused for that.
+    // The same plane, its origin moved to the body's centre seen along the normal: the square
+    // only has to cover the body around that point, and along the normal the box has to reach
+    // past the body's farthest point. Neither depends on where the plane's origin sits, in the
+    // plane or not, so a body or a plane origin far from the world origin is not refused for that.
+    let frame = solidcore_record::Plane { origin: plane.to_world(plane.to_local(bb.center())), ..*plane };
     let side = bb.diagonal() * 2.0;
     let reach = (bb.diagonal() + plane.height(bb.center()).abs()) * 2.0;
-    if ![c.x.abs() + side, c.y.abs() + side, reach].iter().all(|&x| crate::build::build_parameter_in_range(x)) {
+    if ![side, reach].iter().all(|&x| crate::build::build_parameter_in_range(x)) {
         return Err(KernelError::HalfSpaceOutOfRange);
     }
-    extrude_half_box(plane, c, side, reach, positive)
+    extrude_half_box(&frame, solidcore_record::Vec2::new(0.0, 0.0), side, reach, positive)
 }
 
 /// The square of half-width `side` about `c` in `plane`, extruded `reach` to one side.
