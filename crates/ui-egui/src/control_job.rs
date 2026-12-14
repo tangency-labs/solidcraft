@@ -864,6 +864,19 @@ impl SolveApp {
         Ok(())
     }
 
+    /// Wait for the worker of the agent's request computing off the window thread, so the next
+    /// [`SolveApp::poll_control_jobs`] finds it done, as a frame after it would.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn wait_control_job_for_test(&mut self) {
+        if let Some(job) = self.control_job.as_mut() {
+            let (tx, done) = std::sync::mpsc::channel();
+            if let Ok(result) = job.done.recv() {
+                let _ = tx.send(result);
+            }
+            job.done = done;
+        }
+    }
+
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn advance_form_validation_for_test(&mut self, stamp: Option<&FormStamp>, input: Option<&Arc<FormInput>>, error: Option<&str>) {
         self.poll_form_validation_prepared(stamp, input, error);
