@@ -2416,7 +2416,7 @@ mod tests {
         if b.body.is_mesh() {
             return Vec::new();
         }
-        let record = b.body.record();
+        let record = b.body.try_record().unwrap();
         let incident = vertex_incident_faces(b.body.topology());
         let faces = face_names(b);
         let mut out: Vec<String> = incident
@@ -2495,7 +2495,7 @@ mod tests {
                 assert_eq!(hit.edge, i, "{label}: edge `{name}` resolved to wrong index");
             }
             if !body.body.is_mesh() {
-                let rec = body.body.record();
+                let rec = body.body.try_record().unwrap();
                 for (v, name) in expected_vertices.iter().enumerate() {
                     if name.is_empty() {
                         continue;
@@ -2642,7 +2642,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&e2, &e1));
         assert!(!Arc::ptr_eq(&v2, &v1));
         assert_eq!(v2.names, naive_vertex_names(&body));
-        assert_eq!(v2.incident.len(), body.body.record().vertices.len());
+        assert_eq!(v2.incident.len(), body.body.try_record().unwrap().vertices.len());
         assert!(Arc::ptr_eq(&edge_name_index(&snapshot), &e1));
         assert!(Arc::ptr_eq(&vertex_name_index(&snapshot), &v1));
 
@@ -2662,7 +2662,7 @@ mod tests {
         let mv2 = vertex_name_index(&from_mesh);
         assert!(!Arc::ptr_eq(&mv2, &mv1));
         assert_eq!(mv2.names, naive_vertex_names(&from_mesh));
-        assert_eq!(mv2.incident.len(), from_mesh.body.record().vertices.len());
+        assert_eq!(mv2.incident.len(), from_mesh.body.try_record().unwrap().vertices.len());
         assert_eq!(locate_vertex(&from_mesh, &mv2.names[0], Vec3::ZERO).unwrap().vertex, 0);
     }
 }

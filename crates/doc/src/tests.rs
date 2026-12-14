@@ -2797,7 +2797,7 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
         m.evaluate(&doc);
         no_errors(&m);
         let warning = m.result(id).and_then(|r| r.warning.clone());
-        let record = m.state().bodies.first().map(|b| b.body.record().clone()).unwrap();
+        let record = m.state().bodies.first().map(|b| b.body.try_record().unwrap().clone()).unwrap();
         (warning, record)
     };
     let (rolled_warning, rolled) = fillet(crate::FilletOverflow::RollPast);
