@@ -1,0 +1,1 @@
+offset: a ring (torus) face moved by a local operation, and a cylinder, cone, sphere or second ring moved beside a ring, get a proved extension reach and build where they were refused (ReachUncertified); a moved ring not proved clear of the faces that are not its neighbours stays refused (#16449 DM-2.3a)
