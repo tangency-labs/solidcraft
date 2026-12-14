@@ -1662,6 +1662,8 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             // The two flat ends of a round part: centred on its axis, not at the picks' midpoint,
             // which lies off the axis wherever the ends were clicked (#29653).
             let inner = inner.or_else(|| joints::between_round_axis(&s.doc, &st, component, &a, &b).map(Box::new));
+            // The two flat ends of any other extruded profile: at their centre (#32214).
+            let inner = inner.or_else(|| joints::between_prism_ends(&s.doc, &st, component, &a, &b).map(Box::new));
             Snap::BetweenFaces { a, b, snap: inner }
         }
         "edge" => {
