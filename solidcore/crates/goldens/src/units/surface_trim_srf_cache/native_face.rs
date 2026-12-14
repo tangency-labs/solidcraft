@@ -533,12 +533,21 @@ mod tests {
         let mut culled_in: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         let (mut faces, mut culled) = (0usize, 0usize);
         for case in fx["cases"].as_array().unwrap() {
-            let Some(name) = case["name"].as_str() else { continue };
-            let Some(spec) = case["inputs"].get("native_face") else { continue };
-            let Ok(raw) = crate::fixtures::expand_inputs(&root, spec.clone()) else { continue };
-            let Ok(input) = parse(&raw) else { continue };
+            // every step fails the test by the case's name: a case that cannot run is not
+            // a case that passed
+            let name = case["name"].as_str().expect("a case name");
+            let spec = case["inputs"]
+                .get("native_face")
+                .unwrap_or_else(|| panic!("{name}: no native_face inputs"));
+            let raw = crate::fixtures::expand_inputs(&root, spec.clone())
+                .unwrap_or_else(|e| panic!("{name}: inputs: {e:?}"));
+            let input = parse(&raw).unwrap_or_else(|e| panic!("{name}: parse: {e:?}"));
             let mut k = Kernel::default();
-            let Ok(crate::own_builder::Built::Brep(b)) = crate::own_builder::read_as(&mut k, &input.path, false, false, false, &crate::own_builder::Conventions::TOPOLOGY_FIXTURE) else { continue };
+            let built = crate::own_builder::read_as(&mut k, &input.path, false, false, false, &crate::own_builder::Conventions::TOPOLOGY_FIXTURE)
+                .unwrap_or_else(|e| panic!("{name}: read: {e:?}"));
+            let crate::own_builder::Built::Brep(b) = built else {
+                panic!("{name}: the read built no B-rep");
+            };
             let mut brep = *b;
             let mut occ = input.occurrence; let mut sel = None;
             for (face, rec) in brep.faces().iter() {
@@ -547,8 +556,9 @@ mod tests {
                 if face_p4::upward_loopuses(&brep, face, false, None).unwrap().len() != input.loops as usize { continue; }
                 if occ == 0 { sel = Some(face); break; } occ -= 1;
             }
-            let Some(face) = sel else { continue };
-            let Ok(flat) = rust_record(&input, &mut brep, face) else { continue };
+            let face = sel.unwrap_or_else(|| panic!("{name}: no face matches the selector"));
+            let flat = rust_record(&input, &mut brep, face)
+                .unwrap_or_else(|e| panic!("{name}: the record failed: {e:?}"));
             if input.modified || !face_p4::has_loopuses(&brep, face).unwrap() {
                 continue;
             }
