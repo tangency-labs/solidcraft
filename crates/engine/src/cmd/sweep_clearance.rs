@@ -648,18 +648,15 @@ fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> st
     }
 }
 
-/// The exact least distance between `a` and `b` (mm), measured on their faces and edges (their
-/// meshes only rule faces out). `Err`: it could not be measured, with why.
+/// The least distance between the faces, edges and vertices of `a` and `b` (mm), the kernel's own
+/// exact minimum, as Measure takes it between two whole bodies. It is the distance between the
+/// bodies unless one holds the other, which [`shares_volume`] tells. `Err`: it could not be
+/// measured, with why.
 fn gap(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<f64, String> {
-    let meshed = |x: &solidcraft_kernel::Body| {
-        let chord = (x.size() * 2e-3).max(1e-3);
-        x.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).map(|m| (m, chord)).map_err(|e| e.to_string())
-    };
-    let ((ma, ca), (mb, cb)) = (meshed(a)?, meshed(b)?);
-    let (sa, sb) = (solidcraft_kernel::DistanceShape::new(a, &ma, ca), solidcraft_kernel::DistanceShape::new(b, &mb, cb));
-    match solidcraft_kernel::body_distance(&sa, &sb, f64::INFINITY) {
+    let (faces, to): (Vec<usize>, Vec<usize>) = ((0..a.face_count()).collect(), (0..b.face_count()).collect());
+    match solidcraft_kernel::faces_closest(a, &faces, b, &to) {
         Ok(Some(d)) => Ok(d.distance),
-        Ok(None) => Err("no distance between the bodies".into()),
+        Ok(None) => Err("a mesh body has no exact faces to measure".into()),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -805,7 +802,8 @@ pub(super) fn seat(
             let Some(volume) = slot.as_ref() else { continue };
             let hit = match f.meets {
                 Meets::Overlap => shares_volume(volume, &b.body),
-                Meets::Within(limit) => gap(volume, &b.body).map(|d| d < limit),
+                // Within the clearance, or sharing volume: one holding the other is no gap.
+                Meets::Within(limit) => gap(volume, &b.body).and_then(|d| if d < limit { Ok(true) } else { shares_volume(volume, &b.body) }),
             }
             .map_err(|why| bad(cmd, format!("whether {} meets {} on the way could not be measured: {why}", a.name, b.name)))?;
             if hit {
