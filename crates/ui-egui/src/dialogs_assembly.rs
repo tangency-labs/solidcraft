@@ -4059,7 +4059,10 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         .zip(&preview.replies)
         .find(|((c, _), r)| {
             c == "joint.drive"
-                && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() || r["unconnected"].is_string() || nothing_moved_why(r).is_some())
+                && (r["stopped_by_loop"].is_object()
+                    || r["stopped_by_contact"].is_object()
+                    || r["unconnected"].is_string()
+                    || nothing_moved_why(r).is_some())
         })
         .map(|(_, r)| r.clone());
     // Keep the placement report for Constrain's freedom line. Its round-part Center mode
