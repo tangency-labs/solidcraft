@@ -411,11 +411,15 @@ fn body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_valu
 }
 
 /// [`body_faces`] with every point on a face of the body, within the reach of a pick. The kernel
-/// takes the nearest face however far the point is, so a slip would change some other face.
+/// takes the nearest face however far the point is, so a slip would change some other face. With a
+/// part moved, a point is where the body is shown or in the active component's frame, not where
+/// this state holds the body, so it is left to the feature.
 fn picked_body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_values::Vec3>)> {
     let (body, faces) = body_faces(s, p, cmd)?;
     let state = s.model.state();
-    if let Some(mb) = state.body(&body).filter(|b| !b.body.is_mesh()) {
+    if !crate::frames::placed(s)
+        && let Some(mb) = state.body(&body).filter(|b| !b.body.is_mesh())
+    {
         let reach = solidcraft_doc::appearance::pick_tolerance(mb);
         if let Some(at) = faces.iter().find(|at| mb.body.face_at(**at, reach).is_none()) {
             return Err(bad(cmd, format!("no face of `{body}` at {at}")));
@@ -7670,5 +7674,21 @@ mod tests {
         // A point on a face, and one just off it as a pick on the display is, both take it.
         run(&mut s, "surface.reverse_normal", json!({"body": "A", "faces": [[5, 5, 0.01]]}));
         run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 0]]}));
+    }
+
+    #[test]
+    fn unstitch_and_reverse_normal_read_a_pick_in_a_moved_part() {
+        for active in ["root", "SheetPart"] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "SheetPart", "grounded": false}));
+            sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+            sheet(&mut s, "YZ", "B", [0.0, 0.0], [10.0, 10.0]);
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "SheetPart:1", "space": "world", "translate": [0, 0, 50]}));
+            run(&mut s, "component.activate", json!({"component": active}));
+            run(&mut s, "surface.reverse_normal", json!({"body": "A", "faces": [[5, 5, 50]]}));
+            run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 50]]}));
+        }
     }
 }
