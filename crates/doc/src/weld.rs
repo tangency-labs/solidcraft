@@ -21,6 +21,10 @@ pub const FLARE_GROOVES: &[&str] = &["flare_bevel", "flare_v"];
 /// Butt roots: as welded, melt-through, a backing run, and a backing strip left in place or
 /// taken off after welding (ISO 2553:2019 supplementary symbols M and MR; T50).
 pub const ROOTS: &[&str] = &["as_welded", "melt_through", "backing_run", "backing_permanent", "backing_removable"];
+/// How a bead turns its path's corners (`corners`): run on to a sharp mitre, rounded (bent round
+/// the corner's inside like a flat bar, its outside an arc as wide as the bead), or wrapped (the
+/// section turned about the path's corner).
+pub const CORNERS: &[&str] = &["mitred", "rounded", "wrapped"];
 /// The roots on a backing strip, the only ones a `backing` pick goes with.
 pub const BACKING_ROOTS: &[&str] = &["backing_permanent", "backing_removable"];
 /// ISO 6947:2019 main welding positions.
@@ -250,6 +254,11 @@ pub struct WeldSettings {
     pub sharp_mitre: bool,
     /// An edge weld's cap wrapped round its path's corners instead of following the material.
     pub wrap_corners: bool,
+    /// How the bead turns its path's corners, one of [`CORNERS`] (pg2, 12 Dec: edge welds and
+    /// fillets share it); empty, as older designs: the type's own (`wrap_corners`, `sharp_mitre`).
+    /// Left out of the file when empty.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub corners: String,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -371,6 +380,7 @@ impl Default for WeldSettings {
             staggered: false,
             sharp_mitre: false,
             wrap_corners: false,
+            corners: String::new(),
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -683,6 +693,9 @@ impl WeldSettings {
         }
         if !["standard", "flat", "convex", "concave"].contains(&self.face.as_str()) {
             return Err("unknown weld face".into());
+        }
+        if !(self.corners.is_empty() || CORNERS.contains(&self.corners.as_str())) {
+            return Err("unknown corner shape".into());
         }
         // an edge weld needs no size: its cap spans the stack at its default face
         if (self.size.is_empty() && self.weld_type != "edge")

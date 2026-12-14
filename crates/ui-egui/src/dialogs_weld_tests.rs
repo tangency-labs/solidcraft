@@ -506,7 +506,8 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
 }
 
 /// #28084: an edge weld made from the panel with its width left empty saves no `w`, so its cap
-/// spans the whole stack (`an_edge_weld_with_no_width_spans_the_whole_stack` builds it); a typed
+/// melts each plate edge at most 2 mm (`an_edge_weld_with_no_width_melts_each_edge_at_most_2_mm`
+/// builds it); a typed
 /// width is saved. Seam and surfacing keep their 6 mm width.
 #[test]
 fn an_edge_weld_from_the_panel_saves_a_width_only_when_typed() {
@@ -620,12 +621,12 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
         app.run("weld.create", p).unwrap();
         assert_eq!(app.session.doc.welds.len(), 1);
     }
-    // Wrap corners round, set on an edge weld, is not sent for a butt weld (its toggle is hidden)
+    // the corners, set on an edge weld, are not sent for a butt weld (its choice is hidden)
     dialog.panel.pick_type(WeldType::Edge);
-    dialog.panel.wrap_corners = true;
-    assert_eq!(params(&dialog).unwrap()["wrap_corners"], true);
+    dialog.panel.corners = 1;
+    assert_eq!(params(&dialog).unwrap()["corners"], "rounded");
     dialog.panel.pick_type(WeldType::Butt);
-    assert_eq!(params(&dialog).unwrap()["wrap_corners"], false);
+    assert!(params(&dialog).unwrap()["corners"].is_null());
     dialog.panel.size.s = "2".into();
     assert!(params(&dialog).unwrap()["size"].get("s").is_none());
     dialog.panel.partial_penetration = true;

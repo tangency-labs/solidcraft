@@ -275,8 +275,9 @@ pub struct WeldPanelState {
     pub ends: usize,
     pub last_end: usize,
     pub sharp_mitre: bool,
-    /// An edge weld's cap wrapped round its path's corners instead of following the material.
-    pub wrap_corners: bool,
+    /// How an edge weld's cap turns its path's corners, by its place in
+    /// [`solidcraft_engine::doc::weld::CORNERS`]: mitred (the default), rounded, wrapped.
+    pub corners: usize,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -381,7 +382,7 @@ impl Default for WeldPanelState {
             ends: 0,
             last_end: 0,
             sharp_mitre: false,
-            wrap_corners: false,
+            corners: 0,
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -589,7 +590,7 @@ impl WeldPanelState {
                     _ => {}
                 }
             }
-            // an edge weld's width: empty, the two plate edges together
+            // an edge weld's width: empty, each plate edge melted at most 2 mm (EDGE_MELT)
             WeldType::Edge => {
                 letters.push("w");
                 if curved {

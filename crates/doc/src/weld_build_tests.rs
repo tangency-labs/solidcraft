@@ -127,6 +127,29 @@ fn a_flare_bevel_groove_weld_builds_from_its_record() {
     same_moved(&here, &build(true), "flare-bevel");
 }
 
+/// pg2, 14 Dec: a flare-bevel's bar standing off its plate builds up to the 3 mm AWS D1.1:2000
+/// Figure 3.3 (BTC-P10) allows as fitted up, filled across the gap; 3.1 mm is refused naming it.
+#[test]
+fn a_flare_bevel_bridges_at_most_3_mm() {
+    let weld = |gap: f64| {
+        let rod = solidcraft_kernel::cylinder([0.0, -30.0, 13.0 + gap].into(), [0.0, 1.0, 0.0].into(), 5.0, 60.0).unwrap();
+        let plate = block([-30.0, -40.0, 0.0], [30.0, 40.0, 8.0]);
+        let side = rod.face_hits_by_ray([30.0, 0.0, 13.0 + gap], [-1.0, 0.0, 0.0]).unwrap()[0];
+        let top = [20.0, 0.0, 8.0];
+        let groove = vec![face("plate", face_at(&plate, UP, top), top), face("rod", side.face, side.point)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| (s.groove, s.face) = ("flare_bevel".into(), "flat".into()));
+        build_weld(&s, &[("rod", &rod), ("plate", &plate)])
+    };
+    let built = weld(2.9).unwrap_or_else(|e| panic!("{e}"));
+    let want = (5.0 * 7.9 - 25.0 * std::f64::consts::FRAC_PI_4) * 60.0;
+    let got = built.bodies[0].volume_at(1e-9).unwrap();
+    assert!((got - want).abs() <= 1e-6 * want, "{got} against {want}");
+    match weld(3.1) {
+        Err(WeldBuildRefusal::TooFarApart { gap, max, .. }) => assert!((gap - 3.1).abs() < 1e-6 && max == 3.0, "{gap} {max}"),
+        other => panic!("{:?}", other.err()),
+    }
+}
+
 /// CodeRabbit on #27469: a flare groove does not drop what it cannot build. With an added fillet,
 /// or with a backing strip (its root and its pick), it is refused; without them it builds.
 #[test]
@@ -1177,19 +1200,23 @@ fn an_edge_weld_takes_its_face_size_ends_and_sides_from_its_record() {
 }
 
 /// #28084: an edge weld with no `w` (the panel's empty width, and older designs once their hidden
-/// 6 mm is dropped) spans the whole stack, here 10 wide, with no notice.
+/// 6 mm is dropped) builds with no notice. pg2 (12 Dec): it melts each plate's edge at most
+/// EDGE_MELT (2 mm, ISO 9692-1:2004 Table 1 ref. 1.1) in from the joint: two 1.5 mm sheets are
+/// spanned whole (3 mm), two 5 mm plates get a 4 mm cap on the joint, not a 10 mm lid.
 #[test]
-fn an_edge_weld_with_no_width_spans_the_whole_stack() {
-    let [a, b] = [block([0.0, 0.0, -15.0], [5.0, 30.0, 0.0]), block([5.0, 0.0, -15.0], [10.0, 30.0, 0.0])];
-    let (p, q) = ([2.5, 15.0, 0.0], [7.5, 15.0, 0.0]);
-    let area = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
-    let s = saved("edge", &[], vec![("area", area)], |_| ());
-    let built = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap();
-    // only the path's length, which the panel shows and has no text
-    assert_eq!(built.notices, vec![WeldNotice::PathLength { length: 30.0 }]);
-    let [cap] = &built.bodies[..] else { panic!("one cap: {}", built.bodies.len()) };
-    let bb = cap.exact_bounds().unwrap();
-    assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 10.0).abs() < 1e-6, "the whole 10 mm stack: {bb:?}");
+fn an_edge_weld_with_no_width_melts_each_edge_at_most_2_mm() {
+    for (t, from, to) in [(1.5, 0.0, 3.0), (5.0, 3.0, 7.0)] {
+        let [a, b] = [block([0.0, 0.0, -15.0], [t, 30.0, 0.0]), block([t, 0.0, -15.0], [2.0 * t, 30.0, 0.0])];
+        let (p, q) = ([t / 2.0, 15.0, 0.0], [1.5 * t, 15.0, 0.0]);
+        let area = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+        let s = saved("edge", &[], vec![("area", area)], |_| ());
+        let built = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap();
+        // only the path's length, which the panel shows and has no text
+        assert_eq!(built.notices, vec![WeldNotice::PathLength { length: 30.0 }], "{t}");
+        let [cap] = &built.bodies[..] else { panic!("one cap: {}", built.bodies.len()) };
+        let bb = cap.exact_bounds().unwrap();
+        assert!((bb.min.x - from).abs() < 1e-6 && (bb.max.x - to).abs() < 1e-6, "{t} mm plates: {from}..{to}, {bb:?}");
+    }
 }
 
 #[test]
@@ -1861,6 +1888,93 @@ fn a_butt_weld_from_the_plates_top_faces_alone_builds_from_its_record() {
         built(&s, &[("left", &left), ("right", &right)])
     };
     same_moved(&build(false), &build(true), "butt from top faces");
+}
+
+/// pg2, 14 Dec: a butt weld bridges at most the root gap its groove allows (a single V: 4 mm,
+/// ISO 9692-1:2004 Table 1 ref. 1.3): 3.9 mm apart builds, 4.1 mm is refused naming both.
+#[test]
+fn a_butt_weld_bridges_no_more_than_its_groove_s_root_gap() {
+    let weld = |gap: f64| {
+        let (left, right) = (block([-40.0, -8.0, 0.0], [-gap / 2.0, 0.0, 120.0]), block([gap / 2.0, -8.0, 0.0], [40.0, 0.0, 120.0]));
+        let (lo, ro) = ([-20.0, 0.0, 60.0], [20.0, 0.0, 60.0]);
+        let groove = vec![face("left", face_at(&left, [0.0, 1.0, 0.0], lo), lo), face("right", face_at(&right, [0.0, 1.0, 0.0], ro), ro)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| s.face = "flat".into());
+        build_weld(&s, &[("left", &left), ("right", &right)])
+    };
+    assert!(weld(3.9).is_ok_and(|w| w.bodies.len() == 1), "{:?}", weld(3.9).err());
+    match weld(4.1) {
+        Err(e @ WeldBuildRefusal::TooFarApart { gap, max, .. }) => {
+            assert!((gap - 4.1).abs() < 1e-6 && max == 4.0, "{e}");
+            assert!(e.to_string().contains("ISO 9692-1:2004, Table 1, ref. 1.3"), "{e}");
+        }
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+/// pg2, 14 Dec (Alexander's groove-types model): one plate's face picked, the only other plate
+/// 18 mm across open space: refused, not a slab bridging the space.
+#[test]
+fn a_butt_weld_from_one_plate_does_not_reach_a_far_plate() {
+    let (left, far) = (block([-40.0, -8.0, 0.0], [-0.5, 0.0, 120.0]), block([17.5, -8.0, 0.0], [60.0, 0.0, 120.0]));
+    let q = [-0.5, -4.0, 60.0];
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![face("left", face_at(&left, [1.0, 0.0, 0.0], q), q)])], |s| s.face = "flat".into());
+    match build_weld(&s, &[("left", &left), ("far", &far)]) {
+        Err(WeldBuildRefusal::TooFarApart { gap, max, .. }) => assert!((gap - 18.0).abs() < 1e-6 && max == 4.0, "{gap} {max}"),
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+/// pg2, 14 Dec (Alexander: an edge weld bridges less than 8 mm): two 3 mm plates side by side,
+/// their tops picked, a convex cap 8 high (a lower one fills no 7.5 mm gap: refused as too wide
+/// for it). 7.5 mm apart builds one bead; 8.5 mm apart is refused, naming the 8 mm.
+#[test]
+fn an_edge_weld_bridges_less_than_8_mm() {
+    let weld = |gap: f64| {
+        let (a, b) = (block([0.0, 0.0, -15.0], [3.0, 30.0, 0.0]), block([3.0 + gap, 0.0, -15.0], [6.0 + gap, 30.0, 0.0]));
+        let (pa, pb) = ([1.5, 15.0, 0.0], [4.5 + gap, 15.0, 0.0]);
+        let s = saved("edge", &[("h", 8.0)], vec![("area", vec![face("a", face_at(&a, UP, pa), pa), face("b", face_at(&b, UP, pb), pb)])], |_| ());
+        build_weld(&s, &[("a", &a), ("b", &b)])
+    };
+    assert!(weld(7.5).is_ok_and(|w| w.bodies.len() == 1), "{:?}", weld(7.5).err());
+    match weld(8.5) {
+        Err(WeldBuildRefusal::TooFarApart { gap, max, .. }) => assert!((gap - 8.5).abs() < 1e-6 && max == 8.0, "{gap} {max}"),
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+/// The widest gaps of [`crate::weld_joints::max_gap`]: by groove, side, backing strip and the
+/// thinner plate's thickness, the larger of ISO 9692-1:2004 Tables 1 and 2 and AWS D1.1:2000
+/// Figure 3.4; a fillet's from its standard at level D (ISO 5817 row 3.2: 1 + 0.3 a for a = 3).
+#[test]
+fn each_weld_s_widest_gap_comes_from_its_standard() {
+    use crate::weld_joints::max_gap;
+    let gap = |edit: &dyn Fn(&mut WeldSettings), t: Option<f64>| {
+        let mut s = WeldSettings { weld_type: "butt".into(), ..WeldSettings::default() };
+        edit(&mut s);
+        max_gap(&s, t).map(|g| g.mm)
+    };
+    let groove = |g: &'static str| move |s: &mut WeldSettings| s.groove = g.into();
+    assert_eq!(gap(&groove("v"), Some(8.0)), Some(4.0));
+    assert_eq!(gap(&|s| (s.groove, s.root) = ("v".into(), "backing_permanent".into()), Some(20.0)), Some(22.0));
+    assert_eq!(gap(&|s| (s.groove, s.root) = ("v".into(), "backing_permanent".into()), Some(12.0)), Some(22.0));
+    assert_eq!(gap(&groove("square"), Some(2.0)), Some(2.0));
+    assert_eq!(gap(&groove("square"), Some(6.0)), Some(8.0));
+    assert_eq!(gap(&groove("square"), Some(10.0)), Some(1.0));
+    assert_eq!(gap(&|s| (s.groove, s.both_sides) = ("square".into(), true), Some(6.0)), Some(5.0));
+    assert_eq!(gap(&groove("k"), None), Some(5.0));
+    assert_eq!(gap(&|s| (s.groove, s.both_sides) = ("u".into(), true), None), Some(5.0));
+    assert_eq!(gap(&|s| s.penetration = "partial".into(), None), Some(5.0));
+    assert_eq!(gap(&|s| s.weld_type = "fillet".into(), None), Some(1.0 + 0.3 * 3.0));
+    assert_eq!(gap(&|s| (s.weld_type, s.symbol_standard) = ("fillet".into(), "aws_a2_4_2020".into()), None), Some(5.0));
+    assert_eq!(gap(&|s| s.weld_type = "tack".into(), None), Some(5.0));
+    assert_eq!(gap(&|s| (s.groove, s.root) = ("bevel".into(), "backing_permanent".into()), None), Some(16.0));
+    assert_eq!(gap(&|s| (s.groove, s.root) = ("square".into(), "backing_permanent".into()), Some(8.0)), Some(14.0));
+    assert_eq!(gap(&|s| (s.groove, s.both_sides) = ("j".into(), true), None), Some(6.0));
+    assert_eq!(gap(&|s| s.weld_type = "plug".into(), None), Some(2.0));
+    assert_eq!(gap(&|s| s.weld_type = "edge".into(), None), Some(8.0));
+    assert_eq!(gap(&groove("flare_bevel"), None), Some(3.0));
+    assert_eq!(gap(&groove("flare_v"), None), Some(3.0));
+    assert_eq!(gap(&|s| s.weld_type = "spot".into(), None), None);
 }
 
 /// What plate `body` shows of its groove across from `other`, for a failing test's message: each
@@ -2562,6 +2676,23 @@ fn a_plug_weld_from_its_wall_alone_takes_the_part_down_its_hole_not_the_part_nea
     let built = build_weld(&s, &[("top", &top), ("beside", &beside), ("below", &below)]).unwrap();
     assert_eq!(built.bodies.len(), 1);
     assert!(matches!(built.notices[..], [WeldNotice::PlugGap { gap }] if (gap - 1.5).abs() < 1e-6), "{:?}", built.notices);
+}
+
+/// pg2, 14 Dec: the part below a plug's hole picked 3 mm under it, past the 2 mm faying surfaces
+/// may be apart (AWS D1.1:2000 5.22.1.1): refused.
+#[test]
+fn a_plug_weld_over_a_part_too_far_below_is_refused() {
+    let hole = block([-10.0, -3.0, -1.0], [10.0, 3.0, 9.0]);
+    let top = solidcraft_kernel::boolean(&block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]), &hole, BoolOp::Cut).unwrap().unwrap();
+    let below = block([-30.0, -30.0, -8.0], [30.0, 30.0, -3.0]);
+    let wall = top.face_hits_by_ray([0.0, 0.0, 4.0], [0.0, 1.0, 0.0]).unwrap()[0];
+    let p = [0.0, 0.0, -3.0];
+    let picks = vec![("hole", vec![face("top", wall.face, wall.point)]), ("area", vec![face("below", face_at(&below, UP, p), p)])];
+    let s = saved("plug", &[("h", 1.0)], picks, |s| s.face = "flat".into());
+    match build_weld(&s, &[("top", &top), ("below", &below)]) {
+        Err(WeldBuildRefusal::TooFarApart { gap, max, .. }) => assert!((gap - 3.0).abs() < 1e-6 && max == 2.0, "{gap} {max}"),
+        other => panic!("{:?}", other.err()),
+    }
 }
 
 /// T353: a resistance seam on two lapped sheets, built from its record with no process picked,

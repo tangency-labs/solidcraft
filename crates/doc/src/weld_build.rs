@@ -58,7 +58,7 @@ use crate::weld_spot::{
 use crate::weld_stake::{StakeNotice, StakeRefusal, StakeTolerances, StakeWeld, stake_site, stake_weld};
 use crate::weld_stud::{StudNotice, StudProcess, StudRefusal, stud_site_at_point, stud_site_from_edge, stud_site_from_side};
 use crate::weld_surfacing::{LayerEdges, Rows, SurfacingNotice, SurfacingRefusal, SurfacingStyle, surfacing};
-use crate::weld_tab_slot::{SlotRefusal, TabInSlot, slot_cap, slot_groove, tab_in_slot};
+use crate::weld_tab_slot::{SlotRefusal, TabInSlot, slot_cap, slot_groove, slot_groove_capped, tab_in_slot, tab_in_slot_by_edge};
 use crate::weld_tack::{TackJoint, TackNotice, TackPlacement, TackRefusal, tack_weld};
 use crate::weld_tolerance::{Deviation, Family, Joint, Level, Sizes};
 
@@ -280,6 +280,11 @@ pub enum WeldBuildRefusal {
     NoSize(&'static str),
     #[error("not built yet: {0}")]
     NotBuiltYet(&'static str),
+    /// The parts are farther apart than the weld may bridge ([`crate::weld_joints::max_gap`]):
+    /// no bead across open space.
+    // (not `source`: thiserror takes a field so named for the error's cause)
+    #[error("the parts are {gap:.1} mm apart; {what} allows at most {max:.1} mm ({standard})")]
+    TooFarApart { gap: f64, max: f64, what: &'static str, standard: &'static str },
     #[error(transparent)]
     Fillet(#[from] crate::weld_fillet::FilletRefusal),
     #[error(transparent)]
@@ -776,9 +781,17 @@ fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
     let options = FillOptions { face: contour(s), second_face: None, depth };
     let (bp, bq) = (parts[p.part].1, parts[q.part].1);
+    // the builders' own gap, not one measured at edge points (a rod lying past its plate's end)
+    let too_far = |gap: f64, what: &'static str| match crate::weld_joints::max_gap(s, None) {
+        Some(limit) if gap > limit.mm + GAP_SLACK => Some(WeldBuildRefusal::TooFarApart { gap, max: limit.mm, what, standard: limit.source }),
+        _ => None,
+    };
     let mut notices = Vec::new();
     let body = if s.groove == "flare_v" {
         let v = rounds_side_by_side([bp, bq], [at(&p)?, at(&q)?], &options)?;
+        if let Some(refused) = too_far(v.gap, "a flare-V groove weld") {
+            return Err(refused);
+        }
         let sizes = Sizes { t: 2.0 * v.radii[0].min(v.radii[1]), ..Sizes::default() };
         let zone = solidcraft_kernel::profiles::zone_tolerance().map_err(|e| KernelError::Failed(format!("zone tolerance: {e}")))?;
         if let Some(band) = s.tolerance(Joint::Butt, Deviation::Gap, sizes, level(s))
@@ -794,10 +807,14 @@ fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         v.bead.body
     } else {
         // the round is either pick: the plate's face is not a bar's side
-        match rod_on_plate(bp, at(&p)?, bq, at(&q)?, &options) {
-            Err(FlareRefusal::NotRound) => rod_on_plate(bq, at(&q)?, bp, at(&p)?, &options)?.body,
-            got => got?.body,
+        let bead = match rod_on_plate(bp, at(&p)?, bq, at(&q)?, &options) {
+            Err(FlareRefusal::NotRound) => rod_on_plate(bq, at(&q)?, bp, at(&p)?, &options)?,
+            got => got?,
+        };
+        if let Some(refused) = too_far(bead.gap, "a flare-bevel groove weld") {
+            return Err(refused);
         }
+        bead.body
     };
     if wants_passes(s) {
         notices.push(WeldNotice::PassesNotShown);
@@ -2550,19 +2567,33 @@ fn to_segment(q: [f64; 3], [a, b]: [[f64; 3]; 2]) -> f64 {
 }
 
 /// The tab through a slot, its top flush with the plate's, that two top faces picked name (T264),
-/// and which part is the plate; None for any other picks. A read that fails is not a tab in a slot:
-/// the weld builds as it would anyway.
+/// or an edge of the gap round it (pg2: the slot's top edge or the tab's), and which part is the
+/// plate; None for any other picks. A read that fails is not a tab in a slot: the weld builds as
+/// it would anyway.
 fn slot_of(parts: &[(&str, &Body)], picks: &[Picked]) -> Option<(TabInSlot, usize)> {
     let faces: Vec<&Picked> = picks.iter().filter(|p| !p.edge).collect();
-    let [a, b] = faces[..] else {
-        return None;
-    };
-    if a.part == b.part {
+    if let [a, b] = faces[..]
+        && a.part != b.part
+    {
+        return [(a, b), (b, a)].into_iter().find_map(|(plate, tab)| {
+            let slot = tab_in_slot(parts[plate.part].1, plate.index, plate.at?, parts[tab.part].1, tab.index).ok()??;
+            Some((slot, plate.part))
+        });
+    }
+    if !faces.is_empty() {
         return None;
     }
-    [(a, b), (b, a)].into_iter().find_map(|(plate, tab)| {
-        let slot = tab_in_slot(parts[plate.part].1, plate.index, plate.at?, parts[tab.part].1, tab.index).ok()??;
-        Some((slot, plate.part))
+    picks.iter().filter(|p| p.edge).find_map(|p| slot_at_edge(parts, p))
+}
+
+/// The tab through a slot whose gap's edge `p` is, read with the part across the gap.
+fn slot_at_edge(parts: &[(&str, &Body)], p: &Picked) -> Option<(TabInSlot, usize)> {
+    let q = p.at?;
+    let body = parts[p.part].1;
+    let faces: Vec<usize> = body.edge_faces_and_points().get(p.index)?.0.iter().map(|&f| f as usize).collect();
+    (0..parts.len()).filter(|&o| o != p.part && distance_within(parts[o].1, q, NEIGHBOUR_REACH) <= NEIGHBOUR_REACH).find_map(|o| {
+        let (slot, mine) = tab_in_slot_by_edge(body, &faces, q, parts[o].1).ok()??;
+        Some((slot, if mine { p.part } else { o }))
     })
 }
 
@@ -2573,15 +2604,21 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     if crate::weld::FLARE_GROOVES.contains(&s.groove.as_str()) {
         return flare(s, parts);
     }
-    // a flush tab in a slot: the clearance filled all round, or with none a flat mark round it
+    // a flush tab in a slot: the clearance filled all round, or with none a flat mark round it;
+    // as welded (no finish given, or convex) with a cap on top, a flat face flush (pg2, 12 Dec)
     if let Some((slot, plate)) = slot_of(parts, &picked(s, "groove", parts)?) {
         if s.add_fillet {
             return Err(WeldBuildRefusal::NotBuiltYet("a butt weld's added fillet from the saved weld"));
         }
         let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
-        let body = match slot_groove(&slot, depth)? {
-            Some(body) => body,
-            None => slot_cap(&slot, parts[plate].1, None, Some(EdgeFace::Flush), corner_of(s))?,
+        let body = match (s.face.as_str(), slot_groove(&slot, depth)?) {
+            ("flat" | "concave", Some(body)) => body,
+            ("flat" | "concave", None) => slot_cap(&slot, parts[plate].1, None, Some(EdgeFace::Flush), corner_of(s))?,
+            // the cap `h` high where typed, else the edge weld's own height for its width
+            (face, _) => {
+                let height = s.size.get("h").copied().filter(|_| face == "convex");
+                slot_groove_capped(&slot, parts[plate].1, depth, height.map(|height| EdgeFace::Convex { height }), corner_of(s))?
+            }
         };
         let notices = if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
         return Ok(BuiltWeld { bodies: vec![body], notices });
@@ -2699,6 +2736,9 @@ fn butt_from(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, throug
     let [a, b] = order[..] else {
         return Err(WeldBuildRefusal::Picks("a butt weld needs faces or edges of two plates in `groove`"));
     };
+    // plates farther apart than the groove's root gap allows (a far plate found across open
+    // space from one plate's pick, say): refused, never a bead across the space (pg2, 14 Dec)
+    within_gap(s, [parts[a].1, parts[b].1], groove_name(s))?;
     let outer = |part: usize| area.iter().filter(|p| p.part == part).map(|p| p.index).collect::<Vec<_>>();
     // a groove of several faces a plate (a V with a root face, Y, U, J, X, K): every groove face
     // and each plate's outer face are read from the two plates, whatever was picked
@@ -2998,6 +3038,82 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
         return Err(WeldBuildRefusal::Picks("no groove face found on a plate: pick its face in the gap too"));
     }
     Ok((vec![outer], groove))
+}
+
+/// What a butt weld of `s`'s groove is called in a refusal.
+fn groove_name(s: &WeldSettings) -> &'static str {
+    match s.groove.as_str() {
+        "square" => "a square butt weld",
+        "v" => "a single-V butt weld",
+        "bevel" => "a single-bevel butt weld",
+        "u" => "a single-U butt weld",
+        "j" => "a single-J butt weld",
+        "y" => "a single-V butt weld with a broad root face",
+        "hy" => "a single-bevel butt weld with a broad root face",
+        "x" => "a double-V butt weld",
+        "k" => "a double-bevel butt weld",
+        _ => "this butt weld",
+    }
+}
+
+/// How near parts must be to measure as touching, for a gap limit of 0 (mm): the weld tools'
+/// 0.01 mm accuracy.
+const GAP_SLACK: f64 = 0.01;
+
+/// `Ok` where the two parts `pair` lie no farther apart than the weld `s` may bridge
+/// ([`crate::weld_joints::max_gap`], for the thinner part's thickness); else
+/// [`WeldBuildRefusal::TooFarApart`], naming the gap, the limit and its standard. A part that
+/// cannot be measured (a mesh) is let through, for its builder to refuse.
+fn within_gap(s: &WeldSettings, pair: [&Body; 2], what: &'static str) -> Result<()> {
+    let thickness = pair.iter().filter_map(|b| plate_thickness(b)).reduce(f64::min);
+    let Some(limit) = crate::weld_joints::max_gap(s, thickness) else { return Ok(()) };
+    let gap = apart(pair[0], pair[1]);
+    if gap.is_finite() && gap > limit.mm + GAP_SLACK {
+        return Err(WeldBuildRefusal::TooFarApart { gap, max: limit.mm, what, standard: limit.source });
+    }
+    Ok(())
+}
+
+/// How far apart parts `a` and `b` are: the least exact distance of either's edge points from
+/// the other, in one kernel pass each way, a curved edge read at [`EDGE_SAMPLES`] points as
+/// [`read_plate`] reads it (every point round a tube's rims was seconds of a pipe groove's read,
+/// 50c19993b5); infinite where none is measured.
+// shortcut: measured at edge points (a straight edge's two ends, a curved edge's samples), so
+// straight edges crossing askew between their ends, or a curved edge nearest the other part
+// between two samples, read farther apart than they are (rims facing each other, a pipe butt's,
+// read true); measure edge to edge if a joint so placed is ever refused
+fn apart(a: &Body, b: &Body) -> f64 {
+    let points = |body: &Body| -> Vec<Vec3> {
+        body.edge_faces_and_points()
+            .into_iter()
+            .flat_map(|(_, pts)| {
+                let n = pts.len();
+                if n <= EDGE_SAMPLES { pts } else { (0..EDGE_SAMPLES).filter_map(|k| pts.get(k * (n - 1) / (EDGE_SAMPLES - 1)).copied()).collect() }
+            })
+            .collect()
+    };
+    let least = |from: &Body, to: &Body| to.nearest_distances(&points(from)).into_iter().fold(f64::INFINITY, f64::min);
+    least(a, b).min(least(b, a))
+}
+
+/// A plate's thickness: straight through it from its largest face. `None` where it cannot be
+/// read (a mesh, a face with no point found).
+fn plate_thickness(body: &Body) -> Option<f64> {
+    const OFF: f64 = 0.05;
+    let f = *two_largest(body).first()?;
+    let (sum, n) = body
+        .edge_faces_and_points()
+        .iter()
+        .filter(|(fs, _)| fs.iter().any(|&g| g as usize == f))
+        .flat_map(|(_, pts)| pts.iter())
+        .fold(([0.0; 3], 0usize), |(s, n), v| ([s[0] + v.x, s[1] + v.y, s[2] + v.z], n + 1));
+    if n == 0 {
+        return None;
+    }
+    let (p, normal) = on_face(body, f, sum.map(|c| c / n as f64), GROOVE_REACH)?;
+    let inside = vsub(p, vscale(normal, OFF));
+    let hits = body.face_hits_by_ray(inside, vscale(normal, -1.0)).ok()?;
+    hits.iter().map(|hit| hit.distance).filter(|d| *d > 1e-6).min_by(f64::total_cmp).map(|d| d + OFF)
 }
 
 /// The first face picked with its point, as the point on that face and the face's normal there.
@@ -3588,6 +3704,12 @@ fn plug(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         _ => PlugFace::Flush,
     };
     let p = plug_weld(parts[top].1, parts[below].1, wall, &PlugStyle { face, fill: PlugFill::Full })?;
+    // the part below farther under the hole than the faying surfaces may be apart (pg2, 14 Dec)
+    if let (Some(gap), Some(limit)) = (p.gap, crate::weld_joints::max_gap(s, None))
+        && gap > limit.mm + GAP_SLACK
+    {
+        return Err(WeldBuildRefusal::TooFarApart { gap, max: limit.mm, what: "a plug or slot weld", standard: limit.source });
+    }
     Ok(BuiltWeld { bodies: vec![p.body], notices: p.gap.map(|gap| WeldNotice::PlugGap { gap }).into_iter().collect() })
 }
 
@@ -3773,23 +3895,39 @@ fn joints_between<'a>(
         return Err(WeldBuildRefusal::Picks(what));
     };
     let pair = [parts[a].1, parts[b].1];
+    // joints are looked for at the usual reach, then, where none is found, as far as the weld
+    // bridges (an edge weld's 8 mm): searched that far at once, a thin plate's far edges read as
+    // joints too (two 3 mm plates side by side, 6 mm apart across them)
+    let wide = crate::weld_joints::max_gap(s, None).map_or(DEFAULT_REACH_MM, |g| g.mm.max(DEFAULT_REACH_MM));
+    let reaches = if wide > DEFAULT_REACH_MM { vec![DEFAULT_REACH_MM, wide] } else { vec![DEFAULT_REACH_MM] };
     // a weld on the stretch of its joint left where another part stands on it (T241: weld all
     // found joints): that stretch, not the whole run through the other part
     if s.stretch.is_some() {
-        let joint = crate::weld_joints::joint_of(s, pair, DEFAULT_REACH_MM)?.ok_or(STRETCH_GONE)?;
-        return Ok((pair, vec![joint], [a, b]));
+        for &reach in &reaches {
+            if let Some(joint) = crate::weld_joints::joint_of(s, pair, reach)? {
+                return Ok((pair, vec![joint], [a, b]));
+            }
+        }
+        return Err(STRETCH_GONE);
     }
     let all: Vec<Picked> = line.into_iter().chain(area).collect();
-    let joints = find_joints(pair, DEFAULT_REACH_MM)?;
     let mut found: Vec<FoundJoint> = Vec::new();
-    for p in &all {
-        if let Some(j) = nearest(&joints, kind, std::slice::from_ref(p), a)
-            && !found.iter().any(|f| f.path == j.path)
-        {
-            found.push(j.clone());
+    for &reach in &reaches {
+        let joints = find_joints(pair, reach)?;
+        for p in &all {
+            if let Some(j) = nearest(&joints, kind, std::slice::from_ref(p), a)
+                && !found.iter().any(|f| f.path == j.path)
+            {
+                found.push(j.clone());
+            }
+        }
+        if !found.is_empty() {
+            break;
         }
     }
     if found.is_empty() {
+        // parts farther apart than the weld bridges: said so (pg2, 14 Dec)
+        within_gap(s, pair, if s.weld_type == "edge" { "an edge weld" } else { "a tack weld" })?;
         return Err(WeldBuildRefusal::Picks("no joint found between the two parts picked"));
     }
     Ok((pair, found, [a, b]))
@@ -3825,10 +3963,16 @@ fn surfacing_layers(s: &WeldSettings) -> usize {
     }
 }
 
-/// How an edge weld's cap turns its path's corners: following the material (a mitre at a square
-/// corner) unless the user asked to wrap them round.
+/// How an edge weld's cap turns its path's corners: as `corners` asks, else (older designs)
+/// following the material (a mitre at a square corner) unless `wrap_corners` wraps them round.
 fn corner_of(s: &WeldSettings) -> EdgeCorner {
-    if s.wrap_corners { EdgeCorner::Wrap } else { EdgeCorner::Material }
+    match s.corners.as_str() {
+        "mitred" => EdgeCorner::Material,
+        "rounded" => EdgeCorner::Round,
+        "wrapped" => EdgeCorner::Wrap,
+        _ if s.wrap_corners => EdgeCorner::Wrap,
+        _ => EdgeCorner::Material,
+    }
 }
 
 /// The shapes of a weld's start end and last end (`ends`, `last_end`; 6c): each intermittent
@@ -3916,7 +4060,8 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Buil
     for (i, (joint, free)) in joints.iter().zip(free).enumerate() {
         let mine = own.get(i).copied().unwrap_or_default();
         let ends = [0, 1].map(|k| if free[k] { mine[k].unwrap_or(shapes[k]) } else { End::Square });
-        let asked = EdgeAsked { face, ends: ends.map(edge_end), side, width: None };
+        // with no width typed, each plate's edge melted (EDGE_MELT), not a lid over the plates
+        let asked = EdgeAsked { face, ends: ends.map(edge_end), side, width: None, melt: true };
         // the arrow side first (or the one side asked), then the other side's
         let mut welds = edge_weld_found_as(pair, joint, &asked, s, level)?.into_iter();
         let Some(weld) = welds.next() else { continue };
@@ -4069,6 +4214,15 @@ pub fn weld_type_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64;
             })
             .collect()
     };
+    // one edge of the gap round a flush tab in a slot: the square butt weld that fills the gap
+    // (ISO 9692-1:2004 Table 1 ref. 1.2; pg2, 12 Dec), not an edge weld's cap over the plate
+    if let [p] = picks
+        && p.2
+        && let Some(part) = part_of(p.0)
+        && slot_at_edge(parts, &Picked { part, index: p.1, at: Some(p.3), edge: true }).is_some()
+    {
+        return Some("butt");
+    }
     // a face looking across a gap at another part (a bevel, a groove's wall, a square end, a
     // tube's bevelled end) and none of its part's two large sides: a butt weld in that groove,
     // whatever else is picked

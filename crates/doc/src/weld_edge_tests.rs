@@ -148,6 +148,26 @@ fn a_sharp_corner_runs_the_cap_on_to_its_mitre() {
             assert_eq!(sharp.notices, wrap.notices);
             let more = (2.0 * (turn / 2.0).tan() - turn) * outer_moment(face);
             close(volume(&sharp.body) - volume(&wrap.body), more, 1e-6, "sharp against wrap");
+            // rounded (pg2): bent round the inner toes' corner, its outside an arc as wide as the
+            // cap, so rounder than the wrap; one piece, the same notices
+            let round = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], EdgeCorner::Round).unwrap();
+            check(&round.body, "rounded corner");
+            assert_eq!(round.body.lumps().unwrap().len(), 1);
+            assert_eq!(round.notices, wrap.notices);
+            assert!(volume(&round.body) < volume(&wrap.body) - 1e-3, "rounded against wrap");
+            if square {
+                // the next piece (along +x, its toes at y 27 and 33) is met, not passed
+                let b = round.body.exact_bounds().unwrap();
+                assert!(b.max.y < 33.0 + 1e-6, "{b:?}");
+                // turned about the inner toes' corner (3, 27): nothing swept inside it (no fold)
+                assert!(round.body.face_hits_by_ray([3.5, 26.5, 10.0], [0.0, 0.0, -1.0]).unwrap().is_empty());
+                if face == EdgeFace::Flush {
+                    // the plan area: the two pieces, each ending 3 short of the corner where the
+                    // bend starts (2 × 27 × 6), and the quarter disc of radius 6 about (3, 27)
+                    let area = 324.0 + 9.0 * std::f64::consts::PI;
+                    close(volume(&round.body), FLUSH_MARK * area, 1e-6, "rounded corner's volume");
+                }
+            }
             if square {
                 // the plates' square corner is covered sharp, not wrapped
                 let near = |b: &Body| !b.face_hits_by_ray([-2.9, 32.9, 10.0], [0.0, 0.0, -1.0]).unwrap().is_empty();

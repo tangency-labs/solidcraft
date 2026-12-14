@@ -107,6 +107,7 @@ mod tests {
                 "all_around",
                 "blend_toes",
                 "both_sides",
+                "corners",
                 "density",
                 "different_halves",
                 "ends",
@@ -489,6 +490,10 @@ pub struct WeldCreateParams {
     /// Default: false.
     #[serde(default)]
     pub wrap_corners: Option<bool>,
+    /// How the bead turns its path's corners, for edge welds and fillets alike: mitred, rounded
+    /// or wrapped. Omitted: the type's own (an edge weld's wrap_corners).
+    #[serde(default)]
+    pub corners: Option<String>,
     /// merge crossing. Default: true.
     #[serde(default)]
     pub merge_crossing: Option<bool>,
