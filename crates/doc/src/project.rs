@@ -3479,6 +3479,7 @@ pub(crate) fn refresh_sketch_links_with(
         // plane (#27440). A link that owns no wire is read as before, so a planar include that
         // leaves the plane still becomes 3D.
         let in_space = l.kind == LinkKind::Include && !sk.link_wires(&l.id).is_empty();
+        let proven = on_pieces.is_some();
         let resolved = if let LinkSource::Text { style, exprs, .. } = &source {
             let outlines = sk.saved_text_source_geometry(&source);
             // A static text's stored source describes its stored curves. Explicit edits generate
@@ -3594,6 +3595,11 @@ pub(crate) fn refresh_sketch_links_with(
                         let back = m.inverse();
                         geom = geom.iter().map(|g| back.geom(g)).collect();
                     }
+                    // Lines found again by what they run between are already in the order of the
+                    // link's curves: matching them again by name or place could swap them.
+                    if proven {
+                        return sk.move_link_lines(&l.id, &geom);
+                    }
                     let geom = saved_spline_copies(sk, &l.id, geom);
                     let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
                     // Match a face by its saved model-edge names while retaining the occurrence
@@ -3616,6 +3622,7 @@ pub(crate) fn refresh_sketch_links_with(
                 // outlines, and no sketch projects its curves). Otherwise the link keeps its last
                 // outline, as a profile picked by its curves needs.
                 if updated.is_err()
+                    && !proven
                     && let Some(before) = before
                     && sketch_id.is_some_and(|id| sketch_curves_unnamed(doc, id))
                 {

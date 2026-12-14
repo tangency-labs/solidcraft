@@ -1797,3 +1797,34 @@ fn a_saved_section_line_takes_one_line_of_today_or_none_at_all() {
     // left, both would take it.
     assert_eq!(found(&[&one, &one], &[line(a, b, right)]), None);
 }
+
+/// [`crate::section_lines::join_lines`]: a line may run from one piece to another and back, and
+/// is still one line; where two lines could go on from an end, nothing is joined.
+#[test]
+fn a_section_line_is_joined_back_onto_a_piece_it_left() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let part = |face: u32, from: f64, to: f64, edges: [usize; 2]| Line {
+        ends: [Vec2::new(from, 0.0), Vec2::new(to, 0.0)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [vec![edges[0]], vec![edges[1]]],
+        on: vec![face],
+    };
+    // Edges 11 and 12 lie between pieces 1 and 2; 10 and 13 lead to other faces.
+    let pair = |edge| match edge {
+        11 => Some([1, 2]),
+        12 => Some([2, 1]),
+        10 => Some([1, 5]),
+        _ => Some([1, 6]),
+    };
+    let lines = vec![part(1, 1.0, 2.0, [10, 11]), part(2, 2.0, 3.0, [11, 12]), part(1, 3.0, 4.0, [12, 13])];
+    let joined = join_lines(lines.clone(), &[1, 2], pair).unwrap();
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].ends, [Vec2::new(1.0, 0.0), Vec2::new(4.0, 0.0)]);
+    assert_eq!(joined[0].edges, [vec![10], vec![13]]);
+
+    let mut forked = lines;
+    forked.push(part(2, 2.0, 2.5, [11, 13]));
+    assert!(join_lines(forked, &[1, 2], pair).is_none());
+}

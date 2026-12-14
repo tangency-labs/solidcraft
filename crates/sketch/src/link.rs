@@ -2178,6 +2178,40 @@ impl Sketch {
         Ok(update)
     }
 
+    /// Moves the lines of link `id` to `geom`, where the caller has proven which is which: `geom`
+    /// holds one line for each curve of the link, in the curves' order and drawn the way each is.
+    /// Nothing is matched here by name or place, so no line can take another's curve. The curves,
+    /// the points, their names and what the sketch ties to them stay. `Err`, and nothing moves,
+    /// unless every curve and every piece is a line and curves that share a point still meet.
+    pub fn move_link_lines(&mut self, id: &str, geom: &[LinkGeom]) -> Result<LinkUpdate> {
+        let refused = || SketchError::Invalid("the projected lines no longer join the same way; last geometry retained".into());
+        let curves = self.link_curves(id);
+        if curves.is_empty() || curves.len() != geom.len() {
+            return Err(refused());
+        }
+        let mut moves: std::collections::BTreeMap<usize, Vec2> = std::collections::BTreeMap::new();
+        for (curve, fresh) in curves.iter().zip(geom) {
+            let (Some(CurveKind::Line { a, b }), LinkGeom::Line(p, q)) = (self.curves.get(*curve).map(|c| &c.kind), fresh) else {
+                return Err(refused());
+            };
+            if !p.is_finite() || !q.is_finite() || p.dist(*q) <= MERGE_TOL {
+                return Err(refused());
+            }
+            for (point, to) in [(*a, *p), (*b, *q)] {
+                if moves.insert(point, to).is_some_and(|other| other.dist(to) > MERGE_TOL) {
+                    return Err(refused());
+                }
+            }
+        }
+        for (point, to) in moves {
+            if let Some(p) = self.points.get_mut(point) {
+                p.pos = to;
+            }
+        }
+        self.set_link_lost(id, false);
+        Ok(LinkUpdate { rebuilt: false, dropped: Vec::new() })
+    }
+
     /// Link `id` made again from `geom`, a fresh reading of its source, with new points and
     /// curves: for a reading [`Sketch::update_link_named`] cannot match to the held one, when
     /// nothing in the sketch holds the link's entities (no constraint names them, no curve of the

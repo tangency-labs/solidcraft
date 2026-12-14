@@ -94,9 +94,7 @@ pub(crate) fn join_lines(mut lines: Vec<Line>, faces: &[u32], pair: impl Fn(usiz
         let next = lines.iter().enumerate().find_map(|(i, line)| Some((i, between_pieces(&line.edges[1])?)));
         let Some((first, edge)) = next else { return Some(lines) };
         let line = lines.get(first)?;
-        let mut goes_on = lines.iter().enumerate().filter(|(i, other)| {
-            *i != first && other.edges[0] == [edge] && same_side(other.side, line.side) && other.on.iter().all(|f| !line.on.contains(f))
-        });
+        let mut goes_on = lines.iter().enumerate().filter(|(i, other)| *i != first && other.edges[0] == [edge] && same_side(other.side, line.side));
         let (second, _) = goes_on.next()?;
         if goes_on.next().is_some() {
             return None;
@@ -179,11 +177,18 @@ fn captured(st: &ModelState, plane: &Plane, sk: &Sketch, link: &str) -> Option<V
     }
     let target = st.body(body).filter(|b| !b.body.is_mesh() && b.body.face_count() <= MAX_FACES)?;
     let (face, _) = crate::naming::face_on_body(target, name, *at)?;
+    let names = crate::naming::names(target);
+    // A name worked out from where the faces lie can pass to another face.
+    if !names.verified(face) {
+        return None;
+    }
     let face = u32::try_from(face).ok()?;
     let held = held_lines(sk, link)?;
     let lines = face_lines(target, plane, &[face])?;
-    let names = crate::naming::names(target);
     let topology = target.body.topology();
+    let between =
+        |line: &Line| neighbours(line, |e| topology.edge_face_pair(e), |f| neighbour_name(names.faces.get(f as usize)?, names.verified(f as usize)));
+    let today: Vec<([Neighbour; 2], Vec2)> = lines.iter().map(|line| (between(line), line.side)).collect();
     let mut taken = Vec::new();
     held.into_iter()
         .map(|(curve, a, b)| {
@@ -197,9 +202,12 @@ fn captured(st: &ModelState, plane: &Plane, sk: &Sketch, link: &str) -> Option<V
                 return None;
             }
             taken.push(index);
-            let [inner, outer] =
-                neighbours(line, |e| topology.edge_face_pair(e), |f| neighbour_name(names.faces.get(f as usize)?, names.verified(f as usize)));
-            Some(SectionLine { curve, inner: inner?, outer: outer?, side: line.side })
+            let [inner, outer] = between(line);
+            let saved = SectionLine { curve, inner: inner?, outer: outer?, side: line.side };
+            // Two lines of the section between the same faces on the same side cannot be told
+            // apart later, whether or not the link holds them both.
+            match_lines(&[&saved], &today)?;
+            Some(saved)
         })
         .collect()
 }
@@ -215,7 +223,8 @@ pub(crate) fn lines_on_pieces(st: &ModelState, plane: &Plane, sk: &Sketch, l: &L
     let wanted = whole(name)?;
     let names = crate::naming::names(target);
     let pieces: Vec<u32> = (0u32..).zip(names.faces.iter()).filter(|(_, found)| whole(found).as_ref() == Some(&wanted)).map(|(i, _)| i).collect();
-    if pieces.len() < 2 {
+    // One unproven face of the same stem may be a piece or not: nothing is read from any.
+    if pieces.len() < 2 || !pieces.iter().all(|&piece| names.verified(piece as usize)) {
         return None;
     }
     let held = held_lines(sk, &l.id)?;
