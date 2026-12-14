@@ -1,1 +1,0 @@
-exchange: an assembly placement whose item every representation lists says nothing about the order, so Onshape (HOOPS) sub-assembly parts land where the file puts them, with their part names (#31490)
