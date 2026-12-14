@@ -152,6 +152,10 @@ pub(crate) fn excludable_automatic_marks(s: &Session, view: u64) -> Result<Vec<V
     marks::excludable(s, view)
 }
 
+/// The widest band round a point that [`automatic_mark_at`] is asked to look in, on paper: what a
+/// command or a click far zoomed out may ask for.
+pub const MAX_AUTO_MARK_BAND_MM: f64 = 50.0;
+
 /// One automatic mark or centre line of a view on its sheet ([`automatic_mark_at`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutoMarkHit {
