@@ -304,9 +304,10 @@ In a curved wall, such as a cut across an annulus, the inward normal can lead ou
 the bore. The climb uses the closest boundary point and direction away from it to estimate
 where a straight move would meet the boundary. If the estimate falls short of the target,
 the climb can follow the bisector of the inward normal and the direction away from that
-point. Unless the two directions are opposite, the bisector has a positive component along
-both. Each step after the first stays inside a certified ball, and the witness must be
-beyond the requested depth from the supporting plane on the inward side.
+point. In exact arithmetic, the bisector has a positive component along both directions
+when their angle is below 180°. Rounding can erase the depth gain near 180°.
+The search estimates clearance for its trial steps. Certification checks the segments
+between ball centres and the requested inward depth at the last centre.
 
 ## 5. The construction
 
