@@ -12219,6 +12219,46 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A card chosen in Preferences applies at the next start: until then the window still runs
+    /// on the card it started with, and the page does not say the choice "was not used" (it was
+    /// not tried yet). A card saved at start that the window did not get still says so (#8341),
+    /// and so does choosing that card again. A host that does not say which card the window
+    /// started with keeps the old comparison with the saved choice.
+    #[test]
+    fn graphics_card_chosen_since_start_is_not_called_unused() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-since-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.graphics_path = Some(dir.join("graphics.json").to_string_lossy().into_owned());
+        h.app.services.graphics_adapters = vec![
+            ("NVIDIA GeForce RTX 3080".to_string(), "NVIDIA GeForce RTX 3080 (DiscreteGpu, Dx12)".to_string()),
+            ("Microsoft Basic Render Driver".to_string(), "Microsoft Basic Render Driver (Cpu, Dx12)".to_string()),
+        ];
+        h.app.viewport.adapter = "Dx12 · Microsoft Basic Render Driver".into();
+        h.call("ui.prefs", json!({"open":"Graphics"}));
+        super::reveal_preference(&mut h, "prefs:graphics_card");
+        let unused = |h: &mut crate::scenario::Harness| painted_texts(h).iter().any(|t| t.contains("was not used"));
+
+        // Started on WARP as chosen, then the RTX chosen: it applies at the next start.
+        h.app.services.graphics_adapter_at_start = Some("Microsoft Basic Render Driver".into());
+        h.app.preferences.graphics_adapter = "NVIDIA GeForce RTX 3080".into();
+        assert!(!unused(&mut h), "a card chosen since start is not called unused");
+        // Started on Automatic, then the RTX chosen: the same.
+        h.app.services.graphics_adapter_at_start = Some(String::new());
+        assert!(!unused(&mut h));
+
+        // The RTX was saved at start, yet the window runs on WARP: not used (#8341), also when
+        // chosen again under another API's name.
+        h.app.services.graphics_adapter_at_start = Some("NVIDIA GeForce RTX 3080".into());
+        assert!(unused(&mut h), "the card saved at start was not used");
+        h.app.preferences.graphics_adapter = "NVIDIA GeForce RTX 3080/PCIe/SSE2".into();
+        assert!(unused(&mut h));
+        // A host that does not say: the saved choice is compared, as before.
+        h.app.services.graphics_adapter_at_start = None;
+        assert!(unused(&mut h));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn graphics_card_preference_persists_cancels_and_resets_without_changing_backend() {
         let dir = std::env::temp_dir().join(format!("solidcraft-graphics-card-{}", std::process::id()));

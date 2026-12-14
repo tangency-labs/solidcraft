@@ -630,9 +630,14 @@ fn graphics_card_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
         ui_kit::text(ui, tr!(app, "prefs.graphics_card_missing"), ui_kit::Text::Hint("graphics_card_missing"));
     } else if !app.preferences.graphics_adapter.is_empty() {
         // Status / Help show the adapter actually in use; the dropdown shows the saved
-        // preference. When they differ the saved card was not applied (#8341).
+        // preference. When they differ the saved card was not applied (#8341). A card chosen
+        // since this window started applies at the next start: it was not tried yet.
+        let at_start = app.services.graphics_adapter_at_start.as_deref().unwrap_or(&app.preferences.graphics_adapter);
         let active = app.viewport.adapter.rsplit(" · ").next().unwrap_or("");
-        if !active.is_empty() && !same_graphics_card(&app.preferences.graphics_adapter, active) {
+        if !active.is_empty()
+            && same_graphics_card(&app.preferences.graphics_adapter, at_start)
+            && !same_graphics_card(&app.preferences.graphics_adapter, active)
+        {
             ui_kit::text(ui, tr!(app, "prefs.graphics_card_unused"), ui_kit::Text::Hint("graphics_card_unused"));
         }
     }
