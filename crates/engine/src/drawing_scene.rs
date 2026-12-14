@@ -85,6 +85,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_doc::bom::{Tree, Unlisted};
 use solidcraft_doc::drawing::balloon::{Balloon, RowRead, balloon_rows};
+use solidcraft_doc::drawing::centre_mark::{CentreBreaks, CentreStyle};
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
 use solidcraft_doc::drawing::dimension::{self, Dimension, DimensionKind};
 use solidcraft_doc::drawing::note::{Anchor, Note};
@@ -1312,6 +1313,7 @@ fn built_sheet(
         drawn.iter().find(|(id, ..)| *id == view).map_or_else(ViewShape::default, |(_, _, lines, _)| lines.shape(neighbours))
     };
     let dimensions = draw_dimensions(s, Some(&mut sessions), drawing, &wanted, |view| Some((*frames.get(&view)?, group(view)?)), shape, true);
+    assembly.centre_style = drawing.centre_style();
     assembly.add_dimensions(dimensions.iter());
     let datum_lines = dimension_lines(dimensions.iter());
     // Kept for recording through a view the sheet placed only: another's were read without a frame.
@@ -1337,7 +1339,7 @@ fn built_sheet(
             mark.group = Some(moved(group, *centre));
         }
     }
-    assembly.centre_break_mm = drawing.centre_style().break_mm;
+    assembly.add_note_obstacles(s, drawing, &texts);
     assembly.add_centre_annotations(marks);
     assembly.add_labels(&labels);
     // Tables paint in their own band, under the sheet's own notes, so a note placed on one stays readable.
@@ -2603,7 +2605,14 @@ fn drawn_notes(
         let tips = crate::drawing_note_paper::note_tips(s, d, note, resolved, &frame, "drawing.scene");
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let paper = crate::drawing_note_paper::note_group(note, &text, &tips, LineKind::Thin.width_mm(group), lettering);
-        DrawnDimension { group: Some(Arc::new(paper.group)), fonts: paper.fonts, why: paper.why, pending: paper.pending, ..base }
+        DrawnDimension {
+            group: Some(Arc::new(paper.group)),
+            fonts: paper.fonts,
+            why: paper.why,
+            pending: paper.pending,
+            layout: paper.layout,
+            ..base
+        }
     };
     notes.iter().enumerate().map(|(at, note)| one(at, note, &mut tree)).collect()
 }
@@ -2701,6 +2710,8 @@ struct SheetText {
     group: Group,
     fonts: Vec<Font>,
     why: Option<String>,
+    /// Its text's boxes on the sheet ([`crate::drawing_dimension_paper::Layout::text_boxes`]).
+    boxes: Vec<[Vec2; 4]>,
 }
 
 /// The note `params` (as `drawing.note.add` takes them, on a sheet, a view, an edge or a corner)
@@ -2775,7 +2786,7 @@ fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait
     let mut pending = false;
     let mut set = |object: u64, paper: crate::drawing_dimension_paper::OnPaper| {
         pending |= paper.pending;
-        SheetText { object, group: paper.group, fonts: paper.fonts, why: paper.why }
+        SheetText { object, group: paper.group, fonts: paper.fonts, why: paper.why, boxes: paper.layout.text_boxes }
     };
     let mut texts = Vec::with_capacity(on.len() + tags.len() + lettered.len());
     if !on.is_empty() {
@@ -3065,9 +3076,9 @@ struct Assembly {
     /// For each centre annotation a dimension measures, by id, the places of that dimension's lines
     /// and boxes among [`Assembly::gap_obstacles`]: they never break it.
     gap_spares: BTreeMap<u64, Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>>,
-    /// How far each centre annotation breaks each side of a dimension's line or text it crosses: the
-    /// drawing's centre style's break, set before [`Assembly::add_centre_annotations`].
-    centre_break_mm: f64,
+    /// The drawing's centre style, set before [`Assembly::add_dimensions`]: which of what joins breaks
+    /// a centre annotation that crosses it, and by how far each side.
+    centre_style: CentreStyle,
     balloons: Vec<BalloonState>,
     tags: Vec<TagState>,
     sketches: Vec<SketchState>,
@@ -3123,19 +3134,26 @@ impl Assembly {
                     Ok(bounds_mm) => {
                         drawn = true;
                         self.beside.entry(one.view).or_default().push(Aabb2 { min: bounds_mm.min - centre, max: bounds_mm.max - centre });
+                        let text = one.layout.text_boxes.iter().map(|corners| corners.map(|p| p + centre));
                         if one.kind == ObjectKind::Dimension {
                             let (lines, boxes) = (self.gap_obstacles.lines.len(), self.gap_obstacles.boxes.len());
-                            for points in &one.layout.painted_dimension_lines {
-                                self.gap_obstacles.lines.extend(points.windows(2).filter_map(|p| {
-                                    let (a, b) = (*p.first()?, *p.get(1)?);
-                                    (a != b).then_some((a + centre, b + centre))
-                                }));
+                            // A style that breaks at text only leaves the lines out: centre lines run on through them.
+                            if self.centre_style.breaks == CentreBreaks::TextAndLines {
+                                for points in &one.layout.painted_dimension_lines {
+                                    self.gap_obstacles.lines.extend(points.windows(2).filter_map(|p| {
+                                        let (a, b) = (*p.first()?, *p.get(1)?);
+                                        (a != b).then_some((a + centre, b + centre))
+                                    }));
+                                }
                             }
-                            self.gap_obstacles.boxes.extend(one.layout.text_boxes.iter().map(|corners| corners.map(|p| p + centre)));
+                            self.gap_obstacles.boxes.extend(text);
                             let own = (lines..self.gap_obstacles.lines.len(), boxes..self.gap_obstacles.boxes.len());
                             for &annotation in &one.layout.measures {
                                 self.gap_spares.entry(annotation).or_default().push(own.clone());
                             }
+                        } else if self.centre_style.break_at_notes {
+                            // A note's text and a balloon's circle, when the style breaks at them too.
+                            self.gap_obstacles.boxes.extend(text);
                         }
                         self.objects.extend(SheetObject::on_paper(one.dimension, one.kind, bounds_mm, None).map(banded(DrawnFor::View)));
                     }
@@ -3188,6 +3206,18 @@ impl Assembly {
         }
     }
 
+    /// With the drawing's centre style breaking at notes, the boxes of the sheet's own notes in `texts`
+    /// and of the GD&T frames and datum features of the views placed join what breaks a centre
+    /// annotation. A view's notes and balloons joined with [`Assembly::add_dimensions`].
+    fn add_note_obstacles(&mut self, s: &Session, drawing: &Drawing, texts: &[SheetText]) {
+        if !self.centre_style.break_at_notes {
+            return;
+        }
+        let notes = texts.iter().filter(|text| text.group.kind == ObjectKind::Note);
+        self.gap_obstacles.boxes.extend(notes.flat_map(|note| note.boxes.iter().copied()));
+        self.gap_obstacles.boxes.extend(gdt::text_boxes(s, drawing, &self.placed));
+    }
+
     /// Add the sheet's centre annotations after the dimensions have supplied their obstacles.
     fn add_centre_annotations(&mut self, marks: impl IntoIterator<Item = Mark>) {
         let mut marks = marks.into_iter().peekable();
@@ -3196,7 +3226,7 @@ impl Assembly {
         }
         let obstacles = std::mem::take(&mut self.gap_obstacles);
         let spares = std::mem::take(&mut self.gap_spares);
-        let mut gaps = solidcraft_feature_drawing::drawing_centre_mark::GapCutter::new(&obstacles, self.centre_break_mm);
+        let mut gaps = solidcraft_feature_drawing::drawing_centre_mark::GapCutter::new(&obstacles, self.centre_style.break_mm);
         for mark in marks {
             // A dimension never breaks the centre annotation it measures.
             gaps.spare(spares.get(&mark.object).into_iter().flatten().cloned());
@@ -3572,7 +3602,7 @@ fn assemble<D: Borrow<Drawn>>(
         centres: Vec::new(),
         gap_obstacles: Default::default(),
         gap_spares: BTreeMap::new(),
-        centre_break_mm: solidcraft_doc::drawing::centre_mark::CentreStyle::DEFAULT.break_mm,
+        centre_style: CentreStyle::DEFAULT,
     };
     let views: Vec<(u64, Vec2, D)> = views.collect();
     // Only when the sheet's views would exceed `MAX_RECORDS` do we decimate over-sampled polyline
@@ -4856,11 +4886,12 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 cache.dimensions.retain(|id, _| d.dimension(*id).is_some() || d.notes.by_id(*id).is_some() || d.balloons.by_id(*id).is_some());
                 let drawn = on.iter().filter_map(|(id, _, centre)| cache.views.get(id).map(|e| (*id, *centre, &e.drawn)));
                 let mut assembly = assemble(record, inputs.projection, inputs.symbol_line_group, &text, &inputs.images, &inputs.logos, drawn)?;
+                assembly.centre_style = d.centre_style();
                 assembly.add_dimensions(inputs.dimensions.iter().filter_map(|(id, _)| cache.dimensions.get(id).map(|e| &e.drawn)));
                 // Resolve centre marks against the accepted view frames before sheet content joins.
                 let datum_lines = dimension_lines(inputs.dimensions.iter().filter_map(|(id, _)| cache.dimensions.get(id).map(|e| &e.drawn)));
                 let (mark_groups, fresh_marks) = provider_marks(s, &d, &on, &state, &assembly.placed, &assembly.states, &datum_lines);
-                assembly.centre_break_mm = d.centre_style().break_mm;
+                assembly.add_note_obstacles(s, &d, &notes);
                 assembly.add_centre_annotations(mark_groups);
                 let cache = &mut s.drawing_scenes;
                 for (view, marks) in fresh_marks {

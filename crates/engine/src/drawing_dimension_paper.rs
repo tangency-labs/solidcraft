@@ -271,7 +271,8 @@ pub struct OnPaper {
     pub why: Option<String>,
     /// Whether its text isn't there only until the search for a font to fall back to answers.
     pub pending: bool,
-    /// Where its parts sit ([`Layout`]): a balloon's is empty.
+    /// Where its parts sit ([`Layout`]): a balloon's are its leader and, as its text box, the square
+    /// round its circle.
     pub layout: Layout,
 }
 

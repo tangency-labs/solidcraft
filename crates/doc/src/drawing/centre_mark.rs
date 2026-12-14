@@ -60,13 +60,40 @@ pub struct CentreStyle {
     pub mark_mm: f64,
     /// The break each side of a dimension's line or text that a centre mark or line crosses.
     pub break_mm: f64,
+    /// What of a dimension breaks a centre mark or line that crosses it. Saved only when not the
+    /// default, its lines and text.
+    #[serde(default, skip_serializing_if = "CentreBreaks::is_default")]
+    pub breaks: CentreBreaks,
+    /// Whether a note's text, a balloon and a GD&T frame or datum box break a centre mark or line
+    /// that crosses them too, as a dimension's text does. Saved only when on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub break_at_notes: bool,
+}
+
+/// What of a dimension breaks a centre mark or line that crosses it ([`CentreStyle::breaks`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CentreBreaks {
+    /// Its lines and its text, as every drawing broke them before there was a choice.
+    #[default]
+    TextAndLines,
+    /// Its text only: a centre line runs on through a dimension line.
+    Text,
+}
+
+impl CentreBreaks {
+    fn is_default(&self) -> bool {
+        *self == Self::TextAndLines
+    }
 }
 
 impl CentreStyle {
     /// Today's look, what a drawing with no style of its own draws: each mark and automatic line
     /// 2 mm past its circle or ends, one stroke each way through the centre, broken 1 mm each side of
-    /// a dimension it crosses. The mark size shows only once a gap is set.
-    pub const DEFAULT: Self = Self { extension_mm: 2.0, gap_mm: 0.0, mark_mm: 3.0, break_mm: 1.0 };
+    /// a dimension's line or text it crosses and at nothing else. The mark size shows only once a gap
+    /// is set.
+    pub const DEFAULT: Self =
+        Self { extension_mm: 2.0, gap_mm: 0.0, mark_mm: 3.0, break_mm: 1.0, breaks: CentreBreaks::TextAndLines, break_at_notes: false };
 
     /// Its lengths, each checked the same way.
     fn lengths(&self) -> [f64; 4] {

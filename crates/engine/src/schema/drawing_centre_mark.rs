@@ -6,7 +6,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use solidcraft_doc::drawing::centre_mark::ARMS;
+use solidcraft_doc::drawing::centre_mark::{ARMS, CentreBreaks};
 use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,7 +125,8 @@ pub struct MarkResult {
     pub param_warnings: Vec<String>,
 }
 
-/// The drawing's centre style: each length on paper, in millimetres. One left out keeps its value.
+/// The drawing's centre style: each length on paper, in millimetres, and where centre marks and lines
+/// break. One left out keeps its value.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
@@ -143,20 +144,34 @@ pub struct StyleParams {
     /// The break each side of a dimension's line or text that a centre mark or line crosses.
     #[serde(default)]
     pub break_mm: Option<f64>,
+    /// What of a dimension breaks a centre mark or line: `text_and_lines` (the default) or `text`.
+    #[serde(default)]
+    #[schemars(schema_with = "breaks_schema")]
+    pub breaks: Option<CentreBreaks>,
+    /// Whether a note's text, a balloon and a GD&T frame or datum box break a centre mark or line
+    /// too, as a dimension's text does.
+    #[serde(default)]
+    pub break_at_notes: Option<bool>,
     /// The text a new pitch circle dimension starts with, `{value}` standing for its measured
     /// diameter or radius; `null` for the default, `{value} PCD`. Placed dimensions keep their own.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub pitch_text: Option<Option<String>>,
 }
 
+/// The schema of a centre style's breaks choice: a word.
+fn breaks_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "string", "enum": ["text_and_lines", "text"]})
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StyleResult {
     /// The style the drawing's centre marks and lines are drawn in now, each length in millimetres,
-    /// and `pitch_text`, the text a new pitch circle dimension starts with.
+    /// `breaks` and `break_at_notes`, and `pitch_text`, the text a new pitch circle dimension starts
+    /// with.
     pub style: Value,
     /// Whether the drawing keeps a style of its own; false: the default, saved as nothing.
     pub own: bool,
-    /// The lengths, and `pitch_text`, this call changed.
+    /// The lengths, breaks, and `pitch_text`, this call changed.
     pub changed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

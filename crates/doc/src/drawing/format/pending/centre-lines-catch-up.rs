@@ -18,6 +18,12 @@
 //! each side of a dimension it crosses. It keeps `centre_style` as it was saved, through a save,
 //! as a field it doesn't understand (`drawing/newer.rs`).
 //!
+//! The style can also save `breaks`, `text` when a centre mark or line breaks only at a dimension's
+//! text and runs on through its lines, and `break_at_notes`, true when it also breaks at a note's
+//! text, a balloon and a GD&T frame or datum box. Each is saved only when set; a style without them
+//! breaks at a dimension's lines and text and at nothing else, as every drawing did. v0.64.0 keeps
+//! them with the rest of `centre_style` and draws today's breaks.
+//!
 //! A drawing's centre mark can lie along a straight edge instead of the sheet's axes: it saves
 //! `along`, the edge by its persistent name, and is drawn turned with the edge as its view shows it.
 //! A mark on the sheet's axes saves no `along`, byte for byte as before, and an older drawing has
