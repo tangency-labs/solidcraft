@@ -575,6 +575,13 @@ fn closed_curved_section(
         return None;
     }
     let (n1_at_q1, n2_at_q2) = (n1.normal_at(q1)?, n2.normal_at(q2)?);
+    // From each rail, the strip heading toward the other rail must enter that neighbour's
+    // material side (convex rail, not a concave undercut whose far rail happens to lie on
+    // the material side of the curved neighbour).
+    let step = Vec3::new(q2.0 - q1.0, 0.0, q2.1 - q1.1);
+    if step.dot(n1_at_q1) >= -tolerance || (-step).dot(n2_at_q2) >= -tolerance {
+        return None;
+    }
     if strip.normal.cross(n1_at_q1).length() <= parallel
         || strip.normal.cross(n2_at_q2).length() <= parallel
     {
@@ -706,15 +713,15 @@ fn certified_meridian_plane(
         return Ok(None);
     };
     let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
-        eprintln!("DIAG-CMP no as_b_spline");
         return Ok(None);
     };
+    k.check_cancelled("offset::offset_executive::eliminated_strip::certified_meridian_plane")?;
     let extra = surface.procedural_blend().map_or(0.0, |pb| pb.bound());
+    if !extra.is_finite() || extra < 0.0 || extra > tolerance {
+        return Ok(None);
+    }
     let on = lies_on(&form, &implicit)?
-        || (extra.is_finite()
-            && extra >= 0.0
-            && extra <= tolerance
-            && off_surface_bound(&form, &implicit, &form)?.is_some_and(|bound| bound <= tolerance));
+        || off_surface_bound(&form, &implicit, &form)?.is_some_and(|bound| bound <= tolerance);
     if !on {
         return Ok(None);
     }
@@ -1140,6 +1147,30 @@ mod tests {
         assert!(
             closed_curved_section(strip, top, wrong_side, q1, q2, 2.0, parallel, tol).is_none()
         );
+
+        // Concave sphere rail whose rail points still pass the position tests: top plane
+        // `z = 0` (material below), cavity sphere `R = 10` centred at `z_c = -6`, strip
+        // from `q1 = (9, 0)` (outside sphere) to `q2 = (6, -14)` (below top plane) enters
+        // the cavity at `q2` and must be rejected.
+        let c_q1 = (9.0_f64, 0.0_f64);
+        let c_q2 = (6.0_f64, -14.0_f64);
+        let (cdr, cdz) = (c_q1.0 - c_q2.0, c_q1.1 - c_q2.1);
+        let clen = det::hypot(cdr, cdz);
+        let concave_strip = Plane {
+            origin: Point3::new(c_q1.0, 0.0, c_q1.1),
+            normal: Vec3::new(-cdz / clen, 0.0, cdr / clen),
+        };
+        assert!(closed_curved_section(
+            concave_strip,
+            top,
+            wrong_side,
+            c_q1,
+            c_q2,
+            2.0,
+            parallel,
+            tol
+        )
+        .is_none());
     }
 
     /// Two coaxial solid spheres (`z_c = 0` and `z_c = 12`, both `R = 10`, meeting at
