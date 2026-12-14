@@ -1,48 +1,129 @@
-//! What the user does with each kind of thing on a sheet, in one table: the editor of each kind of
-//! record ([`RecordKind`]), and for each kind of group the sheet draws ([`ObjectKind`]) whether a press
-//! on it drags it by itself and whether a double-click opens its editor. Each answer is an exhaustive
-//! `match`, so a new kind does not compile until this table says what it does. The doc says which
-//! kinds a click selects ([`RecordKind::selectable`]) and the engine how each moves and is deleted
+//! What the user does with each kind of thing on a sheet, in one table. For each kind of record
+//! ([`RecordKind`]): its editor and the Browser row it is listed under. For each kind of group the sheet
+//! draws ([`ObjectKind`]): whether a press on it drags it by itself, whether a double-click opens its
+//! editor, and whether it keeps a double-click from the title block's cell under it. Each answer is an
+//! exhaustive `match`, so a new kind does not compile until this table says what it does. The doc says
+//! which kinds a click selects ([`RecordKind::selectable`]) and the engine how each moves and is deleted
 //! (`drawing.object.move`, `selection.delete`). Grips per kind, and a cutting line that selects its
 //! section view, come next (#32740).
 use solidcraft_engine::doc::drawing::{Drawing, RecordKind, table::Kind as TableKind};
 use solidcraft_engine::geom::paper::ObjectKind;
 
-/// Where a record is edited: its page (a page of the right panel, a tool card, or for a revision table
-/// the table window), the command that page runs and the parameter that names the record.
+/// Where a record is edited: a page of the right panel, a tool card, or for a revision table the table
+/// window ([`super::edit_object`] opens each).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Editor {
-    pub(crate) page: &'static str,
-    pub(crate) command: &'static str,
-    pub(crate) receiver: &'static str,
+pub(crate) enum Editor {
+    View,
+    Dimension,
+    Note,
+    Balloon,
+    PartsList,
+    RevisionTable,
+    RevisionTag,
+    FeatureFrame,
+    DatumFeature,
+}
+
+impl Editor {
+    /// Its name: what a double-click, a Browser row's Open, the sheet menu's Edit and the selection ask
+    /// [`super::edit_object`] to open.
+    pub(crate) fn page(self) -> &'static str {
+        match self {
+            Editor::View => "view",
+            Editor::Dimension => "dimension",
+            Editor::Note => "note",
+            Editor::Balloon => "balloon",
+            Editor::PartsList => "parts_list",
+            Editor::RevisionTable => "revision_table",
+            Editor::RevisionTag => "revision_tag",
+            Editor::FeatureFrame => "feature_frame",
+            Editor::DatumFeature => "datum_feature",
+        }
+    }
+
+    /// The command it runs, and the parameter that names the record. One command edits both kinds of
+    /// table.
+    pub(crate) fn command(self) -> (&'static str, &'static str) {
+        match self {
+            Editor::View => ("drawing.view.edit", "view"),
+            Editor::Dimension => ("drawing.dimension.edit", "dimension"),
+            Editor::Note => ("drawing.note.edit", "note"),
+            Editor::Balloon => ("drawing.balloon.edit", "balloon"),
+            Editor::PartsList | Editor::RevisionTable => ("drawing.table.edit", "table"),
+            Editor::RevisionTag => ("drawing.revision.tag.edit", "tag"),
+            Editor::FeatureFrame => ("drawing.gdt.frame.edit", "frame"),
+            Editor::DatumFeature => ("drawing.gdt.datum.edit", "datum"),
+        }
+    }
+
+    /// Whether it opens when its record is selected alone ([`super::follow_selection`]): all but a
+    /// table's, which waits for a double-click.
+    pub(crate) fn opens_on_select(self) -> bool {
+        match self {
+            Editor::View | Editor::Dimension | Editor::Note | Editor::Balloon | Editor::RevisionTag | Editor::FeatureFrame | Editor::DatumFeature => {
+                true
+            }
+            Editor::PartsList | Editor::RevisionTable => false,
+        }
+    }
 }
 
 /// The editor of `object` of `drawing`, by what it is: none for a kind with no editor yet, and for an
 /// id no record a sheet shows has.
 pub(crate) fn editor(drawing: &Drawing, object: u64) -> Option<Editor> {
-    let editor = |page, command, receiver| Some(Editor { page, command, receiver });
     match drawing.record_kind(object)? {
-        RecordKind::View => editor("view", "drawing.view.edit", "view"),
-        RecordKind::Dimension => editor("dimension", "drawing.dimension.edit", "dimension"),
-        RecordKind::Note => editor("note", "drawing.note.edit", "note"),
-        RecordKind::Balloon => editor("balloon", "drawing.balloon.edit", "balloon"),
-        RecordKind::Table => {
-            // One command edits both kinds of table; each kind has its own editor.
-            let page = match drawing.tables.by_id(object)?.kind {
-                TableKind::PartsList(_) => "parts_list",
-                TableKind::Revision => "revision_table",
-            };
-            editor(page, "drawing.table.edit", "table")
-        }
-        RecordKind::RevisionTag => editor("revision_tag", "drawing.revision.tag.edit", "tag"),
-        RecordKind::FeatureFrame => editor("feature_frame", "drawing.gdt.frame.edit", "frame"),
-        RecordKind::DatumFeature => editor("datum_feature", "drawing.gdt.datum.edit", "datum"),
+        RecordKind::View => Some(Editor::View),
+        RecordKind::Dimension => Some(Editor::Dimension),
+        RecordKind::Note => Some(Editor::Note),
+        RecordKind::Balloon => Some(Editor::Balloon),
+        RecordKind::Table => match drawing.tables.by_id(object)?.kind {
+            TableKind::PartsList(_) => Some(Editor::PartsList),
+            TableKind::Revision => Some(Editor::RevisionTable),
+        },
+        RecordKind::RevisionTag => Some(Editor::RevisionTag),
+        RecordKind::FeatureFrame => Some(Editor::FeatureFrame),
+        RecordKind::DatumFeature => Some(Editor::DatumFeature),
         // No editor yet (#32740): centre annotations, a placed symbol, an image, a sheet sketch and its fills.
         RecordKind::CentreMark
         | RecordKind::CentreLine
         | RecordKind::CentreCircle
         | RecordKind::PlacedSymbol
         | RecordKind::SheetImage
+        | RecordKind::Sketch
+        | RecordKind::Fill => None,
+    }
+}
+
+/// A Browser row a record is listed under, beneath its sheet: its kind's name (the row's key, and its
+/// label's text id after `ui.drawing_browser_`), its icon, and where the kind's rows come among the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BrowserRow {
+    pub(crate) order: u8,
+    pub(crate) name: &'static str,
+    pub(crate) icon: &'static str,
+}
+
+/// The Browser row a record of kind `kind` is listed under, beneath its sheet; none for a kind the
+/// Browser doesn't list there. A row's Open opens the record's [`editor`].
+pub(crate) fn browser_row(kind: RecordKind) -> Option<BrowserRow> {
+    let row = |order, name, icon| Some(BrowserRow { order, name, icon });
+    match kind {
+        RecordKind::Table => row(0, "table", "drawing_edit_table"),
+        RecordKind::Dimension => row(1, "dimension", "dimension"),
+        RecordKind::Balloon => row(2, "balloon", ""),
+        RecordKind::Note => row(3, "note", ""),
+        RecordKind::SheetImage => row(4, "image", ""),
+        RecordKind::RevisionTag => row(5, "revision_tag", ""),
+        // Views are listed as a tree of their own, each under the view it is projected from.
+        RecordKind::View => None,
+        // Not listed yet, so they have no Open either (#32740): GD&T frames and datums, centre
+        // annotations, placed symbols, sheet sketches and their fills.
+        RecordKind::FeatureFrame
+        | RecordKind::DatumFeature
+        | RecordKind::CentreMark
+        | RecordKind::CentreLine
+        | RecordKind::CentreCircle
+        | RecordKind::PlacedSymbol
         | RecordKind::Sketch
         | RecordKind::Fill => None,
     }
@@ -95,6 +176,32 @@ pub(crate) fn double_click_opens(kind: ObjectKind) -> bool {
         | ObjectKind::FeatureFrame
         | ObjectKind::DatumFeature => true,
         ObjectKind::ViewLabel
+        | ObjectKind::SheetImage
+        | ObjectKind::CentreMark
+        | ObjectKind::CentreLine
+        | ObjectKind::Sketch
+        | ObjectKind::Fill
+        | ObjectKind::PlacedSymbol
+        | ObjectKind::SheetBorder
+        | ObjectKind::DrawingBorder
+        | ObjectKind::TitleBlock
+        | ObjectKind::Provenance => false,
+    }
+}
+
+/// Whether what the sheet draws as `kind` keeps a double-click on it from the title block's text cell
+/// under it, as anything a click selects does: a table, which often sits on the title block.
+pub(crate) fn covers_title_cells(kind: ObjectKind) -> bool {
+    match kind {
+        ObjectKind::PartsList | ObjectKind::RevisionTable => true,
+        ObjectKind::View
+        | ObjectKind::Dimension
+        | ObjectKind::Note
+        | ObjectKind::Balloon
+        | ObjectKind::RevisionTag
+        | ObjectKind::FeatureFrame
+        | ObjectKind::DatumFeature
+        | ObjectKind::ViewLabel
         | ObjectKind::SheetImage
         | ObjectKind::CentreMark
         | ObjectKind::CentreLine
