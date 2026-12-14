@@ -1217,6 +1217,7 @@ struct ViewMotion {
     trackpad_gesture_bracketed: bool,
     trackpad_coast: crate::navigation::TrackpadCoast,
     device_pivot: Option<cad_values::Vec3>,
+    device_turning: bool,
     kept_selection_pivot: Option<(Vec<solidcraft_engine::Sel>, cad_values::Vec3)>,
     key_hold: Option<crate::navigation::KeyHold>,
     mouse: Option<egui::Pos2>,
@@ -1259,6 +1260,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.trackpad_gesture_bracketed, &mut app.viewport.trackpad_gesture_bracketed);
         std::mem::swap(&mut self.trackpad_coast, &mut app.viewport.trackpad_coast);
         std::mem::swap(&mut self.device_pivot, &mut app.viewport.device_pivot);
+        std::mem::swap(&mut self.device_turning, &mut app.viewport.device_turning);
         std::mem::swap(&mut self.kept_selection_pivot, &mut app.viewport.kept_selection_pivot);
         std::mem::swap(&mut self.key_hold, &mut app.viewport.key_hold);
         std::mem::swap(&mut self.mouse, &mut app.viewport.mouse);

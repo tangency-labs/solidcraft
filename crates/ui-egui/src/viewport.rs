@@ -591,6 +591,9 @@ pub struct ViewportState {
     /// The model point the 3D mouse turns the view around: chosen when the cap leaves rest and
     /// kept until it comes back (`navigation::device`, `space_mouse::navigate_frame`).
     pub device_pivot: Option<Vec3>,
+    /// The 3D mouse's cap has turned the view since it left rest: a lost view centre is put right only
+    /// as a turn begins, never during one (`navigation::device`, #32316).
+    pub device_turning: bool,
     /// The last selection and the middle of its box, kept for Orbit around the selection's Keep
     /// the orbit center option: the view turns about it after the selection is cleared, until
     /// something else is selected (`navigation::remember_selection_pivot`).
@@ -15576,6 +15579,9 @@ fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cub
             app.viewport.orbit_pivot_at = None;
             app.viewport.orbit_mark = None;
         }
+    }
+    if orbit.grabbed && !custom_cube {
+        crate::navigation::axis_orbit_grabbed(app, rect);
     }
     if let Some(crate::view_compass::OrbitStep { dx, dy, snap }) = orbit.step {
         app.cancel_view_animation();
