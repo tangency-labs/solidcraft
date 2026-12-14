@@ -30,7 +30,8 @@
 //! - **Tables** on its sheets: parts lists and revision tables ([`table`]).
 //! - **Centre marks and lines** on views, attached to named model references ([`centre_mark`],
 //!   [`centre_line`]), and pitch circles through several holes ([`centre_circle`]), drawn in the
-//!   drawing's centre style ([`centre_mark::CentreStyle`]).
+//!   drawing's centre style ([`centre_mark::CentreStyle`]); automatic ones in the kinds and sizes the
+//!   drawing's rule takes ([`auto_marks::AutoCentres`]).
 //! - **Revisions**: one revision record for the whole drawing ([`RevisionRecord`]), its rows in the
 //!   order they were added, the newest last.
 //!
@@ -223,6 +224,12 @@ pub struct Drawing {
     /// each one's text stays its own. None: the default, `{value} PCD`. Saved only when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pitch_text: Option<String>,
+    /// Which automatic centre marks and lines its views draw, and whether new views start with them
+    /// ([`Drawing::auto_centres`]). None: the default, what every drawing drew before. Saved only when
+    /// set, so a drawing with none saves as before, and a template can carry a rule into every drawing
+    /// made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_centres: Option<auto_marks::AutoCentres>,
     /// How its views' letters are given ([`Drawing::give_letter`]). Saved only when it isn't the default.
     #[serde(default, skip_serializing_if = "ViewLetters::is_default")]
     pub view_letters: ViewLetters,
@@ -312,6 +319,7 @@ const RECORD_FIELDS: &[&str] = &[
     "tangent_edges",
     "centre_style",
     "pitch_text",
+    "auto_centres",
     "view_letters",
     "sheets",
     "views",
@@ -605,6 +613,7 @@ impl Drawing {
             tangent_edges: None,
             centre_style: None,
             pitch_text: None,
+            auto_centres: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
@@ -1112,6 +1121,7 @@ impl Drawing {
         self.check_balloons()?;
         self.check_centre_style()?;
         self.check_pitch_text()?;
+        self.check_auto_centres()?;
         self.check_centre_marks()?;
         self.check_centre_lines()?;
         self.check_centre_circles()?;
@@ -1408,6 +1418,7 @@ struct DrawingWire<'a> {
     centre_style: Option<CentreStyle>,
     #[serde(default)]
     pitch_text: Option<String>,
+    auto_centres: Option<auto_marks::AutoCentres>,
     #[serde(default)]
     view_letters: ViewLetters,
     sheets: Vec<Arc<Sheet>>,
@@ -1478,6 +1489,7 @@ impl DrawingWire<'_> {
             tangent_edges: self.tangent_edges,
             centre_style: self.centre_style,
             pitch_text: self.pitch_text,
+            auto_centres: self.auto_centres,
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,

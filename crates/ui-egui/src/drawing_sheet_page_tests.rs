@@ -7232,3 +7232,39 @@ fn a_centre_mark_arm_drags_longer_in_one_undo_step() {
     let own = line.end_overshoot_mm.expect("b has its own length");
     assert!(line.overshoot_mm == 2.0 && own[0] == 2.0 && (own[1] - 7.0).abs() < 0.5, "{line:?}");
 }
+
+/// A plain click on an automatic centre mark's arm picks that mark alone, with nothing selected
+/// (#32487). Escape lets it go; Delete hides it in one undo step and the view stays. A click on the
+/// view away from its marks selects the view, as before.
+#[test]
+fn a_click_picks_an_automatic_centre_mark_and_delete_hides_it() {
+    let (mut h, top, c) = flat_plate_with_through_holes();
+    let view = solidcraft_engine::doc::ids::encode(top);
+    h.app.run("drawing.auto_center_mark.set", json!({"view": view, "enabled": true})).unwrap();
+    settle(&mut h);
+    let hidden = |h: &mut Harness| {
+        let rule = h.app.run("drawing.auto_center_mark.inspect", json!({"view": view})).unwrap();
+        rule["exclusions"].as_array().map_or(0, Vec::len)
+    };
+    // The middle hole's arm: its circle is 1.5 mm round on paper and the arm runs 2 mm past it.
+    let arm = ((c.x + 2.5) as f32, c.y as f32);
+    click_paper(&mut h, arm.0, arm.1);
+    assert!(h.app.drawing_workspace.auto_mark.is_some(), "the mark is picked");
+    assert!(crate::drawing_workspace::selected_objects(&h.app).is_empty(), "nothing else is selected");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.drawing_workspace.auto_mark.is_none(), "Escape lets it go");
+    click_paper(&mut h, arm.0, arm.1);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(2);
+    assert_eq!((hidden(&mut h), h.app.session.undo.len()), (1, undo + 1), "hidden in one undo step");
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().view(top).is_some(), "the view stays");
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(2);
+    assert_eq!(hidden(&mut h), 0, "undo shows it again");
+    settle(&mut h);
+    click_paper(&mut h, (c.x + 5.0) as f32, (c.y + 5.0) as f32);
+    assert!(h.app.drawing_workspace.auto_mark.is_none());
+    assert_eq!(crate::drawing_workspace::selected_objects(&h.app), vec![top], "away from its marks, the view");
+}

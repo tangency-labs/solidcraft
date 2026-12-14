@@ -146,6 +146,63 @@ pub(crate) fn automatic_mark_candidates(
     marks::candidates(s, view)
 }
 
+/// The rims of each automatic mark and centre line view `view` can draw, whatever its kinds keep
+/// and before exclusions: what an exclusion may name.
+pub(crate) fn excludable_automatic_marks(s: &Session, view: u64) -> Result<Vec<Vec<solidcraft_doc::drawing::dimension::ModelEdge>>> {
+    marks::excludable(s, view)
+}
+
+/// The widest band round a point that [`automatic_mark_at`] is asked to look in, on paper: what a
+/// command or a click far zoomed out may ask for.
+pub const MAX_AUTO_MARK_BAND_MM: f64 = 50.0;
+
+/// One automatic mark or centre line of a view on its sheet ([`automatic_mark_at`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoMarkHit {
+    pub view: u64,
+    /// The rims whose exclusion hides it.
+    pub sources: Vec<solidcraft_doc::drawing::dimension::ModelEdge>,
+    /// Its strokes, in paper millimetres from the sheet's lower-left corner, to mark it picked.
+    pub strokes: Vec<Item>,
+}
+
+/// The automatic mark or centre line of view `view` drawn nearest `point_mm` on its sheet, within
+/// `band_mm` ([`nearest_stroke`]): of the view as the sheet last drew it, so none while it is out of
+/// date or failed. A bolt circle, which goes when its holes' marks are hidden, is never one.
+/// Reads the view's marks again from the model, as the sheet draws them; one click's work.
+pub fn automatic_mark_at(s: &mut Session, view: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<AutoMarkHit>> {
+    let d = s.drawing(CMD)?.clone();
+    let Some(record) = d.view(view) else { return Ok(None) };
+    if record.centre_marks.is_none() || !point_mm.is_finite() || !band_mm.is_finite() || band_mm < 0.0 {
+        return Ok(None);
+    }
+    let answer = extract(s, record.sheet)?;
+    if answer.stale.contains(&view) || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
+        return Ok(None);
+    }
+    let centre = views_on(s, &d, record.sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
+    let frame = s.drawing_scenes.views.get(&view).and_then(|entry| entry.drawn.frame);
+    let (Some(centre), Some(frame)) = (centre, frame) else { return Ok(None) };
+    // The bodies as placed, as the scan for candidates reads them.
+    let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
+    let shown = crate::drawing_view::shown(copy.as_ref().unwrap_or(s));
+    let drawn = marks::view_automatic_drawn(s, &d, view, &frame, &shown)?;
+    let mut nearest: Option<(f64, marks::AutoDrawn)> = None;
+    for one in drawn.into_iter().filter(|one| !one.sources.is_empty()) {
+        let Some(group) = &one.mark.group else { continue };
+        // `<=`: of two as near, the one drawn later, as the sheet paints them.
+        if let Some((_, distance)) = nearest_stroke(&group.items, point_mm - centre, band_mm)
+            && nearest.as_ref().is_none_or(|(best, _)| distance <= *best)
+        {
+            nearest = Some((distance, one));
+        }
+    }
+    Ok(nearest.and_then(|(_, one)| {
+        let strokes = moved(one.mark.group.as_ref()?, centre).items;
+        Some(AutoMarkHit { view, sources: one.sources, strokes })
+    }))
+}
+
 /// The command the sheet scene answers for, in its errors.
 pub const CMD: &str = "drawing.scene";
 
@@ -4192,7 +4249,9 @@ struct Inputs {
     centre_foreign_views: Vec<u64>,
     /// Views whose flat pattern has no model edges for centre references.
     centre_flat_views: Vec<u64>,
-    automatic: Vec<(u64, solidcraft_doc::drawing::view::AutoMarks)>,
+    /// Each view's automatic-mark rule and the kinds it follows, which a parent's or the drawing's
+    /// change can change.
+    automatic: Vec<(u64, solidcraft_doc::drawing::view::AutoMarks, solidcraft_doc::drawing::auto_marks::AutoKinds)>,
     sketches: Vec<(u64, u64)>,
     fills: Vec<(u64, u64)>,
     /// The symbols placed on the sheet or its views, with what each draws from.
@@ -4386,8 +4445,12 @@ impl Cache {
         let circles = d.centre_circles.iter().filter(|circle| ids.contains(&circle.view)).cloned().collect();
         let frames = d.feature_frames.iter().filter(|f| ids.contains(&f.view)).cloned().collect();
         let datums = d.datum_features.iter().filter(|x| ids.contains(&x.view)).cloned().collect();
-        let automatic =
-            d.views.iter().filter(|view| ids.contains(&view.id)).filter_map(|view| view.centre_marks.clone().map(|rule| (view.id, rule))).collect();
+        let automatic = d
+            .views
+            .iter()
+            .filter(|view| ids.contains(&view.id))
+            .filter_map(|view| view.centre_marks.clone().map(|rule| (view.id, rule, d.auto_kinds(view.id))))
+            .collect();
         let images = crate::drawing_pictures::groups(d, record.id);
         let logos = crate::drawing_pictures::logo_items(d, record.id);
         let views = on.iter().map(|(id, _, centre)| (*id, serial(id), *centre)).collect();

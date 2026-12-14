@@ -74,6 +74,8 @@ pub struct State {
     /// The centre marks the Center Mark tool turns to lie along the next straight edge clicked
     /// (Align to Edge, #32487); none while it adds marks.
     centre_align: Option<Vec<u64>>,
+    /// The automatic centre mark or line a click on the sheet picked (#32487): Delete hides it.
+    pub(crate) auto_mark: Option<PickedAutoMark>,
     parts_list: Option<parts_list::Draft>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
@@ -155,6 +157,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.dimension_edit = None;
         app.drawing_workspace.centre_line = None;
         app.drawing_workspace.centre_align = None;
+        app.drawing_workspace.auto_mark = None;
         app.drawing_workspace.balloon = None;
         app.drawing_workspace.balloon_edit = None;
         app.drawing_workspace.image = None;
@@ -571,6 +574,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.centre_line = None;
     app.drawing_workspace.centre_align = None;
+    app.drawing_workspace.auto_mark = None;
     app.drawing_workspace.balloon = None;
     app.drawing_workspace.balloon_edit = None;
     app.drawing_workspace.image = None;
@@ -581,6 +585,41 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.table_window = None;
     app.drawing_workspace.settings = None;
     open
+}
+
+/// An automatic centre mark or centre line a click on the sheet picked (#32487): what
+/// [`drawing_scene::automatic_mark_at`] found, where the click was on paper and the band it looked
+/// in, and the session's revision then. It is no object of the drawing's, so it isn't in the
+/// selection; Delete hides it, Escape lets it go. Screen state only, never saved.
+///
+/// [`drawing_scene::automatic_mark_at`]: solidcraft_engine::drawing_scene::automatic_mark_at
+#[derive(Clone, Debug)]
+pub(crate) struct PickedAutoMark {
+    pub hit: solidcraft_engine::drawing_scene::AutoMarkHit,
+    pub at: Vec2,
+    pub band_mm: f64,
+    pub revision: u64,
+}
+
+/// The automatic centre mark a click picked, while the drawing is as it was then.
+pub(crate) fn picked_auto_mark(app: &SolveApp) -> Option<&PickedAutoMark> {
+    app.drawing_workspace.auto_mark.as_ref().filter(|picked| picked.revision == app.session.revision)
+}
+
+/// Hides the automatic centre mark a click picked (`drawing.auto_center_mark.hide`, one undo step):
+/// whether one was picked. What fails says why on the status line.
+pub(crate) fn hide_picked_auto_mark(app: &mut SolveApp) -> bool {
+    let Some(picked) = picked_auto_mark(app).cloned() else {
+        app.drawing_workspace.auto_mark = None;
+        return false;
+    };
+    app.drawing_workspace.auto_mark = None;
+    let at = [picked.at.x, picked.at.y];
+    let params = serde_json::json!({"view": solidcraft_engine::doc::ids::encode(picked.hit.view), "at": at, "band_mm": picked.band_mm});
+    if let Err(error) = app.run("drawing.auto_center_mark.hide", params) {
+        app.set_status(error, true);
+    }
+    true
 }
 
 /// Finish, from a placing tool's card or a right-click on the sheet (D08): the tool in hand keeps
@@ -599,6 +638,10 @@ pub(crate) fn finish_tool(app: &mut SolveApp) -> bool {
 /// own: Esc clears the selection, as in a sketch, and the panel goes with it. With no panel open,
 /// Esc closes a window: Apply Drawing Template first, then Drawing Settings.
 pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
+    // An automatic centre mark a click picked goes first, as a selection would (#32487).
+    if app.drawing_workspace.auto_mark.take().is_some() {
+        return true;
+    }
     if placing_break(app) && app.drawing_workspace.breaks.as_mut().is_some_and(|draft| draft.first.take().is_some()) {
         return true;
     }
@@ -2524,6 +2567,84 @@ mod tests {
         h.frames(2);
         assert_eq!(tangent(&h, base), (Show, Some(Show), false), "OK keeps what the undo put back");
         assert_eq!(h.app.session.undo.len(), steps, "and adds no undo step");
+    }
+
+    /// Edit View turns a view's automatic centre marks on (#32487): the tick shows the kinds and
+    /// limits, a kind unticked makes the kinds the view's own, and OK with Tangent edges ticked too
+    /// saves both as one undo step. Follow parent view or drawing drops the view's own kinds again.
+    #[test]
+    fn a_views_panel_turns_automatic_centre_marks_on_with_their_kinds() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3, "body_name": "Plate"})).unwrap();
+        let hole = json!({"radius": 3, "height": 5, "base": [20, 10, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]});
+        h.app.run("solid.cylinder", hole).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top"})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        let marks = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().view(view).unwrap().centre_marks.clone();
+        let steps = h.app.session.undo.len();
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "Automatic center marks"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Center lines seen from the side"})).unwrap();
+        h.step(&json!({"widget": "Tangent edges"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(marks(&h).map(|rule| rule.kinds.map(|kinds| kinds.axes)), Some(Some(false)), "on, with kinds of its own");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step with Tangent edges");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        assert_eq!(marks(&h), None, "undone in one step");
+        h.app.run("edit.redo", json!({})).unwrap();
+        h.frames(2);
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "Follow parent view or drawing"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(marks(&h).map(|rule| rule.kinds), Some(None), "it follows the drawing's again, marks still on");
+    }
+
+    /// Edit View's Hole patterns row gives the view kinds of its own with hole grids' lines on, the
+    /// other kinds as they were, in one undo step (#32487).
+    #[test]
+    fn a_views_panel_turns_hole_pattern_lines_on() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3, "body_name": "Plate"})).unwrap();
+        for x in [10, 20, 30] {
+            let hole = json!({"radius": 2, "height": 5, "base": [x, 10, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]});
+            h.app.run("solid.cylinder", hole).unwrap();
+        }
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top"})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.app.run("drawing.auto_center_mark.set", json!({"view": made["view"].clone(), "enabled": true})).unwrap();
+        h.frames(4);
+        let kinds =
+            |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().view(view).unwrap().centre_marks.as_ref().and_then(|rule| rule.kinds);
+        assert_eq!(kinds(&h), None, "it follows the drawing's, with no hole grid lines");
+        let steps = h.app.session.undo.len();
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "Hole patterns (rows and grids)"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        let own = kinds(&h).unwrap();
+        assert!(own.patterns && own.holes && own.bolt_circles && own.axes, "{own:?}");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
     }
 
     /// A view of an assembly with an exploded view offers it in the view's panel: picking it and OK
