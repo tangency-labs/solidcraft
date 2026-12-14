@@ -12837,25 +12837,8 @@ fn a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel() {
     let turn =
         crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_4).unwrap();
     rotated.transform(&turn).unwrap();
+    let turn_back = crate::affine::inverse(&turn).unwrap();
     let want = outer - cavity;
-    for (body, placement) in [(&b, "axis-aligned"), (&rotated, "45 degrees about Z")] {
-        let o = order(body);
-        let top = face(body, &o, |bx| bx.min.z > 14.999);
-        shell(body, &o, &[top], -2.0).unwrap_or_else(|err| panic!("{placement}: {err:?}"));
-        let got = volume(body);
-        assert!(rel(got, want) < 1e-9, "{placement}: {got} for {want}");
-        // The cavity has the rounded rectangle's six sides and two extra front bevels.
-        // Its two additional front seams add four vertices and six edges to a rounded prism.
-        assert_eq!(body.counts().unwrap(), [24, 59, 38], "{placement}");
-        assert_eq!(body.to_record().unwrap().0.shells.len(), 1, "{placement}");
-        assert!(body.is_manifold_solid().unwrap(), "{placement}");
-        assert_eq!(
-            body.check(crate::CheckLevel::All).unwrap().failures,
-            0,
-            "{placement}"
-        );
-    }
-    let (record, _) = b.to_record().unwrap();
 
     // At x = 2 the front bevel's inset runs from the inner floor to the first
     // bevel's inset. Both faces beside that new edge are analytic planes.
@@ -12864,30 +12847,55 @@ fn a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel() {
         [2.0, 2.0 + 2.0 * sqrt2 + extra, 2.0],
         [2.0, 4.0 + 2.0 * sqrt2 - z, z],
     ];
-    let new_edge = record
-        .edges
-        .iter()
-        .find(|edge| {
-            let points = edge.vertices.map(|i| record.vertices[i as usize].point);
-            let near =
-                |p: [f64; 3], q: [f64; 3]| p.into_iter().zip(q).all(|(p, q)| (p - q).abs() < 1e-8);
-            (near(points[0], ends[0]) && near(points[1], ends[1]))
-                || (near(points[0], ends[1]) && near(points[1], ends[0]))
-        })
-        .unwrap();
-    assert!(matches!(new_edge.curve, Curve::Line { .. }));
-    let mut supports = [false; 2];
-    for edge_use in &new_edge.uses {
-        let Surface::Plane { u_axis, v_axis, .. } = &record.faces[edge_use.face as usize].surface
-        else {
-            panic!("the new edge is on a non-planar face");
-        };
-        supports[0] |= u_axis[0].abs() < 1e-8 && v_axis[0].abs() < 1e-8;
-        let along_bevel = |axis: &[f64; 3]| (axis[1] + slope * axis[2]).abs() < 1e-8;
-        supports[1] |= along_bevel(u_axis) && along_bevel(v_axis);
+    let near = |p: [f64; 3], q: [f64; 3]| p.into_iter().zip(q).all(|(p, q)| (p - q).abs() < 1e-8);
+    for (body, placement, back) in [
+        (&b, "axis-aligned", None),
+        (&rotated, "45 degrees about Z", Some(&turn_back)),
+    ] {
+        let o = order(body);
+        let top = face(body, &o, |bx| bx.min.z > 14.999);
+        shell(body, &o, &[top], -2.0).unwrap_or_else(|err| panic!("{placement}: {err:?}"));
+        let got = volume(body);
+        assert!(rel(got, want) < 1e-9, "{placement}: {got} for {want}");
+        // The cavity has the rounded rectangle's six sides and two extra front bevels.
+        // Its two additional front seams add four vertices and six edges to a rounded prism.
+        assert_eq!(body.counts().unwrap(), [24, 59, 38], "{placement}");
+        let (record, _) = body.to_record().unwrap();
+        assert_eq!(record.shells.len(), 1, "{placement}");
+        assert!(body.is_manifold_solid().unwrap(), "{placement}");
+        assert_eq!(
+            body.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{placement}"
+        );
+        // The inverse turn is about the origin, so it carries the axes back too.
+        let in_fixture = |p| back.map_or(p, |turn| crate::affine::apply_point(turn, p));
+        let new_edge = record
+            .edges
+            .iter()
+            .find(|edge| {
+                let [a, b] = edge
+                    .vertices
+                    .map(|i| in_fixture(record.vertices[i as usize].point));
+                (near(a, ends[0]) && near(b, ends[1])) || (near(a, ends[1]) && near(b, ends[0]))
+            })
+            .unwrap_or_else(|| panic!("{placement}: the clipped edge is missing"));
+        assert!(matches!(new_edge.curve, Curve::Line { .. }), "{placement}");
+        let mut supports = [false; 2];
+        for edge_use in &new_edge.uses {
+            let Surface::Plane { u_axis, v_axis, .. } =
+                &record.faces[edge_use.face as usize].surface
+            else {
+                panic!("{placement}: the new edge is on a non-planar face");
+            };
+            let (u, v) = (in_fixture(*u_axis), in_fixture(*v_axis));
+            supports[0] |= u[0].abs() < 1e-8 && v[0].abs() < 1e-8;
+            let along_bevel = |axis: [f64; 3]| (axis[1] + slope * axis[2]).abs() < 1e-8;
+            supports[1] |= along_bevel(u) && along_bevel(v);
+        }
+        assert_eq!(new_edge.uses.len(), 2, "{placement}");
+        assert_eq!(supports, [true; 2], "{placement}");
     }
-    assert_eq!(new_edge.uses.len(), 2);
-    assert_eq!(supports, [true; 2]);
 }
 
 /// solidcraft#31609: a wall of half the block's height or width has no hollow, and is still
