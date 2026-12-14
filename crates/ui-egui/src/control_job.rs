@@ -3509,6 +3509,85 @@ mod tests {
         assert_eq!(history, twin.app.session.undo.len(), "the same history");
     }
 
+    /// #32463: an agent searches the Browser in the middle of its batch. `browser.find` only reads
+    /// the design, so the evaluation ahead passes over it as it passes over a measure: the cut and
+    /// the measure after it are computed beside the window too, and the window's run of the batch
+    /// computes no feature again. The evaluation ahead stopped at the search, and every step after
+    /// it ran on the window thread. The reply, the design and its history are those of the batch
+    /// run at once on the window thread.
+    #[test]
+    fn a_batch_computes_ahead_past_a_search_of_the_browser() {
+        let mut h = plate_with_holes(4);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let cut = |x: f64| json!({"command": "solid.cylinder", "params": {"base": [x, 150, -1], "axis": [0, 0, 1], "radius": 3, "height": 12, "operation": "cut"}});
+        let find = json!({"command": "browser.find", "params": {"kinds": ["body", "feature"]}});
+        let measure = json!({"command": "inspect.measure", "params": {}});
+        let ids = |request: &Value| ahead_commands("engine.batch", request).into_iter().map(|(c, _)| c).collect::<Vec<_>>();
+        let request = json!({"commands": [cut(20.0), find.clone(), cut(40.0), measure.clone()]});
+        assert_eq!(ids(&request), ["solid.cylinder", "solid.cylinder", "inspect.measure"], "the steps after the search are computed ahead");
+        // A batch that starts with the search has its steps computed ahead too.
+        assert_eq!(ids(&json!({"commands": [find, cut(20.0), measure]})), ["solid.cylinder", "inspect.measure"]);
+
+        let base = h.app.session.doc.clone();
+        let undo = h.app.session.undo.len();
+        let (left, reply) = offload(&mut h, &request);
+        assert!(left.is_none(), "the batch leaves the window thread");
+        worker_done(&mut h.app);
+        let kept = match h.app.control_job.as_ref().map(|job| &job.work) {
+            Some(Work::Ahead { commands, kept, .. }) => {
+                assert_eq!(commands.len(), 3, "both cuts and the measure: {commands:?}");
+                kept.clone()
+            }
+            _ => panic!("computed ahead"),
+        };
+        // The design the measure reads, as the window's run will find it: measured already.
+        let mut probe = h.app.session.scratch();
+        probe.model.keep(Some(kept));
+        for step in [cut(20.0), cut(40.0)] {
+            probe.execute("solid.cylinder", &step["params"]).unwrap();
+        }
+        assert!(probe.world_state().unwrap().bodies.iter().all(|body| body.has_cached_measure()), "measured beside the window");
+        assert!(Arc::ptr_eq(&base, &h.app.session.doc), "nothing applied while it computes");
+        assert!(reply.try_recv().is_err());
+        let recomputed = h.app.session.model.recomputed;
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once its evaluation is in");
+        assert_eq!(beside["ok"], true, "{beside}");
+        assert_eq!(beside["result"]["completed"], 4, "{beside}");
+        assert_eq!(h.app.session.model.recomputed, recomputed, "the window computed no feature again");
+        let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        assert!(history > undo);
+
+        let (twin, here) = again_at_once(4, &base, &request);
+        assert_eq!(untimed(&beside), untimed(&here));
+        assert!(*doc == *twin.app.session.doc, "the same design");
+        assert_eq!(history, twin.app.session.undo.len(), "the same history");
+    }
+
+    /// #32463: every engine command the control channel answers as a read at once
+    /// ([`READ_ONLY_COMMANDS`]) only reads for the evaluation ahead too, so a batch passes over it
+    /// and the readings it starts with are answered on a copy. `browser.find` and
+    /// `component.links` were said to change the design, and the evaluation ahead stopped there.
+    #[test]
+    fn a_batch_passes_over_every_read_only_command() {
+        let none = json!({});
+        let mut engine = 0;
+        for command in READ_ONLY_COMMANDS.iter().copied().chain(["browser.find"]) {
+            let Some(id) = spec_id(command) else { continue };
+            engine += 1;
+            assert_eq!(solidcraft_engine::control_pending::command_effect(id, &none), solidcraft_control::Effect::ReadsOnly, "{id}");
+            assert!(leaves_the_design(id, &none), "{id}");
+            assert!(steady(id, &none), "{id}");
+        }
+        assert!(engine > 10, "the list names engine commands");
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        for first in [step("browser.find", json!({"text": "Plate"})), step("component.links", json!({}))] {
+            let request = json!({"commands": [first, step("inspect.clearance", json!({}))]});
+            assert_eq!(reads_ahead("engine.batch", &request).len(), 2, "{request}");
+        }
+    }
+
     /// An agent exploring a mechanism sends a checkpoint, drives a joint and checks the clearance
     /// at each pose. The checks were passed over by the evaluation ahead and measured every pair
     /// on the window thread, which froze for minutes on a large assembly. They now run ahead with

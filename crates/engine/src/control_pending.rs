@@ -38,7 +38,8 @@ const OUTPUT_PATH_COMMANDS: &[&str] = &[
     "motion.simulate",
 ];
 
-/// Commands that only read the design (inspection, lists, measurements).
+/// Commands that only read the design (inspection, lists, measurements, a search of the
+/// Browser by name, the list of links).
 pub fn command_reads_only(id: &str) -> bool {
     let id = crate::find_command(id).map_or(id, |c| c.id);
     id.starts_with("inspect.")
@@ -52,6 +53,9 @@ pub fn command_reads_only(id: &str) -> bool {
             "doc.info"
                 | "document.inspect"
                 | "engine.commands"
+                | "engine.describe"
+                | "browser.find"
+                | "component.links"
                 | "render.status"
                 | "render.backends"
                 | "render.settings.get"
@@ -144,6 +148,9 @@ mod tests {
             ("engine.execute", json!({"command": "inspect.measure"})),
             ("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}})),
             ("engine.execute", json!({"command": "doc.info"})),
+            ("engine.execute", json!({"command": "engine.describe", "params": {"command": "solid.box"}})),
+            ("engine.execute", json!({"command": "browser.find", "params": {"text": "Plate"}})),
+            ("engine.execute", json!({"command": "component.links", "params": {}})),
             ("engine.execute", json!({"command": "parameters.export", "params": {"format": "csv"}})),
         ] {
             assert!(reads_only(m, &p), "{m} {p}");
