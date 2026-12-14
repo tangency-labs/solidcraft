@@ -3585,6 +3585,27 @@ fn run_field_messages(fields: &[(Field, Input)]) -> std::collections::BTreeMap<S
     messages
 }
 
+/// The lines under a field of an entry's dialog: its hint, its error, the folder note and its help link.
+fn field_notes(app: &SolveApp, ui: &mut egui::Ui, field: &Field, field_errors: &std::collections::BTreeMap<String, (String, bool)>) {
+    if let Some(hint) = &field.hint {
+        render(ui, [ToolField::status(&format!("hint:{}", field.key), hint)]);
+    }
+    if let Some((message, error)) = field_errors.get(&field.key) {
+        let row = format!("error:{}", field.key);
+        render(ui, [if *error { ToolField::error_status(&row, message) } else { ToolField::status(&row, message) }]);
+    }
+    if field.grant_read {
+        render(ui, [ToolField::content(&format!("folder_read_once:{}", field.key), Content::Note(tr!(app, "ui.plugin_dialog_folder_read_once")))]);
+    }
+    if let Some(url) = field.layout.help.as_deref() {
+        render(
+            ui,
+            [ToolField::content(&format!("help:{}", field.key), Content::Link { label: tr!(app, "ui.plugin_dialog_help"), url })
+                .target(&format!("plugin_dialog:help:{}", field.key))],
+        );
+    }
+}
+
 fn body(
     app: &SolveApp,
     ui: &mut egui::Ui,
@@ -3637,31 +3658,34 @@ fn body(
                 let mut folded = false;
                 for (field, input) in fields.iter_mut() {
                     let pick_index = picks;
-                    // A heading ends the previous section even while a condition hides it.
+                    // A heading ends the previous section even while a condition hides it. A hidden
+                    // checkbox heading's section stays folded while it is unticked.
                     if let Some(title) = field.layout.section.as_deref() {
-                        folded = false;
+                        folded = field.layout.section_check && matches!(input, Input::Boolean(false));
                         // The heading itself hides with its field.
                         if field.visible && title.is_empty() {
                             render(ui, [ToolField::content(&format!("plugin_dialog:{}", field.key), Content::Divider)]);
                         } else if field.visible && field.layout.collapsible {
                             let default_open = !field.layout.section_folded;
                             let mut open = default_open;
-                            let key = format!("section:{}", field.key);
+                            // Each opening starts from the declared default: a window whose position is
+                            // remembered keeps its id from one opening to the next.
+                            let key = format!("section:{id}:{}", field.key);
                             if let (true, Input::Boolean(checked)) = (field.layout.section_check, &mut *input) {
-                                // The field is the heading's checkbox, so it has no row of its own.
                                 let before = *checked;
                                 let enabled = field.enabled;
+                                let tip = field.tip.as_deref();
                                 ui.add_enabled_ui(enabled, |ui| {
-                                    render(
-                                        ui,
-                                        [ToolField::content(
-                                            &key,
-                                            Content::CheckedDisclosure { label: title, default_open, checked, expanded: &mut open },
-                                        )],
+                                    let heading = ToolField::content(
+                                        &key,
+                                        Content::CheckedDisclosure { label: title, default_open, checked, expanded: &mut open },
                                     );
+                                    render(ui, [if let Some(tip) = tip { heading.with_help(tip) } else { heading }]);
                                 });
                                 field.edited |= *checked != before;
                                 folded = !open;
+                                // The field has no row of its own, but keeps the lines under it.
+                                field_notes(app, ui, field, &field_errors);
                                 continue;
                             }
                             render(ui, [ToolField::content(&key, Content::Disclosure { label: title, default_open, expanded: &mut open })]);
@@ -3708,29 +3732,7 @@ fn body(
                     if matches!(input, Input::Selection(_)) {
                         picks += 1;
                     }
-                    if let Some(hint) = &field.hint {
-                        render(ui, [ToolField::status(&format!("hint:{}", field.key), hint)]);
-                    }
-                    if let Some((message, error)) = field_errors.get(&field.key) {
-                        let row = format!("error:{}", field.key);
-                        render(ui, [if *error { ToolField::error_status(&row, message) } else { ToolField::status(&row, message) }]);
-                    }
-                    if field.grant_read {
-                        render(
-                            ui,
-                            [ToolField::content(
-                                &format!("folder_read_once:{}", field.key),
-                                Content::Note(tr!(app, "ui.plugin_dialog_folder_read_once")),
-                            )],
-                        );
-                    }
-                    if let Some(url) = field.layout.help.as_deref() {
-                        render(
-                            ui,
-                            [ToolField::content(&format!("help:{}", field.key), Content::Link { label: tr!(app, "ui.plugin_dialog_help"), url })
-                                .target(&format!("plugin_dialog:help:{}", field.key))],
-                        );
-                    }
+                    field_notes(app, ui, field, &field_errors);
                 }
             });
             refresh_conditions(fields);

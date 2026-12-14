@@ -827,7 +827,9 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
   when `"x-solidcraft-sections": "collapsible"` is set draws that field as a checkbox in its
   heading instead of as a row of its own, for a section that switches a part of the command on.
   While it is unticked the section stays folded and its heading does not open it; ticking it opens
-  the section. Its fields keep their values and are still sent either way.
+  the section. Its fields keep their values and are still sent either way. The field's
+  description, help link and hint stay with the heading. When a condition hides the field, its
+  heading goes too, and the section's fields stay hidden while it is unticked.
 - `x-solidcraft-unit-from` on a number field names a string choice in the same schema. The
   choice's current value (for example `mm` or `in`) is drawn after the number instead of `unit`.
 - A number field whose `unit` is `"mm"` (without `x-solidcraft-unit-from`) is a length, drawn as
