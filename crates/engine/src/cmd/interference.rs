@@ -1,7 +1,7 @@
 //! Interference (`inspect.interference`): the pairs of bodies that share volume, and how much.
 //!
-//! Pairs are pruned before anything exact runs. Their exact boxes first (sort and sweep), then
-//! their exact contact: bodies whose boundaries stay apart and neither encloses the other are
+//! Pairs are pruned by exact boxes first (sort and sweep), then by certified contact:
+//! bodies whose boundaries stay apart and neither encloses the other are
 //! clear without a boolean. The pairs left are intersected exactly and measured, in parallel on
 //! desktop (one after another in the browser), the slowest first, under a time budget: pairs not
 //! finished when it runs out are listed as not checked rather than holding the call. The shared
@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 use serde_json::Value;
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel::profile::KernelTimes;
-use solidcraft_kernel::{Body, KernelFormMask};
+use solidcraft_kernel::{Body, KernelError, KernelFormMask};
 
 use crate::params::{bad, num, string_list};
 use crate::schema::clearance::{Overlap, OverlapBounds, Unchecked};
@@ -279,16 +279,26 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let unknown: Vec<(usize, usize)> = pairs.iter().zip(&known).filter(|(_, cached)| cached.is_none()).map(|(&pair, _)| pair).collect();
     #[cfg(test)]
     let contact_tests = unknown.len();
-    let mut need_exact = solidcraft_kernel::map_with_local_pools(&unknown, usize::MAX, |&(i, j)| {
-        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
-            return Ok(true);
-        };
-        if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
-            return Ok(false);
-        }
-        a.body.meets(&b.body)
-    })
-    .into_iter();
+    let contacts = if unknown.is_empty() {
+        Vec::new()
+    } else {
+        super::compare::within_time(budget.saturating_sub(started.elapsed()), || {
+            solidcraft_kernel::map_on_threads(&unknown, usize::MAX, |&(i, j)| {
+                if started.elapsed() >= budget {
+                    return Err(KernelError::Failed("interference contact time budget ran out".into()));
+                }
+                let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
+                    return Ok(true);
+                };
+                if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
+                    return Ok(false);
+                }
+                a.body.meets(&b.body)
+            })
+        })
+        .0
+    };
+    let mut need_exact = contacts.into_iter().map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("interference contact worker failed".into()))));
     let mut jobs = Vec::new();
     let mut cleared = 0usize;
     // Pairs with an open body (a surface body, an open shell): the intersection of solids
