@@ -1022,7 +1022,7 @@ fn surfaced_bodies(import: &solidcraft_kernel::StepImport, names: &[String]) -> 
 /// its own, named `Group #N`, holding its Import feature, so it stands apart from the features
 /// before and after it. The folder sits in the folder the feature was put in, if any. Returns the
 /// folder.
-fn import_folder(s: &mut Session, feature: u64, placed: &import::Placed) -> Result<Option<u64>> {
+fn import_folder(s: &mut Session, feature: u64, placed: &import::Placed) -> Result<Option<solidcraft_doc::ids::ObjectId>> {
     if placed.rigid_group.is_none() {
         return Ok(None);
     }
@@ -8222,7 +8222,8 @@ Shape { geometry Box { size 2 2 2 } }",
         let open = |folder: bool| {
             let (s, reply) = open_step(&path, &json!({"folder": folder}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap();
             let folders: Vec<_> = s.doc.timeline_groups.iter().map(|f| (f.id, f.name.clone(), f.features.len(), f.joints.len())).collect();
-            assert_eq!(reply.get("group").and_then(Value::as_u64), folders.first().map(|f| f.0), "the reply names the folder: {reply}");
+            let named = reply.get("group").and_then(solidcraft_doc::ids::ObjectId::from_json);
+            assert_eq!(named, folders.first().map(|f| f.0), "the reply names the folder: {reply}");
             (folders.into_iter().map(|(_, name, features, joints)| (name, features, joints)).collect::<Vec<_>>(), reply["import_reused"].clone())
         };
         let one = vec![("Group #1".to_string(), 1, 0)];

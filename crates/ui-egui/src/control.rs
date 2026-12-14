@@ -1521,7 +1521,7 @@ fn ui_edit_feature(app: &mut SolveApp, q: params::EditFeature) -> Outcome {
 /// `ui.editFolder {folder}`: open a timeline folder's edit dialog, by id or name.
 fn ui_edit_folder(app: &mut SolveApp, p: &Value) -> Outcome {
     let Some(id) = (match p.get("folder") {
-        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::Number(n)) => n.as_u64().map(solidcraft_engine::doc::ids::ObjectId::numbered),
         Some(Value::String(x)) => app.session.doc.timeline_groups.iter().find(|group| group.name == *x).map(|group| group.id),
         _ => return err("`folder` must be a timeline folder id or name"),
     }) else {
