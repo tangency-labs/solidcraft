@@ -281,7 +281,8 @@ passes the kernel's status. That mapping is open.
 Before an inward shell or faces moved inward, ops asks `offset/wall_room.rs` for a witness:
 a point inside the solid certified farther from every offset face than the wall plus half the
 required cavity width. For a sealed shell the width is the body's zone tolerance, the separation
-used for distinct vertices. The constructed cavity is still checked by the shell operation.
+used for distinct vertices. The meeting-wall check uses the same width for a closed inset.
+The constructed cavity is still checked by the shell operation.
 An open shell, face offset, or inward thickening of a closed sheet uses ten zone tolerances.
 The search starts from 5 × 5 samples per face. It first steps inward by the wall plus the
 required width. Then it climbs away from the nearest offset face, halving a step that fails to
@@ -832,6 +833,13 @@ stitch:
 5. **A solid** goes to `shell_difference`: an inset is the input minus the offset, an outset the
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).
+
+When a sealed planar inset has a short edge within its ends' combined tolerances, the piecewise
+merge can identify two corners on opposite sides of the cavity. `piecewise_merge` stitches the
+inset directly if it has one planar patch per original face and every patch pair is already mated
+along its intersection or proved disjoint. A straight-edged patch lies in the convex hull of its
+boundary, so if that hull lies on one side of the other support plane the surfaces have no cut
+there. The stitch keeps both ends of a resolved short edge.
 
 **An opening the body passes through** (`offset_executive/past_opening.rs`). The open faces
 lie on one plane P, the body reaches past P only in faces that pass through it (or lie on the
