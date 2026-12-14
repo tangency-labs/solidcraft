@@ -9649,3 +9649,20 @@ fn the_headless_backend_refuses_params_that_are_not_an_object_and_runs_nothing()
     }
     assert_eq!(*h.session.doc, *doc);
 }
+
+/// Text `params` sent to the tools that run a command are refused, and nothing is made.
+#[test]
+fn the_command_tools_refuse_params_that_are_not_an_object() {
+    let mut s = server();
+    let text = json!("{\"name\": \"Lid\"}");
+    for (name, arguments) in
+        [("execute", json!({"command": "component.create", "params": text})), ("call_command", json!({"id": "component.create", "params": text}))]
+    {
+        let r = raw_tool(&mut s, name, arguments);
+        assert!(r["error"]["message"].as_str().unwrap_or_default().contains("argument `params` must be of type \"object\""), "{name}: {r}");
+    }
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "component.create", "params": text}]}));
+    assert!(r.to_string().contains("must be"), "{r}");
+    let inspected = tool(&mut s, "execute", json!({"command": "document.inspect"}));
+    assert!(!inspected.to_string().contains("Component1"), "{inspected}");
+}
