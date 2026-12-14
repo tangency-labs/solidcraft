@@ -364,12 +364,158 @@ fn curve_pick_error(locale: Locale, text: &str) -> Option<String> {
     None
 }
 
+/// The engine keeps save warnings in English; translate the known save-cache and
+/// file-size notes here, keeping any unrecognized reason (for example a body-cache
+/// refusal detail) verbatim.
+fn save_warning(locale: Locale, text: &str) -> Option<String> {
+    const PREFIX: &str = "Model cache not saved: ";
+    const MIDDLE: &str = "; opening this design will rebuild its model.";
+    if let Some(rest) = text.strip_prefix(PREFIX)
+        && let Some(english_reason) = rest.strip_suffix(MIDDLE)
+    {
+        let reason = match english_reason {
+            "there are no evaluated bodies to cache" => tr!(locale, "diagnostic.save_cache_reason.no_evaluated_bodies").to_string(),
+            "a sketch is being edited" => tr!(locale, "diagnostic.save_cache_reason.sketch_being_edited").to_string(),
+            "a component was moved and its position not captured yet" => tr!(locale, "diagnostic.save_cache_reason.component_moved").to_string(),
+            "the model has not been evaluated yet" => tr!(locale, "diagnostic.save_cache_reason.not_evaluated").to_string(),
+            "the model was not up to date with the design" => tr!(locale, "diagnostic.save_cache_reason.not_up_to_date").to_string(),
+            "the design still uses legacy face or edge names" => tr!(locale, "diagnostic.save_cache_reason.legacy_names").to_string(),
+            "an imported file's parts were still being checked (a save once the check ends keeps it)" => {
+                tr!(locale, "diagnostic.save_cache_reason.imports_checking").to_string()
+            }
+            "a feature's geometry check was still running (a save once it ends keeps it)" => {
+                tr!(locale, "diagnostic.save_cache_reason.feature_checking").to_string()
+            }
+            "an imported file's parts were healed after evaluation (a save once it updates keeps it)" => {
+                tr!(locale, "diagnostic.save_cache_reason.imports_healed").to_string()
+            }
+            "the cache could not fit or be encoded within the design file budget" => tr!(locale, "diagnostic.save_cache_reason.budget").to_string(),
+            _ => english_reason.strip_prefix("feature ").and_then(|name| name.strip_suffix(" has an error")).map_or_else(
+                || english_reason.to_string(),
+                |feature| tr!(locale, "diagnostic.save_cache_reason.feature_error", feature = &locale.given_name(feature)).to_string(),
+            ),
+        };
+        return Some(tr!(locale, "diagnostic.save_cache_not_saved", reason = &reason).to_string());
+    }
+    const PARTIAL: &str = "Model cache saved partially: ";
+    const ERROR_SUFFIX: &str = " has an error and was left out of the cache; opening this design will re-evaluate only that feature.";
+    const MANY_MIDDLE: &str = " features with errors (including ";
+    const LEFT_TAIL: &str = " left without a cached state, which opening this design will evaluate again";
+    // `partial_note` names the bodies that could not be stored, then counts the features
+    // still left without a cached state. A save may append a feature-error clause. The
+    // refusal detail stays verbatim; only the framing is translated. One whole-message
+    // template per form keeps right-to-left reading order correct.
+    if let Some(rest) = text.strip_prefix(PARTIAL) {
+        if let Some(feature) = rest.strip_prefix("feature ").and_then(|r| r.strip_suffix(ERROR_SUFFIX)) {
+            return Some(tr!(locale, "diagnostic.save_cache_partial", feature = &locale.given_name(feature)).to_string());
+        }
+        if let Some((count, rest)) = rest.split_once(MANY_MIDDLE)
+            && count.bytes().all(|c| c.is_ascii_digit())
+            && let Some(feature) = rest.strip_suffix(") were left out of the cache; opening this design will re-evaluate only those features.")
+        {
+            return Some(tr!(locale, "diagnostic.save_cache_partial_many", count = count, feature = &locale.given_name(feature)).to_string());
+        }
+        // A feature name can itself contain LEFT_TAIL, so scan from the end for the
+        // occurrence that really follows a `; <count> feature(s)` clause.
+        let split = rest.rmatch_indices(LEFT_TAIL).find_map(|(i, _)| {
+            let head = &rest[..i];
+            let tail = &rest[i + LEFT_TAIL.len()..];
+            let (refusals, count_features) = head.rsplit_once("; ")?;
+            (!refusals.is_empty()).then_some(())?;
+            let (count, features) = count_features.split_once(' ')?;
+            (!count.is_empty() && count.bytes().all(|c| c.is_ascii_digit()) && matches!(features, "feature" | "features"))
+                .then_some((refusals, count, features, tail))
+        });
+        if let Some((refusals, count, features, tail)) = split {
+            let plural = features == "features";
+            // `partial_note` ends without a period; the engine appends one. A combined
+            // warning then adds ` feature-error clause`. An unrecognized clause leaves
+            // the whole note untranslated.
+            let (error_count, feature) = if tail.is_empty() || tail == "." {
+                (None, None)
+            } else {
+                let clause = tail.strip_prefix(". ")?;
+                if let Some(feature) = clause.strip_prefix("feature ").and_then(|r| r.strip_suffix(ERROR_SUFFIX)) {
+                    (None, Some(feature))
+                } else if let Some((n, rest)) = clause.split_once(MANY_MIDDLE)
+                    && n.bytes().all(|c| c.is_ascii_digit())
+                    && let Some(feature) =
+                        rest.strip_suffix(") were left out of the cache; opening this design will re-evaluate only those features.")
+                {
+                    (Some(n), Some(feature))
+                } else {
+                    return None;
+                }
+            };
+            let id = match (plural, error_count.is_some(), feature.is_some()) {
+                (false, false, false) => "diagnostic.save_cache_body_refusal_one",
+                (true, false, false) => "diagnostic.save_cache_body_refusal_many",
+                (false, false, true) => "diagnostic.save_cache_body_refusal_error_one",
+                (false, true, true) => "diagnostic.save_cache_body_refusal_error_one_many",
+                (true, false, true) => "diagnostic.save_cache_body_refusal_error_many_one",
+                (true, true, true) => "diagnostic.save_cache_body_refusal_error_many_many",
+                _ => return None,
+            };
+            let feature = feature.map(|name| locale.given_name(name));
+            let mut args = vec![("refusals", refusals), ("count", count)];
+            if let Some(feature) = feature.as_deref() {
+                args.push(("feature", feature));
+            }
+            if let Some(error_count) = error_count {
+                args.push(("error_count", error_count));
+            }
+            return Some(locale.format(id, &args));
+        }
+    }
+    const LIMIT_ON_DISK: &str = " MB, over the ";
+    const LIMIT_SUFFIX: &str = " MB \"Largest file to open\" limit:";
+    if let Some(rest) = text.strip_prefix("Saved, but the design is ")
+        && let Some((size, rest)) = rest.split_once(LIMIT_ON_DISK)
+        && let Some((limit, after)) = rest.split_once(LIMIT_SUFFIX)
+        && size.bytes().all(|c| c.is_ascii_digit())
+        && limit.bytes().all(|c| c.is_ascii_digit())
+    {
+        // The framing, size/limit clause and guidance share one catalog message so a
+        // right-to-left locale converts the whole warning to display order once.
+        let guidance = save_limit_guidance(locale, after);
+        return Some(tr!(locale, "diagnostic.save_limit_on_disk", size = size, limit = limit, guidance = &guidance).to_string());
+    }
+    if let Some(rest) = text.strip_prefix("Design saved. Reopening it requires a higher file-size limit for its unpacked contents.") {
+        let guidance = save_limit_guidance(locale, rest);
+        return Some(tr!(locale, "diagnostic.save_limit_unpacked", guidance = &guidance).to_string());
+    }
+    None
+}
+
+/// The localized equivalent of `solidcraft_io::limits::how_to_raise()` appended to save-limit
+/// warnings: the original leading space is kept before a localized clause.
+fn save_limit_guidance(locale: Locale, after: &str) -> String {
+    if after.is_empty() {
+        return String::new();
+    }
+    const DESKTOP: &str = " Raise the limit in Preferences > General > Largest file to open, or start SolidCraft with --max-file-size (for example --max-file-size 2GB).";
+    const WEB_TAB: &str = " the web app can't open larger files: a browser tab can't hold them";
+    const WEB_DESKTOP: &str = " The web app can't open larger files; the desktop app can raise the limit.";
+    if let Some(rest) = after.strip_prefix(DESKTOP) {
+        format!(" {}", tr!(locale, "diagnostic.save_limit_raise_desktop")) + rest
+    } else if let Some(rest) = after.strip_prefix(WEB_TAB) {
+        format!(" {}", tr!(locale, "diagnostic.save_limit_web_tab")) + rest
+    } else if let Some(rest) = after.strip_prefix(WEB_DESKTOP) {
+        format!(" {}", tr!(locale, "diagnostic.save_limit_web_desktop")) + rest
+    } else {
+        after.to_string()
+    }
+}
+
 impl LocaleNames for Locale {
     fn given_name(self, text: &str) -> String {
         default_name(self, text).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(text).into_owned())
     }
 
     fn diagnostic(self, text: &str) -> String {
+        if let Some(message) = save_warning(self, text) {
+            return message;
+        }
         if let Some(message) = revolve_axis_hint(self, text) {
             return message;
         }
@@ -692,6 +838,7 @@ mod tests {
         let failure = PluginFailure {
             requested_limits: None,
             fixed_budget: false,
+            messages: Vec::new(),
             plugin: "Dutchman".into(),
             file: Some("cube.f3d".into()),
             exporting: false,
@@ -707,7 +854,7 @@ mod tests {
         let _scope = scope("de");
         let name = "A`; matching IDs: 99";
         let message = format!("ambiguous component `{name}`; matching IDs: 1, 3; use a numeric component ID");
-        let expected = format!("Mehrere Komponenten heißen `{name}`. Verwende eine numerische Komponenten-ID: 1, 3.");
+        let expected = format!("Mehrere Komponenten heißen `{name}`. Verwenden Sie eine numerische Komponenten-ID: 1, 3.");
         assert_eq!(super::tr_engine_error(&message), expected);
         assert_eq!(super::tr_engine_error(&format!("invalid parameters for `component.delete`: {message}")), expected);
         assert_eq!(super::tr_engine_error("another error"), "another error");
@@ -779,7 +926,7 @@ mod tests {
             ("motion study", "motion.delete", "Bewegungsuntersuchungen", "ID der Bewegungsuntersuchung"),
         ] {
             let message = format!("ambiguous {kind} `{name}`; matching IDs: 1, 3; use a numeric {kind} ID");
-            let expected = format!("Mehrere {plural} heißen `{name}`. Verwende eine numerische {id_name}: 1, 3.");
+            let expected = format!("Mehrere {plural} heißen `{name}`. Verwenden Sie eine numerische {id_name}: 1, 3.");
             assert_eq!(super::tr_engine_error(&message), expected, "{kind}");
             assert_eq!(super::tr_engine_error(&format!("invalid parameters for `{command}`: {message}")), expected, "{kind}");
             let unknown = format!("ambiguous {kind} `{name}`; matching IDs: 1, 3; another reason");
@@ -810,7 +957,7 @@ mod tests {
                 "sketch `{name}` comes after this sketch in the timeline, so its geometry cannot be used here. Move the source sketch earlier if its dependencies allow, or use a sketch after it."
             );
             let expected = format!(
-                "Die Skizze `{name}` liegt in der Zeitleiste nach dieser Skizze. Ihre Geometrie kann hier daher nicht verwendet werden. Verschiebe die Quellskizze nach vorne, wenn ihre Abhängigkeiten dies erlauben, oder verwende eine Skizze, die nach ihr liegt."
+                "Die Skizze `{name}` liegt im Verlauf nach dieser Skizze. Ihre Geometrie kann hier daher nicht verwendet werden. Verschieben Sie die Quellskizze nach vorne, wenn ihre Abhängigkeiten dies erlauben, oder verwenden Sie eine Skizze, die nach ihr liegt."
             );
             assert_eq!(super::tr_engine_error(&message), expected);
             for command in ["sketch.project", "sketch.intersect", "sketch.include_3d"] {
@@ -1056,6 +1203,118 @@ mod tests {
             assert_ne!(hint, id);
             if ["ja", "zh", "de", "ko"].contains(&language) {
                 assert_ne!(hint, english, "{language}: the hint must be translated");
+            }
+        }
+    }
+
+    #[test]
+    fn save_cache_warnings_read_in_the_interface_language() {
+        install();
+        let messages = [
+            "Model cache not saved: there are no evaluated bodies to cache; opening this design will rebuild its model.",
+            "Model cache not saved: feature Fillet {1} has an error; opening this design will rebuild its model.",
+            "Model cache saved partially: feature Fillet {1} has an error and was left out of the cache; opening this design will re-evaluate only that feature.",
+            "Model cache saved partially: 3 features with errors (including Fillet {1}) were left out of the cache; opening this design will re-evaluate only those features.",
+            "Saved, but the design is 12 MB, over the 10 MB \"Largest file to open\" limit: Raise the limit in Preferences > General > Largest file to open, or start SolidCraft with --max-file-size (for example --max-file-size 2GB).",
+            "Design saved. Reopening it requires a higher file-size limit for its unpacked contents. The web app can't open larger files; the desktop app can raise the limit.",
+        ];
+        for message in messages {
+            assert_eq!(Locale::for_language("en").diagnostic(message), message, "English stays unchanged");
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(message);
+                assert_ne!(translated, message, "{language}: the save warning must be translated");
+                assert!(!translated.contains("Model cache") && !translated.contains("opening this design"), "{language}: {translated}");
+            }
+        }
+        let zh = Locale::for_language("zh").diagnostic(messages[0]);
+        assert!(zh.contains("没有可缓存的已求值实体") && zh.contains("重新构建模型"), "{zh}");
+        // Right-to-left catalogs hand out display order, where the first clause in reading
+        // order sits on the right. The size/limit reason must be read before the "raise the
+        // limit" guidance, so in the string egui draws the guidance anchor (`max-file-size`)
+        // must be left of the size (`12`). The bidi pass keeps the ASCII run intact but may
+        // move its surrounding punctuation, so match the run without its leading dashes.
+        // Joining two display-order clauses used to put the guidance on the right, i.e. first
+        // in reading order.
+        for language in ["ar", "he"] {
+            let translated = Locale::for_language(language).diagnostic(messages[4]);
+            let guidance = translated.find("max-file-size").unwrap_or_else(|| panic!("{language}: no guidance anchor: {translated}"));
+            let size = translated.find("12").unwrap_or_else(|| panic!("{language}: no size anchor: {translated}"));
+            assert!(guidance < size, "{language}: limit clause must precede guidance in reading order: {translated}");
+        }
+        // Unknown cache refusals keep their detail verbatim rather than being masked.
+        let other =
+            "Model cache not saved: a body could not be stored exactly: native body encoding failed; opening this design will rebuild its model.";
+        let translated = Locale::for_language("zh").diagnostic(other);
+        assert!(translated.contains("native body encoding failed"), "{translated}");
+        assert!(translated.starts_with("模型缓存未保存："), "{translated}");
+
+        // A partial cache can also name bodies whose exact state could not be stored, with
+        // or without a following feature-error clause. Keep the refusal detail verbatim.
+        let refusals = [
+            "Model cache saved partially: body 'Boss {1}' in feature 'Pocket {2}' could not be stored exactly: native body encoding failed; 1 feature left without a cached state, which opening this design will evaluate again.",
+            "Model cache saved partially: body 'Boss {1}' could not be stored exactly: native body encoding failed; a body in feature 'Pocket {2}' could not be stored exactly: kernel refused; 2 features left without a cached state, which opening this design will evaluate again.",
+            "Model cache saved partially: body 'Boss {1}' could not be stored exactly: native body encoding failed; 1 feature left without a cached state, which opening this design will evaluate again. feature Pocket {2} has an error and was left out of the cache; opening this design will re-evaluate only that feature.",
+            "Model cache saved partially: body 'Boss {1}' could not be stored exactly: native body encoding failed; 2 features left without a cached state, which opening this design will evaluate again. 3 features with errors (including Fillet {1}) were left out of the cache; opening this design will re-evaluate only those features.",
+        ];
+        for message in refusals {
+            assert_eq!(Locale::for_language("en").diagnostic(message), message, "English stays unchanged");
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(message);
+                assert_ne!(translated, message, "{language}: the body-refusal warning must be translated");
+                assert!(!translated.contains("Model cache saved partially"), "{language}: {translated}");
+                assert!(translated.contains("native body encoding failed"), "{language}: refusal detail stays verbatim: {translated}");
+            }
+        }
+        let zh = Locale::for_language("zh").diagnostic(refusals[0]);
+        assert!(zh.contains("模型缓存已部分保存") && zh.contains("重新求值"), "{zh}");
+
+        // A feature name may itself contain one of the terminal clauses. Only the trailing
+        // clause is framing: splitting at its first occurrence would truncate the name and
+        // leave the warning untranslated.
+        let embedded = [
+            "Model cache not saved: feature A) were left out of the cache; opening this design will re-evaluate only those features. has an error; opening this design will rebuild its model.",
+            "Model cache saved partially: 2 features with errors (including A) were left out of the cache; opening this design will re-evaluate only those features.) were left out of the cache; opening this design will re-evaluate only those features.",
+            "Model cache saved partially: body 'Boss {1}' in feature 'A left without a cached state, which opening this design will evaluate again' could not be stored exactly: native body encoding failed; 1 feature left without a cached state, which opening this design will evaluate again.",
+            "Model cache saved partially: body 'Boss {1}' in feature 'A left without a cached state, which opening this design will evaluate again' could not be stored exactly: native body encoding failed; 1 feature left without a cached state, which opening this design will evaluate again. feature Pocket {2} has an error and was left out of the cache; opening this design will re-evaluate only that feature.",
+        ];
+        for message in embedded {
+            assert_eq!(Locale::for_language("en").diagnostic(message), message, "English stays unchanged");
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(message);
+                assert_ne!(translated, message, "{language}: a terminal clause inside a feature name must not block translation: {translated}");
+                assert!(!translated.contains("Model cache"), "{language}: {translated}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_engine_save_cache_reason_stays_translated() {
+        install();
+        // Pin the mapping to the engine's literals: reword a reason there and the
+        // `contains` check fails until the catalogs and `save_warning` are updated,
+        // instead of quietly showing English inside a translated sentence.
+        const FILE_RS: &str = include_str!("../../engine/src/cmd/file.rs");
+        const MODEL_CACHE_RS: &str = include_str!("../../doc/src/model_cache.rs");
+        let reasons = [
+            ("there are no evaluated bodies to cache", FILE_RS),
+            ("a sketch is being edited", FILE_RS),
+            ("a component was moved and its position not captured yet", FILE_RS),
+            ("the cache could not fit or be encoded within the design file budget", FILE_RS),
+            ("the model has not been evaluated yet", MODEL_CACHE_RS),
+            ("the model was not up to date with the design", MODEL_CACHE_RS),
+            ("the design still uses legacy face or edge names", MODEL_CACHE_RS),
+            ("an imported file's parts were still being checked (a save once the check ends keeps it)", MODEL_CACHE_RS),
+            ("a feature's geometry check was still running (a save once it ends keeps it)", MODEL_CACHE_RS),
+            ("an imported file's parts were healed after evaluation (a save once it updates keeps it)", MODEL_CACHE_RS),
+        ];
+        for (reason, source) in reasons {
+            assert!(source.contains(reason), "the engine no longer emits {reason:?}; update the mapping and this list");
+            let message = format!("Model cache not saved: {reason}; opening this design will rebuild its model.");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message, "English stays unchanged");
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(&message);
+                assert_ne!(translated, message, "{language}: {reason:?} must be translated");
+                assert!(!translated.contains(reason), "{language}: English reason left in {translated}");
             }
         }
     }

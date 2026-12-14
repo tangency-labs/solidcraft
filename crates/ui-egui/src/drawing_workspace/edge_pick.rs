@@ -1,5 +1,5 @@
 //! Picking a line in a drawing view, shared by the Drawing tools that pick one (Dimension, Balloon,
-//! Center Mark): what is under the pointer ([`pick`]), shaded before the click and looked up once
+//! Center Mark, Center Line): what is under the pointer ([`pick`]), shaded before the click and looked up once
 //! for each place the pointer rests ([`hovered`]), and how the drawing commands name it
 //! ([`Picked::edge`]). One tool is in hand at a time, so they share the one hover.
 use cad_values::{Seg2, Vec2};
