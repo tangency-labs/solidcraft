@@ -39,6 +39,8 @@ pub(super) enum Tool {
     PartsList(Option<u64>),
     Balloon(Option<u64>),
     RevisionTag(Option<u64>),
+    /// The card of a placed symbol.
+    PlacedSymbol(u64),
     CentreMark,
     CentreLine,
     Image,
@@ -55,7 +57,14 @@ impl Tool {
     pub(super) fn carded(self) -> bool {
         matches!(
             self,
-            Self::PartsList(_) | Self::Detail(_) | Self::Balloon(_) | Self::RevisionTag(_) | Self::CentreMark | Self::CentreLine | Self::Image
+            Self::PartsList(_)
+                | Self::Detail(_)
+                | Self::Balloon(_)
+                | Self::RevisionTag(_)
+                | Self::PlacedSymbol(_)
+                | Self::CentreMark
+                | Self::CentreLine
+                | Self::Image
         )
     }
 
@@ -72,6 +81,7 @@ impl Tool {
             | Self::Balloon(object)
             | Self::RevisionTag(object)
             | Self::Detail(object) => object,
+            Self::PlacedSymbol(object) => Some(object),
         }
     }
 
@@ -111,6 +121,7 @@ impl Tool {
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
             Self::Balloon(_) => tr!("ui.drawing_panel.balloon"),
             Self::RevisionTag(_) => tr!("ui.drawing_panel.revision_tag"),
+            Self::PlacedSymbol(_) => tr!("ui.drawing_panel.placed_symbol"),
             Self::CentreMark => tr!("ui.drawing_panel.center_mark"),
             Self::CentreLine => tr!("ui.drawing_panel.center_line"),
             Self::Image => tr!("ui.drawing_panel.image"),
@@ -193,6 +204,7 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         | Tool::Datum(_)
         | Tool::Balloon(_)
         | Tool::RevisionTag(_)
+        | Tool::PlacedSymbol(_)
         | Tool::CentreMark
         | Tool::CentreLine
         | Tool::Image
