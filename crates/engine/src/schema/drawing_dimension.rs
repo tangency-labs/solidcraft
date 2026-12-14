@@ -569,12 +569,13 @@ pub struct AddParams {
     pub tolerance: Option<ToleranceParam>,
     /// Where its text's centre goes, in paper mm from the sheet's lower-left corner, as edit's drag
     /// takes it: it sets `offset_mm` and `text`, so the Dimension tool places a new one where the
-    /// pointer is.
+    /// pointer is. For `cylinder`, `faces` and `silhouettes` dimensions, a drag can refuse a line
+    /// between the measured ends.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub text_to_mm: Option<Point2>,
     /// A point its dimension line, arc or leader passes through, as `text_to_mm` and as edit's drag
-    /// takes it: it sets `offset_mm`, or a radial one's `text`.
+    /// takes it: it sets `offset_mm`, or a radial one's `text`. The same placement limits apply.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub line_through_mm: Option<Point2>,
@@ -654,13 +655,14 @@ pub struct DimensionSet {
     #[schemars(with = "bool")]
     pub diameter: Option<bool>,
     /// A drag: where the text's centre goes, in paper mm from the sheet's lower-left corner. It sets
-    /// `offset_mm` and `text`.
+    /// `offset_mm` and `text`. For `cylinder`, `faces` and `silhouettes` dimensions, a drag can
+    /// refuse a line between the measured ends.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub text_to_mm: Option<Point2>,
     /// A drag: a point the dimension line passes through, as `text_to_mm` (a baseline set's nearest
     /// line, or the end of an ordinate set's leaders). It sets `offset_mm`, or a radial one's `text`,
-    /// which turns with its leader.
+    /// which turns with its leader. The same placement limits apply.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub line_through_mm: Option<Point2>,
