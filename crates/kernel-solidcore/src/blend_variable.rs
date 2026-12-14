@@ -75,7 +75,7 @@ pub struct VariableChamferOptions {
     pub start_offset: f64,
     /// Unmodified length from the opposite end, in millimetres.
     pub end_offset: f64,
-    /// Length of each transition inside the selected interval.
+    /// Reserved; explicit transitions are unsupported.
     pub transition_length: Option<f64>,
 }
 
@@ -109,7 +109,6 @@ pub fn chamfer_variable_two_distances(
             .iter()
             .any(|&(t, a, b)| !t.is_finite() || !(0.0..=1.0).contains(&t) || !valid_distance(a) || !valid_distance(b) || (a == 0.0) != (b == 0.0))
         || ![options.start_offset, options.end_offset].into_iter().all(valid_distance)
-        || options.transition_length.is_some_and(|x| !(x.is_finite() && x > 0.0))
     {
         return Err(KernelError::Invalid("invalid variable chamfer pick, profile or extent".into()));
     }
@@ -122,18 +121,18 @@ pub fn chamfer_variable_two_distances(
         return Err(KernelError::Invalid("give distinct chamfer profile positions, including 0 and 1".into()));
     }
     let unsupported_profile = |why: &str| KernelError::Invalid(format!("variable chamfer not supported: {why}"));
+    if options.transition_length.is_some() {
+        return Err(unsupported_profile("transition_length must be omitted"));
+    }
     if options.start_offset > 0.0 || options.end_offset > 0.0 {
         return Err(unsupported_profile("partial edge extents need setback transitions"));
     }
-    let (Some(&(_, a, b)), Some(&(_, c, d))) = (profile.first(), profile.last()) else {
+    let (Some(&(_, a, _)), Some(&(_, c, _))) = (profile.first(), profile.last()) else {
         return Err(KernelError::Invalid("give both chamfer profile ends".into()));
     };
     if a == 0.0 || c == 0.0 {
         return Err(unsupported_profile("zero-size ends need a setback transition"));
     }
-    let ends = [(0.0, a, b), (1.0, c, d)];
-    let on_line = |t: f64, value: f64, from: f64, to: f64| (value - (from + t * (to - from))).abs() <= 1e-12 * from.max(to);
-    let spans = if profile.iter().all(|&(t, left, right)| on_line(t, left, a, c) && on_line(t, right, b, d)) { &ends[..] } else { &profile[..] };
     guard("variable chamfer", || {
         let form = body.ops_body().ok_or_else(|| KernelError::Failed("variable chamfer: no kernel body".into()))?;
         let point = |p: Vec3| [p.x, p.y, p.z];
@@ -141,6 +140,11 @@ pub fn chamfer_variable_two_distances(
             solidcore_ops::Error::Unsupported(why) => unsupported_profile(why),
             solidcore_ops::Error::Argument => KernelError::Invalid("variable chamfer: no edge at the pick or invalid geometry".into()),
             solidcore_ops::Error::Internal(why) => KernelError::Internal(format!("variable chamfer: {why}")),
+            solidcore_ops::Error::TooLarge { size, face, .. } => {
+                let fit = if size > 0.0 { format!("; scale all setbacks by {size:.8}") } else { String::new() };
+                let obstacle = face.map_or_else(|| "another edge or vertex".into(), |[x, y, z]| format!("geometry at ({x}, {y}, {z})"));
+                KernelError::TooLarge(format!("variable chamfer at the requested scale 1 reaches or cannot be cleared from {obstacle}{fit}"))
+            }
             _ => KernelError::Failed(format!("variable chamfer: {e}")),
         };
         let result = solidcore_ops::split::planar_variable_chamfer(
@@ -150,7 +154,7 @@ pub fn chamfer_variable_two_distances(
             point(start),
             [1e-6, 1e-3, 1.0],
             options.flip,
-            spans,
+            &profile,
             options.smooth,
         )
         .map_err(map_err)?;
@@ -588,10 +592,39 @@ mod tests {
                 Err(KernelError::Invalid(reason)) if reason.starts_with("variable chamfer not supported:")
             ));
         };
-        refused(&[(0.0, 2.0, 1.0), (0.5, 12.0, 2.0), (1.0, 2.0, 1.0)], &Default::default());
         refused(&[(0.0, 2.0, 1.0), (1.0, 6.0, 3.0)], &VariableChamferOptions { end_offset: 2.0, ..Default::default() });
+        refused(&[(0.0, 2.0, 1.0), (1.0, 6.0, 3.0)], &VariableChamferOptions { transition_length: Some(1.0), ..Default::default() });
         refused(&[(0.0, 0.0, 0.0), (1.0, 6.0, 3.0)], &Default::default());
-        refused(&[(0.0, 2.0, 1.0), (1.0, 12.0, 6.0)], &Default::default());
+        assert!(matches!(
+            chamfer_variable_two_distances(&body, at, start, &[(0.0, 2.0, 1.0), (1.0, 12.0, 6.0)], &Default::default()),
+            Err(KernelError::TooLarge(reason)) if reason.contains("0.833")
+        ));
+    }
+
+    #[test]
+    fn variable_chamfer_checks_clearance_at_its_own_stations() {
+        let tapered = prism(&[(0.0, 0.0), (2.0, 0.0), (10.0, 20.0), (0.0, 20.0)], 20.0);
+        let (at, start) = (Vec3::new(0.0, 10.0, 20.0), Vec3::new(0.0, 0.0, 20.0));
+        chamfer_variable_points(&tapered, at, start, &[(0.0, 1.0), (0.5, 3.0), (1.0, 7.0)], false).unwrap();
+
+        let concave = prism(&[(0.0, 0.0), (4.0, 0.0), (4.0, 6.0), (-2.0, 6.0), (-2.0, 4.0), (0.0, 2.0)], 10.0);
+        let at = Vec3::new(0.0, 0.0, 5.0);
+        let options = VariableChamferOptions { flip: true, ..Default::default() };
+        let Err(error) = chamfer_variable_two_distances(&concave, at, Vec3::ZERO, &[(0.0, 0.25, 1.0), (1.0, 1.0, 1.0)], &options) else {
+            panic!("the cutter must not reach the opposite concave boundary");
+        };
+        assert!(matches!(&error, KernelError::TooLarge(reason) if reason.contains("(-2,")), "{error}");
+        chamfer_variable_points(&concave, at, Vec3::ZERO, &[(0.0, 1.0), (1.0, 1.0)], false).unwrap();
+    }
+
+    #[test]
+    fn variable_chamfer_crosses_caps_without_extrapolating_setbacks() {
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let (at, start) = (Vec3::new(10.0, 10.0, 30.0), Vec3::new(10.0, 0.0, 30.0));
+        for middle in [2.0, 3.0] {
+            let profile = [(0.0, 1.0, 1.0), (0.00001, 3.0, middle), (1.0, 1.0, 1.0)];
+            chamfer_variable_two_distances(&body, at, start, &profile, &Default::default()).unwrap();
+        }
     }
 
     fn rel(a: f64, b: f64) -> f64 {

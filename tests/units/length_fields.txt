@@ -1249,6 +1249,13 @@ solid.chamfer .distance LengthExpr
 solid.chamfer .distance2 LengthExpr
 solid.chamfer .edges<EdgeRefs>[]<EdgeRef> Point3
 solid.chamfer .edges<EdgeRefs>[]<EdgeRef>.point Point3
+solid.chamfer .end_distance LengthExpr
+solid.chamfer .end_distance2 LengthExpr
+solid.chamfer .end_offset LengthExpr
+solid.chamfer .mid[]<ChamferPoint> LengthExpr
+solid.chamfer .start Point3
+solid.chamfer .start_offset LengthExpr
+solid.chamfer .transition_length LengthExpr
 solid.coil .axis<CoilAxis>.at Point3
 solid.coil .axis<CoilAxis><RevolveAxis>.edge Point3
 solid.coil .axis<CoilAxis><RevolveAxis>.face Point3

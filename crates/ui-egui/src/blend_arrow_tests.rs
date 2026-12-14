@@ -83,8 +83,8 @@ fn variable_chamfer_dialog_round_trips_profile_without_leaking_into_constant_mod
     assert_eq!(variable["start"], json!([last.x, last.y, last.z]));
     assert_eq!(variable["mid"], json!([[0.5, "4 mm", "2 mm"]]));
     assert_eq!(variable["tangent_chain"], false);
-    assert!(variable.get("transition_length").is_none());
-    for key in ["swap_ends", "two_distances", "mid2", "_chamfer_ids"] {
+    let extent_keys = ["start_offset", "end_offset", "transition_length"];
+    for key in ["swap_ends", "two_distances", "mid2", "_chamfer_ids"].into_iter().chain(extent_keys) {
         assert!(variable.get(key).is_none(), "{key}");
     }
 
@@ -93,17 +93,20 @@ fn variable_chamfer_dialog_round_trips_profile_without_leaking_into_constant_mod
     equal.extra.insert("start_offset".into(), json!("7 mm"));
     equal.extra.insert("end_offset".into(), json!("5 mm"));
     equal.extra.insert("transition_length".into(), json!("2 mm"));
-    let equal = apply_commands(&h.app, &equal).unwrap().remove(0).1;
-    assert_eq!(equal["mid"], json!([[0.5, "4 mm"]]));
-    assert!(equal.get("distance2").is_none() && equal.get("end_distance2").is_none());
-    assert_eq!((&equal["start_offset"], &equal["end_offset"], &equal["transition_length"]), (&json!("7 mm"), &json!("5 mm"), &json!("2 mm")));
+    assert!(close(anchor(&h.app, &equal).unwrap().0, last));
+    let full_length = apply_commands(&h.app, &equal).unwrap().remove(0).1;
+    assert_eq!(full_length["mid"], json!([[0.5, "4 mm"]]));
+    assert!(full_length.get("distance2").is_none() && full_length.get("end_distance2").is_none());
+    for key in extent_keys {
+        assert!(full_length.get(key).is_none(), "{key}");
+    }
 
-    let mut constant = h.app.dialog.as_ref().unwrap().clone();
+    let mut constant = equal;
     if let Kind::Fillet { ctype, .. } = &mut constant.kind {
         *ctype = 0;
     }
     let constant = apply_commands(&h.app, &constant).unwrap().remove(0).1;
-    for key in ["type", "start", "end_distance", "end_distance2", "mid", "tangent_chain"] {
+    for key in ["type", "start", "end_distance", "end_distance2", "mid", "tangent_chain"].into_iter().chain(extent_keys) {
         assert!(constant.get(key).is_none(), "{key}");
     }
     h.app.dialog = None;

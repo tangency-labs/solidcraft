@@ -8369,6 +8369,12 @@ fn variable_chamfer_survives_reopen() {
     assert!(s.execute("solid.chamfer", &chamfer).is_err());
     assert_eq!(s.doc.features.len(), 1);
     chamfer["tangent_chain"] = json!(false);
+    chamfer["transition_length"] = json!(1);
+    assert!(s.execute("solid.chamfer", &chamfer).unwrap_err().to_string().contains("transition_length"));
+    chamfer.as_object_mut().unwrap().remove("transition_length");
+    chamfer["start_offset"] = json!(1);
+    assert!(s.execute("solid.chamfer", &chamfer).unwrap_err().to_string().contains("full edge"));
+    chamfer["start_offset"] = json!(0);
     run(&mut s, "solid.chamfer", chamfer);
 
     // At normalized position t, the removed section is (2 + 4t)(1 + 2t)/2.
@@ -8377,6 +8383,33 @@ fn variable_chamfer_survives_reopen() {
     let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     let mut reopened = Session::new(doc);
     assert!((volume(&mut reopened) - expected).abs() < 0.01);
+}
+
+#[test]
+fn variable_chamfer_replay_keeps_the_named_start_after_resizing() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "block_height", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": "block_height"}));
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[0, 0, 5]], "start": [0, 0, 10], "type": "variable",
+            "distance": 1, "distance2": 1, "end_distance": 3, "end_distance2": 3
+        }),
+    );
+    let changed = run(&mut s, "parameters.change", json!({"name": "block_height", "expression": "30 mm"}));
+    assert_eq!(changed["errors"].as_array().unwrap().len(), 0, "{changed}");
+    let has_short_setback = |s: &Session, height: f64| {
+        s.model.state().bodies[0].body.record().vertices.iter().any(|v| {
+            let [x, y, z] = v.point;
+            (x - 1.0).abs() < 1e-6 && y.abs() < 1e-6 && (z - height).abs() < 1e-6
+        })
+    };
+    assert!(has_short_setback(&s, 30.0));
+    let feature = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"profile.start": [0, 0, 0]}}));
+    assert!(has_short_setback(&s, 0.0));
 }
 
 #[test]

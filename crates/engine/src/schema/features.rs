@@ -1624,13 +1624,13 @@ pub struct ChamferParams {
     /// Variable chamfer: smooth instead of piecewise-linear interpolation.
     #[serde(default)]
     pub smooth: Option<bool>,
-    /// Variable chamfer: unchanged edge length at the start.
+    /// Variable chamfer uses the full edge: omit this or give zero.
     #[serde(default)]
     pub start_offset: Option<LengthExpr>,
-    /// Variable chamfer: unchanged edge length at the end.
+    /// Variable chamfer uses the full edge: omit this or give zero.
     #[serde(default)]
     pub end_offset: Option<LengthExpr>,
-    /// Variable chamfer: length of each ramp from an offset end into the profile.
+    /// Reserved; explicit transitions are unsupported and must be omitted.
     #[serde(default)]
     pub transition_length: Option<LengthExpr>,
     #[serde(flatten, deserialize_with = "feature_common")]

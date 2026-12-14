@@ -4803,6 +4803,9 @@ pub enum ExtendTo {
 pub struct ChamferProfile {
     /// Reference point near the end that takes the feature's `distance`.
     pub start: Position,
+    /// Persistent name of the selected start vertex, where available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_vertex: Option<String>,
     /// Setback at the other end of the edge.
     #[walk(length = "End distance")]
     pub end_distance: Expr,
@@ -4826,7 +4829,7 @@ pub struct ChamferProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(length = "End offset")]
     pub end_offset: Option<Expr>,
-    /// Length of each zero-to-profile transition at an offset end.
+    /// Reserved for compatibility. Explicit transitions are currently unsupported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(length = "Transition length")]
     pub transition_length: Option<Expr>,
