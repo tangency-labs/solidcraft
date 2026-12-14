@@ -74,7 +74,7 @@ negates it (`OffsetGeometryCreation::faceuse_offset_with_backend`, `offset/offse
 | kind | what the code builds | class | file |
 |---|---|---|---|
 | plane | the plane moved by d along its normal | exact | `surface/plane/p2.rs` |
-| cylinder, cone | radii changed by d cos(semi-angle), origin moved by −d sin(semi-angle) along the axis, each net row moved by its generator's offset; a cone whose one radius passes zero is cut at its new apex; both radii below the tolerance: no surface | exact | `surface/cone/p2.rs` |
+| cylinder, cone | radii changed by d cos(semi-angle), origin moved by −d sin(semi-angle) along the axis, each net row moved by its generator's offset; a cone whose one radius passes zero is cut at its new apex, over its own sweep (a face that is part of a turn takes its own cone moved along the axis instead, which holds the edge past the apex, where its neighbours' offsets cut it at every arc, and is refused where an arc past the apex borders a face that does not: `part_cone_past_its_apex`, `offset/offset_executive/p2.rs`; between two plane faces it is tangent to, where its new apex does not reach the floor's offset, it ends there and the two planes meet in a straight mitre below: `cone_mitre`, `offset/offset_executive/step_gaps.rs`); both radii below the tolerance: no surface | exact | `surface/cone/p2.rs` |
 | sphere | radius r ± d, the net scaled about the centre; below the tolerance: no surface | exact | `surface/sphere.rs` |
 | torus | minor radius ± d, the net scaled and moved back to keep the major radius; below the tolerance: no surface | exact | `surface/torus.rs` |
 | ball patch | the net scaled about the sphere's centre | exact | `surface/ball_patch.rs` |
