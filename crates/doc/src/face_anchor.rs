@@ -1204,10 +1204,8 @@ impl Document {
                     .is_some_and(|selected| self.occurrences.iter().filter(|o| o.component == selected.component).count() == 1)
             });
             let world = unique.then(|| EmbossFace::component_frame(self, feature.component, &path).ok()).flatten();
-            let current = model.state().sketch(feature.id).map(|sketch| sketch.plane).or_else(|| {
-                let (vals, _) = self.param_values();
-                self.resolve_plane(&vals, plane, 0).ok()
-            });
+            let current =
+                model.state().sketch(feature.id).map(|sketch| sketch.plane).or_else(|| self.resolve_plane(&self.evaluation_values(), plane, 0).ok());
             let current = world.and_then(|world| current.and_then(|plane| map_plane(&world, &plane).ok()));
             // Attached by the sheet's name for a face, which no sheet gives a face now.
             if crate::sheet::plane_sheet_face(plane).is_some() {
@@ -1219,7 +1217,7 @@ impl Document {
                 FaceAttachmentStatus::Fixed { plane: current }
             };
         };
-        let (vals, _) = self.param_values();
+        let vals = self.evaluation_values();
         let picked = self.resolve_plane(&vals, plane, 0).ok();
         let world = anchor.author_frame(self, feature.component);
         let repair_plane = world.as_ref().ok().and_then(|matrix| picked.as_ref().and_then(|picked| map_plane(matrix, picked).ok()));
