@@ -4755,6 +4755,23 @@ impl Body {
         }
     }
 
+    /// [`Body::face_normal_angle_interval`] that also bounds a round that runs a whole turn (a
+    /// face on a ring torus, by its heights over the torus's major circle:
+    /// [`solidcore_ops::Body::face_normal_angle_interval_on_rounds`]). For the overhang report
+    /// (#31821); the other is left as it was for what else reads it.
+    pub fn face_normal_angle_interval_on_rounds(&self, face_index: usize, direction: Vec3) -> Result<Option<[f64; 2]>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        match body.face_normal_angle_interval_on_rounds(order, face_index, [direction.x, direction.y, direction.z]) {
+            Ok(interval) => Ok(interval),
+            Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) => Err(KernelError::Failed(format!("face normal angle: {e}"))),
+        }
+    }
+
     /// Read the surface and trims of one B-rep face while holding the body once. Inside the
     /// callback, use the supplied face for queries without reentering the kernel.
     /// Returns `None` for mesh bodies, missing faces, and faces without an outward use.
