@@ -4026,6 +4026,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
     }
+    if (matches!(&f.kind, FeatureKind::SurfaceTrim { with: Some(_), .. })
+        || matches!(f.kind, FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. }))
+        && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
+    {
+        // Saved mutual trims, surface fillets and surface chamfers in a design with placed bodies,
+        // which cut a surface of another, moved component where it is modelled rather than
+        // where it is shown, rebuild once.
+        "mutual-trim-shown-frame".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SplitFace { tool: None, sketch: Some(_), .. }) {
         // Saved splits by a sketch predating its plane being read where it is shown, for a body
         // of a moved part or a placed body, rebuild once.
@@ -8696,6 +8705,18 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         FeatureKind::SurfaceBlend { from, to, .. } => {
             reads.placed_body(st, &from.body);
             reads.placed_body(st, &to.body);
+        }
+        // A mutual trim, and a fillet or chamfer of two surfaces, cut the second body where it is
+        // shown from the first.
+        FeatureKind::SurfaceTrim { body, with: Some(with), .. } => {
+            frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+            reads.placed_body(st, body);
+            reads.placed_body(st, with);
+        }
+        FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
+            frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
+            reads.placed_body(st, &a.body);
+            reads.placed_body(st, &b.body);
         }
         // A Stitch sews each body where it is shown from its first body's frame.
         FeatureKind::Stitch { bodies, form_seam: None, .. } => {

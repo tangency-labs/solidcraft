@@ -3746,6 +3746,33 @@ impl OffsetExecutive {
             let mut found = false;
             let mut scale = 1.0;
             while !found && scale < 10000.0 {
+                // (not upstream, solidcraft#31827) An edge that is one point of the original
+                // surface (the line closing the UV loop at a cone's apex) is the offset of no
+                // original edge. The looser tolerances below grow with the parameters: on a
+                // pointed cone 499 high or higher the last one is above 1/2, the distance in u
+                // from that line's middle to the seam, and took it for a piece of the seam.
+                if scale > 10.0 {
+                    let brep = present(self.offset_brep.as_mut(), NO_OFFSET)?;
+                    let mut end = |t: f64| -> Result<Point2> {
+                        let kernel = kernel.kernel();
+                        let uv =
+                            eu3::normalized_evaluate(kernel, brep, offset, t, true, false, true)?
+                                .point;
+                        Ok(Point2::new(uv.x, uv.y))
+                    };
+                    let (from, to) = (end(0.0)?, end(1.0)?);
+                    let tol = original.tolerance();
+                    if face::uv_line_at_pole(
+                        kernel.kernel(),
+                        original,
+                        original_face_id,
+                        from,
+                        to,
+                        tol,
+                    ) {
+                        break;
+                    }
+                }
                 for slot in 0..original_uses.len() {
                     let Some(original_use) = original_uses.get(slot).copied().flatten() else {
                         continue;

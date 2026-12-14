@@ -6081,6 +6081,82 @@ fn interference_window_copies_its_results() {
     assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Interference results copied as CSV"));
 }
 
+/// Edit Feature of a pattern or a mirror of bodies made before its part was placed: OK on an
+/// unchanged form pinned the feature to the first placement the shown body name resolves to, so
+/// the part's other placements lost their copies.
+#[test]
+fn edit_pattern_and_mirror_of_bodies_keep_copying_every_placement() {
+    for twice in [true, false] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        for (corner, name) in [([0, 0, 0], "PB"), ([100, 0, 0], "B2")] {
+            h.app
+                .run("solid.box", json!({"corner": corner, "length": 20, "width": 20, "height": 20, "body_name": name, "operation": "new"}))
+                .unwrap();
+        }
+        let line = json!({"bodies": ["B2"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 30});
+        let pattern = h.app.run("solid.pattern.rectangular", line.clone()).unwrap()["feature"].as_u64().unwrap();
+        let mirror = h.app.run("solid.mirror", json!({"bodies": ["PB"], "plane": {"origin": [70, 0, 0], "normal": [1, 0, 0]}})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occ(&h.app, "Part"), "translate": [40, 15, 5]})).unwrap();
+        if twice {
+            h.app.run("component.mirror", json!({"components": ["Part"], "plane": "YZ", "symmetry": "X"})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+        let shown = |app: &SolveApp, id: u64| {
+            let state = app.session.world_state().unwrap();
+            let mut bodies: Vec<String> = state.bodies.iter().map(|b| format!("{}: {:?}", b.name, b.mesh().bounds())).collect();
+            bodies.sort();
+            (serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap(), bodies)
+        };
+        for (what, id) in [("pattern", pattern), ("mirror", mirror)] {
+            let before = shown(&h.app, id);
+            h.app.edit_feature(id);
+            let d = h.app.dialog.take().unwrap_or_else(|| panic!("{what}: no dialog"));
+            crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(shown(&h.app, id), before, "{what}, placed twice: {twice}: after an unchanged OK");
+        }
+        // A new count with the same bodies still copies at every placement.
+        let copies = |app: &SolveApp| app.session.world_state().unwrap().bodies.iter().filter(|b| b.name.starts_with("B2")).count();
+        let before = copies(&h.app);
+        let mut longer = line.clone();
+        longer["count1"] = json!(4);
+        h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": longer})).unwrap();
+        assert_eq!(copies(&h.app), before + if twice { 2 } else { 1 }, "placed twice: {twice}: one more copy at each placement");
+        // A copy skipped by that edit is left out at every placement, and stays out after another OK.
+        let places = |app: &SolveApp| {
+            let state = app.session.world_state().unwrap();
+            let mut places: Vec<String> = state.bodies.iter().map(|b| format!("{:?}", b.mesh().bounds())).collect();
+            places.sort();
+            places
+        };
+        h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": line})).unwrap();
+        let mut kept = places(&h.app);
+        // The copies one step along, 30 mm past the bodies at y 15.
+        kept.retain(|at| !at.starts_with("Aabb3 { min: Vec3 { x: 140.0, y: 45.0,") && !at.starts_with("Aabb3 { min: Vec3 { x: -80.0, y: 45.0,"));
+        assert_eq!(places(&h.app).len() - kept.len(), if twice { 2 } else { 1 }, "placed twice: {twice}: the copies to skip");
+        let mut skipping = line.clone();
+        skipping["skip_members"] = json!([[2, 0, 0]]);
+        h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": skipping})).unwrap();
+        assert_eq!(places(&h.app), kept, "placed twice: {twice}: the skipped copy is gone at each placement");
+        let before = shown(&h.app, pattern);
+        h.app.edit_feature(pattern);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("no dialog after a skip"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+        assert_eq!(shown(&h.app, pattern), before, "placed twice: {twice}: an unchanged OK after a skip");
+        if twice {
+            // The body picked at the other placement is a choice of that placement, and is kept.
+            let mut other = line.clone();
+            other["bodies"] = json!(["B2 (Part:2)"]);
+            h.app.run("timeline.redefine", json!({"feature": pattern, "command": "solid.pattern.rectangular", "params": other})).unwrap();
+            let kind = shown(&h.app, pattern).0.to_string();
+            assert!(kind.contains("\"placements\":[["), "{kind}");
+        }
+    }
+}
+
 /// The Motion Trace dialog's preview, a frame of its rows at a time.
 mod motion_trace_preview {
     use super::*;
