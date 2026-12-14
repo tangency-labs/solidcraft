@@ -1080,6 +1080,12 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         })
     }
 
+    /// The preview mesh the file holds, `None` when it has none: unlike [`Self::preview`], none is
+    /// made from the model cache.
+    pub fn stored_preview(&mut self) -> Option<DesignPreview> {
+        read_preview(&mut self.reader).ok()
+    }
+
     /// Portable PNG picture only; no source blobs or geometry are evaluated.
     pub fn thumbnail(&mut self) -> Option<Vec<u8>> {
         thumbnail::read(&mut self.reader).ok()
