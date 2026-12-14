@@ -1230,12 +1230,16 @@ fn pin_outermost(
     let section = match &destination {
         Destination::JoinTab { section, .. } if outermost(layout.section(section)?) => return Ok((destination, None)),
         // The remembered place keeps the pin: in the zone's first column, or in its own column
-        // restored ahead of it.
+        // restored ahead of it. An own column left empty counts when it stands ahead already.
         Destination::NewSection { index, .. }
             if *index <= first
-                && p.memory.column.as_ref().is_some_and(|own| match layout.column(own) {
-                    Ok(_) => first_column.is_some_and(|c| c.id == *own),
-                    Err(_) => p.memory.column_index == 0,
+                && p.memory.column.as_ref().is_some_and(|own| {
+                    let at = |id: &ColumnId| layout.columns.iter().position(|c| c.id == *id);
+                    let empty = !layout.sections.iter().any(|s| s.column.as_ref() == Some(own));
+                    match at(own) {
+                        Some(own_at) => first_column.is_some_and(|c| c.id == *own || (empty && at(&c.id).is_some_and(|f| own_at < f))),
+                        None => p.memory.column_index == 0,
+                    }
                 }) =>
         {
             return Ok((destination, None));
