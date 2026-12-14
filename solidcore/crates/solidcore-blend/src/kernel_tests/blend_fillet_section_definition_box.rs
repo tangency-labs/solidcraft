@@ -468,6 +468,17 @@ fn a_rounds_rows_hold_its_definition_over_a_box() {
     rows_hold_the_definition(&k, &def);
 }
 
+/// #13644: the jets of a G² round's section enclose its definition, as the arc's rows do in
+/// [`a_rounds_rows_hold_its_definition_over_a_box`]: `wr698`'s root rounded r 2 with a section
+/// of contact order 2 and thumbweight 0.5 ([`section_enclosable`], not
+/// [`definition_enclosable`]), over the same boxes, against its own station solve.
+#[test]
+fn a_g2_rounds_jets_hold_its_definition_over_a_box() {
+    let (k, def) = wr698_root_with(2, 0.5);
+    assert!(section_enclosable(&def) && !definition_enclosable(&def));
+    rows_hold_the_definition(&k, &def);
+}
+
 /// [`a_rounds_rows_hold_its_definition_over_a_box`] on the round reparameterized onto
 /// `[0, 3] x [0, 0.7]`, as an offset of a round leaves it: its map from the net's `(u, v)` to
 /// the definition's `(s, t)` then takes the net's knots to no float exactly, so a box at a
@@ -514,7 +525,7 @@ fn rows_hold_the_definition(k: &Kernel, def: &Surface) {
     let SurfaceKind::ProceduralBlend(blend) = def.kind() else {
         panic!("the round is not a procedural blend");
     };
-    let d = gn_def_face_of(k, def).unwrap();
+    let d = gn_section_face_of(k, def).unwrap();
     let (a, b, swapped) = (d.a, d.b, d.swapped);
     // the enclosure reads the round by its rows
     assert!(
