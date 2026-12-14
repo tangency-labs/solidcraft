@@ -2614,6 +2614,7 @@ fn read_surfaces(
                 ends: ZoneEnds { near: (0.0, len), far: (0.0, len) },
                 tails: (Tail::Keep, Tail::Keep),
                 relief: (Relief::None, Relief::None),
+                k_factor: None,
             };
             // A wall standing on part of the other panel's edge, its outside in one plane with
             // that edge where it runs on past the wall, bends only where it stands. Past the
@@ -2721,6 +2722,7 @@ fn read_surfaces(
             ends: ZoneEnds { near: (0.0, len), far: (0.0, len) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         rip_origins.push(None);
         modelled_radii.push((joints.len(), m.inside));
@@ -2750,7 +2752,7 @@ fn read_surfaces(
         };
         let (o3, d3) = (place.point(an.origin.extend(0.0)), place.vector(an.dir.extend(0.0)));
         let toward_b = Vec2::new(an.dir.y, -an.dir.x);
-        let (setback, width, neutral) = (bend.setback(t), bend.allowance(t, rule.k_factor), bend.radius + rule.k_factor * t);
+        let (setback, width, neutral) = (bend.setback(t), bend.allowance(t, rule.k_factor), bend.neutral(t, rule.k_factor));
         let (origin2, dir2, len) = (an.origin, an.dir, bend.length);
         let lay = |along: f64, across: f64| origin2 + dir2 * along + toward_b * across;
         let strip = Region2 {
@@ -4523,6 +4525,9 @@ pub struct SurfaceBendLine {
     pub radius: f64,
     pub up: bool,
     pub allowance: f64,
+    /// The bend's own K-factor, where it unfolds by another than the sheet's (#32315).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_factor: Option<f64>,
     /// The tabs the cuts leave of its zone: they ride flat with a panel, and the bend's line
     /// stops at them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4931,6 +4936,7 @@ impl SurfaceSheet {
                     ends: ZoneEnds { near: (0.0, width), far: (0.0, width) },
                     tails: (Tail::Keep, Tail::Keep),
                     relief: (Relief::None, Relief::None),
+                    k_factor: None,
                 })
             };
             joints.push(Joint { a: on_a, b: on_b, kind });
@@ -5857,6 +5863,7 @@ impl SurfaceSheet {
                     radius: b.radius,
                     up: b.up,
                     allowance: b.allowance,
+                    k_factor: b.k_factor,
                     length: start.dist(end),
                     start,
                     end,
@@ -5885,6 +5892,7 @@ impl SurfaceSheet {
                     // `shown`): away from the material.
                     up: !b.toward_material,
                     allowance: b.allowance(self.sheet.thickness, self.sheet.k_factor),
+                    k_factor: b.k_factor,
                     tabs: pieces.iter().filter(|(p, _)| matches!(p, Piece::Tab(t, _) if *t == k)).map(|(_, r)| r.clone()).collect(),
                     joint: z.joint,
                 })
@@ -5964,6 +5972,7 @@ mod tests {
             ends: ZoneEnds { near: (0.0, 100.0), far: (0.0, 100.0) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         let edge = BendEdge {
             joint: 0,
@@ -6384,6 +6393,7 @@ mod tests {
             ends: ZoneEnds { near: (0.0, 10.0), far: (0.0, 10.0) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         let joint = |a: usize, b: usize, at: Vec2, toward: bool| Joint {
             a: Anchor { panel: a, origin: at, dir: Vec2::X },
