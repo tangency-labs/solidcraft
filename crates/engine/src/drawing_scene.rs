@@ -102,7 +102,7 @@ use solidcraft_geom::paper::text::{Font, TextRun, font_in};
 use solidcraft_geom::paper::{Dashes, DrawnFor, Group, Item, MAX_COORDINATE_MM, MAX_RECORDS, ObjectKind, Picture, Scene, check_path};
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid, PixelGridError};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{Aabb2, ArcMap};
+use solidcraft_geom::{Aabb2, ArcMap, Similarity2};
 use solidcraft_kernel::api::Plane;
 use solidcraft_kernel::hlr::Source;
 use solidcraft_render::job::MAX_PICTURE_PIXEL_TESTS;
@@ -421,6 +421,8 @@ pub struct SheetScene {
     /// were ([`as_shown`]), each with its kind as the scene knew it, so no reader works the kind out again
     /// from the id.
     pub out_of_date: Vec<(u64, ObjectKind)>,
+    /// Each section view's cutting line drawn on its parent on the sheet ([`cut_at`] picks them).
+    pub cuts: Vec<CutState>,
     /// What each view whose lines are in the scene drew them from: its world state and its bodies.
     drawn: Vec<(Arc<ModelState>, Arc<Owners>)>,
 }
@@ -485,6 +487,8 @@ pub struct SheetView {
     pub pictures: Arc<[SheetPicture]>,
     /// A picture is out of date: [`step`] is drawing it, so the page keeps ticking.
     pub drawing_pictures: bool,
+    /// Each section view's cutting line drawn on its parent so far, where it was last drawn.
+    pub cuts: Arc<[CutState]>,
 }
 
 /// The pixels of one picture of a sheet's scene, as the page last drew them ([`step`]). The page
@@ -543,6 +547,88 @@ pub fn hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<Hit>
         }
     }
     found.map(|(_, hit)| hit)
+}
+
+/// A section view's cutting line where its parent draws it on the sheet (#32740): the section is the
+/// object a click on the line picks, by its strokes rather than by a box, so the line never takes
+/// a click on the parent beside it ([`cut_at`]). With the map its points went through, so the page
+/// grips the line where it is drawn and takes moved points back through the very same map.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CutState {
+    /// The section view.
+    pub view: u64,
+    pub parent: u64,
+    /// The line on the parent's plane, as the section keeps it.
+    pub line: CuttingLine,
+    /// The parent's paper map ([`ViewFrame::paper_map`]), about the parent's centre.
+    pub map: Similarity2,
+    /// The parent's centre on the sheet.
+    pub centre: Vec2,
+}
+
+impl CutState {
+    /// A point of the parent's plane on the sheet.
+    pub fn to_sheet(&self, p: Vec2) -> Vec2 {
+        self.map.apply(p) + self.centre
+    }
+
+    /// A point of the sheet on the parent's plane: [`Self::to_sheet`] undone.
+    pub fn to_plane(&self, p: Vec2) -> Vec2 {
+        self.map.unapply(p - self.centre)
+    }
+
+    /// The line's points on the sheet.
+    pub fn points_mm(&self) -> Vec<Vec2> {
+        self.line.points().iter().map(|p| self.to_sheet(*p)).collect()
+    }
+
+    /// The way the arrows point on the sheet, a unit vector: the line's own arrows' way carried
+    /// through the map. None when the map folds it onto a point.
+    pub fn arrows_way(&self) -> Option<Vec2> {
+        let (_, arrows) = self.line.first_way();
+        let first = *self.line.points().first()?;
+        (self.map.apply(first + arrows) - self.map.apply(first)).normalized()
+    }
+
+    /// Each arrow on the sheet, from its base on an end of the line to its tip: at each end that
+    /// crosses the arrows' way ([`CuttingLine::last_end_arrowed`]), all pointing that way.
+    pub fn arrows_mm(&self) -> Vec<(Vec2, Vec2)> {
+        let (points, Some(way)) = (self.points_mm(), self.arrows_way()) else { return Vec::new() };
+        let ends = match (points.first(), points.last()) {
+            (Some(first), Some(last)) if self.line.last_end_arrowed() => vec![*first, *last],
+            (Some(first), _) => vec![*first],
+            _ => Vec::new(),
+        };
+        ends.into_iter().map(|end| (end, end + way * crate::drawing_dimension_paper::ARROW_LEN_MM)).collect()
+    }
+}
+
+/// The section view whose cutting line or arrows on the sheet pass within `band_mm` of `point_mm`:
+/// of two as near, the later. Asked before [`hit`], so the line, the thinnest thing there, wins over
+/// the parent it is drawn on. A point that isn't finite is near nothing.
+pub fn cut_at(cuts: &[CutState], point_mm: Vec2, band_mm: f64) -> Option<u64> {
+    if !point_mm.is_finite() || !band_mm.is_finite() {
+        return None;
+    }
+    let mut found: Option<(f64, u64)> = None;
+    for cut in cuts {
+        let mut runs = vec![cut.points_mm()];
+        runs.extend(cut.arrows_mm().into_iter().map(|(base, tip)| vec![base, tip]));
+        let Some(near) = cad_geom::vec_geom::nearest_on_polylines(&runs, point_mm) else { continue };
+        let distance = near.dist(point_mm);
+        if distance <= band_mm && found.is_none_or(|(nearest, _)| distance <= nearest) {
+            found = Some((distance, cut.view));
+        }
+    }
+    found.map(|(_, view)| view)
+}
+
+/// What is under `point_mm` on the sheet: a section's cutting line ([`cut_at`]), picked as its
+/// section view, before the boxes [`hit`] looks in. The page and `drawing.scene.hit` pick through it.
+pub fn hit_sheet(objects: &[SheetObject], cuts: &[CutState], point_mm: Vec2, band_mm: f64) -> Option<Hit> {
+    cut_at(cuts, point_mm, band_mm)
+        .map(|view| Hit { object: view, kind: ObjectKind::View, on_edge: true })
+        .or_else(|| hit(objects, point_mm, band_mm))
 }
 
 /// The stroke of `items` nearest `point_mm`, within `band_mm`, and how far it is: of two as near, the
@@ -1022,6 +1108,7 @@ fn built_sheet(
     let sketches = std::mem::take(&mut assembly.sketches);
     let tags = std::mem::take(&mut assembly.tags);
     let annotation_failures = std::mem::take(&mut assembly.annotation_failures);
+    let cuts = std::mem::take(&mut assembly.cuts);
     let (scene, views, objects, dimensions, notes, balloons) = assembly.finish()?;
     // Drawn at once, so nothing is as it last was.
     let out_of_date = Vec::new();
@@ -1056,6 +1143,7 @@ fn built_sheet(
         tags,
         annotation_failures,
         out_of_date,
+        cuts,
         drawn: owned,
         sketches,
         fills,
@@ -1171,6 +1259,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
         tags: shown.tags,
         annotation_failures: shown.annotation_failures,
         out_of_date,
+        cuts: shown.cuts.to_vec(),
         drawn,
         sketches: shown.sketches,
         fills: shown.fills,
@@ -2740,6 +2829,8 @@ struct Assembly {
     tags: Vec<TagState>,
     sketches: Vec<SketchState>,
     fills: Vec<FillState>,
+    /// Each section's cutting line drawn, in the order drawn.
+    cuts: Vec<CutState>,
 }
 
 /// Why a group stayed out of a scene.
@@ -2963,43 +3054,30 @@ impl Assembly {
     /// the parent isn't on the sheet.
     fn add_cut_mark(&mut self, view: u64, cut: &SectionCut) {
         let Some((frame, centre)) = self.placed.get(&cut.parent).copied() else { return };
-        let map = frame.paper_map();
-        let points: Vec<Vec2> = cut.line.points().iter().map(|p| map.apply(*p)).collect();
-        let (Some(first), Some(last)) = (points.first(), points.last()) else { return };
+        // Drawn about the parent's centre, as the parent's own lines are, and moved there on joining.
+        let state = CutState { view, parent: cut.parent, line: cut.line.clone(), map: frame.paper_map(), centre: Vec2::ZERO };
+        // Nothing to point when the map folds the arrows' way onto a point.
+        let Some(way) = state.arrows_way() else { return };
         let width_mm = LineKind::Thin.width_mm(cut.line_group);
-        let mut items = cutting_line_strokes(&points, cut.line_group);
-        // The arrows' way on paper: the line's own arrows' way, carried through the parent's map,
-        // a unit vector by hand (the paper's own arithmetic, no kernel geometry). Nothing to point
-        // when the map folds the way onto a point.
-        let (_, arrows) = cut.line.first_way();
-        let Some(first_model) = cut.line.points().first() else { return };
-        let delta = map.apply(*first_model + arrows) - *first;
-        let size = (delta.x * delta.x + delta.y * delta.y).sqrt();
-        if !(size > 0.0) {
-            return;
-        }
-        let way = Vec2::new(delta.x / size, delta.y / size);
+        let mut items = cutting_line_strokes(&state.points_mm(), cut.line_group);
         // An arrow at each end that crosses the arrows' way (a half line's last end runs along it),
         // its base on the line's end and its tip the arrows' way: all point the same way, to the side
         // the section keeps and sees.
-        let ends: &[Vec2] = if cut.line.last_end_arrowed() { &[*first, *last] } else { &[*first] };
         let gap = crate::drawing_dimension_paper::ARROW_LEN_MM + CUT_GAP_MM;
-        for end in ends {
-            items.extend(
-                crate::drawing_dimension_paper::ARROW
-                    .place(*end + way * crate::drawing_dimension_paper::ARROW_LEN_MM, *end, width_mm)
-                    .map(|(items, _)| items)
-                    .unwrap_or_default(),
-            );
+        for (end, tip) in state.arrows_mm() {
+            items.extend(crate::drawing_dimension_paper::ARROW.place(tip, end, width_mm).map(|(items, _)| items).unwrap_or_default());
             // The letter past the arrow's tip, its middle a half its size further on, so its nearest
             // corner meets the gap, as the section's own label reads the letter about a dash.
             if let Some(letter) = &cut.letter {
-                let anchor = *end + way * gap;
+                let anchor = end + way * gap;
                 items.extend(moved(letter, anchor + Vec2::new(way.x * cut.half.x, way.y * cut.half.y)).items);
             }
         }
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
-        let _ = self.add(&group, &cut.fonts, centre, DrawnFor::View);
+        // Listed only once drawn: the page grips and picks the line where the sheet shows it.
+        if self.add(&group, &cut.fonts, centre, DrawnFor::View).is_ok() {
+            self.cuts.push(CutState { centre, ..state });
+        }
     }
 
     /// Adds the sheet's `tables`, each already where it stands on the sheet, in their own paint band
@@ -3230,6 +3308,7 @@ fn assemble<D: Borrow<Drawn>>(
         fills,
         annotation_failures: Vec::new(),
         gap_obstacles: Default::default(),
+        cuts: Vec::new(),
     };
     let views: Vec<(u64, Vec2, D)> = views.collect();
     // Only when the sheet's views would exceed `MAX_RECORDS` do we decimate over-sampled polyline
@@ -4417,7 +4496,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let (stale_dimensions, stale_notes, stale_balloons) = (of(ObjectKind::Dimension), of(ObjectKind::Note), of(ObjectKind::Balloon));
     let waiting_for_fonts = pending || handed_back || !cache.waiting_dimensions(&d, &on, &state, &lettering, revision).is_empty();
     let inputs = cache.inputs(&d, record, &on);
-    let (scene, views, objects, dimensions, notes_drawn, balloons, table_states, tags, sketches, fills, annotation_failures, generation) =
+    let (scene, views, objects, dimensions, notes_drawn, balloons, table_states, tags, sketches, fills, annotation_failures, cuts, generation) =
         match cache.last.take() {
             // Text set while a font was looked for can differ with the same cells and faces.
             Some(last)
@@ -4450,6 +4529,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                     answer.sketches,
                     answer.fills,
                     answer.annotation_failures,
+                    answer.cuts,
                     answer.generation,
                 )
             }
@@ -4483,6 +4563,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 let sketches = std::mem::take(&mut assembly.sketches);
                 let tags = std::mem::take(&mut assembly.tags);
                 let annotation_failures = std::mem::take(&mut assembly.annotation_failures);
+                let cuts = std::mem::take(&mut assembly.cuts);
                 let (scene, views, objects, dimensions, notes, balloons) = assembly.finish()?;
                 let generation = GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                 (
@@ -4497,6 +4578,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                     sketches,
                     fills,
                     annotation_failures,
+                    cuts.into(),
                     generation,
                 )
             }
@@ -4524,6 +4606,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         stale_fills,
         pictures,
         drawing_pictures,
+        cuts,
     };
     let cache = &mut s.drawing_scenes;
     // Views, dimensions and notes no longer in the drawing are forgotten: each holds a world state.

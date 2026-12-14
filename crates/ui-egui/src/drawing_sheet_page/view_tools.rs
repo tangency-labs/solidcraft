@@ -7,11 +7,12 @@ use serde_json::json;
 use solidcraft_engine::{
     Sel,
     doc::{drawing::Drawing, ids::encode},
-    drawing_scene::{self, BalloonState, SheetObject},
+    drawing_scene::{self, BalloonState, CutState, SheetObject},
     geom::{Aabb2, paper::ObjectKind},
 };
 use solidcraft_theme::Tokens;
 
+use super::grips::{self, Sheet};
 use super::{HOVER_BAND, OnScreen};
 use crate::{SolveApp, drawing_workspace};
 
@@ -20,6 +21,8 @@ pub(super) struct State {
     drag: Option<Drag>,
     /// A selected detail's region being reshaped on its parent.
     region: Option<super::detail_region::Drag>,
+    /// A grip of the record selected alone being dragged ([`grips`]).
+    grip: Option<grips::Live>,
     /// The box round a dimension's text on paper, as of a revision: looked up once while the
     /// pointer stays over that dimension with the Dimension tool in hand ([`over_text`]).
     text_box: Option<(u64, u64, Vec<Aabb2>)>,
@@ -90,12 +93,14 @@ fn origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[Sh
     Some((view_at(objects, pointer, at)?, pointer))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn owns_drag(
     app: &SolveApp,
     response: &egui::Response,
     at: OnScreen,
     drawing: &Drawing,
     objects: &[SheetObject],
+    cuts: &[CutState],
     stale: &[u64],
     balloons: &[BalloonState],
 ) -> bool {
@@ -114,6 +119,8 @@ pub(super) fn owns_drag(
         && !drawing_workspace::placing_parts_list(app)
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
             || (!tool && app.drawing_workspace.page.view_tools.region.is_some())
+            || (!tool && app.drawing_workspace.page.view_tools.grip.is_some())
+            || (!tool && grips::owns(app, response, at, Sheet { drawing, cuts, stale }))
             || (!tool && super::detail_region::owns(app, response, at, drawing, objects, stale))
             || dragging_dimension()
             || (response.dragged_by(PointerButton::Primary)
@@ -204,7 +211,8 @@ pub(super) fn over_text(app: &mut SolveApp, id: u64, point: Vec2, band: f64) -> 
 pub(super) fn clear(app: &mut SolveApp) -> bool {
     let tools = &mut app.drawing_workspace.page.view_tools;
     let region = tools.region.take().is_some();
-    tools.drag.take().is_some() || region
+    let grip = tools.grip.take().is_some();
+    tools.drag.take().is_some() || region || grip
 }
 
 /// The objects of drawing `drawing` selected now.
@@ -238,7 +246,8 @@ pub(super) fn box_select(
     canvas: Rect,
     free: bool,
 ) {
-    if !free || app.drawing_workspace.page.view_tools.drag.is_some() || app.drawing_workspace.page.view_tools.region.is_some() {
+    let tools = &app.drawing_workspace.page.view_tools;
+    if !free || tools.drag.is_some() || tools.region.is_some() || tools.grip.is_some() {
         app.viewport.boxsel = None;
         return;
     }
@@ -294,6 +303,8 @@ pub(super) struct Canvas<'a> {
     pub drawing: &'a Drawing,
     pub sheet: u64,
     pub objects: &'a [SheetObject],
+    /// Each section's cutting line as the sheet draws it ([`drawing_scene::SheetView::cuts`]).
+    pub cuts: &'a [CutState],
     /// The views drawn out of date ([`drawing_scene::SheetView::stale`]).
     pub stale: &'a [u64],
     pub balloons: &'a [BalloonState],
@@ -301,6 +312,10 @@ pub(super) struct Canvas<'a> {
 }
 
 impl Canvas<'_> {
+    fn sheet(&self) -> Sheet<'_> {
+        Sheet { drawing: self.drawing, cuts: self.cuts, stale: self.stale }
+    }
+
     /// Whether the press that starts this drag is on something placed on the sheet other than a
     /// detail's outline: a note, a dimension, a table, a view's label.
     fn placed_annotation(&self, app: &SolveApp) -> bool {
@@ -312,6 +327,7 @@ impl Canvas<'_> {
         if !self.interactive {
             app.drawing_workspace.page.view_tools.drag = None;
             app.drawing_workspace.page.view_tools.region = None;
+            app.drawing_workspace.page.view_tools.grip = None;
             return;
         }
         let mut state = std::mem::take(&mut app.drawing_workspace.page.view_tools);
@@ -324,6 +340,7 @@ impl Canvas<'_> {
         if navigating {
             state.drag = None;
             state.region = None;
+            state.grip = None;
             if dragging_dimension() {
                 crate::dim_view::drag_end();
             }
@@ -331,6 +348,14 @@ impl Canvas<'_> {
         if placing && !tool {
             state.drag = None;
             state.region = None;
+            state.grip = None;
+        } else if !navigating
+            && !tool
+            && self.response.drag_started_by(PointerButton::Primary)
+            && let Some(live) = grips::start(app, self.response, self.at, self.sheet())
+        {
+            // A grip of what is selected alone, or a section's cutting line, before what lies under it.
+            state.grip = Some(live);
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
@@ -400,9 +425,9 @@ impl Canvas<'_> {
             let only = sole_selected_balloon(app, self.drawing);
             let hit = hover
                 .and_then(|point| {
-                    balloon_tip_at(self.balloons, only, point, self.at)
-                        .map(|(id, _)| id)
-                        .or_else(|| drawing_scene::hit(self.objects, self.at.paper(point), HOVER_BAND / self.at.scale).map(|hit| hit.object))
+                    balloon_tip_at(self.balloons, only, point, self.at).map(|(id, _)| id).or_else(|| {
+                        drawing_scene::hit_sheet(self.objects, self.cuts, self.at.paper(point), HOVER_BAND / self.at.scale).map(|hit| hit.object)
+                    })
                 })
                 .filter(|object| self.drawing.has_object(*object));
             crate::viewport::select(app, hit.map(|object| pick(self.drawing.id, object)), add, toggle);
@@ -411,9 +436,13 @@ impl Canvas<'_> {
         if let Some(region) = state.region {
             state.region = super::detail_region::drag(app, ui, self.response, self.at, region);
         }
+        if let Some(live) = state.grip.take() {
+            state.grip = grips::follow(app, ui, self.response, self.at, live);
+        }
         if !tool {
             let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
             super::detail_region::paint(app, ui, self.painter, self.at, self.drawing, self.objects, self.stale, state.region, hover);
+            grips::paint(app, ui, self.painter, self.at, self.sheet(), state.grip.as_ref(), hover);
         }
         if dragging_dimension() {
             if let Some(pointer) = self.response.interact_pointer_pos()

@@ -1,12 +1,13 @@
 //! What the user does with each kind of thing on a sheet, in one table. For each kind of record
 //! ([`RecordKind`]): its editor and the Browser row it is listed under. For each kind of group the sheet
 //! draws ([`ObjectKind`]): whether a press on it drags it by itself, whether a double-click opens its
-//! editor, and whether it keeps a double-click from the title block's cell under it. Each answer is an
-//! exhaustive `match`, so a new kind does not compile until this table says what it does. The doc says
-//! which kinds a click selects ([`RecordKind::selectable`]) and the engine how each moves and is deleted
-//! (`drawing.object.move`, `selection.delete`). Grips per kind, and a cutting line that selects its
-//! section view, come next (#32740).
-use solidcraft_engine::doc::drawing::{Drawing, RecordKind, table::Kind as TableKind};
+//! editor, and whether it keeps a double-click from the title block's cell under it; and the grips a
+//! selected record shows ([`grips`]). Each answer is an exhaustive `match`, so a new kind does not
+//! compile until this table says what it does. The doc says which kinds a click selects
+//! ([`RecordKind::selectable`]) and the engine how each moves and is deleted (`drawing.object.move`,
+//! `selection.delete`).
+use solidcraft_engine::doc::drawing::{Drawing, RecordKind, table::Kind as TableKind, view::ViewKind};
+use solidcraft_engine::drawing_view::not_cut_yet_kind;
 use solidcraft_engine::geom::paper::ObjectKind;
 
 /// Where a record is edited: a page of the right panel, a tool card, or for a revision table the table
@@ -89,6 +90,41 @@ pub(crate) fn editor(drawing: &Drawing, object: u64) -> Option<Editor> {
         | RecordKind::CentreCircle
         | RecordKind::PlacedSymbol
         | RecordKind::SheetImage
+        | RecordKind::Sketch
+        | RecordKind::Fill => None,
+    }
+}
+
+/// What the grips of a record selected alone reshape on the sheet (the sheet page's `grips`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Grips {
+    /// A section view's cutting line on its parent: its ends, its corners, a slide on each leg, the
+    /// whole line and its arrows (#32740).
+    CuttingLine,
+}
+
+/// The grips record `object` of `drawing` shows when it is selected alone: none for a kind with none
+/// yet, and for an id no record a sheet shows has.
+pub(crate) fn grips(drawing: &Drawing, object: u64) -> Option<Grips> {
+    match drawing.record_kind(object)? {
+        RecordKind::View => match &drawing.view(object)?.kind {
+            // A line of a kind the drawing can't cut yet keeps still: no line it could be dragged to is taken.
+            ViewKind::Section { line, .. } if not_cut_yet_kind(line.kind()).is_none() => Some(Grips::CuttingLine),
+            // A detail's region keeps its own handles (`detail_region`) until it moves here (#32740).
+            _ => None,
+        },
+        RecordKind::Dimension
+        | RecordKind::Balloon
+        | RecordKind::Note
+        | RecordKind::CentreMark
+        | RecordKind::CentreLine
+        | RecordKind::CentreCircle
+        | RecordKind::PlacedSymbol
+        | RecordKind::SheetImage
+        | RecordKind::RevisionTag
+        | RecordKind::FeatureFrame
+        | RecordKind::DatumFeature
+        | RecordKind::Table
         | RecordKind::Sketch
         | RecordKind::Fill => None,
     }

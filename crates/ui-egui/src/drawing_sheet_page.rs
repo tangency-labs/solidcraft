@@ -28,7 +28,9 @@
 
 use cad_geom::det::DetMath;
 
+mod cut_line;
 mod detail_region;
+mod grips;
 mod view_tools;
 
 use std::cell::RefCell;
@@ -710,7 +712,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let before_navigation = OnScreen::of(&page.cam, canvas);
     // As in the model, a primary drag the navigation does not take is a box selection.
     let mut box_free = true;
-    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, &view.balloons) {
+    if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.cuts, &view.stale, &view.balloons) {
         with_sheet_camera(app, |app| {
             let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCaps { orbit: false, pick: false });
             box_free = input.primary_nav.is_none() && input.mode.is_none();
@@ -898,6 +900,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         drawing: &drawing,
         sheet,
         objects: &view.objects,
+        cuts: &view.cuts,
         stale: &view.stale,
         balloons: &view.balloons,
         free: free_area(app, canvas),
@@ -908,7 +911,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     let selected_balloon = view_tools::sole_selected_balloon(app, &drawing);
     let hovered_balloon_tip = hover_screen.filter(|_| !placing).and_then(|p| view_tools::balloon_tip_at(&view.balloons, selected_balloon, p, at));
-    let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit(&view.objects, p, HOVER_BAND / at.scale)).or(annotation);
+    let hit = hover.filter(|_| !placing).and_then(|p| drawing_scene::hit_sheet(&view.objects, &view.cuts, p, HOVER_BAND / at.scale)).or(annotation);
     let hovered_object = hovered_balloon_tip.map(|(id, _)| id).or_else(|| hit.map(|hit| hit.object));
     app.drawing_workspace.page.hover =
         hovered_object.filter(|object| drawing.has_object(*object)).map(|object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object });
@@ -927,9 +930,17 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             crate::context_menu::open(app, point, held);
         }
     }
+    // A double-click on an arrow of a section's cutting line flips the section (#32740); elsewhere on
+    // the line it opens the section's options, as a double-click on the section does.
+    let sheet_grips = grips::Sheet { drawing: &drawing, cuts: &view.cuts, stale: &view.stale };
+    let flipped = owns_tools
+        && response.double_clicked()
+        && !placing
+        && response.interact_pointer_pos().is_some_and(|screen| cut_line::flip_at(app, at, sheet_grips, screen));
     if owns_tools
         && response.double_clicked()
         && !placing
+        && !flipped
         && let Some(hit) = hit
     {
         let opens = crate::drawing_workspace::kinds::double_click_opens(hit.kind);

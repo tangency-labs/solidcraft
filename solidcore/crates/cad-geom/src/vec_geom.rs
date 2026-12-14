@@ -402,9 +402,40 @@ pub fn turned_quarters(p: Vec2, centre: Vec2, quarters: u8) -> Vec2 {
     }
 }
 
+/// `by` split into its part along the line from `a` to `b` and its part square to it: how far a
+/// point on the line slides along it, and how far the line itself moves sideways. The two add up
+/// to `by`. None for a line whose ends are not apart.
+#[must_use]
+pub fn split_along(by: Vec2, a: Vec2, b: Vec2) -> Option<(Vec2, Vec2)> {
+    let along = (b - a).normalized()?;
+    let slide = along * by.dot(along);
+    Some((slide, by - slide))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A move splits into its part along a line and its part square to it, which add up to the
+    /// move, whichever way the line runs; a line whose ends meet splits nothing.
+    #[test]
+    fn a_move_splits_along_and_across_a_line() {
+        let (a, b) = (Vec2::new(1.0, 1.0), Vec2::new(5.0, 1.0));
+        assert_eq!(
+            split_along(Vec2::new(3.0, -2.0), a, b),
+            Some((Vec2::new(3.0, 0.0), Vec2::new(0.0, -2.0)))
+        );
+        assert_eq!(
+            split_along(Vec2::new(3.0, -2.0), b, a),
+            Some((Vec2::new(3.0, 0.0), Vec2::new(0.0, -2.0))),
+            "either way along"
+        );
+        let (slide, side) =
+            split_along(Vec2::new(2.0, 0.0), Vec2::ZERO, Vec2::new(1.0, 1.0)).unwrap();
+        assert!((slide - Vec2::new(1.0, 1.0)).len() < 1e-12, "{slide:?}");
+        assert!((side - Vec2::new(1.0, -1.0)).len() < 1e-12, "{side:?}");
+        assert_eq!(split_along(Vec2::new(1.0, 0.0), a, a), None);
+    }
 
     /// A point turned about a centre by quarter turns lands exactly where each turn puts it, even
     /// where a turn by an angle would round (0.1 and 0.2 are not binary fractions); a whole turn
