@@ -6,10 +6,12 @@
 //! The list is egui's own popup, opened by the arrow, so its open state lives where egui keeps it:
 //! one popup open at a time (opening one list closes another), and a window's Escape check sees
 //! it open. While it is shown the list takes Escape, so Escape closes the list and not the window
-//! round it, as the kit's dropdowns do.
+//! round it, as the kit's dropdowns do. Up and Down move a highlight through the list, from the
+//! current value, and Enter picks it. The arrow's name, to screen readers and as its tooltip, is
+//! "<hover> presets" ("Presets" with no hover), from the host's catalog.
 //!
 //! Handles, for tests and scenarios: `<name>` (the whole box), `<name>:arrow`, and while open
-//! `<name>:list` and `<name>:preset:<i>`.
+//! `<name>:list`, `<name>:preset:<i>` and the row Up and Down have reached, `<name>:highlight`.
 
 use crate::BackingTooltipExt as _;
 use egui::{Ui, vec2};
@@ -97,6 +99,45 @@ impl<'a> ValueCombo<'a> {
         let arrow_rect = egui::Rect::from_min_max(egui::pos2(rect.right() - ARROW_WIDTH, rect.top()), rect.max);
         let id = ui.make_persistent_id(egui::IdSalt::new(self.name));
 
+        // The arrow first: while its list is open, the keys the list takes are taken before the
+        // number could read them (an arrow key would otherwise also step the number).
+        let enabled = ui.is_enabled();
+        let named = if self.hover.is_empty() {
+            solidcraft_ui_text::tr_by_id("value_combo.presets_plain").to_owned()
+        } else {
+            solidcraft_ui_text::format("value_combo.presets", &[("name", self.hover)])
+        };
+        let arrow = ui.interact(arrow_rect, id.with("arrow"), egui::Sense::click());
+        arrow.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, &named));
+        let arrow = arrow.backing_on_hover_text(named.as_str());
+        let popup_id = egui::Popup::default_response_id(&arrow);
+        let was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+        let cursor_id = popup_id.with("cursor");
+        let (presets, prefix, suffix, name) = (self.presets, self.prefix, self.suffix, self.name);
+        let current = *value;
+        // Up and Down move the list's highlight, from the current value; Enter picks it.
+        let (mut cursor, mut moved, mut chosen) = (None, false, None);
+        if was_open && let Some(last) = presets.len().checked_sub(1) {
+            let (up, down, enter) = ui.input_mut(|input| {
+                let mut take = |key| input.consume_key(egui::Modifiers::NONE, key);
+                (take(egui::Key::ArrowUp), take(egui::Key::ArrowDown), take(egui::Key::Enter))
+            });
+            cursor = ui.data(|d| d.get_temp::<usize>(cursor_id)).or_else(|| presets.iter().position(|p| (current - p).abs() < 1e-9));
+            if down {
+                cursor = Some(cursor.map_or(0, |at| (at + 1).min(last)));
+            }
+            if up {
+                cursor = Some(cursor.map_or(last, |at| at.saturating_sub(1)));
+            }
+            moved = up || down;
+            if enter {
+                chosen = cursor.and_then(|at| presets.get(at).copied());
+            }
+        }
+        if chosen.is_some() {
+            egui::Popup::close_id(ui.ctx(), popup_id);
+        }
+
         // The number in a child of the box's own rect: a child leaves the row's cursor where the
         // whole box ends, so the next widget never covers the arrow.
         let mut inside =
@@ -113,13 +154,8 @@ impl<'a> ValueCombo<'a> {
             field = field.backing_on_hover_text(self.hover);
         }
 
-        let arrow = ui.interact(arrow_rect, id.with("arrow"), egui::Sense::click());
-        let popup_id = egui::Popup::default_response_id(&arrow);
-        let was_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
         let frame = crate::Menu::frame();
         let inner_width = (rect.width() - frame.total_margin().sum().x).max(0.0);
-        let (presets, prefix, suffix, name) = (self.presets, self.prefix, self.suffix, self.name);
-        let current = *value;
         // egui keeps the popup open from frame to frame while it is shown this way, and drops it
         // otherwise: the open state is egui's, never a flag of ours that could go stale.
         let shown = egui::Popup::from_toggle_button_response(&arrow)
@@ -139,8 +175,15 @@ impl<'a> ValueCombo<'a> {
                     for (at, preset) in presets.iter().enumerate() {
                         let on = (current - preset).abs() < 1e-9;
                         let label = format!("{prefix}{preset:.decimals$}{suffix}");
-                        let row = ui.add(egui::Button::selectable(on, label).min_size(vec2(ui.available_width(), ROW_HEIGHT)));
+                        let mut row = ui.add(egui::Button::selectable(on, label).min_size(vec2(ui.available_width(), ROW_HEIGHT)));
                         registry::publish_target(&format!("{name}:preset:{at}"), row.rect);
+                        if cursor == Some(at) {
+                            registry::publish_target(&format!("{name}:highlight"), row.rect);
+                            row = row.highlight();
+                            if moved {
+                                row.scroll_to_me(None);
+                            }
+                        }
                         if on && !was_open {
                             row.scroll_to_me(Some(egui::Align::Center));
                         }
@@ -158,7 +201,13 @@ impl<'a> ValueCombo<'a> {
             // keeps it from also closing the window round the box.
             ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         }
-        if let Some(picked) = shown.and_then(|shown| shown.inner) {
+        // The highlight lasts while the list is open; a list opened again starts from the value.
+        if let Some(at) = cursor.filter(|_| open) {
+            ui.data_mut(|d| d.insert_temp(cursor_id, at));
+        } else {
+            ui.data_mut(|d| d.remove::<usize>(cursor_id));
+        }
+        if let Some(picked) = shown.and_then(|shown| shown.inner).or(chosen) {
             *value = picked;
             field.mark_changed();
         }
