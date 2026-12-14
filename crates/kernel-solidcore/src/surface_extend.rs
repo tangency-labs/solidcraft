@@ -315,11 +315,11 @@ const STRAIGHT_SAMPLES: usize = 16;
 /// Whether each picked edge's face is straight square to the edge, as far as `reach`: at every
 /// one of [`STRAIGHT_SAMPLES`] + 1 stations along the edge, the normal curvature `κ` of the face's
 /// surface along the direction square to the edge in its tangent plane (its exact derivatives,
-/// [`solidcore_ops::eval_surface::normal_section`]) bends a straight run of `reach` by
+/// [`solidcore_ops::eval_surface::ExactSurface::curvature_square_to`]) bends a straight run of `reach` by
 /// `κ reach² / 2`, at most `tol`. Sampled, as the law strip's far edge is ([`far_tolerance`]); a
 /// station that cannot be read is taken as bending.
 fn straight_across(r: &brep::Brep, picked: &[(usize, usize)], reach: f64, tol: f64) -> Result<bool> {
-    use solidcore_ops::eval_surface::{ExactSurface, normal_section};
+    use solidcore_ops::eval_surface::ExactSurface;
     for &(e, f) in picked {
         let edge = record_edge(r, e)?;
         let face = r.faces.get(f).ok_or_else(|| failed("topology", format!("no face {f}")))?;
@@ -327,16 +327,10 @@ fn straight_across(r: &brep::Brep, picked: &[(usize, usize)], reach: f64, tol: f
         let Ok(surface) = ExactSurface::new(face.parameters()) else { return Ok(false) };
         for i in 0..=STRAIGHT_SAMPLES {
             let fraction = i as f64 / STRAIGHT_SAMPLES as f64;
-            let bend = (|| {
-                let (p, along) = curve.at(edge.interval, fraction)?;
-                let [u, v] = surface.project(p, None, tol.max(1e-9) * 1e3)?;
-                let (_, su, sv) = surface.derivs(u, v)?;
-                let n = su.cross(sv).normalized()?;
-                let t = (along - n * along.dot(n)).normalized()?;
-                let square = n.cross(t).normalized()?;
-                let jet = normal_section(&surface.partials(u, v)?, n, square)?;
-                Some(jet.curvature.abs() * reach * reach / 2.0)
-            })();
+            let bend = curve
+                .at(edge.interval, fraction)
+                .and_then(|(p, along)| surface.curvature_square_to(p, along, tol.max(1e-9) * 1e3))
+                .map(|k| k * reach * reach / 2.0);
             if !bend.is_some_and(|b| b <= tol) {
                 return Ok(false);
             }
