@@ -5639,10 +5639,25 @@ impl Body {
 
     /// How the body's lumps meet (positions as in [`Body::lumps`]): each pair that shares a face,
     /// an edge or a vertex, with the most it shares, read from the record. Pairs not listed are
-    /// apart. Empty for a mesh body or a body in one piece.
+    /// apart. Empty for a mesh body or a body in one piece (told by its topology, no record
+    /// read). A body another kernel holds asks its kernel first
+    /// ([`solidcraft_kernel_api::HeldBody::region_contacts`]): an answer naming a pair that is
+    /// not two lumps, lower first, is logged and the record answers, as when the kernel gives
+    /// none; its refusal or panic is returned.
     pub fn region_contacts(&self) -> Result<Vec<brep::part::RegionContact>> {
         if self.is_mesh() {
             return Ok(Vec::new());
+        }
+        let lumps = self.material_region_count();
+        if lumps < 2 {
+            return Ok(Vec::new());
+        }
+        if let Some(held) = self.held_body() {
+            match crate::guard("region contacts", || held.region_contacts().transpose().map_err(KernelError::from))? {
+                Some(given) if given.iter().all(|c| c.regions[0] < c.regions[1] && c.regions[1] < lumps) => return Ok(given),
+                Some(_) => log::warn!("the body {} holds names a pair of lumps it does not have; its record answers", held.backend()),
+                None => {}
+            }
         }
         // Cutting a body into its lumps is solidcore's operation, on its own form of the body.
         self.kernel_record().region_contacts().map_err(|e| KernelError::Invalid(format!("region contacts: {e}")))
