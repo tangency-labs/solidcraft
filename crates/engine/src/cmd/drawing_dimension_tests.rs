@@ -94,6 +94,25 @@ fn asme_metric_dimensions_omit_trailing_zeros() {
     assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == "50"), "{group}");
 }
 
+#[test]
+fn setting_a_drafting_profile_reformats_existing_dimensions_and_undo_restores_them() {
+    let (mut s, view) = front_view();
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    let dimension = add(&mut s, view, json!({"overall": {"body": "Box", "direction": "horizontal"}}));
+    reads(&dimension, 80.0, "80.00");
+    let id = ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
+    let scene_shows = |s: &mut Session, text: &str| {
+        let scene = run(s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+        let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == id).unwrap();
+        assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == text), "{group}");
+    };
+    scene_shows(&mut s, "80.00");
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    scene_shows(&mut s, "80");
+    run(&mut s, "edit.undo", json!({}));
+    scene_shows(&mut s, "80.00");
+}
+
 /// The index of the box's edge from `a` to `b`, as `{body, index}` names it.
 fn edge_index(s: &Session, a: [f64; 3], b: [f64; 3]) -> usize {
     let (a, b) = (Vec3::from(a), Vec3::from(b));
