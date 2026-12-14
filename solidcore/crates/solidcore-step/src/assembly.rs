@@ -712,7 +712,10 @@ impl<'t> Assembly<'t> {
             self.points_unfolded += moved;
             surface = unfolded;
         }
+        // A face that has the sphere's own seam, beside a hole's rim or a point it touches something
+        // at, keeps the axis that seam is a meridian of (#31933).
         if bounds.len() == 2
+            && !bounds.iter().any(|b| matches!(b, Bound::Edges(es) if seam_only(es)))
             && let BSurface::Sphere { frame, .. } = &mut surface
         {
             let edges: Vec<&EdgeB> = bounds
