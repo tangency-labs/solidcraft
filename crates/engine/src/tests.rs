@@ -1484,6 +1484,7 @@ fn peg_front_round(from: f64) -> f64 {
     simpson(|y| spandrel(y) * (wall(y) - from), 0.0, 2.0, 20_000)
 }
 
+#[cfg(feature = "solidcore")]
 /// The peg's front top edge rounded r2: SMLib's result holds the upper half of the cylinder's
 /// wall as a rational spline whose parameter range runs more than a turn round, past the face's
 /// trims (half a turn). Taken as a cylinder over the spline's range (past 360°) SMLib refused it
@@ -1821,7 +1822,7 @@ fn revolved_edge_almost_square_to_the_axis_reads_back() {
 /// The flat reader refused that face ("a NURBS form that is not its analytic surface"), so the
 /// body did not read back and Split Body failed with it; it now reads it back as the arrays' own
 /// torus where the kernel proves it on the form, or as the form itself
-/// (`Torus::from_label_unless_found_stands`). The profile is a cylinder of radius 20 up to the arc
+/// (`AnalyticSupport::build_unless_found_stands`). The profile is a cylinder of radius 20 up to the arc
 /// and a cone to the apex at 40: its volume is theirs less the arc's segment swept round the
 /// axis (Pappus, 7.5e-8 mm3). Split 10 along the axis, the lower half is the cylinder of height
 /// 10. The 1e-6 relative bound is that of `revolved_edge_almost_square_to_the_axis_reads_back`.
@@ -5030,6 +5031,7 @@ fn an_envelope_refuses_a_negative_margin() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// A body stretched by a non-uniform `solid.scale` keeps its flat faces flat, so a boolean whose
 /// tool crosses a stretched side wall comes out right (#14409). The faces used to become free-form
 /// surfaces, and then a cylinder standing on the x side wall made the join and the cut fail SMLib's
@@ -5471,6 +5473,7 @@ fn rolling_back_and_forward_leaves_no_projection_warnings() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// Export STEP, validate the file, read it back: no warnings, same volume, area and faces.
 fn step_round_trip(s: &mut Session, tag: &str) -> solidcraft_kernel::StepImport {
     let p = std::env::temp_dir().join(format!("solidcraft-steprt-{tag}-{}.step", std::process::id()));
@@ -5485,6 +5488,7 @@ fn step_round_trip(s: &mut Session, tag: &str) -> solidcraft_kernel::StepImport 
     imp
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn sample_plate_step_round_trip() {
     let mut s = Session::default();
@@ -5560,6 +5564,7 @@ fn bent_strip_with_micrometre_cuts_passes_the_check_after_a_step_round_trip() {
     assert_eq!(back.face_count(), source.face_count());
 }
 
+#[cfg(feature = "solidcore")]
 /// Bodies export in the colour they are shown in: a material's look, an appearance over it,
 /// none for the default; and colours read from a STEP file survive the next export.
 #[test]
@@ -5635,6 +5640,7 @@ fn obj_export_keeps_a_dot_of_the_name_in_the_material_library_name() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "solidcore")]
 /// Face appearances and see-through bodies export: STEP styles on the faces with a
 /// transparency, read back as face colours.
 #[test]
@@ -6421,6 +6427,7 @@ fn two_distance_fillet_reopens_and_rebuilds() {
     assert!((volume(&mut reopened) - expected(3.0)).abs() < 1e-3);
 }
 
+#[cfg(feature = "solidcore")]
 /// Components export as a STEP assembly: products, occurrences, placements.
 #[test]
 fn components_export_as_step_assembly() {
@@ -6448,6 +6455,7 @@ fn components_export_as_step_assembly() {
     assert!(((xs[0] - xs[1]).abs() - 20.0).abs() < 1e-6, "{xs:?}");
 }
 
+#[cfg(feature = "solidcore")]
 /// A design file whose occurrence turns by a rotation written to five decimals (0.86603 for
 /// cos 30°) opens, as the document takes a rotation within its tolerance, and so its STEP
 /// assembly is written too, each part where the design shows it.
@@ -8985,7 +8993,8 @@ fn revolve_to_a_sketch_point_turns_to_it() {
 
 /// Revolve To Object on a construction point turns to the point, as a picked point does (#8527):
 /// a point at 90° from +X towards +Y, a quarter turn one way or three quarters the other. A plane
-/// that does not hold the axis gives no end: XY, square to it, and one beside it.
+/// that does not hold the axis ends the solid where the turn meets it, but the ring never meets
+/// these: XY, square to the axis under the ring, and one beside it at x = 20.
 #[test]
 fn revolve_to_a_construction_point_and_a_plane_off_its_axis_is_refused() {
     let (mut s, towards_y) = revolve_reference_ring();
@@ -8998,7 +9007,7 @@ fn revolve_to_a_construction_point_and_a_plane_off_its_axis_is_refused() {
     for plane in ["XY", "Beside"] {
         let e =
             s.execute("solid.revolve", &json!({"sketch": "S", "axis": "Z", "to": {"plane": plane}})).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(e.contains("does not hold the axis"), "{plane}: {e}");
+        assert!(e.contains("the plane is out of reach for the revolved profile"), "{plane}: {e}");
     }
 }
 
@@ -9038,6 +9047,20 @@ fn a_revolve_edit_that_sends_the_stored_to_point_keeps_the_plane() {
         let want = ring_turned(turn_to_wall(towards_y, if other { 60.0 } else { 30.0 }));
         assert!(rel(volume(&mut s), want) < 1e-6, "{other}: {} {want}", volume(&mut s));
     }
+}
+
+/// A revolve's To plane that was deleted since is not brought back by a redefine that sends the
+/// stored point: the point stays what the revolve turns to, and the redefine succeeds.
+#[test]
+fn a_revolve_redefined_with_its_stored_point_after_its_plane_was_deleted_keeps_the_point() {
+    let (mut s, _) = revolve_reference_ring();
+    let id = run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"plane": "Wall"}}))["feature"].as_u64().unwrap();
+    let solidcraft_doc::FeatureKind::Revolve { to: Some(at), .. } = s.doc.feature(id).unwrap().kind.clone() else { panic!("a revolve to a plane") };
+    run(&mut s, "timeline.delete", json!({"feature": "Wall"}));
+    let params = json!({"sketch": "S", "axis": "Z", "to": [at.0.x, at.0.y, at.0.z]});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.revolve", "params": params}));
+    let solidcraft_doc::FeatureKind::Revolve { to, to_ref, .. } = &s.doc.feature(id).unwrap().kind else { panic!("a revolve") };
+    assert!(to_ref.is_none() && to.is_some_and(|p| p.0.dist(at.0) < 1e-9), "{to:?} {to_ref:?}");
 }
 
 /// The Revolve dialog sends the point stored with a To plane back on a redefine (#8527). That
@@ -10865,11 +10888,13 @@ fn the_unsaved_changes_answer_follows_every_change() {
     check(&s, false, "shown again");
 }
 
+#[cfg(feature = "solidcore")]
 /// The bodies of `state` that keep a kernel form now.
 fn warm_bodies(state: &solidcraft_doc::ModelState) -> Vec<&str> {
     state.bodies.iter().filter(|b| b.body.holds_kernel_form()).map(|b| b.name.as_str()).collect()
 }
 
+#[cfg(feature = "solidcore")]
 /// Every body of `state` is given its SMLib form, as an operation on it would.
 fn warm(state: &solidcraft_doc::ModelState) {
     for b in &state.bodies {
@@ -10892,6 +10917,7 @@ fn build_block_beside_a_cube(s: &mut Session) {
     run(s, "solid.box", json!({"length": 5, "width": 5, "height": 20, "corner": [2, 2, 0], "operation": "cut", "targets": ["Block"]}));
 }
 
+#[cfg(feature = "solidcore")]
 /// #19629: the evaluation cache keeps the states of the values tried before and counts their
 /// bodies by their records, so those bodies keep no kernel form (several times the record): a
 /// body lets go of it when it leaves the model, and the record gives it again when the value
@@ -10932,6 +10958,7 @@ fn a_command_that_changes_nothing_runs_no_pass_over_the_bodies() {
     assert!(passes(&s) > at_rest, "an edit is followed by one");
 }
 
+#[cfg(feature = "solidcore")]
 /// #19629: a model put back from an earlier copy of the session (as leaving an editor does) lets
 /// go of the bodies it replaces, although that copy held the same states when it was taken.
 #[test]
@@ -10949,6 +10976,7 @@ fn a_model_put_back_from_an_earlier_copy_lets_go_of_the_bodies_it_replaces() {
     assert_eq!(warm_bodies(&changed), ["Other"]);
 }
 
+#[cfg(feature = "solidcore")]
 /// #19629: the cache keeps a body in what its feature changed after the state it was in is gone
 /// (here at once: the cache keeps one state). The body lets go of its forms all the same.
 #[test]
@@ -10975,6 +11003,7 @@ fn a_body_the_cache_keeps_after_its_state_is_gone_lets_go_of_its_forms() {
     assert!(rel(volume(&mut s), 14_875.0) < 1e-9);
 }
 
+#[cfg(feature = "solidcore")]
 /// #19629: a model whose states no evaluation here made (a saved model opened as it was saved)
 /// lets go of the bodies its first edit replaces.
 #[test]
@@ -10994,6 +11023,7 @@ fn the_first_edit_of_a_model_not_evaluated_here_lets_go_of_the_bodies_it_replace
     assert_eq!(warm_bodies(&first), ["Other"]);
 }
 
+#[cfg(feature = "solidcore")]
 /// #19629: a copy still using a body after the session let its forms go makes them again; they
 /// are let go again at the end of the session's next command, one that only reads included.
 #[test]
@@ -11011,6 +11041,7 @@ fn a_body_a_copy_used_after_it_left_the_session_lets_go_again() {
     assert_eq!(warm_bodies(&first), ["Other"]);
 }
 
+#[cfg(feature = "solidcore")]
 /// #19629: a copy of the session (a preview, a trial) shares the session's bodies, so it lets
 /// go of none; the bodies only the copy evaluated let go at the end of the session's next
 /// command, one that only reads included.
@@ -11031,6 +11062,7 @@ fn bodies_only_a_copy_evaluated_let_go_after_the_sessions_next_command() {
     assert_eq!(warm_bodies(&first), ["Other", "Block"], "the session's model is as it was");
 }
 
+#[cfg(feature = "solidcore")]
 /// #19629: an edit computed on a copy and adopted in its place (as a dialog's OK does) lets go
 /// of the bodies it replaced, as an edit evaluated in place does, also when another command ran
 /// here between the computing and the adopting. Block at 50: 14 750 mm³.
@@ -11049,6 +11081,7 @@ fn an_edit_adopted_from_a_copy_lets_go_of_the_bodies_it_replaced() {
     assert!(rel(volume(&mut s), 14_875.0) < 1e-9);
 }
 
+#[cfg(feature = "solidcore")]
 /// #19629: a feature behind the history marker keeps its result, and with it its body's forms;
 /// when that result is dropped (the feature built again for another value), they go.
 #[test]
@@ -12726,57 +12759,71 @@ fn draft_on_a_cylinder_side_makes_a_frustum() {
 
 /// #19686: a 2400 x 1600 x 1000 block with a Ø190 blind hole from the top, 500 deep, its four
 /// sides drafted 3° about the base. 3° leans the +X side in by 1000 tan 3° = 52.4 at the top, so a
-/// hole whose wall is nearer the side than that is cut through by the drafted side, which no
-/// draft does: it is refused naming the hole's wall, for the issue's 0.00002 wall as for a 10 one,
-/// and the design is left as it was. A 60 wall stays clear of the drafted side and builds: the
-/// drafted block less the whole hole.
+/// hole whose wall is nearer the side than that is cut through by the drafted side. The draft is
+/// made as if before the hole (#32349): for a 10 wall the drafted side opens the hole near the top,
+/// the same body as drafting the block first and cutting the hole after. The issue's 0.00002 wall
+/// is still refused naming the hole's wall, as the hole cannot be cut again a wall that thin from
+/// the side (the cut's boolean fails in its merge, #32349), and the design is left as it was. A 60
+/// wall stays clear of the drafted side and builds: the drafted block less the whole hole.
 #[test]
-fn a_draft_that_would_cut_through_a_hole_near_the_side_is_refused_naming_it() {
-    let block = |hole: Option<f64>| {
+fn a_draft_that_cuts_into_a_hole_near_the_side_opens_it_or_is_refused_naming_it() {
+    let hole = |s: &mut Session, x: f64| {
+        run(s, "solid.cylinder", json!({"radius": 95, "height": 500, "base": [x, 0, 500], "axis": "Z", "operation": "cut", "targets": ["Part"]}));
+    };
+    let block = |at: Option<f64>| {
         let mut s = Session::default();
         run(
             &mut s,
             "solid.box",
             json!({"length": 2400, "width": 1600, "height": 1000, "corner": [-1200, -800, 0], "operation": "new", "body_name": "Part"}),
         );
-        if let Some(x) = hole {
-            run(
-                &mut s,
-                "solid.cylinder",
-                json!({"radius": 95, "height": 500, "base": [x, 0, 500], "axis": "Z", "operation": "cut", "targets": ["Part"]}),
-            );
+        if let Some(x) = at {
+            hole(&mut s, x);
         }
         s
     };
     let draft = json!({"faces": [[1200, 0, 500], [-1200, 0, 500], [0, 800, 500], [0, -800, 500]], "angle": "3 deg", "neutral": "XY"});
-    for wall in [0.00002, 10.0] {
-        let mut s = block(Some(1200.0 - 95.0 - wall));
-        let features = s.doc.features.len();
-        let error = s.execute("solid.draft", &draft).unwrap_err().to_string();
-        // The whole sentence, the point and depth between its words, with no run of spaces.
-        let words = [
-            "draft: the drafted face would cut through the face at (",
-            concat!(
-                " mm past it without meeting it (a hole's or pocket's wall near the side); ",
-                "a draft only extends or trims the faces around the drafted face: use a smaller draft angle, ",
-                "or move that face farther from the drafted one"
-            ),
-        ];
-        let (Some(start), Some(end)) = (error.find(words[0]), error.find(words[1])) else { panic!("wall {wall}: {error}") };
-        let between = &error[start + words[0].len()..end];
-        assert!(between.contains("), which reaches at least ") && !error.contains("  "), "wall {wall}: {error}");
-        assert_eq!(s.doc.features.len(), features, "wall {wall}: the draft is not added");
-    }
+    let one_valid_body = |s: &Session| {
+        let state = s.world_state().unwrap();
+        assert_eq!(state.bodies.len(), 1);
+        assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+    };
+
+    let mut s = block(Some(1200.0 - 95.0 - 0.00002));
+    let features = s.doc.features.len();
+    let error = s.execute("solid.draft", &draft).unwrap_err().to_string();
+    // The whole sentence, the point and depth between its words, with no run of spaces.
+    let words = [
+        "draft: the drafted face would cut through the face at (",
+        concat!(
+            " mm past it without meeting it (a hole's or pocket's wall near the side); ",
+            "a draft only extends or trims the faces around the drafted face: use a smaller draft angle, ",
+            "or move that face farther from the drafted one"
+        ),
+    ];
+    let (Some(start), Some(end)) = (error.find(words[0]), error.find(words[1])) else { panic!("{error}") };
+    let between = &error[start + words[0].len()..end];
+    assert!(between.contains("), which reaches at least ") && !error.contains("  "), "{error}");
+    assert_eq!(s.doc.features.len(), features, "the draft is not added");
+
+    let x = 1200.0 - 95.0 - 10.0;
+    let mut s = block(Some(x));
+    run(&mut s, "solid.draft", draft.clone());
+    one_valid_body(&s);
+    let mut after = block(None);
+    run(&mut after, "solid.draft", draft.clone());
+    hole(&mut after, x);
+    // Below the drafted block's volume less the whole hole: part of the hole is outside it.
     let mut plain = block(None);
     run(&mut plain, "solid.draft", draft.clone());
+    let whole = volume(&mut plain) - PI * 95.0 * 95.0 * 500.0;
+    let (cut, expect) = (volume(&mut s), volume(&mut after));
+    assert!(rel(cut, expect) < 1e-9 && cut > whole + 1e5, "{cut} vs {expect} (whole hole {whole})");
+
     let mut s = block(Some(1200.0 - 95.0 - 60.0));
     run(&mut s, "solid.draft", draft);
-    let state = s.world_state().unwrap();
-    assert_eq!(state.bodies.len(), 1);
-    assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
-    drop(state);
-    let expect = volume(&mut plain) - PI * 95.0 * 95.0 * 500.0;
-    assert!(rel(volume(&mut s), expect) < 1e-9, "{} vs {expect}", volume(&mut s));
+    one_valid_body(&s);
+    assert!(rel(volume(&mut s), whole) < 1e-9, "{} vs {whole}", volume(&mut s));
 }
 
 /// The copies added after a rename keep their numbers through undo/redo, save/reopen and a
@@ -14123,6 +14170,39 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
 }
 
+/// Refs #7946: closing a rounded gasket path must keep every segment of the pipe.
+#[test]
+fn pipe_closes_a_rounded_gasket_path() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [2, 2], "p1": [48, 48], "radius": 3}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": 1, "path": ["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "diameter": 1}));
+    // Four 40 mm straights and four quarter circles of radius 3,
+    // swept with a circular cross section of radius 0.5.
+    let expected = (160.0 + 6.0 * PI) * PI / 4.0;
+    assert!(rel(volume(&mut s), expected) < 1e-6);
+    assert_eq!(s.model.state().bodies.len(), 1);
+}
+
+/// Refs #7945: the joined extrusion follows its supporting face after a parameter edit.
+#[test]
+fn joined_extrusion_follows_parameter_driven_top_face() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "50", "unit": "mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [50, 50]}));
+    run(&mut s, "solid.extrude", json!({"distance": "w"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [25, 25, 50]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "join"}));
+    for height in [100, 20] {
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": height.to_string()}));
+        // A 50 x 50 base and a 10 x 10 x 10 boss, still joined at its top.
+        assert!(rel(volume(&mut s), 2500.0 * f64::from(height) + 1000.0) < 1e-6);
+        assert_eq!(s.model.state().bodies.len(), 1);
+    }
+}
+
 pub(crate) fn sheet_of(s: &Session) -> String {
     solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id)
 }
@@ -14201,4 +14281,25 @@ pub(crate) fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str
     }
     assert!(runs.is_empty(), "unexpected words on table {table}");
     assert!(!built.scene.fonts.is_empty());
+}
+
+/// Refs #10965: equal-radius cylinders meet a half torus at its cut ends.
+#[test]
+fn tangent_cylinder_legs_join_a_half_torus() {
+    let mut s = Session::default();
+    run(&mut s, "solid.torus", json!({"major":35.5,"minor":5}));
+    run(&mut s, "solid.box", json!({"length":100,"width":50,"height":20,"corner":[-50,-50,-10],"operation":"cut"}));
+    for x in [35.5, -35.5] {
+        run(&mut s, "solid.cylinder", json!({"diameter":10,"height":30,"base":[x,0,0],"axis":[0,-1,0],"operation":"join"}));
+        let joined = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(joined["body_count"], 1, "leg at x={x} must join the torus");
+        assert_eq!(joined["bodies"][0]["closed"], true, "leg at x={x} must leave a closed body");
+    }
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(measured["bodies"][0]["closed"], true);
+    // Half of 2 pi² R r² plus two disjoint legs of pi r² h.
+    let want = PI * PI * 35.5 * 25.0 + 2.0 * PI * 25.0 * 30.0;
+    let got = measured["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((got - want).abs() < 1e-4, "{got} vs {want}");
 }

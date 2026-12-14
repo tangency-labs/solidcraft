@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_io::{AirfoilFormat, DxfEntity, DxfLayer, Geom2, MAX_AIRFOIL_BYTES, MAX_DRAWING_BYTES, SvgShape};
-use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, GroupScale, LinkKind, LinkSource, Sketch};
+use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, GroupScale, LinkKind, LinkSource, Profile, Sketch};
 
 use super::CommandSpec;
 use super::sketch::{Left, edit_solved, ids_of};
@@ -999,6 +999,39 @@ fn sorted_curve_ids<'a>(ids: &'a [String]) -> Vec<&'a str> {
     v
 }
 
+/// Which profiles the joined DXF and the SVG draw, and whether each sits inside a hole. A profile
+/// that fills another's hole is that hole's inside, and the hole already draws its edge; one that
+/// fills a hole within that is a part again, with holes of its own. So every other level is drawn,
+/// which writes each edge of nested outlines once and leaves none out.
+fn drawn_profiles(profiles: &[Profile]) -> Vec<(&Profile, bool)> {
+    // Every hole by its curves, with its area and the profile it is cut in. The curves alone do
+    // not tell: two crossing circles in a rectangle name the hole round both, the lens and each
+    // crescent alike.
+    let mut holes: HashMap<Vec<&str>, Vec<(f64, usize)>> = HashMap::new();
+    for (i, prof) in profiles.iter().enumerate() {
+        for (ids, hole) in prof.hole_curves.iter().zip(&prof.region.holes) {
+            holes.entry(sorted_curve_ids(ids)).or_default().push((hole.signed_area().abs(), i));
+        }
+    }
+    let parents: Vec<Option<usize>> = profiles
+        .iter()
+        .map(|p| {
+            let area = p.region.outer.signed_area().abs();
+            holes.get(&sorted_curve_ids(&p.outer_curves))?.iter().find(|(a, _)| (a - area).abs() <= 1e-6 * area.max(1.0)).map(|(_, i)| *i)
+        })
+        .collect();
+    let parent = |i: usize| parents.get(i).copied().flatten();
+    let mut drawn = Vec::new();
+    for (i, prof) in profiles.iter().enumerate() {
+        // Bounded by the number of profiles, so that no parent chain can loop.
+        let depth = std::iter::successors(parent(i), |p| parent(*p)).take(profiles.len()).count();
+        if depth % 2 == 0 {
+            drawn.push((prof, depth > 0));
+        }
+    }
+    drawn
+}
+
 fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.export_dxf";
     let id = sketch_store::target(s, p, cmd)?;
@@ -1181,9 +1214,6 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         }
     } else {
         // join: true -> emit closed loops as LWPOLYLINE with bulges for arcs
-        let hole_keys: std::collections::HashSet<Vec<&str>> =
-            ss.profiles.iter().flat_map(|p| p.hole_curves.iter().map(|h| sorted_curve_ids(h))).collect();
-
         let mut outline_ids = std::collections::HashSet::new();
         let mut cut_ids = std::collections::HashSet::new();
         for prof in &ss.profiles {
@@ -1198,11 +1228,13 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let base_layer = custom_layer.unwrap_or("0");
         let mut entities = Vec::new();
-        for prof in &ss.profiles {
-            if hole_keys.contains(&sorted_curve_ids(&prof.outer_curves)) {
-                continue;
-            }
-            let outer_layer = if roles_layers { "OUTLINE" } else { base_layer };
+        for (prof, in_hole) in drawn_profiles(&ss.profiles) {
+            // A part standing in a hole is cut out, as the same curve is without `join`.
+            let outer_layer = match (roles_layers, in_hole) {
+                (false, _) => base_layer,
+                (true, false) => "OUTLINE",
+                (true, true) => "CUT",
+            };
             let hole_layer = if roles_layers { "CUT" } else { base_layer };
             for (lp, layer) in std::iter::once((&prof.region.outer, outer_layer)).chain(prof.region.holes.iter().map(|h| (h, hole_layer))) {
                 match style {
@@ -1342,20 +1374,17 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`path` must be a string"));
     }
 
-    // A profile is drawn as one closed contour with its holes. A profile that fills another's hole
-    // is that hole's inside, not a second outline, so it is left out as `sketch.export_dxf` leaves it.
-    let hole_keys: std::collections::HashSet<Vec<&str>> =
-        ss.profiles.iter().flat_map(|p| p.hole_curves.iter().map(|h| sorted_curve_ids(h))).collect();
+    // A profile is drawn as one closed contour with its holes, as `sketch.export_dxf` draws it.
     let mut in_profile = std::collections::HashSet::new();
-    let mut shapes = Vec::new();
     for prof in &ss.profiles {
         for id in prof.outer_curves.iter().chain(prof.hole_curves.iter().flatten()) {
             in_profile.insert(id.as_str());
         }
-        if !hole_keys.contains(&sorted_curve_ids(&prof.outer_curves)) {
-            shapes.push(SvgShape::Region { outer: &prof.region.outer, holes: prof.region.holes.iter().collect() });
-        }
     }
+    let mut shapes: Vec<SvgShape> = drawn_profiles(&ss.profiles)
+        .into_iter()
+        .map(|(prof, _)| SvgShape::Region { outer: &prof.region.outer, holes: prof.region.holes.iter().collect() })
+        .collect();
     // Whatever is not part of a profile is drawn on its own, so nothing visible is lost.
     for (i, c) in sk.curves.iter().enumerate() {
         if c.construction || in_profile.contains(c.id.as_str()) {
@@ -3138,6 +3167,53 @@ EOF
         s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [30, 20]})).unwrap();
         s.execute("sketch.circle.center", &json!({"center": [10, 10], "radius": 4})).unwrap();
         s
+    }
+
+    /// Outlines nested two deep and more, and crossing circles in a hole, all reach the file.
+    #[test]
+    fn export_keeps_every_outline_of_nested_and_crossing_profiles() {
+        let areas = |s: &Session, id: u64| {
+            let mut a: Vec<f64> = s.model.state().sketch(id).unwrap().profiles.iter().map(|p| p.area).collect();
+            a.sort_by(f64::total_cmp);
+            a
+        };
+        let circle = |x: f64, r: f64| ("sketch.circle.center", json!({"center": [x, 0], "radius": r}));
+        let pi = std::f64::consts::PI;
+        // Two circles of radius 10, 12 apart: the lens they share and the two crescents.
+        let lens = 200.0 * 0.6_f64.det_acos() - 6.0 * 256.0_f64.sqrt();
+        let crescent = 100.0 * pi - lens;
+        let cases = [
+            (vec![circle(0.0, 30.0), circle(0.0, 20.0), circle(0.0, 10.0)], vec![100.0 * pi, 300.0 * pi, 500.0 * pi]),
+            (vec![circle(0.0, 40.0), circle(0.0, 30.0), circle(0.0, 20.0), circle(0.0, 10.0)], vec![100.0 * pi, 300.0 * pi, 500.0 * pi, 700.0 * pi]),
+            (
+                vec![("sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [35, 15]})), circle(0.0, 10.0), circle(12.0, 10.0)],
+                vec![lens, crescent, crescent, 55.0 * 30.0 - (lens + 2.0 * crescent)],
+            ),
+        ];
+        for (draw, expected) in cases {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            for (cmd, params) in &draw {
+                s.execute(cmd, params).unwrap();
+            }
+            let exports = [
+                ("dxf", json!({"join": true})),
+                ("dxf", json!({"join": true, "layers": "roles"})),
+                ("dxf", json!({"join": true, "curves": "exact"})),
+                ("svg", json!({})),
+            ];
+            for (format, params) in exports {
+                let out = s.execute(&format!("sketch.export_{format}"), &params).unwrap();
+                let mut read = Session::default();
+                let r = read.execute(&format!("sketch.insert_{format}"), &json!({"text": out[format]})).unwrap();
+                let got = areas(&read, r["sketch"].as_u64().unwrap());
+                assert_eq!(got.len(), expected.len(), "{format} {params}: {got:?} for {expected:?}");
+                for (g, e) in got.iter().zip(&expected) {
+                    // SVG coordinates are written to four decimals.
+                    assert!((g - e).abs() < 0.05, "{format} {params}: {got:?} for {expected:?}");
+                }
+            }
+        }
     }
 
     #[test]

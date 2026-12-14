@@ -727,6 +727,10 @@ fn between_faces_param(app: &SolveApp, inputs: &[SelInput], start: usize) -> Res
 fn between_faces_snap_pt(app: &SolveApp, param: &Value) -> Option<SnapPt> {
     let origin = app.session.joint_origin_for_alignment(param).ok()?;
     let m = app.session.doc.origin_world(&app.session.model.state(), &origin).ok()?;
+    let m = match origin_placement(&app.session, &origin).and_then(|path| shown_to_design(&app.session, &path)) {
+        Some(to_design) => solidcraft_kernel::affine::then(&m, &solidcraft_kernel::affine::inverse(&to_design).ok()?).ok()?,
+        None => m,
+    };
     Some(SnapPt {
         at: Vec3::new(m[3][0], m[3][1], m[3][2]),
         z: Vec3::new(m[2][0], m[2][1], m[2][2]),
@@ -911,9 +915,9 @@ fn between_snap_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
 }
 
 fn placed_geometry_pick(s: &Session, o: &JointOrigin, pick: Vec3, face: Option<&str>, edge: Option<&str>) -> Option<Sel> {
-    // The pick is in its part's coordinates; the placed bodies are in the world.
+    // The pick is in its part's coordinates; the placed bodies are in the world, where they show.
     let path = origin_placement(s, o)?;
-    let (_, at) = s.doc.path_placement(&path)?;
+    let at = if moves_shown(s) && !path.is_empty() { s.occurrence_placement(&path).ok()?.world } else { s.doc.path_placement(&path)?.1 };
     let p = solidcraft_engine::doc::apply_point(&at, pick);
     let st = crate::open_meshing::session_world(s);
     let own = bodies_placed_at(s, &st, &path);
@@ -1402,6 +1406,23 @@ fn origin_placement(s: &Session, o: &JointOrigin) -> Option<Vec<u64>> {
     Some(path)
 }
 
+/// Whether parts may show away from where the design has them: an exploded view, a move not
+/// captured yet or a previewed motion.
+fn moves_shown(s: &Session) -> bool {
+    !s.pending_moves.is_empty() || s.pending_poses.is_some()
+}
+
+/// Takes a world point of the placement `path` from where the part shows to where the design has
+/// it, which is where commands read a pick (#32223). `None` where the two are the same.
+fn shown_to_design(s: &Session, path: &[u64]) -> Option<solidcraft_engine::doc::Mat> {
+    if path.is_empty() || !moves_shown(s) {
+        return None;
+    }
+    let shown = s.occurrence_placement(path).ok()?.world;
+    let (_, placed) = s.doc.path_placement(path)?;
+    solidcraft_kernel::affine::then(&solidcraft_kernel::affine::inverse(&shown).ok()?, &placed).ok()
+}
+
 /// Centre and unit normal of the circle through a polyline's points, if it lies on one.
 pub fn circle_of(pts: &[Vec3]) -> Option<(Vec3, Vec3)> {
     let n = pts.len();
@@ -1460,7 +1481,8 @@ pub(crate) fn snap_tag(s: &SnapPt) -> &'static str {
     }
 }
 
-/// The snap a picked item stands for (world coordinates, as the viewport shows them).
+/// The snap a picked item stands for: `at` and `z` in world coordinates as the viewport shows
+/// them, `param` where the design has the part.
 pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
     let model_st = s.model.state();
     let st = crate::open_meshing::session_world(s);
@@ -1687,9 +1709,29 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
     // The placement picked on, so a part in a sub-assembly placed more than once is found on the
     // copy it was picked on (#11426).
     if let Some(path) = placement_of_body(s, body) {
+        // A vertex's z is its part's own +Z, read from the design already.
+        let directions: &[&str] = if matches!(sel, Sel::Vertex { .. }) { &[] } else { &["z"] };
+        param_to_design(s, &mut snap.param, &path, directions);
         placed_on(&mut snap, &path);
     }
     Some(snap)
+}
+
+/// The points of a snap's `param`, and its `directions`, taken from where the placement `path`
+/// shows to where the design has it ([`shown_to_design`]).
+fn param_to_design(s: &Session, param: &mut Value, path: &[u64], directions: &[&str]) {
+    let Some(to_design) = shown_to_design(s, path) else { return };
+    let vec3 = solidcraft_engine::params::vec3;
+    for key in ["face", "circle", "edge", "corner", "point", "on"] {
+        if let Some(at) = param.get(key).and_then(vec3) {
+            param[key] = pt(solidcraft_engine::doc::apply_point(&to_design, at));
+        }
+    }
+    for key in directions {
+        if let Some(d) = param.get(*key).and_then(vec3) {
+            param[*key] = pt(solidcraft_engine::doc::apply_vector(&to_design, d));
+        }
+    }
 }
 
 /// `snap` held by the placement `path` (occurrence ids from the root), not the one found nearest
@@ -1839,6 +1881,7 @@ fn face_tied(s: &Session, sel: &Sel, kind: solidcraft_engine::snap::SnapKind, fr
     };
     let mut snap = SnapPt { at: *point, z: normal, kind, param };
     if let Some(path) = placement_of_body(s, body) {
+        param_to_design(s, &mut snap.param, &path, &["z"]);
         placed_on(&mut snap, &path);
     }
     Some(snap)
@@ -4040,9 +4083,9 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     Some(build_world_scene(&mut preview, colors, joint_motion).map(|mut built| {
         if cmds.iter().any(|(id, _)| matches!(id.as_str(), "joint.create" | "joint.edit")) {
             let raw = s.model.state();
-            let before_frames = s.doc.body_frames_with_source(&raw);
+            let before_frames = s.placed_document().body_frames_with_source(&raw);
             let mut to_document = std::collections::HashMap::new();
-            for (name, _, _, _, frame) in preview.doc.body_frames_with_source(&raw) {
+            for (name, _, _, _, frame) in preview.shown_doc.body_frames_with_source(&raw) {
                 if let Some((_, _, _, _, before)) = before_frames.iter().find(|(old, ..)| old == &name)
                     && let Ok(inverse) = solidcraft_kernel::affine::inverse(&frame)
                     && let Ok(mapping) = solidcraft_kernel::affine::then(&inverse, before)

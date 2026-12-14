@@ -413,6 +413,7 @@ fn browser_commands_reply_with_their_schemas() {
         json!({"visible": true, "folder": "all"}),
         json!({"visible": false, "features": ["Box1"]}),
         json!({"visible": false, "tree_folders": ["c0/bodies", format!("c0/g{outer}")]}),
+        json!({"visible": true, "features": ["Box1"]}),
         json!({"visible": false, "paths": [[occ]]}),
         json!({"visible": true, "paths": [[occ]], "isolate": true}),
         json!({"visible": true, "items": ["B"], "isolate": true}),

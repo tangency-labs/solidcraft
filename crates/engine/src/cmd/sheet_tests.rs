@@ -3155,6 +3155,46 @@ fn an_edge_flange_made_after_a_cut_runs_along_the_edge_the_cut_left() {
     }
 }
 
+/// #32315: a base flange with rule A (K 0.3) and an edge flange given rule B (K 0.9). The edge
+/// flange took its sheet's rule and built without a word, its bend unfolding at K 0.3 (allowance
+/// π/2 × (2 + 0.3 × 2) = 4.084 mm), not B's 5.969. A rule other than the sheet's is now refused,
+/// saying whose rule the flange takes and which that is, and nothing is added. The sheet's own
+/// rule asks for what the flange does anyway: it builds the part no rule builds.
+#[test]
+fn an_edge_flange_given_another_rule_than_its_sheets_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "A", "thickness": 2, "bend_radius": 2, "k_factor": 0.3, "active": true}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "B", "thickness": 2, "bend_radius": 2, "k_factor": 0.9}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Outline", "rule": "A", "name": "Base"}));
+    let features = s.doc.features.len();
+    // B is the active rule now, so the sheet's rule is the one it was made with, not the active one.
+    run(&mut s, "sheet.manage_rules", json!({"name": "B", "active": true}));
+    let edge = |rule: Value| json!({"type": "edge", "edges": [[50, 50, 2]], "height": 30, "angle": 90, "name": "Edge", "rule": rule});
+    for rule in [json!("B"), json!("Unknown"), json!(7)] {
+        let e = s.execute("sheet.flange", &edge(rule.clone())).expect_err(&rule.to_string()).to_string();
+        assert!(e.contains("`rule` is only for base and contour flanges") && e.contains("the sheet it stands on uses `A`"), "{e}");
+        assert_eq!(s.doc.features.len(), features);
+    }
+    // The bend table of the part with no rule given (null is no rule, as for the other keys).
+    let allowance = FRAC_PI_2 * (2.0 + 0.3 * 2.0);
+    let built = |s: &mut Session, rule: Value| {
+        run(s, "sheet.flange", edge(rule));
+        let table = run(s, "sheet.export_bend_table", json!({"format": "json"})).to_string();
+        assert!(table.contains("\"A\"") || table.contains("\\\"A\\\""), "{table}");
+        assert!(table.contains(&format!("{allowance:.3}")), "{allowance:.3} in {table}");
+        let volume = volume(s);
+        run(s, "edit.undo", json!({}));
+        (table, volume)
+    };
+    let plain = built(&mut s, Value::Null);
+    assert_eq!(s.doc.features.len(), features);
+    // The sheet's own rule builds the same part.
+    assert_eq!(built(&mut s, json!("A")), plain);
+}
+
 /// A 200 x 100 plate (2 mm, K 0.5) with `cut`, a rectangle between two corners, cut through it.
 fn plate_with_a_cut(s: &mut Session, cut: [[f64; 2]; 2]) {
     run(s, "sheet.manage_rules", json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
@@ -4076,6 +4116,121 @@ fn bend_table_writes_a_formula_like_name_as_text() {
     run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20}));
     let text = run(&mut s, "sheet.export_bend_table", json!({}))["text"].as_str().unwrap_or_default().to_string();
     assert!(text.lines().nth(1).is_some_and(|row| row.contains(",\"'=A1+1\",2.000000000,")), "{text}");
+}
+
+/// #32315: one part, bends with different K-factors. Rule A is 2 mm thick with a 2 mm radius and
+/// K 0.3. Of three edge flanges on a 100 x 50 base, one takes K 0.9 for its bend, one a bend
+/// allowance of 2.5 mm at 30°, and one neither. The bend table gives each bend's allowance:
+/// π/2 × (2 + 0.9 × 2) = 5.969 mm, 2.5 mm, and the rule's π/2 × (2 + 0.3 × 2) = 4.084 mm; a bend
+/// with a K-factor of its own names it (the 30° bend's is (2.5 / (π/6) − 2) / 2 = 1.387, outside
+/// 0 to 1 as a measured allowance may be), and the CSV row of each bend carries the K it unfolds
+/// by. The flat is longer by the difference of the allowances, π/2 × (0.9 − 0.3) × 2. Changing
+/// the rule's K moves only the bend that follows the rule.
+#[test]
+fn an_edge_flanges_bends_unfold_by_a_k_factor_or_allowance_of_their_own() {
+    let part = |own: Value| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "A", "thickness": 2, "bend_radius": 2, "k_factor": 0.3, "active": true}));
+        base(&mut s, 100.0, 50.0);
+        let mut p = json!({"type": "edge", "edges": [[50, 50, 2]], "height": 30, "name": "Edge"});
+        for (key, value) in own.as_object().into_iter().flatten() {
+            p[key.as_str()] = value.clone();
+        }
+        run(&mut s, "sheet.flange", p);
+        s
+    };
+    let table = |s: &mut Session| -> Value {
+        let exported = run(s, "sheet.export_bend_table", json!({"format": "json"}));
+        serde_json::from_str(exported["text"].as_str().unwrap_or_default()).unwrap_or_default()
+    };
+    let allowance = |k: f64| FRAC_PI_2 * (2.0 + k * 2.0);
+    let near = |v: &Value, want: f64| (v.as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-9;
+
+    let mut plain = part(json!({}));
+    let mut own = part(json!({"k_factor": 0.9}));
+    let (t0, t1) = (table(&mut plain), table(&mut own));
+    assert!(near(&t0["bends"][0]["allowance"], allowance(0.3)) && t0["bends"][0].get("k_factor").is_none(), "{t0}");
+    assert!(near(&t1["bends"][0]["allowance"], allowance(0.9)) && near(&t1["bends"][0]["k_factor"], 0.9), "{t1}");
+    // The rule's K-factor is still the part's.
+    assert!(near(&t1["k_factor"], 0.3), "{t1}");
+    // The flat grows by the difference of the two allowances, across the bend.
+    let across = |t: &Value| t["blank_size_mm"].as_array().into_iter().flatten().filter_map(Value::as_f64).fold(f64::INFINITY, f64::min);
+    assert!((across(&t1) - across(&t0) - (allowance(0.9) - allowance(0.3))).abs() < 1e-6, "{} {}", across(&t0), across(&t1));
+
+    // The folded part is the same: only its flat differs.
+    let (v0, v1) = (volume(&mut plain), volume(&mut own));
+    assert!(v0 > 1000.0 && (v1 - v0).abs() < 1e-9 * v0, "{v0} {v1}");
+    // The K-factor is an input of the feature, listed in Parameters and changed there.
+    let list = run(&mut own, "parameters.list", json!({"filter": "feature"}));
+    let input = list["parameters"].as_array().into_iter().flatten().find(|p| p["value"].as_f64() == Some(0.9)).map(|p| p["name"].clone());
+    let input = input.unwrap_or_else(|| panic!("the flange's K-factor among {list}"));
+    run(&mut own, "parameters.change", json!({"name": input, "expression": "0.7"}));
+    assert!(near(&table(&mut own)["bends"][0]["allowance"], allowance(0.7)));
+    run(&mut own, "parameters.change", json!({"name": input, "expression": "0.9"}));
+
+    // Two more flanges on the same part: an allowance at 30°, and one that follows the rule.
+    run(
+        &mut own,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[50, 0, 2]], "height": 20, "angle": 30, "bend_allowance": "2.5 mm", "name": "Door"}),
+    );
+    run(&mut own, "sheet.flange", json!({"type": "edge", "edges": [[0, 25, 2]], "height": 20, "name": "Side"}));
+    let rows = |t: &Value| t["bends"].as_array().cloned().unwrap_or_default();
+    let by_k = |t: &Value, k: Option<f64>| {
+        rows(t).into_iter().find(|r| match k {
+            Some(k) => near(&r["k_factor"], k),
+            None => r.get("k_factor").is_none(),
+        })
+    };
+    let t = table(&mut own);
+    assert_eq!(rows(&t).len(), 3, "{t}");
+    let door_k = (2.5 / (PI / 6.0) - 2.0) / 2.0;
+    let door = by_k(&t, Some(door_k)).unwrap_or_else(|| panic!("the 30° bend's K {door_k}: {t}"));
+    assert!(near(&door["allowance"], 2.5) && near(&door["angle_deg"], 30.0), "{door}");
+    assert!(near(&by_k(&t, Some(0.9)).unwrap_or_default()["allowance"], allowance(0.9)), "{t}");
+    assert!(near(&by_k(&t, None).unwrap_or_default()["allowance"], allowance(0.3)), "{t}");
+    // The CSV's K-factor column is the K each bend unfolds by.
+    let csv = run(&mut own, "sheet.export_bend_table", json!({}))["text"].as_str().unwrap_or_default().to_string();
+    let ks: Vec<f64> = csv.lines().skip(1).filter_map(|l| l.split(',').nth(3)?.parse().ok()).collect();
+    for want in [0.3, 0.9, door_k] {
+        assert!(ks.iter().any(|k| (k - want).abs() < 1e-8), "{want} in {ks:?}");
+    }
+    // The rule's K changed: the bend that follows it moves, the two with their own stay.
+    run(&mut own, "sheet.manage_rules", json!({"name": "A", "k_factor": 0.5}));
+    let t = table(&mut own);
+    assert!(near(&by_k(&t, None).unwrap_or_default()["allowance"], allowance(0.5)), "{t}");
+    assert!(near(&by_k(&t, Some(0.9)).unwrap_or_default()["allowance"], allowance(0.9)), "{t}");
+    assert!(near(&by_k(&t, Some(door_k)).unwrap_or_default()["allowance"], 2.5), "{t}");
+}
+
+/// What `sheet.flange` refuses of a bend's own K-factor (#32315): one outside 0 to 1 (an allowance
+/// is how a bend gets such a K), an allowance of 0 or less, both at once, and either of them on a
+/// base flange, whose bends are its rule's. Nothing is added by a refused call.
+#[test]
+fn a_flanges_own_k_factor_is_checked() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 50.0);
+    let features = s.doc.features.len();
+    let edge = |own: Value| {
+        let mut p = json!({"type": "edge", "edges": [[50, 50, 2]], "height": 30});
+        for (key, value) in own.as_object().into_iter().flatten() {
+            p[key.as_str()] = value.clone();
+        }
+        p
+    };
+    for (p, why) in [
+        (edge(json!({"k_factor": 1.5})), "the flange's K-factor must be between 0 and 1"),
+        (edge(json!({"k_factor": -0.1})), "the flange's K-factor must be between 0 and 1"),
+        (edge(json!({"bend_allowance": 0})), "the flange's bend allowance must be more than 0"),
+        (edge(json!({"bend_allowance": "-1 mm"})), "the flange's bend allowance must be more than 0"),
+        (edge(json!({"k_factor": 0.4, "bend_allowance": 3})), "give `k_factor` or `bend_allowance`, not both"),
+        (json!({"sketch": "Base", "k_factor": 0.4, "name": "Again"}), "`k_factor` is not a sheet.flange parameter"),
+        (json!({"sketch": "Base", "bend_allowance": 3, "name": "Again"}), "`bend_allowance` is only for edge flanges"),
+    ] {
+        let e = s.execute("sheet.flange", &p).expect_err(&p.to_string()).to_string();
+        assert!(e.contains(why), "{p}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{p}");
+    }
 }
 
 #[test]
@@ -13423,6 +13578,7 @@ fn named_sheet_faces(s: &mut Session) -> Vec<(String, bool, Vec3)> {
         .collect()
 }
 
+#[cfg(feature = "solidcore")]
 /// Every named face (`f`), edge (`e`) and vertex (`v`) of the sheet's body, with where it is: a
 /// face's centroid, an edge's middle, a vertex's point.
 fn sheet_names_by_place(s: &mut Session) -> Vec<(char, String, Vec3)> {
@@ -13478,6 +13634,7 @@ fn a_profile_flanges_hole_and_slot_walls_are_named_after_their_profile_curves() 
     assert!(walls.iter().filter(|w| in_hole(w.2)).all(|w| curve_of(&w.0).as_deref() == curves.first().map(String::as_str)), "{walls:?}");
 }
 
+#[cfg(feature = "solidcore")]
 /// #3516: an edit upstream of a profile flange's walls renames nothing it did not make: a hole
 /// added to the profile sketch, and a hole cut through the base before the flange. Every face,
 /// edge and vertex the part had keeps its name, compared where each is (a face the hole cuts

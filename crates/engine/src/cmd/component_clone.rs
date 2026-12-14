@@ -1377,6 +1377,21 @@ fn build_to(
             }
             remap_anchor_author(anchor, original, feature_comp)?;
         }
+        // A revolve To a planar face: the face's anchor moves to the copy with its body, as a
+        // sketch's on that face does; a face the copy does not take stays where it is.
+        if let (
+            FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane })), .. },
+            FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane: old_plane })), .. },
+        ) = (&mut f.kind, &old.kind)
+            && let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(plane), super::sketch::face::anchor(old_plane))
+        {
+            if bodies.contains_key(&original.target.body) {
+                anchor.component =
+                    *components.get(&original.component).ok_or_else(|| bad(CMD, "revolve's target face is outside the copied graph"))?;
+                anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
+            }
+            remap_anchor_author(anchor, original, feature_comp)?;
+        }
         {
             let end_planes: Vec<(&mut solidcraft_doc::PlaneRef, &solidcraft_doc::PlaneRef)> = match (&mut f.kind, &old.kind) {
                 (FeatureKind::FrameEndCap { ends, .. }, FeatureKind::FrameEndCap { ends: originals, .. }) => {
@@ -1615,6 +1630,9 @@ fn build_to(
     };
     let (mut notices, joint_map) =
         super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
+    if !origin.other_design {
+        scratch.doc_mut().clone_joint_configs(&joint_map)?;
+    }
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     let cloned_feature_ids: BTreeSet<u64> = features.values().copied().collect();
     for feature in &mut scratch.doc_mut().features {
@@ -1697,6 +1715,9 @@ fn build_to(
         }
         let (sketch_plane, gusset_supports) = match &feature.kind {
             FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => {
+                (Some(plane), &[][..])
+            }
+            FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane })), .. } => {
                 (Some(plane), &[][..])
             }
             FeatureKind::FrameGusset { supports, .. } => (None, supports.as_slice()),

@@ -61,9 +61,16 @@ pub enum Mark {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("line family: {0}")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invalid(pub &'static str);
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line family: {}", self.0)
+    }
+}
+
+impl std::error::Error for Invalid {}
 
 type Result<T> = std::result::Result<T, Invalid>;
 
