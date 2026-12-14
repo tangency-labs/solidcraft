@@ -2539,6 +2539,48 @@ fn surface_editor_keeps_the_surface_where_it_lies_on_a_solid() {
     }
 }
 
+/// A plane given as origin and normal is a fixed plane, not a pick of a face near its origin:
+/// Edit Feature keeps it, and OK without a change leaves the model as it was. The origin here
+/// lies on another face of the box, or on none.
+#[test]
+fn editors_keep_a_plane_given_as_origin_and_normal() {
+    let plane = |origin: [f64; 3], normal: [f64; 3]| json!({"origin": origin, "normal": normal});
+    let sheet = ("surface.offset", json!({"faces": [[20, 15, 20]], "body": "Block", "distance": 5, "body_name": "Sheet"}));
+    for (command, params) in [
+        ("solid.split_face", json!({"faces": [[20, 15, 20]], "body": "Block", "plane": plane([5.0, 0.0, 0.0], [1.0, 0.0, 0.0])})),
+        ("solid.split_face", json!({"faces": [[20, 15, 20]], "body": "Block", "plane": plane([5.0, 80.0, 80.0], [1.0, 0.0, 0.0])})),
+        ("solid.draft", json!({"faces": [[0, 15, 10]], "body": "Block", "angle": 5, "neutral": plane([0.0, 0.0, 5.0], [0.0, 0.0, 1.0])})),
+        ("solid.draft", json!({"faces": [[0, 15, 10]], "body": "Block", "angle": 5, "neutral": plane([80.0, 80.0, 0.0], [0.0, 0.0, 1.0])})),
+        ("solid.replace_face", json!({"faces": [[20, 15, 20]], "body": "Block", "target": plane([0.0, 0.0, 25.0], [0.0, 0.0, 1.0])})),
+        ("surface.trim", json!({"body": "Sheet", "keep": [20, 15, 25], "plane": plane([5.0, 0.0, 0.0], [1.0, 0.0, 0.0])})),
+        ("surface.extend", json!({"body": "Sheet", "edges": [[40, 15, 25]], "up_to": plane([50.0, 0.0, 0.0], [1.0, 0.0, 0.0])})),
+    ] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        if params["body"] == "Sheet" {
+            h.app.run(sheet.0, sheet.1.clone()).unwrap();
+        }
+        let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+        let shown = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            measured["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| format!("{} {} {}", b["name"], b["kernel"]["faces"], b["kernel"]["area_mm2"].as_f64().unwrap_or(-1.0).round()))
+                .collect::<Vec<_>>()
+        };
+        let before = shown(&mut h);
+        h.app.edit_feature(id);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{command} {params}: {sent}: {e:?}"));
+        }
+        assert_eq!(shown(&mut h), before, "{command} {params}");
+    }
+}
+
 /// Edit Feature of a fillet on a moved part hands the command its saved setback corner where the
 /// part is shown, as it hands the edges: OK without a change keeps the fillet as it was.
 #[test]
