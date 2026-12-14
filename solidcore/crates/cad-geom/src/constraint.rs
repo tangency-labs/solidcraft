@@ -601,6 +601,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn target_progress_accepts_partial_motion_but_rejects_stationary_or_worse_poses() {
+        let before = V::<f64>::of([0.0, 0.0, 0.0]);
+        let target = V::<f64>::of([3.0, 4.0, 0.0]);
+        // Holding X still permits the Y target: squared error falls from 25 to 9.
+        let partial = V::<f64>::of([0.0, 4.0, 0.0]);
+        assert!(target_progress([(before, partial, target)], 1e-6));
+        assert!(!target_progress([(before, before, target)], 1e-6));
+        // Motion alone is insufficient: moving away increases squared error to 100.
+        let away = V::<f64>::of([-3.0, -4.0, 0.0]);
+        assert!(!target_progress([(before, away, target)], 1e-6));
+        // Reaching an already-nearby target below the positional tolerance is noise.
+        let nearby = V::<f64>::of([1e-8, 0.0, 0.0]);
+        assert!(!target_progress([(before, nearby, nearby)], 1e-6));
+        assert!(!target_progress([], 1e-6));
+    }
+
+    #[test]
     fn arc_midpoint_vanishes_on_chord_bisector_and_gives_signed_offset() {
         let s = V::<f64>::of([0.0, 0.0, 0.0]);
         let e = V::<f64>::of([6.0, 8.0, 0.0]);
