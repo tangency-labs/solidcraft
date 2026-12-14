@@ -343,7 +343,7 @@ pub fn place_point(app: &mut SolveApp, t: &mut Tool, at: (Vec2, Option<String>))
             // Part of the line's own undo step, as the palette's drawing line type is.
             let depth = app.session.undo.len();
             let _ = app.session.execute("sketch.centerline", &json!({ "curves": reply["curves"], "value": true }));
-            app.session.undo.truncate(depth);
+            crate::sketch_palette::into_step_below(app, depth);
         }
         if !t.pts.is_empty() && length_box_at_start(mode) {
             app.set_tool_hint(hint(t.cmd));

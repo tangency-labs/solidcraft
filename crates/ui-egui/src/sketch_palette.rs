@@ -239,7 +239,19 @@ pub fn apply_mode(app: &mut SolveApp, id: &str, result: &Value) {
     if !rest.is_empty() {
         let _ = app.session.execute("sketch.construction", &json!({ "curves": rest, "value": true }));
     }
-    app.session.undo.truncate(depth);
+    into_step_below(app, depth);
+}
+
+/// The steps taken since the history was `depth` long become part of the step below them, which
+/// then takes them back too: a new step, with a new serial (`fold_undo`). With none below, they
+/// are dropped.
+pub(crate) fn into_step_below(app: &mut SolveApp, depth: usize) {
+    match depth.checked_sub(1) {
+        Some(below) => {
+            solidcraft_engine::fold_undo(&mut app.session.undo, below, None);
+        }
+        None => app.session.undo.truncate(depth),
+    }
 }
 
 /// A sketch just made starts with the Sketch Grid choice made last (#28838), in the undo step
@@ -251,7 +263,7 @@ pub fn apply_grid_choice(app: &mut SolveApp, id: &str) {
     let Some(sketch) = app.session.active_sketch else { return };
     let depth = app.session.undo.len();
     let _ = app.session.execute("sketch.options", &json!({ "sketch": sketch, "grid": false }));
-    app.session.undo.truncate(depth);
+    into_step_below(app, depth);
 }
 
 /// Selected curves of the active sketch.
