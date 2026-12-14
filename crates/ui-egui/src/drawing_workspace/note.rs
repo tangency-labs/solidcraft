@@ -73,7 +73,8 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
             None => Some(Draft { align: Some(HAlign::Left), ..Draft::default() }),
             Some(id) => app.session.drawing("drawing.inspect").ok().and_then(|drawing| {
                 let note = drawing.notes.by_id(id)?;
-                let text = note.content.0.iter().map(|part| match part {
+                let joined = note.content.joined();
+                let text = joined.0.iter().map(|part| match part {
                     Part::Text(text) => Some(text.as_str()),
                     Part::Field { .. } => None,
                 });

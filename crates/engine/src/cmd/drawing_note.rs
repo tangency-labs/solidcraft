@@ -11,6 +11,7 @@ use solidcraft_doc::bom::Tree;
 use solidcraft_doc::drawing::dimension::{ModelPoint, Reference, Status};
 use solidcraft_doc::drawing::fields::{FieldState, Values, no_field};
 use solidcraft_doc::drawing::note::{Anchor, Branch, End, Note, Resolved, leaders_refused};
+use solidcraft_doc::drawing::rich_content::RichContent;
 use solidcraft_doc::drawing::{ByNumber, Drawing, OnSheet, kept_by_number};
 use solidcraft_doc::{DocError, ids};
 use solidcraft_geom::cell::{Content, HAlign, Part};
@@ -120,7 +121,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         id: 0,
         anchor,
         at: request.at,
-        content: request.content.0,
+        content: request.content.0.into(),
         cap_mm: request.cap_mm,
         wrap_mm: request.wrap_mm,
         align,
@@ -222,7 +223,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             note.at = place;
             changed.push("at".to_string());
         }
-        if let Some(content) = request.set.content.map(|content| content.0).filter(|content| *content != note.content) {
+        if let Some(content) = request.set.content.map(|content| RichContent::from(content.0)).filter(|content| *content != note.content) {
             note.content = content;
             changed.push("content".to_string());
         }
@@ -308,9 +309,10 @@ pub(super) fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         .map_err(|e| bad(cmd, e.to_string()))?;
     let r = resolved.into_iter().next().ok_or_else(|| bad(cmd, format!("note {} wasn't read", ids::encode(id))))?;
     let state = s.model.state();
-    let read = |values: &Values| (values.text(&note.content), fields(values, &note.content));
+    let content = note.content.joined();
+    let read = |values: &Values| (values.text(&content), fields(values, &content));
     let at = d.sheet_of(&note.anchor).ok_or_else(|| bad(cmd, format!("note {} is on no sheet", ids::encode(id))))?;
-    let (text, fields) = crate::title_block_text::with_values(s, &mut Tree::new(&s.doc, &state), d, at, std::iter::once(&note.content), read);
+    let (text, fields) = crate::title_block_text::with_values(s, &mut Tree::new(&s.doc, &state), d, at, std::iter::once(&content), read);
     // A hardware callout says what its hole's record says now.
     let text = crate::drawing_hardware_callout::text(s, d, note).unwrap_or(text);
     // Before `status_words` takes the status: the layout reads the whole reading.

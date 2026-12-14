@@ -1416,7 +1416,7 @@ impl Annotation {
     fn reads_document(&self) -> bool {
         match self {
             Annotation::Dimension(_) => false,
-            Annotation::Note(note, _) => note.hardware.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
+            Annotation::Note(note, _) => note.hardware.is_some() || note.content.joined().0.iter().any(|part| matches!(part, Part::Field { .. })),
             Annotation::Balloon(_) => true,
         }
     }
@@ -2261,7 +2261,9 @@ fn drawn_notes(
 /// record says now (lost, the text it had); any other note its content, its fields read for its sheet.
 fn note_text(s: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> String {
     crate::drawing_hardware_callout::text(s, d, note).unwrap_or_else(|| {
-        d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
+        d.sheet_of(&note.anchor)
+            .and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content.joined())).pop())
+            .unwrap_or_default()
     })
 }
 
@@ -2414,7 +2416,8 @@ fn sheet_texts(s: &Session, d: &Drawing, sheet: u64, lettering: &Lettering, wait
     let mut texts = Vec::with_capacity(on.len() + tags.len() + lettered.len());
     if !on.is_empty() {
         let state = s.model.state();
-        let read = title_block_text::read(s, &mut Tree::new(&s.doc, &state), d, at, on.iter().map(|note| &note.content));
+        let contents: Vec<_> = on.iter().map(|note| note.content.joined()).collect();
+        let read = title_block_text::read(s, &mut Tree::new(&s.doc, &state), d, at, contents.iter());
         texts.extend(on.iter().zip(read).map(|(note, text)| set(note.id, crate::drawing_note_paper::note_group(note, &text, &[], line_mm, &fonts))));
     }
     // Each placement's texts read the sheet's fields as a note's do and its prompts from its own answers.

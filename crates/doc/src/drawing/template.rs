@@ -347,7 +347,7 @@ fn replace_format(d: &mut Drawing, on: u64, template: &Drawing, from: u64, id_so
     }
     let mut added = Vec::with_capacity(notes.len());
     for note in notes {
-        for part in &note.content.0 {
+        for part in &note.content.joined().0 {
             if let Part::Field { source: Source::Drawing, key, .. } = part
                 && let Some(name) = key.strip_prefix("properties.")
                 && let Some(value) = template.properties.get(name)

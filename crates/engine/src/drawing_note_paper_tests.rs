@@ -12,7 +12,7 @@ fn note(at: [f64; 2], cap_mm: Option<f64>) -> Note {
         id: 9,
         anchor: Anchor::Sheet(1),
         at,
-        content: Content(vec![Part::Text("ROUND".into())]),
+        content: Content(vec![Part::Text("ROUND".into())]).into(),
         cap_mm,
         wrap_mm: None,
         align: None,

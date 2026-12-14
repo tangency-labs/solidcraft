@@ -89,7 +89,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         id: 0,
         anchor,
         at: request.at,
-        content: Content(vec![Part::Text(text)]),
+        content: Content(vec![Part::Text(text)]).into(),
         cap_mm: None,
         wrap_mm: None,
         align: Some(HAlign::Left),

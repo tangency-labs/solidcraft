@@ -73,12 +73,12 @@ fn an_svg_sheet_format_becomes_a_template() {
     assert!(sketch.sketch.points.iter().all(|p| p.fixed) && sketch.sketch.curves.iter().all(|c| c.fixed));
     assert!(sketch.sketch.points.iter().any(|p| (p.pos - Vec2::new(10.0, 200.0)).len() < 1e-9));
     assert!(d.notes.iter().all(|n| n.format && n.anchor == Anchor::Sheet(sheet.id)));
-    let name = d.notes.iter().find(|n| n.content.0 == [Part::Text("ACME LTD".into())]).unwrap();
+    let name = d.notes.iter().find(|n| n.content.joined().0 == [Part::Text("ACME LTD".into())]).unwrap();
     // Its baseline is 178 mm down a 210 mm page: 32 mm up, and its middle half its height above that.
     let half = name.cap_mm.unwrap() / 2.0;
     assert!((name.at[0] - 190.0).abs() < 1e-9 && (name.at[1] - 32.0 - half).abs() < 1e-9, "{name:?}");
     // A drawing property fills in where the text stands, and follows a change.
-    let reads = |key: &str| d.notes.iter().find(|n| matches!(&n.content.0[..], [Part::Field { key: k, .. }] if k == key)).unwrap().id;
+    let reads = |key: &str| d.notes.iter().find(|n| matches!(&n.content.joined().0[..], [Part::Field { key: k, .. }] if k == key)).unwrap().id;
     let job = solidcraft_doc::ids::encode(reads("properties.project"));
     assert_eq!(run(&mut s, "drawing.note.inspect", json!({"note": job}))["text"], "J-17");
     run(&mut s, "drawing.properties.set", json!({"key": "project", "value": "J-18"}));

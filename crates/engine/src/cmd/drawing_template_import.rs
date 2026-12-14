@@ -174,7 +174,7 @@ fn made(file: &str, paper: Sheet, sketch: Sketch, texts: Vec<Words>) -> Result<(
             id: fresh()?,
             anchor: Anchor::Sheet(sheet),
             at: [at.x, at.y],
-            content,
+            content: content.into(),
             cap_mm: Some(cap_mm),
             wrap_mm: None,
             align: Some(HAlign::Left),
