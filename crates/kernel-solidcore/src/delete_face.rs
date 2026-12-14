@@ -1301,8 +1301,14 @@ fn heal_extending_curved(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Resu
 fn with_faces_left_without_area(body: &Body, del: &BTreeSet<usize>) -> Result<BTreeSet<usize>> {
     let Some(form) = body.ops_body() else { return Ok(del.clone()) };
     let picks: Vec<usize> = del.iter().copied().collect();
-    match solidcore_ops::trim::faces_left_without_area(&form.0, &form.1, &picks) {
+    let find = || solidcore_ops::trim::faces_left_without_area(&form.0, &form.1, &picks);
+    let found = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, find),
+        None => find(),
+    };
+    match found {
         Ok(bands) => Ok(del.iter().copied().chain(bands).collect()),
+        Err(e) if stopped() => Err(KernelError::Failed(format!("Delete Face: {e}"))),
         Err(e) => {
             log::debug!("delete_faces: finding the faces the pick leaves with no area failed: {e}");
             Ok(del.clone())

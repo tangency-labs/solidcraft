@@ -555,10 +555,10 @@ pub fn bands_left_without_area(
 
 /// Not upstream: the edges on the apex circle of the neighbour across `rail`, when that
 /// neighbour is a band from the rail to the apex `(r, z)` about `axis`: on a coaxial surface (a
-/// plane, cone or cylinder, whose profile is a line), every other edge of it lying on that line
-/// between the rail and the apex within `tol` (its ends and samples between: exact for a
-/// coaxial circle or a ruling, the ones a band of a surface of revolution has). The face's
-/// points lie on its profile line between those of its edges. `None` for any other neighbour.
+/// plane, cone or cylinder, whose profile is a line), every other edge of it proved, from its
+/// curve data, to lie on that line between the rail and the apex within `tol`
+/// ([`edge_toward_apex`]). The face's points lie on its profile line between those of its
+/// edges. `None` for any other neighbour, and for one with an edge whose place is not proved.
 fn band_to_apex(
     k: &Kernel,
     b: &Brep,
@@ -568,12 +568,9 @@ fn band_to_apex(
     tol: f64,
 ) -> Result<Option<Vec<EdgeId>>> {
     let band = rail.across;
-    let along = [apex[0] - rail.at[0], apex[1] - rail.at[1]];
-    let len = det::hypot(along[0], along[1]);
-    if len <= tol || profile_line(face_surface(b, band)?, axis, tol).is_none() {
+    if profile_line(face_surface(b, band)?, axis, tol).is_none() {
         return Ok(None);
     }
-    let unit = [along[0] / len, along[1] / len];
     let mut on_apex = Vec::new();
     for e in crate::topology::face::p4::edges(b, band, None, false, None)? {
         if e == rail.edge {
@@ -581,23 +578,99 @@ fn band_to_apex(
         }
         let curve = edge_curve(b, e)?;
         let ivl = edge::interval(b, e)?;
-        let mut at_apex = true;
-        for i in 0..=NUM_SAMPLES {
-            let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / f64::from(NUM_SAMPLES)))?;
-            let [pr, pz] = profile_point(axis, p);
-            let w = [pr - rail.at[0], pz - rail.at[1]];
-            let s = w[0] * unit[0] + w[1] * unit[1];
-            let off = w[0] * unit[1] - w[1] * unit[0];
-            if off.abs() > tol || s < -tol || s > len + tol {
-                return Ok(None);
-            }
-            at_apex &= s >= len - tol;
-        }
-        if at_apex {
-            on_apex.push(e);
+        match edge_toward_apex(k, curve, &ivl, rail.at, axis, apex, tol)? {
+            None => return Ok(None),
+            Some(true) => on_apex.push(e),
+            Some(false) => {}
         }
     }
     Ok(Some(on_apex))
+}
+
+/// Not upstream: where `curve` over `ivl` lies on the profile segment from `from` to the apex
+/// `(r, z)` about `axis`, within `tol`, along its whole interval ([`exact_profile`]):
+/// `Some(true)` at the apex, `Some(false)` on the segment but not all at the apex, `None` off
+/// the segment or not proved to lie on it.
+fn edge_toward_apex(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: &Extent1d,
+    from: [f64; 2],
+    axis: &Axis,
+    apex: [f64; 2],
+    tol: f64,
+) -> Result<Option<bool>> {
+    let along = [apex[0] - from[0], apex[1] - from[1]];
+    let len = det::hypot(along[0], along[1]);
+    if len <= tol {
+        return Ok(None);
+    }
+    let unit = [along[0] / len, along[1] / len];
+    let Some(ends) = exact_profile(k, curve, ivl, axis, tol)? else {
+        return Ok(None);
+    };
+    // The curve's profile is the segment between `ends`, and the region within `tol` of the
+    // segment from `from` to the apex is convex: both ends in it put the whole curve in it.
+    let mut at_apex = true;
+    for [pr, pz] in ends {
+        let w = [pr - from[0], pz - from[1]];
+        let s = w[0] * unit[0] + w[1] * unit[1];
+        let off = w[0] * unit[1] - w[1] * unit[0];
+        if off.abs() > tol || s < -tol || s > len + tol {
+            return Ok(None);
+        }
+        at_apex &= s >= len - tol;
+    }
+    Ok(Some(at_apex))
+}
+
+/// Not upstream: the `(r, z)` profile about `axis` of `curve` over `ivl`, from its curve data,
+/// as the two ends of the segment it covers: the one point of a circle about the axis (its plane
+/// square to the axis, its centre on it within `tol`), or the ends of a line in a half-plane
+/// bounded by the axis (its far end off that half-plane by at most `tol`), whose profile is the
+/// segment between its ends'. `None` for any other curve: a spline's samples prove nothing
+/// between them.
+fn exact_profile(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: &Extent1d,
+    axis: &Axis,
+    tol: f64,
+) -> Result<Option<[[f64; 2]; 2]>> {
+    match curve.kind() {
+        CurveKind::Ellipse(c) if c.is_circle() => {
+            let at = c.position();
+            if !at.z_axis().is_parallel_to(axis.dir, EFF_ZERO_DEG) {
+                return Ok(None);
+            }
+            let rel = at.origin() - axis.origin;
+            let z = rel.dot(axis.dir);
+            if (rel - axis.dir * z).length() > tol {
+                return Ok(None);
+            }
+            let p = [c.x_radius(), z];
+            Ok(Some([p, p]))
+        }
+        CurveKind::Line(_) => {
+            let p0 = curve.evaluate_point(k, ivl.evaluate(0.0))?;
+            let p1 = curve.evaluate_point(k, ivl.evaluate(1.0))?;
+            let radial = |p: Point3| {
+                let rel = p - axis.origin;
+                rel - axis.dir * rel.dot(axis.dir)
+            };
+            let (r0, r1) = (radial(p0), radial(p1));
+            let r0_len = r0.length();
+            if r0_len <= tol {
+                return Ok(None);
+            }
+            let out = r0 * (1.0 / r0_len);
+            if r1.dot(axis.dir.cross(out)).abs() > tol || r1.dot(out) < -tol {
+                return Ok(None);
+            }
+            Ok(Some([profile_point(axis, p0), profile_point(axis, p1)]))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Not upstream, a heuristic: a chamfer is narrower than the faces it lies between, a wall or
@@ -3102,5 +3175,79 @@ mod tests {
             Vec3::new(det::sin(a), 0.0, det::cos(a)),
         ));
         assert_eq!(profile_line(&tilted, &z_axis(), 1e-6), None);
+    }
+
+    /// A band's far edge lies on the apex circle only when its curve data proves it: an exact
+    /// circle about the axis at the apex does; a spline through the apex circle at each of nine
+    /// evenly spaced samples, dipping into the band between them, does not, and the band is left
+    /// out; a ruling from the rail to the apex lies on the band, short of the apex.
+    #[test]
+    fn a_far_edge_on_the_apex_only_at_its_samples_leaves_the_band_out() {
+        use crate::curve::ellipse::Ellipse;
+        use crate::curve::line::Line;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_fit::p1::ParamMethod;
+
+        let k = Kernel::default();
+        let axis = z_axis();
+        let (rail, apex, tol) = ([3.0, 9.0], [3.0, 10.0], 1e-6);
+        let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y);
+        let circle: Curve = Ellipse::create_canonical_circle(&k, &frame, 3.0, None, None)
+            .unwrap()
+            .into();
+        let ivl = circle.natural_interval();
+        assert_eq!(
+            edge_toward_apex(&k, &circle, &ivl, rail, &axis, apex, tol).unwrap(),
+            Some(true)
+        );
+
+        // Seventeen points at evenly spaced parameters round half the apex circle: the even ones
+        // on it, the odd ones half-way down towards the rail.
+        let points: Vec<Point3> = (0..=16)
+            .map(|j| {
+                let a = PI * f64::from(j) / 16.0;
+                let z = if j % 2 == 0 { 10.0 } else { 9.5 };
+                Point3::new(3.0 * det::cos(a), 3.0 * det::sin(a), z)
+            })
+            .collect();
+        let spline = Curve::from(
+            BSplineCurve::create_interpolating_curve(
+                ParamMethod::Uniform,
+                3,
+                3,
+                &points,
+                &[],
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let ivl = spline.natural_interval();
+        let at = |f: f64| profile_point(&axis, spline.evaluate_point(&k, ivl.evaluate(f)).unwrap());
+        for i in 0..=NUM_SAMPLES {
+            let [r, z] = at(f64::from(i) / f64::from(NUM_SAMPLES));
+            assert!(
+                (r - 3.0).abs() < tol && (z - 10.0).abs() < tol,
+                "sample {i}: {r}, {z}"
+            );
+        }
+        let [_, z] = at(1.0 / 16.0);
+        assert!((z - 9.5).abs() < tol, "{z}");
+        assert_eq!(
+            edge_toward_apex(&k, &spline, &ivl, rail, &axis, apex, tol).unwrap(),
+            None
+        );
+
+        let ruling = Curve::from(Line::from_points(
+            Point3::new(0.0, 3.0, 9.0),
+            Point3::new(0.0, 3.0, 10.0),
+            3,
+        ));
+        let ivl = ruling.natural_interval();
+        assert_eq!(
+            edge_toward_apex(&k, &ruling, &ivl, rail, &axis, apex, tol).unwrap(),
+            Some(false)
+        );
     }
 }
