@@ -5532,7 +5532,7 @@ mod tests {
     /// is left, and the face is not proved regular. `main` gives the same answer (`NotCertified`)
     /// only once its 20,000-patch budget is spent, in about 8.6 s in a debug test build.
     #[test]
-    fn a_quarter_left_out_keeps_the_face_from_being_proved_regular() {
+    fn a_patch_with_a_vanishing_normal_corner_stays_not_certified_after_a_bounded_search() {
         let square = [0.0, 0.0, 1.0];
         let linear = [0.0, 0.5, 1.0];
         let net = (0..3)
