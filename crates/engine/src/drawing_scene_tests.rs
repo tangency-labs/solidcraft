@@ -6047,6 +6047,31 @@ fn a_centre_line_that_crosses_no_dimension_draws_as_before_whatever_the_break() 
     assert_eq!(bytes(&after.scene), bytes(&before.scene));
     assert_eq!(bytes(&built(&s, sheet).scene), bytes(&before.scene));
 }
+
+/// A dimension never breaks the centre annotation it measures (#32487): a distance from the post's
+/// centre line to the block's corner, its text moved onto the line at y = 170, leaves the line
+/// whole. The top edge's dimension still breaks it where its line crosses at y = 165, by the
+/// default 1 mm, and the provider and a one-shot build agree.
+#[test]
+fn a_dimension_does_not_break_the_centre_line_it_measures() {
+    let (mut s, sheet, front, line) = post_with_centre_line();
+    let kind = json!({"centres": {"a": {"line": ids::encode(line)}, "b": {"point": [0, 0, 20]}}});
+    let own = run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": kind}));
+    assert_eq!(own["status"], "ok", "{own}");
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": own["dimension"], "set": {"text": {"at": [0.0, 20.0]}}}));
+    let near = |got: &[(f64, f64)], want: &[(f64, f64)]| {
+        got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9)
+    };
+    let pieces = pieces_along_y(group_of(&settled(&mut s, sheet).scene, line));
+    assert!(near(&pieces, &[(115.0, 185.0)]), "its own text leaves it whole: {pieces:?}");
+
+    let other = top_edge(&mut s, front);
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": ids::encode(other), "set": {"text": {"at": [20.0, 0.0]}, "override_text": "1"}}));
+    let crossed = settled(&mut s, sheet);
+    let pieces = pieces_along_y(group_of(&crossed.scene, line));
+    assert!(near(&pieces, &[(115.0, 164.0), (166.0, 185.0)]), "only the other dimension breaks it: {pieces:?}");
+    assert_eq!(bytes(&crossed.scene), bytes(&built(&s, sheet).scene));
+}
 /// Dimensions and centre annotations share the provider's cache; neither edit can discard the
 /// other, and the title block stays above both as in a sheet with dimensions alone.
 #[test]

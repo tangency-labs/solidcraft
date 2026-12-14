@@ -204,6 +204,9 @@ pub struct Layout {
     /// in reading order: start and end on the line's side, then end and start on the far side. A
     /// text that isn't set has none.
     pub text_boxes: Vec<[Vec2; 4]>,
+    /// The drawing's centre annotations the dimension measures, by id: its painted lines and text
+    /// boxes never break them ([`DimensionKind::centre_annotations`]).
+    pub measures: Vec<u64>,
 }
 
 /// A dimension's lines, arrowheads and texts as its layout gives them, before its lines are stroked,
@@ -318,6 +321,7 @@ pub fn paper_group(
     for (tip, dir) in &arrows {
         lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir));
     }
+    laid.measures = dimension.kind.centre_annotations();
     laid.painted_dimension_lines =
         laid.lines.iter().zip(&lines).filter(|((role, _), _)| *role == LineRole::Dimension).map(|(_, line)| line.clone()).collect();
     let mut items: Vec<Item> = lines.iter().filter_map(|line| stroke(line, line_mm)).collect();
