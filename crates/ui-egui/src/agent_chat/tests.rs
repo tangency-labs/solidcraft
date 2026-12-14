@@ -12353,6 +12353,458 @@ fn panel_run_actions_defers_dedicated_view_switch_after_same_frame_send() {
     assert_eq!(ded_script.prompts().len(), 1, "Dedicated must receive its own same-frame prompt");
 }
 
+/// Main's New chat cancels Main's turn only: a Dedicated assistant's calls queued on linked tabs
+/// that have no Dedicated conversation of their own, the one shown and one behind, survive it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn main_new_chat_keeps_dedicated_calls_queued_on_tabs_without_dedicated() {
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "OwnerAsm".into();
+    let owner_tab = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "work on the children".into());
+    let ded_turn = app.agent_chat.active_turn().expect("Dedicated turn");
+
+    // Two linked children with no Dedicated of their own: Main is shown on one, the other is behind.
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::switch(&mut app, 1);
+    assert!(!app.docs.active_dedicated_chat && !app.agent_chat.dedicated);
+    let behind = app.docs.slot(2).unwrap().tab;
+    send(&mut app, &ctx, "main work".into());
+    let main_turn = app.agent_chat.active_turn().expect("Main turn");
+
+    let queued = |turn: &Arc<std::sync::atomic::AtomicBool>| {
+        let (mut req, reply) = ControlRequest::new("engine.execute", boxed(0.0));
+        req.chat_turn = Some(Arc::clone(turn));
+        (req, reply)
+    };
+    let (req, ded_shown) = queued(&ded_turn);
+    app.chat_jobs.held.push_back(req);
+    let (req, ded_behind) = queued(&ded_turn);
+    app.docs.slot_for_tab_mut(behind).unwrap().jobs.chat_jobs.held.push_back(req);
+    let (req, main_behind) = queued(&main_turn);
+    app.docs.slot_for_tab_mut(behind).unwrap().jobs.chat_jobs.held.push_back(req);
+
+    new_chat(&mut app);
+
+    assert_eq!(main_behind.try_recv().expect("Main's call is refused")["ok"], false);
+    assert!(ded_shown.try_recv().is_err(), "Dedicated's call on the shown tab must survive Main's new chat");
+    assert!(ded_behind.try_recv().is_err(), "Dedicated's call behind must survive Main's new chat");
+    assert_eq!(app.chat_jobs.held.len(), 1);
+    assert_eq!(app.docs.slot_for_tab(behind).unwrap().jobs.chat_jobs.held.len(), 1);
+    assert!(app.docs.slot_for_tab(owner_tab).unwrap().agent_chat.has_active_turn(), "Dedicated's turn goes on");
+    assert!(!ded_script.calls().iter().any(|c| c == "cancel"), "Main's new chat must not stop Dedicated");
+}
+
+/// A prompt Main queued while starting on tab A, then parked behind a Dedicated assistant opened on
+/// A, starts bound to A once Main is ready: switching to another tab afterwards keeps it on A.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parked_main_startup_prompt_stays_bound_to_its_tab() {
+    let (mut app, main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "TabA".into();
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    let tab_a = app.docs.active_tab();
+
+    app.agent_chat.state = Some(State::Starting);
+    send(&mut app, &ctx, "change tab A".into());
+    assert!(app.agent_chat.queued.is_some(), "the prompt waits for Main to start");
+    open_dedicated_chat(&mut app, None);
+    assert!(app.docs.viewing_dedicated, "Main is parked behind Dedicated");
+
+    main_script.report(Event::Ready { agent: "fake".into(), images: false });
+    poll(&mut app, &ctx);
+    assert_eq!(main_script.prompts().len(), 1, "Main starts its queued prompt while parked");
+    assert_eq!(main_chat(&app).target_tab(), Some(tab_a), "Main's turn is bound to tab A");
+
+    crate::documents::switch(&mut app, 1);
+    assert_eq!(app.agent_chat.target_tab(), Some(tab_a), "a tab switch keeps Main's turn on tab A");
+}
+
+/// A Dedicated turn that ends on a linked tab leaves the follow-up queued behind it paused, as it
+/// does while Dedicated is shown, whether Dedicated is parked behind Main or behind another tab.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_follow_up_stays_paused_when_its_turn_ends_on_a_linked_tab_out_of_view() {
+    for behind_another_tab in [false, true] {
+        let (mut app, _main_script, ctx) = app_with_script();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "OwnerAsm".into();
+        let owner_tab = app.docs.active_tab();
+        crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+        let child_tab = app.docs.slot(1).unwrap().tab;
+        crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 2).unwrap();
+
+        open_dedicated_chat(&mut app, None);
+        let ded_script = Script::default();
+        app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+        app.agent_chat.state = Some(State::Ready);
+        send(&mut app, &ctx, "work on the child".into());
+        set_dedicated_working_tab(&mut app, owner_tab, child_tab);
+        send(&mut app, &ctx, "follow-up".into());
+        assert_eq!(app.agent_chat.pending.len(), 1, "the follow-up waits for the turn");
+
+        if behind_another_tab {
+            crate::documents::switch(&mut app, 2);
+        } else {
+            switch_chat_view(&mut app, false);
+        }
+        ended(&ded_script, "");
+        poll(&mut app, &ctx);
+
+        let dedicated = dedicated_chat_for_owner(&app, owner_tab).expect("Dedicated stays open");
+        assert!(!dedicated.has_active_turn(), "behind another tab: {behind_another_tab}");
+        assert_eq!(dedicated.pending.len(), 1, "the follow-up stays queued (behind another tab: {behind_another_tab})");
+        assert!(dedicated.stopped, "the queue is paused (behind another tab: {behind_another_tab})");
+        assert_eq!(ded_script.prompts().len(), 1, "the follow-up is not sent on the child (behind another tab: {behind_another_tab})");
+    }
+}
+
+/// A `plugin.run` that Main started on a tab behind ends after a Dedicated assistant took that
+/// tab: its commands are refused, as Main's other writes there are, instead of being applied.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn main_plugin_run_ending_on_a_dedicated_tab_behind_is_refused() {
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "MainTab".into();
+    let mut dedicated_tab = solidcraft_engine::Session::default();
+    dedicated_tab.doc_mut().name = "DedicatedTab".into();
+    crate::documents::open_tab(&mut app, dedicated_tab).unwrap();
+    let dedicated_tab = app.docs.active_tab();
+    open_dedicated_chat(&mut app, None);
+    crate::documents::switch(&mut app, 0);
+    assert!(app.docs.slot_for_tab(dedicated_tab).unwrap().dedicated_chat);
+    send(&mut app, &ctx, "run a plugin".into());
+    let main_turn = app.agent_chat.active_turn().expect("Main turn");
+
+    let (mut req, reply) = ControlRequest::new("engine.execute", json!({"command": "plugin.run", "params": {}}));
+    req.chat_turn = Some(main_turn);
+    let job = crate::control_job::ControlJob::plugin_without_result(req, &app.preferences);
+    app.docs.slot_for_tab_mut(dedicated_tab).unwrap().jobs.chat_jobs.job = Some(job);
+    app.poll_control_jobs(&ctx);
+
+    let reply = reply.try_recv().expect("the plugin's end is answered");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().is_some_and(|e| e.contains("write-locked")), "{reply}");
+}
+
+/// An assembly on the shown tab linking `count` saved box parts in a folder of its own, where it is
+/// saved too; with `open`, each part is open in a tab behind it. The folder and, for each part,
+/// its tab (0 when not open), its document id and its component.
+#[cfg(not(target_arch = "wasm32"))]
+fn linked_parts(app: &mut SolveApp, tag: &str, count: usize, open: bool) -> (std::path::PathBuf, Vec<(u64, String, u64)>) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut parts = Vec::new();
+    for i in 0..count {
+        let path = dir.join(format!("part_{i}.solidcraft"));
+        let mut part = solidcraft_engine::Session::default();
+        part.doc_mut().name = format!("Part{i}");
+        part.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+        part.execute("file.save_as", &json!({"path": path})).unwrap();
+        let component = app.run("component.insert_design", json!({"path": path})).unwrap()["component"].as_u64().unwrap();
+        parts.push((part, component));
+    }
+    app.run("file.save_as", json!({"path": dir.join("owner_asm.solidcraft")})).unwrap();
+    let mut rows = Vec::new();
+    for (i, (part, component)) in parts.into_iter().enumerate() {
+        let id = part.document_id.clone();
+        let tab = if open {
+            let at = app.docs.active + 1 + i;
+            crate::documents::open_tab_behind_at(app, part, at).unwrap();
+            app.docs.slot(at).unwrap().tab
+        } else {
+            0
+        };
+        rows.push((tab, id, component));
+    }
+    (dir, rows)
+}
+
+/// A Dedicated assistant shown on its assembly that brings a linked part to the front with
+/// `document.activate` goes on working on that part, although its conversation stays behind with
+/// the assembly's tab.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_activate_from_its_shown_assembly_moves_its_turn_to_the_part() {
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.preferences.ai_permissions = agents::Mode::All;
+    let owner_tab = app.docs.active_tab();
+    let (dir, parts) = linked_parts(&mut app, "dedicated-activate-follows", 1, true);
+    let (part_tab, part_id, _) = parts[0].clone();
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded_tx, ded_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded_rx);
+    send(&mut app, &ctx, "work on the part".into());
+
+    let activate = ask(&ded_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": part_id}, "allow_paths": [&dir]}));
+    let activated = pump_and_drain_reply(&mut app, &ctx, &activate);
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(app.docs.current_tab(), part_tab, "the part is shown");
+    assert!(app.docs.slot_for_tab(owner_tab).is_some_and(|slot| slot.dedicated_chat), "Dedicated stays with its assembly");
+    assert_eq!(dedicated_working_tab(&app, owner_tab), Some(part_tab), "Dedicated's turn works on the part it activated");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Put a pick in the idle Main assistant's box, wherever Main is, as the user would on the shown design.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_in_main_box(app: &mut SolveApp) {
+    let main = main_chat_mut(app);
+    main.pills = vec![Pill { id: 1, label: "old pick".into(), context: Context::default() }];
+    main.input = pills::marker(1, "old pick");
+    main.chips_version += 1;
+}
+
+/// A Dedicated assistant that brings a linked tab to the front, from its own tab or from a tab it
+/// followed, changes the design idle Main sits on as well: Main's picks of the old design leave its box.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_activate_clears_idle_main_picks_of_the_design_left() {
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.preferences.ai_permissions = agents::Mode::All;
+    let owner_tab = app.docs.active_tab();
+    let (dir, parts) = linked_parts(&mut app, "dedicated-activate-main-picks", 2, true);
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    let (ded_tx, ded_rx) = channel();
+    app.agent_chat.tools_rx = Some(ded_rx);
+    send(&mut app, &ctx, "work on the parts".into());
+    assert!(!main_chat(&app).has_active_turn(), "Main is idle");
+
+    // From its own tab, shown: its conversation leaves with the assembly's tab.
+    pick_in_main_box(&mut app);
+    let (part_tab, part_id, _) = parts[0].clone();
+    let activate = ask(&ded_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": part_id}, "allow_paths": [&dir]}));
+    let activated = pump_and_drain_reply(&mut app, &ctx, &activate);
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(app.docs.current_tab(), part_tab, "the first part is shown");
+    assert!(main_chat(&app).pills.is_empty(), "Main's pick of the assembly left its box");
+    assert!(!main_chat(&app).input.contains("old pick"), "and so did its mark: {:?}", main_chat(&app).input);
+
+    // From the part it followed: its conversation stays behind with the assembly's tab.
+    pick_in_main_box(&mut app);
+    let (part_tab, part_id, _) = parts[1].clone();
+    let activate = ask(&ded_tx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": part_id}, "allow_paths": [&dir]}));
+    let activated = pump_and_drain_reply(&mut app, &ctx, &activate);
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(app.docs.current_tab(), part_tab, "the second part is shown");
+    assert_eq!(dedicated_working_tab(&app, owner_tab), Some(part_tab), "Dedicated's turn followed");
+    assert!(main_chat(&app).pills.is_empty(), "Main's pick of the first part left its box");
+    assert!(!main_chat(&app).input.contains("old pick"), "and so did its mark: {:?}", main_chat(&app).input);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Dedicated assistant working on linked part B that closes another linked part C it opened keeps
+/// working on B, and the reply names B; closing the part it works on sends it back to its assembly.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_closing_another_tab_keeps_its_working_tab() {
+    for close_working in [false, true] {
+        let (mut app, _main_script, ctx) = app_with_script();
+        app.preferences.agent_shared_session = true;
+        app.preferences.ai_permissions = agents::Mode::All;
+        let owner_tab = app.docs.active_tab();
+        let owner_id = app.session.document_id.clone();
+        let (dir, parts) = linked_parts(&mut app, &format!("dedicated-close-keeps-{close_working}"), 2, true);
+        let (working, working_id, _) = parts[0].clone();
+        let (other, other_id, _) = parts[1].clone();
+        open_dedicated_chat(&mut app, None);
+        let ded_script = Script::default();
+        app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+        app.agent_chat.state = Some(State::Ready);
+        let (ded_tx, ded_rx) = channel();
+        app.agent_chat.tools_rx = Some(ded_rx);
+        send(&mut app, &ctx, "work on the parts".into());
+        let turn = app.agent_chat.active_turn().expect("Dedicated turn");
+        record_dedicated_opened_tab(&mut app, &turn, working);
+        record_dedicated_opened_tab(&mut app, &turn, other);
+        set_dedicated_working_tab(&mut app, owner_tab, working);
+
+        let (closing, closing_id) = if close_working { (working, &working_id) } else { (other, &other_id) };
+        let close =
+            ask(&ded_tx, "engine.execute", json!({"command": "document.close", "params": {"document_id": closing_id}, "allow_paths": [&dir]}));
+        let closed = pump_and_drain_reply(&mut app, &ctx, &close);
+        assert_eq!(closed["ok"], true, "{closed}");
+        assert!(!app.docs.tab_open(closing));
+        let (now_working, now_working_id) = if close_working { (owner_tab, &owner_id) } else { (working, &working_id) };
+        assert_eq!(dedicated_working_tab(&app, owner_tab), Some(now_working), "closing the working tab: {close_working}");
+        assert_eq!(closed["result"]["document_id"], json!(now_working_id), "closing the working tab: {close_working}: {closed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A Dedicated assistant's edit on a linked part behind is recorded in its own turn, whichever tab's
+/// queue runs it: with the assistant shown on its assembly, or with the assembly behind another tab.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_edit_on_a_linked_part_behind_is_recorded_in_its_turn() {
+    for owner_behind in [false, true] {
+        let (mut app, _main_script, ctx) = app_with_script();
+        app.preferences.agent_shared_session = true;
+        app.preferences.ai_permissions = agents::Mode::All;
+        let owner_tab = app.docs.active_tab();
+        let (dir, parts) = linked_parts(&mut app, &format!("dedicated-records-{owner_behind}"), 1, true);
+        let (part_tab, part_id, _) = parts[0].clone();
+        crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 2).unwrap();
+        open_dedicated_chat(&mut app, None);
+        let ded_script = Script::default();
+        app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+        app.agent_chat.state = Some(State::Ready);
+        let (ded_tx, ded_rx) = channel();
+        app.agent_chat.tools_rx = Some(ded_rx);
+        send(&mut app, &ctx, "edit the part".into());
+        set_dedicated_working_tab(&mut app, owner_tab, part_tab);
+        if owner_behind {
+            crate::documents::switch(&mut app, 2);
+        }
+
+        let edit = ask(&ded_tx, "engine.execute", boxed(40.0));
+        let edited = pump_and_drain_reply(&mut app, &ctx, &edit);
+        assert_eq!(edited["ok"], true, "owner behind: {owner_behind}: {edited}");
+        assert_eq!(app.docs.slot_for_tab(part_tab).unwrap().session.doc.features.len(), 2, "the edit lands on the part");
+        let dedicated = dedicated_chat_for_owner(&app, owner_tab).expect("Dedicated stays open");
+        let (document, features) = &dedicated.turn.as_ref().expect("Dedicated's turn goes on").feature_changes;
+        assert_eq!(document, &part_id, "owner behind: {owner_behind}");
+        assert_eq!(features.len(), 1, "the turn records the part's new feature (owner behind: {owner_behind})");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `assistant.reset` of a Dedicated assistant parked behind Main whose turn works on a linked child
+/// ends that turn on the child: the turn's two edits there group into one undo step after the
+/// child's earlier manual edit.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bridge_reset_of_parked_dedicated_groups_its_undo_on_the_working_child() {
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.session.doc_mut().name = "OwnerAsm".into();
+    let owner_id = app.session.document_id.clone();
+    let mut child = solidcraft_engine::Session::default();
+    child.doc_mut().name = "ChildPart".into();
+    child.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    let manual_steps = child.undo.len();
+    crate::documents::open_tab_behind(&mut app, child).unwrap();
+    let owner_tab = app.docs.active_tab();
+    let child_tab = app.docs.slot(1).unwrap().tab;
+
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "work on the child".into());
+    set_dedicated_working_tab(&mut app, owner_tab, child_tab);
+    switch_chat_view(&mut app, false);
+    {
+        let slot = app.docs.slot_for_tab_mut(child_tab).unwrap();
+        slot.session.execute("solid.box", &boxed(40.0)["params"]).unwrap();
+        slot.session.execute("solid.box", &boxed(80.0)["params"]).unwrap();
+        assert_eq!(slot.session.undo.len(), manual_steps + 2);
+    }
+
+    let reset = bridge::reset(
+        &mut app,
+        crate::control_params::AssistantReset { document: Some(crate::control_params::IdOrName::Name(owner_id)), agent: None },
+    )
+    .unwrap();
+    assert_eq!(reset["dedicated_chat"], true, "{reset}");
+    assert!(dedicated_chat_for_owner(&app, owner_tab).is_some_and(|chat| !chat.has_active_turn()), "the Dedicated turn ended");
+    assert_eq!(
+        app.docs.slot_for_tab(child_tab).unwrap().session.undo.len(),
+        manual_steps + 1,
+        "the turn's two edits on the child group into one step there, after its manual edit"
+    );
+}
+
+/// In Preferences, unticking "Keep one chat across design tabs" closes nothing by itself: Cancel
+/// keeps the Dedicated assistant open, OK closes it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prefs_dialog_unticking_shared_session_closes_dedicated_on_ok_only() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.ai_features = true;
+    h.app.preferences.agent_shared_session = true;
+    h.app.agent_chat.detection = Some(Default::default());
+    open_dedicated_chat(&mut h.app, None);
+    assert!(h.app.docs.active_dedicated_chat);
+    h.call("ui.resize", json!({"width": 1280, "height": 800}));
+
+    for (button, kept) in [("prefs:cancel", true), ("prefs:ok", false)] {
+        h.call("ui.prefs", json!({"open": "AI"}));
+        h.frames(3);
+        crate::prefs::reveal_preference(&mut h, "prefs:agent_shared_session");
+        h.step(&json!({"click": {"handle": "prefs:agent_shared_session"}})).unwrap();
+        h.frames(2);
+        assert!(!h.app.preferences.agent_shared_session, "{button}: the box is unticked");
+        assert!(h.app.docs.active_dedicated_chat, "{button}: unticking alone closes nothing");
+        h.step(&json!({"click": {"handle": button}})).unwrap();
+        h.frames(2);
+        assert!(!h.app.prefs_window.shell.open, "{button}");
+        assert_eq!(h.app.preferences.agent_shared_session, kept, "{button}");
+        assert_eq!(h.app.docs.active_dedicated_chat, kept, "{button}");
+    }
+}
+
+/// Finish Edit from the window waits while a Dedicated assistant parked behind Main works on the
+/// part, as it does while that assistant is shown: the edit stays and the status says why.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn finish_edit_waits_for_a_parked_dedicated_assistant_working_on_the_part() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-dedicated-finish-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("part.solidcraft");
+    save_box_design(&part_path, 0.0);
+    let (mut app, _main_script, ctx) = app_with_script();
+    app.home.open = false;
+    app.preferences.agent_shared_session = true;
+    let component = app.run("component.insert_design", json!({"path": part_path})).unwrap()["component"].as_u64().unwrap();
+    app.run("file.save_as", json!({"path": dir.join("assembly.solidcraft")})).unwrap();
+    app.run("component.edit_in_place", json!({"component": component})).unwrap();
+    let began = std::time::Instant::now();
+    while !app.file_load.idle() || app.edit_in_place.active.is_none() {
+        crate::file_load::tick(&mut app, &ctx);
+        crate::save_job::tick(&mut app, false);
+        crate::edit_in_place::tick(&mut app);
+        assert!(began.elapsed() < std::time::Duration::from_secs(60), "the part did not open for editing");
+        std::thread::yield_now();
+    }
+    let part_tab = app.docs.active_tab();
+    assert!(app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &part_path.to_string_lossy())), "the part is shown");
+
+    open_dedicated_chat(&mut app, None);
+    let ded_script = Script::default();
+    app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    send(&mut app, &ctx, "work on the part".into());
+    switch_chat_view(&mut app, false);
+    assert_ne!(app.agent_chat.state(), State::Busy, "the panel shows idle Main");
+    assert!(any_other_turn_busy_on_tab(&app, part_tab, None), "the parked Dedicated works on the part");
+
+    crate::edit_in_place::finish(&mut app);
+    assert!(app.edit_in_place.active.is_some(), "the edit is not finished during the Dedicated turn");
+    assert_eq!(app.docs.current_tab(), part_tab, "the part stays shown");
+    let busy = tr!("ui.edit_in_place_agent_busy").to_string();
+    assert!(app.status.as_ref().is_some_and(|(text, _, error)| *error && *text == busy), "{:?}", app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `sort` stands in for an agent's program: every system has it, and it runs until its input
 /// closes, as an agent does.
 #[cfg(not(target_arch = "wasm32"))]

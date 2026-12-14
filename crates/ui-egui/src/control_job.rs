@@ -581,6 +581,31 @@ impl ControlJob {
         }
     }
 
+    /// Tests: a `plugin.run` whose worker ended without a result, started under `preferences` as
+    /// they are now, so what the window checks once it is back decides the reply.
+    #[cfg(test)]
+    pub(crate) fn plugin_without_result(req: ControlRequest, preferences: &crate::prefs::Prefs) -> Self {
+        let (_, prepared) = std::sync::mpsc::channel();
+        let (_, done) = std::sync::mpsc::channel();
+        req.ticket.computing(true);
+        ControlJob {
+            label: "plugin.run".into(),
+            req,
+            work: Work::Plugin {
+                prepared,
+                disabled: preferences.disabled_plugins.clone(),
+                grants: preferences.plugin_grants.clone(),
+                limits: crate::plugins::host_limits(preferences),
+                level: None,
+                progress: Arc::default(),
+                names: (String::new(), String::new()),
+            },
+            done,
+            started: crate::now_ms(),
+            steps: None,
+        }
+    }
+
     /// Return this job's request to a held queue if it was not cancelled meanwhile.
     pub(crate) fn into_requeued_request(self) -> Option<ControlRequest> {
         if let Some(steps) = &self.steps {
@@ -1891,11 +1916,14 @@ impl SolveApp {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
             let active_dedicated = docs.active_dedicated_chat;
             let viewing_dedicated = docs.viewing_dedicated;
-            let (background_slots, parked_main) = docs.background_and_shared_mut();
-            let mut shared_chat = if preferences.agent_shared_session {
-                if active_dedicated && viewing_dedicated { parked_main } else { Some(agent_chat) }
+            let mut lent = if preferences.agent_shared_session { docs.lend_background_dedicated() } else { Vec::new() };
+            let (background_slots, parked_main, parked_dedicated) = docs.background_shared_and_active_dedicated_mut();
+            let (mut shared_chat, mut tab_dedicated) = if !preferences.agent_shared_session {
+                (None, None)
+            } else if active_dedicated && viewing_dedicated {
+                (parked_main, Some(agent_chat))
             } else {
-                None
+                (Some(agent_chat), parked_dedicated)
             };
             let mut bg = crate::control::BackgroundContext {
                 preferences,
@@ -1963,6 +1991,10 @@ impl SolveApp {
                 let Some(job) = slot.jobs.chat_jobs.job.take() else { continue };
                 need_repaint = true;
                 check_idle_release = true;
+                let from_main = shared_chat
+                    .as_ref()
+                    .and_then(|c| c.active_turn())
+                    .is_some_and(|t| job.req.chat_turn.as_ref().is_some_and(|rt| Arc::ptr_eq(&t, rt)));
                 if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
                     if !job.req.ticket.back() {
                         let _ = job.req.reply.send(stopped_reply(&job.label, true));
@@ -1972,6 +2004,12 @@ impl SolveApp {
                         && let Some(reason) = reserved_before_apply.get(&slot.tab)
                     {
                         let _ = job.req.reply.send(json!({"ok": false, "error": reason}));
+                        continue;
+                    }
+                    // A Dedicated assistant may have locked this tab while the plugin ran: its
+                    // commands are refused here as any other write is.
+                    if let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main) {
+                        let _ = job.req.reply.send(json!({"ok": false, "error": error}));
                         continue;
                     }
                     let locale = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
@@ -1997,11 +2035,7 @@ impl SolveApp {
                                 let before = slot.session.doc.clone();
                                 let redo = std::mem::take(&mut slot.session.redo);
                                 let chat_turn = job.req.chat_turn.as_ref();
-                                let from_main = shared_chat
-                                    .as_ref()
-                                    .and_then(|c| c.active_turn())
-                                    .is_some_and(|t| chat_turn.is_some_and(|rt| Arc::ptr_eq(&t, rt)));
-                                let chat = if from_main { shared_chat.as_deref_mut().unwrap_or(&mut slot.agent_chat) } else { &mut slot.agent_chat };
+                                let chat = requester(&mut shared_chat, &mut tab_dedicated, &mut lent, chat_turn).unwrap_or(&mut slot.agent_chat);
                                 let replies = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, chat_turn, |session| {
                                     session.accept_commands(prepared)
                                 });
@@ -2075,10 +2109,6 @@ impl SolveApp {
                     need_poll_repaint = true;
                     continue;
                 }
-                let from_main = shared_chat
-                    .as_ref()
-                    .and_then(|c| c.active_turn())
-                    .is_some_and(|t| job.req.chat_turn.as_ref().is_some_and(|rt| Arc::ptr_eq(&t, rt)));
                 if !is_read_only_call(&job.req.method, &job.req.params) {
                     if let Some(reason) = reserved_before_apply.get(&slot.tab) {
                         let _ = job.req.reply.send(json!({"ok": false, "error": reason}));
@@ -2091,11 +2121,12 @@ impl SolveApp {
                 }
                 slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
                 slot.session.model.keep(Some(kept));
-                let slot_chat = if from_main { shared_chat.as_deref_mut() } else { None };
+                let slot_chat = requester(&mut shared_chat, &mut tab_dedicated, &mut lent, job.req.chat_turn.as_ref());
                 let reply = crate::control::handle_background_slot(slot, &mut bg, slot_chat, &job.req);
                 slot.session.model.keep(None);
                 let _ = job.req.reply.send(reply);
             }
+            docs.return_lent_dedicated(lent);
             (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
         };
         self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
@@ -2161,11 +2192,14 @@ impl SolveApp {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
             let active_dedicated = docs.active_dedicated_chat;
             let viewing_dedicated = docs.viewing_dedicated;
-            let (background_slots, parked_main) = docs.background_and_shared_mut();
-            let mut shared_chat = if preferences.agent_shared_session {
-                if active_dedicated && viewing_dedicated { parked_main } else { Some(agent_chat) }
+            let mut lent = if preferences.agent_shared_session { docs.lend_background_dedicated() } else { Vec::new() };
+            let (background_slots, parked_main, parked_dedicated) = docs.background_shared_and_active_dedicated_mut();
+            let (mut shared_chat, mut tab_dedicated) = if !preferences.agent_shared_session {
+                (None, None)
+            } else if active_dedicated && viewing_dedicated {
+                (parked_main, Some(agent_chat))
             } else {
-                None
+                (Some(agent_chat), parked_dedicated)
             };
             let mut bg = crate::control::BackgroundContext {
                 preferences,
@@ -2243,7 +2277,7 @@ impl SolveApp {
                     }
                     req.started.store(true, Ordering::Relaxed);
                     need_repaint = true;
-                    let slot_chat = if from_main { shared_chat.as_deref_mut() } else { None };
+                    let slot_chat = requester(&mut shared_chat, &mut tab_dedicated, &mut lent, req.chat_turn.as_ref());
                     let other_tab_busy = active_busy || bg_busy_tabs.iter().any(|&t| t != slot.tab);
                     let slot_wait = apply_off_thread.map(|w| if other_tab_busy { std::time::Duration::ZERO } else { w });
                     let Some(req) = offload_background_chat_control(
@@ -2258,11 +2292,12 @@ impl SolveApp {
                     ) else {
                         continue;
                     };
-                    let slot_chat = if from_main { shared_chat.as_deref_mut() } else { None };
+                    let slot_chat = requester(&mut shared_chat, &mut tab_dedicated, &mut lent, req.chat_turn.as_ref());
                     let reply = crate::control::handle_background_slot(slot, &mut bg, slot_chat, &req);
                     let _ = req.reply.send(reply);
                 }
             }
+            docs.return_lent_dedicated(lent);
             (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
         };
         self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
@@ -2556,6 +2591,27 @@ fn answer_on_a_copy_for(
         }
     }
     None
+}
+
+/// The conversation whose live turn sent a request that a background tab runs, when it is not that
+/// tab's own: Main, the shown tab's Dedicated assistant (shown or parked behind Main), or the
+/// Dedicated assistant of another tab behind, lent meanwhile
+/// ([`crate::documents::Documents::lend_background_dedicated`]). Its turn records the changes.
+fn requester<'a>(
+    main: &'a mut Option<&mut crate::agent_chat::AgentChat>,
+    tab_dedicated: &'a mut Option<&mut crate::agent_chat::AgentChat>,
+    lent: &'a mut [(usize, crate::agent_chat::AgentChat)],
+    turn: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> Option<&'a mut crate::agent_chat::AgentChat> {
+    let turn = turn?;
+    let sent = |chat: &crate::agent_chat::AgentChat| chat.active_turn().is_some_and(|t| Arc::ptr_eq(&t, turn));
+    if let Some(chat) = main.as_deref_mut().filter(|chat| sent(chat)) {
+        return Some(chat);
+    }
+    if let Some(chat) = tab_dedicated.as_deref_mut().filter(|chat| sent(chat)) {
+        return Some(chat);
+    }
+    lent.iter_mut().map(|(_, chat)| chat).find(|chat| sent(chat))
 }
 
 /// Offload slow reads, exports, plugins, and `Ahead` modeling commands for a background tab's

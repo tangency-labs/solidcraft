@@ -573,6 +573,40 @@ impl Documents {
         (self.slots.iter_mut().filter_map(Option::as_mut), self.shared_agent_chat.as_deref_mut())
     }
 
+    /// Disjoint mutable access to background tab slots, the parked Main assistant and the active
+    /// tab's parked dedicated assistant.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn background_shared_and_active_dedicated_mut(
+        &mut self,
+    ) -> (impl Iterator<Item = &mut DocSlot>, Option<&mut crate::agent_chat::AgentChat>, Option<&mut crate::agent_chat::AgentChat>) {
+        (self.slots.iter_mut().filter_map(Option::as_mut), self.shared_agent_chat.as_deref_mut(), self.active_tab_dedicated_chat.as_deref_mut())
+    }
+
+    /// Take the dedicated assistants of background tabs with a turn going out of their slots, each
+    /// with its slot's index, so that a request another tab runs for one of them reaches its turn;
+    /// [`Self::return_lent_dedicated`] puts them back.
+    pub(crate) fn lend_background_dedicated(&mut self) -> Vec<(usize, crate::agent_chat::AgentChat)> {
+        let active = self.active;
+        self.slots
+            .iter_mut()
+            .enumerate()
+            .filter(|(idx, _)| *idx != active)
+            .filter_map(|(idx, slot)| {
+                let slot = slot.as_mut().filter(|slot| slot.dedicated_chat && slot.agent_chat.has_active_turn())?;
+                Some((idx, std::mem::take(&mut slot.agent_chat)))
+            })
+            .collect()
+    }
+
+    /// Put back what [`Self::lend_background_dedicated`] took.
+    pub(crate) fn return_lent_dedicated(&mut self, lent: Vec<(usize, crate::agent_chat::AgentChat)>) {
+        for (idx, chat) in lent {
+            if let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+                slot.agent_chat = chat;
+            }
+        }
+    }
+
     /// Disjoint mutable access to background tab slots and the active tab's parked dedicated assistant.
     pub(crate) fn background_and_active_dedicated_mut(&mut self) -> (impl Iterator<Item = &mut DocSlot>, Option<&mut crate::agent_chat::AgentChat>) {
         (self.slots.iter_mut().filter_map(Option::as_mut), self.active_tab_dedicated_chat.as_deref_mut())
@@ -1082,6 +1116,14 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
             crate::agent_chat::rebind_and_continue_in_document(app);
         } else if let Some(owner_tab) = dedicated_following_owner {
             crate::agent_chat::rebind_following_dedicated_turn(app, owner_tab);
+            // Main changed design too: an idle Main drops the old design's picks and context.
+            crate::agent_chat::continue_main_in_document(app);
+        } else if out.dedicated_chat && out.agent_chat.following_document {
+            // The Dedicated assistant that follows is the outgoing tab's own: it is in `out` until
+            // the caller puts it in that tab's place, so its turn is bound to the incoming tab here.
+            let tab = app.docs.active_tab();
+            crate::agent_chat::rebind_dedicated_turn_on(&mut out.agent_chat, tab, &app.session);
+            crate::agent_chat::continue_main_in_document(app);
         } else if !app.docs.active_dedicated_chat && !app.agent_chat.has_active_turn() {
             crate::agent_chat::continue_in_document(app);
         } else {
@@ -3715,14 +3757,12 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         {
             switch(app, owner_idx);
         }
-        crate::agent_chat::set_dedicated_working_tab(app, owner_tab, owner_tab);
-        let current_doc_id = if was_active {
-            app.session.document_id.clone()
-        } else {
-            tab_index_for_tab_id(app, owner_tab)
-                .and_then(|idx| open_sessions(app).get(idx).map(|s| s.document_id.clone()))
-                .unwrap_or_else(|| app.session.document_id.clone())
-        };
+        // `close` sent the turn back to the owner tab only if it worked on the closed tab; one
+        // working on another tab keeps it, and the reply names the tab it works on.
+        let working_tab = crate::agent_chat::dedicated_working_tab(app, owner_tab).unwrap_or(owner_tab);
+        let current_doc_id = tab_index_for_tab_id(app, working_tab)
+            .and_then(|idx| open_sessions(app).get(idx).map(|s| s.document_id.clone()))
+            .unwrap_or_else(|| app.session.document_id.clone());
         return serde_json::to_value(DocumentCloseResult {
             closed_document_id: closed,
             document_id: current_doc_id,

@@ -2935,30 +2935,23 @@ pub(crate) fn forget_opened_tab(app: &mut SolveApp, closing_tab: u64) {
     }
 }
 
+/// A Dedicated assistant working on `closing_tab` goes back to its owner tab before that tab
+/// goes: its steps there are grouped first (`set_dedicated_working_tab`). One working on another
+/// tab keeps it.
 pub(crate) fn retarget_dedicated_on_close(app: &mut SolveApp, closing_tab: u64) {
     if closing_tab == 0 {
         return;
     }
     let active_tab = app.docs.current_tab();
-    if app.agent_chat.dedicated
-        && app.agent_chat.target_tab() == Some(closing_tab)
-        && let Some(turn) = app.agent_chat.turn.as_mut()
-    {
-        turn.target_tab = Some(active_tab);
+    let mut owners = Vec::new();
+    if app.docs.active_dedicated_chat && dedicated_working_tab(app, active_tab) == Some(closing_tab) {
+        owners.push(active_tab);
     }
-    if let Some(chat) = app.docs.active_tab_dedicated_chat.as_deref_mut()
-        && chat.target_tab() == Some(closing_tab)
-        && let Some(turn) = chat.turn.as_mut()
-    {
-        turn.target_tab = Some(active_tab);
-    }
-    for slot in app.docs.background_mut() {
-        if slot.dedicated_chat && slot.agent_chat.target_tab() == Some(closing_tab) {
-            let owner = slot.tab;
-            if let Some(turn) = slot.agent_chat.turn.as_mut() {
-                turn.target_tab = Some(owner);
-            }
-        }
+    owners.extend(
+        app.docs.background_slots().filter(|slot| slot.dedicated_chat && slot.agent_chat.target_tab() == Some(closing_tab)).map(|slot| slot.tab),
+    );
+    for owner in owners {
+        set_dedicated_working_tab(app, owner, owner);
     }
 }
 
@@ -3035,11 +3028,17 @@ pub(crate) fn rebind_following_dedicated_turn(app: &mut SolveApp, owner_tab: u64
         docs.slot_for_tab_mut(owner_tab).map(|s| &mut s.agent_chat)
     };
     if let Some(chat) = chat {
-        if let Some(turn) = chat.turn.as_mut() {
-            turn.target_tab = Some(tab);
-        }
-        continue_in_document_on(chat, session);
+        rebind_dedicated_turn_on(chat, tab, session);
     }
+}
+
+/// Bind a Dedicated assistant's turn that followed a tab switch to the tab now shown, `tab`, whose
+/// design is `session`.
+pub(crate) fn rebind_dedicated_turn_on(chat: &mut AgentChat, tab: u64, session: &solidcraft_engine::Session) {
+    if let Some(turn) = chat.turn.as_mut() {
+        turn.target_tab = Some(tab);
+    }
+    continue_in_document_on(chat, session);
 }
 
 pub(crate) fn tab_index_in_dedicated_subtree(app: &SolveApp, owner_tab: u64, index: usize) -> bool {
@@ -4076,17 +4075,11 @@ pub fn new_chat(app: &mut SolveApp) {
             crate::documents::release_background_forms_for_tab(app, tab);
         }
     } else if app.preferences.agent_shared_session {
-        if app.docs.active_dedicated_chat {
-            if let Some(turn) = current_turn.as_ref() {
-                app.chat_jobs.cancel_turn(turn);
-            }
-        } else {
-            app.chat_jobs.cancel_all();
-        }
-        for slot in app.docs.background_mut() {
-            if !slot.dedicated_chat {
-                slot.jobs.chat_jobs.cancel_all();
-            } else if let Some(turn) = current_turn.as_ref() {
+        // A Dedicated assistant may have calls queued on a tab with no Dedicated conversation of
+        // its own (a linked child it works on): only Main's turn is cancelled, in every queue.
+        if let Some(turn) = current_turn.as_ref() {
+            app.chat_jobs.cancel_turn(turn);
+            for slot in app.docs.background_mut() {
                 slot.jobs.chat_jobs.cancel_turn(turn);
             }
         }
@@ -6462,7 +6455,9 @@ fn poll_shared_agent_chat(app: &mut SolveApp, ctx: &egui::Context) {
     let viewport_dark = app.viewport_dark();
     let show_grid = app.ui.show_grid;
     let entries = agents::entries(app);
-    let active_tab = app.docs.current_tab();
+    // A prompt Main queued while starting, and starts here while parked, is bound to this tab's
+    // stable id: a later tab switch must not move it to the tab shown then.
+    let active_tab = app.docs.active_tab();
     let target_tab = app.docs.shared_agent_chat.as_ref().and_then(|c| c.target_tab());
     let bg_target = target_tab.filter(|t| *t != active_tab);
     let lock_ctx = match bg_target {
@@ -6503,8 +6498,18 @@ fn poll_shared_agent_chat(app: &mut SolveApp, ctx: &egui::Context) {
                 );
             }
         } else {
-            release_idle |=
-                poll_background_events(main_chat, session, cam, preferences, policy, &entries, viewport_dark, show_grid, target_tab, true);
+            release_idle |= poll_background_events(
+                main_chat,
+                session,
+                cam,
+                preferences,
+                policy,
+                &entries,
+                viewport_dark,
+                show_grid,
+                Some(target_tab.unwrap_or(active_tab)),
+                true,
+            );
             pump_tools_for(main_chat, session, preferences, policy, &mut chat_jobs.held, None, None, false, lock_ctx.as_ref());
         }
         drain_shared_caches(main_chat, agent_chat);
@@ -6541,6 +6546,8 @@ fn poll_active_tab_dedicated_chat(app: &mut SolveApp, ctx: &egui::Context) {
         let mut release_idle = false;
         if let Some(tab) = bg_target {
             if let Some(slot) = background_slots.into_iter().find(|s| s.tab == tab) {
+                // A turn that ends on another tab leaves the queue paused, as when Dedicated is
+                // shown (`after_turn`): parking it behind Main must not send the follow-up there.
                 release_idle |= poll_background_events(
                     dedicated,
                     &mut slot.session,
@@ -6551,7 +6558,7 @@ fn poll_active_tab_dedicated_chat(app: &mut SolveApp, ctx: &egui::Context) {
                     viewport_dark,
                     show_grid,
                     Some(tab),
-                    true,
+                    false,
                 );
                 pump_tools_for(
                     dedicated,
@@ -6650,6 +6657,8 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             let Some(slot) = docs.slot_mut(slot_idx) else { continue };
             let fg_held = (!is_dedicated).then_some(control_held);
             take_loaded_on(&mut slot.agent_chat, ctx);
+            // A Dedicated turn that ends away from its owner tab leaves its queue paused, as
+            // `after_turn` does when it is shown; the same below.
             let _ = poll_background_events(
                 &mut slot.agent_chat,
                 session,
@@ -6660,7 +6669,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 viewport_dark,
                 show_grid,
                 Some(active_tab),
-                true,
+                !is_dedicated,
             );
             drain_shared_caches(&mut slot.agent_chat, agent_chat);
             pump_tools_for(&mut slot.agent_chat, session, preferences, policy, &mut chat_jobs.held, fg_held, None, is_dedicated, lock_ctx.as_ref());
@@ -6688,7 +6697,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 viewport_dark,
                 show_grid,
                 Some(working_tab),
-                true,
+                !is_dedicated,
             );
             drain_shared_caches(&mut owner_slot.agent_chat, agent_chat);
             pump_tools_for(
