@@ -1442,6 +1442,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         last_good: None,
         from_model: None,
         text_height: None,
+        terminator: None,
         length_format: None,
     })]);
     d.validate().unwrap();
