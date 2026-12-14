@@ -50,20 +50,20 @@ impl<'a> Query<'a> {
         self.record
     }
 
-    /// The record's tolerance (mm).
+    /// The body's tolerance (mm): its record's.
     #[must_use]
     pub fn tolerance(&self) -> f64 {
         self.record.tolerance
     }
 
-    /// How many faces the record has.
+    /// How many faces the body has: its record's.
     #[must_use]
     pub fn face_count(&self) -> usize {
         self.record.faces.len()
     }
 
-    /// Face `f`'s loops in stored order, read from the record's topology as the solidcore build
-    /// reads a record's. `None` past the faces.
+    /// Face `f`'s loops in stored order, a loop of one vertex included, from the record's
+    /// topology. `None` past the faces.
     #[must_use]
     pub fn face_loops(&self, f: usize) -> Option<Vec<solidcraft_kernel_api::topology::TopoLoop>> {
         solidcraft_kernel_api::topology::BodyTopology::Record(self.record).face_loops(f)
