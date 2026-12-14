@@ -338,6 +338,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "spacing (between instances) | distance (first to last); ",
             "start?: expr (start point: how far along the path the original sits, the copies measured on from there; default 0, the path's start) | start_fraction?: expr (the start point as 0…1 of the path's length, kept as the path changes); ",
             "orientation?: identical (copies keep the original's orientation, the default)|path (copies turn with the path, keeping the original's relation to it); ",
+            "spacing_measured?: along_path (the default)|straight (the straight distance between neighbours' starts on the path, as a chain's links on their pins; with orientation path each copy lies along the line to the next); ",
             "flip?: bool (run from the path's other end); ",
             "skip?: [instance numbers] omits whole placements; skip_members?: [[instance, feature name or ID, zero-based member]] omits individual openings (features and bodies only; 1 is the original and always stays, 2 is the first copy). Saved placement steps and stable member identities can be sent back unchanged",
         )),
@@ -864,7 +865,7 @@ pub(super) fn operation(p: &Value, cmd: &str) -> Result<Operation> {
 }
 
 /// The sketch a feature uses: `sketch` param, the active sketch, or the last sketch.
-pub(super) fn feature_sketch(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
+pub(crate) fn feature_sketch(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
     if let Some(v) = p.get("sketch") {
         let key = sketch_key(Some(v)).ok_or_else(|| bad(cmd, "`sketch` must be an id or name"))?;
         let f = sketch_or_feature(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
@@ -1267,25 +1268,29 @@ pub(super) fn cross_component_profile_frame_for(s: &Session, consumer: u64, kind
         return None;
     }
     let (consumer_world, lca_world) = if consumer == s.active_component {
-        let cw = s.active_component_frame();
-        let lw = if lca == 0 {
-            solidcraft_doc::IDENTITY
-        } else if let Some(path) = &s.active_occurrence_path
-            && let Some(pos) = path.iter().position(|occ_id| s.doc.occurrences.iter().any(|o| o.id == *occ_id && o.component == lca))
-            && let Ok(p) = s.occurrence_placement(&path[..=pos])
-            && p.component == lca
-        {
-            p.world
-        } else {
-            placed.component_transform(lca)
-        };
-        (cw, lw)
+        (s.active_component_frame(), active_ancestor_frame(s, &placed, lca))
     } else {
         (placed.component_transform(consumer), placed.component_transform(lca))
     };
     let lca_inv = solidcraft_doc::mat_inverse(&lca_world)?;
     let consumer_in_lca = solidcraft_doc::mat_mul(&lca_inv, &consumer_world);
     solidcraft_doc::is_placement(&consumer_in_lca).then_some(consumer_in_lca)
+}
+
+/// Where the component `ancestor`, the active component's or above it, is shown: along the
+/// occurrence path the active component was activated at, else at its first placement.
+pub(crate) fn active_ancestor_frame(s: &Session, placed: &solidcraft_doc::Document, ancestor: u64) -> solidcraft_doc::Mat {
+    if ancestor == 0 {
+        solidcraft_doc::IDENTITY
+    } else if let Some(path) = &s.active_occurrence_path
+        && let Some(pos) = path.iter().position(|occ_id| s.doc.occurrences.iter().any(|o| o.id == *occ_id && o.component == ancestor))
+        && let Ok(p) = s.occurrence_placement(&path[..=pos])
+        && p.component == ancestor
+    {
+        p.world
+    } else {
+        placed.component_transform(ancestor)
+    }
 }
 
 fn cross_component_profile_frame(s: &Session, kind: &FeatureKind) -> Option<solidcraft_doc::Mat> {
@@ -5686,6 +5691,11 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         Some("path" | "path_direction" | "along_path") => true,
         Some(o) => return Err(bad(cmd, format!("unknown orientation `{o}` (identical or path)"))),
     };
+    let straight_spacing = match str_(p, "spacing_measured") {
+        None | Some("along_path") => false,
+        Some("straight") => true,
+        Some(m) => return Err(bad(cmd, format!("unknown spacing_measured `{m}` (along_path or straight)"))),
+    };
     let flip = bool_(p, "flip").unwrap_or(false);
     // The start point: a distance along the path, or a fraction of its length. A value given
     // that isn't a number or an expression is refused rather than read as the path's start.
@@ -5727,6 +5737,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         from_seed: true,
         skip,
         skip_members,
+        straight_spacing,
     };
     Ok((features, pattern, bodies))
 }

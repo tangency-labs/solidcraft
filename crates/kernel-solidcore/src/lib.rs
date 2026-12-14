@@ -132,6 +132,8 @@ mod issue_1510_tests;
 #[cfg(test)]
 mod issue_2005_tests;
 #[cfg(test)]
+mod issue_29693_tests;
+#[cfg(test)]
 mod issue_29710_tests;
 #[cfg(test)]
 mod issue_29879_tests;
@@ -537,6 +539,7 @@ pub use offset::with_same_surface;
 pub use offset_curve::FaceOffset;
 pub use offset_curve::OffsetFrom;
 pub use offset_curve::offset_on_face;
+pub use offset_curve::offset_on_face_to;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::behind_planes;
@@ -661,6 +664,7 @@ pub use step_in::FileMaterial;
 pub use step_in::HealedBody;
 pub use step_in::ImportCheckProgress;
 pub use step_in::ImportCheckStage;
+pub use step_in::ImportCheckWait;
 pub use step_in::ImportChecks;
 pub use step_in::ImportHeals;
 pub use step_in::ImportIssue;
