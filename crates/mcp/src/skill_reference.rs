@@ -123,13 +123,6 @@ pub(crate) fn read(args: &Map<String, Value>) -> Result<Value, String> {
     file_of(skill, file).map(|text| Value::String(text.into()))
 }
 
-/// SPIKE (RFC #32260): what `skill_reference {skill: "solidcraft-modeling"}` answers without a file.
-const MODELING_INDEX: &str = "# solidcraft-modeling\n\n\
-Building with run_script (TypeScript inside SolidCraft): run_script's description already holds what a part build needs: \
-its verbs, the twenty common commands with their parameters, and the reply shapes. Write the program now; read more only \
-when a command you need is not listed there.\n\n\
-Files (skill_reference {skill: \"solidcraft-modeling\", file}):\n\
-- reference.md (28 KB): every command shape, ids, plane axes, a worked batch example and the known traps of this version. \
-For commands run_script's description does not list, or for building with batch.\n\
-- SKILL.md: the workflow.\n\n\
-find_commands {query} gives one command's parameters without reading the whole reference.\n";
+/// SPIKE (RFC #32260): what `skill_reference {skill: "solidcraft-modeling"}` answers without a file:
+/// the TypeScript page (its worked example is checked by the spike's demo).
+const MODELING_INDEX: &str = include_str!("ts/modeling_ts_page.md");

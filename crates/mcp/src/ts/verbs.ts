@@ -182,7 +182,8 @@
       const o: any = { id: `k${i + 1}`, type };
       for (const a of args) {
         const at = a.indexOf(":"), k = a.slice(0, at), v = a.slice(at + 1);
-        o[k] = /^(origin|p\d+)$/.test(v) ? pIndex(v) : /^l\d+$/.test(v) ? cIndex(v) : JSON.parse(v);
+        const pi = points.findIndex((pt) => pt.id === v), ci = curves.findIndex((c) => c.id === v);
+        o[k] = pi >= 0 ? pi : ci >= 0 ? ci : JSON.parse(v);
       }
       if (expr != null) {
         const [e, unit] = expr.split(/ @(\w+)$/);
@@ -210,11 +211,12 @@
     return name;
   }
   /** An extrude of the last sketch, as the timeline keeps it. */
-  function extrude(name: string, o: { sketch?: string; distance: Len; operation?: string; body?: string; profiles?: any; direction?: string; convention?: string; ids?: string[] }): string {
+  function extrude(name: string, o: { sketch?: string; distance: Len; operation?: string; body?: string; profiles?: any; direction?: string; convention?: string; targets?: string[]; ids?: string[] }): string {
     const rec: any = { name, type: "extrude", operation: o.operation ?? "new_body", profiles: o.profiles ?? { type: "all" },
       extent: { convention: o.convention ?? "total_distance", direction: o.direction ?? "positive", distance: typeof o.distance === "number" ? String(o.distance) : String(o.distance) } };
     if (o.body) { rec.body_names = [o.body]; rec.requested_body_names = [o.body]; }
     if (o.ids) rec.param_names = o.ids;
+    if (o.targets) rec.targets = o.targets;
     if (o.sketch) {
       const sk = g.document.inspect({ timeline: "summary" }).timeline.find((f: any) => f.name === o.sketch);
       if (!sk) throw new Error(`extrude ${name}: no sketch ${o.sketch}`);
@@ -284,7 +286,8 @@
       if (f.type === "box" && f.operation === "new_body" && f.body_names?.length === 1) {
         const b = f.body_names[0], v = ident(b, used);
         bodies[b] = v;
-        const where = f.center ? `center: ${lit(f.center.map(fmt))}` : `corner: ${lit((f.corner ?? [0, 0, 0]).map(fmt))}`;
+        // A centred box keeps its centre in `corner` with `centred: true`.
+        const where = f.centred ? `center: ${lit((f.corner ?? [0, 0, 0]).map(fmt))}` : f.center ? `center: ${lit(f.center.map(fmt))}` : `corner: ${lit((f.corner ?? [0, 0, 0]).map(fmt))}`;
         const fe = f.name !== b ? `, feature: ${lit(f.name)}` : "";
         out.push(`const ${v} = box(${lit(b)}, { length: ${val(f.length)}, width: ${val(f.width)}, height: ${val(f.height)}, ${where}${fe} });`);
         continue;
@@ -301,7 +304,7 @@
         continue;
       }
       const code = f.type === "sketch" ? sketchCode(f, val) : f.type === "extrude" ? extrudeCode(f, val, names)
-        : f.type === "hole" ? holeCode(f, val, names) : f.type === "mirror" ? mirrorCode(f, names) : f.type === "fillet" ? filletCode(f, val) : null;
+        : f.type === "hole" ? holeCode(f, val, names) : f.type === "mirror" ? mirrorCode(f, names) : f.type === "fillet" ? filletCode(f, val) : f.type === "chamfer" ? chamferCode(f, val) : null;
       out.push(code ?? raw(f));
     }
     const m = g.inspect.measure({});
@@ -327,7 +330,7 @@
     }
     for (const p of sk.points.slice(1)) {
       if (!only(p, ["fixed", "id", "pos", "link"])) return null;
-      pts.push(`${p.id}: ${lit(p.pos.map(fmt))}`);
+      pts.push(`${/^[A-Za-z_$][\w$]*$/.test(p.id) ? p.id : lit(p.id)}: ${lit(p.pos.map(fmt))}`);
       if (p.fixed && !byOffset.has(p.id)) fixed.push(p.id);
       if (p.link) plinks[p.id] = p.link;
     }
@@ -342,7 +345,7 @@
         if (["id", "type", "param", "value"].includes(key)) continue;
         const v = k[key];
         if (typeof v === "number" && (key === "p" || key === "q")) args.push(`${key}:${pid(v)}`);
-        else if (typeof v === "number" && (key === "l" || ((key === "a" || key === "b") && LINE_PAIRS.includes(k.type)))) args.push(`${key}:${cid(v)}`);
+        else if (typeof v === "number" && (key === "l" || (key === "c" && ["radius", "diameter"].includes(k.type)) || ((key === "a" || key === "b") && LINE_PAIRS.includes(k.type)))) args.push(`${key}:${cid(v)}`);
         else args.push(`${key}:${JSON.stringify(v)}`);
       }
       const e = k.param ? ` = ${exprOf[k.param]}${unitOf[k.param] && unitOf[k.param] !== "mm" ? " @" + unitOf[k.param] : ""}` : "";
@@ -382,7 +385,7 @@
 
   function extrudeCode(f: any, val: (e: any) => string, names: Record<number, string>): string | null {
     const x = f.extent;
-    if (!x || !only(f, [...COMMON, "body_names", "requested_body_names", "extent", "operation", "profiles", "sketch"]) || !only(x, ["convention", "direction", "distance"])) return null;
+    if (!x || !only(f, [...COMMON, "body_names", "requested_body_names", "extent", "operation", "profiles", "sketch", "targets"]) || !only(x, ["convention", "direction", "distance"])) return null;
     if (f.sketch != null && !names[f.sketch]) return null;
     const o = f.sketch != null ? [`sketch: ${lit(names[f.sketch])}`, `distance: ${val(x.distance)}`] : [`distance: ${val(x.distance)}`];
     if (f.operation !== "new_body") o.push(`operation: ${lit(f.operation)}`);
@@ -391,13 +394,18 @@
     if (x.direction && x.direction !== "positive") o.push(`direction: ${lit(x.direction)}`);
     if (x.convention && x.convention !== "total_distance") o.push(`convention: ${lit(x.convention)}`);
     if (f.profiles && f.profiles.type !== "all") o.push(`profiles: ${lit(f.profiles)}`);
+    if (f.targets?.length) o.push(`targets: ${lit(f.targets)}`);
     if (f.param_names?.length) o.push(`ids: ${lit(f.param_names)}`);
     return `extrude(${lit(f.name)}, { ${o.join(", ")} });`;
   }
 
   function holeCode(f: any, val: (e: any) => string, names: Record<number, string>): string | null {
-    if (!only(f, [...COMMON, "clearance", "diameter", "direction", "hole", "points", "position", "participants", "depth"]) || !f.points?.sketch) return null;
-    const p: string[] = [`name: ${lit(f.name)}`, `sketch: ${lit(names[f.points.sketch])}`, `points: ${lit(f.points.ids)}`];
+    if (!only(f, [...COMMON, "clearance", "diameter", "direction", "hole", "points", "position", "participants", "depth", "at", "face_names"])) return null;
+    let p: string[];
+    if (f.points?.sketch) p = [`name: ${lit(f.name)}`, `sketch: ${lit(names[f.points.sketch])}`, `points: ${lit(f.points.ids)}`];
+    // A hole placed at a point (expressions kept in `at`), drilled into the face there.
+    else if (Array.isArray(f.at)) p = [`name: ${lit(f.name)}`, `position: ${lit(f.at.map(fmt))}`];
+    else return null;
     const h = f.hole ?? { type: "simple" };
     if (f.clearance) {
       if (!only(f.clearance, ["fit", "head", "size"])) return null;
@@ -426,6 +434,12 @@
     const b = f.body ? `, body: ${lit(f.body)}` : "";
     const by = f.edge_names?.length ? ` // picks as first made; the fillet follows ${f.edge_names.length} edges by name` : "";
     return `solid.fillet({ name: ${lit(f.name)}, edges: ${lit(f.edges.map((e: number[]) => e.map(fmt)))}, radius: ${val(f.radius)}${b} });${by}`;
+  }
+
+  function chamferCode(f: any, val: (e: any) => string): string | null {
+    if (!only(f, [...COMMON, "body", "distance", "edge_names", "edge_refs", "edges"]) || !Array.isArray(f.edges) || !f.edges.every((e: any) => Array.isArray(e))) return null;
+    const b = f.body ? `, body: ${lit(f.body)}` : "";
+    return `solid.chamfer({ name: ${lit(f.name)}, edges: ${lit(f.edges.map((e: number[]) => e.map(fmt)))}, distance: ${val(f.distance)}${b} }); // picks as first made`;
   }
 
   function raw(f: any): string {
