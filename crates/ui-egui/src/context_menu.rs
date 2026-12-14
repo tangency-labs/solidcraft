@@ -285,7 +285,7 @@ fn choice(app: &SolveApp, id: &str, label: &str, params: Value, current: &Value)
 
 /// The viewport menu's Display States submenu: save what is shown now, and switch to a saved state.
 fn display_states_item(app: &SolveApp) -> Item {
-    let mut item = act("ui.displayStates", solidcraft_ui_text::tr("ui.displayStates"), "folder");
+    let mut item = act("ui.displayStates", tr!("ui.displayStates"), "folder");
     item.children.extend(display_save_items(app));
     let states: Vec<_> = app.session.doc.visible_display_states().take(50).collect();
     if !states.is_empty() {
@@ -301,12 +301,8 @@ fn display_states_item(app: &SolveApp) -> Item {
 /// active configuration only (#5309).
 fn display_save_items(app: &SolveApp) -> Vec<Item> {
     vec![
-        act("ui.displaySave", solidcraft_ui_text::tr("cmd.display_save"), "list"),
-        act("ui.displaySaveConfiguration", solidcraft_ui_text::tr("ui.displaySaveForConfiguration"), "list").on(app
-            .session
-            .doc
-            .active_configuration_id()
-            .is_some()),
+        act("ui.displaySave", tr!("cmd.display_save"), "list"),
+        act("ui.displaySaveConfiguration", tr!("ui.displaySaveForConfiguration"), "list").on(app.session.doc.active_configuration_id().is_some()),
     ]
 }
 

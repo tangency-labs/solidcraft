@@ -3250,7 +3250,7 @@ fn display_state_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, act
     let r = node_row(
         rows,
         Spec { key, ..Default::default() },
-        Row { depth, fold: Some(open), icon: "folder", label: solidcraft_ui_text::tr("ui.displayStates"), ..Default::default() },
+        Row { depth, fold: Some(open), icon: "folder", label: tr!("ui.displayStates"), ..Default::default() },
     );
     if r.fold || r.clicked {
         toggle(app, key, false);
@@ -3263,8 +3263,8 @@ fn display_state_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, act
     }
     let names: Vec<String> = app.session.doc.visible_display_states().map(|(_, v)| v.name.clone()).collect();
     let active = app.session.active_display_state().map(str::to_string);
-    let hint_on = solidcraft_ui_text::tr("ui.displayStateActive");
-    let hint_off = solidcraft_ui_text::tr("ui.apply");
+    let hint_on = tr!("ui.displayStateActive");
+    let hint_off = tr!("ui.apply");
     for name in names {
         let on = active.as_deref() == Some(name.as_str());
         let state_key = format!("displaystate:{name}");
@@ -3322,19 +3322,15 @@ pub fn save_display_state_in(app: &mut SolveApp, name: Option<&str>, configurati
 pub fn display_state_items(app: &SolveApp, name: &str) -> Vec<Item> {
     // Whose the state is, and the move to the other kind (only while a configuration is active).
     let own = matches!(app.session.doc.find_display_state(name), Some((solidcraft_engine::doc::display_state::DisplayScope::Configuration(_), _)));
-    let (label, scope) = if own {
-        (solidcraft_ui_text::tr("ui.displayForAllConfigurations"), "all")
-    } else {
-        (solidcraft_ui_text::tr("ui.displayForThisConfiguration"), "configuration")
-    };
+    let (label, scope) = if own { (tr!("ui.displayForAllConfigurations"), "all") } else { (tr!("ui.displayForThisConfiguration"), "configuration") };
     let move_item = Item::action("display.scope", label, "list").with(json!({ "state": name, "scope": scope })).on(app
         .session
         .doc
         .active_configuration_id()
         .is_some());
     vec![
-        Item::action("ui.displayApply", solidcraft_ui_text::tr("ui.apply"), "activate").with(json!({ "state": name })),
-        Item::action("ui.displayUpdate", solidcraft_ui_text::tr("ui.displayUpdate"), "update").with(json!({ "state": name })),
+        Item::action("ui.displayApply", tr!("ui.apply"), "activate").with(json!({ "state": name })),
+        Item::action("ui.displayUpdate", tr!("ui.displayUpdate"), "update").with(json!({ "state": name })),
         move_item,
         Item::sep(),
         Item::action("ui.rename", "Rename", "rename").with(json!({ "display_state": name })),
