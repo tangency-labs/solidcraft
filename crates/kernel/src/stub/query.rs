@@ -170,6 +170,15 @@ impl FaceSurface {
     }
 }
 
+/// The points of face `face` of `body`'s surface nearest each of `points`, as the kernel holding
+/// the body answers ([`crate::Body::face_surface_points`]).
+///
+/// # Errors
+/// Where that kernel gives no answer: the stub reads no record.
+pub fn face_surface_points(body: &crate::Body, face: usize, points: &[[f64; 3]]) -> Result<Vec<Option<[f64; 3]>>, QueryRefused> {
+    body.face_surface_points(face, points).map_err(|e| QueryRefused(e.to_string()))
+}
+
 /// Whether face `face`'s form turns: none, in the stub build.
 #[must_use]
 pub fn face_form_turns(_record: &Brep, _face: usize) -> Option<bool> {

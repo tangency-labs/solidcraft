@@ -28,8 +28,8 @@ use super::CommandSpec;
 use super::design_link::{absolute, link_presence, same_file, stored};
 use crate::params::{bad, str_};
 use crate::schema::drawing::{
-    DrawingCreateParams, DrawingSetParams, SheetTemplateChange, TemplateApplyParams, TemplateApplyResult, TemplateEntry, TemplateListParams,
-    TemplateListResult, TemplateSaveParams, TemplateSaveResult,
+    DrawingCreateParams, DrawingOpenParams, DrawingReplyKind, DrawingSetParams, DrawingSheetShortReply, DrawingShortReply, SheetTemplateChange,
+    TemplateApplyParams, TemplateApplyResult, TemplateEntry, TemplateListParams, TemplateListResult, TemplateSaveParams, TemplateSaveResult,
 };
 use crate::schema::drawing_view::{LineGroupParam, TangentEdgesParam};
 use crate::schema::{TypedContract, output_schema_for};
@@ -39,6 +39,7 @@ use crate::{EngineError, Result, Session};
 /// The longest template or source file path taken, in bytes, as the sheet export's.
 const MAX_PATH_BYTES: usize = 4096;
 const CREATE_CONTRACT: TypedContract<DrawingCreateParams> = TypedContract::new();
+const OPEN_CONTRACT: TypedContract<DrawingOpenParams> = TypedContract::new();
 const SET_CONTRACT: TypedContract<DrawingSetParams> = TypedContract::new();
 const TEMPLATE_APPLY_CONTRACT: TypedContract<TemplateApplyParams> = TypedContract::new();
 const TEMPLATE_LIST_CONTRACT: TypedContract<TemplateListParams> = TypedContract::new();
@@ -46,7 +47,7 @@ const TEMPLATE_SAVE_CONTRACT: TypedContract<TemplateSaveParams> = TypedContract:
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("drawing.create", "Create Drawing", crate::checked!("drawing.create", create)).any_part().icon("new").doc_only().contract(&CREATE_CONTRACT).params(
-        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: the template's, 3.5 for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model) → as drawing.inspect",
+        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: the template's, 3.5 for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model). reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}]})",
     ),
     CommandSpec::new("drawing.template.apply", "Apply Drawing Template", crate::checked!("drawing.template.apply", template_apply))
         .in_drawing()
@@ -83,12 +84,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .params("→ drawings: [{id, name, sheets (how many), open}], by name, then id"),
-    CommandSpec::new("drawing.open", "Open Drawing", open)
+    CommandSpec::new("drawing.open", "Open Drawing", crate::checked!("drawing.open", open))
         .any_part()
         .icon("open")
         .noundo()
         .doc_only()
-        .params("drawing: id (from drawing.list) or name (one only one drawing has) → as drawing.inspect. The drawing commands then change it; the model's wait until drawing.close"),
+        .contract(&OPEN_CONTRACT)
+        .params("drawing: id (from drawing.list) or name (one only one drawing has); reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}]}). The drawing commands then change it; the model's wait until drawing.close"),
     CommandSpec::new("drawing.close", "Close Drawing", close)
         .any_part()
         .icon("close")
@@ -256,7 +258,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         // As drawing.table.add does: what is printed doesn't move when the design changes.
         let _ = super::bom::keep_shown_numbers(s, request);
     }
-    inspect(s, &Value::Null)
+    drawing_reply(s, request.reply)
 }
 
 /// The whole path of the design file `given` names as a new drawing's source, or why it can't be one,
@@ -398,8 +400,35 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn open(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: DrawingOpenParams = crate::schema::read("drawing.open", p)?;
     s.open_drawing = Some(named("drawing.open", s, p)?);
-    inspect(s, &Value::Null)
+    drawing_reply(s, request.reply)
+}
+
+/// Avoid inspecting title blocks and their text when only the drawing's identity is needed.
+fn drawing_reply(s: &mut Session, reply: DrawingReplyKind) -> Result<Value> {
+    if reply == DrawingReplyKind::Full {
+        return inspect(s, &Value::Null);
+    }
+    let d = s.drawing("drawing.inspect")?;
+    let mut views = BTreeMap::<u64, usize>::new();
+    for view in &d.views {
+        *views.entry(view.sheet).or_default() += 1;
+    }
+    let reply = DrawingShortReply {
+        id: ids::encode(d.id),
+        name: d.name.clone(),
+        sheets: d
+            .sheets
+            .iter()
+            .map(|sheet| DrawingSheetShortReply {
+                id: ids::encode(sheet.id),
+                name: sheet.name.clone(),
+                views: views.get(&sheet.id).copied().unwrap_or_default(),
+            })
+            .collect(),
+    };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn close(s: &mut Session, _p: &Value) -> Result<Value> {
