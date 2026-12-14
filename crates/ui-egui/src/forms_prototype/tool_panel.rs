@@ -987,7 +987,7 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
                                     .filter_map(|p| {
                                         let a = proj.to_screen(p[0])?;
                                         let b = proj.to_screen(p[1])?;
-                                        Some(solidcraft_kernel::services::forms_view_queries::pixel_segment_distance(pos.into(), a.into(), b.into()))
+                                        Some(solidcraft_kernel::form_maths::pixel_segment_distance(pos.into(), a.into(), b.into()))
                                     })
                                     .min_by(f32::total_cmp)?;
                                 (distance < 10.0).then_some((distance, index))
@@ -1266,7 +1266,6 @@ mod tests {
         assert_eq!(state.error.as_deref(), Some(failure.as_str()));
         assert!(!can_apply(state));
     }
-    use solidcraft_engine::geom::tess::from_kernel;
     #[test]
     fn tool_entry_rechecks_refinement_and_undo_without_mutating_a_refused_edit() {
         let mut app = SolveApp::new(Default::default(), Default::default());
@@ -1477,7 +1476,7 @@ mod tests {
         let geometry = solidcraft_engine::doc::kernel::face_geometry(&exact.body, native_face).unwrap();
         let [[u0, u1], [v0, v1]] = exact.body.record().faces[native_face].domain;
         let (center, _, _) = geometry.surface.derivs((u0 + u1) / 2.0, (v0 + v1) / 2.0).unwrap();
-        let pixel = proj.to_screen(from_kernel(center)).unwrap();
+        let pixel = proj.to_screen(center).unwrap();
         assert!(surface::nearest_with(&accepted, &proj, pixel, Pick::Face).is_none(), "a displayed cap cannot acquire a face owner through a click");
         let offset = egui::vec2(3.0, 3.0);
         let region = crate::selection::BoxSel::from_drag(pixel + offset, pixel - offset);

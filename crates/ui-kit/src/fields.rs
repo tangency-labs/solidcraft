@@ -1504,6 +1504,27 @@ pub fn dropdown_with_keyboard_close(ui: &mut Ui, id: &str, selected: &mut usize,
     dropdown_indexed(ui, id, selected, options, true)
 }
 
+/// In a card that grows ([`super::Panel::grow_label`]), note how much wider the dropdown drawn at
+/// `trigger` must be to show the widest of `options` in full, `lead` being what it draws before
+/// the text. The largest of the card's dropdowns is published under
+/// [`super::Panel::choice_shortfall_key`]; a card whose host does not read it keeps its width.
+/// Tokens: the dropdown's.
+fn note_choice_width<'a>(ui: &Ui, trigger: &Response, options: impl Iterator<Item = &'a str>, lead: f32) {
+    if ui.is_sizing_pass() || !ui.is_visible() {
+        return;
+    }
+    let Some(&key) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)) else {
+        return;
+    };
+    let options: Vec<&str> = options.map(solidcraft_ui_text::tr_label).collect();
+    let shortfall = super::ContentWidth::dropdown(ui, &options) + lead - trigger.rect.width();
+    let key = super::Panel::choice_shortfall_key(key);
+    ui.ctx().data_mut(|d| {
+        let noted = d.get_temp::<f32>(key).map_or(shortfall, |other| other.max(shortfall));
+        d.insert_temp(key, noted);
+    });
+}
+
 fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], close_on_keyboard: bool) -> Response {
     let before = *selected;
     let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
@@ -1520,6 +1541,7 @@ fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str
             }
         }
     });
+    note_choice_width(ui, &trigger, options.iter().copied(), 0.0);
     if *selected != before {
         trigger.mark_changed();
     }
@@ -1546,6 +1568,8 @@ pub fn dropdown_icons(ui: &mut Ui, id: &str, selected: &mut usize, options: &[(&
             }
         }
     });
+    let t = Tokens::get();
+    note_choice_width(ui, &trigger, options.iter().map(|(text, _)| *text), t.space_16 + t.space_6);
     if *selected != before {
         trigger.mark_changed();
     }

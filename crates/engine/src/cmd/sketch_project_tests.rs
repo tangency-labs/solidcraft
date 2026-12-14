@@ -945,6 +945,7 @@ fn intersecting_a_circular_edge_puts_its_points_on_the_circle() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// An edge where two cylinders meet has no closed form: Intersect crosses the spline the kernel
 /// holds for it, so the points lie on both cylinders within the edge's tolerance.
 #[test]
@@ -2636,6 +2637,34 @@ fn tilted_circular_nurbs_edges_project_as_ellipses() {
     assert_eq!(curves.len(), 1, "{curves:?}");
     assert_eq!(curves[0]["type"], "ellipse", "{curves:?}");
     assert!((curves[0]["minor_radius"].as_f64().unwrap() - 6.4).abs() < 1e-7, "{curves:?}");
+}
+
+/// A Split Face edge across a cylinder, projected into a sketch on the splitting plane, is that
+/// edge: its ellipse, half-axes 10 along x and 10 / cos 30° along y. The edge lies between two
+/// pieces of one smooth surface, so the projection's pick passed it over and took the nearest
+/// other edge, the cylinder's top rim, when that was close enough (the 30 mm cylinder: an ellipse
+/// through (10, 5), #31921), and refused the pick when it was not (the 40 mm one).
+#[test]
+fn a_split_face_edge_on_a_cylinder_projects_as_itself() {
+    let (sin, cos) = 30f64.to_radians().det_sin_cos();
+    for height in [30.0, 40.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": height, "body_name": "Body3"}));
+        run(&mut s, "solid.split_face", json!({"faces": [[10, 0, 10]], "body": "Body3", "plane": {"origin": [0, 0, 20], "normal": [0, -sin, cos]}}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, cos, sin]}}));
+        // A point on the edge, 60° round from +X, on the long piece of the split.
+        let (x, y) = (5.0, 10.0 * 60f64.to_radians().det_sin());
+        let r = run(&mut s, "sketch.project", json!({"refs": [{"edge": [x, y, 20.0 + y * sin / cos], "body": "Body3"}]}));
+        let st = s.model.state();
+        let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        let link = r["links"][0]["link"].as_str().unwrap();
+        let points: Vec<cad_values::Vec2> = sk.link_curves(link).into_iter().flat_map(|ci| sk.polyline(ci)).collect();
+        assert!(!points.is_empty(), "height {height}: {r}");
+        for q in points {
+            let e = (q.x / 10.0).det_powi(2) + (q.y * cos / 10.0).det_powi(2);
+            assert!((e - 1.0).abs() < 1e-6, "height {height}: {q:?} is off the split edge's ellipse");
+        }
+    }
 }
 
 #[test]
@@ -4437,6 +4466,7 @@ fn a_hole_rim_on_a_round_wall_projects_along_the_hole_as_its_circle() {
     assert_eq!(bar.body.validity(), Vec::<String>::new());
 }
 
+#[cfg(feature = "solidcore")]
 /// #12920, the open rim: the hole of radius 1.7 drilled along X at z = 19 breaks through the
 /// bar's top (z = 20), so its rim on the bar's round wall is open: no edge of it closes on itself.
 /// Projected along the hole's axis, an edge of that rim is one arc of the hole's circle, centre
@@ -4930,6 +4960,7 @@ fn bossed_plate() -> Session {
     s
 }
 
+#[cfg(feature = "solidcore")]
 /// How the whole-body projection on `sketch` compares with the true outline: the farthest a point
 /// of it lies from the true projection, and the most it falls short of the body's extent in any of
 /// 16 directions (a missing stretch of outline falls short somewhere). The truth is every edge of
@@ -4992,6 +5023,7 @@ fn against_true_outline(s: &Session, sketch: u64) -> (f64, f64) {
     (off, short)
 }
 
+#[cfg(feature = "solidcore")]
 /// A whole body projected on a sketch tilted to it (the 45 degree plane of the design it came from,
 /// and the plane square to the Home view) is its exact outline: every round of the plate is a
 /// circle about the vertical, which a slant shows as an ellipse, so the outline holds elliptical
@@ -6235,6 +6267,7 @@ fn filleted_spline_blob(s: &mut Session) {
     run(s, "solid.fillet", json!({"edges": [[30, 0, 10]], "radius": 2}));
 }
 
+#[cfg(feature = "solidcore")]
 /// A sketch on the top face of the filleted blob got the rail as two splines of 499 and 37
 /// control points (the 500-point budget split it). It gets one spline now, the rail read without
 /// the knot copies it loses exactly (its pieces meet with one tangent and one speed): no knot
@@ -6289,6 +6322,7 @@ fn a_sketch_on_a_filleted_spline_walls_top_face_gets_the_rim_as_one_spline() {
     run(&mut s, "solid.extrude", json!({"sketch": "Top", "distance": 3, "operation": "join", "targets": ["Blob"]}));
 }
 
+#[cfg(feature = "solidcore")]
 /// The owner's case (12-06): a filleted closed spline wall. The round between a wall pushed
 /// straight out of a plane and that plane is built on the profile itself (solidcore's
 /// `fillet_section::wall_plane`), so its rim on the top face is the profile's offset by the
@@ -6347,6 +6381,40 @@ fn a_filleted_spline_walls_rim_is_the_profiles_offset_as_one_compact_spline() {
     assert_eq!(lc.len(), 1, "one curve for the one rim edge: {lc:?}");
     let n = lc[0]["points"].as_array().unwrap().len();
     assert!(n <= rim_points, "the projection holds {n} points, the rim {rim_points}");
+}
+
+#[cfg(feature = "solidcore")]
+/// An open spline edge: a D (an open fit spline closed by a line) extruded 10, the spline's top
+/// edge rounded r 2. Its traced rails run past the edge's vertices; the round is built on the run
+/// of the profile they cover, so its rim on the top face is one compact spline (the traced build
+/// gave 193 and 199 control points to the two edges along the spline), the offset of the profile
+/// by the radius, and a sketch on the top face finds the one region inside it.
+#[test]
+fn a_filleted_open_spline_edges_rim_is_the_profiles_offset_as_one_compact_spline() {
+    use solidcraft_kernel::api::record::brep::Curve as RecCurve;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 14], [30, 20], [50, 12], [60, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new_body", "body_name": "D"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[30, 20, 10]], "radius": 2}));
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| b.name == "D").unwrap();
+    let record = body.body.record();
+    let spline_points = |e: &solidcraft_kernel::api::record::brep::Edge| match &e.curve {
+        RecCurve::Spline { points, .. } => Some(points.len()),
+        RecCurve::RationalSpline { homogeneous, .. } => Some(homogeneous.len()),
+        _ => None,
+    };
+    let on_top =
+        |e: &solidcraft_kernel::api::record::brep::Edge| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - 10.0).abs() < 1e-6);
+    let rim = record.edges.iter().find(|e| on_top(e) && spline_points(e).is_some()).unwrap();
+    let rim_points = spline_points(rim).unwrap();
+    assert!(rim_points < 193 / 2, "the rim holds {rim_points} control points");
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 5, 10]}, "name": "Top"}));
+    let si = inspect(&mut s);
+    assert_eq!(si["profiles"].as_array().unwrap().len(), 1, "{}", si["profiles"]);
 }
 
 /// `fillet-rim-sketch-0.51.2.sc`, saved by the released SolidCraft 0.51.2: the filleted blob, a
@@ -7427,6 +7495,7 @@ fn a_3d_point_is_made_coincident_with_another_sketchs_point() {
     assert!((point.x - 60.0).abs() < 1e-6 && (end.x - 60.0).abs() < 1e-6, "{point:?} {end:?}");
 }
 
+#[cfg(feature = "solidcore")]
 /// Offset Curve from an imported ellipse rim (#31155). The edge picked, its nearest point (where
 /// the link finds the edge again) and the side come from the curve closest-point query on the
 /// edge's parameter curve, which #31155 answers with the certified ellipse method for an ellipse
@@ -7466,6 +7535,7 @@ fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
         from: Box::new(from),
         distance: 1.0,
         tolerance: None,
+        flip: false,
     };
     let (found, _, r) = solidcraft_doc::project::face_offset(&st, &src).unwrap_or_else(|e| panic!("{e}"));
     let mut far = 0.0f64;

@@ -262,7 +262,7 @@ const STALE_MOTION_MS: f64 = 500.0;
 const PLUGIN_QUIET_MS: f64 = 300.0;
 
 /// Picking and feedback use the same placed geometry as the joint preview. The inverse
-/// placement maps a primary re-pick back to the unchanged document's coordinates.
+/// placement maps a primary re-pick back to where the part shows without the preview.
 pub struct JointInteraction {
     pub source_revision: u64,
     /// The solver's actual fixed roots, including its implicit root for a floating assembly.
@@ -1530,6 +1530,7 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
                 | "sketch.chamfer.distance_angle"
                 | "sketch.insert_svg"
                 | "sketch.insert_dxf"
+                | "surface.offset_curve"
         ) || matches!(
             if command == "timeline.redefine" { params.get("command").and_then(Value::as_str) } else { Some(command.as_str()) },
             Some("construct.plane.along_path" | "solid.transform_face")
@@ -2510,14 +2511,24 @@ pub(crate) fn sketch_changes(
         .enumerate()
         .filter_map(|(i, p)| if old_points.get(p.id.as_str()) == Some(&p.pos) { None } else { Some(i) })
         .collect::<Vec<_>>();
-    // Drawn 3D curves only: a linked one follows the model, which a sketch tool does not change.
+    // Drawn 3D curves, and linked ones whose link is new or reads something else now (an Offset
+    // Curve added or changed, #22414): a link that stays as it was follows the model, which a
+    // sketch tool does not change.
     let old_wires = old.into_iter().flat_map(|s| s.sketch.wires.iter().map(|w| (w.id.as_str(), &w.pts))).collect::<std::collections::HashMap<_, _>>();
+    let relinked = |link: &str| {
+        let source = |s: &solidcraft_engine::doc::SolvedSketch| s.sketch.link(link).map(|l| l.source.clone());
+        old.and_then(source) != source(sketch.as_ref())
+    };
     let wires = sketch
         .sketch
         .wires
         .iter()
         .enumerate()
-        .filter_map(|(i, w)| if w.link.is_some() || old_wires.get(w.id.as_str()) == Some(&&w.pts) { None } else { Some(i) })
+        .filter_map(|(i, w)| {
+            let changed = old_wires.get(w.id.as_str()) != Some(&&w.pts);
+            let shown = changed && w.link.as_deref().is_none_or(relinked);
+            shown.then_some(i)
+        })
         .collect::<Vec<_>>();
     if indices.is_empty() && points.is_empty() && wires.is_empty() {
         None
@@ -2672,9 +2683,16 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
     if app.preview.rolled_back {
         return;
     }
+    // Offset Curve's result is a linked 3D curve of the sketch being edited, which only this
+    // sketch preview draws (#22414).
     if !app.dialog.as_ref().is_some_and(|d| {
-        matches!(d.kind, crate::dialogs::Kind::SketchModify(_) | crate::dialogs::Kind::InsertDrawing(_) | crate::dialogs::Kind::InsertAirfoil(_))
-            && d.previews()
+        matches!(
+            d.kind,
+            crate::dialogs::Kind::SketchModify(_)
+                | crate::dialogs::Kind::InsertDrawing(_)
+                | crate::dialogs::Kind::InsertAirfoil(_)
+                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(_))
+        ) && d.previews()
     }) {
         return;
     }
