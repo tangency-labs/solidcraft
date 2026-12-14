@@ -4358,7 +4358,7 @@ impl Entry {
 
 /// A dimension's last drawing, or a note's or a balloon's, and what it was drawn from: its record, the
 /// world state, its view's drawing (by serial, which holds its frame), the centre annotations it
-/// measures, the drawing's lettering and, for one that reads the document, the document's revision
+/// measures or its leaders end on, the drawing's lettering and, for one that reads the document, the document's revision
 /// ([`Annotation::reads_document`]). Kept as a view's entry is ([`Entry`]).
 #[derive(Clone)]
 struct DimensionEntry {
@@ -4372,9 +4372,10 @@ struct DimensionEntry {
     serial: u64,
 }
 
-/// A centre annotation a dimension measures, as the drawing held it when the dimension was read: a
-/// dimension reads where it is and how far its strokes run along the extension lines, so an edit of it
-/// reads the dimension again, and an edit of anything else on the sheet doesn't. Held, so an `Arc` the
+/// A centre annotation a dimension measures or a note's leader ends on, as the drawing held it when
+/// the record was read: a dimension reads where it is and how far its strokes run along the extension
+/// lines, and a leader where it is, so an edit of it reads the record again, and an edit of anything
+/// else on the sheet doesn't. Held, so an `Arc` the
 /// drawing still shares is the same record, as [`Annotation::is`] holds a dimension's.
 #[derive(Clone)]
 enum MeasuredCentre {
@@ -4385,16 +4386,20 @@ enum MeasuredCentre {
 
 impl MeasuredCentre {
     /// The centre annotations `record` measures in `d`, in `DimensionKind::centre_annotations`'s
-    /// order, each none once deleted: none at all for any other record.
+    /// order, or a note's leaders end on (#32487), each none once deleted: none at all for a balloon.
     fn of(d: &Drawing, record: &Annotation) -> Vec<Option<MeasuredCentre>> {
-        let Annotation::Dimension(dimension) = record else { return Vec::new() };
+        let named = match record {
+            Annotation::Dimension(dimension) => dimension.kind.centre_annotations(),
+            Annotation::Note(note, _) => note.centre_annotations(),
+            Annotation::Balloon(_) => return Vec::new(),
+        };
         let held = |id: u64| {
             let mark = d.centre_marks.index_of(id).and_then(|at| d.centre_marks.get(at)).map(|m| MeasuredCentre::Mark(m.clone()));
             let line = || d.centre_lines.index_of(id).and_then(|at| d.centre_lines.get(at)).map(|l| MeasuredCentre::Line(l.clone()));
             let circle = || d.centre_circles.index_of(id).and_then(|at| d.centre_circles.get(at)).map(|c| MeasuredCentre::Circle(c.clone()));
             mark.or_else(line).or_else(circle)
         };
-        dimension.kind.centre_annotations().into_iter().map(held).collect()
+        named.into_iter().map(held).collect()
     }
 
     /// Whether `was` and `now` hold the same records, each the same `Arc`.

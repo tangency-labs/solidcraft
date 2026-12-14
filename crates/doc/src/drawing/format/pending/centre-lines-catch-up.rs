@@ -72,6 +72,17 @@
 //! saved, through a save, without drawing it; until it is updated it won't delete the centre
 //! annotations or the view such a dimension names (`drawing/newer.rs`).
 //!
+//! A note's leader can end on a centre annotation of its view: an anchor `centre` with its `view`
+//! and `on`, or a branch `centre`, each naming a centre mark (`mark`), a centre line (`line`) or
+//! one of its own ends (`line_end` with `end` 0 or 1), or a pitch circle's centre (`circle`), by
+//! id, as a dimension between centres names the same end. A leader on a centre line ends on its
+//! middle. It is lost while that annotation is deleted. A placed symbol's anchor can be one too.
+//! Every other note and placed symbol saves as before, byte for byte, and an older drawing has
+//! none, so nothing in it is rewritten. v0.64.0 reads such an anchor or branch as none it knows, so
+//! it lists the note or placed symbol as one it doesn't understand and keeps it as it was saved,
+//! through a save, without drawing it; until it is updated it won't delete the centre annotations
+//! or the view such a note names (`drawing/newer.rs`).
+//!
 //! A drawing can save `auto_centres`: whether new views start with automatic centre marks
 //! (`new_views`: a base view on, a view made from another as its parent has them) and `kinds`,
 //! which automatic marks and lines its views draw (`holes`, other round edges `rounds`, centre

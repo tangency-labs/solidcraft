@@ -106,6 +106,9 @@ impl From<CentreLine> for Stored {
 /// They are also the names the edit command takes.
 pub const ENDS: [&str; 2] = ["a", "b"];
 
+/// Why a centre line whose ends coincide in its view isn't drawn, and a leader on it has no middle.
+pub(super) const COINCIDE: &str = "the centre-line endpoints coincide in the view";
+
 impl CentreLine {
     /// How far each end runs past its point on paper, in [`ENDS`] order.
     pub fn ends(&self) -> [f64; 2] {
@@ -144,7 +147,7 @@ impl Document {
                 let basis = drawing.resolve_view(line.view)?.basis;
                 let found = ends_in_view(&mut lookup, &line.runs, &basis).and_then(|(points, exact)| {
                     if !solidcraft_feature_drawing::ops::paper_gaps::projected_endpoints_are_distinct(basis, points) {
-                        Err(Status::Unmeasurable("the centre-line endpoints coincide in the view".into()))
+                        Err(Status::Unmeasurable(COINCIDE.into()))
                     } else {
                         Ok((points, exact))
                     }

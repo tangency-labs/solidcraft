@@ -1588,7 +1588,8 @@ impl Drawing {
             match a {
                 Anchor::Edge { edge, .. } => name(&mut edge.body, old, new),
                 Anchor::Corner { point: p, .. } => point(p, old, new),
-                Anchor::Sheet(_) | Anchor::View(_) => {}
+                // A centre annotation follows the rename with the annotation.
+                Anchor::Sheet(_) | Anchor::View(_) | Anchor::Centre { .. } => {}
             }
         }
         fn controls(c: &mut gdt::Controls, old: &str, new: &str) {
@@ -1687,6 +1688,7 @@ impl Drawing {
                 match b {
                     Branch::Edge(e) => name(&mut e.body, old, new),
                     Branch::Corner(p) => point(p, old, new),
+                    Branch::Centre(_) => {}
                 }
             }
         }

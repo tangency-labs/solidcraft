@@ -6302,6 +6302,35 @@ fn a_dimension_on_a_centre_line_is_read_again_only_when_the_line_changes() {
     settled(&mut s, sheet);
     assert_ne!(serial(&s), read, "the line's edit reads it again");
 }
+/// A note's leader on a centre line is read again as a dimension on it is (#32487): with the line
+/// deleted the provider reads the note again and draws no arrowhead to it, and an undo draws it back,
+/// each time as a one-shot build draws the sheet.
+#[test]
+fn a_note_on_a_centre_line_loses_its_leader_on_the_sheet_while_the_line_is_deleted() {
+    let (mut s, sheet, front, line) = post_with_centre_line();
+    let anchor = json!({"centre": {"view": ids::encode(front), "centre": {"line": ids::encode(line)}}});
+    let note = id_in(run(&mut s, "drawing.note.add", json!({"anchor": anchor, "at": [40, 30], "content": "Axis"})), "note");
+    // The arrowheads the note's group fills: none once its leader is lost or the note isn't drawn.
+    let arrows = |view: &SheetView| {
+        let group = view.scene.groups.iter().find(|g| g.object == note);
+        group.map_or(0, |g| g.items.iter().filter(|item| matches!(item, Item::Fill { .. })).count())
+    };
+    let pointed = settled(&mut s, sheet);
+    assert_eq!(arrows(&pointed), 1, "one leader, to the line's middle");
+    assert_eq!(bytes(&pointed.scene), bytes(&built(&s, sheet).scene));
+    let serial = |s: &Session| s.drawing_scenes.dimensions[&note].serial;
+    let read = serial(&s);
+
+    run(&mut s, "drawing.center_line.remove", json!({"line": ids::encode(line)}));
+    let lost = settled(&mut s, sheet);
+    assert_ne!(serial(&s), read, "the line's removal reads the note again");
+    assert_eq!(arrows(&lost), 0, "no leader to a deleted line");
+    assert_eq!(bytes(&lost.scene), bytes(&built(&s, sheet).scene));
+
+    run(&mut s, "edit.undo", json!({}));
+    let back = settled(&mut s, sheet);
+    assert_eq!(bytes(&back.scene), bytes(&pointed.scene), "the undo draws the leader again");
+}
 /// Dimensions and centre annotations share the provider's cache; neither edit can discard the
 /// other, and the title block stays above both as in a sheet with dimensions alone.
 #[test]
