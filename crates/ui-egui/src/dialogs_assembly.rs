@@ -1357,7 +1357,8 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
         {
             app.set_status(error, true);
         }
-        app.session.undo = history;
+        // The create's step takes the moves and the folder back too: a new step when they took any.
+        solidcraft_engine::put_back_undo(&mut app.session.undo, history);
         Ok(())
     })())
 }

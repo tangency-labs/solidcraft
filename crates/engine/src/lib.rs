@@ -1296,6 +1296,19 @@ pub fn fold_undo<'a>(undo: &'a mut Vec<Snapshot>, first: usize, label: Option<&s
     Some(step)
 }
 
+/// Put back `kept`, the history taken out of `undo` while changes ran that belong to its top step:
+/// the steps they took, in `undo` now, are dropped, and the top step, which takes those changes
+/// back too, is a new step ([`Snapshot::renew_serial`]). With none dropped it keeps its serial
+/// (#25482).
+pub fn put_back_undo(undo: &mut Vec<Snapshot>, mut kept: Vec<Snapshot>) {
+    if !undo.is_empty()
+        && let Some(top) = kept.last_mut()
+    {
+        top.renew_serial();
+    }
+    *undo = kept;
+}
+
 /// Commands evaluated in isolation, ready for an atomic handoff to their source session.
 pub struct ComputedCommands {
     source: Session,

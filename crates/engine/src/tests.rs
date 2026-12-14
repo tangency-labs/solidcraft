@@ -14224,3 +14224,23 @@ fn fold_undo_gives_a_folded_step_a_new_serial() {
     assert!(fold_undo(&mut undo, 2, Some("Past")).is_none());
     assert_eq!(undo.len(), 2);
 }
+
+/// Putting back a history taken out while steps were taken drops them and gives its top step a
+/// new serial; with none taken, the top step keeps its serial (#25482).
+#[test]
+fn put_back_undo_renews_the_top_step_only_when_steps_were_dropped() {
+    let doc = Arc::new(Document::new("put back"));
+    let mut undo: Vec<Snapshot> = (0..2).map(|_| Snapshot::with_doc(doc.clone())).collect();
+    let top = undo[1].serial;
+    let kept = std::mem::take(&mut undo);
+    put_back_undo(&mut undo, kept);
+    assert_eq!(undo.len(), 2);
+    assert_eq!(undo[1].serial, top, "nothing dropped: the top step keeps its serial");
+
+    let kept = std::mem::take(&mut undo);
+    undo.push(Snapshot::with_doc(doc.clone()));
+    let dropped = undo[0].serial;
+    put_back_undo(&mut undo, kept);
+    assert_eq!(undo.len(), 2, "the step taken meanwhile is dropped");
+    assert!(undo[1].serial != top && undo[1].serial != dropped, "the top step kept an old serial");
+}

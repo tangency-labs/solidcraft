@@ -379,12 +379,15 @@ pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
 fn folded<T>(app: &mut SolveApp, k: &mut Tx, run: impl FnOnce(&mut SolveApp) -> T) -> T {
     let mut undo = std::mem::take(&mut app.session.undo);
     let out = run(app);
-    let pushed = std::mem::take(&mut app.session.undo);
-    if !k.folded && !pushed.is_empty() {
+    if !k.folded && !app.session.undo.is_empty() {
+        let pushed = std::mem::take(&mut app.session.undo);
         undo.extend(pushed);
         k.folded = true;
+        app.session.undo = undo;
+    } else {
+        // A later change belongs to the dialog's step, which then takes it back too: a new step.
+        solidcraft_engine::put_back_undo(&mut app.session.undo, undo);
     }
-    app.session.undo = undo;
     out
 }
 

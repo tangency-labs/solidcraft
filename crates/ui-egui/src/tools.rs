@@ -958,10 +958,17 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
                     } else {
                         // Endpoint inference is part of this drawing. Preserve its original
                         // undo history even when the history is already at the engine's cap.
-                        let history = dimensioned.then(|| std::mem::take(&mut app.session.undo));
+                        let history = dimensioned.then(|| (app.session.doc.clone(), std::mem::take(&mut app.session.undo)));
                         crate::inference::commit(app, id, b.0, b.1.as_deref());
                         crate::sketch_tools::constrain_lined(app, &mut tool, &[a.0, b.0], &before);
-                        if let Some(history) = history {
+                        if let Some((doc, mut history)) = history {
+                            // The drawing's step takes what they added back too: a new step. The
+                            // calls above put back the history they took, so the design tells.
+                            if !std::sync::Arc::ptr_eq(&doc, &app.session.doc)
+                                && let Some(top) = history.last_mut()
+                            {
+                                top.renew_serial();
+                            }
                             app.session.undo = history;
                         }
                     }
@@ -1031,7 +1038,7 @@ pub(crate) fn draw(app: &mut SolveApp, t: &Tool, mut params: Value) -> Result<Va
         // type while retaining the draw's undo history, including at the history limit.
         let history = std::mem::take(&mut app.session.undo);
         crate::sketch_palette::apply_mode(app, t.cmd, &result);
-        app.session.undo = history;
+        solidcraft_engine::put_back_undo(&mut app.session.undo, history);
         // A box typed `name = expression` defined the parameter `name` (#7567).
         let defined: Vec<_> = result["defined"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|name| format!("`{name}`")).collect();
         match defined.as_slice() {
