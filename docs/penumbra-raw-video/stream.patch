@@ -1,0 +1,18 @@
+diff --git a/crates/gpu/src/wavefront/film.rs b/crates/gpu/src/wavefront/film.rs
+index 6f0dea1..6079bfa 100644
+--- a/crates/gpu/src/wavefront/film.rs
++++ b/crates/gpu/src/wavefront/film.rs
+@@ -674,6 +674,13 @@ impl ImageWork for TiledWork {
+             if let Some(exr) = self.exr.take() {
+                 self.exr_bytes = Some(exr.finish()?);
+             }
++            if std::env::var("VIDEO_RGBA").as_deref()==Ok("1") {
++                use std::io::Write;
++                let start=std::time::Instant::now();
++                std::io::stdout().lock().write_all(&self.rgba).map_err(|_|invalid("raw frame sink failed"))?;
++                eprintln!("rgba bytes={} write_us={}",self.rgba.len(),start.elapsed().as_micros());
++                if !self.options.linear_exr {return Ok(TaskPoll::Complete(Vec::new()));}
++            }
+             self.png = Some(PngTask::new(&self.request, std::mem::take(&mut self.rgba), self.cancel.clone())?);
+             return Ok(TaskPoll::Pending(Progress { phase: Phase::Encoding, done: 0, total: u64::from(height) }));
+         }
