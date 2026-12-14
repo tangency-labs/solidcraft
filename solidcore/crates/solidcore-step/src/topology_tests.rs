@@ -399,6 +399,64 @@ fn a_corner_written_as_two_vertices_at_one_point_is_one_vertex() {
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
 }
 
+/// tangency-labs/solidcraft#31758: the cube's first edge starts at a second vertex at its
+/// corner's point, and an edge on a LINE of no length joins the corner's own vertex to it, in
+/// the loops of the two faces that use that edge, once each way. The edge is left out of both
+/// loops and the two vertices are one: a closed solid, as without it, not surfaces with the
+/// two faces left out ("a closed edge on a line"), whether the edge's LINE is written bare or
+/// as a SURFACE_CURVE's 3D curve.
+#[test]
+fn a_line_edge_of_no_length_between_two_vertices_at_one_point_is_left_out_of_its_loops() {
+    for wrapped in [false, true] {
+        let mut w = W::default();
+        let faces = box_faces(&mut w, [0.0; 3], [10.0, 20.0, 30.0], BoxStyle { dup_vertex: Some(0.0), ..Default::default() }, &mut |_, _| Vec::new());
+        let id = |line: &str| line.trim_start_matches('#').split('=').next().unwrap().parse::<u64>().unwrap();
+        let first = w.s.lines().find(|l| l.contains("=EDGE_CURVE(")).unwrap().to_string();
+        let twin: u64 = first.split('#').nth(2).unwrap().trim_end_matches(',').parse().unwrap();
+        // The corner's own vertex: the other VERTEX_POINT whose CARTESIAN_POINT is written as the
+        // twin's.
+        let body =
+            |n: u64| w.s.lines().find(|l| l.starts_with(&format!("#{n}="))).unwrap().split_once('=').unwrap().1.trim_end_matches(';').to_string();
+        let point_of = |n: u64| body(body(n).split('#').nth(1).unwrap().trim_end_matches(')').parse().unwrap());
+        let at = point_of(twin);
+        let corner = w.s.lines().filter(|l| l.contains("=VERTEX_POINT(")).map(id).find(|&v| v != twin && point_of(v) == at).unwrap();
+        let o = w.add(at.clone());
+        let d = w.dir([1.0, 0.0, 0.0]);
+        let v = w.add(format!("VECTOR('',#{d},1.)"));
+        let line = w.add(format!("LINE('',#{o},#{v})"));
+        // Bare, or wrapped as a surface curve is: the edge's curve is the LINE either way.
+        let curve = if wrapped { w.add(format!("SURFACE_CURVE('',#{line},(),.CURVE_3D.)")) } else { line };
+        let z = w.add(format!("EDGE_CURVE('',#{corner},#{twin},#{curve},.T.)"));
+        let (along, back) = (w.oe(z, true), w.oe(z, false));
+        // Into each loop that uses the first edge: before it where it starts at the twin, after it
+        // where it ends there.
+        let e0 = id(&first);
+        let uses: Vec<(u64, bool)> =
+            w.s.lines().filter(|l| l.contains(&format!("ORIENTED_EDGE('',*,*,#{e0},"))).map(|l| (id(l), l.contains(".T.)"))).collect();
+        assert_eq!(uses.len(), 2);
+        for (oe, forward) in uses {
+            let new = if forward { format!("#{along},#{oe}") } else { format!("#{oe},#{back}") };
+            w.s =
+                w.s.lines()
+                    .map(|l| {
+                        if l.contains("=EDGE_LOOP(") {
+                            l.replace(&format!("#{oe},"), &format!("{new},")).replace(&format!("#{oe})"), &format!("{new})"))
+                        } else {
+                            l.to_string()
+                        }
+                    })
+                    .map(|l| l + "\n")
+                    .collect();
+        }
+        let shell = closed_shell(&mut w, &faces);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('cube',#{shell})"));
+        let s = one_solid(&w.file(&[solid]));
+        assert!(!s.sheet, "wrapped: {wrapped}");
+        assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+        faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
+    }
+}
+
 #[test]
 fn cancelling_step_import_interrupts_the_shell_volume_check() {
     use solidcore_ops::cancel::{CancelToken, within};
@@ -2083,8 +2141,14 @@ fn a_cylinder_face_that_winds_is_written_as_its_cylinder() {
 
         // The whole file reads back as the strip: one face on the form that winds as far, with as
         // many edges and vertices (`one_solid` checks the record, each edge on its face too).
-        let body =
-            crate::write::product::ExportBody { name: "wound strip".into(), record: &s.brep, color: None, faces: Vec::new(), layer: String::new() };
+        let body = crate::write::product::ExportBody {
+            name: "wound strip".into(),
+            record: &s.brep,
+            color: None,
+            faces: Vec::new(),
+            layer: String::new(),
+            material: None,
+        };
         let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
         let again = one_solid(&p21::parse(&text).unwrap());
         assert_eq!(counts(&again.brep), counts(&s.brep), "from {from}");
@@ -3802,15 +3866,105 @@ fn a_solid_with_a_void() {
     let inner = closed_shell(&mut w, &inner);
     let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)"));
     let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+    let before = crate::kernel::shell_signs_certified();
     let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 0, "the estimate keeps both shells' sides: no certified enclosure");
     assert_eq!(counts(&s.brep), [3, 2, 12, 24, 16]);
     assert_eq!(s.brep.regions[0], Region { shells: vec![0], void: false });
     assert_eq!(s.brep.regions[1], Region { shells: vec![0, 1], void: false });
     assert_eq!(s.brep.regions[2], Region { shells: vec![1], void: true });
-    // Both shells' sides certified: the region lists the enclosing shell first, as declared.
+    // Both shells' sides met by the volume estimate: the region lists the enclosing shell
+    // first, as declared.
     assert!(s.enclosing_shell_first);
     faces_away(&s.brep, 0, |_| [5.0; 3]);
     // The void's faces face into the cavity, out of the material around it.
+    for (shell, p, n) in sides(&s.brep) {
+        if shell == 1 {
+            let d = sub3([5.0; 3], p);
+            assert!(d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0, "{p:?} {n:?}");
+        }
+    }
+}
+
+/// A six-shell solid, as a user's part with five voids is: the outer shell out and every void
+/// into its cavity, each side put there by the volume estimate, so the read runs no certified
+/// enclosure at all and still declares the file's shell order.
+#[test]
+fn a_solid_with_five_voids_is_oriented_without_an_enclosure() {
+    let mut w = W::default();
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let outer = closed_shell(&mut w, &outer);
+    let centres = [[1.5, 5.0, 5.0], [3.25, 5.0, 5.0], [5.0, 5.0, 5.0], [6.75, 5.0, 5.0], [8.5, 5.0, 5.0]];
+    let mut voids = Vec::new();
+    for centre in centres {
+        let lo = [centre[0] - 0.5, 4.5, 4.5];
+        let hi = [centre[0] + 0.5, 5.5, 5.5];
+        let inner = box_faces(&mut w, lo, hi, BoxStyle { flip_faces: true, ..Default::default() }, &mut |_, _| Vec::new());
+        let inner = closed_shell(&mut w, &inner);
+        voids.push(w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)")));
+    }
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},({}))", list(&voids)));
+    let before = crate::kernel::shell_signs_certified();
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 0, "six shells, no certified enclosure");
+    assert_eq!(counts(&s.brep), [7, 6, 36, 72, 48]);
+    assert!(s.enclosing_shell_first);
+    faces_away(&s.brep, 0, |_| [5.0; 3]);
+    for (shell, p, n) in sides(&s.brep) {
+        if shell > 0 {
+            let d = sub3(centres[shell - 1], p);
+            assert!(d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0, "shell {shell}: {p:?} {n:?}");
+        }
+    }
+}
+
+/// A void written facing out, as the outer shell faces: the volume estimate does not support
+/// the side its place gives it, so the certified enclosure still runs and turns it into the
+/// cavity.
+#[test]
+fn a_void_written_facing_out_is_turned_by_the_certified_check() {
+    let mut w = W::default();
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let outer = closed_shell(&mut w, &outer);
+    let inner = box_faces(&mut w, [4.0; 3], [6.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let inner = closed_shell(&mut w, &inner);
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{inner}))"));
+    let before = crate::kernel::shell_signs_certified();
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 1, "the void's side, against its place, is certified");
+    assert!(s.enclosing_shell_first);
+    faces_away(&s.brep, 0, |_| [5.0; 3]);
+    for (shell, p, n) in sides(&s.brep) {
+        if shell == 1 {
+            let d = sub3([5.0; 3], p);
+            assert!(d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0, "{p:?} {n:?}");
+        }
+    }
+}
+
+/// A solid with a void whose outer shell lists one face against its neighbours: parity repair
+/// settles the relative sides, and stage 13 then certifies every shell's absolute side, so the
+/// declared order is kept.
+#[test]
+fn a_parity_repaired_solid_with_a_void_certifies_every_shell() {
+    let mut w = W::default();
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let listed = outer.first().copied().map(|first| {
+        let against = w.add(format!("ORIENTED_FACE('',*,#{first},.F.)"));
+        let mut listed = vec![against];
+        listed.extend(outer.iter().copied().skip(1));
+        listed
+    });
+    let outer = w.add(format!("CLOSED_SHELL('',({}))", list(&listed.unwrap_or_default())));
+    let inner = box_faces(&mut w, [4.0; 3], [6.0; 3], BoxStyle { flip_faces: true, ..Default::default() }, &mut |_, _| Vec::new());
+    let inner = closed_shell(&mut w, &inner);
+    let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)"));
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+    let before = crate::kernel::shell_signs_certified();
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 2, "every repaired shell's absolute side is certified");
+    assert!(s.enclosing_shell_first);
+    faces_away(&s.brep, 0, |_| [5.0; 3]);
     for (shell, p, n) in sides(&s.brep) {
         if shell == 1 {
             let d = sub3([5.0; 3], p);

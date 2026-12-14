@@ -590,9 +590,20 @@ impl Mo {
         }
     }
 
-    /// A table that needs the wide dialog.
+    /// A dialog with a table of cells, which own Enter.
     pub fn wide(&self) -> bool {
         matches!(self, Mo::Configurations { .. } | Mo::MotionStudy { .. })
+    }
+
+    /// The dialog shows a table now, so its card takes the wide form: the configurations always,
+    /// a motion study once it has a key. A study with no key yet has no table and keeps a card's
+    /// width, so it does not cover the model it is about to move (#31525).
+    pub fn shows_table(&self) -> bool {
+        match self {
+            Mo::Configurations { .. } => true,
+            Mo::MotionStudy { tracks, configs, params, .. } => !(tracks.is_empty() && configs.is_empty() && params.is_empty()),
+            _ => false,
+        }
     }
 }
 
@@ -2551,6 +2562,43 @@ mod tests {
     /// Export Animation saves the study the dialog shows (its keys need not be saved) as a GIF,
     /// also when the name is typed without `.gif`, and the design keeps no study. The GIF plays
     /// at the dialog's rate: its 5 frames (steps 0 to 4) last 5/24 s, in hundredths.
+    /// #31525: Motion Study opens at a card's width, and takes the wide form only once it has a
+    /// key to show in its table.
+    #[test]
+    fn a_motion_study_is_a_cards_width_until_it_has_a_key() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({ "name": name })).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": {"occurrence": "B:1", "face": [40, 10, 0]}})).unwrap();
+        h.app.start("motion.study");
+        h.frames(3);
+        let card = Tokens::get().form_card_width;
+        let width = |h: &crate::scenario::Harness| crate::dialogs::card_width(h.app.dialog.as_ref().expect("the Motion Study dialog"));
+        assert_eq!(width(&h), card, "no key yet: a card's width");
+        crate::scenario::check(&mut h, &json!({"windows_fit": {"max_width": card * 1.5}})).expect("the window is drawn about a card wide");
+        let joint = h.app.session.doc.assembly.joints[0].id;
+        let Some(Kind::Motion(Mo::MotionStudy { tracks, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+            panic!("no Motion Study dialog");
+        };
+        *tracks = vec![Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (4, "90 deg".into())],
+            easings: Vec::new(),
+            curves: Vec::new(),
+        }];
+        assert_eq!(width(&h), card * 3.0, "with a key the table gets the wide form");
+        h.frames(3);
+        crate::scenario::check(&mut h, &json!({"dialog_docked": {"min": card * 3.0 - 4.0, "max": card * 3.0 + 2.0}}))
+            .expect("the window is drawn in the wide form");
+    }
+
     #[test]
     fn export_animation_saves_the_dialogs_study_as_a_gif() {
         // Drawn as the CLI draws (the headless device), as scenario shots are.
