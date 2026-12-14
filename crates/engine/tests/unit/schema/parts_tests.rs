@@ -245,3 +245,57 @@ fn a_fastener_keeps_out_of_a_drill_point_and_an_opened_wall() {
     let refused = s.execute("parts.fastener", &p).unwrap_err().to_string();
     assert!(refused.contains("must be on a cylindrical face"), "{refused}");
 }
+
+/// #30194: a drilled or counterbored hole keeps its point out of it too, and the entry edge and
+/// the floor rim seat the head at the mouth as the wall does.
+#[test]
+fn every_pick_of_a_curved_mouth_seats_the_head_at_the_mouth() {
+    use solidcraft_engine::geom::prelude::*;
+    let screw = json!({"family": "socket_head_cap_screw", "size": "M5", "length": 16});
+    for (extra, pick_z) in [(json!({"type": "drilled"}), 7.0), (json!({"type": "counterbore", "cbore_diameter": 11, "cbore_depth": 6}), 7.0)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 60, "axis": "Y"}));
+        let mut hole = json!({"position": [0, 30, 25], "diameter": 6, "depth": 20});
+        for (k, v) in extra.as_object().unwrap() {
+            hole[k] = v.clone();
+        }
+        run(&mut s, "solid.hole", hole);
+        let body = s.world_state().unwrap().bodies[0].name.clone();
+        let mut picked = screw.clone();
+        let world = s.world_state().unwrap();
+        let face = (0..64)
+            .find(|f| matches!(solidcraft_kernel::face_surface(&world.bodies[0].body, *f), Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 3.0).abs() < 1e-6))
+            .unwrap();
+        picked["picks"] = json!([{"body": body, "type": "face", "index": face, "point": [3, 30, pick_z]}]);
+        run(&mut s, "parts.fastener", picked);
+        let world = s.world_state().unwrap();
+        let bounds = world.bodies.iter().find(|b| b.name != body).unwrap().mesh().bounds();
+        // A counterbore's head goes down to its floor; a drilled hole's stays at the mouth.
+        let top = if extra["type"] == "drilled" { 30.0 } else { bounds.max.z };
+        assert!((bounds.max.z - top).abs() < 0.05 && bounds.min.z > 2.0, "{extra}: {bounds:?}");
+        assert!(bounds.max.z > 20.0, "{extra}: the head is not at the bottom: {bounds:?}");
+    }
+    // The saddle round the mouth and the circle round the floor.
+    for rim in ["mouth", "floor"] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 60, "axis": "Y"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 30, 25], "diameter": 6, "depth": 20}));
+        let world = s.world_state().unwrap();
+        let body = world.bodies[0].name.clone();
+        let query = solidcraft_kernel::query::Query::of(&world.bodies[0].body);
+        let (edge, at) = (0..64)
+            .find_map(|e| {
+                let points = query.edge_points(e, 1e-3)?;
+                let (_, p) = *points.first()?;
+                let near_axis = ((p.x * p.x + (p.y - 30.0) * (p.y - 30.0)).sqrt() - 3.0).abs() < 1e-3;
+                (near_axis && if rim == "floor" { p.z < 10.0 } else { p.z > 20.0 }).then_some((e, p))
+            })
+            .unwrap();
+        let mut picked = screw.clone();
+        picked["picks"] = json!([{"body": body, "type": "edge", "index": edge, "point": [at.x, at.y, at.z]}]);
+        run(&mut s, "parts.fastener", picked);
+        let world = s.world_state().unwrap();
+        let bounds = world.bodies.iter().find(|b| b.name != body).unwrap().mesh().bounds();
+        assert!((bounds.min.z - 9.0).abs() < 0.05 && (bounds.max.z - 30.0).abs() < 0.05, "{rim}: {bounds:?}");
+    }
+}
