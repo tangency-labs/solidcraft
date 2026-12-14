@@ -9,7 +9,7 @@
 //! within the column, below those faces (the part's own outline), the part's curves the fill
 //! cut at the column's sides joined again ([`join_run_on`]), the round on the filled part (each
 //! picked edge as rejoined across the opening — rounding the far side of a splitting pocket too,
-//! as `blend_running_out` does on straight edges — plus any separate run-on inside the column),
+//! as `blend_running_out` does where it applies — plus any separate run-on inside the column),
 //! and the column less the part as it was cut
 //! away again. The column's sides are the opening's own walls, so nothing of the fill is left
 //! outside the opening, and the round outside the column is the one on the part before the
@@ -282,7 +282,8 @@ pub(super) fn round_past_opening(
         Ok(Ok::<_, Error>(()))
     })??;
     // each picked edge on the filled part (including a far span rejoined across a splitting
-    // pocket, as `blend_running_out` does where it applies), plus any separate run-on edge inside the columns
+    // pocket, as `blend_running_out` does where it applies), plus any separate run-on edge
+    // inside the columns
     let tolerance = plans.iter().map(|p| p.tolerance).fold(0.0_f64, f64::max);
     let found = with_body("round_past_opening", &filled, |k, b| {
         let native = b.edge_list().to_vec();
