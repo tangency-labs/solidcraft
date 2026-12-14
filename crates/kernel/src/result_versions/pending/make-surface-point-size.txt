@@ -1,0 +1,1 @@
+make: small planar caps on tapered extrusions and lofts are checked for point size in model units (#32257)
