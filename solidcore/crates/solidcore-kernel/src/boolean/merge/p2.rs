@@ -43,7 +43,9 @@
 //!   of its own. `GetBrepMate(pCurve)` (`MergeEdge`) and `GetBrepMate(pOldSurface)`
 //!   (`MakeFaceuse`) are reached only for an edge or face without a mate, so they
 //!   are always null: the curve is always copied (`SmCurve::Copy`) and the surface
-//!   always copied with `CopyAndAddAnalytics`. Their `Relate` calls record nothing
+//!   copied with `CopyAndAddAnalytics`. A replacement of a B-spline with a pole
+//!   keeps the original when the replacement loses a singular side or has an invalid
+//!   sphere definition (#3706). Their `Relate` calls record nothing
 //!   observable and are not kept.
 //! - Out-params become return values; on an error the outputs are not returned
 //!   (upstream leaves `pOldRegion` null and `pNewRegion` as `MakeFace` left it).
@@ -106,7 +108,8 @@ use crate::boolean::topology_intersector::p1::{IntersectorBrep, Relations, Topol
 use crate::boolean::topology_intersector::p2::IntersectorBrepP2;
 use crate::curve::curve::p2::{Curve, CurveKind};
 use crate::error::boolean::{BooleanFailure, BooleanStage};
-use crate::error::{Failure, Result, SolidError};
+use crate::error::{native_failure, Failure, Result, SolidError};
+use crate::geom::assert_array::ObjectKey;
 use crate::geom::context::Context;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
@@ -118,7 +121,7 @@ use crate::kernel::Kernel;
 use crate::math::{max2, min2, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::surface::surface::p2::SurfaceKind;
+use crate::surface::surface::p2::{Surface, SurfaceKind};
 use crate::topology::brep::p7::{self as brep_p7, MakeFaceOptions};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::topology as topo;
@@ -130,6 +133,50 @@ use crate::topology::{
 const OP: &str = "boolean::merge::p2";
 const OP_EDGE: &str = "boolean::merge::p2::merge_edge";
 const OP_FACEUSE: &str = "boolean::merge::p2::make_faceuse";
+
+/// Copy a B-spline face with its pole and the parameterisation needed by its trims.
+fn copy_face_surface(k: &Kernel, b: &Brep, f: FaceId, surface: &Surface) -> Result<Surface> {
+    let copy = surface.copy_and_add_analytics(k)?;
+    if !matches!(surface.kind(), SurfaceKind::BSpline(_))
+        || surface.procedural_definition().is_some()
+        || !matches!(
+            copy.kind(),
+            SurfaceKind::Sphere(_) | SurfaceKind::SurfOfRevolution(_)
+        )
+    {
+        return Ok(copy);
+    }
+
+    for vertex in crate::topology::face::p4::vertices(b, f, None, false, None)? {
+        k.check_cancelled(OP_FACEUSE)?;
+        if !crate::topology::vertex::inside_face(b, vertex, f)? {
+            continue;
+        }
+
+        // The fit can open the collapsed side into a ring while staying inside
+        // the distance tolerance. Use the same singular sides that its trims use.
+        let tolerance = crate::topology::face::p2::tolerance(b, f)?;
+        let original_sides = surface
+            .get_singularities_of_face(k, tolerance, false, false)?
+            .singular;
+        let copy_sides = copy
+            .get_singularities_of_face(k, tolerance, false, false)?
+            .singular;
+        if original_sides & !copy_sides != 0 {
+            return surface.copy(k);
+        }
+
+        // A sphere fit retains the original net, but its analytic generator must
+        // also agree with that net before the new definition is used.
+        if matches!(copy.kind(), SurfaceKind::Sphere(_))
+            && native_failure(copy.assert_valid(k, None, 2, ObjectKey(0)))? != Some(true)
+        {
+            return surface.copy(k);
+        }
+        break;
+    }
+    Ok(copy)
+}
 
 /// A dereference of a null pointer upstream (undefined behaviour).
 const fn dangling(operation: &'static str, reason: &'static str) -> SolidError {
@@ -787,7 +834,6 @@ pub fn make_faceuse_attempt_with(
     let mut face_edgeuses = Vec::new();
     let mut loop_vertices = Vec::new();
     let mut edge_loops = Vec::new();
-
     // for every Faceuse->Loopuse
     for lu in eu::faceuse_loopuses(other, faceuse, false, None)? {
         // get this loopuse's edgeuses
@@ -828,7 +874,6 @@ pub fn make_faceuse_attempt_with(
         for eu_other in edgeuses {
             let other_edge =
                 eu::edge(other, eu_other)?.ok_or(dangling(OP_FACEUSE, "edge use without edge"))?;
-
             // merge the edge
             let brep_edge = merge_edge_with(
                 ctx.reborrow(),
@@ -891,7 +936,7 @@ pub fn make_faceuse_attempt_with(
         .surface
         .as_ref()
         .ok_or(dangling(OP_FACEUSE, "face without surface"))?;
-    let new_surface = other_surface.copy_and_add_analytics(ctx.kernel())?;
+    let new_surface = copy_face_surface(ctx.kernel(), other, face_to_make, other_surface)?;
     // The copy is in the other surface's parameterisation where it is of the same kind:
     // `CopyAndAddAnalytics` returns every kind but the B-spline, and a B-spline it does
     // not replace by a recognised analytic (which has its own parameterisation), as a
@@ -1062,10 +1107,7 @@ fn copy_uv_trim_curves_of_other_face(
         fu2
     };
     let plane = matches!(
-        brep.face(new_face)?
-            .surface
-            .as_ref()
-            .map(crate::surface::surface::p2::Surface::kind),
+        brep.face(new_face)?.surface.as_ref().map(Surface::kind),
         Some(SurfaceKind::Plane(_))
     );
     let other_uses = eu::faceuse_edgeuses(other, other_fu, false, None)?;

@@ -21,7 +21,8 @@ use crate::{KernelError, Result};
 /// Most hole picks.
 const MAX_PICKS: usize = 10_000;
 
-pub use solidcraft_kernel_api::op_values::UntrimHoles;
+/// The inner loops Untrim takes away (kernel-api's, so a held kernel is asked with them).
+pub use solidcraft_kernel_api::UntrimHoles;
 
 /// Face `face` of `body` (in its face order) untrimmed: the inner loops `holes` names taken
 /// away and, with `outer`, the outer boundary restored to the surface's natural bounds (an
