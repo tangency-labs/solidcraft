@@ -311,10 +311,11 @@ pub struct OnPaper {
 }
 
 /// `dimension`, read as `resolved`, on the view through `frame` (centred on the view, drawn turned by
-/// `rotation` degrees, [`solidcraft_doc::drawing::view::ResolvedView::drawn`]), its lines in `group` ending
-/// in `ends` (its first end's style and its second's, [`LineEnd`]) and its text in the drawing's `lettering`: its group, or `None` when what it measures has no place to
-/// draw on the view: it wasn't found again, or it is a single point there. It is laid out on the view's
-/// own axes, as its offset and its text's place are saved, then turned with the view about its centre.
+/// `rotation` degrees, [`solidcraft_doc::drawing::view::ResolvedView::drawn`]), its lines in `group`
+/// ending in `ends` (its first end's style and its second's, [`LineEnd`]) and its text in the drawing's
+/// `lettering`: its group, or `None` when what it measures has no place to draw on the view: it wasn't
+/// found again, or it is a single point there. It is laid out on the view's own axes, as its offset and
+/// its text's place are saved, then turned with the view about its centre.
 /// An ordinate set keeps clear of what the view draws, `shape`.
 pub fn paper_group(
     dimension: &Dimension,
