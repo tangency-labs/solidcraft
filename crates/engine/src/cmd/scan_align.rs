@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
     "cloud?: point cloud id or name | occurrence?/occurrences?/path?/paths?: mesh occurrence(s) to align (give cloud or occurrences, not both); \
      plane: {points: [[x,y,z], ...]} (>= 3 noncollinear samples) | XY|XZ|YZ | construction plane name | {origin, normal} | {face: [x,y,z]}; \
      direction: {from: [x,y,z], to: [x,y,z]} | {vector: [x,y,z]} | X|Y|Z|-X|-Y|-Z | construction axis name or id (projected into primary plane); \
-     origin: [x,y,z] | \"origin\" | {points: [[x,y,z], ...]} (their centroid: the middle of a hole or ring picked round its rim) (projected onto primary plane); \
+     origin: [x,y,z] | \"origin\" | {points: [[x,y,z], ...]} (the average of the points; points spread evenly round a hole or ring give its middle) (projected onto primary plane); \
      target?: \"world\" (default) | XY|XZ|YZ | construction plane name | {origin, x_axis, z_axis}; \
      flip_normal?: bool; flip_direction?: bool; tolerance?: mm (default 1e-6); \
      preview?: bool (compute fit residuals and transform without modifying the document); \
