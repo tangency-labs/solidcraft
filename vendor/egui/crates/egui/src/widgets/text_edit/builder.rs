@@ -1015,9 +1015,12 @@ impl<'t> TextEdit<'t> {
             && ui.memory(|mem| mem.owns_ime_events(id));
         #[cfg(target_os = "ios")]
         let ime_clip_changed = {
-            let clip = keep_clipped_ime.then(|| ui.clip_rect());
-            let changed = state.ime_clip_rect != clip;
-            state.ime_clip_rect = clip;
+            // Track the viewport's usable content rect (which shrinks when a docked keyboard
+            // appears or the window resizes) rather than `ui.clip_rect()`, so scrolling an
+            // ancestor ScrollArea does not look like keyboard reflow and snap the caret back.
+            let content_rect = keep_clipped_ime.then(|| ui.ctx().content_rect());
+            let changed = state.ime_clip_rect != content_rect;
+            state.ime_clip_rect = content_rect;
             changed
         };
         #[cfg(not(target_os = "ios"))]

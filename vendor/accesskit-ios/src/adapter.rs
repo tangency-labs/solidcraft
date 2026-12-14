@@ -44,7 +44,7 @@ use std::{ffi::c_void, ptr::null_mut};
 use crate::{
     context::{ActionHandlerNoMut, ActionHandlerWrapper, Context},
     event::{EventGenerator, QueuedEvents, layout_event, screen_changed_event},
-    filters::filter,
+    filters::{filter, filter_for_is_accessibility_element},
     node::PlatformNode,
     util::from_cg_point,
 };
@@ -56,6 +56,10 @@ enum State {
         view: WeakId<UIView>,
         action_handler: Rc<dyn ActionHandlerNoMut>,
         mtm: MainThreadMarker,
+    },
+    Activating {
+        placeholder_context: Rc<Context>,
+        action_handler: Rc<dyn ActionHandlerNoMut>,
     },
     Placeholder {
         placeholder_context: Rc<Context>,
@@ -75,6 +79,13 @@ impl Debug for State {
                 .debug_struct("Inactive")
                 .field("view", view)
                 .field("mtm", mtm)
+                .finish(),
+            State::Activating {
+                placeholder_context,
+                action_handler: _,
+            } => f
+                .debug_struct("Activating")
+                .field("placeholder_context", placeholder_context)
                 .finish(),
             State::Placeholder {
                 placeholder_context,
@@ -121,19 +132,39 @@ fn observed_notification_names() -> [&'static NSNotificationName; 9] {
 type ActivationHandlerCell = RefCell<Box<dyn ActivationHandler>>;
 type DeactivationHandlerCell = RefCell<Box<dyn DeactivationHandler>>;
 
+fn new_placeholder_context(view: WeakId<UIView>, mtm: MainThreadMarker) -> Rc<Context> {
+    let placeholder_update = TreeUpdate {
+        nodes: vec![(PLACEHOLDER_ROOT_ID, Node::new(Role::Window))],
+        tree: Some(TreeInfo::new(PLACEHOLDER_ROOT_ID)),
+        tree_id: TreeId::ROOT,
+        focus: PLACEHOLDER_ROOT_ID,
+    };
+    let placeholder_tree = Tree::new(placeholder_update, true);
+    Context::new(
+        view,
+        placeholder_tree,
+        Rc::new(ActionHandlerWrapper::new(PlaceholderActionHandler {})),
+        mtm,
+    )
+}
+
 /// Ensure `state` is `Active` or `Placeholder`. If currently `Inactive`,
-/// call the activation handler outside the state borrow and commit the
-/// resulting transition on re-borrow. If a re-entrant path moved us out
-/// of `Inactive` while the handler was running, the existing state wins.
+/// mark activation as in progress before calling the activation handler outside
+/// the state borrow so re-entrant accessibility queries do not re-enter the
+/// handler and panic on a second mutable borrow.
 fn get_or_init_context(
     state: &RefCell<State>,
     activation_handler: &ActivationHandlerCell,
 ) -> Rc<Context> {
     let (view, action_handler, mtm) = {
-        let state = state.borrow();
+        let mut state = state.borrow_mut();
         match &*state {
             State::Active(context) => return Rc::clone(context),
             State::Placeholder {
+                placeholder_context,
+                ..
+            }
+            | State::Activating {
                 placeholder_context,
                 ..
             } => return Rc::clone(placeholder_context),
@@ -141,7 +172,17 @@ fn get_or_init_context(
                 view,
                 action_handler,
                 mtm,
-            } => (view.clone(), Rc::clone(action_handler), *mtm),
+            } => {
+                let view = view.clone();
+                let action_handler = Rc::clone(action_handler);
+                let mtm = *mtm;
+                let placeholder_context = new_placeholder_context(view.clone(), mtm);
+                *state = State::Activating {
+                    placeholder_context,
+                    action_handler: Rc::clone(&action_handler),
+                };
+                (view, action_handler, mtm)
+            }
         }
     };
 
@@ -154,7 +195,11 @@ fn get_or_init_context(
             placeholder_context,
             ..
         } => Rc::clone(placeholder_context),
-        State::Inactive { .. } => match initial {
+        State::Inactive { .. } => new_placeholder_context(view, mtm),
+        State::Activating {
+            placeholder_context,
+            ..
+        } => match initial {
             Some(initial_state) => {
                 let tree = Tree::new(initial_state, true);
                 let context = Context::new(view, tree, action_handler, mtm);
@@ -163,19 +208,7 @@ fn get_or_init_context(
                 result
             }
             None => {
-                let placeholder_update = TreeUpdate {
-                    nodes: vec![(PLACEHOLDER_ROOT_ID, Node::new(Role::Window))],
-                    tree: Some(TreeInfo::new(PLACEHOLDER_ROOT_ID)),
-                    tree_id: TreeId::ROOT,
-                    focus: PLACEHOLDER_ROOT_ID,
-                };
-                let placeholder_tree = Tree::new(placeholder_update, true);
-                let placeholder_context = Context::new(
-                    view,
-                    placeholder_tree,
-                    Rc::new(ActionHandlerWrapper::new(PlaceholderActionHandler {})),
-                    mtm,
-                );
+                let placeholder_context = Rc::clone(placeholder_context);
                 let result = Rc::clone(&placeholder_context);
                 *state = State::Placeholder {
                     placeholder_context,
@@ -210,7 +243,11 @@ fn try_deactivate(state: &RefCell<State>, deactivation_handler: &DeactivationHan
         let mut state = state.borrow_mut();
         let (view, action_handler, mtm) = match &*state {
             State::Inactive { .. } => return,
-            State::Placeholder {
+            State::Activating {
+                placeholder_context,
+                action_handler,
+            }
+            | State::Placeholder {
                 placeholder_context,
                 action_handler,
             } => (
@@ -263,7 +300,9 @@ declare_class!(
                 if let (Some(state), Some(activation_handler)) =
                     (ivars.state.upgrade(), ivars.activation_handler.upgrade())
                 {
-                    let _ = get_or_init_context(&state, &activation_handler);
+                    if let Some(events) = try_activate(&state, &activation_handler) {
+                        events.raise();
+                    }
                 }
             } else if let (Some(state), Some(deactivation_handler)) =
                 (ivars.state.upgrade(), ivars.deactivation_handler.upgrade())
@@ -399,13 +438,16 @@ impl Adapter {
         &self,
         update_factory: impl FnOnce() -> TreeUpdate,
     ) -> Option<QueuedEvents> {
-        if matches!(&*self.state.borrow(), State::Inactive { .. }) {
+        if matches!(
+            &*self.state.borrow(),
+            State::Inactive { .. } | State::Activating { .. }
+        ) {
             return None;
         }
         let update = update_factory();
         let mut state = self.state.borrow_mut();
         match &mut *state {
-            State::Inactive { .. } => None,
+            State::Inactive { .. } | State::Activating { .. } => None,
             State::Placeholder {
                 placeholder_context,
                 action_handler,
@@ -495,11 +537,98 @@ impl Adapter {
         let Some(point) = from_cg_point(&view, &root, point) else {
             return null_mut();
         };
-        let node = root.node_at_point(point, &filter).unwrap_or(root);
+        let node = exposed_hit_target(root.node_at_point(point, &filter).unwrap_or(root));
         match context.get_or_create_platform_node(node.id()) {
             Some(platform_node) => Retained::autorelease_return(platform_node) as *mut _,
             None => null_mut(),
         }
+    }
+}
+
+/// Walk up from a geometric hit-test target so descendants hidden inside an
+/// accessibility leaf (such as a `Role::Label` inside a clickable `Role::Button`)
+/// resolve to that exposed leaf rather than an unexposed child.
+fn exposed_hit_target<'a>(node: accesskit_consumer::NodeRef<'a>) -> accesskit_consumer::NodeRef<'a> {
+    let mut target = node;
+    let mut cursor = node.filtered_parent(&filter);
+    while let Some(ancestor) = cursor {
+        if filter_for_is_accessibility_element(&ancestor) == FilterResult::Include {
+            target = ancestor;
+        }
+        cursor = ancestor.filtered_parent(&filter);
+    }
+    target
+}
+
+#[cfg(test)]
+mod hit_target_tests {
+    use super::exposed_hit_target;
+    use crate::filters::filter;
+    use accesskit::{Action, Node, NodeId, Point, Rect, Role, TreeId, TreeInfo, TreeUpdate};
+
+    #[test]
+    fn hit_target_collapses_leaf_label_but_keeps_nested_button_in_container() {
+        const ROOT: NodeId = NodeId(0);
+        const LEAF_BTN: NodeId = NodeId(1);
+        const LEAF_LABEL: NodeId = NodeId(2);
+        const CONTAINER: NodeId = NodeId(3);
+        const NESTED_BTN: NodeId = NodeId(4);
+
+        let mut root = Node::new(Role::Window);
+        root.set_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
+        root.set_children(vec![LEAF_BTN, CONTAINER]);
+
+        let mut leaf_btn = Node::new(Role::Button);
+        leaf_btn.set_bounds(Rect::new(0.0, 0.0, 100.0, 40.0));
+        leaf_btn.add_action(Action::Click);
+        leaf_btn.set_children(vec![LEAF_LABEL]);
+
+        let mut leaf_label = Node::new(Role::Label);
+        leaf_label.set_bounds(Rect::new(10.0, 10.0, 80.0, 30.0));
+        leaf_label.set_value("Save");
+
+        let mut container = Node::new(Role::Group);
+        container.set_bounds(Rect::new(0.0, 50.0, 100.0, 100.0));
+        container.set_children(vec![NESTED_BTN]);
+
+        let mut nested_btn = Node::new(Role::Button);
+        nested_btn.set_bounds(Rect::new(10.0, 60.0, 80.0, 90.0));
+        nested_btn.set_label("Delete");
+        nested_btn.add_action(Action::Click);
+
+        let tree = accesskit_consumer::Tree::new(
+            TreeUpdate {
+                nodes: vec![
+                    (ROOT, root),
+                    (LEAF_BTN, leaf_btn),
+                    (LEAF_LABEL, leaf_label),
+                    (CONTAINER, container),
+                    (NESTED_BTN, nested_btn),
+                ],
+                tree: Some(TreeInfo::new(ROOT)),
+                tree_id: TreeId::ROOT,
+                focus: ROOT,
+            },
+            false,
+        );
+        let state = tree.state();
+        let root_ref = state.root();
+
+        let hit_label = root_ref
+            .node_at_point(Point::new(20.0, 20.0), &filter)
+            .unwrap();
+        assert_eq!(
+            state.locate_node(exposed_hit_target(hit_label).id()),
+            Some((LEAF_BTN, TreeId::ROOT)),
+        );
+
+        let hit_nested = root_ref
+            .node_at_point(Point::new(20.0, 70.0), &filter)
+            .unwrap();
+        assert_eq!(
+            state.locate_node(exposed_hit_target(hit_nested).id()),
+            Some((NESTED_BTN, TreeId::ROOT)),
+        );
     }
 }
 

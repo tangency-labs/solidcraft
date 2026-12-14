@@ -35,7 +35,7 @@ use crate::{
 
 #[derive(Debug, PartialEq)]
 enum Value {
-    Bool(bool),
+    Toggled(Toggled),
     Number(f64),
     String(String),
 }
@@ -43,8 +43,9 @@ enum Value {
 impl From<Value> for String {
     fn from(value: Value) -> Self {
         match value {
-            Value::Bool(true) => "1".into(),
-            Value::Bool(false) => "0".into(),
+            Value::Toggled(Toggled::False) => "0".into(),
+            Value::Toggled(Toggled::True) => "1".into(),
+            Value::Toggled(Toggled::Mixed) => "2".into(),
             Value::Number(n) => n.to_string(),
             Value::String(s) => s,
         }
@@ -75,7 +76,7 @@ impl NodeWrapper<'_> {
 
     fn value(&self) -> Option<Value> {
         if let Some(toggled) = self.0.toggled() {
-            return Some(Value::Bool(toggled != Toggled::False));
+            return Some(Value::Toggled(toggled));
         }
         if self.0.label_comes_from_value() {
             return None;
@@ -302,57 +303,49 @@ declare_class!(
 
         #[method(accessibilityActivate)]
         fn activate(&self) -> bool {
-            self.resolve_with_context(|node, tree, context| {
+            self.dispatch_action(|node, tree| {
                 if !node.is_clickable(&filter) {
-                    return false;
+                    return None;
                 }
-                let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) else {
-                    return false;
-                };
-                context.do_action(ActionRequest {
+                let (target_node, target_tree) = tree.state().locate_node(node.id())?;
+                Some(ActionRequest {
                     action: Action::Click,
                     target_tree,
                     target_node,
                     data: None,
-                });
-                true
+                })
             })
-            .unwrap_or(false)
         }
 
         #[method(accessibilityIncrement)]
         fn increment(&self) {
-            self.resolve_with_context(|node, tree, context| {
+            self.dispatch_action(|node, tree| {
                 if !node.supports_increment(&filter) {
-                    return;
+                    return None;
                 }
-                let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) else {
-                    return;
-                };
-                context.do_action(ActionRequest {
+                let (target_node, target_tree) = tree.state().locate_node(node.id())?;
+                Some(ActionRequest {
                     action: Action::Increment,
                     target_tree,
                     target_node,
                     data: None,
-                });
+                })
             });
         }
 
         #[method(accessibilityDecrement)]
         fn decrement(&self) {
-            self.resolve_with_context(|node, tree, context| {
+            self.dispatch_action(|node, tree| {
                 if !node.supports_decrement(&filter) {
-                    return;
+                    return None;
                 }
-                let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) else {
-                    return;
-                };
-                context.do_action(ActionRequest {
+                let (target_node, target_tree) = tree.state().locate_node(node.id())?;
+                Some(ActionRequest {
                     action: Action::Decrement,
                     target_tree,
                     target_node,
                     data: None,
-                });
+                })
             });
         }
 
@@ -372,22 +365,18 @@ declare_class!(
                 UIAccessibilityScrollDirection::Down => Action::ScrollUp,
                 _ => return Bool::NO,
             };
-            self.resolve_with_context(|node, tree, context| {
+            Bool::new(self.dispatch_action(|node, tree| {
                 if !node.supports_action(action, &filter) {
-                    return Bool::NO;
+                    return None;
                 }
-                let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) else {
-                    return Bool::NO;
-                };
-                context.do_action(ActionRequest {
+                let (target_node, target_tree) = tree.state().locate_node(node.id())?;
+                Some(ActionRequest {
                     action,
                     target_tree,
                     target_node,
                     data: None,
-                });
-                Bool::YES
-            })
-            .unwrap_or(Bool::NO)
+                })
+            }))
         }
 
         #[method_id(accessibilityElements)]
@@ -492,6 +481,31 @@ impl PlatformNode {
         let tree_state = tree.state();
         let node = tree_state.node_by_id(self.ivars().node_id)?;
         Some(f(&node, &tree, &context))
+    }
+
+    /// Resolve and build an owned action request under the tree read borrow, then
+    /// release the borrow before dispatching so synchronous action handlers can
+    /// call `Adapter::update_if_active` without re-entrant RefCell borrow panics.
+    fn dispatch_action<F>(&self, build: F) -> bool
+    where
+        F: FnOnce(&NodeRef, &Tree) -> Option<ActionRequest>,
+    {
+        let Some(context) = self.ivars().context.upgrade() else {
+            return false;
+        };
+        let request = {
+            let tree = context.tree.borrow();
+            let tree_state = tree.state();
+            let Some(node) = tree_state.node_by_id(self.ivars().node_id) else {
+                return false;
+            };
+            build(&node, &tree)
+        };
+        let Some(request) = request else {
+            return false;
+        };
+        context.do_action(request);
+        true
     }
 
     fn resolve_container(&self) -> Option<Retained<AnyObject>> {
@@ -618,21 +632,24 @@ mod tests {
     fn value_toggled_true() {
         let mut node = Node::new(Role::CheckBox);
         node.set_toggled(Toggled::True);
-        assert_eq!(wrapper_value(&node), Some(Value::Bool(true)));
+        assert_eq!(wrapper_value(&node), Some(Value::Toggled(Toggled::True)));
+        assert_eq!(String::from(wrapper_value(&node).unwrap()), "1");
     }
 
     #[test]
     fn value_toggled_false() {
         let mut node = Node::new(Role::CheckBox);
         node.set_toggled(Toggled::False);
-        assert_eq!(wrapper_value(&node), Some(Value::Bool(false)));
+        assert_eq!(wrapper_value(&node), Some(Value::Toggled(Toggled::False)));
+        assert_eq!(String::from(wrapper_value(&node).unwrap()), "0");
     }
 
     #[test]
     fn value_toggled_mixed() {
         let mut node = Node::new(Role::CheckBox);
         node.set_toggled(Toggled::Mixed);
-        assert_eq!(wrapper_value(&node), Some(Value::Bool(true)));
+        assert_eq!(wrapper_value(&node), Some(Value::Toggled(Toggled::Mixed)));
+        assert_eq!(String::from(wrapper_value(&node).unwrap()), "2");
     }
 
     #[test]
@@ -662,7 +679,7 @@ mod tests {
         node.set_toggled(Toggled::True);
         node.set_value("ignored");
         node.set_numeric_value(99.0);
-        assert_eq!(wrapper_value(&node), Some(Value::Bool(true)));
+        assert_eq!(wrapper_value(&node), Some(Value::Toggled(Toggled::True)));
     }
 
     #[test]
@@ -683,12 +700,17 @@ mod tests {
 
     #[test]
     fn rendered_value_bool_true_is_one() {
-        assert_eq!(String::from(Value::Bool(true)), "1");
+        assert_eq!(String::from(Value::Toggled(Toggled::True)), "1");
     }
 
     #[test]
     fn rendered_value_bool_false_is_zero() {
-        assert_eq!(String::from(Value::Bool(false)), "0");
+        assert_eq!(String::from(Value::Toggled(Toggled::False)), "0");
+    }
+
+    #[test]
+    fn rendered_value_toggled_mixed_is_two() {
+        assert_eq!(String::from(Value::Toggled(Toggled::Mixed)), "2");
     }
 
     #[test]
@@ -737,13 +759,25 @@ mod tests {
         assert!(node_traits(&node) & unsafe { UIAccessibilityTraitButton } != 0);
     }
 
+    fn assert_toggle_trait_or_button(traits: UIAccessibilityTraits, context: &str) {
+        let toggle = toggle_button_trait();
+        if toggle != 0 {
+            assert!(traits & toggle != 0, "{context}: expected toggle trait");
+        } else {
+            assert!(
+                traits & unsafe { UIAccessibilityTraitButton } != 0,
+                "{context}: expected button fallback"
+            );
+        }
+    }
+
     #[test]
     fn traits_checkbox_is_button_and_toggle() {
         let mut node = Node::new(Role::CheckBox);
         node.set_toggled(Toggled::False);
         let t = node_traits(&node);
         assert!(t & unsafe { UIAccessibilityTraitButton } != 0);
-        assert!(t & toggle_button_trait() != 0);
+        assert_toggle_trait_or_button(t, "checkbox");
     }
 
     #[test]
@@ -752,7 +786,7 @@ mod tests {
         node.set_toggled(Toggled::True);
         let t = node_traits(&node);
         assert!(t & unsafe { UIAccessibilityTraitButton } != 0);
-        assert!(t & toggle_button_trait() != 0);
+        assert_toggle_trait_or_button(t, "switch");
     }
 
     #[test]
@@ -777,10 +811,7 @@ mod tests {
         for toggled in [Toggled::True, Toggled::Mixed] {
             let mut node = Node::new(Role::CheckBox);
             node.set_toggled(toggled);
-            assert!(
-                node_traits(&node) & toggle_button_trait() != 0,
-                "toggled {toggled:?}",
-            );
+            assert_toggle_trait_or_button(node_traits(&node), &format!("toggled {toggled:?}"));
         }
     }
 
@@ -897,7 +928,7 @@ mod tests {
         node.set_disabled();
         let t = node_traits(&node);
         assert!(t & unsafe { UIAccessibilityTraitButton } != 0);
-        assert!(t & toggle_button_trait() != 0);
+        assert_toggle_trait_or_button(t, "combined");
         assert!(t & unsafe { UIAccessibilityTraitNotEnabled } != 0);
     }
 

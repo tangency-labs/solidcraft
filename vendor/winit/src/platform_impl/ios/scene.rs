@@ -99,6 +99,19 @@ fn record(id: String, kind: SceneEventKind) {
     });
 }
 
+pub(crate) fn record_close_failed(mtm: MainThreadMarker, id: String) {
+    record(id.clone(), SceneEventKind::CloseFailed);
+    let scene = SESSIONS.with(|sessions| {
+        sessions
+            .borrow()
+            .get(&id)
+            .and_then(|session| session.scene.clone())
+    });
+    if let Some(scene) = scene {
+        send_window_event(&scene, WindowEvent::RedrawRequested, mtm);
+    }
+}
+
 fn identifier(scene: &UIWindowScene) -> String {
     // SAFETY: All callers have checked UIKit's main thread before accessing scene objects.
     unsafe { scene.session().persistentIdentifier().to_string() }

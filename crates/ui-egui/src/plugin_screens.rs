@@ -37,13 +37,10 @@ struct Shared {
 }
 
 /// A screen not drawn for this long is paused.
-#[cfg_attr(target_os = "ios", allow(dead_code))]
 const HIDDEN_MS: u64 = 300;
 /// The most input a paused screen keeps for its next tick.
-#[cfg_attr(target_os = "ios", allow(dead_code))]
 const MAX_QUEUED_INPUT: usize = 512;
 
-#[cfg_attr(target_os = "ios", allow(dead_code))]
 enum Msg {
     Input(Input),
     Pause(bool),
@@ -221,6 +218,16 @@ pub(crate) fn run_command(app: &mut SolveApp, v: &serde_json::Value) {
 /// `{title} on Face`: the one selected face becomes the plugin's screen, and the screen starts or
 /// goes on with the keys. With nothing selected it goes on on the face it already has.
 fn play(app: &mut SolveApp, ctx: &egui::Context, plugin: &crate::plugins::Plugin, spec: &ScreenSpec, file: Option<std::path::PathBuf>) {
+    if !solidcraft_engine::plugin::available() {
+        app.set_status(
+            solidcraft_ui_text::format(
+                "ui.screen_failed",
+                &[("title", &spec.title), ("error", &solidcraft_ui_text::format("ui.screen_desktop_only", &[]))],
+            ),
+            true,
+        );
+        return;
+    }
     let picked = match app.session.selection.as_slice() {
         [Sel::Face { body, point, index, .. }] => Some((body.clone(), *point, *index)),
         _ => None,
@@ -253,7 +260,7 @@ fn play(app: &mut SolveApp, ctx: &egui::Context, plugin: &crate::plugins::Plugin
     }
 }
 
-#[cfg(all(not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn start(
     app: &mut SolveApp,
     ctx: &egui::Context,
@@ -261,6 +268,9 @@ fn start(
     spec: &ScreenSpec,
     file: Option<std::path::PathBuf>,
 ) -> Result<(), String> {
+    if !solidcraft_engine::plugin::available() {
+        return Err(solidcraft_ui_text::format("ui.screen_desktop_only", &[]));
+    }
     let shared = Arc::new(Shared::default());
     shared.shown_at.store(clock_ms(), Ordering::Relaxed);
     let (tx, rx) = mpsc::channel();
@@ -315,14 +325,14 @@ fn start(
     Ok(())
 }
 
-#[cfg(not(all(not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn start(_: &mut SolveApp, _: &egui::Context, _: &crate::plugins::Plugin, _: &ScreenSpec, _: Option<std::path::PathBuf>) -> Result<(), String> {
     Err(solidcraft_ui_text::format("ui.screen_desktop_only", &[]))
 }
 
 /// The worker: start the plugin, then tick it at `rate` while it is shown and not paused. Time it
 /// spends paused or hidden doesn't count. It ends when the window drops its [`Run`].
-#[cfg(all(not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run_worker(
     package: solidcraft_engine::plugin::Package,
     file: Option<std::path::PathBuf>,

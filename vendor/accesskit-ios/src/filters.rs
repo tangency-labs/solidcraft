@@ -25,6 +25,20 @@ use crate::node::NodeWrapper;
 /// Otherwise, non-focusable children (e.g. Labels, Images) just provide
 /// labeling info to the parent, so the parent should remain the
 /// accessibility element.
+fn is_independently_interactive(node: &NodeRef) -> bool {
+    let wrapper = NodeWrapper(node);
+    wrapper.has_non_scroll_action()
+        || node.toggled().is_some()
+        || (node.has_value() && !node.label_comes_from_value())
+        || node.numeric_value().is_some()
+}
+
+fn has_interactive_descendant(node: &NodeRef) -> bool {
+    node.filtered_children(&filter).any(|child| {
+        is_independently_interactive(&child) || has_interactive_descendant(&child)
+    })
+}
+
 pub(crate) fn filter_for_is_accessibility_element(node: &NodeRef) -> FilterResult {
     let result = filter(node);
     if result != FilterResult::Include {
@@ -33,12 +47,16 @@ pub(crate) fn filter_for_is_accessibility_element(node: &NodeRef) -> FilterResul
 
     let wrapper = NodeWrapper(node);
     // SolidCraft: windows/panes may accept Click or Focus merely to come to
-    // the front. They still contain independent controls, unlike leaf buttons.
+    // the front, and actionable containers (such as a clickable TreeItem) may
+    // host independently interactive controls (e.g. a button). Only treat an
+    // interactive node as a leaf when none of its descendants carry their own
+    // interaction semantics.
     let container = matches!(
         node.role(),
         Role::Window | Role::Dialog | Role::Pane | Role::Group
     );
     if !container
+        && !has_interactive_descendant(node)
         && (wrapper.has_non_scroll_action()
             || node.toggled().is_some()
             || node.has_value()
@@ -133,6 +151,26 @@ mod tests {
                 CHECKBOX_ID,
             ),
             FilterResult::Include,
+        );
+    }
+
+    #[test]
+    fn actionable_tree_item_with_button_child_is_container() {
+        const ITEM_ID: NodeId = NodeId(1);
+        const BUTTON_ID: NodeId = NodeId(2);
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![ITEM_ID]);
+        let mut item = Node::new(Role::TreeItem);
+        item.set_label("Sketch 1");
+        item.add_action(Action::Click);
+        item.set_children(vec![BUTTON_ID]);
+        let button = make_button("Hide");
+        assert_eq!(
+            filter_node(
+                vec![(ROOT_ID, root), (ITEM_ID, item), (BUTTON_ID, button)],
+                ITEM_ID,
+            ),
+            FilterResult::ExcludeNode,
         );
     }
 }

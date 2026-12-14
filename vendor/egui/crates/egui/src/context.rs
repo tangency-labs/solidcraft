@@ -4863,6 +4863,7 @@ impl Context {
             viewport.interact_widgets = Default::default();
             *ctx.memory.interaction_mut() = Default::default();
         });
+        crate::DragAndDrop::clear_payload(self);
     }
 
     /// Is something else being dragged?

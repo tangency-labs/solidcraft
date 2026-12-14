@@ -381,9 +381,17 @@ pub struct NativeOptions {
     pub viewport: egui::ViewportBuilder,
 
     /// Opt into independent UIKit window sessions using a repeatable application factory.
-    /// Requires UIApplicationSupportsMultipleScenes in the bundle's scene manifest and the
-    /// wgpu renderer. The ordinary `AppCreator` is unused when this factory is provided.
-    /// Each scene gets its own context, inputs and storage under `scenes/<encoded-id>/app.ron`.
+    ///
+    /// Requires `UIApplicationSupportsMultipleScenes` in the bundle's scene manifest and the
+    /// `wgpu` renderer. Supported by [`crate::run_native`] and [`crate::run_native_ext`] (not
+    /// [`crate::create_native`]). `run_native_ext` rejects a prebuilt `egui_ctx` and
+    /// `window_builder` when this factory is set; configure each scene's context inside the
+    /// factory and window defaults via [`Self::viewport`]. The ordinary `AppCreator` is unused
+    /// when this factory is provided.
+    ///
+    /// When `persistence` is enabled, the host must set [`Self::persistence_path`] to a writable
+    /// sandbox file path so each scene receives storage under `scenes/<encoded-id>/app.ron`;
+    /// without it, `CreationContext::storage` is `None` and `App::save` is skipped.
     #[cfg(target_os = "ios")]
     pub ios_scene_app_creator: Option<IosSceneAppCreator>,
 

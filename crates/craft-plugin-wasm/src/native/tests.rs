@@ -3208,9 +3208,9 @@ fn compiled_plugin_code_registers_no_unwind_tables_outside_windows() {
     for tier in [Tier::Baseline, Tier::Optimized] {
         let (_, component) = compile_on(&bytes, 512 * 1024, tier, false, None).unwrap();
         let image = component.serialize().unwrap();
-        // Wasmtime's section for the tables: `.pdata` on Windows, `.eh_frame` elsewhere.
+        // Wasmtime's section for the tables: `.pdata` for native Windows images, `.eh_frame` elsewhere.
         let has = |name: &[u8]| image.windows(name.len()).any(|w| w == name);
-        if cfg!(windows) {
+        if cfg!(all(windows, not(any(target_os = "ios", feature = "interpreter")))) {
             assert!(has(b".pdata"), "{tier:?}");
         } else {
             assert!(!has(b".eh_frame"), "{tier:?}");

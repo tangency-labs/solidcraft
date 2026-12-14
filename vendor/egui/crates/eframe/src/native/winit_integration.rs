@@ -209,6 +209,16 @@ pub enum UserEvent {
         /// What to run.
         viewport_id: ViewportId,
     },
+
+    /// Owner-scoped variant of [`Self::RunLogicNow`] for independent UIKit scenes where
+    /// [`ViewportId::ROOT`] is not process-wide unique.
+    #[cfg(target_os = "ios")]
+    RunLogicNowForWindow {
+        /// The root window owning the scene context.
+        window_id: WindowId,
+        /// The viewport within that scene context.
+        viewport_id: ViewportId,
+    },
 }
 
 #[cfg(feature = "accesskit")]

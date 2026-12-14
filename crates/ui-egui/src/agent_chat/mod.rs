@@ -3579,8 +3579,10 @@ pub fn paste_picture(app: &mut SolveApp) -> std::result::Result<String, String> 
 }
 
 #[cfg(target_os = "ios")]
-pub fn paste_picture(_app: &mut SolveApp) -> std::result::Result<String, String> {
-    Err(tr!("ui.agent_chat_no_picture").to_string())
+pub fn paste_picture(app: &mut SolveApp) -> std::result::Result<String, String> {
+    let png = solidcraft_window_gpu::ios_clipboard_image_png().ok_or_else(|| tr!("ui.agent_chat_no_picture").to_string())?;
+    let image = image::load_from_memory(&png).map_err(|_| tr!("ui.agent_chat_no_picture").to_string())?.to_rgba8();
+    attach_rgba(app, image.width() as usize, image.height() as usize, image.as_raw())
 }
 
 /// Files dropped on the chat attach to the next message; called before the app handles drops, so

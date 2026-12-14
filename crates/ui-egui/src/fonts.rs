@@ -53,6 +53,10 @@ fn ipad_font_definitions(language: &str, selected_font: &str) -> FontDefinitions
             CHINESE_FALLBACK => include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/noto-sans-sc/NotoSansSC-Regular.otf")),
             HANGUL_FALLBACK => include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/craft-ui-kr/CraftUI-KR.otf")),
             ARABIC_FALLBACK => include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf")),
+            DEVANAGARI_FALLBACK => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/noto-sans-devanagari/NotoSansDevanagari-Regular.ttf"))
+            }
+            LAO_FALLBACK => include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/noto-sans-lao/NotoSansLao-Regular.ttf")),
             _ => &[],
         };
         let data = if name == HEBREW_FALLBACK {
@@ -955,8 +959,10 @@ mod tests {
             ("de", "Größe ändern"),
             ("en", "Settings tools"),
             ("he", "הגדרות תצוגה"),
+            ("hi", "मॉडल"),
             ("ja", "日本語テスト"),
             ("ko", "설정 도구 모형"),
+            ("lo", "ການກຳນົດຄ່າ"),
             ("vi", "Thiết lập chế độ"),
             ("zh", "设置专属工具缩略图"),
         ];

@@ -453,6 +453,8 @@ pub enum SceneEventKind {
     Disconnected,
     /// The user discarded the session, including discards delivered at a later launch.
     Discarded,
+    /// UIKit rejected a `request_close_scene` call for this session.
+    CloseFailed,
 }
 
 /// One scene event. The session identifier survives scene disconnection and app relaunch.
@@ -541,10 +543,15 @@ pub fn request_close_scene(session_id: &str) -> Result<(), String> {
             unsafe { session.persistentIdentifier() }.to_string() == session_id
         })
         .ok_or("The window session is no longer open")?;
-    let error = block2::RcBlock::new(|error: std::ptr::NonNull<NSError>| {
+    let failed_id = session_id.to_owned();
+    let error = block2::RcBlock::new(move |error: std::ptr::NonNull<NSError>| {
         // SAFETY: UIKit supplies a live NSError for the duration of this callback.
         tracing::error!("UIKit could not close a window: {}", unsafe {
             error.as_ref()
+        });
+        let id = failed_id.clone();
+        objc2_foundation::run_on_main(move |mtm| {
+            crate::platform_impl::scene::record_close_failed(mtm, id);
         });
     });
     // SAFETY: Session and block remain live through the call; UIKit retains the completion block.

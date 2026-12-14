@@ -224,30 +224,44 @@ impl TreeChangeHandler for EventGenerator {
         let new_filter_result = filter(new_node);
         let new_included = new_filter_result == FilterResult::Include;
 
-        if old_included && !new_included {
-            if new_filter_result == FilterResult::ExcludeSubtree {
+        if new_filter_result == FilterResult::ExcludeSubtree
+            && old_filter_result != FilterResult::ExcludeSubtree
+        {
+            if old_included {
                 self.remove_subtree(old_node);
             } else {
-                self.remove_node(new_node.id());
+                for child in old_node.filtered_children(&filter) {
+                    self.remove_subtree(&child);
+                }
             }
             return;
         }
 
-        if new_included {
+        if old_included && !new_included {
+            self.remove_node(new_node.id());
+            return;
+        }
+
+        if old_filter_result == FilterResult::ExcludeSubtree
+            && new_filter_result == FilterResult::ExcludeNode
+        {
             self.insert_layout_changed_event_if_needed();
         }
 
-        let was_filtered_out = old_filter_result != FilterResult::Include;
-        if let Some(label) = NodeWrapper(new_node).label() {
-            if new_node.live() != Live::Off
-                && (Some(&label) != NodeWrapper(old_node).label().as_ref()
-                    || new_node.live() != old_node.live()
-                    || was_filtered_out)
-            {
-                self.events.push(QueuedEvent::live_region_announcement(
-                    label,
-                    new_node.live(),
-                ));
+        if new_included {
+            self.insert_layout_changed_event_if_needed();
+            let was_filtered_out = old_filter_result != FilterResult::Include;
+            if let Some(label) = NodeWrapper(new_node).label() {
+                if new_node.live() != Live::Off
+                    && (Some(&label) != NodeWrapper(old_node).label().as_ref()
+                        || new_node.live() != old_node.live()
+                        || was_filtered_out)
+                {
+                    self.events.push(QueuedEvent::live_region_announcement(
+                        label,
+                        new_node.live(),
+                    ));
+                }
             }
         }
     }

@@ -1524,6 +1524,7 @@ pub(super) struct IosSceneApps {
     native_options: NativeOptions,
     factory: crate::IosSceneAppCreator,
     scenes: std::collections::BTreeMap<String, IosSceneApp>,
+    failed_scenes: std::collections::BTreeSet<String>,
 }
 
 #[cfg(target_os = "ios")]
@@ -1547,6 +1548,7 @@ impl IosSceneApps {
             native_options,
             factory,
             scenes: Default::default(),
+            failed_scenes: Default::default(),
         }
     }
 
@@ -1556,8 +1558,12 @@ impl IosSceneApps {
             with_scene_session,
         };
         let events = take_scene_events();
-        for id in connected_scene_sessions() {
-            if self.scenes.contains_key(&id) {
+        let connected = connected_scene_sessions();
+        // Drop failure markers for sessions that UIKit already disconnected/discarded so a
+        // subsequent reconnect gets a fresh retry.
+        self.failed_scenes.retain(|id| connected.contains(id));
+        for id in connected {
+            if self.scenes.contains_key(&id) || self.failed_scenes.contains(&id) {
                 continue;
             }
             let mut options = self.native_options.clone();
@@ -1580,7 +1586,20 @@ impl IosSceneApps {
                 running: None,
                 egui_ctx: None,
             };
-            let result = with_scene_session(&id, || app.resumed(event_loop))?;
+            let result = match with_scene_session(&id, || app.resumed(event_loop)) {
+                Ok(result) => result,
+                Err(error) => {
+                    if self.scenes.is_empty() {
+                        return Err(error);
+                    }
+                    // Keep already-running scenes alive; close the failed scene instead of
+                    // tearing down the entire process.
+                    log::error!("Scene {id} failed to start: {error}");
+                    self.failed_scenes.insert(id.clone());
+                    let _ = winit::platform::ios::request_close_scene(&id);
+                    continue;
+                }
+            };
             if let EventResult::RepaintNow(window) | EventResult::RepaintNext(window) = result {
                 if let Some(window) = app.window(window) {
                     window.request_redraw();
@@ -1596,9 +1615,19 @@ impl IosSceneApps {
             );
         }
         for event in events {
+            if event.kind == SceneEventKind::Discarded {
+                self.failed_scenes.remove(&event.session_id);
+            }
             let Some(scene) = self.scenes.get_mut(&event.session_id) else {
                 continue;
             };
+            if event.kind == SceneEventKind::CloseFailed {
+                scene.close_requested = false;
+                if let Some(running) = scene.app.running.as_mut() {
+                    running.integration.clear_close_request();
+                }
+                continue;
+            }
             let kind = match event.kind {
                 SceneEventKind::Connected => crate::IosSceneEvent::Connected,
                 SceneEventKind::Active => {
@@ -1611,6 +1640,7 @@ impl IosSceneApps {
                 SceneEventKind::Background => crate::IosSceneEvent::Background,
                 SceneEventKind::Disconnected => crate::IosSceneEvent::Disconnected,
                 SceneEventKind::Discarded => crate::IosSceneEvent::Discarded,
+                SceneEventKind::CloseFailed => continue,
             };
             scene.lifecycle.apply(kind);
             with_scene_session(&event.session_id, || {
@@ -1646,7 +1676,13 @@ impl IosSceneApps {
             if !scene.close_requested {
                 match winit::platform::ios::request_close_scene(id) {
                     Ok(()) => scene.close_requested = true,
-                    Err(error) => log::error!("Could not close scene: {error}"),
+                    Err(error) => {
+                        log::error!("Could not close scene: {error}");
+                        scene.close_requested = false;
+                        if let Some(running) = scene.app.running.as_mut() {
+                            running.integration.clear_close_request();
+                        }
+                    }
                 }
             }
             // Closing one document window must never stop the shared process event loop.
@@ -1673,7 +1709,12 @@ impl IosSceneApps {
 #[cfg(target_os = "ios")]
 impl WinitApp for IosSceneApps {
     fn egui_ctx(&self) -> Option<&egui::Context> {
-        self.scenes.values().find_map(|scene| scene.app.egui_ctx())
+        if self.scenes.len() == 1 {
+            self.scenes.values().next().and_then(|scene| scene.app.egui_ctx())
+        } else {
+            // Multiple scenes each own an independent context; require an owner-scoped lookup.
+            None
+        }
     }
     fn egui_ctx_for_window(&self, window: WindowId) -> Option<&egui::Context> {
         self.owner(window)
@@ -1684,9 +1725,18 @@ impl WinitApp for IosSceneApps {
             .and_then(|(_, scene)| scene.app.window(window))
     }
     fn window_id_from_viewport_id(&self, id: ViewportId) -> Option<WindowId> {
-        self.scenes
+        let mut matches = self
+            .scenes
             .values()
-            .find_map(|scene| scene.app.window_id_from_viewport_id(id))
+            .filter_map(|scene| scene.app.window_id_from_viewport_id(id));
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            // Ambiguous across multiple independent scenes (e.g. ViewportId::ROOT); callers must
+            // use owner-scoped RequestRepaintForWindow / RunLogicNowForWindow events.
+            log::debug!("Ignoring ambiguous unscoped viewport lookup for {id:?} across {} scenes", self.scenes.len());
+            return None;
+        }
+        Some(first)
     }
     fn window_id_from_viewport_in_window(
         &self,

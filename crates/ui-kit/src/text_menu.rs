@@ -173,7 +173,11 @@ fn clipboard_text() -> Option<String> {
     {
         arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok().filter(|t| !t.is_empty())
     }
-    #[cfg(all(not(test), any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(all(not(test), target_os = "ios"))]
+    {
+        solidcraft_window_gpu::ios_clipboard_text().filter(|t| !t.is_empty())
+    }
+    #[cfg(all(not(test), target_arch = "wasm32"))]
     {
         None
     }
