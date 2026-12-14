@@ -271,9 +271,19 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], want: Option<&std::collec
     let drawn = |id: &str| sketch.curves.iter().any(|curve| curve.id == id && !curve.construction && !curve.centerline);
     // 1. The loop alone still closes: take the pieces of the region it bounds.
     if stored.iter().all(|id| drawn(id)) {
-        let loops = solidcraft_sketch::find_profiles(&alone_sketch(sketch, |id| stored.contains(id)));
+        let alone = alone_sketch(sketch, |id| stored.contains(id));
+        let loops = solidcraft_sketch::find_profiles(&alone);
+        // The same curves can bound another region now (a line moved across a neighbour leaves the
+        // piece that was picked without one of its curves and the rest of the disc bounded by all of
+        // them): a region lying on the other side of a saved curve is not the one that was picked.
+        let other_side = |profile: &solidcraft_sketch::Profile| match (want, curve_sides(&alone, profile)) {
+            (Some(want), Some(sides)) => want
+                .iter()
+                .any(|(id, saved)| sides.get(*id).is_some_and(|side| saved != side && *saved != CurveSide::Both && *side != CurveSide::Both)),
+            _ => false,
+        };
         if let Ok(index) = solidcraft_sketch::profile_by_curves(&loops, curves)
-            && let Some(region) = loops.get(index).map(|profile| &profile.region)
+            && let Some(region) = loops.get(index).filter(|profile| !other_side(profile)).map(|profile| &profile.region)
         {
             let pieces = joined_pieces(ss, |profile| region.outer.contains(profile.region.interior_point()), |id| stored.contains(id));
             if !pieces.is_empty() {
@@ -349,6 +359,16 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], want: Option<&std::collec
             mirrored && lacking_deleted && !rival
         })
         .collect();
+    // A region with more new curves than saved ones is another region altogether (the whole disc
+    // once a line has moved across its neighbour, however many saved curves it also holds). It is
+    // set aside when a region with fewer new curves than saved ones stands beside it.
+    let mostly_saved = |profile: &solidcraft_sketch::Profile| count(profile, false) < count(profile, true);
+    let eligible: Vec<bool> =
+        if ss.profiles.iter().zip(&eligible).any(|(profile, ok)| *ok && mostly_saved(profile) && count(profile, true) * 2 >= stored.len()) {
+            ss.profiles.iter().zip(&eligible).map(|(profile, ok)| *ok && mostly_saved(profile)).collect()
+        } else {
+            eligible
+        };
     let live = || ss.profiles.iter().zip(&eligible).filter(|(_, ok)| **ok).map(|(profile, _)| profile);
     let best = live().map(|profile| count(profile, true)).max()?;
     if best == 0 || best.saturating_mul(2) < stored.len() {

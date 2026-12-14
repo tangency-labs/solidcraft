@@ -1,0 +1,1 @@
+sketch: a picked loop that a moved line cuts into a strip no longer takes the rest of the disc, and a region with more new curves than saved ones is set aside when another stands beside it

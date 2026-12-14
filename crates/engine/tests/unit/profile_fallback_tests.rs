@@ -896,3 +896,47 @@ fn a_pick_in_a_sketch_turned_over_by_a_negative_size_still_builds() {
     assert_eq!(error, None, "the extrude keeps its body");
     assert!((volume(&s) - 1000.0).abs() < 0.5, "{}", volume(&s));
 }
+
+/// A strip of a disc between two fixed parallel lines `l1` and `l2`, a third line `l3` at height
+/// `H` across them, closed by an arc `a1` around the origin and the rim `c1` (radius 15); a chord
+/// through the disc keeps the rest of it from being one region. The region is picked by its five
+/// curves and extruded 10 mm.
+fn strip_cut_by_a_rising_line() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "6 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+    for (id, points) in [("l1", [[-6, 8], [-14, 16]]), ("l2", [[-3, 3], [-16, 16]])] {
+        run(&mut s, "sketch.line", json!({"points": points}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": id, "fixed": true}));
+    }
+    run(&mut s, "sketch.line", json!({"points": [[8, 6], [-6, 6]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-14.866069, -2], [14.866069, -2]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l4", "fixed": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l3.start"], "type": "distance_y", "value": "H"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l3.end", "b": "l2"}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l3", "mode": "horizontal"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [8, 6], "end": [-6, 8], "clockwise": false}));
+    for (a, b) in [("a1.start", "l3.start"), ("a1.end", "l1.start"), ("a1.center", "origin")] {
+        run(&mut s, "sketch.constraint.coincident", json!({"a": a, "b": b}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"curves": ["c1", "l2", "l3", "a1", "l1"]}], "name": "E1"}));
+    assert!((volume(&s) - 507.2).abs() < 1.0, "{}", volume(&s));
+    s
+}
+
+/// Raising `l3` from 6 to 9 mm across the fixed line `l1` (at x = -7 there) cuts the arc off the
+/// region, and the five curves that bounded it now bound the rest of the disc too. That region is
+/// on the other side of the saved curves: the strip between the lines, above `l3`, is the pick.
+/// Its area, worked out from the figure (corners (-9, 9), (-7, 9), the rim ends of `l1` and `l2`
+/// and the rim arc between them), is 4.18 mm², so 41.8 mm³.
+#[test]
+fn a_strip_whose_line_rises_across_its_neighbour_stays_the_strip() {
+    let mut s = strip_cut_by_a_rising_line();
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "9 mm"}));
+    let (error, _) = result(&s, "E1");
+    assert_eq!(error, None, "the extrude keeps its body");
+    assert!((volume(&s) - 41.8).abs() < 0.5, "{}", volume(&s));
+}
