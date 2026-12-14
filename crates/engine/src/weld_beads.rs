@@ -247,6 +247,31 @@ pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState
         .map_err(|e| e.to_string())
 }
 
+/// A ghost corner of the Weld panel's preview (pg2 W2): the corner's point, the piece of bead a
+/// click there would give, and that piece's edges as lines, which the view draws dashed.
+pub struct CornerGhost {
+    pub at: [f64; 3],
+    pub body: Body,
+    pub edges: Vec<Vec<[f64; 3]>>,
+}
+
+/// How far (mm) a ghost corner's edge lines may stray from its edges.
+const GHOST_EDGE_TOLERANCE: f64 = 0.05;
+
+/// The ghost of each corner `(at, turns to)` of the weld `settings` on the model `world`
+/// ([`solidcraft_doc::weld_build::corner_ghosts`]). Slow like the preview: for a thread of its own.
+pub fn weld_corner_ghosts(settings: &WeldSettings, world: &ModelState, turned: &[([f64; 3], &str)]) -> Vec<CornerGhost> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::corner_ghosts(settings, &parts, turned)
+        .into_iter()
+        .map(|(at, body)| {
+            let lines = body.edge_polylines(GHOST_EDGE_TOLERANCE).unwrap_or_default();
+            let edges = lines.into_iter().map(|line| line.into_iter().map(|p| [p.x, p.y, p.z]).collect()).collect();
+            CornerGhost { at, body, edges }
+        })
+        .collect()
+}
+
 /// [`build`], saving in `settings` the start it chose afresh ([`build_weld_preview_saving`]).
 pub(crate) fn build_saving_start(settings: &mut WeldSettings, parts: &[(&str, &Body)]) -> Result<Vec<Body>, String> {
     solidcraft_doc::weld_build::build_saving_start(settings, parts).map(|built| built.bodies).map_err(|e| e.to_string())

@@ -1210,6 +1210,19 @@ fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
         corners.len() == 4 && corners.iter().all(|c| c.2) && mitred_at.len() == 1 && (0..3).all(|i| (mitred_at[0][i] - clicked[i]).abs() < 1e-6),
         "{corners:?}"
     );
+    // (pg2 W2) each corner's ghost, the shape a click there gives: the bead in a cube 1.05 z each
+    // way round the corner, its two runs (section 9, 1.05 z long each) and the corner turned the
+    // other way (the clicked one wrapped again, the others mitred)
+    let turned: Vec<([f64; 3], &str)> = corners.iter().map(|c| (c.0, if c.1 { "wrapped" } else { "mitred" })).collect();
+    let ghosts = crate::weld_build::corner_ghosts(&s, &parts, &turned);
+    let runs = 2.0 * 9.0 * 1.05 * z;
+    assert_eq!(ghosts.len(), 4, "one piece a corner");
+    for (at, piece) in &ghosts {
+        let v = piece.volume_at(1e-9).unwrap();
+        let was_clicked = (0..3).all(|i| (at[i] - clicked[i]).abs() < 1e-6);
+        let want = runs + if was_clicked { 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2 } else { z.powi(3) / 3.0 };
+        assert!((v - want).abs() < 2e-3 * want, "{at:?}: {v} against {want}");
+    }
 }
 
 #[test]

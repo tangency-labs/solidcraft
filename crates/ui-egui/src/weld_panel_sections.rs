@@ -336,6 +336,14 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             // like a bent bar, or wrapped round. English for now, as the Length section.
             render(sink, [Field::choice("corners", "Corners", &mut state.corners, &["Mitred", "Rounded", "Wrapped"])]);
         }
+        // the corners clicked in the view one by one (pg2 W2) undone at once, all wrapped
+        if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) && !(state.preview_corners.is_empty() && state.corners_at.is_empty()) {
+            let mut clicked = false;
+            render(sink, [Field::action("wrap_all_corners", tr!("ui.weld.wrap_all_corners"), true, &mut clicked)]);
+            if clicked {
+                state.wrap_all_corners();
+            }
+        }
     });
 }
 

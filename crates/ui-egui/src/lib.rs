@@ -4700,7 +4700,10 @@ impl SolveApp {
     /// at 0% that the open dialog takes its source from is drawn so too.
     #[inline]
     pub(crate) fn display_opacity(&self, name: &str) -> f64 {
-        // the open Weld panel's preview bead: a ghost
+        // the open Weld panel's preview bead: a ghost; a ghost corner on it fainter still
+        if crate::dialogs_weld::is_ghost(self, name) {
+            return crate::dialogs_weld::GHOST_OPACITY;
+        }
         if crate::dialogs_weld::is_preview(self, name) {
             return crate::dialogs_weld::PREVIEW_OPACITY;
         }

@@ -281,6 +281,12 @@ pub struct WeldPanelState {
     /// How a fillet's beads meet round an outside corner of its path: wrapped (0, the default)
     /// or mitred (1). Rounded is wrapped on a fillet, whose root runs on the corner.
     pub fillet_corners: usize,
+    /// Corners clicked in the view to turn on their own, against the Corners choice (pg2 W2),
+    /// saved with the weld.
+    pub corners_at: Vec<solidcraft_engine::doc::weld::CornerAt>,
+    /// The path's corners as the preview's builder tells them: each one's point, mitred (else
+    /// wrapped), and whether it can turn the other way. Drawn in the view to be clicked.
+    pub preview_corners: Vec<([f64; 3], bool, bool)>,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -382,6 +388,8 @@ impl Default for WeldPanelState {
             sharp_mitre: false,
             corners: 0,
             fillet_corners: 0,
+            corners_at: Vec::new(),
+            preview_corners: Vec::new(),
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -460,6 +468,54 @@ impl WeldPanelState {
             }
         };
         &mut self.sections[at]
+    }
+
+    /// How a corner not clicked turns: the Corners choice of the weld type shown.
+    pub fn corner_default(&self) -> &'static str {
+        if self.weld_type == WeldType::Edge {
+            solidcraft_engine::doc::weld::CORNERS.get(self.corners).copied().unwrap_or("mitred")
+        } else if self.fillet_corners == 1 {
+            "mitred"
+        } else {
+            "wrapped"
+        }
+    }
+
+    /// How a click turns a corner that turns `now` (pg2 W2): a fillet's swaps between mitred and
+    /// wrapped, an edge weld's goes on through mitred, rounded and wrapped.
+    pub fn corner_next(&self, now: &str) -> &'static str {
+        let shapes = solidcraft_engine::doc::weld::CORNERS;
+        if self.weld_type == WeldType::Edge {
+            let k = shapes.iter().position(|c| *c == now).unwrap_or(0);
+            shapes.get((k + 1) % shapes.len()).copied().unwrap_or("mitred")
+        } else if now == "mitred" {
+            "wrapped"
+        } else {
+            "mitred"
+        }
+    }
+
+    /// A click on the corner at `at`, which turns `now`: it turns the next way from then on. A
+    /// corner turned back to the Corners choice is no longer kept on its own.
+    pub fn turn_corner(&mut self, at: [f64; 3], now: &str) {
+        let same = |c: &solidcraft_engine::doc::weld::CornerAt| {
+            (0..3).all(|k| (c.at[k] - at[k]).abs() <= solidcraft_engine::doc::weld_build::CORNER_SAME_MM)
+        };
+        let next = self.corner_next(now);
+        self.corners_at.retain(|c| !same(c));
+        if next != self.corner_default() {
+            self.corners_at.push(solidcraft_engine::doc::weld::CornerAt { at, corners: next.to_owned() });
+        }
+    }
+
+    /// "Wrap all corners": the clicked corners forgotten and the Corners choice set to wrapped.
+    pub fn wrap_all_corners(&mut self) {
+        self.corners_at.clear();
+        if self.weld_type == WeldType::Edge {
+            self.corners = 2;
+        } else {
+            self.fillet_corners = 0;
+        }
     }
 
     /// Where the length `number` of a side's row stands on its run (6d), its own start and length

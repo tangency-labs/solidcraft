@@ -613,6 +613,47 @@ fn weld_section_edits_stop_at_their_neighbours_and_are_saved_with_the_row() {
     assert_eq!(state.panel.sections, dialog.panel.sections);
 }
 
+/// pg2 W2: the corners the preview tells reach the panel; a click turns a corner the other way,
+/// saved by its point, and a corner turned back to the Corners choice is no longer kept; Edit
+/// Weld keeps the clicked corners; Wrap all corners forgets them and sets the choice to wrapped.
+#[test]
+fn weld_corners_clicked_in_the_preview_are_saved_by_point_and_wrap_all_forgets_them() {
+    use crate::weld_panel::WeldType;
+    let (a, b) = ([0.0, 0.0, 0.0], [40.0, 0.0, 0.0]);
+    let preview = |corners| solidcraft_engine::weld_beads::WeldPreview { corners, ..Default::default() };
+    let mut dialog = WeldDialog::default();
+    dialog.panel.pick_type(WeldType::Fillet);
+    show_preview(&mut dialog, Ok(preview(vec![(a, false, true), (b, false, false)])));
+    assert_eq!(dialog.panel.preview_corners, vec![(a, false, true), (b, false, false)]);
+    dialog.panel.turn_corner(a, "wrapped");
+    assert_eq!(params(&dialog).unwrap()["corners_at"], json!([{"at":[0.0,0.0,0.0],"corners":"mitred"}]));
+    // built again it reads mitred: a click turns it back to wrapped, the Corners choice
+    show_preview(&mut dialog, Ok(preview(vec![(a, true, true), (b, false, false)])));
+    dialog.panel.turn_corner(a, "mitred");
+    assert!(params(&dialog).unwrap().get("corners_at").is_none());
+    // with Corners set to mitred, a corner clicked to wrapped is kept
+    dialog.panel.fillet_corners = 1;
+    dialog.panel.turn_corner(a, "mitred");
+    assert_eq!(params(&dialog).unwrap()["corners_at"], json!([{"at":[0.0,0.0,0.0],"corners":"wrapped"}]));
+    let mut app = app();
+    app.run("weld.create", params(&dialog).unwrap()).unwrap();
+    assert_eq!(app.session.doc.welds[0].settings.corners_at, dialog.panel.corners_at);
+    let id = app.session.doc.welds[0].id;
+    edit(&mut app, id);
+    let Kind::Weld(state) = &app.dialog.as_ref().expect("Edit Weld opens the Weld panel").kind else { panic!() };
+    assert_eq!(state.panel.corners_at, dialog.panel.corners_at);
+    dialog.panel.wrap_all_corners();
+    assert!(dialog.panel.corners_at.is_empty() && dialog.panel.fillet_corners == 0);
+    assert!(params(&dialog).unwrap().get("corners_at").is_none());
+    // no clicked corners for a weld type whose corners do not turn
+    dialog.panel.turn_corner(b, "wrapped");
+    dialog.panel.pick_type(WeldType::Butt);
+    assert!(params(&dialog).unwrap().get("corners_at").is_none());
+    // an edge weld's corner goes on through mitred, rounded and wrapped
+    dialog.panel.pick_type(WeldType::Edge);
+    assert_eq!(["mitred", "rounded", "wrapped"].map(|c| dialog.panel.corner_next(c)), ["rounded", "wrapped", "mitred"]);
+}
+
 #[test]
 fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     use crate::weld_panel::WeldType;

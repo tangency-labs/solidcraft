@@ -59,6 +59,8 @@ type Slot<T> = Arc<Mutex<Option<T>>>;
 struct Jobs {
     tell: Option<(String, Slot<Option<&'static str>>)>,
     build: Option<(String, Slot<Built>)>,
+    /// The ghost corners of the preview built last (pg2 W2), started once its beads are shown.
+    ghosts: Option<(String, Slot<Vec<solidcraft_engine::weld_beads::CornerGhost>>)>,
 }
 
 /// A preview worked out off the window thread.
@@ -117,6 +119,9 @@ pub(crate) struct Preview(Arc<Mutex<PreviewBeads>>);
 #[derive(Default)]
 struct PreviewBeads {
     beads: Vec<ModelBody>,
+    /// The ghost corners (pg2 W2): the bead a click on each corner would give there, drawn see
+    /// through with its edges dashed, and those edges.
+    ghosts: Vec<(ModelBody, Vec<Vec<[f64; 3]>>)>,
     /// A spot not clicked yet, under the pointer, and the hover it was worked out for.
     spot: Option<Spot>,
     spot_at: String,
@@ -156,6 +161,23 @@ const PREVIEW_WHITE: [f32; 3] = [0.72, 0.83, 1.0];
 /// How much of the preview bead the view draws: a see-through ghost.
 pub(crate) const PREVIEW_OPACITY: f64 = 0.5;
 
+/// A ghost corner's colour (pg2 W2): white, the other shape a click there gives.
+const GHOST_WHITE: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// How much of a ghost corner the view draws: fainter than the preview it lies on.
+pub(crate) const GHOST_OPACITY: f64 = 0.3;
+
+/// Whether `name` is a ghost corner of the open Weld panel's preview ("W1 preview ghost 1").
+pub(crate) fn is_ghost(app: &SolveApp, name: &str) -> bool {
+    name.contains(" preview ghost ") && is_preview(app, name)
+}
+
+/// The edges of the Weld panel's ghost corners, as lines the view draws dashed.
+pub(crate) fn ghost_edges(state: &WeldDialog) -> Vec<Vec<[f64; 3]>> {
+    let Ok(held) = state.preview.0.lock() else { return Vec::new() };
+    held.ghosts.iter().flat_map(|(_, edges)| edges.iter().cloned()).collect()
+}
+
 /// Whether the Weld panel is open: its preview and the placed beads are then drawn but never
 /// picked ([`crate::viewport::weld_ghost`]), so every click goes to the part under them.
 pub(crate) fn is_open(app: &SolveApp) -> bool {
@@ -182,6 +204,7 @@ pub(crate) fn with_preview(app: &SolveApp, world: Arc<ModelState>) -> Arc<ModelS
     }
     let mut st = (*world).clone();
     st.bodies.extend(held.beads.iter().cloned());
+    st.bodies.extend(held.ghosts.iter().map(|(ghost, _)| ghost.clone()));
     let shown = Arc::new(st);
     held.shown = Some((Arc::downgrade(&world), held.generation, shown.clone()));
     shown
@@ -225,6 +248,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.panel.path_length = built.path_length;
             state.panel.path_run = built.path_run;
             state.panel.section_runs = built.sections;
+            state.panel.preview_corners = built.corners;
             built.beads
         }
         Err(why) => {
@@ -233,10 +257,13 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.panel.path_length = None;
             state.panel.path_run = None;
             state.panel.section_runs.clear();
+            state.panel.preview_corners.clear();
             Vec::new()
         }
     };
     if let Ok(mut held) = state.preview.0.lock() {
+        // the ghosts were of the corners before: those of these come with their own build
+        held.ghosts.clear();
         held.beads = beads
             .into_iter()
             .enumerate()
@@ -362,6 +389,16 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     if let Some((key, built)) = built {
         state.jobs.build = None;
         if key == state.previewed {
+            // the corners that turn either way get a ghost of the shape a click gives (pg2 W2):
+            // built once more after the beads are shown, so the preview never waits for it
+            let turned: Vec<([f64; 3], &'static str)> = built.beads.as_ref().map_or(Vec::new(), |preview| {
+                let now = |mitred: bool| if mitred { "mitred" } else { "wrapped" };
+                preview.corners.iter().filter(|c| c.2).map(|&(at, mitred, _)| (at, state.panel.corner_next(now(mitred)))).collect()
+            });
+            state.jobs.ghosts = (!turned.is_empty()).then(|| {
+                let (settings, world) = (built.from.0.clone(), built.from.1.clone());
+                (key.clone(), off_thread(move || solidcraft_engine::weld_beads::weld_corner_ghosts(&settings, &world, &turned)))
+            });
             // OK places these beads as they are: the weld is not built a second time, which
             // would hold the window for as long as the preview took
             if let Ok(preview) = &built.beads {
@@ -389,7 +426,23 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             }
         }
     }
-    state.jobs.build.is_some() || waiting
+    let ghosts = state.jobs.ghosts.as_ref().and_then(|(key, slot)| take(slot).map(|g| (key.clone(), g)));
+    if let Some((key, ghosts)) = ghosts {
+        state.jobs.ghosts = None;
+        if key == state.previewed
+            && let Ok(mut held) = state.preview.0.lock()
+        {
+            let number = &state.panel.number;
+            held.ghosts = ghosts
+                .into_iter()
+                .enumerate()
+                .map(|(k, g)| (ModelBody::new(format!("{number} preview ghost {}", k + 1), g.body.with_color(Some(GHOST_WHITE)), 0), g.edges))
+                .collect();
+            held.generation = held.generation.wrapping_add(1);
+            held.shown = None;
+        }
+    }
+    state.jobs.build.is_some() || waiting || state.jobs.ghosts.is_some()
 }
 
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::SelInput>)> {
@@ -571,6 +624,8 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
             crate::weld_panel::WeldType::Fillet if p.fillet_corners == 1 => Some("mitred"),
             _ => None,
         },
+        // the corners clicked in the preview (pg2 W2), on the types whose corners turn
+        "corners_at":(matches!(p.weld_type, WeldType::Fillet | WeldType::Edge) && !p.corners_at.is_empty()).then_some(&p.corners_at),
         "merge_crossing":p.merge_crossing,
         "different_halves":p.different_halves,
         "field_weld":p.field_weld,
@@ -852,6 +907,8 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     let corners = solidcraft_engine::doc::weld::CORNERS;
     p.corners = corners.iter().position(|c| *c == s.corners).unwrap_or(if s.wrap_corners { 2 } else { 0 });
     p.fillet_corners = usize::from(s.corners == "mitred");
+    // the corners clicked one by one, kept through the edit (pg2 W2)
+    p.corners_at = s.corners_at.clone();
     p.ends = ["square", "tapered", "rounded"].iter().position(|e| *e == s.ends).unwrap_or(p.ends);
     p.last_end = ["square", "tapered", "rounded"].iter().position(|e| *e == s.last_end.as_deref().unwrap_or(&s.ends)).unwrap_or(p.ends);
     p.sections = s.sections.clone();

@@ -349,6 +349,42 @@ pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Bu
     Ok(build(settings, parts)?.0)
 }
 
+/// The shape a click on each corner `(at, turns to)` would give (pg2 W2, the Weld panel's ghost
+/// corner): the weld built once more with those corners turned so, and of it only the pieces in a
+/// cube round each corner, as wide each way as the bead's leg and face height (so it holds a
+/// mitre's sharp point). Exact pieces, cut by the kernel. Empty where that build fails: the
+/// corners are then clicked without a ghost.
+pub fn corner_ghosts(settings: &WeldSettings, parts: &[(&str, &Body)], turned: &[([f64; 3], &str)]) -> Vec<([f64; 3], Body)> {
+    if turned.is_empty() {
+        return Vec::new();
+    }
+    let same = |a: &[f64; 3], b: &[f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() <= CORNER_SAME_MM);
+    let mut other = settings.clone();
+    other.corners_at.retain(|c| !turned.iter().any(|(at, _)| same(at, &c.at)));
+    other.corners_at.extend(turned.iter().map(|(at, corners)| crate::weld::CornerAt { at: *at, corners: (*corners).to_owned() }));
+    let Ok(built) = build_weld(&other, parts) else { return Vec::new() };
+    let size = |k: &str| settings.size.get(k).copied().unwrap_or(0.0);
+    // (an edge weld: its width, else the plate edges' melt)
+    let leg = ["z", "z1", "z2", "w"].map(size).into_iter().fold(size("a") * std::f64::consts::SQRT_2, f64::max);
+    // a hair over the leg, so no face of the cube lies on the bead's
+    let reach = 1.05 * (leg.max(crate::weld_edge::EDGE_MELT) + size("h"));
+    let mut ghosts = Vec::new();
+    for (at, _) in turned {
+        let low = Vec3::new(at[0] - reach, at[1] - reach, at[2] - reach);
+        let high = Vec3::new(at[0] + reach, at[1] + reach, at[2] + reach);
+        let Ok(cube) = solidcraft_kernel::box_solid(low, high) else { continue };
+        for bead in &built.bodies {
+            if let Ok(Some(piece)) = solidcraft_kernel::boolean(bead, &cube, BoolOp::Intersect) {
+                ghosts.push((*at, piece));
+            }
+        }
+    }
+    ghosts
+}
+
+/// How near (mm) a corner clicked in the Weld panel is taken as the same corner.
+pub const CORNER_SAME_MM: f64 = 1e-3;
+
 /// [`build_weld`], saving in `settings` the start its intermittent lengths chose afresh (T345): a
 /// `start` pick, the face of a part at the joint's end they start from, which follows its part by
 /// name ([`crate::weld_follow`]) so the lengths keep their end through rebuilds and moves.
