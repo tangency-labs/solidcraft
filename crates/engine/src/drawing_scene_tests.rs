@@ -3790,6 +3790,37 @@ fn todays_sheets_paint_every_kind_in_the_same_order() {
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built.scene));
 }
 
+/// Each placement is picked within its saved rectangle. Overlap follows the shared hit rule:
+/// the smaller box wins, then the image painted last, even when both use the same file.
+#[test]
+fn sheet_image_hits_follow_the_placement_rectangle_and_paint_order() {
+    let (mut s, sheet, _) = front_and_top();
+    let folder = crate::tests::Folder::new("pick-sheet-images");
+    let file = folder.path("red-blue.png");
+    std::fs::write(&file, crate::drawing_pictures::tests::red_blue()).unwrap();
+    let mut add =
+        |rect: [i32; 4]| id_in(run(&mut s, "drawing.image.add", json!({"sheet": ids::encode(sheet), "file": file, "rect_mm": rect})), "image");
+    let big = add([30, 50, 90, 90]);
+    let first = add([40, 60, 65, 75]);
+    let second = add([40, 60, 65, 75]);
+    let built = built(&s, sheet);
+    let cached = settled(&mut s, sheet);
+    assert_eq!(&*cached.objects, built.objects.as_slice());
+    let painted: Vec<_> = built.scene.groups.iter().filter(|group| group.kind == ObjectKind::SheetImage).map(|g| g.object).collect();
+    let objects: Vec<_> = built.objects.iter().filter(|object| object.kind == ObjectKind::SheetImage).collect();
+    assert_eq!(objects.iter().map(|one| one.object).collect::<Vec<_>>(), painted);
+    assert_eq!(objects.len(), 3);
+    for one in objects {
+        let expected = if one.object == big { ([30., 50.], [90., 90.]) } else { ([40., 60.], [65., 75.]) };
+        assert_eq!(one.bounds_mm, Aabb2 { min: Vec2::from(expected.0), max: Vec2::from(expected.1) });
+    }
+    let top = *painted.iter().rev().find(|id| **id == first || **id == second).unwrap();
+    let pick = |x, y| hit(&built.objects, Vec2::new(x, y), 0.0).map(|object| object.object);
+    assert_eq!(pick(41.0, 61.0), Some(top));
+    assert_eq!(pick(35.0, 55.0), Some(big));
+    assert_eq!(pick(29.0, 55.0), None);
+}
+
 /// Groups paint by their band, not by when they join (#4890): a sheet's note that joins before a
 /// view's dimension and note still paints after them, so the scene is `build`'s, byte for byte, and
 /// the sheet's objects are listed in the same order, as `hit` reads them.
@@ -10310,6 +10341,39 @@ fn an_offset_sections_cutting_line_is_a_chain_line_wide_at_its_ends_and_turns() 
             vec![(v(160.0, 155.0), v(160.0, 160.0))],
         ]
     );
+}
+
+/// A half section's cutting line carries an arrow and its letter at its first end only (#13046). Its
+/// last part turns square away from the arrows, so it runs along their way: an arrow there would lie
+/// on the line, and its letter on the section beyond.
+#[test]
+fn a_half_sections_cutting_line_has_its_arrow_and_letter_at_its_first_end_only() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    // Across at y 10 to x 50, then down to y -10, its arrows left (up): on the front's paper (1:2
+    // about (150, 150)) from (120, 150) to (150, 150), then down to (150, 140).
+    let line = json!({"kind": "half", "points": [[-10.0, 10.0], [50.0, 10.0], [50.0, -10.0]], "arrows": "left"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [300.0, 60.0]}}));
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let cut = scene
+        .scene
+        .groups
+        .iter()
+        .find(|g| g.object == section && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Fill { .. })))
+        .expect("the cutting line on the parent");
+    let fills: Vec<Vec<Vec2>> = cut
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Fill { region } => Some(region.outer.segs.iter().flat_map(|seg| [seg.start(), seg.end()]).collect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 1, "one arrow: {fills:?}");
+    let tip = Vec2::new(120.0, 153.0);
+    assert!(fills[0].iter().any(|p| (*p - tip).len() < 1e-9), "at the first end, pointing up: {fills:?}");
+    let letters = cut.items.iter().filter(|i| matches!(i, Item::Text(_))).count();
+    assert_eq!(letters, 1, "the letter at that arrow alone");
 }
 
 /// A detail view's region is given on the sheet as well as on the parent's plane, and both make the

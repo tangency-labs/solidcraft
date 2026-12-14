@@ -3421,6 +3421,7 @@ mod tests {
             },
             requested_limits: None,
             fixed_budget: false,
+            messages: Vec::new(),
         };
         let failure = LoadFailure::from(solidcraft_engine::EngineError::PluginFailed(Box::new(failure)));
         let refusal = failure.refusal.expect("the refusal keeps the plugin's message for the window");
@@ -4923,6 +4924,7 @@ M30
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
             }],
+            ..Default::default()
         };
         let picture = saved_picture(preview).unwrap().picture;
         assert_eq!(picture.size, solidcraft_engine::thumbnail::SIZE);
@@ -4941,6 +4943,7 @@ M30
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
             }],
+            ..Default::default()
         };
         assert!(saved_picture(preview).is_none());
     }

@@ -13,7 +13,7 @@ use solidcraft_doc::Mat;
 use solidcraft_doc::drawing::thread_lines::ThreadStroke;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
-use solidcraft_geom::paper::{Dashes, Group, Item, MAX_RECORDS, ObjectKind};
+use solidcraft_geom::paper::{Dashes, Grid, Group, Item, MAX_RECORDS, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
@@ -370,9 +370,38 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
         stroke(piece, width_mm, hidden.then(|| LineKind::Hidden.dashes_mm(group)).flatten().map(|d| d.to_vec()))
     };
     let strokes = |reference: bool, visibility: Visibility, width_mm: f64| {
-        let pieces = lines.lines.iter().enumerate().filter(move |(_, l)| l.reference == reference);
-        let pieces = pieces.flat_map(|(at, l)| l.pieces.iter().map(move |p| (at, p)));
-        pieces.filter(move |(_, p)| p.visibility == visibility).filter_map(move |(at, p)| Some((drawn(p, width_mm)?, Some(at))))
+        let pieces = lines.lines.iter().enumerate().filter(move |(_, line)| line.reference == reference);
+        pieces.flat_map(move |(at, line)| {
+            let mut phase = cad_geom::path::DashPhase::default();
+            line.pieces.iter().filter_map(move |piece| {
+                if piece.visibility != visibility {
+                    phase.reset();
+                    return None;
+                }
+                let mut item = drawn(piece, width_mm)?;
+                // A source can retain adjacent hidden pieces after tiny visibility islands are
+                // absorbed. Keep their dashes continuous while retaining each stroke's owner.
+                if let Item::Stroke { path, closed, pattern: Some(pattern), .. } = &mut item {
+                    // The finest shared paper grid may give two HLR seam endpoints
+                    // the same printed cell. Carry phase only; keep both points as made.
+                    let ends = path.first().zip(path.last()).map(|(first, last)| [first.start(), last.end()]);
+                    if let Some(ends) = ends {
+                        let same_cell = phase.end().is_some_and(|previous| {
+                            Grid::NANOMETRE.point(previous).ok().zip(Grid::NANOMETRE.point(ends[0]).ok()).is_some_and(|(a, b)| a == b)
+                        });
+                        // Invalid input keeps the original stroke for scene validation; it never
+                        // disappears merely because a phase cannot be carried to the next piece.
+                        pattern.phase_mm =
+                            phase.advance(ends, *closed, path.iter().map(Seg2::length), &pattern.lengths_mm, EPS, same_cell).unwrap_or(0.0);
+                    } else {
+                        phase.reset();
+                    }
+                } else {
+                    phase.reset();
+                }
+                Some((item, Some(at)))
+            })
+        })
     };
     // A thread's piece is one segment: a limit line at the width given, a root line thin.
     let thin_mm = LineKind::Thin.width_mm(group);
@@ -1207,6 +1236,150 @@ mod tests {
                     let group = Group { object: 1, kind: ObjectKind::View, items: vec![stroke] };
                     solidcraft_geom::paper::Scene::new(Vec2::new(420.0, 297.0), vec![group]).validate().unwrap_or_else(|e| panic!("{case}: {e}"));
                 }
+            }
+        }
+    }
+    /// One projected edge, split as HLR can leave it after absorbing tiny visibility islands.
+    fn fragmented_hidden_edge(count: usize) -> Lines {
+        let step_mm = 20.0 / count as f64;
+        let pieces = (0..count)
+            .map(|index| {
+                let a = Vec2::new(2.0 + index as f64 * step_mm, 5.0);
+                let b = Vec2::new(2.0 + (index + 1) as f64 * step_mm, 5.0);
+                piece(Visibility::Hidden, vec![Seg2::Line { a, b }])
+            })
+            .collect();
+        lines_of(pieces)
+    }
+
+    #[test]
+    fn hidden_dash_run_continues_across_adjacent_pieces_of_one_edge() {
+        let (group, owners) = paper_lines(&fragmented_hidden_edge(200), 7, LineGroup::DEFAULT);
+        assert_eq!(owners, vec![Some(0); 200], "each piece keeps its source owner");
+        let at_four_mm = group.items.get(40).unwrap();
+        let Item::Stroke { pattern: Some(pattern), .. } = at_four_mm else { panic!("a hidden stroke") };
+        assert_eq!(pattern.lengths_mm, [3.0, 0.75]);
+        assert!((pattern.phase_mm - 0.25).abs() < 1e-10, "4 mm along a 3.75 mm pattern: {pattern:?}");
+    }
+
+    #[test]
+    fn hidden_dash_runs_share_only_an_eps_join_or_the_same_canonical_paper_cell() {
+        let seam_end = Vec2::new(203.0, 149.19087868710398);
+        let seam_start = Vec2::new(203.0, 149.19087906243251);
+        let neighbor = Vec2::new(203.0, 149.1908796);
+        assert!(seam_end.dist(seam_start) > EPS);
+        assert_eq!(Grid::NANOMETRE.point(seam_end).unwrap(), Grid::NANOMETRE.point(seam_start).unwrap());
+        assert_ne!(Grid::NANOMETRE.point(seam_end).unwrap(), Grid::NANOMETRE.point(neighbor).unwrap());
+        // These endpoints straddle a rounding boundary but keep the earlier EPS match.
+        let eps_end = Vec2::new(3.0, 5.00000049975);
+        let eps_start = Vec2::new(3.0, 5.00000050025);
+        assert!(eps_end.dist(eps_start) <= EPS);
+        assert_ne!(Grid::NANOMETRE.point(eps_end).unwrap(), Grid::NANOMETRE.point(eps_start).unwrap());
+        // Failed grid conversions must not compare equal to one another.
+        let outside = Vec2::new(1e10, 1.0);
+        assert!(Grid::NANOMETRE.point(outside).is_err());
+        for (case, from, end, next, carry) in [
+            ("measured tee seam", Vec2::new(203.0, 147.99996820303792), seam_end, seam_start, true),
+            ("neighboring paper cell", Vec2::new(203.0, 147.99996820303792), seam_end, neighbor, false),
+            ("EPS across a grid boundary", eps_end - Vec2::Y, eps_end, eps_start, true),
+            ("failed paper coordinates", outside - Vec2::Y, outside, outside + Vec2::Y, false),
+        ] {
+            let segments = [Seg2::Line { a: from, b: end }, Seg2::Line { a: next, b: next + Vec2::Y }];
+            let lines = lines_of(segments.iter().map(|seg| piece(Visibility::Hidden, vec![*seg])).collect());
+            let (group, owners) = paper_lines(&lines, 7, LineGroup::DEFAULT);
+            assert_eq!(owners, [Some(0), Some(0)], "{case}");
+            assert_eq!(group.items.len(), 2, "{case}");
+            for (index, item) in group.items.iter().enumerate() {
+                let Item::Stroke { path, pattern: Some(pattern), .. } = item else { panic!("{case}: a hidden stroke") };
+                assert_eq!(path.as_slice(), [segments[index]], "{case}: stroke coordinates stay untouched");
+                let expected = if index == 1 && carry { end.y - from.y } else { 0.0 };
+                assert!((pattern.phase_mm - expected).abs() < 1e-10, "{case}: {pattern:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_dash_runs_reset_at_gaps_visibility_changes_and_other_sources() {
+        let line = |a, b| Seg2::Line { a: Vec2::new(a, 5.0), b: Vec2::new(b, 5.0) };
+        let mut lines = lines_of(vec![
+            piece(Visibility::Hidden, vec![line(0.0, 1.0)]),
+            piece(Visibility::Hidden, vec![line(1.0, 2.0)]),
+            // Its visible excursion returns to the same point: filtering it out must still end a run.
+            piece(Visibility::Visible, vec![line(2.0, 3.0), line(3.0, 2.0)]),
+            piece(Visibility::Hidden, vec![line(2.0, 4.0)]),
+            piece(Visibility::Hidden, vec![line(5.0, 6.0)]),
+        ]);
+        lines.lines.push(ViewLine {
+            shown: 1,
+            reference: false,
+            source: Source::Edge { edge: 0, tangent: false },
+            pieces: vec![piece(Visibility::Hidden, vec![line(6.0, 7.0)])],
+        });
+        lines.lines.push(ViewLine {
+            shown: 0,
+            reference: true,
+            source: Source::Edge { edge: 1, tangent: false },
+            pieces: vec![piece(Visibility::Hidden, vec![line(7.0, 8.0)])],
+        });
+        let (group, owners) = paper_lines(&lines, 7, LineGroup::DEFAULT);
+        assert_eq!(owners, [Some(2), Some(0), Some(0), Some(0), Some(0), Some(1), Some(0)]);
+        let phases: Vec<Option<f64>> = group
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Stroke { pattern, .. } => pattern.as_ref().map(|pattern| pattern.phase_mm),
+                _ => panic!("only strokes"),
+            })
+            .collect();
+        assert_eq!(phases, [Some(0.0), Some(0.0), Some(1.0), Some(0.0), Some(0.0), Some(0.0), None]);
+    }
+
+    #[test]
+    fn hidden_dash_run_has_real_gaps_in_svg_and_png() {
+        use solidcraft_geom::paper::{NoPictures, Scene};
+        use solidcraft_io::paper::{PngColour, PngOptions, paper_png, paper_svg};
+
+        let evidence = std::env::var_os("SOLIDCRAFT_DRAWING_REVIEW_DIR").map(std::path::PathBuf::from);
+        if let Some(dir) = &evidence {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let export = |group| {
+            let scene = Scene::new(Vec2::new(24.0, 10.0), vec![group]);
+            let prepared = scene.prepare().unwrap();
+            let (svg, _) = paper_svg(&prepared, &NoPictures, 300.0).unwrap();
+            let mut png = Vec::new();
+            paper_png(&prepared, PngOptions { dpi: 254.0, colour: PngColour::Grey }, &NoPictures, &mut png).unwrap();
+            (svg, png)
+        };
+        let write = |name: &str, svg: &[u8], png: &[u8]| {
+            if let Some(dir) = &evidence {
+                std::fs::write(dir.join(format!("{name}.svg")), svg).unwrap();
+                std::fs::write(dir.join(format!("{name}.png")), png).unwrap();
+            }
+        };
+        for (count, name) in [(200, "segmented-hidden-edge-0p10mm-corrected"), (80, "segmented-hidden-edge-0p25mm-corrected")] {
+            let group = paper_group(&fragmented_hidden_edge(count), 7, LineGroup::DEFAULT);
+            let (svg, png) = export(group.clone());
+            write(name, &svg, &png);
+            let svg = String::from_utf8(svg).unwrap();
+            assert!(svg.contains("stroke-dasharray=\"2.75 1\""));
+            let pixels = image::load_from_memory(&png).unwrap().to_luma8();
+            assert!(pixels.get_pixel(30, 50).0[0] < 32, "{count} pieces: 3 mm lies inside the first dash");
+            assert!(pixels.get_pixel(53, 50).0[0] > 240, "{count} pieces: the pixel at x = 5.3 mm lies inside the first gap");
+            if count == 80 {
+                // Synthetic phase-reset control, not the ticket's Y-pipe: each 0.25 mm
+                // piece restarts the dash. Round caps bridge the neighbouring pieces,
+                // so a point inside the intended gap is painted instead of blank.
+                let mut reset = group;
+                for item in &mut reset.items {
+                    if let Item::Stroke { pattern: Some(pattern), .. } = item {
+                        pattern.phase_mm = 0.0;
+                    }
+                }
+                let (svg, png) = export(reset);
+                write("synthetic-phase-reset-control-0p25mm", &svg, &png);
+                let pixels = image::load_from_memory(&png).unwrap().to_luma8();
+                assert!(pixels.get_pixel(53, 50).0[0] < 32, "the synthetic phase-reset control paints inside the intended gap");
             }
         }
     }

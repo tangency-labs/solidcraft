@@ -2987,8 +2987,9 @@ impl Assembly {
     }
 
     /// Adds section view `view`'s `cut` on its parent, where the parent is drawn: the cutting line
-    /// through its points ([`cutting_line_strokes`]), an arrow at each end pointing the arrows' way
-    /// (the side the section keeps and sees), and its letter past each arrow. Nothing is drawn while
+    /// through its points ([`cutting_line_strokes`]), an arrow at each end that crosses the arrows' way
+    /// ([`CuttingLine::last_end_arrowed`]), pointing that way (the side the section keeps and sees),
+    /// and its letter past each arrow. Nothing is drawn while
     /// the parent isn't on the sheet.
     fn add_cut_mark(&mut self, view: u64, cut: &SectionCut) {
         let Some((frame, centre)) = self.placed.get(&cut.parent).copied() else { return };
@@ -3008,22 +3009,21 @@ impl Assembly {
             return;
         }
         let way = Vec2::new(delta.x / size, delta.y / size);
-        // An arrow at each end, its base on the line's end and its tip the arrows' way: both point
-        // the same way, to the side the section keeps and sees.
-        let arrow = |at: Vec2| {
-            crate::drawing_dimension_paper::ARROW
-                .place(at + way * crate::drawing_dimension_paper::ARROW_LEN_MM, at, width_mm)
-                .map(|(items, _)| items)
-                .unwrap_or_default()
-        };
-        items.extend(arrow(*first));
-        items.extend(arrow(*last));
-        // The letter past each arrow's tip, its middle a half its size further on, so its
-        // nearest corner meets the gap: the cutting line's arrows carry the section's letter at
-        // both ends, as its own label reads the letter twice about a dash.
+        // An arrow at each end that crosses the arrows' way (a half line's last end runs along it),
+        // its base on the line's end and its tip the arrows' way: all point the same way, to the side
+        // the section keeps and sees.
+        let ends: &[Vec2] = if cut.line.last_end_arrowed() { &[*first, *last] } else { &[*first] };
         let gap = crate::drawing_dimension_paper::ARROW_LEN_MM + CUT_GAP_MM;
-        for end in [*first, *last] {
-            let anchor = end + way * gap;
+        for end in ends {
+            items.extend(
+                crate::drawing_dimension_paper::ARROW
+                    .place(*end + way * crate::drawing_dimension_paper::ARROW_LEN_MM, *end, width_mm)
+                    .map(|(items, _)| items)
+                    .unwrap_or_default(),
+            );
+            // The letter past the arrow's tip, its middle a half its size further on, so its nearest
+            // corner meets the gap, as the section's own label reads the letter about a dash.
+            let anchor = *end + way * gap;
             items.extend(moved(&cut.letter, anchor + Vec2::new(way.x * cut.half.x, way.y * cut.half.y)).items);
         }
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
@@ -3223,11 +3223,11 @@ fn assemble<D: Borrow<Drawn>>(
         first.items.extend(text.frame.iter().cloned().map(Item::Text));
     }
     let fonts = text.fonts.clone();
-    // The border's groups are one object, measured before the images painted with them join them:
-    // an image isn't one of the objects a sheet's commands pick.
+    // Keep the border's bounds separate from each image's placed rectangle.
     let bounds_mm = border.iter().map(|group| group_bounds(group, &[])).fold(Aabb2::EMPTY, |all, one| all.union(&one));
-    let objects: Vec<(u8, SheetObject)> =
-        SheetObject::on_paper(record.id, ObjectKind::DrawingBorder, bounds_mm, None).map(banded(DrawnFor::Sheet)).into_iter().collect();
+    let border_object = SheetObject::on_paper(record.id, ObjectKind::DrawingBorder, bounds_mm, None);
+    let image_objects = images.iter().filter_map(|group| SheetObject::on_paper(group.object, group.kind, group_bounds(group, &[]), None));
+    let objects = border_object.into_iter().chain(image_objects).map(banded(DrawnFor::Sheet)).collect();
     border.extend_from_slice(images);
     border.extend(block);
     let records = border.iter().map(Group::records).fold(0usize, usize::saturating_add);
