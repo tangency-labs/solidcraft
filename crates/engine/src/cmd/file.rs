@@ -5598,7 +5598,13 @@ fn export_sdf_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// bodies. Every path is checked before anything is written; the library goes first and the
 /// mesh file last, so a mesh file never names a library that is not there.
 fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions) -> Result<Value> {
-    let mtl_path = std::path::Path::new(path).with_extension("mtl");
+    // Only an `.obj` extension is replaced: the `.2` of `rev 1.2` is part of the name.
+    let mesh = std::path::Path::new(path);
+    let mtl_path = if mesh.extension().is_some_and(|e| e.eq_ignore_ascii_case("obj")) {
+        mesh.with_extension("mtl")
+    } else {
+        std::path::PathBuf::from(format!("{path}.mtl"))
+    };
     let mtl_name = mtl_path.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| String::from("model.mtl"));
     let files = solidcraft_io::export_obj(&s.doc.painted(&*s.world_state()?), bodies, &mtl_name, quality)?;
     let mut targets: Vec<(String, &[u8])> = Vec::new();
