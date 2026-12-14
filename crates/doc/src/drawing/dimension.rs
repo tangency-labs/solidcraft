@@ -2101,7 +2101,7 @@ impl<'a> Lookup<'a> {
     /// The straight line `edge` names, from end to end, in the design's frame: a straight edge
     /// (or the pieces of a split one that lie on one line), or the line the view through `basis`
     /// draws for a round edge it sees edge-on ([`Lookup::edge_on`]).
-    fn line(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
+    pub(super) fn line(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
         let found = self.edges(edge)?;
         let not_straight = || Status::Unmeasurable(format!("edge `{}` isn't straight", edge.name));
         if let Some((_, along)) = found.pieces.first().and_then(|(_, line)| as_line(line)) {

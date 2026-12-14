@@ -1602,9 +1602,16 @@ impl Drawing {
             name(&mut Arc::make_mut(m).edge.body, old, new);
         }
         for l in self.centre_lines.iter_mut() {
-            let l = Arc::make_mut(l);
-            point(&mut l.a, old, new);
-            point(&mut l.b, old, new);
+            match &mut Arc::make_mut(l).runs {
+                centre_line::LineEnds::Points { a, b } => {
+                    point(a, old, new);
+                    point(b, old, new);
+                }
+                centre_line::LineEnds::Between { a, b } => {
+                    name(&mut a.body, old, new);
+                    name(&mut b.body, old, new);
+                }
+            }
         }
         for n in self.notes.iter_mut() {
             let n = Arc::make_mut(n);

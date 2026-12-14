@@ -5703,6 +5703,57 @@ fn manual_centre_line_tracks_view_scale_and_cached_scene() {
     assert_eq!(run(&mut s, "drawing.center_line.inspect", json!({"line":line}))["status"], "ok");
 }
 
+/// A centre line between the sides of a window cut through the block (#32487) runs midway between
+/// them on paper, 2 mm past each end. Made wider, the window's line moves to its new middle in the
+/// next build, with no edit to the line. With the window gone its edges are lost: nothing is drawn,
+/// the sheet says why, the line is kept, and undo brings it back.
+#[test]
+fn a_centre_line_between_edges_follows_a_model_change() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    let window = json!({"length": 24, "width": 52, "height": 10, "corner": [40, -1, 5], "operation": "cut", "targets": ["Block"], "name": "Window"});
+    run(&mut s, "solid.box", window);
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let sides = json!({"view": ids::encode(front), "a": [40, 0, 10], "b": [64, 0, 10], "overshoot_mm": 2.0});
+    let added = run(&mut s, "drawing.center_line.between", sides);
+    assert_eq!(added["status"], "ok", "{added}");
+    let line = added["line"].clone();
+    let line_id = ids::decode(line.as_str().unwrap()).unwrap();
+    let group = |scene: &Scene| scene.groups.iter().find(|g| g.kind == ObjectKind::CentreLine && g.object == line_id).cloned();
+    // On paper (1:2 about the block's middle at (150, 150)) the window's sides are x = 145 and 157.
+    let drawn = group(&settled(&mut s, sheet).scene).expect("the line is drawn");
+    let (lo, hi, length) = reach(&drawn);
+    assert!((lo.x - 151.0).abs() < 1e-6 && (hi.x - 151.0).abs() < 1e-6, "midway between the sides: {lo:?} {hi:?}");
+    assert!((length - 9.0).abs() < 1e-6, "the window's 5 mm on paper and 2 mm past each end: {length}");
+
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    let params = run(&mut s, "parameters.list", json!({"filter": "feature"}));
+    let width = params["parameters"].as_array().unwrap().iter().find(|p| p["value"].as_f64() == Some(24.0)).unwrap()["name"].clone();
+    run(&mut s, "parameters.change", json!({"name": width, "expression": "30 mm"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let wider = group(&settled(&mut s, sheet).scene).expect("still drawn");
+    let (lo, hi, length) = reach(&wider);
+    assert!((lo.x - 152.5).abs() < 1e-6 && (hi.x - 152.5).abs() < 1e-6, "the window's new middle: {lo:?} {hi:?}");
+    assert!((length - 9.0).abs() < 1e-6, "{length}");
+    assert_eq!(group(&built(&s, sheet).scene), Some(wider), "the provider and a one-shot build agree");
+
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature": "Window"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let lost = run(&mut s, "drawing.center_line.inspect", json!({"line": line}));
+    assert_eq!(lost["status"], "lost", "{lost}");
+    assert!(lost["why"].as_str().is_some_and(|why| why.contains("no longer exists")), "{lost}");
+    let shown = settled(&mut s, sheet);
+    assert_eq!(group(&shown.scene), None);
+    assert!(shown.annotation_failures.iter().any(|failure| failure.object == line_id && !failure.reason.is_empty()));
+    assert!(s.drawing("test").unwrap().centre_line(line_id).is_some(), "the line is kept");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    assert_eq!(run(&mut s, "drawing.center_line.inspect", json!({"line": line}))["status"], "ok");
+}
+
 /// A centre mark or line with no ends of their own draws item for item as before ends could differ:
 /// the cross's strokes run from -x to +x and from -y to +y, each arm radius + overshoot from the
 /// centre, and the same records with every end saved at the shared length draw the same bytes. One

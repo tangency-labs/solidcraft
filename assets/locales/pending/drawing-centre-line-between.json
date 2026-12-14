@@ -1,0 +1,79 @@
+{
+  "en": {
+    "cmd.drawing.center_line.between": "Add Center Line Between Edges",
+    "ui.drawing_centre_line_tool.edges": "{count} edges",
+    "ui.drawing_centre_line_tool.mixed_edges": "This set is edges: pick another straight edge, or Finish to start a line through holes.",
+    "ui.drawing_centre_line_tool.mixed_holes": "This set is holes: pick another hole, or Finish to start a line between edges.",
+    "ui.drawing_centre_line_tool.not_a_pick": "Pick a hole or a straight edge.",
+    "ui.drawing_centre_line_tool.one_edge": "1 edge: pick another straight edge for a center line between them.",
+    "ui.drawing_centre_line_tool.pick_any": "Click holes in one drawing view: 2 holes make a center mark on each and a center line between them, 3 or more a pitch circle. Or click 2 straight edges for a center line between them."
+  },
+  "ar": {
+    "cmd.drawing.center_line.between": "إضافة خط مركز بين حافتين",
+    "ui.drawing_centre_line_tool.edges": "{count} حواف",
+    "ui.drawing_centre_line_tool.mixed_edges": "هذه المجموعة حواف: اختر حافة مستقيمة أخرى، أو أنهِ هذه لتبدأ خطًا عبر الثقوب.",
+    "ui.drawing_centre_line_tool.mixed_holes": "هذه المجموعة ثقوب: اختر ثقبًا آخر، أو أنهِ هذه لتبدأ خطًا بين حافتين.",
+    "ui.drawing_centre_line_tool.not_a_pick": "اختر ثقبًا أو حافة مستقيمة.",
+    "ui.drawing_centre_line_tool.one_edge": "حافة واحدة: اختر حافة مستقيمة أخرى لخط مركز بينهما.",
+    "ui.drawing_centre_line_tool.pick_any": "انقر على الثقوب في عرض رسم واحد: ثقبان يضيفان علامة مركز على كل منهما وخط مركز بينهما، وثلاثة أو أكثر دائرة خطوة. أو انقر على حافتين مستقيمتين لخط مركز بينهما."
+  },
+  "he": {
+    "cmd.drawing.center_line.between": "הוספת קו מרכז בין קצוות",
+    "ui.drawing_centre_line_tool.edges": "{count} קצוות",
+    "ui.drawing_centre_line_tool.mixed_edges": "הקבוצה הזו היא קצוות: בחרו קצה ישר נוסף, או סיימו אותה כדי להתחיל קו דרך חורים.",
+    "ui.drawing_centre_line_tool.mixed_holes": "הקבוצה הזו היא חורים: בחרו חור נוסף, או סיימו אותה כדי להתחיל קו בין קצוות.",
+    "ui.drawing_centre_line_tool.not_a_pick": "יש לבחור חור או קצה ישר.",
+    "ui.drawing_centre_line_tool.one_edge": "קצה אחד: בחרו קצה ישר נוסף לקו מרכז ביניהם.",
+    "ui.drawing_centre_line_tool.pick_any": "לחצו על חורים בתצוגת שרטוט אחת: שני חורים יוצרים סימן מרכז על כל אחד וקו מרכז ביניהם, שלושה או יותר מעגל קידוח. או לחצו על שני קצוות ישרים לקו מרכז ביניהם."
+  },
+  "ja": {
+    "cmd.drawing.center_line.between": "エッジ間に中心線を追加",
+    "ui.drawing_centre_line_tool.edges": "エッジ {count} 本",
+    "ui.drawing_centre_line_tool.mixed_edges": "このセットはエッジです。別の直線エッジを選択するか、完了して穴を通る線を始めてください。",
+    "ui.drawing_centre_line_tool.mixed_holes": "このセットは穴です。別の穴を選択するか、完了してエッジ間の線を始めてください。",
+    "ui.drawing_centre_line_tool.not_a_pick": "穴または直線エッジを選択してください。",
+    "ui.drawing_centre_line_tool.one_edge": "エッジ1本: その間に中心線を引くには、もう1本の直線エッジを選択してください。",
+    "ui.drawing_centre_line_tool.pick_any": "1つの図面ビューで穴をクリックします。穴2つでそれぞれに中心マークとその間の中心線、3つ以上でピッチ円になります。または直線エッジを2本クリックすると、その間に中心線ができます。"
+  },
+  "vi": {
+    "cmd.drawing.center_line.between": "Thêm đường tâm giữa các cạnh",
+    "ui.drawing_centre_line_tool.edges": "{count} cạnh",
+    "ui.drawing_centre_line_tool.mixed_edges": "Nhóm này là các cạnh: hãy chọn thêm một cạnh thẳng, hoặc hoàn tất nhóm này để bắt đầu một đường đi qua các lỗ.",
+    "ui.drawing_centre_line_tool.mixed_holes": "Nhóm này là các lỗ: hãy chọn thêm một lỗ, hoặc hoàn tất nhóm này để bắt đầu một đường giữa các cạnh.",
+    "ui.drawing_centre_line_tool.not_a_pick": "Hãy chọn một lỗ hoặc một cạnh thẳng.",
+    "ui.drawing_centre_line_tool.one_edge": "1 cạnh: chọn thêm một cạnh thẳng để tạo đường tâm giữa chúng.",
+    "ui.drawing_centre_line_tool.pick_any": "Nhấp vào các lỗ trong một hình chiếu: 2 lỗ tạo một dấu tâm trên mỗi lỗ và một đường tâm giữa chúng, 3 lỗ trở lên tạo vòng tròn bước. Hoặc nhấp vào 2 cạnh thẳng để tạo đường tâm giữa chúng."
+  },
+  "zh": {
+    "cmd.drawing.center_line.between": "在边之间添加中心线",
+    "ui.drawing_centre_line_tool.edges": "{count} 条边",
+    "ui.drawing_centre_line_tool.mixed_edges": "此组为边：请再选一条直边，或先完成此组，再开始一条穿过孔的线。",
+    "ui.drawing_centre_line_tool.mixed_holes": "此组为孔：请再选一个孔，或先完成此组，再开始一条边之间的线。",
+    "ui.drawing_centre_line_tool.not_a_pick": "请选择孔或直边。",
+    "ui.drawing_centre_line_tool.one_edge": "1 条边：再选一条直边，以在两者之间生成中心线。",
+    "ui.drawing_centre_line_tool.pick_any": "在一个图纸视图中单击孔：2 个孔在每个孔上生成中心标记，并在它们之间生成中心线，3 个或更多生成节圆。或单击 2 条直边，在它们之间生成中心线。"
+  },
+  "en-GB": {
+    "cmd.drawing.center_line.between": "Add Centre Line Between Edges",
+    "ui.drawing_centre_line_tool.one_edge": "1 edge: pick another straight edge for a centre line between them.",
+    "ui.drawing_centre_line_tool.pick_any": "Click holes in one drawing view: 2 holes make a centre mark on each and a centre line between them, 3 or more a pitch circle. Or click 2 straight edges for a centre line between them."
+  },
+  "de": {
+    "cmd.drawing.center_line.between": "Mittellinie zwischen Kanten hinzufügen",
+    "ui.drawing_centre_line_tool.edges": "{count} Kanten",
+    "ui.drawing_centre_line_tool.mixed_edges": "Dieser Satz besteht aus Kanten: Wählen Sie eine weitere gerade Kante, oder schließen Sie ihn ab, um eine Linie durch Bohrungen zu beginnen.",
+    "ui.drawing_centre_line_tool.mixed_holes": "Dieser Satz besteht aus Bohrungen: Wählen Sie eine weitere Bohrung, oder schließen Sie ihn ab, um eine Linie zwischen Kanten zu beginnen.",
+    "ui.drawing_centre_line_tool.not_a_pick": "Wählen Sie eine Bohrung oder eine gerade Kante.",
+    "ui.drawing_centre_line_tool.one_edge": "1 Kante: Wählen Sie eine weitere gerade Kante für eine Mittellinie dazwischen.",
+    "ui.drawing_centre_line_tool.pick_any": "Klicken Sie Bohrungen in einer Zeichnungsansicht an: 2 Bohrungen ergeben je ein Mittelpunktkreuz und eine Mittellinie dazwischen, 3 oder mehr einen Lochkreis. Oder klicken Sie 2 gerade Kanten an, für eine Mittellinie dazwischen."
+  },
+  "ko": {
+    "cmd.drawing.center_line.between": "모서리 사이에 중심선 추가",
+    "ui.drawing_centre_line_tool.edges": "모서리 {count}개",
+    "ui.drawing_centre_line_tool.mixed_edges": "이 세트는 모서리입니다. 직선 모서리를 하나 더 선택하거나, 이 세트를 마치고 구멍을 지나는 선을 새로 시작하세요.",
+    "ui.drawing_centre_line_tool.mixed_holes": "이 세트는 구멍입니다. 구멍을 하나 더 선택하거나, 이 세트를 마치고 모서리 사이의 선을 새로 시작하세요.",
+    "ui.drawing_centre_line_tool.not_a_pick": "구멍이나 직선 모서리를 선택하세요.",
+    "ui.drawing_centre_line_tool.one_edge": "모서리 1개: 그 사이에 중심선을 만들려면 직선 모서리를 하나 더 선택하세요.",
+    "ui.drawing_centre_line_tool.pick_any": "도면 뷰 하나에서 구멍을 클릭하세요. 구멍 2개는 각 구멍의 중심 표시와 그 사이의 중심선, 3개 이상은 피치원을 만듭니다. 또는 직선 모서리 2개를 클릭하면 그 사이에 중심선을 만듭니다."
+  }
+}

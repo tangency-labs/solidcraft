@@ -233,9 +233,12 @@ Variation of refractive index with wavelength that can separate colours along re
 A patterned line that shows a feature's centre or axis in a drawing view.
 
 The initial command joins two named model points and extends beyond each end by a distance in
-paper millimetres. This selection and extent interface is proposed in issue #9419.
+paper millimetres. This selection and extent interface is proposed in issue #9419. A centre line
+can also run between two straight edges: midway between them when they are parallel, otherwise
+halving the angle between them, over the length both edges share.
 
-- **In SolidCraft:** `drawing.center_line.add`, `drawing.center_line.inspect`, and the drawing's
+- **In SolidCraft:** `drawing.center_line.add`, `drawing.center_line.between`,
+  `drawing.center_line.inspect`, and the drawing's
   `centre_lines` records.
 - **Don't use:** construction line (for this drawing annotation).
 - **Elsewhere:** centerline, centreline.
