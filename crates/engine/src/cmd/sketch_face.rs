@@ -29,12 +29,20 @@ pub(in crate::cmd) fn capture(s: &Session, value: &Value, cmd: &str) -> Result<P
 
 /// [`capture`], with how the pick's face index is read.
 pub(in crate::cmd) fn capture_with(s: &Session, value: &Value, cmd: &str, index: IndexMode) -> Result<PlaneRef> {
-    capture_attempt(s, value, cmd, false, index)
+    capture_attempt(s, value, cmd, false, index, false)
+}
+
+/// [`capture`], with the plane's origin at the middle of the face (its area centroid) instead of
+/// where the world origin falls on it: what Offset Plane builds on. Attached, the origin follows
+/// the face's middle as the face changes ([`PlaneRef::Face`]'s `centred`); fixed, it stays where
+/// the middle is now.
+pub(in crate::cmd) fn capture_centred(s: &Session, value: &Value, cmd: &str) -> Result<PlaneRef> {
+    capture_attempt(s, value, cmd, false, IndexMode::Exact, true)
 }
 
 /// Internal face-profile compatibility only; never exposed as a command parameter.
 pub(in crate::cmd) fn capture_internal(s: &Session, value: &Value, cmd: &str) -> Result<PlaneRef> {
-    capture_attempt(s, value, cmd, true, IndexMode::Exact)
+    capture_attempt(s, value, cmd, true, IndexMode::Exact, false)
 }
 
 /// A planar face pick `{face, fixed?, body?, index?, path?}` as [`capture`] reads it before it
@@ -91,7 +99,8 @@ pub(crate) fn face_pick_form(value: &Value) -> std::result::Result<FacePickForm<
     Ok(FacePickForm { point, fixed, body, index, path })
 }
 
-/// The message when no face holds the picked point (and, given, carries the picked index).
+/// The message when no face of the picked body that holds the picked point carries the picked
+/// index. A pick by its point alone that no face holds says where it is instead.
 const NO_SUCH_FACE: &str = "the selected planar face no longer exists; choose another face or an explicit fixed plane";
 
 /// No face holds the picked point (or carries the picked index): the one refusal a stale face
@@ -103,8 +112,22 @@ struct NoSuchFace(crate::EngineError);
 /// that is not where the face is shown, so the sketch would not be on the face picked.
 const POSED: &str = "that face is inside a flexible occurrence of a linked subassembly that does not stand as its design has it: make the occurrence rigid (component.link_mode) first, or sketch in the linked design";
 
-fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index: IndexMode) -> Result<PlaneRef> {
-    let NoSuchFace(refused) = match capture_impl(s, value, cmd, internal, true)? {
+/// The refusal of a pick at `point` that two flat faces hold, the first of body `first` and the
+/// second of body `second` (world names): it names the bodies and the way out. Two bodies hold a
+/// face at one point where they touch flush, as the halves of a split do at their cut.
+fn ambiguous_pick(point: cad_values::Vec3, first: &str, second: &str) -> String {
+    let at = format!("[{}, {}, {}]", point.x, point.y, point.z);
+    if first == second {
+        format!("the face pick {at} is ambiguous: it is on two faces of {first}, where they meet; pick a point inside one of them")
+    } else {
+        format!(
+            "the face pick {at} is ambiguous: it is on a face of {first} and a face of {second}; give the pick the `body` and face `index` of the one to use"
+        )
+    }
+}
+
+fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index: IndexMode, centred: bool) -> Result<PlaneRef> {
+    let NoSuchFace(refused) = match capture_impl(s, value, cmd, internal, true, centred)? {
         Ok(plane) => return Ok(plane),
         Err(none) => none,
     };
@@ -114,7 +137,7 @@ fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index:
     // Only a caller that says so retries by the point on the same body, and the retry's own
     // refusal is the answer (two faces holding the point are refused as ambiguous).
     if index == IndexMode::MayBeStale && value.get("index").is_some() {
-        return capture_impl(s, value, cmd, internal, false)?.map_err(|NoSuchFace(error)| error);
+        return capture_impl(s, value, cmd, internal, false, centred)?.map_err(|NoSuchFace(error)| error);
     }
     Err(refused)
 }
@@ -122,8 +145,16 @@ fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index:
 /// Finds the one planar face a pick names, among the placements that show it, and gives the
 /// plane to sketch on in the active component's frame: attached to the face, which it then
 /// follows, or with `fixed` as the plane is now. `internal` lets a face that cannot keep an
-/// attachment through without one, for `capture_internal` alone.
-fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index: bool) -> Result<std::result::Result<PlaneRef, NoSuchFace>> {
+/// attachment through without one, for `capture_internal` alone. `centred` puts the origin at the
+/// face's middle ([`capture_centred`]).
+fn capture_impl(
+    s: &Session,
+    value: &Value,
+    cmd: &str,
+    internal: bool,
+    use_index: bool,
+    centred: bool,
+) -> Result<std::result::Result<PlaneRef, NoSuchFace>> {
     let FacePickForm { point, fixed, body: requested_body, index: requested_index, path: requested_path } =
         face_pick_form(value).map_err(|why| bad(cmd, why))?;
     let requested_index = requested_index.filter(|_| use_index);
@@ -155,6 +186,8 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
         by_component.entry(doc.model_body_component(body)).or_default().push(body);
     }
     let mut chosen = None;
+    // The world name of the chosen face's body, for the refusal of a second face at the point.
+    let mut chosen_name: Option<String> = None;
     // A face holds the picked point but has no exact plane: a curved face (or a flat one the kernel does not know as a plane), not a missing one.
     let mut curved = false;
     // The first body whose faces the kernel could not be asked, for when no other body has the face.
@@ -244,8 +277,9 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
                 };
                 let normal = exact_plane.normal();
                 let on_plane = exact_plane.origin;
-                if chosen.is_some() {
-                    return Err(bad(cmd, "face point is ambiguous; pick an exact body and face index"));
+                let world_name = doc.world_body_name(&state, &body.name, component, &path);
+                if let Some(first) = &chosen_name {
+                    return Err(bad(cmd, ambiguous_pick(point, first, &world_name)));
                 }
                 if doc.path_is_posed(&path) {
                     return Err(bad(cmd, POSED));
@@ -260,7 +294,17 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
                     None => Plane::from_normal(normal * on_plane.dot(normal), normal),
                 }
                 .ok_or_else(|| bad(cmd, "invalid selected planar face"))?;
+                // The face's middle, on its plane; the axes stay as the face gives them.
+                let picked = match centred.then(|| solidcraft_doc::face_anchor::face_centroid(body, &[index])).flatten() {
+                    Some(middle) => {
+                        let middle = apply_point(&relative, middle);
+                        Plane::new(picked.to_world(picked.to_local(middle)), picked.x, picked.y)
+                            .ok_or_else(|| bad(cmd, "invalid selected planar face"))?
+                    }
+                    None => picked,
+                };
                 chosen = Some((body, index, path.clone(), picked));
+                chosen_name = Some(world_name);
             }
         }
     }
@@ -274,7 +318,14 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
         if let Some(why) = unread {
             return Err(bad(cmd, format!("face capture: {why}")));
         }
-        return Ok(Err(NoSuchFace(bad(cmd, NO_SUCH_FACE))));
+        // A pick by its point alone that no face holds was picked off every face, not lost.
+        let at = format!("[{}, {}, {}]", point.x, point.y, point.z);
+        let missing = match (requested_index, requested_body) {
+            (Some(_), _) => NO_SUCH_FACE.to_string(),
+            (None, Some(body)) => format!("no face of {body} is at {at}; pick a point on one of its flat faces, or a plane"),
+            (None, None) => format!("no face of a body is at {at}; pick a point on a flat face, or a plane"),
+        };
+        return Ok(Err(NoSuchFace(bad(cmd, missing))));
     };
     if fixed {
         return Ok(Ok(PlaneRef::Custom { plane }));
@@ -312,7 +363,7 @@ fn capture_impl(s: &Session, value: &Value, cmd: &str, internal: bool, use_index
         }
         Err(error) => return Err(bad(cmd, format!("{error}; choose a supported exact face or add \"fixed\": true to the face pick"))),
     };
-    Ok(Ok(PlaneRef::Face { plane, at, name, anchor }))
+    Ok(Ok(PlaneRef::Face { plane, at, name, anchor, centred }))
 }
 
 /// The sole durable face attachment beneath an offset/angle wrapper.

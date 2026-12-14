@@ -100,3 +100,60 @@ PENUMBRA_CAPACITY_8K=1 cargo run --release -p solidcraft-gpu --example penumbra_
 With the same 603-body Opus V derivative, the 4K native check passed beyond
 the old geometry refusal but still refused the bounded optical placement.
 No complete Opus V frame was emitted.
+
+## Dispersed optical placement
+
+Tiled Final accepts certified closed meshes and the exact axis-aligned box
+subset up to 2,048 mm from the camera target. Local shell spans do not grow:
+1,024 mm for retained meshes and 512 mm for boxes. Shell topology, eye
+exclusion, exact interfaces and inter-object separation remain mandatory.
+The older diagnostic and interactive profiles retain their previous limits.
+
+Thirteen closed-mesh regressions passed, including translation-invariant
+plane IDs and refusal for an interior eye, oversize shell and out-of-range
+placement. Radeon rendered all 98 Opus V additions together, including six
+glass bodies at the optical bench and circuit. Full original-derived Opus V
+still refuses an authored self-contact; on the explicitly separate M2
+candidate it reaches the original toroid/cradle contact. Stable occurrence
+identities were matched before and after the additions. Neither candidate
+has started a full native render.
+
+A separate controlled 50-body fixture expanded matching geometry and camera
+by 16×, keeping absorption optically equivalent. Glass spans over 2.0 m in
+X. Radeon and software Vulkan each completed this pass; reversing input body
+order produced byte-identical PNG and EXR on both. Compact vs. distributed
+linear RGB RMSE was under 0.000036; changing just the 50th body's tint
+changed 1,014 linear RGB pixels. A wider out-of-envelope scene still refused.
+These tests do not admit nested or crossing media.
+
+```sh
+cargo run --release -p solidcraft-gpu --example penumbra_tiled_optical_50 -- /path/to/outputs/radeon
+# Repeat on a software-Vulkan adapter into /path/to/outputs/software.
+python3 tools/penumbra/checks/check_distributed_optical.py /path/to/outputs
+```
+
+### Finite rectangle bounds
+
+A rotated rectangle may overlap an optical body's axis-aligned bounding
+box while its plane is strictly separated from that entire box. Tiled
+admission now accepts that provable case, using a conservative represented
+coordinate margin; a rectangle that touches or straddles the box remains
+refused. Punctual validation and material transport are unchanged. The
+rotated separated case produced native PNG and EXR on Radeon and software
+Vulkan, and the crossing control refused. This fixes two conservative
+chicane-light overlaps without moving glass or changing the authored rig.
+
+### Compensated retained-mesh crossing
+
+For Tiled Final mesh glass, projected edge tests take into account an
+absolute F32 uncertainty related to the camera-relative coordinate extent.
+When the sign can be ambiguous, the existing compensated triangle solver
+determines both eligibility and the travel distance. Standard Preview's
+legacy selection remains unchanged. This corrects the class of missed
+entries isolated by the distant curved-lens Opus V witness. No missing
+path is replaced with black or discarded.
+
+Compared with the preceding native build, eight matched raw EXR controls
+per backend retained alpha exactly; worst linear RGB RMSE was under
+0.00000000010 and peak channel change under 0.00000003. The 50-body
+dispersed and body-order checks still passed on Radeon and software Vulkan.

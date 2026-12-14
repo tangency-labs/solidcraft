@@ -2208,30 +2208,50 @@ impl Growth<'_> {
         solvers: &mut S,
         scale: f64,
     ) -> Result<bool> {
-        let Some((surfaces, sides)) = self.place(pseudo, corner, solvers, scale)? else {
-            return Ok(false);
-        };
-        let rounds = rounds_of(&surfaces, &sides);
-        // certified by more than its rounding, so that the setback the growth names builds
-        // when asked for (#2243)
-        let mut probe = Probe {
-            fill: true,
-            rounding_margin: true,
-            certify_only: true,
-            ..Probe::default()
-        };
-        match fill_hole_probe(
-            self.k,
-            &self.planes.planes,
-            &rounds,
-            self.tol,
-            &mut probe,
-            &mut FillStats::default(),
-        ) {
-            Ok(_) => Ok(true),
-            Err(refusal) if refusal.reason.is_some() => Ok(false),
-            Err(refusal) => Err(refusal.error),
+        match self.place(pseudo, corner, solvers, scale)? {
+            Some(ends) => self.certifies(&ends),
+            None => Ok(false),
         }
+    }
+
+    /// The verdict of [`Growth::trial`] on the blends' ends its `place` found
+    /// ([`trial_certifies`]).
+    fn certifies(&self, ends: &Ends) -> Result<bool> {
+        trial_certifies(self.k, &self.planes.planes, self.tol, ends)
+    }
+}
+
+/// Whether the fill on the blends' ends a growth trial placed (`Growth::place`) is certified
+/// (`FillHoleProbe`): between planes it stops at the first certified degree
+/// (`Probe::certify_only`). Reads only the kernel, the planes and the ends, so it may run on
+/// a worker beside other work ([`build_setback_fill`]). A failing call within it is that
+/// call's error.
+fn trial_certifies(
+    k: &Kernel,
+    planes: &[Face],
+    tol: f64,
+    (surfaces, sides): &Ends,
+) -> Result<bool> {
+    let rounds = rounds_of(surfaces, sides);
+    // certified by more than its rounding, so that the setback the growth names builds
+    // when asked for (#2243)
+    let mut probe = Probe {
+        fill: true,
+        rounding_margin: true,
+        certify_only: true,
+        ..Probe::default()
+    };
+    match fill_hole_probe(
+        k,
+        planes,
+        &rounds,
+        tol,
+        &mut probe,
+        &mut FillStats::default(),
+    ) {
+        Ok(_) => Ok(true),
+        Err(refusal) if refusal.reason.is_some() => Ok(false),
+        Err(refusal) => Err(refusal.error),
     }
 }
 
@@ -2262,13 +2282,20 @@ fn grow_curved<S: SetbackSolvers>(
     asked: Option<SetBackFill>,
     curved: bool,
     hi_scale: f64,
+    next_done: Option<Result<bool>>,
 ) -> Result<core::result::Result<Ends, SetbackRefusal>> {
     // The equal-radius planar G1 corner's setbacks were grown on the model's rounds
     // (`certified_scale`) before its fill: the fill on its real rounds is asked first at the
     // grid's next thousandth (1, the setbacks themselves, was refused). Certified there, that
     // is the search's answer (the smallest certifying scale whose neighbour below fails), in
     // one trial instead of eleven (the r5 box corner's grew 2.6 s to 5.9409, at 1.001).
-    let next = growth.model_grown && growth.trial(pseudo, corner, solvers, 1.001)?;
+    // `next_done`: that trial, run already beside the fill at the setbacks themselves
+    // ([`build_setback_fill`]), on the same state: its verdict, or its error, taken here.
+    let next = growth.model_grown
+        && match next_done {
+            Some(done) => done?,
+            None => growth.trial(pseudo, corner, solvers, 1.001)?,
+        };
     if !next && !growth.trial(pseudo, corner, solvers, 2.0)? {
         if let Some(reach) = growth.rail_bound {
             let why = if let Some(a) = asked {
@@ -3038,6 +3065,120 @@ fn overlap_or_past_rails(
     }
 }
 
+/// Whether a second thread can take the growth's first trial beside the named fill
+/// ([`build_setback_fill`]): not on wasm, and with at least two threads. Either way the
+/// result is the same.
+fn beside_threads() -> bool {
+    !cfg!(target_arch = "wasm32")
+        && std::thread::available_parallelism().map_or(1, usize::from) >= 2
+}
+
+/// The growth [`build_setback_fill`] runs where its fill at the setbacks themselves is not
+/// certified ([`grow_curved`]), from the corner's setbacks, rooms and rails' reach as they
+/// stand before any trial moves them, and the search's upper scale. `kind`: whether beside a
+/// curved face, the fill's order, whether a planar G1 corner of unequal radii, whether the
+/// model named its setback.
+#[allow(clippy::too_many_arguments)] // the fill's own inputs
+fn setback_growth<'a>(
+    k: &'a Kernel,
+    target: &'a Brep,
+    planes: &'a CornerPlanes,
+    corner: &FilletCorner,
+    fills: &[SetBackFill],
+    (vtx, n): (VertexId, usize),
+    rail_reaches: &[f64],
+    (curved, order, mixed_planar_g1, model_named): (bool, usize, bool, bool),
+) -> Result<(Growth<'a>, f64)> {
+    let asked = set_back_fill_of(fills, vtx);
+    let tol = corner.approx_tol_3d;
+    let sb = corner
+        .setback
+        .as_ref()
+        .ok_or_else(|| defect(OP_FILL, WHY_CHECKED))?;
+    if sb.room.len() != n || sb.setbacks.len() != n || rail_reaches.len() != n {
+        return Err(bad_input(OP_FILL, CornerInput::EventMalformed, None));
+    }
+    let base = sb.setbacks.clone();
+    let ease = asked.map_or(corner.ease_dist, |a| a.ease);
+    // the G2 fill's least certifying setback can be far past the G1's twice
+    // convention (the box corner's is about five radii, #13775): its growth
+    // is bounded by each edge's room, asked for or not
+    let mut most: Vec<f64> = base
+        .iter()
+        .zip(&sb.room)
+        .zip(&planes.edges)
+        .map(|((&b, &r), e)| {
+            if asked.is_some() {
+                BIG_DOUBLE
+            } else {
+                smax(b, r - 0.25 * e.radius)
+            }
+        })
+        .collect();
+    // the largest scale the rooms allow (the growth's search bound)
+    let mut room_scale = f64::INFINITY;
+    for (&b, &m) in base.iter().zip(&most) {
+        if b > 0.0 {
+            room_scale = room_scale.min(m / b);
+        }
+    }
+    let hi_scale = if curved || order == 1 {
+        2.0
+    } else {
+        room_scale
+    };
+    // the rails' reach bounds the growth as the room does (#13647): each edge's
+    // certified reach from a far corner that cuts its round's rails, less the ease
+    // (the least of them for every edge where the setback is asked for, one setback);
+    // `rail_bound` is the least of those that holds a setback below twice it. Never
+    // below the setback it grows from: `gather_ends` admits that one up to `tol` past
+    // its reach, so the growth's range starts there.
+    let mut rail_bound: Option<f64> = None;
+    if ease.is_finite() {
+        if asked.is_some() {
+            // the setback it grows from: the one asked, or the model's grown one
+            let from = base.iter().copied().fold(0.0, smax);
+            let reach = rail_reaches.iter().copied().fold(BIG_DOUBLE, smin);
+            let cap = smax(from, reach - ease);
+            if reach < BIG_DOUBLE && cap < hi_scale * from {
+                rail_bound = Some(cap);
+                most.fill(cap);
+            }
+        } else {
+            for ((m, &b), &reach) in most.iter_mut().zip(&base).zip(rail_reaches) {
+                if reach < BIG_DOUBLE {
+                    let limit = smax(b, reach - ease);
+                    if limit < hi_scale * b && limit <= *m {
+                        rail_bound = Some(rail_bound.map_or(limit, |r| smin(r, limit)));
+                    }
+                    *m = smin(*m, limit);
+                }
+            }
+        }
+    }
+    let growth = Growth {
+        k,
+        target,
+        planes,
+        tol,
+        ordered_planar_g1: mixed_planar_g1,
+        model_grown: !curved && order == 1 && (!mixed_planar_g1 || model_named),
+        base,
+        most,
+        rail_bound,
+    };
+    Ok((growth, hi_scale))
+}
+
+/// The growth's first trial (its next thousandth, [`grow_curved`]) placed and judged before
+/// the fill at the model's named setbacks is known to be uncertified ([`build_setback_fill`]).
+struct EarlyGrowth<'a> {
+    growth: Growth<'a>,
+    hi_scale: f64,
+    /// The trial's verdict at 1.001, or its error.
+    next: Result<bool>,
+}
+
 /// `SmBlendCorner::BuildSetBackFill` (the fork's 61547af, 1506e2f): the Setback's fill
 /// ([`fill_hole`](crate::blend::blend_setback::fill_hole)), from the blends' surfaces at their end sections, and from it the base
 /// points and the spring curves' halves. `Ok(Err(refusal))` where the fill is refused (its
@@ -3146,7 +3287,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     // probe stops at the first that is (9, tried first) and builds no fill, where the fill
     // would go on to try 4..8 for the least degree; where none is, the probe has tried the
     // same degrees as the fill and refuses as it does.
-    let first = if model_named.is_some() {
+    let named_fill = |stats: &mut FillStats| {
         fill_hole_probe(
             k,
             &planes.planes,
@@ -3155,10 +3296,69 @@ pub fn build_setback_fill<S: SetbackSolvers>(
             &mut Probe {
                 fill: true,
                 certify_only: true,
+                lower_beside: true,
                 ..Probe::default()
             },
-            &mut stats,
+            stats,
         )
+    };
+    // the setback the model named, as it stands before any trial of the growth moves it
+    let named_dist = corner.set_back_dist;
+    // Where that fill is not certified, the growth's first trial is its next thousandth
+    // (`grow_curved`). With a second thread, that trial runs beside the fill: its `place`
+    // first (it moves the setback vertices through `solvers`, which the fill does not read:
+    // the fill reads only the ends gathered above), then its verdict on a worker
+    // ([`Kernel::spawn_beside`]) while the fill runs here. Where the fill is uncertified, the
+    // growth goes on from the same state and verdict as the trial run after it would leave;
+    // where the fill certifies or is refused, the trial is dropped unread and the corner is
+    // refused from the setback named before the trial moved it, which ends the session (its
+    // pseudo B-rep and solvers unread). One thread or wasm: in turn, as before.
+    let mut early = None;
+    let first = if model_named.is_some() && !curved && order == 1 && beside_threads() {
+        match setback_growth(
+            k,
+            target,
+            &planes,
+            corner,
+            fills,
+            (vtx, n),
+            &rail_reaches,
+            (curved, order, mixed_planar_g1, true),
+        ) {
+            Ok((growth, hi_scale)) => {
+                let (first, next) = match growth.place(pseudo, corner, solvers, 1.001) {
+                    Ok(Some(ends)) => {
+                        let (faces, theirs) = (planes.planes.clone(), ends.clone());
+                        let trial =
+                            k.spawn_beside(move |view| trial_certifies(view, &faces, tol, &theirs));
+                        let first = named_fill(&mut stats);
+                        // the trial is read only where the fill is uncertified: else it is
+                        // dropped, and stops (the corner is refused, below)
+                        let next = if first.is_err() && stats.uncertified {
+                            // its thread not started or not finished: the trial here
+                            trial
+                                .join()
+                                .unwrap_or_else(|| trial_certifies(k, &planes.planes, tol, &ends))
+                        } else {
+                            Ok(false)
+                        };
+                        (first, next)
+                    }
+                    Ok(None) => (named_fill(&mut stats), Ok(false)),
+                    Err(e) => (named_fill(&mut stats), Err(e)),
+                };
+                early = Some(EarlyGrowth {
+                    growth,
+                    hi_scale,
+                    next,
+                });
+                first
+            }
+            // the growth set up after the fill refuses the same way, where it is reached
+            Err(_) => named_fill(&mut stats),
+        }
+    } else if model_named.is_some() {
+        named_fill(&mut stats)
     } else {
         fill_hole_counted(
             k,
@@ -3175,7 +3375,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     // asked too short by the model's certificate, and its fill on the real rounds is
     // certified at the setback the model named: refused naming that one
     if let (Ok(_), Some(asked)) = (&first, model_named) {
-        let builds = corner.set_back_dist;
+        let builds = named_dist;
         let refusal = SetbackRefusal::no_room(
             format!(
                 "Fillet Error: a setback of {} is too short for the setback corner's fill to stay convex: a setback of {} builds it",
@@ -3229,79 +3429,24 @@ pub fn build_setback_fill<S: SetbackSolvers>(
         },
         Err(_) => {
             let asked = set_back_fill_of(fills, vtx);
-            let sb = corner
-                .setback
-                .as_ref()
-                .ok_or_else(|| defect(OP_FILL, WHY_CHECKED))?;
-            if sb.room.len() != n || sb.setbacks.len() != n || rail_reaches.len() != n {
-                return Err(bad_input(OP_FILL, CornerInput::EventMalformed, None));
-            }
-            let base = sb.setbacks.clone();
-            let ease = asked.map_or(corner.ease_dist, |a| a.ease);
-            let mut most = Vec::with_capacity(n);
-            for ((&b, &r), e) in base.iter().zip(&sb.room).zip(&planes.edges) {
-                // the G2 fill's least certifying setback can be far past the G1's twice
-                // convention (the box corner's is about five radii, #13775): its growth
-                // is bounded by each edge's room, asked for or not
-                most.push(if asked.is_some() {
-                    BIG_DOUBLE
-                } else {
-                    smax(b, r - 0.25 * e.radius)
-                });
-            }
-            // the largest scale the rooms allow (the growth's search bound)
-            let mut room_scale = f64::INFINITY;
-            for (&b, &m) in base.iter().zip(&most) {
-                if b > 0.0 {
-                    room_scale = room_scale.min(m / b);
-                }
-            }
-            let hi_scale = if curved || order == 1 {
-                2.0
+            let (growth, hi_scale, next_done) = if let Some(early) = early {
+                (early.growth, early.hi_scale, Some(early.next))
             } else {
-                room_scale
+                let (growth, hi_scale) = setback_growth(
+                    k,
+                    target,
+                    &planes,
+                    corner,
+                    fills,
+                    (vtx, n),
+                    &rail_reaches,
+                    (curved, order, mixed_planar_g1, model_named.is_some()),
+                )?;
+                (growth, hi_scale, None)
             };
-            // the rails' reach bounds the growth as the room does (#13647): each edge's
-            // certified reach from a far corner that cuts its round's rails, less the ease
-            // (the least of them for every edge where the setback is asked for, one setback);
-            // `rail_bound` is the least of those that holds a setback below twice it. Never
-            // below the setback it grows from: `gather_ends` admits that one up to `tol` past
-            // its reach, so the growth's range starts there.
-            let mut rail_bound: Option<f64> = None;
-            if ease.is_finite() {
-                if asked.is_some() {
-                    // the setback it grows from: the one asked, or the model's grown one
-                    let from = base.iter().copied().fold(0.0, smax);
-                    let reach = rail_reaches.iter().copied().fold(BIG_DOUBLE, smin);
-                    let cap = smax(from, reach - ease);
-                    if reach < BIG_DOUBLE && cap < hi_scale * from {
-                        rail_bound = Some(cap);
-                        most.fill(cap);
-                    }
-                } else {
-                    for ((m, &b), &reach) in most.iter_mut().zip(&base).zip(&rail_reaches) {
-                        if reach < BIG_DOUBLE {
-                            let limit = smax(b, reach - ease);
-                            if limit < hi_scale * b && limit <= *m {
-                                rail_bound = Some(rail_bound.map_or(limit, |r| smin(r, limit)));
-                            }
-                            *m = smin(*m, limit);
-                        }
-                    }
-                }
-            }
-            let growth = Growth {
-                k,
-                target,
-                planes: &planes,
-                tol,
-                ordered_planar_g1: mixed_planar_g1,
-                model_grown: !curved && order == 1 && (!mixed_planar_g1 || model_named.is_some()),
-                base,
-                most,
-                rail_bound,
-            };
-            match grow_curved(&growth, pseudo, corner, solvers, asked, curved, hi_scale)? {
+            match grow_curved(
+                &growth, pseudo, corner, solvers, asked, curved, hi_scale, next_done,
+            )? {
                 // the fill where the grown setbacks put the blends' ends, made as a corner
                 // asked for those setbacks would make it
                 Ok((grown_surfaces, grown_sides)) => {
