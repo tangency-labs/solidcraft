@@ -2,7 +2,7 @@
 //!
 //! - [`OffscreenUi`] (guest): runs an egui interface with no window, drawing each frame into one
 //!   of the guest's shared textures. The interface code is the same closure the app would hand
-//!   to a window.
+//!   to a window. Undocked, the same interface shows in a window of its own instead.
 //! - [`GuestPanel`] (host): shows a guest's latest frame in a rectangle of the host's interface
 //!   and forwards the pointer and keyboard to it.
 
@@ -18,6 +18,7 @@ use crate::guest::Guest;
 use crate::host::Host;
 use crate::protocol::{Role, Surface};
 use crate::surface;
+use crate::window::{Acquired, Gpu, OwnWindow, Pumped};
 
 // ---------------------------------------------------------------------------------------------
 // Guest side
@@ -35,6 +36,27 @@ pub struct OffscreenUi {
     /// Input the host forwarded, by the surface it is for.
     events: Vec<(Surface, egui::Event)>,
     focused: bool,
+    /// The title of the window the interface shows in when undocked: the app's name.
+    title: String,
+    /// The window while undocked, and its MSAA and depth targets.
+    window: OwnWindow,
+    window_targets: Option<Targets>,
+    /// The interface moved between the panel and the window since the last pass: the pointer left
+    /// the place it was in.
+    moved: bool,
+}
+
+/// Where one pass of the interface is drawn: the runner's choice, from where the guest shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Run the pass without drawing (a last pass before leaving, or a save while no frame is due).
+    Nothing,
+    /// Only the parts the host placed on their own: the host hides the panel.
+    Parts,
+    /// The panel, into its pool texture `index`, and the placed parts.
+    Panel(usize),
+    /// The guest's own window, the whole interface in it: the host undocked the guest.
+    Window,
 }
 
 /// The attachments a pass needs beside the shared texture it ends in.
@@ -56,14 +78,15 @@ pub struct FrameOutput {
 }
 
 impl OffscreenUi {
-    /// An egui interface drawn at one sample with no depth buffer.
-    pub fn new(guest: &Guest) -> Self {
-        Self::with_options(guest, egui_wgpu::RendererOptions::default())
+    /// An egui interface drawn at one sample with no depth buffer, for app `title`.
+    pub fn new(guest: &Guest, title: &str) -> Self {
+        Self::with_options(guest, title, egui_wgpu::RendererOptions::default())
     }
 
     /// An egui interface drawn as a window with these renderer options would be: the same MSAA
     /// sample count and depth format, which an app's paint callbacks build their pipelines for.
-    pub fn with_options(guest: &Guest, options: egui_wgpu::RendererOptions) -> Self {
+    /// `title` names the app's window when it is undocked.
+    pub fn with_options(guest: &Guest, title: &str, options: egui_wgpu::RendererOptions) -> Self {
         let ctx = egui::Context::default();
         ctx.set_theme(if guest.dark_mode { egui::Theme::Dark } else { egui::Theme::Light });
         crate::surfaces::install();
@@ -76,7 +99,48 @@ impl OffscreenUi {
             started: Instant::now(),
             events: Vec::new(),
             focused: false,
+            title: title.to_owned(),
+            window: OwnWindow::default(),
+            window_targets: None,
+            moved: false,
         }
+    }
+
+    /// Undock: show the interface in a top-level window of its own, at `rect` in screen points when
+    /// given (where the host showed the panel). It draws with the same device, renderer and egui
+    /// context, so the app's state is untouched; nothing is drawn into the host's surfaces until
+    /// [`OffscreenUi::dock`]. Fails, staying docked, when no window can be opened.
+    pub(crate) fn undock(&mut self, guest: &Guest, rect: Option<egui::Rect>) -> Result<()> {
+        if let Some(wake) = self.window.start()? {
+            guest.wake_with(wake)?;
+        }
+        self.window.open(&gpu(guest), &self.ctx, surface::FORMAT, &self.title, rect)?;
+        // What the host forwarded was for a panel it no longer shows.
+        self.events.clear();
+        self.moved = true;
+        crate::undock::set_undocked(&self.ctx, true);
+        Ok(())
+    }
+
+    /// Dock: close the window; the interface draws into the host's surfaces again.
+    pub(crate) fn dock(&mut self) {
+        self.window.close();
+        self.window_targets = None;
+        // The host says when the panel has the keyboard again.
+        self.focused = false;
+        self.moved = true;
+        crate::undock::set_undocked(&self.ctx, false);
+    }
+
+    /// Whether the interface shows in its own window.
+    pub fn undocked(&self) -> bool {
+        self.window.is_open()
+    }
+
+    /// Wait up to `timeout` for the window's events or the host's channel ([`OwnWindow::pump`]):
+    /// `None`, without waiting, until the interface was first undocked.
+    pub(crate) fn pump_window(&mut self, timeout: Duration) -> Option<Pumped> {
+        self.window.pump(timeout)
     }
 
     /// What eframe hands an app as `CreationContext::wgpu_render_state` and
@@ -100,6 +164,10 @@ impl OffscreenUi {
 
     /// Queue input the host forwarded for `surface`; it is consumed by the next frame.
     pub fn push_input_on(&mut self, surface: Surface, events: Vec<egui::Event>, focused: bool) {
+        // Undocked, the host shows none of the guest's surfaces: input comes from the window.
+        if self.undocked() {
+            return;
+        }
         self.events.extend(events.into_iter().map(|event| (surface, event)));
         self.focused = focused;
     }
@@ -109,62 +177,42 @@ impl OffscreenUi {
         self.events.retain(|(of, _)| *of != surface);
     }
 
-    /// Run the interface once and draw it into pool texture `index`, then hand that texture to
-    /// the host; with no texture, run it without drawing (a last pass before leaving). Returns how
-    /// soon egui wants to be run again (animations ask for "at once").
-    pub fn frame(&mut self, guest: &mut Guest, index: Option<usize>, mut add_ui: impl FnMut(&mut egui::Ui)) -> Result<Duration> {
-        let output = self.frame_with(guest, index, [0.0, 0.0, 0.0, 1.0], |ctx, input| ctx.run_ui(input, |ui| add_ui(ui)))?;
+    /// Run the interface once and draw it into `target` (a pool texture is then handed to the
+    /// host). Returns how soon egui wants to be run again (animations ask for "at once").
+    pub fn frame(&mut self, guest: &mut Guest, target: Target, mut add_ui: impl FnMut(&mut egui::Ui)) -> Result<Duration> {
+        let output = self.frame_with(guest, target, [0.0, 0.0, 0.0, 1.0], |ctx, input| ctx.run_ui(input, |ui| add_ui(ui)))?;
         Ok(output.repaint_delay)
     }
 
     /// [`OffscreenUi::frame`] for a caller that runs the pass itself: `run` gets the context and
     /// this frame's input and returns egui's output (an eframe app's `raw_input_hook`, `logic` and
     /// `ui` all go there). The frame is cleared to `clear` (linear RGBA, as `App::clear_color`).
-    /// With no `index` the pass runs and egui's texture changes are applied, but nothing is drawn
-    /// or handed to the host.
+    /// egui's texture changes are applied whatever the target, [`Target::Nothing`] included.
     ///
-    /// The parts the host placed on their own (feature `surfaces`) are drawn in the same pass, as
-    /// the app shows them ([`crate::surfaces::show`]), each into a free texture of its own.
+    /// Docked, the parts the host placed on their own (feature `surfaces`) are drawn in the same
+    /// pass, as the app shows them ([`crate::surfaces::show`]), each into a free texture of its own.
+    /// Undocked, the input is the window's and the parts are drawn inside the interface.
     pub fn frame_with(
         &mut self,
         guest: &mut Guest,
-        index: Option<usize>,
-        clear: [f32; 4],
-        run: impl FnOnce(&egui::Context, egui::RawInput) -> egui::FullOutput,
-    ) -> Result<FrameOutput> {
-        self.frame_with_parts(guest, index, index.is_some(), clear, run)
-    }
-
-    /// [`OffscreenUi::frame_with`], drawing the panel only with an `index`, and the placed parts
-    /// when `draw_parts`: a host that hides the panel (and shows only a part, such as a 3D layer
-    /// over its own view) gets its parts without the guest drawing the panel it does not show.
-    pub fn frame_with_parts(
-        &mut self,
-        guest: &mut Guest,
-        index: Option<usize>,
-        draw_parts: bool,
+        target: Target,
         clear: [f32; 4],
         run: impl FnOnce(&egui::Context, egui::RawInput) -> egui::FullOutput,
     ) -> Result<FrameOutput> {
         // The camera this pass draws the 3D layer from: a newer one may arrive while it runs.
         let camera = guest.camera();
-        let (width, height, pixels_per_point) = guest.size();
-        let input = self.input_for(guest, Surface::Panel, egui::ViewportId::ROOT, (width, height, pixels_per_point));
-        let parts: Vec<(Role, egui::Vec2, egui::RawInput)> = guest
-            .placed_parts()
-            .into_iter()
-            .filter_map(|role| {
-                let surface = Surface::Part(role);
-                let size = guest.size_of(surface)?;
-                let mut input = self.input_for(guest, surface, crate::surfaces::viewport_id(role), size);
-                let part = input.screen_rect.map_or(egui::Vec2::ZERO, |rect| rect.size());
-                // Laid out in its room, so its menus and tooltips have the host's window to go to.
-                if let Some([x, y, w, h]) = guest.room_of(role) {
-                    input.screen_rect = Some(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
-                }
-                Some((role, part, input))
-            })
-            .collect();
+        let undocked = self.undocked();
+        let (mut input, parts) = match self.window.take_input(&self.ctx) {
+            // One clock for the context, docked or not.
+            Some(input) => (egui::RawInput { time: Some(self.started.elapsed().as_secs_f64()), ..input }, Vec::new()),
+            None => {
+                let input = self.input_for(guest, Surface::Panel, egui::ViewportId::ROOT, guest.size());
+                (input, self.parts_input(guest))
+            }
+        };
+        if std::mem::take(&mut self.moved) {
+            input.events.insert(0, egui::Event::PointerGone);
+        }
         crate::surfaces::begin_pass(&self.ctx, parts);
         let mut output = run(&self.ctx, input);
         let mut parts = crate::surfaces::end_pass(&self.ctx);
@@ -182,6 +230,12 @@ impl OffscreenUi {
                 _ => None,
             })
         });
+        // The window carries out the cursor, the clipboard, the IME and the app's commands itself:
+        // what the app copied is on the system's clipboard already.
+        let copied = copied.filter(|_| !undocked);
+        if undocked {
+            self.window.handle_output(&self.ctx, std::mem::take(&mut output.platform_output), &commands);
+        }
 
         // Both lists of every pass must be drained: this egui's `TexturesDelta` asserts on drop
         // that nothing in it was left unapplied. Every texture is set before anything is drawn, and
@@ -203,14 +257,26 @@ impl OffscreenUi {
             freed.extend(part.output.textures_delta.free.drain());
         }
 
-        let drawn = match index {
-            Some(index) => {
-                let shapes = std::mem::take(&mut output.shapes);
-                self.draw(guest, Surface::Panel, index, shapes, output.pixels_per_point, clear, camera)
-            }
-            None => Ok(()),
+        let shapes = std::mem::take(&mut output.shapes);
+        let drawn = match target {
+            Target::Window => match self.draw_window(guest, shapes, output.pixels_per_point, clear) {
+                Ok(again) => {
+                    if again {
+                        repaint_delay = Duration::ZERO;
+                    }
+                    Ok(())
+                }
+                // The window's failure is not the session's: the guest goes back into the host.
+                Err(e) => {
+                    log::warn!("the window failed, docking: {e}");
+                    self.dock();
+                    Ok(())
+                }
+            },
+            Target::Panel(index) => self.draw(guest, Surface::Panel, index, shapes, output.pixels_per_point, clear, camera),
+            Target::Nothing | Target::Parts => Ok(()),
         };
-        if drawn.is_ok() && draw_parts {
+        if drawn.is_ok() && matches!(target, Target::Panel(_) | Target::Parts) {
             // A part without a free texture keeps its last frame on show this time.
             for part in &mut parts {
                 let Some(role) = part.role else { continue };
@@ -256,6 +322,25 @@ impl OffscreenUi {
         Ok(FrameOutput { repaint_delay, commands, copied })
     }
 
+    /// The input of each part the host placed on its own, laid out in its room.
+    fn parts_input(&mut self, guest: &Guest) -> Vec<(Role, egui::Vec2, egui::RawInput)> {
+        guest
+            .placed_parts()
+            .into_iter()
+            .filter_map(|role| {
+                let surface = Surface::Part(role);
+                let size = guest.size_of(surface)?;
+                let mut input = self.input_for(guest, surface, crate::surfaces::viewport_id(role), size);
+                let part = input.screen_rect.map_or(egui::Vec2::ZERO, |rect| rect.size());
+                // Laid out in its room, so its menus and tooltips have the host's window to go to.
+                if let Some([x, y, w, h]) = guest.room_of(role) {
+                    input.screen_rect = Some(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)));
+                }
+                Some((role, part, input))
+            })
+            .collect()
+    }
+
     /// The input of one pass of `surface`, drawn as `viewport` at `size` (physical pixels and
     /// pixels per point): the host's input for it, and, as far as the app can tell, a visible
     /// window that has the keyboard while the guest does.
@@ -298,17 +383,53 @@ impl OffscreenUi {
         let Some(texture_size) = guest.texture_size_of(surface) else { return Ok(()) };
         let Some((width, height, _)) = guest.size_of(surface) else { return Ok(()) };
         self.ensure_targets(guest, surface, texture_size);
+        let Some(shared) = guest.view_on(surface, index) else { return Ok(()) };
+        let submission = self.render(guest, self.targets.get(&surface), shared, shapes, pixels_per_point, [width, height], clear);
+        match surface {
+            Surface::Part(Role::Layer3d) => guest.present_layer(index, submission, camera),
+            _ => guest.present_on(surface, index, submission),
+        }
+    }
+
+    /// Draw `shapes` into the window and show them; a hidden window skips the frame. Returns
+    /// whether to draw again at once (the window's surface was just configured afresh).
+    fn draw_window(&mut self, guest: &Guest, shapes: Vec<egui::epaint::ClippedShape>, pixels_per_point: f32, clear: [f32; 4]) -> Result<bool> {
+        let (frame, size) = match self.window.acquire(&gpu(guest))? {
+            Acquired::Frame { frame, size } => (frame, size),
+            Acquired::Skipped => return Ok(false),
+            Acquired::Again => return Ok(true),
+        };
+        if self.window_targets.as_ref().is_none_or(|targets| targets.size != (size[0], size[1])) {
+            self.window_targets = Some(Targets::new(&guest.device, &self.options, (size[0], size[1])));
+        }
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.render(guest, self.window_targets.as_ref(), &view, shapes, pixels_per_point, size, clear);
+        self.window.present(&guest.queue, frame);
+        Ok(false)
+    }
+
+    /// Encode and submit one pass of `shapes` ending in `output` (`size` pixels of it), through
+    /// `targets`' MSAA and depth attachments when the app draws with them.
+    #[allow(clippy::too_many_arguments, reason = "one pass's targets, output, shapes, scale, size and clear")]
+    fn render(
+        &self,
+        guest: &Guest,
+        targets: Option<&Targets>,
+        output: &wgpu::TextureView,
+        shapes: Vec<egui::epaint::ClippedShape>,
+        pixels_per_point: f32,
+        size: [u32; 2],
+        clear: [f32; 4],
+    ) -> wgpu::SubmissionIndex {
         let primitives = self.ctx.tessellate(shapes, pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [width, height], pixels_per_point };
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point };
         let mut renderer = self.renderer.write();
         let mut encoder = guest.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("craft-dock guest frame") });
         let callbacks = renderer.update_buffers(&guest.device, &guest.queue, &mut encoder, &primitives, &screen);
         {
-            let targets = self.targets.get(&surface);
-            let Some(shared) = guest.view_on(surface, index) else { return Ok(()) };
             let (view, resolve_target) = match targets.and_then(|targets| targets.msaa.as_ref()) {
-                Some(msaa) => (msaa, Some(shared)),
-                None => (shared, None),
+                Some(msaa) => (msaa, Some(output)),
+                None => (output, None),
             };
             let clear = wgpu::Color { r: f64::from(clear[0]), g: f64::from(clear[1]), b: f64::from(clear[2]), a: f64::from(clear[3]) };
             // A multisampled image is only needed until it is resolved.
@@ -336,12 +457,7 @@ impl OffscreenUi {
             });
             renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
         }
-        let submission = guest.queue.submit(callbacks.into_iter().chain(std::iter::once(encoder.finish())));
-        drop(renderer);
-        match surface {
-            Surface::Part(Role::Layer3d) => guest.present_layer(index, submission, camera),
-            _ => guest.present_on(surface, index, submission),
-        }
+        guest.queue.submit(callbacks.into_iter().chain(std::iter::once(encoder.finish())))
     }
 
     /// Make `surface`'s MSAA and depth targets match its textures (they change on a large resize).
@@ -349,10 +465,16 @@ impl OffscreenUi {
         if self.targets.get(&of).is_some_and(|targets| targets.size == size) {
             return;
         }
-        let samples = self.options.msaa_samples.max(1);
+        self.targets.insert(of, Targets::new(&guest.device, &self.options, size));
+    }
+}
+
+impl Targets {
+    /// The attachments the renderer `options` need at `size` beside the colour target.
+    fn new(device: &wgpu::Device, options: &egui_wgpu::RendererOptions, size: (u32, u32)) -> Self {
+        let samples = options.msaa_samples.max(1);
         let target = |label: &'static str, format: wgpu::TextureFormat| {
-            guest
-                .device
+            device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
                     size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -366,9 +488,14 @@ impl OffscreenUi {
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
         let msaa = (samples > 1).then(|| target("craft-dock guest msaa", surface::FORMAT));
-        let depth = self.options.depth_stencil_format.map(|format| target("craft-dock guest depth", format));
-        self.targets.insert(of, Targets { size, msaa, depth });
+        let depth = options.depth_stencil_format.map(|format| target("craft-dock guest depth", format));
+        Self { size, msaa, depth }
     }
+}
+
+/// The guest's GPU objects, which its window draws with too.
+fn gpu(guest: &Guest) -> Gpu<'_> {
+    Gpu { instance: &guest.instance, adapter: &guest.adapter, device: &guest.device }
 }
 
 /// `rect` grown to whole physical pixels at `pixels_per_point`, so what is drawn there lands on the

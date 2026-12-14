@@ -14,6 +14,10 @@ log = { workspace = true }
 pollster = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The guest's own window while undocked (src/window.rs; both already in the tree through eframe),
+# on any of the window systems the host may run on, with the clipboard a window run alone has.
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "x11"] }
+egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
 # The backends whose textures can be shared between processes: Metal on macOS, Vulkan on Linux and
 # the BSDs, Direct3D 12 on Windows (src/surface/). Each backend's hal API is used directly.
 wgpu = { workspace = true, features = ["metal", "vulkan", "dx12"] }
