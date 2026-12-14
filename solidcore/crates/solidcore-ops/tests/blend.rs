@@ -5491,6 +5491,221 @@ fn a_chamfer_wider_than_half_the_slot_builds_on_the_arc_and_its_straight() {
     }
 }
 
+/// A round wall standing on a plate's top z = 0, by its section: a circle of radius `tube` about
+/// `(major, height)`, turned about z (a ring, or a ball at `major` 0). A chamfer is drawn in the
+/// half-plane through the axis, x out from it: the edge at `(edge_x, 0)`, the foot on the plate
+/// `d` out from there, and the foot on the wall the straight distance `d` from the edge.
+#[derive(Clone, Copy)]
+struct RoundWall {
+    major: f64,
+    tube: f64,
+    height: f64,
+}
+
+impl RoundWall {
+    /// The angle of the edge about the section's centre, from the outward level line.
+    fn edge_angle(self) -> f64 {
+        det::asin(-self.height / self.tube)
+    }
+
+    fn edge_x(self) -> f64 {
+        self.major + self.tube * det::cos(self.edge_angle())
+    }
+
+    /// The straight distance from the edge to the wall's top.
+    fn top_from_edge(self) -> f64 {
+        2.0 * self.tube * det::sin(0.5 * (0.5 * PI - self.edge_angle()))
+    }
+
+    /// What a chamfer `d` of the edge adds, by Pappus about z: the triangle of the edge and the
+    /// two feet, less the wall's circular segment between the edge and the foot on it.
+    fn chamfer_adds(self, d: f64) -> f64 {
+        let turn = 2.0 * det::asin(d / (2.0 * self.tube));
+        let foot = self.edge_angle() + turn;
+        let (x, z) = (
+            self.major + self.tube * det::cos(foot),
+            self.height + self.tube * det::sin(foot),
+        );
+        let triangle = 0.5 * d * z * (2.0 * self.edge_x() + d + x) / 3.0;
+        let segment = 0.5 * self.tube * self.tube * (turn - det::sin(turn));
+        let reach =
+            4.0 * self.tube * det::powi(det::sin(0.5 * turn), 3) / (3.0 * (turn - det::sin(turn)));
+        let middle = self.major + reach * det::cos(self.edge_angle() + 0.5 * turn);
+        2.0 * PI * (triangle - segment * middle)
+    }
+
+    /// The wall joined to a plate 70 x 70 x 30 under z = 0, and its outer edge there.
+    fn on_a_plate(self) -> (Body, usize) {
+        let centre = [0.0, 0.0, self.height];
+        let wall = if self.major > 0.0 {
+            solidcore_ops::make_torus(centre, self.major, self.tube)
+        } else {
+            solidcore_ops::make_sphere(centre, self.tube)
+        };
+        let plate = make_box([-35.0, -35.0, -30.0], [70.0, 70.0, 30.0]).unwrap();
+        let b =
+            solidcore_ops::boolean::boolean(plate, wall.unwrap(), solidcore_ops::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        let edge = edge_at(&b, [self.edge_x(), 0.0, 0.0]);
+        (b, edge)
+    }
+}
+
+/// #31445: a chamfer between a plate and a round wall on it (a ring, a ball) is refused at every
+/// size past the largest that fits, where the chamfer's line touches the wall at its foot on it.
+/// From the straight distance between the edge and the wall's top up, it built again with
+/// another size than the one asked (3.245 on the plate and less on the ring, asked for 5). Every
+/// size up to the largest adds its closed form ([`RoundWall::chamfer_adds`]). The largest sizes,
+/// from where the line from the plate's foot touches the circle, are 3 on the ring whose edge is
+/// level with its tube's centre, 2.0521 on the one sunk by half its tube's radius and 6.8404 on
+/// the ball (the same section at another scale); the tops are 4.243, 3 and 10 from the edge.
+#[test]
+fn a_chamfer_wider_than_the_round_wall_beside_its_edge_is_refused_at_every_size() {
+    all_fixes();
+    let ring = |major, tube, height| RoundWall {
+        major,
+        tube,
+        height,
+    };
+    for (wall, fit, too_large) in [
+        (
+            ring(17.0, 3.0, 0.0),
+            [1.0, 2.0, 3.0],
+            [3.01, 4.2, 4.25, 4.3, 5.0, 6.0, 7.0],
+        ),
+        (
+            ring(20.0, 3.0, -1.5),
+            [1.0, 2.0, 2.052],
+            [2.1, 2.9, 3.0, 3.1, 4.0, 5.0, 7.0],
+        ),
+        (
+            ring(0.0, 10.0, -5.0),
+            [1.0, 3.0, 6.84],
+            [6.85, 9.9, 10.0, 10.1, 12.0, 15.0, 21.0],
+        ),
+    ] {
+        let at = (wall.major, wall.height);
+        for d in fit {
+            let (b, edge) = wall.on_a_plate();
+            let before = volume(&b);
+            blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{at:?}, {d}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at:?}, {d}");
+            let (added, want) = (volume(&b) - before, wall.chamfer_adds(d));
+            assert!(rel(added, want) < 1e-7, "{at:?}, {d}: {added} vs {want}");
+        }
+        let mut built = Vec::new();
+        for d in too_large {
+            let (b, edge) = wall.on_a_plate();
+            let before = volume(&b);
+            match blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled) {
+                // short of the wall's top the solver finds no surface; past it there is no room
+                Err(Error::BlendFailed { .. }) if d < wall.top_from_edge() => {}
+                Err(Error::NoRoom | Error::TooLarge { .. }) => {
+                    assert_eq!(volume(&b), before, "{at:?}, {d}: refused, yet changed");
+                }
+                other => built.push((d, other.map(|_| volume(&b) - before))),
+            }
+        }
+        assert!(
+            built.is_empty(),
+            "{at:?}: not refused as too large {built:?}"
+        );
+    }
+}
+
+/// As [`a_chamfer_wider_than_the_round_wall_beside_its_edge_is_refused_at_every_size`], for a
+/// chamfer by its sides (either face first, and 5 at 45 degrees), and for a wall that slides
+/// along the edge instead of turning about an axis: a cylinder of radius 3 lying in the plate,
+/// its top 4.243 from the edge.
+#[test]
+fn a_chamfer_by_sides_or_along_a_lying_cylinder_wider_than_the_wall_is_refused() {
+    all_fixes();
+    let ring = RoundWall {
+        major: 17.0,
+        tube: 3.0,
+        height: 0.0,
+    };
+    let mut built = Vec::new();
+    for (name, second) in [
+        ("5 and 5", ChamferSecond::Distance(5.0)),
+        ("5 at 45 degrees", ChamferSecond::Angle(0.25 * PI)),
+    ] {
+        for first in [0, 1] {
+            let (b, edge) = ring.on_a_plate();
+            let before = volume(&b);
+            let face = edge_faces_along(&b, edge, [0.0, 0.0, 1.0]).unwrap()[first].0;
+            match chamfer_sides(&b, &[edge], &[face], 5.0, second) {
+                Err(Error::NoRoom | Error::TooLarge { .. }) => {}
+                other => built.push((name, first, other.map(|()| volume(&b) - before))),
+            }
+        }
+    }
+    let lying = || {
+        let wall = make_cylinder([0.0, 0.0, -35.0], 3.0, 70.0).unwrap();
+        wall.transform(&turn_about(0, 90.0)).unwrap();
+        let plate = make_box([-35.0, -35.0, -30.0], [70.0, 70.0, 30.0]).unwrap();
+        solidcore_ops::boolean::boolean(plate, wall, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    for d in [1.0, 2.0, 3.0] {
+        let b = lying();
+        let before = volume(&b);
+        let edge = edge_at(&b, [3.0, 0.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("cylinder, {d}: {e:?}"));
+        // the triangle of the edge and the feet less the circle's segment, 70 long
+        let turn = 2.0 * det::asin(d / 6.0);
+        let want = 70.0 * (0.5 * d * 3.0 * det::sin(turn) - 4.5 * (turn - det::sin(turn)));
+        let added = volume(&b) - before;
+        assert!(rel(added, want) < 1e-7, "cylinder, {d}: {added} vs {want}");
+    }
+    for d in [4.3, 5.0, 7.0] {
+        let b = lying();
+        let before = volume(&b);
+        let edge = edge_at(&b, [3.0, 0.0, 0.0]);
+        match blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled) {
+            Err(Error::NoRoom | Error::TooLarge { .. }) => {}
+            other => built.push(("cylinder", 0, other.map(|_| volume(&b) - before))),
+        }
+    }
+    assert!(built.is_empty(), "not refused as too large: {built:?}");
+}
+
+/// As [`a_chamfer_wider_than_the_round_wall_beside_its_edge_is_refused_at_every_size`], for the
+/// ring cut off level at z = 2, short of where the line from 4.5 or 5 out would touch its tube
+/// (2.75 and 2.78 up): the chamfer built there still landed on the tube (1.875 up for 5), not at
+/// the size asked. One that clears the cut ring builds its closed form.
+#[test]
+fn a_chamfer_wider_than_a_cut_ring_beside_its_edge_is_refused() {
+    all_fixes();
+    let ring = RoundWall {
+        major: 17.0,
+        tube: 3.0,
+        height: 0.0,
+    };
+    for d in [1.5, 3.5, 4.5, 5.0, 6.5] {
+        let (b, _) = ring.on_a_plate();
+        let below = make_box([-35.0, -35.0, -30.0], [70.0, 70.0, 32.0]).unwrap();
+        let b = solidcore_ops::boolean::boolean(b, below, solidcore_ops::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        let edge = edge_at(&b, [20.0, 0.0, 0.0]);
+        let made = blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled);
+        let added = volume(&b) - before;
+        if d < 2.0 {
+            made.unwrap();
+            let want = ring.chamfer_adds(d);
+            assert!(rel(added, want) < 1e-7, "{d}: {added} vs {want}");
+        } else {
+            assert!(made.is_err(), "{d}: built, adding {added}");
+        }
+    }
+}
+
 /// The slot's seam, where its straight side runs into its round end, has no blend: its faces
 /// meet tangentially all along it. Refused with its index, the body as it came in.
 #[test]
@@ -19769,6 +19984,239 @@ fn two_distance_fillet_of_a_cone_rim_revolves_the_conic() {
     }
 }
 
+/// #31223: the base rim of a pointed cone (an acute wedge of 56.3°) takes a two-distance fillet
+/// with unequal setbacks. There the offsets' meeting point lies past one face (for 2 / 1 mm the
+/// offset from the cone's side is (1 - 2 cos w) / sin w = -0.131 mm), and the step refused it
+/// ("these setbacks put the offset intersection outside the faces' wedge"); lifting only that
+/// refusal built the wrong conic (1552.43 mm³ against 1543.88 for 2 / 1 mm), because the
+/// section's weight was taken from a normal that pointed out of the wedge.
+///
+/// The expected volume is derived as in `two_distance_fillet_of_a_cone_rim_revolves_the_conic`:
+/// the unit-setback circular arc of the wedge, stretched by the two setbacks along the sides,
+/// integrated by Green's theorem and turned by Pappus. Equal setbacks (a positive offset on both
+/// faces, built before the change too) are checked the same way.
+#[test]
+fn two_distance_fillet_of_a_pointed_cone_rim_takes_unequal_setbacks() {
+    all_fixes();
+    let (radius, top, height) = (10.0, 0.0, 15.0);
+    for (a, b) in [(2.0, 1.0), (1.0, 2.0), (2.0, 2.0)] {
+        let body = make_cone([0.0; 3], radius, top, height).unwrap();
+        let edge = edge_at(&body, [0.0, radius, 0.0]);
+        fillet_two_distances(&body, &[edge], [a, b], false)
+            .unwrap_or_else(|e| panic!("setbacks {a} / {b}: {e}"));
+        let side = (top - radius, height);
+        let length = side.0.hypot(side.1);
+        let (u1, u2) = ((-1.0, 0.0), (side.0 / length, side.1 / length));
+        let wedge = (u1.0 * u2.0 + u1.1 * u2.1).acos();
+        assert!(wedge < 0.99 * PI / 3.0, "an acute wedge: {wedge}");
+        let r = (wedge / 2.0).tan();
+        let centre = (radius + u1.0, r);
+        let start = (radius + u1.0 - centre.0, -centre.1);
+        let end = (radius + u2.0 - centre.0, u2.1 - centre.1);
+        let (t0, mut t1) = (start.1.atan2(start.0), end.1.atan2(end.0));
+        while t1 < t0 {
+            t1 += 2.0 * PI;
+        }
+        if t1 - t0 > PI {
+            t1 -= 2.0 * PI;
+        }
+        let det_basis = u1.0 * u2.1 - u1.1 * u2.0;
+        // the first distance runs along the cone's side, the second along the base
+        let (on_base, on_side) = (b, a);
+        let mut boundary = vec![(radius, 0.0), (radius - on_base, 0.0)];
+        let samples = 20_000;
+        for i in 0..=samples {
+            let t = t0 + (t1 - t0) * f64::from(i) / f64::from(samples);
+            let (x, z) = (centre.0 + r * t.cos() - radius, centre.1 + r * t.sin());
+            let s1 = (x * u2.1 - z * u2.0) / det_basis;
+            let s2 = (u1.0 * z - u1.1 * x) / det_basis;
+            boundary.push((
+                radius + on_base * s1 * u1.0 + on_side * s2 * u2.0,
+                on_base * s1 * u1.1 + on_side * s2 * u2.1,
+            ));
+        }
+        let mut moment = 0.0;
+        for (i, p) in boundary.iter().enumerate() {
+            let q = boundary[(i + 1) % boundary.len()];
+            moment += (p.0 * p.0 + p.0 * q.0 + q.0 * q.0) / 6.0 * (q.1 - p.1);
+        }
+        let cone = PI * height / 3.0 * (radius * radius + radius * top + top * top);
+        let volume = cone - 2.0 * PI * moment.abs();
+        let got = body.volume(1e-10).unwrap();
+        eprintln!("pointed cone rim {a} / {b}: volume {got:.9} mm³, expected {volume:.9}");
+        assert!((got - volume).abs() < 1e-4, "{a} / {b}: {got} vs {volume}");
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        edge_at(&body, [0.0, radius - on_base, 0.0]);
+        edge_at(&body, [0.0, radius + on_side * u2.0, on_side * u2.1]);
+    }
+}
+
+/// #31223: a straight edge of 50° between two planes takes a two-distance fillet with unequal
+/// setbacks (the straight-spine path of the same conic section). The prism is the triangle
+/// (0, 0), (30, 0), 30 (cos 50°, sin 50°) extruded 10 along z, filleted on its edge at the
+/// origin. For 2 / 1 mm the offset from one face is (1 - 2 cos 50°) / sin 50° = -0.373 mm, so
+/// the step refused it before.
+///
+/// The removed section is derived without the kernel: the unit-setback circular arc of the
+/// wedge (radius tan 25°, tangent to both sides at distance 1), stretched along the two sides by
+/// the setbacks, integrated by Green's theorem; the volume is the prism's less that area times
+/// the length. The face each setback runs along is the one the new edges are found on, and the
+/// volume is checked for that order.
+#[test]
+fn two_distance_fillet_of_an_acute_straight_edge_takes_unequal_setbacks() {
+    all_fixes();
+    let (side, length) = (30.0, 10.0);
+    let wedge = 50.0_f64.to_radians();
+    let (u1, u2) = ([1.0, 0.0], [wedge.cos(), wedge.sin()]);
+    let p = [
+        [0.0, 0.0],
+        [side * u1[0], side * u1[1]],
+        [side * u2[0], side * u2[1]],
+    ];
+    let profile: Vec<Curve> = (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    let original = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        length,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let prism = 0.5 * side * side * wedge.sin() * length;
+    assert!((original.volume(1e-10).unwrap() - prism).abs() < 1e-9);
+    // the removed area for setbacks `a` along u1 and `b` along u2
+    let removed = |a: f64, b: f64| {
+        let r = (wedge / 2.0).tan();
+        let centre = (1.0, r);
+        let (t0, mut t1) = (
+            (-centre.1).atan2(0.0),
+            (u2[1] - centre.1).atan2(u2[0] - centre.0),
+        );
+        while t1 < t0 {
+            t1 += 2.0 * PI;
+        }
+        if t1 - t0 > PI {
+            t1 -= 2.0 * PI;
+        }
+        let det_basis = u1[0] * u2[1] - u1[1] * u2[0];
+        let mut boundary = vec![(0.0, 0.0), (a * u1[0], a * u1[1])];
+        let samples = 20_000;
+        for i in 0..=samples {
+            let t = t0 + (t1 - t0) * f64::from(i) / f64::from(samples);
+            let (x, y) = (centre.0 + r * t.cos(), centre.1 + r * t.sin());
+            let s1 = (x * u2[1] - y * u2[0]) / det_basis;
+            let s2 = (u1[0] * y - u1[1] * x) / det_basis;
+            boundary.push((
+                a * s1 * u1[0] + b * s2 * u2[0],
+                a * s1 * u1[1] + b * s2 * u2[1],
+            ));
+        }
+        let mut area = 0.0;
+        for (i, p) in boundary.iter().enumerate() {
+            let q = boundary[(i + 1) % boundary.len()];
+            area += p.0 * q.1 - q.0 * p.1;
+        }
+        0.5 * area.abs()
+    };
+    // whether `b` has an edge through `at` (as `edge_at` finds one, without its panic)
+    let has_edge = |b: &Body, at: [f64; 3]| {
+        let (k, brep) = kernel_copy(b);
+        let q = Vec3::new(at[0], at[1], at[2]);
+        brep.edge_list().iter().any(|&e| {
+            edge_closest_point(&k, &brep, e, q)
+                .unwrap()
+                .closest
+                .distance
+                < 1e-9
+        })
+    };
+    for (d1, d2) in [(2.0, 1.0), (1.0, 2.0), (2.0, 2.0)] {
+        let body = original.copy().unwrap();
+        let edge = edge_at(&body, [0.0, 0.0, 0.5 * length]);
+        fillet_two_distances(&body, &[edge], [d1, d2], false)
+            .unwrap_or_else(|e| panic!("setbacks {d1} / {d2}: {e}"));
+        // which face the first distance ran along: the new edge on u1 is at d1 or at d2
+        let (a, b) = if has_edge(&body, [d1, 0.0, 0.5 * length]) {
+            (d1, d2)
+        } else {
+            (d2, d1)
+        };
+        edge_at(&body, [a * u1[0], a * u1[1], 0.5 * length]);
+        edge_at(&body, [b * u2[0], b * u2[1], 0.5 * length]);
+        let volume = prism - removed(a, b) * length;
+        let got = body.volume(1e-10).unwrap();
+        eprintln!("acute straight edge {d1} / {d2}: volume {got:.9} mm³, expected {volume:.9}");
+        assert!(
+            (got - volume).abs() < 1e-4,
+            "{d1} / {d2}: {got} vs {volume}"
+        );
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
+/// #31223 review (CodeRabbit): in an acute wedge with unequal setbacks one offset is negative,
+/// and the room check of the conic must still find the far boundary of the other face. The prism
+/// is the triangle (0, 0), (30, 0), 0.5 (0.6, 0.8) (a wedge of 53.1° with a 0.5 mm face), extruded
+/// 10 along z, filleted on its edge at the origin with setbacks 2 / 1: the 1 or 2 mm setback on
+/// the 0.5 mm face puts that rail past the face's far edge, whichever face the first distance
+/// runs along. For 2 along the long face and 1 along the short one the offset from the long face
+/// is (1 - 2 cos w) / sin w = -0.25 mm, and the conic's room check, which took the other face's
+/// side to be positive at that boundary, found no limit there: the fillet went on and failed later
+/// as a bare `NoRoom`. Both orders are now refused by the room check itself, as a rail leaving its
+/// face, and the body is left as it was.
+#[test]
+fn two_distance_fillet_of_an_acute_edge_with_a_short_face_is_refused_either_way() {
+    all_fixes();
+    let (long, short, length) = (30.0, 0.5, 10.0);
+    let (u1, u2) = ([1.0, 0.0], [0.6, 0.8]);
+    let p = [
+        [0.0, 0.0],
+        [long * u1[0], long * u1[1]],
+        [short * u2[0], short * u2[1]],
+    ];
+    let profile: Vec<Curve> = (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    for distances in [[2.0, 1.0], [1.0, 2.0]] {
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            length,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let before = body.volume(1e-12).unwrap();
+        let edge = edge_at(&body, [0.0, 0.0, 0.5 * length]);
+        let got = fillet_two_distances(&body, &[edge], distances, false);
+        eprintln!("acute edge with a short face {distances:?}: {got:?}");
+        match got {
+            Err(Error::BlendFailed {
+                class: solidcore::error::ErrorKind::RailLeavesFace,
+                ..
+            }) => {}
+            other => panic!("{distances:?}: not the room check's refusal: {other:?}"),
+        }
+        assert_eq!(body.volume(1e-12).unwrap().to_bits(), before.to_bits());
+    }
+}
+
 /// #15243 review: a two-distance (conic) fillet's face carries no stored blend definition yet,
 /// on a cylinder's rim (as on `main`) and on a cone's (new here): the kernel's exact rounds
 /// (`ExactRound`) hold a circular section or a chamfer's chord, and none holds a conic's weight.
@@ -24310,4 +24758,450 @@ fn issue_31040_round_half_lofted_tube_holding_loft_seam() {
         }
     }
     all_fixes();
+}
+
+/// #31695: chamfering or rounding a cylindrical boss's foot where it runs out over the rim of a
+/// round disc (R = 20, 50, 200, including when the disc's cylinder seam passes through the
+/// run-out) or over a rounded plate corner must build validly, clipped flush at the cylindrical
+/// wall, matching the exact slice-integrated volume.
+#[test]
+fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions, EdgeOverflow};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    const SEAM_ANGLE: f64 = 0.6131;
+
+    struct DiscCase<'a> {
+        label: &'a str,
+        r_disc: f64,
+        r_boss: f64,
+        offset: f64,
+        seam: Option<f64>,
+        sizes: &'a [f64],
+    }
+
+    let circle_inter_area = |r1: f64, r2: f64, d: f64| -> f64 {
+        if d >= r1 + r2 {
+            return 0.0;
+        }
+        if d <= (r1 - r2).abs() {
+            let small = r1.min(r2);
+            return PI * small * small;
+        }
+        let a1 = ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1))
+            .clamp(-1.0, 1.0)
+            .acos();
+        let a2 = ((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2))
+            .clamp(-1.0, 1.0)
+            .acos();
+        let t = ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2))
+            .max(0.0)
+            .sqrt();
+        r1 * r1 * a1 + r2 * r2 * a2 - 0.5 * t
+    };
+
+    let expected_added_volume = |r_disc: f64, r_boss: f64, offset: f64, size: f64, kind: Blend| {
+        let boss_area = PI * r_boss * r_boss;
+        let n = 128_u32;
+        match kind {
+            Blend::Chamfer => {
+                let dh = size / f64::from(n);
+                let mut sum = 0.0;
+                for i in 0..=n {
+                    let h = f64::from(i) * dh;
+                    let w = size - h;
+                    let extra = circle_inter_area(r_disc, r_boss + w, offset) - boss_area;
+                    let wt = if i == 0 || i == n {
+                        1.0
+                    } else if i % 2 == 1 {
+                        4.0
+                    } else {
+                        2.0
+                    };
+                    sum += wt * extra;
+                }
+                sum * dh / 3.0
+            }
+            Blend::Round => {
+                let dt = std::f64::consts::FRAC_PI_2 / f64::from(n);
+                let mut sum = 0.0;
+                for i in 0..=n {
+                    let theta = f64::from(i) * dt;
+                    let c = theta.cos();
+                    let w = size * (1.0 - c);
+                    let extra =
+                        (circle_inter_area(r_disc, r_boss + w, offset) - boss_area) * size * c;
+                    let wt = if i == 0 || i == n {
+                        1.0
+                    } else if i % 2 == 1 {
+                        4.0
+                    } else {
+                        2.0
+                    };
+                    sum += wt * extra;
+                }
+                sum * dt / 3.0
+            }
+            Blend::Curvature | Blend::Chord => unreachable!(),
+        }
+    };
+
+    let make_cyl = |base: [f64; 3], r: f64, h: f64, seam: Option<f64>| -> Body {
+        match seam {
+            Some(angle) => {
+                let circle = Curve::Arc {
+                    center: base,
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: r,
+                    start: angle,
+                    end: angle + std::f64::consts::TAU,
+                };
+                extrude(
+                    &[circle],
+                    [0.0, 0.0, 1.0],
+                    h,
+                    0.0,
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap()
+            }
+            None => make_cylinder(base, r, h).unwrap(),
+        }
+    };
+
+    let build_boss_on_disc = |r_disc: f64, r_boss: f64, offset: f64, seam: Option<f64>| -> Body {
+        let disc = make_cyl([0.0, 0.0, 0.0], r_disc, 14.0, seam);
+        let boss = make_cyl([offset, 0.0, 14.0], r_boss, 5.0, seam);
+        boolean(disc, boss, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    let foot_edges = |body: &Body, cx: f64, cy: f64, r_boss: f64| -> (Order, Vec<usize>) {
+        let order = body.own_order();
+        let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+        let foot: Vec<usize> = (0..order.edges.len())
+            .filter(|&e| {
+                let s = &samples[e];
+                !s.is_empty()
+                    && s.iter().all(|p| {
+                        (p[2] - 14.0).abs() < 1e-4
+                            && ((p[0] - cx).hypot(p[1] - cy) - r_boss).abs() < 1e-3
+                    })
+            })
+            .collect();
+        assert!(!foot.is_empty(), "expected boss foot edges");
+        (order, foot)
+    };
+
+    let opts = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            solidcore_ops::session::set_thread_fixes([]).unwrap();
+        }
+
+        // Primary disc R = 20 (solid.cylinder seam 0.6131) + chamfer & fillet across 0.5, 0.6, 1.0, 2.0.
+        // Also disc R = 50 and R = 200 with the same 0.5 mm rim strip, and primitive seam (0.0)
+        // passing right through the run-out at (20, 0, 14).
+        let disc_cases = [
+            DiscCase {
+                label: "disc R=20 seam=0.6131",
+                r_disc: 20.0,
+                r_boss: 9.5,
+                offset: 10.0,
+                seam: Some(SEAM_ANGLE),
+                sizes: &[0.5, 0.6, 1.0, 2.0],
+            },
+            DiscCase {
+                label: "disc R=50 seam=0.6131",
+                r_disc: 50.0,
+                r_boss: 9.5,
+                offset: 40.0,
+                seam: Some(SEAM_ANGLE),
+                sizes: &[1.0],
+            },
+            DiscCase {
+                label: "disc R=200 seam=0.6131",
+                r_disc: 200.0,
+                r_boss: 9.5,
+                offset: 190.0,
+                seam: Some(SEAM_ANGLE),
+                sizes: &[1.0],
+            },
+            DiscCase {
+                label: "disc R=20 seam=0.0",
+                r_disc: 20.0,
+                r_boss: 9.5,
+                offset: 10.0,
+                seam: None,
+                sizes: &[1.0, 2.0],
+            },
+        ];
+
+        for DiscCase {
+            label,
+            r_disc,
+            r_boss,
+            offset,
+            seam,
+            sizes,
+        } in disc_cases
+        {
+            let base = build_boss_on_disc(r_disc, r_boss, offset, seam);
+            let base_vol = base.volume(1e-9).unwrap();
+            for kind in [Blend::Chamfer, Blend::Round] {
+                for &sz in sizes {
+                    let body = base.copy().unwrap();
+                    let (order, foot) = foot_edges(&body, offset, 0.0, r_boss);
+                    let res = blend_ordered(
+                        &body,
+                        &order,
+                        kind,
+                        &foot,
+                        &[sz],
+                        &[],
+                        Corners::Filled,
+                        opts,
+                    );
+                    if let Err(e) = res {
+                        failures.push(format!("{label} {kind:?} sz={sz} all_on={all_on}: {e:?}"));
+                        continue;
+                    }
+                    let check = body.check(CheckLevel::All).unwrap();
+                    if !check.is_valid() {
+                        failures.push(format!(
+                            "{label} {kind:?} sz={sz} all_on={all_on}: invalid: {}",
+                            check.text
+                        ));
+                        continue;
+                    }
+                    let added = body.volume(1e-9).unwrap() - base_vol;
+                    let expected = expected_added_volume(r_disc, r_boss, offset, sz, kind);
+                    if (added - expected).abs() > 1e-2 {
+                        failures.push(format!(
+                            "{label} {kind:?} sz={sz} all_on={all_on}: added {added:.6} != expected {expected:.6}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Rounded plate corner from #31695: 40 x 40 plate with 8 mm corner rounds, boss R = 9.5
+        // at (9, 12.5). Chamfers across 0.3, 0.4, 0.8, 1.0, 1.2, 1.4 and fillets at 0.4, 1.0.
+        let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 14.0]).unwrap();
+        let corners: Vec<usize> = [
+            [-20.0, -20.0, 7.0],
+            [20.0, -20.0, 7.0],
+            [20.0, 20.0, 7.0],
+            [-20.0, 20.0, 7.0],
+        ]
+        .iter()
+        .map(|&p| edge_at(&plate, p))
+        .collect();
+        blend(&plate, Blend::Round, &corners, &[8.0], &[], Corners::Filled).unwrap();
+        let boss = make_cyl([9.0, 12.5, 14.0], 9.5, 5.0, Some(SEAM_ANGLE));
+        let rounded_plate = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        let rounded_plate_base_vol = rounded_plate.volume(1e-9).unwrap();
+        // Exact slice-integrated volume added by a concave chamfer/round of size `sz` around the
+        // R = 9.5 boss at (9, 12.5), clipped flush to the 40 x 40 plate with R = 8 corner rounds.
+        let ray_plate_limit = |ux: f64, uy: f64| -> f64 {
+            let (ox, oy) = (9.0_f64, 12.5_f64);
+            let mut best = f64::INFINITY;
+            for (x_wall, dir) in [(20.0, ux), (-20.0, ux)] {
+                if dir.abs() > 1e-12 {
+                    let t = (x_wall - ox) / dir;
+                    if t > 0.0 && (oy + t * uy).abs() <= 12.0 + 1e-9 {
+                        best = best.min(t);
+                    }
+                }
+            }
+            for (y_wall, dir) in [(20.0, uy), (-20.0, uy)] {
+                if dir.abs() > 1e-12 {
+                    let t = (y_wall - oy) / dir;
+                    if t > 0.0 && (ox + t * ux).abs() <= 12.0 + 1e-9 {
+                        best = best.min(t);
+                    }
+                }
+            }
+            for (cx, cy) in [(12.0, 12.0), (-12.0, 12.0), (12.0, -12.0), (-12.0, -12.0)] {
+                let dx = ox - cx;
+                let dy = oy - cy;
+                let b = dx * ux + dy * uy;
+                let c = dx * dx + dy * dy - 64.0;
+                let disc = b * b - c;
+                if disc >= 0.0 {
+                    let s = disc.sqrt();
+                    for t in [-b - s, -b + s] {
+                        if t > 0.0 {
+                            let px = ox + t * ux;
+                            let py = oy + t * uy;
+                            if (px - cx) * cx.signum() >= -1e-9 && (py - cy) * cy.signum() >= -1e-9
+                            {
+                                best = best.min(t);
+                            }
+                        }
+                    }
+                }
+            }
+            best
+        };
+        let n_ang = 2048_u32;
+        let dth_ang = std::f64::consts::TAU / f64::from(n_ang);
+        let ray_limits: Vec<f64> = (0..n_ang)
+            .map(|i| {
+                let th = (f64::from(i) + 0.5) * dth_ang;
+                ray_plate_limit(th.cos(), th.sin())
+            })
+            .collect();
+        let clipped_annulus_area = |w: f64| -> f64 {
+            let r_b = 9.5_f64;
+            let r_out = r_b + w;
+            let mut area = 0.0;
+            for &lim in &ray_limits {
+                if lim > r_b {
+                    let r_hi = lim.min(r_out);
+                    area += 0.5 * (r_hi * r_hi - r_b * r_b) * dth_ang;
+                }
+            }
+            area
+        };
+        let expected_rounded_plate_added = |sz: f64, kind: Blend| -> f64 {
+            let n = 64_u32;
+            match kind {
+                Blend::Chamfer => {
+                    let dh = sz / f64::from(n);
+                    let mut sum = 0.0;
+                    for i in 0..=n {
+                        let h = f64::from(i) * dh;
+                        let wt = if i == 0 || i == n {
+                            1.0
+                        } else if i % 2 == 1 {
+                            4.0
+                        } else {
+                            2.0
+                        };
+                        sum += wt * clipped_annulus_area(sz - h);
+                    }
+                    sum * dh / 3.0
+                }
+                Blend::Round => {
+                    let dth = std::f64::consts::FRAC_PI_2 / f64::from(n);
+                    let mut sum = 0.0;
+                    for i in 0..=n {
+                        let th = f64::from(i) * dth;
+                        let w = sz * (1.0 - th.cos());
+                        let wt = if i == 0 || i == n {
+                            1.0
+                        } else if i % 2 == 1 {
+                            4.0
+                        } else {
+                            2.0
+                        };
+                        sum += wt * clipped_annulus_area(w) * sz * th.cos();
+                    }
+                    sum * dth / 3.0
+                }
+                Blend::Curvature | Blend::Chord => unreachable!(),
+            }
+        };
+        for (kind, sizes) in [
+            (Blend::Chamfer, &[0.3_f64, 0.4, 0.8, 1.0, 1.2, 1.4][..]),
+            (Blend::Round, &[0.4_f64, 1.0][..]),
+        ] {
+            let mut prev_vol: Option<f64> = None;
+            for &sz in sizes {
+                let body = rounded_plate.copy().unwrap();
+                let order = body.own_order();
+                let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+                let foot: Vec<usize> = (0..order.edges.len())
+                    .filter(|&e| {
+                        let s = &samples[e];
+                        let mid = s.get(1);
+                        !s.is_empty()
+                            && s.iter().all(|p| {
+                                (p[2] - 14.0).abs() < 1e-4
+                                    && ((p[0] - 9.0).hypot(p[1] - 12.5) - 9.5).abs() < 1e-3
+                            })
+                            && mid.is_some_and(|m| {
+                                m[1] < 19.99
+                                    && !(m[0] > 12.0
+                                        && m[1] > 12.0
+                                        && (m[0] - 12.0).hypot(m[1] - 12.0) > 8.01)
+                            })
+                    })
+                    .collect();
+                assert!(
+                    !foot.is_empty(),
+                    "expected concave boss foot edges on rounded plate"
+                );
+                let res = blend_ordered(
+                    &body,
+                    &order,
+                    kind,
+                    &foot,
+                    &[sz],
+                    &[],
+                    Corners::Filled,
+                    opts,
+                );
+                if let Err(e) = res {
+                    failures.push(format!(
+                        "rounded plate {kind:?} sz={sz} all_on={all_on}: {e:?}"
+                    ));
+                    continue;
+                }
+                let check = body.check(CheckLevel::All).unwrap();
+                if !check.is_valid() {
+                    failures.push(format!(
+                        "rounded plate {kind:?} sz={sz} all_on={all_on}: invalid: {}",
+                        check.text
+                    ));
+                    continue;
+                }
+                let vol = body.volume(1e-9).unwrap();
+                let added = vol - rounded_plate_base_vol;
+                let expected = expected_rounded_plate_added(sz, kind);
+                if !added.is_finite() || (added - expected).abs() >= 2e-2 {
+                    failures.push(format!(
+                        "rounded plate {kind:?} sz={sz} all_on={all_on}: added={added:.6} vs clipped expected={expected:.6}"
+                    ));
+                }
+                if let Some(prev) = prev_vol {
+                    if !vol.is_finite() || vol <= prev {
+                        failures.push(format!(
+                            "rounded plate {kind:?} sz={sz} all_on={all_on}: volume {vol:.6} did not increase from {prev:.6}"
+                        ));
+                    }
+                }
+                // Verify points just outside the R = 8 corner arc (and outside the boss cylinder)
+                // stay Outside, confirming the blend is clipped flush to the corner wall.
+                let z_probe = 14.0 + 0.5 * sz;
+                for deg in [15.0_f64, 35.0, 55.0] {
+                    let th = deg.to_radians();
+                    let p = [12.0 + 8.02 * th.cos(), 12.0 + 8.02 * th.sin(), z_probe];
+                    if body.classify_point(p).unwrap() != solidcore_ops::PointClass::Outside {
+                        failures.push(format!(
+                            "rounded plate {kind:?} sz={sz} all_on={all_on}: blend protrudes past corner wall at {p:?}"
+                        ));
+                    }
+                }
+                prev_vol = Some(vol);
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "issue #31695 failed {} case(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

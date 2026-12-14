@@ -1656,6 +1656,34 @@ fn extend_with_nothing_in_the_way_adds_the_line_the_preview_shows() {
     assert_eq!(bend, end, "the shared corner moves with the end");
 }
 
+// Refs #5152: Extend must continue past its previous stop and from a joined L corner.
+#[test]
+fn extend_continues_past_a_previous_stop_and_from_a_joined_corner() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [30, 30]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[40, 20], [40, 40]]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 20], [60, 40]]}));
+    // The intersections with the two vertical supports are (40,30) and (60,30).
+    for (at, expected) in [(30, 40), (40, 60)] {
+        run(&mut s, "sketch.extend", json!({"curve": line, "at": [at, 30]}));
+        let sk = sketch(&s);
+        let end = sk.resolve_point(&format!("{line}.end")).and_then(|i| sk.point(i)).unwrap();
+        assert!(end.dist(Vec2::new(f64::from(expected), 30.0)) < 1e-7, "{end:?}");
+    }
+
+    let mut s = new_sketch();
+    let lines = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20]]}))["curves"]);
+    run(&mut s, "sketch.line", json!({"points": [[50, -10], [50, 10]]}));
+    run(&mut s, "sketch.extend", json!({"curve": lines[0], "at": [30, 0]}));
+    let sk = sketch(&s);
+    let end = sk.resolve_point(&format!("{}.end", lines[0])).and_then(|i| sk.point(i)).unwrap();
+    let bend = sk.resolve_point(&format!("{}.start", lines[1])).expect("the joined line start");
+    let extended_end = sk.resolve_point(&format!("{}.end", lines[0])).expect("the extended end");
+    assert_eq!(bend, extended_end, "the corner stays shared after extending");
+    // The horizontal support y=0 meets the wall x=50 at (50,0).
+    assert!(end.dist(Vec2::new(50.0, 0.0)) < 1e-7, "{end:?}");
+}
+
 #[test]
 fn line_extend_joins_a_stop_that_is_another_curves_end() {
     // The end being extended is shared with a horizontal stub. The first stop on the way is
@@ -6890,6 +6918,29 @@ fn extend_two_collinear_lines_are_refused_as_collinear() {
     assert!(e.contains("collinear"), "{e}");
 }
 
+/// Refs #6604: a closed sketch can mirror about the origin Y axis.
+#[test]
+fn mirror_closed_rectangle_about_origin_y_preserves_both_profiles() {
+    let mut s = new_sketch();
+    let rectangle = run(&mut s, "sketch.line", json!({"points": [[5, 0], [10, 0], [10, 10], [5, 10]], "closed": true}));
+    let curves = ids(&rectangle["curves"]);
+    let mirrored = run(&mut s, "sketch.mirror", json!({"entities": curves, "line": {"axis": "Y"}}));
+    assert_eq!(ids(&mirrored["curves"]).len(), 4);
+    // Reflection preserves each 5 mm by 10 mm rectangle's area. The two
+    // profiles must remain separate on opposite sides of the origin axis.
+    let areas = profiles(&s);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!(areas.iter().all(|area| close(*area, 50.0)), "{areas:?}");
+    let sk = sketch(&s);
+    for id in ids(&mirrored["curves"]) {
+        for end in ["start", "end"] {
+            let point = sk.point(sk.resolve_point(&format!("{id}.{end}")).unwrap()).unwrap();
+            assert!(close(point.x, -5.0) || close(point.x, -10.0), "{point:?}");
+            assert!(close(point.y, 0.0) || close(point.y, 10.0), "{point:?}");
+        }
+    }
+}
+
 #[test]
 fn mirror_origin_axes_keep_symmetry_and_fully_constrained_sources_driving_copies() {
     for axis in ["x", "y"] {
@@ -10126,4 +10177,59 @@ fn sketch_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
         "{:?}",
         points.iter().map(|p| p.pos).collect::<Vec<_>>()
     );
+}
+
+/// Every way a line break is written starts a new line, and the characters that print nothing and that the font has no
+/// glyph for are left out: none of them is set as the `?` of a missing glyph, as a text typed with `\n` and without
+/// them is not.
+#[test]
+fn text_line_breaks_in_any_spelling_and_unprinted_characters_set_no_question_mark() {
+    let area = |words: &str| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.text", json!({"text": words, "at": [0, 0], "height": 10}));
+        profiles(&s)
+    };
+    let lines = area("A\nB");
+    let one_line = area("AB");
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    for breaks in ["A\r\nB", "A\rB", "A\u{85}B", "A\u{b}B", "A\u{c}B", "A\u{2028}B", "A\u{2029}B"] {
+        assert_eq!(area(breaks), lines, "{breaks:?}");
+    }
+    for unprinted in ["A\u{feff}B", "A\u{2060}B", "A\u{fe0f}B", "\u{feff}AB"] {
+        assert_eq!(area(unprinted), one_line, "{unprinted:?}");
+    }
+    // Nothing else is left of a text that is only such characters.
+    let mut s = new_sketch();
+    for empty in ["\u{feff}", "\r\n", "\u{2060}\u{fe0f}"] {
+        let e = s.execute("sketch.text", &json!({"text": empty, "at": [0, 0]})).unwrap_err().to_string();
+        assert!(e.contains("must not be empty"), "{empty:?}: {e}");
+    }
+    // Editing a text, and a text built from a text parameter, read them the same way.
+    run(&mut s, "sketch.text", json!({"text": "I", "at": [0, 0], "height": 10}));
+    let link = s.doc.sketch(s.active_sketch.unwrap()).unwrap().links[0].id.clone();
+    run(&mut s, "sketch.edit_text", json!({"link": link, "text": "A\r\nB"}));
+    assert_eq!(profiles(&s), lines);
+    let mut p = Session::default();
+    run(&mut p, "parameters.add", json!({"name": "lbl", "unit": "text", "expression": "AB"}));
+    run(&mut p, "sketch.create", json!({"plane": "XY"}));
+    run(&mut p, "sketch.text", json!({"text_expression": "lbl", "at": [0, 0], "height": 10}));
+    assert_eq!(profiles(&p), one_line);
+    run(&mut p, "parameters.change", json!({"name": "lbl", "expression": "A\r\nB"}));
+    assert_eq!(profiles(&p), lines);
+}
+
+/// `sketch-text-parameter-line-break-0.63.0.sc` was saved by a 0.63.0 development build from the
+/// text parameter `lbl` = "A\r\nB", sketched at 10 mm and extruded 2 mm as `Label`, when the CR was
+/// drawn as a ?. Opened now, the design is evaluated again beside the window, which says it came
+/// out differently and keeps the saved bodies.
+#[test]
+fn a_saved_text_parameter_line_break_drawn_as_a_question_mark_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sketch-text-parameter-line-break-0.63.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let volume = |s: &Session| s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>();
+    let saved = volume(&opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&opened) - saved).abs() < 1e-6, "kept as saved");
 }
