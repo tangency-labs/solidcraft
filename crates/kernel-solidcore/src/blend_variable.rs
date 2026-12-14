@@ -476,9 +476,10 @@ pub fn taper(body: &Body, edge_at: Vec3, radius: f64) -> Result<Taper> {
 }
 
 /// A constant fillet of `edges` at `radius`; where that is too large, each edge it doesn't fit
-/// on alone gets a [`taper`], and the rest the constant radius. An edge beside a wall lower than
-/// the round's contact line gets a taper where one builds ([`tapered_past_low_walls`]). The
-/// result and the taper of each edge (in `edges`' order; None where the radius is constant).
+/// on alone gets a [`taper`], and the rest the constant radius. Where the fillet rolls past
+/// (`roll_past`), an edge beside a wall lower than the round's contact line gets a taper where one
+/// builds ([`tapered_past_low_walls`]). The result and the taper of each edge (in `edges`' order;
+/// None where the radius is constant).
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_tapered");
     match tapered_past_low_walls(body, edges, radius) {
@@ -487,10 +488,11 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
     }
 }
 
-/// [`fillet_tapered`] with each edge beside a wall lower than the round's contact line
-/// ([`crate::blend::short_wall_picks`]) on a [`taper`], where that builds and passes SMLib's
-/// check, then the other edges as [`tapered_where_too_large`] rounds them, which rolls a low
-/// wall's round onto its top edge. `None` where no such taper builds, or the others don't.
+/// [`fillet_tapered`] with each edge beside a wall lower than the round's contact line, where
+/// the fillet rolls past such walls ([`crate::blend::short_wall_picks`]), on a [`taper`], where
+/// that builds and passes SMLib's check, then the other edges as [`tapered_where_too_large`]
+/// rounds them, which rolls a low wall's round onto its top edge. `None` where no such taper
+/// builds, or the others don't.
 fn tapered_past_low_walls(body: &Body, edges: &[Vec3], radius: f64) -> Option<(Body, Vec<Option<Taper>>)> {
     let short = crate::blend::short_wall_picks(body, edges, radius);
     if short.is_empty() {

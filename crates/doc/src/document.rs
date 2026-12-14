@@ -1451,9 +1451,11 @@ pub enum FeatureKind {
         edge_radii: Vec<Expr>,
         /// What a round bigger than a face beside its edge does at that face's far edge: keep
         /// it (`keep_edges`, what a new fillet gets) or roll past it and swallow it
-        /// (`roll_past`). Always written, so every saved design states its own choice; a
-        /// fillet saved before the option has none and reads as `roll_past`
-        /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`).
+        /// (`roll_past`, or `roll_past_keep_wall_edges` as fillets saved before #27370 do).
+        /// Always written, so every saved design states its own choice; a fillet saved before
+        /// the option has none and reads as `roll_past_keep_wall_edges`
+        /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`,
+        /// `format/pending/fillet-low-wall-edge-contact.rs`).
         #[serde(default = "FilletOverflow::missing")]
         overflow: FilletOverflow,
     },
@@ -4310,19 +4312,27 @@ pub enum FilletOverflow {
     /// the edge, so the edge and the face beyond it stay where they are. What a new fillet gets.
     KeepEdges,
     /// The round rolls past the far edge on the face continued and is trimmed where it meets the
-    /// face beyond, swallowing the edge: how fillets were built before the option.
+    /// face beyond, swallowing the edge: how fillets were built before the option. A concave round
+    /// past a wall lower than its contact line carries the wall on.
     RollPast,
+    /// [`Self::RollPast`], but a concave round past a wall lower than its contact line ends on the
+    /// wall's top edge, tangent to the floor only, as [`Self::KeepEdges`] builds it: how fillets
+    /// rolling past were built before the wall was carried on. A fillet saved before then that
+    /// rolls past reads as it (`format/pending/fillet-low-wall-edge-contact.rs`).
+    RollPastKeepWallEdges,
 }
 
 impl FilletOverflow {
     /// What a new fillet gets.
     pub const NEW: FilletOverflow = FilletOverflow::KeepEdges;
 
-    /// What a fillet saved without the field reads as: roll past, so designs saved before the
-    /// option rebuild as they were. Every save writes the field from 2026-12-10 on.
+    /// What a fillet without the field reads as: roll past and keep a low wall's top edge, as
+    /// fillets were built before the option. Every save writes the field from 2026-12-10 on, and
+    /// a design saved before this format states it once read
+    /// (`format/pending/fillet-low-wall-edge-contact.rs`).
     /// TODO(2027-01-10): a missing field becomes `KeepEdges` and this legacy default goes
     /// (tangency-labs/solidcraft#30576).
-    pub const MISSING: FilletOverflow = FilletOverflow::RollPast;
+    pub const MISSING: FilletOverflow = FilletOverflow::RollPastKeepWallEdges;
 
     /// [`Self::MISSING`], for serde.
     pub fn missing() -> Self {
@@ -4334,6 +4344,17 @@ impl FilletOverflow {
         match self {
             FilletOverflow::KeepEdges => solidcraft_kernel::FilletOverflow::KeepEdges,
             FilletOverflow::RollPast => solidcraft_kernel::FilletOverflow::RollPast,
+            FilletOverflow::RollPastKeepWallEdges => solidcraft_kernel::FilletOverflow::RollPastKeepWallEdges,
+        }
+    }
+
+    /// What the fillet takes where its rounds roll past every face they are bigger than (a radius
+    /// reduced or tapered to fit, a section other than a constant round, #30612): `RollPast`
+    /// carries a low wall on, the others keep its top edge.
+    pub fn rolling_past(self) -> FilletOverflow {
+        match self {
+            FilletOverflow::RollPast => FilletOverflow::RollPast,
+            FilletOverflow::KeepEdges | FilletOverflow::RollPastKeepWallEdges => FilletOverflow::RollPastKeepWallEdges,
         }
     }
 }
@@ -4483,7 +4504,7 @@ pub enum FilletStyle {
 /// warning says what was done. `keep_edge`, which an earlier release wrote for a concave round
 /// taller than the wall it rises on, reads as `Exact`: [`FilletOverflow::KeepEdges`] builds that
 /// round (ending on the wall's top edge, tangent to the floor only), and a saved `keep_edge`
-/// without `overflow` reads as it (`format/pending/fillet-keep-edge-keeps-edges.rs`).
+/// without `overflow` reads as it (`format/pending/fillet-low-wall-edge-contact.rs`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilletFit {

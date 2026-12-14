@@ -359,11 +359,11 @@ fn shallow_ellipse_boss_round_keeps_its_fit_through_history() {
 }
 
 // ---- a concave round taller than its wall: a new fillet (`overflow: keep_edges`) ends it on the
-// wall's top edge, tangent to the floor only (the edge-contact round); rolling past (`roll_past`,
-// as a fillet saved before the choice), it carries the wall's plane on and grows the top face to
-// meet the round, alone in its fillet or with other edges; over an opening in the floor, under a
-// curved top, and where the wall can't be carried on otherwise, it ends on the wall's top edge,
-// with a warning that names its edge ----
+// wall's top edge, tangent to the floor only (the edge-contact round), as does a fillet saved
+// before (`roll_past_keep_wall_edges`); rolling past (`roll_past`), it carries the wall's plane on
+// and grows the top face to meet the round, alone in its fillet or with other edges; over an
+// opening in the floor, under a curved top, and where the wall can't be carried on otherwise, it
+// ends on the wall's top edge, with a warning that names its edge ----
 
 /// A 20 x 20 plate, 2 thick (z from -2 to 0), with a rib 2 wide (x) and `h` high across it, its
 /// ends flush with the plate's. The wall edges at its foot are [1, 0, 0] and [-1, 0, 0].
@@ -520,57 +520,80 @@ fn a_round_rolling_past_a_single_wall_carries_the_wall_on() {
     }
 }
 
-/// `fillet-low-wall-0.54.0.sc`, saved by 0.54.0: a 40 x 24 x 5 plate with a step 15 long and 1
-/// high across it, the concave edge at the step's foot rounded 2. 0.54.0 carried the wall on:
-/// the round's axis at x = 17, z = 7, the step's top grown to x = 17 - a, a = sqrt(2r - 1). Its
-/// section (r - a) + r a - (a (r - 1) + r^2 asin(a / r)) / 2 along 24 adds 18.5191 to the
-/// part's 5,160 mm3. Saved before Keep Edges, its fillet rolls past (`roll_past`), so it opens
-/// with that shape.
+/// A saved low-wall design opened here: the fixture's 40 x 24 x 5 plate (5,160 mm3) with a step
+/// 15 long and 1 high across it, the step's foot rounded 2. Its round is the edge-contact round,
+/// as main builds it: `edge_contact_section(2, 1)` along 24 adds 12.0883, with no warning. The
+/// round's axis is at x = 15 + sqrt(3) (tangent to the floor, through the step's top edge at
+/// x = 15, z = 6), z = 7, and the step's top stays 15 long. The fillet states the overflow it
+/// was read as.
+fn assert_opens_with_the_edge_contact_round(s: &mut Session, overflow: &str) {
+    assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", s.model.results);
+    let want = 5160.0 + 24.0 * edge_contact_section(2.0, 1.0);
+    assert!((want - 5172.0883).abs() < 1e-4, "{want}");
+    let got = volume(s);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    let faces = run(s, "model.faces", json!({"body": "Body1"}));
+    let faces = faces["faces"].as_array().unwrap();
+    let axis = faces.iter().filter(|f| f["surface_type"] == "cylinder").map(|f| &f["cylinder"]["origin"]).collect::<Vec<_>>();
+    let x = 15.0 + 3.0_f64.sqrt();
+    assert!(axis.iter().any(|o| (o[0].as_f64().unwrap() - x).abs() < 1e-6 && (o[2].as_f64().unwrap() - 7.0).abs() < 1e-6), "{axis:?}");
+    let z = |v: &serde_json::Value, want: f64| v[2].as_f64().is_some_and(|z| (z - want).abs() < 1e-9);
+    let top = faces.iter().filter(|f| z(&f["plane_normal"], 1.0) && z(&f["centroid"], 6.0)).map(|f| f["area"].as_f64().unwrap()).collect::<Vec<_>>();
+    assert!(matches!(top.as_slice(), [area] if (area - 24.0 * 15.0).abs() < 1e-6), "{top:?}");
+    assert_eq!(saved_fillet(s)["overflow"], overflow);
+}
+
+/// `fillet-low-wall-0.54.0.sc`, saved by 0.54.0 (format 78), whose fillet has no `overflow`: it
+/// reads `roll_past_keep_wall_edges` (`format/pending/fillet-low-wall-edge-contact.rs`) and opens
+/// with the edge-contact round, as every release since 0.56.0 opens it. (0.54.0 itself carried the
+/// wall on: 18.5191 added.)
 #[test]
-fn a_round_past_a_low_wall_saved_by_0_54_0_opens_with_its_shape() {
+fn a_round_past_a_low_wall_saved_by_0_54_0_opens_with_the_edge_contact_round() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-low-wall-0.54.0.sc");
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-    assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", s.model.results);
-    let (r, a) = (2.0_f64, 3.0_f64.sqrt());
-    let want = 5160.0 + 24.0 * ((r - a) + r * a - (a * (r - 1.0) + r * r * (a / r).det_asin()) / 2.0);
-    assert!((want - 5178.5191).abs() < 1e-4, "{want}");
-    let got = volume(&mut s);
-    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
-    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}));
-    let faces = faces["faces"].as_array().unwrap();
-    let axis = faces.iter().filter(|f| f["surface_type"] == "cylinder").map(|f| &f["cylinder"]["origin"]).collect::<Vec<_>>();
-    assert!(axis.iter().any(|o| (o[0].as_f64().unwrap() - 17.0).abs() < 1e-9 && (o[2].as_f64().unwrap() - 7.0).abs() < 1e-9), "{axis:?}");
-    let z = |v: &serde_json::Value, want: f64| v[2].as_f64().is_some_and(|z| (z - want).abs() < 1e-9);
-    let top = faces.iter().filter(|f| z(&f["plane_normal"], 1.0) && z(&f["centroid"], 6.0)).map(|f| f["area"].as_f64().unwrap()).collect::<Vec<_>>();
-    assert!(matches!(top.as_slice(), [area] if (area - 24.0 * (17.0 - a)).abs() < 1e-6), "{top:?}");
-    assert_eq!(saved_fillet(&s)["overflow"], "roll_past");
+    assert_opens_with_the_edge_contact_round(&mut s, "roll_past_keep_wall_edges");
 }
 
 /// `fillet-low-wall-format-85.sc`: the design of `fillet-low-wall-0.54.0.sc` as main saved it at
-/// a46c7cecfc (format 85), whose exact round past the 1 high step was the edge-contact round,
-/// adding `edge_contact_section(2, 1)` along 24, 12.0883 mm3. Saved before Keep Edges, its
-/// fillet rolls past (`roll_past`) and carries the wall on, as 0.54.0 built it:
-/// `carried_on_section(2, 1)` along 24 adds 18.5191 to the part's 5,160 mm3.
+/// a46c7cecfc (format 85), with no `overflow`, whose round was the edge-contact round: it reads
+/// `roll_past_keep_wall_edges` and reopens with that round, as saved.
 #[test]
-fn a_round_past_a_low_wall_saved_before_keep_edges_carries_the_wall_on() {
+fn a_round_past_a_low_wall_saved_before_keep_edges_reopens_with_the_edge_contact_round() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-low-wall-format-85.sc");
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-    assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", s.model.results);
-    assert!((24.0 * edge_contact_section(2.0, 1.0) - 12.0883).abs() < 1e-4);
-    let want = 5160.0 + 24.0 * carried_on_section(2.0, 1.0);
-    assert!((want - 5178.5191).abs() < 1e-4, "{want}");
-    let got = volume(&mut s);
-    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
-    assert_eq!(saved_fillet(&s)["overflow"], "roll_past");
+    assert_opens_with_the_edge_contact_round(&mut s, "roll_past_keep_wall_edges");
+}
+
+/// `fillet-low-wall-0.62.0.sc`, saved by the 0.62.0 release with its model from the commands
+/// `solid.box` 40 x 24 x 5, `solid.box` 15 x 24 x 1 joined on top and `solid.fillet` of the
+/// step's foot, r 2, `overflow: roll_past` (Keep Edges off). 0.62.0 built the edge-contact round,
+/// 5,172.0883 mm3, and saved `overflow: roll_past`, which reads `roll_past_keep_wall_edges`. Opened
+/// beside a window, the rebuild matches the saved model: nothing is said to have come out
+/// differently and nothing is kept as saved. A script's open, which rebuilds before it compares,
+/// keeps the timeline as saved too.
+#[test]
+fn a_round_past_a_low_wall_rolling_past_saved_by_0_62_0_reopens_as_saved() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-low-wall-0.62.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert_opens_with_the_edge_contact_round(&mut opened, "roll_past_keep_wall_edges");
+    let mut scripted = Session::default();
+    let reply = run(&mut scripted, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(!reply.to_string().contains("came out differently"), "{reply}");
+    let names: Vec<&str> = scripted.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Box1", "Box2", "Fillet1"], "nothing kept as saved");
+    assert_opens_with_the_edge_contact_round(&mut scripted, "roll_past_keep_wall_edges");
 }
 
 /// `fillet-low-wall-0.54.0.sc` with its fillet saved as `fit: keep_edge`, as formats 75 to 78
 /// wrote it for a round ending on the wall's top edge: with no `overflow` it reads `keep_edges`
-/// (`format/pending/fillet-keep-edge-keeps-edges.rs`), so the round keeps the step's top edge and
-/// adds `edge_contact_section(2, 1)` along 24 to the part's 5,160 mm3; saved again, the fillet
-/// has no `fit` and states `keep_edges`. One that states `roll_past` carries the wall on.
+/// (`format/pending/fillet-low-wall-edge-contact.rs`) and keeps the step's top edge; saved again,
+/// the fillet has no `fit` and states `keep_edges`. One that states `roll_past` reads
+/// `roll_past_keep_wall_edges` and keeps the top edge too.
 #[test]
 fn a_fit_keep_edge_saved_without_overflow_keeps_the_walls_top_edge() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-low-wall-0.54.0.sc");
@@ -586,17 +609,10 @@ fn a_fit_keep_edge_saved_without_overflow_keeps_the_walls_top_edge() {
         Session::new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap())
     };
     let mut kept = opened(None);
-    let got = volume(&mut kept);
-    let want = 5160.0 + 24.0 * edge_contact_section(2.0, 1.0);
-    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
-    assert!(kept.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", kept.model.results);
-    let saved = saved_fillet(&kept);
-    assert_eq!(saved["overflow"], "keep_edges");
-    assert!(saved.get("fit").is_none(), "{saved}");
+    assert_opens_with_the_edge_contact_round(&mut kept, "keep_edges");
+    assert!(saved_fillet(&kept).get("fit").is_none(), "{}", saved_fillet(&kept));
     let mut rolled = opened(Some("roll_past"));
-    let got = volume(&mut rolled);
-    let want = 5160.0 + 24.0 * carried_on_section(2.0, 1.0);
-    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert_opens_with_the_edge_contact_round(&mut rolled, "roll_past_keep_wall_edges");
 }
 
 /// Both edges of a rib in one fillet keep the rib's top edges:
@@ -844,19 +860,28 @@ fn a_round_wider_than_a_slots_floor_is_refused() {
     assert!(refused.contains("larger than the faces beside its edges allow"), "{refused}");
 }
 
-/// `fit: taper` past a wall lower than the round's contact line: the round of 2 does not fit the
-/// 1 mm wall, so it tapers to the room the wall leaves, 0.9 of its height along the whole edge,
-/// 0.81 (1 - pi/4) per mm, and says so. The wall is not carried on: the top stays as it is.
+/// `fit: taper` past a wall lower than the round's contact line, rolling past: the round of 2 does
+/// not fit the 1 mm wall, so it tapers to the room the wall leaves, 0.9 of its height along the
+/// whole edge, 0.81 (1 - pi/4) per mm, and says so. The wall is not carried on: the top stays as
+/// it is. Keeping its edges, the edge-contact round fits and nothing tapers: 20
+/// edge_contact_section(2, 1) added, with no warning.
 #[test]
-fn fit_taper_past_a_low_wall_tapers_to_the_wall() {
-    let mut s = rib_on_plate(1.0);
-    run(&mut s, "solid.fillet", json!({"edges": [[1, 0, 0]], "radius": 2, "fit": "taper", "tangent_chain": false}));
-    let want = 840.0 + 20.0 * 0.81 * (1.0 - PI / 4.0);
-    let got = volume(&mut s);
-    assert!((got - want).abs() < 1e-4, "{got} vs {want}");
-    let warning = s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
-    assert!(warning.contains("tapers to the room on 1 of 1 edges, down to 0.9 mm"), "{warning}");
-    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
+fn fit_taper_past_a_low_wall_rolling_past_tapers_to_the_wall() {
+    for overflow in ["roll_past", "keep_edges"] {
+        let mut s = rib_on_plate(1.0);
+        run(&mut s, "solid.fillet", json!({"edges": [[1, 0, 0]], "radius": 2, "fit": "taper", "tangent_chain": false, "overflow": overflow}));
+        let warning = s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
+        let want = if overflow == "roll_past" {
+            assert!(warning.contains("tapers to the room on 1 of 1 edges, down to 0.9 mm"), "{warning}");
+            840.0 + 20.0 * 0.81 * (1.0 - PI / 4.0)
+        } else {
+            assert!(warning.is_empty(), "{warning}");
+            840.0 + 20.0 * edge_contact_section(2.0, 1.0)
+        };
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-4, "{overflow}: {got} vs {want}");
+        assert!(s.model.state().body("Main").unwrap().body.validity().is_empty(), "{overflow}");
+    }
 }
 
 /// A `plate` (x by y) 5 thick from the origin, with a wall 1 high on it: `size` (x by y) from
@@ -875,9 +900,9 @@ fn join_wall(s: &mut Session, corner: [f64; 2], size: [f64; 2]) {
     run(s, "solid.box", wall);
 }
 
-/// `fit: taper` where the edge of a low wall takes no taper: ending on an outside corner of the
-/// wall (both ends, a free-standing pad's, or one), on an end that leans out over the wall's
-/// foot, or on an end slanted outward in plan.
+/// `fit: taper` rolling past where the edge of a low wall takes no taper: ending on an outside
+/// corner of the wall (both ends, a free-standing pad's, or one), on an end that leans out over the
+/// wall's foot, or on an end slanted outward in plan.
 /// The round of 2 stays rolled onto the wall's top edge, so a design saved with it opens with
 /// its shape. It is c - sqrt(r^2 - (r - z)^2) wide at height z over the floor, c = sqrt 3, and
 /// `length(x, z)` long.
@@ -885,7 +910,7 @@ fn join_wall(s: &mut Session, corner: [f64; 2], size: [f64; 2]) {
 fn fit_taper_keeps_the_round_of_a_low_wall_whose_edge_takes_no_taper() {
     let rolled = |mut s: Session, edge: [f64; 3], length: &dyn Fn(f64, f64) -> f64| {
         let before = volume(&mut s);
-        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 2, "fit": "taper", "tangent_chain": false}));
+        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 2, "fit": "taper", "tangent_chain": false, "overflow": "roll_past"}));
         let n = 200_000;
         let want: f64 = (0..n)
             .map(|i| {
@@ -917,59 +942,82 @@ fn fit_taper_keeps_the_round_of_a_low_wall_whose_edge_takes_no_taper() {
     rolled(slanted, [15.0, 8.0, 5.0], &|x, _| 14.0 + 8.0 * (x + 1.0) / 42.0);
 }
 
-/// Of two low walls in one `fit: taper` fillet, the one whose edge takes a taper keeps it where
-/// the other's (a free-standing pad's foot) doesn't and stays rolled, in either order of the
-/// picks; the warning counts the one.
+/// Of two low walls in one `fit: taper` fillet rolling past, the one whose edge takes a taper keeps
+/// it where the other's (a free-standing pad's foot) doesn't and stays rolled, in either order of
+/// the picks; the warning counts the one. Keeping their edges, both get the edge-contact round,
+/// 64 edge_contact_section(2, 1), with no warning.
 #[test]
 fn fit_taper_tapers_past_one_low_wall_where_anothers_edge_takes_no_taper() {
-    for edges in [json!([[10, 20, 5], [45, 20, 5]]), json!([[45, 20, 5], [10, 20, 5]])] {
+    let two_walls = || {
         let mut s = low_wall([60.0, 40.0], [0.0, 0.0], [10.0, 40.0]);
         join_wall(&mut s, [30.0, 8.0], [15.0, 24.0]);
+        s
+    };
+    let warning = |s: &Session| s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
+    for edges in [json!([[10, 20, 5], [45, 20, 5]]), json!([[45, 20, 5], [10, 20, 5]])] {
+        let mut s = two_walls();
         let before = volume(&mut s);
-        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 2, "fit": "taper", "tangent_chain": false}));
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 2, "fit": "taper", "tangent_chain": false, "overflow": "roll_past"}));
         let want = 40.0 * 0.81 * (1.0 - PI / 4.0) + 24.0 * edge_contact_section(2.0, 1.0);
         let got = volume(&mut s) - before;
         assert!((got - want).abs() < 1e-3, "{edges}: {got} vs {want}");
-        let warning = s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
-        assert!(warning.contains("tapers to the room on 1 of 2 edges, down to 0.9 mm"), "{warning}");
+        assert!(warning(&s).contains("tapers to the room on 1 of 2 edges, down to 0.9 mm"), "{}", warning(&s));
         assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
     }
+    let mut s = two_walls();
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 20, 5], [45, 20, 5]], "radius": 2, "fit": "taper", "tangent_chain": false}));
+    let want = 64.0 * edge_contact_section(2.0, 1.0);
+    let got = volume(&mut s) - before;
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert!(warning(&s).is_empty(), "{}", warning(&s));
+    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
 }
 
 /// `fit: reduce` past the rib's 1 mm wall, its floor ending 1.5 out at the foot of a block 3 high:
 /// a round of 2 fits neither carried on (its contact line 2 out) nor rolled onto the rib's top
-/// edge (sqrt(2r - 1) = 1.73 out). Reduced, it is the largest round carried on, its contact line
-/// at most 1.5 out, not the largest rolled onto the top edge (1.62, its contact line 1.5 out). It
-/// adds 20 carried_on_section(r, 1).
+/// edge (sqrt(2r - 1) = 1.73 out). Reduced rolling past, it is the largest round carried on, its
+/// contact line at most 1.5 out, adding 20 carried_on_section(r, 1). Keeping its edge, it is the
+/// largest round rolled onto the top edge, 1.625, its contact line 1.5 out, adding 20
+/// edge_contact_section(r, 1).
 #[test]
-fn fit_reduce_past_a_low_wall_finds_the_largest_round_carried_on() {
-    let mut s = rib_on_plate(1.0);
-    run(&mut s, "solid.box", json!({"length": 2, "width": 20, "height": 3, "corner": [2.5, -10, 0], "operation": "join", "targets": ["Main"]}));
-    let before = volume(&mut s);
-    let made = run(&mut s, "solid.fillet", json!({"edges": [[1, 0, 0]], "radius": 2, "fit": "reduce", "tangent_chain": false}));
-    let r = made["radius_applied"].as_f64().unwrap_or_default();
-    assert!((1.48..=1.5).contains(&r), "{made}");
-    let got = volume(&mut s) - before;
-    let want = 20.0 * carried_on_section(r, 1.0);
-    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
-    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
+fn fit_reduce_past_a_low_wall_finds_the_largest_round_that_fits() {
+    for overflow in ["roll_past", "keep_edges"] {
+        let mut s = rib_on_plate(1.0);
+        run(&mut s, "solid.box", json!({"length": 2, "width": 20, "height": 3, "corner": [2.5, -10, 0], "operation": "join", "targets": ["Main"]}));
+        let before = volume(&mut s);
+        let made =
+            run(&mut s, "solid.fillet", json!({"edges": [[1, 0, 0]], "radius": 2, "fit": "reduce", "tangent_chain": false, "overflow": overflow}));
+        let r = made["radius_applied"].as_f64().unwrap_or_default();
+        let (largest, section) = if overflow == "roll_past" { (1.5, carried_on_section(r, 1.0)) } else { (1.625, edge_contact_section(r, 1.0)) };
+        assert!((largest - 0.02..=largest + 1e-9).contains(&r), "{overflow}: {made}");
+        let got = volume(&mut s) - before;
+        let want = 20.0 * section;
+        assert!((got - want).abs() < 1e-6, "{overflow}: {got} vs {want}");
+        assert!(s.model.state().body("Main").unwrap().body.validity().is_empty(), "{overflow}");
+    }
 }
 
 /// `fit: reduce` of a low wall's edge and of the foot of a slot 1.5 wide in the plate's underside,
 /// which share no face: a round of 2 is too large for the slot's floor only, so the slot's is
-/// reduced and the wall's keeps its 2, carried on as it is alone.
+/// reduced and the wall's keeps its 2, carried on rolling past as it is alone, and the
+/// edge-contact round keeping its edge.
 #[test]
-fn fit_reduce_for_a_tight_edge_elsewhere_still_carries_a_low_wall_on() {
-    let mut s = low_wall([40.0, 24.0], [0.0, 0.0], [15.0, 24.0]);
-    run(&mut s, "solid.box", json!({"length": 1.5, "width": 24, "height": 3, "corner": [30, 0, 0], "operation": "cut", "targets": ["Main"]}));
-    let before = volume(&mut s);
-    let made = run(&mut s, "solid.fillet", json!({"edges": [[15, 12, 5], [30, 12, 3]], "radius": 2, "fit": "reduce", "tangent_chain": false}));
-    let r = made["radius_applied"].as_f64().unwrap_or_default();
-    assert!((1.48..=1.5).contains(&r), "{made}");
-    let got = volume(&mut s) - before;
-    let want = 24.0 * (carried_on_section(2.0, 1.0) + (1.0 - PI / 4.0) * r * r);
-    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
-    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
+fn fit_reduce_for_a_tight_edge_elsewhere_keeps_a_low_walls_round() {
+    for overflow in ["roll_past", "keep_edges"] {
+        let mut s = low_wall([40.0, 24.0], [0.0, 0.0], [15.0, 24.0]);
+        run(&mut s, "solid.box", json!({"length": 1.5, "width": 24, "height": 3, "corner": [30, 0, 0], "operation": "cut", "targets": ["Main"]}));
+        let before = volume(&mut s);
+        let fillet = json!({"edges": [[15, 12, 5], [30, 12, 3]], "radius": 2, "fit": "reduce", "tangent_chain": false, "overflow": overflow});
+        let made = run(&mut s, "solid.fillet", fillet);
+        let r = made["radius_applied"].as_f64().unwrap_or_default();
+        assert!((1.48..=1.5).contains(&r), "{overflow}: {made}");
+        let wall = if overflow == "roll_past" { carried_on_section(2.0, 1.0) } else { edge_contact_section(2.0, 1.0) };
+        let got = volume(&mut s) - before;
+        let want = 24.0 * (wall + (1.0 - PI / 4.0) * r * r);
+        assert!((got - want).abs() < 1e-6, "{overflow}: {got} vs {want}");
+        assert!(s.model.state().body("Main").unwrap().body.validity().is_empty(), "{overflow}");
+    }
 }
 
 /// A wall as high as the radius, or higher, is rounded tangent to both faces, which adds

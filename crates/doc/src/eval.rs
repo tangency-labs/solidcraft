@@ -31116,19 +31116,21 @@ fn eval_feature(
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
-    // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.
+    // reduced or tapered to fit rolls past, as before, carrying a low wall on only as `roll_past`
+    // asks); every other feature's blends roll past and keep a low wall's top edge.
     let _overflow = match &f.kind {
         FeatureKind::Fillet { overflow, fit, style, .. } => Some(kernel::fillet_overflow_scope(if fit.is_exact() && style.is_constant() {
             overflow.kernel()
         } else {
-            kernel::FilletOverflow::RollPast
+            overflow.rolling_past().kernel()
         })),
         _ => None,
     };
     // The bodies there were before a cut, to tell which of them it split (#29302).
     let names_before: Option<Vec<String>> = takes_material(doc, f, 0).then(|| st.bodies.iter().map(|b| b.name.clone()).collect());
     // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
-    // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
+    // past, saying so: keeping the edge never refuses a fillet that built before (#30466), and a
+    // low wall keeps its top edge, as it does keeping the edges.
     let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant());
     // The snapshot is shallow: every body's geometry, mesh and caches are shared (`Arc`), so it
     // costs a reference count and a name per body, not a copy of the geometry (#30466: 50
@@ -31141,7 +31143,7 @@ fn eval_feature(
     };
     // (a cancelled evaluation stops the retry at the kernel's next check, as it stopped the first)
     if let (Err(_), Some((st0, warning0))) = (&result, before_keeping) {
-        let _rolling = kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast);
+        let _rolling = kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPastKeepWallEdges);
         let (mut rolled_st, mut rolled_warning) = (st0, warning0);
         JOINED_TARGETS.with(|n| n.borrow_mut().clear());
         let rolled = eval_feature_kind(

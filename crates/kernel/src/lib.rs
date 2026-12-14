@@ -219,7 +219,8 @@ pub struct FilletOverflowScope;
 
 /// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a
 /// lone constant round bigger than a face beside its edge does at that face's far edge (#30466).
-/// With none held a fillet rolls past it ([`FilletOverflow::RollPast`]), as before the choice.
+/// With none held a fillet rolls past it and keeps a low wall's top edge
+/// ([`FilletOverflow::RollPastKeepWallEdges`]), as before the choice.
 #[must_use = "the overflow holds only while the scope is kept"]
 pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
     #[cfg(feature = "solidcore")]

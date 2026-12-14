@@ -502,7 +502,7 @@ fn blend_call(
         judge: Some(solidcore_ops::body::FinishJudge(judged_as_kept)),
         edge_overflow: match crate::overflow() {
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
-            crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
+            crate::Overflow::RollPast | crate::Overflow::RollPastKeepWallEdges => solidcore_ops::EdgeOverflow::RollPast,
         },
         ..solidcore_ops::BlendOptions::default()
     };

@@ -419,8 +419,9 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
 }
 
 /// [`fillet_removing`] with the picks whose rounds end on the top edge of a wall lower than their
-/// contact line, tangent to the other face only, where the fillet rolls past
-/// ([`crate::fillet_overflow_scope`]) but carrying the wall on does not build (solidcore's
+/// contact line, tangent to the other face only, where the fillet carries low walls on
+/// ([`crate::FilletOverflow::RollPast`] held by [`crate::fillet_overflow_scope`]) but carrying the
+/// wall on does not build (solidcore's
 /// [`solidcraft_kernel_solidcore::fillet_removing_rolled`]); a registered or a foreign kernel
 /// names none.
 ///

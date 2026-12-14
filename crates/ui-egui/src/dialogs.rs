@@ -13473,6 +13473,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 let word = match overflow {
                     FilletOverflow::KeepEdges => "keep_edges",
                     FilletOverflow::RollPast => "roll_past",
+                    FilletOverflow::RollPastKeepWallEdges => "roll_past_keep_wall_edges",
                 };
                 d.extra.insert("overflow".into(), json!(word));
             }

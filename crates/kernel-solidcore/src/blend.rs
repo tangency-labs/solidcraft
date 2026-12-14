@@ -225,12 +225,14 @@ pub use solidcraft_kernel_api::FilletOverflow;
 pub use solidcraft_kernel_api::FilletTurn;
 
 /// Every fillet this thread makes takes `overflow` until the returned scope is dropped (with
-/// none held, [`FilletOverflow::RollPast`], as fillets were built before the choice, #30466):
-/// what a lone round bigger than a face beside its edge does at that face's far edge.
+/// none held, [`FilletOverflow::RollPastKeepWallEdges`], as fillets were built before the choice,
+/// #30466, #27370): what a lone round bigger than a face beside its edge does at that face's far
+/// edge.
 pub fn fillet_overflow_scope(overflow: FilletOverflow) -> solidcraft_smlib::OverflowScope {
     solidcraft_smlib::overflow_scope(match overflow {
         FilletOverflow::KeepEdges => solidcraft_smlib::Overflow::KeepEdges,
         FilletOverflow::RollPast => solidcraft_smlib::Overflow::RollPast,
+        FilletOverflow::RollPastKeepWallEdges => solidcraft_smlib::Overflow::RollPastKeepWallEdges,
     })
 }
 
@@ -747,8 +749,9 @@ fn short_walls(body: &Body, picks: &[Vec3], radius: f64) -> Vec<ShortWall> {
 }
 
 /// Whether this thread's fillets carry a wall lower than a round's contact line on, the round
-/// rolling past the wall's top edge (`roll_past`, also with no overflow held), or end the round on
-/// that edge (`keep_edges`, which SMLib's round does): [`fillet_overflow_scope`].
+/// rolling past the wall's top edge (`roll_past`), or end the round on that edge, which SMLib's
+/// round does (`keep_edges`, `roll_past_keep_wall_edges`, and with no overflow held):
+/// [`fillet_overflow_scope`].
 fn carries_low_walls() -> bool {
     solidcraft_smlib::overflow() == solidcraft_smlib::Overflow::RollPast
 }
@@ -760,9 +763,10 @@ fn walls_to_carry_on(body: &Body, picks: &[Vec3], radius: f64) -> Vec<ShortWall>
 }
 
 /// The indices of `picks` whose edges lie beside a wall lower than the contact line of a round of
-/// radius `radius` ([`short_walls`]): a round of that radius does not fit the wall there.
+/// radius `radius`, where this thread's fillets roll past such walls ([`walls_to_carry_on`]): a
+/// round of that radius does not fit the wall there.
 pub(crate) fn short_wall_picks(body: &Body, picks: &[Vec3], radius: f64) -> Vec<usize> {
-    short_walls(body, picks, radius).into_iter().map(|w| w.pick).collect()
+    walls_to_carry_on(body, picks, radius).into_iter().map(|w| w.pick).collect()
 }
 
 /// `body`'s edges at `picks` rounded in turn, where some are beside walls the rounds can be
@@ -3114,8 +3118,9 @@ mod tests {
     /// contacts 10.01 and 10.02 from the edge that is under 5e-5 thick at x 30, thinner than the
     /// boolean that cuts it there takes, and the round is built without cutting it on its own
     /// (with no history). The round 12 from the edge, which SMLib rolls onto the top's sharp end,
-    /// is carried on alike where the fillet rolls past, without SMLib's round of the body as it
-    /// is; keeping the edge (`keep_edges`), it is SMLib's round. Each blend is in one shell and
+    /// is carried on alike where the fillet rolls past (`roll_past`), without SMLib's round of the
+    /// body as it is; keeping the edge (`keep_edges`, `roll_past_keep_wall_edges`, or with no
+    /// overflow held), it is SMLib's round. Each blend is in one shell and
     /// none stands past x 30; the chamfers and the round 12 from the edge are one face each.
     fn wall_blends_run_on_past_the_tops_end(wedge: f64) {
         let body = walled_plate(wedge);
@@ -3160,12 +3165,15 @@ mod tests {
                 other => panic!("{wedge}°, r {r}: SMLib gave {:?}", other.as_ref().map(|_| ())),
             }
             if let (true, Ok(plain)) = (onto_edge, &plain) {
-                let _keep = fillet_overflow_scope(FilletOverflow::KeepEdges);
-                let (kept, gone) = fillet_removing(&body, &[WALL_EDGE], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{wedge}°, r {r}: {e}"));
-                assert!(gone.is_empty());
-                assert_eq!(crate::encode_native_body(&kept).unwrap(), crate::encode_native_body(plain).unwrap(), "{wedge}°, r {r} keeping the edge");
+                for overflow in [None, Some(FilletOverflow::KeepEdges), Some(FilletOverflow::RollPastKeepWallEdges)] {
+                    let _held = overflow.map(fillet_overflow_scope);
+                    let (kept, gone) = fillet_removing(&body, &[WALL_EDGE], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{wedge}°, r {r}: {e}"));
+                    assert!(gone.is_empty());
+                    assert_eq!(crate::encode_native_body(&kept).unwrap(), crate::encode_native_body(plain).unwrap(), "{wedge}°, r {r}, {overflow:?}");
+                }
             }
             // where SMLib rolls the round onto the top's end, rolling past carries the top on
+            let _rolling = fillet_overflow_scope(FilletOverflow::RollPast);
             let (out, gone) = fillet_removing(&body, &[WALL_EDGE], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{wedge}°, r {r}: {e}"));
             assert!(gone.is_empty());
             let section = c * r - r * r * (std::f64::consts::FRAC_PI_2 - half);

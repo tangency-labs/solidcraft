@@ -941,9 +941,11 @@ A pocket's floor loop rounded past its walls is still refused (`blend.rs`
 
 Edge contact keeps the wall's top edge, as a convex round keeps the far edge of a face it is bigger
 than (below), so SolidCraft's Fillet `overflow` decides it: `keep_edges`, a new fillet's default,
-builds the edge contact; `roll_past`, also a fillet saved before the choice, rolls past the top
-edge. Rolling past, SolidCraft's fillet predicts the edge contact before any round is built and
-carries the wall on instead (#27370). `carried_face.rs` `short_wall` decides from the exact faces.
+builds the edge contact; `roll_past` rolls past the top edge. `roll_past_keep_wall_edges` rolls
+past a convex round's far edge but builds the edge contact here: a fillet saved before #27370 that
+rolled past reads as it, so it rebuilds as saved, and blends made with no overflow held (other
+features' rounds) take it. Rolling past, SolidCraft's fillet predicts the edge contact before any
+round is built and carries the wall on instead (#27370). `carried_face.rs` `short_wall` decides from the exact faces.
 The edge is straight and concave, between two planes. One of them, the wall, has four edges, and its
 far edge is convex, parallel to the edge and nearer to it than the contact line, `r tan(a/2)` away.
 The wall can be carried on where the face past its far edge, the top, is flat, at any angle to the
@@ -972,8 +974,10 @@ wall's top edge:
 - a step of the build fails.
 
 The edges round a low pocket's floor share vertices, so picked together they are refused as above.
-Fits `reduce` and `taper` roll past, whatever the fillet's `overflow`. Fit `reduce` keeps the round
-the exact fit builds rolling past, with its warning where it ends on the edge. Where that refuses
+Fits `reduce` and `taper` roll past a convex round's far edge, whatever the fillet's `overflow`,
+and carry a low wall on or taper to it only with `roll_past`; otherwise they keep the edge
+contact. Fit `reduce` keeps the round the exact fit builds rolling past, with its warning where it
+ends on the edge. Where that refuses
 the radius, it tries smaller ones until the round is carried on or stays below the wall's top. Fit
 `taper` tapers the edge to the room the wall leaves. Where the smaller radii or the taper don't
 build, edge contact stays without the warning. Tests: `blend.rs`
