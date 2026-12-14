@@ -284,9 +284,10 @@ pub struct WeldPanelState {
     /// Corners clicked in the view to turn on their own, against the Corners choice (pg2 W2),
     /// saved with the weld.
     pub corners_at: Vec<solidcraft_engine::doc::weld::CornerAt>,
-    /// The path's corners as the preview's builder tells them: each one's point, mitred (else
-    /// wrapped), and whether it can turn the other way. Drawn in the view to be clicked.
-    pub preview_corners: Vec<([f64; 3], bool, bool)>,
+    /// The path's corners as the preview's builder tells them: each one's point, how it turns
+    /// (mitred, rounded or wrapped), and whether it can turn another way. Drawn in the view to be
+    /// clicked.
+    pub preview_corners: Vec<([f64; 3], &'static str, bool)>,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,

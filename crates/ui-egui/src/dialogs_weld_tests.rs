@@ -623,12 +623,12 @@ fn weld_corners_clicked_in_the_preview_are_saved_by_point_and_wrap_all_forgets_t
     let preview = |corners| solidcraft_engine::weld_beads::WeldPreview { corners, ..Default::default() };
     let mut dialog = WeldDialog::default();
     dialog.panel.pick_type(WeldType::Fillet);
-    show_preview(&mut dialog, Ok(preview(vec![(a, false, true), (b, false, false)])));
-    assert_eq!(dialog.panel.preview_corners, vec![(a, false, true), (b, false, false)]);
+    show_preview(&mut dialog, Ok(preview(vec![(a, "wrapped", true), (b, "wrapped", false)])));
+    assert_eq!(dialog.panel.preview_corners, vec![(a, "wrapped", true), (b, "wrapped", false)]);
     dialog.panel.turn_corner(a, "wrapped");
     assert_eq!(params(&dialog).unwrap()["corners_at"], json!([{"at":[0.0,0.0,0.0],"corners":"mitred"}]));
     // built again it reads mitred: a click turns it back to wrapped, the Corners choice
-    show_preview(&mut dialog, Ok(preview(vec![(a, true, true), (b, false, false)])));
+    show_preview(&mut dialog, Ok(preview(vec![(a, "mitred", true), (b, "wrapped", false)])));
     dialog.panel.turn_corner(a, "mitred");
     assert!(params(&dialog).unwrap().get("corners_at").is_none());
     // with Corners set to mitred, a corner clicked to wrapped is kept

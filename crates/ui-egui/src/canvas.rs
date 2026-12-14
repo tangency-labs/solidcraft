@@ -2662,8 +2662,7 @@ fn weld_corners_view(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d:
     let hover = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.ctx().dragged_id().is_none());
     let mut told = None;
     for (k, at) in weld_corner_points(p, proj) {
-        let Some(&(point, mitred, swaps)) = p.preview_corners.get(k) else { continue };
-        let now = if mitred { "mitred" } else { "wrapped" };
+        let Some(&(point, now, swaps)) = p.preview_corners.get(k) else { continue };
         let over = hover.is_some_and(|h| corner_box(at).contains(h));
         if !swaps {
             if over {

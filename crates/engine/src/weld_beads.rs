@@ -204,9 +204,9 @@ pub struct WeldPreview {
     /// The lengths of an intermittent row in space, one entry per side built, with the run they
     /// are laid along from the end they are measured from (6d, picked and dragged in the view).
     pub sections: Vec<([[f64; 3]; 2], Vec<solidcraft_doc::weld_fillet::PlacedSection>)>,
-    /// The path's corners the Weld panel draws to be clicked (pg2 W2): each one's point, mitred
-    /// (else wrapped), and whether it can turn the other way.
-    pub corners: Vec<([f64; 3], bool, bool)>,
+    /// The path's corners the Weld panel draws to be clicked (pg2 W2): each one's point, how it
+    /// turns (one of [`solidcraft_doc::weld::CORNERS`]), and whether it can turn another way.
+    pub corners: Vec<([f64; 3], &'static str, bool)>,
 }
 
 /// [`build_weld_preview_noted`], saving in `settings` the start its From/To or intermittent
@@ -238,7 +238,7 @@ pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState
                 .notices
                 .iter()
                 .filter_map(|n| match *n {
-                    WeldNotice::Corner { at, mitred, swaps } => Some((at, mitred, swaps)),
+                    WeldNotice::Corner { at, corners, swaps } => Some((at, corners, swaps)),
                     _ => None,
                 })
                 .collect(),

@@ -1201,7 +1201,7 @@ fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
     let corners: Vec<_> = told
         .iter()
         .filter_map(|n| match n {
-            WeldNotice::Corner { at, mitred, swaps } => Some((*at, *mitred, *swaps)),
+            WeldNotice::Corner { at, corners, swaps } => Some((*at, *corners == "mitred", *swaps)),
             _ => None,
         })
         .collect();

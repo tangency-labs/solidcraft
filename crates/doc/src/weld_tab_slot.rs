@@ -27,7 +27,7 @@ use solidcraft_kernel::{
     Body, BoolOp, KernelError, affine, boolean, extrude_planar_regions, planar_faces_on, planar_regions_boolean, profiles, regions_overlap,
 };
 
-use crate::weld_edge::{EdgeCorner, EdgeEnd, EdgeFace, EdgeRefusal, EdgeWeld, edge_weld_cornered, proposed_height};
+use crate::weld_edge::{Edge, EdgeCorners, EdgeEnd, EdgeFace, EdgeRefusal, EdgeWeld, edge_weld_cornered, proposed_height};
 use crate::weld_seam::SeamPiece;
 
 /// Why a weld round a tab in a slot is refused.
@@ -184,7 +184,13 @@ fn beside_slot(plate: &Body, top: usize, tab: &Body, tab_top: usize, q: [f64; 3]
 ///
 /// # Errors
 /// Those of [`slot_groove`] and [`slot_cap`]; the kernel's failure joining them.
-pub fn slot_groove_capped(slot: &TabInSlot, plate: &Body, depth: Option<f64>, face: Option<EdgeFace>, corner: EdgeCorner) -> Result<Body> {
+pub fn slot_groove_capped(
+    slot: &TabInSlot,
+    plate: &Body,
+    depth: Option<f64>,
+    face: Option<EdgeFace>,
+    corner: impl Into<EdgeCorners>,
+) -> Result<Body> {
     let cap = slot_cap(slot, plate, None, face, corner)?;
     let Some(fill) = slot_groove(slot, depth)? else {
         return Ok(cap);
@@ -227,7 +233,16 @@ pub fn slot_groove(slot: &TabInSlot, depth: Option<f64>) -> Result<Option<Body>>
 /// [`SlotRefusal::Invalid`] for a tab with a curved side, a side with no plate beside it or a width
 /// that is not a size;
 /// [`SlotRefusal::CapTooNarrow`] for a cap no wider than the gap; the edge weld's refusals.
-pub fn slot_cap(slot: &TabInSlot, plate: &Body, width: Option<f64>, face: Option<EdgeFace>, corner: EdgeCorner) -> Result<Body> {
+pub fn slot_cap(slot: &TabInSlot, plate: &Body, width: Option<f64>, face: Option<EdgeFace>, corner: impl Into<EdgeCorners>) -> Result<Body> {
+    slot_cap_told(slot, plate, width, face, corner).map(|cap| cap.body)
+}
+
+/// [`slot_cap`] with what the edge weld tells of it: each corner of the tab as it turns there
+/// (pg2 W2, for the Weld panel to draw).
+///
+/// # Errors
+/// Those of [`slot_cap`].
+pub fn slot_cap_told(slot: &TabInSlot, plate: &Body, width: Option<f64>, face: Option<EdgeFace>, corner: impl Into<EdgeCorners>) -> Result<Edge> {
     let zone = zone()?;
     let mut corners: Vec<Vec2> = Vec::new();
     for seg in &slot.tab.outer.segs {
@@ -304,7 +319,7 @@ pub fn slot_cap(slot: &TabInSlot, plate: &Body, width: Option<f64>, face: Option
     let mut across: Vec<[f64; 2]> = gaps.iter().map(|&g| across_of(g)).collect();
     across.push(across_of(gaps[0]));
     let face = face.unwrap_or(EdgeFace::Convex { height: proposed_height(width) });
-    Ok(edge_weld_cornered(&EdgeWeld { start, path, normal: slot.normal, across, face }, [EdgeEnd::Square; 2], corner)?.body)
+    Ok(edge_weld_cornered(&EdgeWeld { start, path, normal: slot.normal, across, face }, [EdgeEnd::Square; 2], corner)?)
 }
 
 #[cfg(test)]

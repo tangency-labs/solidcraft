@@ -38,7 +38,7 @@ use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, BoolOp, Contour, FaceSurface, FillOptions, KernelError, extrude_planar_regions, face_surface, fill_channel, revolve};
 
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
-use crate::weld_edge::{EdgeAsked, EdgeCorner, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
+use crate::weld_edge::{EdgeAsked, EdgeCorner, EdgeCorners, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
 use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, OutsideCorner, OutsideCorners, Row, RowSection, fillet_weld};
 
 /// A fillet's corner as saved (`corners`): mitred, else wrapped (rounded is wrapped on a fillet,
@@ -64,7 +64,7 @@ use crate::weld_spot::{
 use crate::weld_stake::{StakeNotice, StakeRefusal, StakeTolerances, StakeWeld, stake_site, stake_weld};
 use crate::weld_stud::{StudNotice, StudProcess, StudRefusal, stud_site_at_point, stud_site_from_edge, stud_site_from_side};
 use crate::weld_surfacing::{LayerEdges, Rows, SurfacingNotice, SurfacingRefusal, SurfacingStyle, surfacing};
-use crate::weld_tab_slot::{SlotRefusal, TabInSlot, slot_cap, slot_groove, slot_groove_capped, tab_in_slot, tab_in_slot_by_edge};
+use crate::weld_tab_slot::{SlotRefusal, TabInSlot, slot_cap, slot_cap_told, slot_groove, slot_groove_capped, tab_in_slot, tab_in_slot_by_edge};
 use crate::weld_tack::{TackJoint, TackNotice, TackPlacement, TackRefusal, tack_weld};
 use crate::weld_tolerance::{Deviation, Family, Joint, Level, Sizes};
 
@@ -149,12 +149,12 @@ pub enum WeldNotice {
     PathRun {
         ends: [[f64; 3]; 2],
     },
-    /// A corner of the weld's path at `at`, mitred or else wrapped (rounded, on an edge weld,
-    /// as `rounded`), and whether it can turn another way (`swaps`): the Weld panel draws it
-    /// to be clicked (pg2 W2), so it has no text of its own.
+    /// A corner of the weld's path at `at`, turned as `corners` (one of [`crate::weld::CORNERS`]),
+    /// and whether it can turn another way (`swaps`): the Weld panel draws it to be clicked (pg2
+    /// W2), so it has no text of its own.
     Corner {
         at: [f64; 3],
-        mitred: bool,
+        corners: &'static str,
         swaps: bool,
     },
     /// The lengths of an intermittent row in space, with the run they are laid along from the end
@@ -364,10 +364,11 @@ pub fn corner_ghosts(settings: &WeldSettings, parts: &[(&str, &Body)], turned: &
     other.corners_at.extend(turned.iter().map(|(at, corners)| crate::weld::CornerAt { at: *at, corners: (*corners).to_owned() }));
     let Ok(built) = build_weld(&other, parts) else { return Vec::new() };
     let size = |k: &str| settings.size.get(k).copied().unwrap_or(0.0);
-    // (an edge weld: its width, else the plate edges' melt)
+    // (an edge weld: its width, else the melt each side of the joint, whose mitre's point lies
+    // √2 times the melt out)
     let leg = ["z", "z1", "z2", "w"].map(size).into_iter().fold(size("a") * std::f64::consts::SQRT_2, f64::max);
     // a hair over the leg, so no face of the cube lies on the bead's
-    let reach = 1.05 * (leg.max(crate::weld_edge::EDGE_MELT) + size("h"));
+    let reach = 1.05 * (leg.max(2.0 * crate::weld_edge::EDGE_MELT) + size("h"));
     let mut ghosts = Vec::new();
     for (at, _) in turned {
         let low = Vec3::new(at[0] - reach, at[1] - reach, at[2] - reach);
@@ -1751,7 +1752,8 @@ fn fillet_side(
                 .collect();
             notices.extend(lowered);
             notices.extend(f.length.map(|length| WeldNotice::PathLength { length }));
-            notices.extend(f.corners.iter().map(|c| WeldNotice::Corner { at: c.at, mitred: c.mitred, swaps: c.mitre_builds }));
+            let corners = |mitred: bool| if mitred { "mitred" } else { "wrapped" };
+            notices.extend(f.corners.iter().map(|c| WeldNotice::Corner { at: c.at, corners: corners(c.mitred), swaps: c.mitre_builds }));
             if s.extent.is_some() {
                 notices.extend(f.run.map(|ends| WeldNotice::PathRun { ends }));
             }
@@ -4253,14 +4255,41 @@ fn surfacing_layers(s: &WeldSettings) -> usize {
 }
 
 /// How an edge weld's cap turns its path's corners: as `corners` asks, else (older designs)
-/// following the material (a mitre at a square corner) unless `wrap_corners` wraps them round.
-fn corner_of(s: &WeldSettings) -> EdgeCorner {
-    match s.corners.as_str() {
-        "mitred" => EdgeCorner::Material,
-        "rounded" => EdgeCorner::Round,
-        "wrapped" => EdgeCorner::Wrap,
-        _ if s.wrap_corners => EdgeCorner::Wrap,
-        _ => EdgeCorner::Material,
+/// following the material (a mitre at a square corner) unless `wrap_corners` wraps them round;
+/// the corners clicked one by one as they were turned (`corners_at`, pg2 W2).
+fn corner_of(s: &WeldSettings) -> EdgeCorners {
+    let all = match edge_corner(&s.corners) {
+        Some(corner) => corner,
+        None if s.wrap_corners => EdgeCorner::Wrap,
+        None => EdgeCorner::Material,
+    };
+    EdgeCorners { all, at: s.corners_at.iter().filter_map(|c| Some((c.at, edge_corner(&c.corners)?))).collect() }
+}
+
+/// An edge weld's corner by its saved name (one of [`crate::weld::CORNERS`]).
+fn edge_corner(saved: &str) -> Option<EdgeCorner> {
+    match saved {
+        "mitred" => Some(EdgeCorner::Material),
+        "rounded" => Some(EdgeCorner::Round),
+        "wrapped" => Some(EdgeCorner::Wrap),
+        _ => None,
+    }
+}
+
+/// An edge weld's notice as the weld `s` tells it: a corner as one the Weld panel draws to be
+/// clicked, with how it turns (each of the three shapes builds at it, pg2 W2), the rest as the
+/// edge weld's.
+fn edge_told(s: &WeldSettings, notice: EdgeNotice) -> WeldNotice {
+    match notice {
+        EdgeNotice::Corner { at } => {
+            let corners = match corner_of(s).of(at) {
+                EdgeCorner::Material => "mitred",
+                EdgeCorner::Round => "rounded",
+                EdgeCorner::Wrap => "wrapped",
+            };
+            WeldNotice::Corner { at, corners, swaps: true }
+        }
+        notice => WeldNotice::Edge(notice),
     }
 }
 
@@ -4302,10 +4331,10 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Buil
     // round a slot yet)
     let tops: Vec<Picked> = picked(s, "line", parts)?.into_iter().chain(picked(s, "area", parts)?).collect();
     if let Some((slot, plate)) = slot_of(parts, &tops) {
-        let body = slot_cap(&slot, parts[plate].1, s.size.get("w").copied(), face, corner_of(s))?;
-        let mut notices = Vec::new();
+        let cap = slot_cap_told(&slot, parts[plate].1, s.size.get("w").copied(), face, corner_of(s))?;
+        let mut notices: Vec<WeldNotice> = cap.notices.into_iter().map(|n| edge_told(s, n)).collect();
         row_not_shown(s, &mut notices);
-        return Ok((BuiltWeld { bodies: vec![body], notices }, None));
+        return Ok((BuiltWeld { bodies: vec![cap.body], notices }, None));
     }
     let (pair, mut joints, order) = joints_between(s, parts, Some(JointKind::Flush), what)?;
     // From/To and intermittent lengths on one joint: the joint cut to each (shortcut: one joint
@@ -4362,14 +4391,14 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Buil
     let mut built = BuiltWeld { bodies: Vec::new(), notices: told };
     for (e, closed) in crate::weld_edge::edge_welds_joined(runs, corner_of(s))? {
         built.bodies.push(e.body);
-        built.notices.extend(e.notices.into_iter().map(WeldNotice::Edge));
+        built.notices.extend(e.notices.into_iter().map(|n| edge_told(s, n)));
         if closed {
             built.notices.push(WeldNotice::AllAround);
         }
     }
     for e in behind {
         built.bodies.push(e.body);
-        built.notices.extend(e.notices.into_iter().map(WeldNotice::Edge));
+        built.notices.extend(e.notices.into_iter().map(|n| edge_told(s, n)));
     }
     Ok((built, start))
 }

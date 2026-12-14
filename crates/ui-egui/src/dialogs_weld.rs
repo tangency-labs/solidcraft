@@ -392,8 +392,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             // the corners that turn either way get a ghost of the shape a click gives (pg2 W2):
             // built once more after the beads are shown, so the preview never waits for it
             let turned: Vec<([f64; 3], &'static str)> = built.beads.as_ref().map_or(Vec::new(), |preview| {
-                let now = |mitred: bool| if mitred { "mitred" } else { "wrapped" };
-                preview.corners.iter().filter(|c| c.2).map(|&(at, mitred, _)| (at, state.panel.corner_next(now(mitred)))).collect()
+                preview.corners.iter().filter(|c| c.2).map(|&(at, now, _)| (at, state.panel.corner_next(now))).collect()
             });
             state.jobs.ghosts = (!turned.is_empty()).then(|| {
                 let (settings, world) = (built.from.0.clone(), built.from.1.clone());
