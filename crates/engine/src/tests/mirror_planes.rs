@@ -214,3 +214,73 @@ fn a_feature_patterned_after_a_move_is_patterned_from_where_the_feature_is_now()
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
     assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [0.0, 20.0]]);
 }
+
+/// #32379 review: a Fillet between the Move and the Mirror rebuilds the body without the Move's
+/// frame, which the first fix read the motion from, so the copy fell back to x = -20. The Move's
+/// own record carries it: the copy is at x = +30 with the Fillet as without it.
+#[test]
+fn a_feature_mirrored_after_a_move_and_a_fillet_is_mirrored_where_the_feature_is_now() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-50, 0, 0]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 40, 10]], "radius": 2}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [30.0, 20.0]]);
+}
+
+/// #32379 review: a Mirror of a Mirror carries each copy at its own level. The hole is drawn at
+/// (20, 10) on a centred plate, mirrored over YZ to (-20, 10), and the plate is then moved by
+/// +10, so the holes are at 30 and -10. Mirroring the first Mirror over YZ copies its hole where
+/// it is now, -10, to +10. Carrying the copy only at its leaf put it at +30, on the moved
+/// original.
+#[test]
+fn a_mirror_of_a_mirror_after_a_move_is_mirrored_where_the_inner_copy_is_now() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-50, -20, 0], "length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 10, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [10, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Mirror1"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut s), vec![[-10.0, 10.0], [10.0, 10.0], [30.0, 10.0]]);
+}
+
+/// #32379 review: a moved copy replays the bodies as they are now, so a later Move has carried it
+/// already. A 10 mm cube centred at x = 20 is copied 30 mm along Y, both cubes are then moved
+/// +10 along X, and the copy step is mirrored over YZ: its copy is the image of the moved copy,
+/// x from -35 to -25. Carrying it by the Move again put it at -45.
+#[test]
+fn a_mirror_of_a_moved_copy_is_not_carried_by_a_later_move_twice() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [15, -5, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [0, 30, 0], "copy": true}));
+    let copy = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["Body1", copy], "translate": [10, 0, 0]}));
+    let before = s.model.state().bodies.len();
+    run(&mut s, "solid.mirror", json!({"features": ["Move1"], "plane": "YZ"}));
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), before + 1);
+    let mirrored = st.bodies.last().map(|b| b.name.clone()).unwrap();
+    assert!((min_x(&s, &mirrored) + 35.0).abs() < 1e-6, "{}", min_x(&s, &mirrored));
+}
+
+/// #32379 review: the Pattern's selection markers take the copies where replay puts them. The
+/// hole at x = -30 after the Move, patterned twice 30 mm along X: the copy's marker is at x = 0,
+/// where the copy is cut, not at x = 50, where the drawn spot was patterned to.
+#[test]
+fn a_patterns_markers_after_a_move_are_where_the_copies_are() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-50, 0, 0]}));
+    let hole = s.doc.features.iter().find(|f| f.name == "Hole1").map(|f| f.id).unwrap();
+    let pattern: solidcraft_doc::PatternKind =
+        serde_json::from_value(serde_json::json!({"type": "rectangular", "dir1": [1, 0, 0], "count1": "2", "spacing1": "30"})).unwrap();
+    let st = s.model.state();
+    let info = solidcraft_doc::pattern_marker_info(&s.doc, &st, 0, &pattern, &[solidcraft_doc::FeatureId(hole)], &[], &[]).unwrap();
+    let mut xs: Vec<f64> = info.markers.iter().map(|m| (m.positions[0].x * 1e6).round() / 1e6).collect();
+    xs.sort_by(f64::total_cmp);
+    xs.dedup();
+    // the markers are the copies'; the source hole has none
+    assert_eq!(xs, vec![0.0]);
+}

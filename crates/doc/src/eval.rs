@@ -1792,6 +1792,15 @@ impl OriginFrames {
     }
 }
 
+/// What an in-place Move did (#32379): the bodies it moved and the motion it gave them, so a
+/// Mirror or Pattern of a feature made before it carries that feature's copies the same way
+/// ([`moves_since`]), whatever rebuilt those bodies since.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MoveRecord {
+    pub(crate) bodies: Vec<String>,
+    pub(crate) motion: Mat,
+}
+
 /// Model after some prefix of the timeline.
 #[derive(Clone, Debug, Default)]
 pub struct ModelState {
@@ -1874,6 +1883,8 @@ pub struct ModelState {
     /// ([`crate::Feature::pattern_pins`]); for an Endplate Connector, the body-name slots it left
     /// empty ([`crate::Feature::body_name_slots_left_out`]).
     pub(crate) pattern_left_out: BTreeMap<u64, Vec<usize>>,
+    /// The in-place Moves so far, by feature id ([`MoveRecord`]).
+    pub(crate) moved: BTreeMap<u64, MoveRecord>,
     /// The original slots of the bodies a pattern made when individual copies were omitted.
     pattern_body_layouts: BTreeMap<u64, PatternBodyLayout>,
     /// How each Frame Member feature finished its members' ends (by feature id, #4003): each body it made with its
@@ -2061,6 +2072,7 @@ impl ModelState {
             split_off,
             grown_pick,
             pattern_left_out,
+            moved,
             pattern_body_layouts,
             member_ends,
             legacy_picks,
@@ -2098,6 +2110,7 @@ impl ModelState {
             split_off: split_off.clone(),
             grown_pick: grown_pick.clone(),
             pattern_left_out: pattern_left_out.clone(),
+            moved: moved.clone(),
             pattern_body_layouts: pattern_body_layouts.clone(),
             member_ends: member_ends.clone(),
             legacy_picks: legacy_picks.clone(),
@@ -4155,6 +4168,16 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved thin extrudes predating a chain's side summed about its first point, which a
         // straight chain far from the sketch origin got the other way, rebuild once.
         "thin-chain-side-local".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Move { copy: false, .. }) {
+        // Saved in-place Moves predating their record (`ModelState::moved`) rebuild once, so a
+        // later copy of an earlier feature finds it (#32379).
+        "move-records-its-motion-32379".hash(&mut h);
+    }
+    if matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()) {
+        // Saved Mirrors and Patterns of features predating copies carried by the Moves made
+        // since their sources (#32379) rebuild once.
+        "feature-copy-carried-by-moves-32379".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Move { rotate_about: Some(_), .. }) {
         // Saved turns about an edge of a moved component, made with another component active,
@@ -7166,6 +7189,8 @@ struct ModelChange {
     mating: Option<Arc<crate::end_plate_mating::MatingReport>>,
     /// A body Pattern's sources it left out.
     pattern_left_out: Option<Vec<usize>>,
+    /// An in-place Move's record.
+    moved: Option<MoveRecord>,
     pattern_body_layout: Option<PatternBodyLayout>,
     /// A Frame Member's members' ends.
     member_ends: Option<Vec<crate::frame_corners::MemberEnds>>,
@@ -7542,6 +7567,7 @@ impl ModelState {
             && self.split_off == before.split_off
             && self.grown_pick == before.grown_pick
             && self.pattern_left_out == before.pattern_left_out
+            && self.moved == before.moved
             && self.member_ends == before.member_ends
             && self.named_faces == before.named_faces
             && self.modelled_threads == before.modelled_threads
@@ -7599,6 +7625,7 @@ impl ModelState {
             && others_same(&self.tab_slots, &before.tab_slots, feature)
             && others_same(&self.mating, &before.mating, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
+            && others_same(&self.moved, &before.moved, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
             && others_same(&self.member_ends, &before.member_ends, feature)
             && others_same(&self.named_faces, &before.named_faces, feature)
@@ -7671,6 +7698,7 @@ impl ModelState {
             tab_slot: self.tab_slots.get(&feature).cloned(),
             mating: self.mating.get(&feature).cloned(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
+            moved: self.moved.get(&feature).cloned(),
             pattern_body_layout: self.pattern_body_layouts.get(&feature).cloned(),
             member_ends: self.member_ends.get(&feature).cloned(),
             named_faces: self.named_faces.get(&feature).cloned(),
@@ -7831,6 +7859,10 @@ impl ModelState {
         next.pattern_left_out.remove(&feature);
         if let Some(l) = &change.pattern_left_out {
             next.pattern_left_out.insert(feature, l.clone());
+        }
+        next.moved.remove(&feature);
+        if let Some(m) = &change.moved {
+            next.moved.insert(feature, m.clone());
         }
         next.pattern_body_layouts.remove(&feature);
         if let Some(layout) = &change.pattern_body_layout {
@@ -26125,6 +26157,7 @@ fn copy_plan<'a>(
         depth: usize,
         out: &mut Vec<FeatureCopies<'a>>,
         remaining: &mut Option<usize>,
+        within: Option<usize>,
     ) -> Result<()> {
         // The copies are made in timeline order, whatever order the features were picked in, a
         // pattern's or mirror's own too: a chamfer picked before the hole it blends would
@@ -26149,6 +26182,10 @@ fn copy_plan<'a>(
                 continue;
             }
             let src = source_feature(doc, *id)?;
+            // The Moves made on its bodies after `src` and before the pattern or mirror that
+            // copies it (`within`): a copy is first carried the way they carried `src`'s result.
+            let carried = moves_since(doc, st, src, within);
+            let carry = |m: Mat| carried.map_or(m, |c| crate::mat_mul(&m, &c));
             let Some((inner, inner_mats, excluded)) = copied_features(doc, vals, st, src)? else {
                 if let Some(left) = remaining {
                     *left = left
@@ -26156,7 +26193,7 @@ fn copy_plan<'a>(
                         .ok_or_else(|| DocError::Invalid("too many selectable pattern members (at most 100000)".into()))?;
                 }
                 let copies = mats.iter().enumerate().filter_map(|(k, slot)| {
-                    let transform = slot.transform?;
+                    let transform = carry(slot.transform?);
                     let instance = scopes.first()?.instance(k);
                     let mut skipped = Vec::new();
                     for (depth, scope) in scopes.iter().enumerate() {
@@ -26188,7 +26225,7 @@ fn copy_plan<'a>(
                     inner_mats.iter().map(move |inner| {
                         let mut steps = m.steps.clone();
                         steps.extend_from_slice(&inner.steps);
-                        let transform = m.transform.as_ref().zip(inner.transform.as_ref()).map(|(a, b)| crate::mat_mul(a, b));
+                        let transform = m.transform.as_ref().zip(inner.transform.as_ref()).map(|(a, b)| crate::mat_mul(&carry(*a), b));
                         PatternSlot { transform, number: m.number, steps }
                     })
                 })
@@ -26204,7 +26241,7 @@ fn copy_plan<'a>(
                 })
                 .collect();
             scopes.push(PatternScope::new(inner_mats.len(), excluded));
-            walk(doc, vals, st, own, inner, &moved, scopes, depth + 1, out, remaining)?;
+            walk(doc, vals, st, own, inner, &moved, scopes, depth + 1, out, remaining, doc.feature_index(src.id))?;
             scopes.pop();
             for (scope, (first, width)) in scopes.iter_mut().zip(previous) {
                 scope.first = first;
@@ -26218,7 +26255,7 @@ fn copy_plan<'a>(
     let mut out = Vec::new();
     let slots = pattern_slots(vals, mats, pattern, FeatureId::DANGLING, include_skipped)?;
     let mut remaining = max_choices;
-    walk(doc, vals, st, own, features, &slots, &mut scopes, 0, &mut out, &mut remaining)?;
+    walk(doc, vals, st, own, features, &slots, &mut scopes, 0, &mut out, &mut remaining, None)?;
     Ok(out)
 }
 
@@ -27366,74 +27403,58 @@ fn replay(
     sources: Option<&SourceStates>,
 ) -> Result<()> {
     let plan = copy_plan(doc, vals, st, f.component, features, mats, pattern, false, None)?;
-    let plan = carried_by_moves(doc, history, st, f, plan);
     replay_planned(doc, vals, f, st, features, plan, None, history, warning, sources)
 }
 
-/// `plan` with each source's copies carried by the in-place Moves made on the bodies the source
-/// works on between it and `f` (#32379): a source's tools are built where it was drawn, and a
-/// Move after it has carried its result (a hole, a cut) along with the body, so a copy is first
-/// carried the same way, then placed. Mirroring a hole at X = 20 over YZ after the body moved by
-/// -50 put the copy at X = -20, the image of where the hole was drawn, instead of +30, the image
-/// of where it is. A source whose bodies no Move carried keeps its copies as they were.
-fn carried_by_moves<'a>(
-    doc: &Document,
-    history: &ReplayHistory<'_>,
-    st: &ModelState,
-    f: &Feature,
-    mut plan: Vec<FeatureCopies<'a>>,
-) -> Vec<FeatureCopies<'a>> {
-    for (src, placements, _) in &mut plan {
-        if let Some(motion) = moved_since(doc, history, st, src, f) {
-            for placement in placements.iter_mut() {
-                placement.transform = crate::mat_mul(&placement.transform, &motion);
-            }
-        }
-    }
-    plan
-}
-
-/// The motion the in-place Moves between `src` and `f` in the timeline gave the bodies `src`
-/// works on (its participants, else every body there when it ran): each body's support frame
-/// now ([`ModelBody::support_frame`], which an in-place Move carries) after the inverse of its
-/// frame just after `src`. `None` where no in-place Move lies between them, where a body
-/// transfer does (a hole's copies are carried by its transfers already,
-/// [`crate::body_transfer::carried_between`]), where those bodies moved differently from each
-/// other (no one motion carries the source), and where they did not move.
-fn moved_since(doc: &Document, history: &ReplayHistory<'_>, st: &ModelState, src: &Feature, f: &Feature) -> Option<Mat> {
-    let (from, to) = (doc.feature_index(src.id)?, doc.feature_index(f.id)?);
-    let between = || doc.features.iter().take(to).skip(from.saturating_add(1)).filter(|g| !g.suppressed);
-    if !between().any(|g| matches!(g.kind, FeatureKind::Move { copy: false, .. }))
-        || between().any(|g| matches!(g.kind, FeatureKind::BodyTransfer { .. }))
+/// The motion the in-place Moves recorded in `st` after `src`, and before timeline index
+/// `within` when given, gave the bodies `src` works on, composed in timeline order (#32379). A
+/// feature's tools are rebuilt where it was drawn, while a Move after it carried its result (a
+/// hole, a cut) along with the body: so a copy of it is first carried the same way, then placed.
+/// Mirroring a hole drawn at X = 20 over YZ after the body moved by -50 put the copy at X = -20,
+/// the image of where it was drawn, instead of +30, the image of where it is. The bodies are its
+/// participants, else every body there now. `None`, keeping the copies as drawn, where no Move
+/// moved them, where a Move moved only some of them (no one motion carries the source), where a
+/// body transfer lies between (it carries a hole's copies itself,
+/// [`crate::body_transfer::carried_between`]), and for a source that copies the bodies as they
+/// are now (a moved copy, a frame member, a body Pattern or Mirror), which no Move needs to
+/// carry again.
+fn moves_since(doc: &Document, st: &ModelState, src: &Feature, within: Option<usize>) -> Option<Mat> {
+    if st.moved.is_empty()
+        || matches!(&src.kind, FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. })
+        || matches!(&src.kind, FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } if !bodies.is_empty())
     {
         return None;
     }
-    let made = history.results.iter().find(|r| r.id == src.id && !r.skipped)?.state.as_ref();
-    let scope = effective_participants(made, src);
+    let from = doc.feature_index(src.id)?;
+    let to = within.unwrap_or(doc.features.len());
+    let after = |i: usize| i > from && i < to;
+    if doc.features.iter().enumerate().any(|(i, g)| after(i) && !g.suppressed && matches!(g.kind, FeatureKind::BodyTransfer { .. })) {
+        return None;
+    }
+    let mut moves: Vec<(usize, &MoveRecord)> =
+        st.moved.iter().filter_map(|(id, r)| doc.feature_index(*id).filter(|i| after(*i)).map(|i| (i, r))).collect();
+    if moves.is_empty() {
+        return None;
+    }
+    moves.sort_by_key(|(i, _)| *i);
+    let scope = effective_participants(st, src);
     let names: Vec<&str> = if scope.is_empty() || scope.iter().any(|b| b == "*") {
-        made.bodies.iter().map(|b| b.name.as_str()).collect()
+        st.bodies.iter().filter(|b| !b.envelope).map(|b| b.name.as_str()).collect()
     } else {
         scope.iter().map(String::as_str).collect()
     };
-    // (two frames the same to the bit are no motion: the inverse's rounding is not taken for one)
     let mut motion: Option<Mat> = None;
-    for name in names {
-        let (Some(then), Some(now)) = (made.body(name), st.body(name)) else { continue };
-        let (then, now) = (then.support_frame(), now.support_frame());
-        let d = if then == now { crate::IDENTITY } else { crate::mat_mul(&now, &crate::mat_inverse(&then)?) };
-        match &motion {
-            None => motion = Some(d),
-            Some(m) if same_motion(m, &d) => {}
-            Some(_) => return None,
+    for (_, r) in moves {
+        let hit = names.iter().filter(|n| r.bodies.iter().any(|b| b == *n)).count();
+        if hit == 0 {
+            continue;
         }
+        if hit != names.len() {
+            return None;
+        }
+        motion = Some(motion.map_or(r.motion, |m| crate::mat_mul(&r.motion, &m)));
     }
-    motion.filter(|m| !crate::is_identity(m))
-}
-
-/// Whether two motions agree to `1e-9` relative in every entry, the rounding of a support frame
-/// and its inverse ([`moved_since`]).
-fn same_motion(a: &Mat, b: &Mat) -> bool {
-    a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9 * (1.0 + x.abs().max(y.abs())))
+    motion
 }
 
 /// A body's outer copy offset and, for new-body sources, its reserved number within that copy.
@@ -32422,7 +32443,6 @@ fn eval_feature_kind(
                     // Track the outer copy that produced each body. Keep the flattened
                     // placement index for persistent face names inside nested patterns.
                     let plan = copy_plan(doc, vals, st, f.component, features, &mats, Some(pattern), false, None)?;
-                    let plan = carried_by_moves(doc, history, st, f, plan);
                     let mut produced = BTreeMap::new();
                     replay_planned(doc, vals, f, st, features, plan, Some((&mut produced, mats.len())), history, warning, sources)?;
                     let mut counts = BTreeMap::<usize, usize>::new();
@@ -33389,6 +33409,12 @@ fn eval_feature_kind(
                 }
                 Ok((kernel::transform(&mb.body, t, origin, axis, ang)?, base_motion))
             };
+            // An in-place Move records what it moved, for the copies of earlier features (#32379).
+            st.moved.remove(&f.id);
+            if !*copy {
+                let names = prepped.iter().map(|(_, _, mb)| mb.name.clone()).collect();
+                st.moved.insert(f.id, MoveRecord { bodies: names, motion: base_motion });
+            }
             if *copy || unique_targets {
                 let moved: Vec<Result<(Body, Mat)>> = if prepped.len() > 1 {
                     kernel::map_on_threads(&prepped, 16, transform_one)

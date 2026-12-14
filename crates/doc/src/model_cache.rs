@@ -825,6 +825,10 @@ impl Writer {
         if !st.modelled_threads.is_empty() {
             r["modelled_threads"] = serde_json::to_value(&st.modelled_threads).ok()?;
         }
+        // The in-place Moves so far, which carry later copies of earlier features (#32379).
+        if !st.moved.is_empty() {
+            r["moved"] = serde_json::to_value(&st.moved).ok()?;
+        }
         self.states.push(r);
         self.state_index.insert(id, self.states.len() - 1);
         Some(self.states.len() - 1)
@@ -1474,6 +1478,11 @@ impl SavedModel {
                 fitted: decode(field("fitted")?).map_err(invalid)?,
                 tapered: decode(field("tapered")?).map_err(invalid)?,
                 // Older saved models have none: their patterns left no body out.
+                // Older saved models have none: their Moves rebuild (`chain_fingerprint`).
+                moved: match s.get("moved") {
+                    Some(v) => decode(v).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
                 pattern_left_out: match s.get("pattern_left_out") {
                     Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
