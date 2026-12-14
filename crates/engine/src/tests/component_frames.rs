@@ -668,3 +668,21 @@ fn extrude_from_a_face_two_bodies_name_follows_it_when_its_height_changes() {
         assert!((top(&s) - (height + 5.0)).abs() < 1e-6, "top {} at h {height}", top(&s));
     }
 }
+
+/// A plane name the design does not have is refused as such on a moved part too, not as a plane
+/// that the part's placement keeps from being used.
+#[test]
+fn a_missing_plane_name_is_refused_as_missing_on_a_moved_part() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+    for (command, params) in [
+        ("solid.split_body", json!({"body": "B", "plane": "Nope"})),
+        ("solid.draft", json!({"faces": [[140, 15, 10]], "angle": 5, "neutral": "Nope"})),
+    ] {
+        let why = s.execute(command, &params).unwrap_err().to_string();
+        assert!(why.contains("no plane `Nope`"), "{command}: {why}");
+    }
+}
