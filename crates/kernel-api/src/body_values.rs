@@ -2,9 +2,9 @@
 //! bodies ([`BodyDistance`]) and the faces or edges a measurement is on ([`Members`]), where a
 //! point lies against a body ([`PointClass`]), and a face's surface by its kernel's own label
 //! ([`FaceLabel`]), and the sides of a plane through a point that enter its material
-//! ([`MaterialSides`]), and a face or edge as the application sees it ([`FaceInfo`], [`EdgeInfo`]),
-//! and what kind of curve an edge runs on ([`EdgeCurveKind`]), and an edge that runs along one
-//! straight line ([`EdgeLine`]).
+//! ([`MaterialSides`]), where a ray first meets it ([`RayPick`]), and a face or edge as the
+//! application sees it ([`FaceInfo`], [`EdgeInfo`]), and what kind of curve an edge runs on
+//! ([`EdgeCurveKind`]), and an edge that runs along one straight line ([`EdgeLine`]).
 //! Moved unchanged from solidcore's adapter, which re-exports them, so a build
 //! with no kernel names them too.
 
@@ -54,6 +54,23 @@ pub enum FaceLabel {
     Spline,
     /// Any other surface, a face of a mesh body, or an index past the body's faces.
     Other,
+}
+
+/// Where a ray first meets a body (a body's `fire_ray`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RayPick {
+    /// The face it meets, by its index in the record (0 for a mesh body).
+    pub face: usize,
+    /// The edge it meets, when it passes through one.
+    pub edge: Option<usize>,
+    /// The vertex it meets, when it passes through one.
+    pub vertex: Option<usize>,
+    /// The point on the ray.
+    pub point: Vec3,
+    /// The face's outward unit normal there.
+    pub normal: Vec3,
+    /// The distance from the ray's origin to the point.
+    pub depth: f64,
 }
 
 /// Which sides of the plane through a point with a given normal immediately enter a body's

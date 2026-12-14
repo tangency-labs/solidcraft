@@ -45,6 +45,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session, store_link_names};
 
 const INSERT_MESH_CONTRACT: TypedContract<InsertMeshParams> = TypedContract::new();
+const STL_TO_STEP_CONTRACT: TypedContract<crate::schema::insert_mesh::StlToStepParams> = TypedContract::new();
 const INSERT_STEP_CONTRACT: TypedContract<InsertStepParams> = TypedContract::new();
 
 struct HostSave {
@@ -261,6 +262,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .any_part()
         .icon("export")
         .noundo()
+        .contract(&STL_TO_STEP_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::insert_mesh::StlToStepResult>)
         .params(concat!(
             "input: STL (.stl) file path; output: STEP (.step or .stp) file path; ",
             "units?: mm|cm|m|in|ft (default mm); ",
@@ -1605,10 +1608,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return super::component_link::insert_design(s, &Value::Object(mapped));
         }
-        let design = std::path::Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| ["sc", "solidcraft", "json"].iter().any(|d| e.eq_ignore_ascii_case(d)));
+        let design = solidcraft_io::is_design_path(path);
         let message = "only STEP, IGES, FreeCAD and Rhino files (.step, .stp, .igs, .iges, .fcstd, .3dm) can be inserted";
         return Err(bad(
             cmd,
@@ -2618,7 +2618,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     };
     super::component_link::resolve_design_links(&mut doc, Some(path));
     let which = super::component_link::LinkedRead::read(p, "doc.open")?;
-    let linked = super::component_link::read_left_out_bodies(&mut doc, Some(path), s.validation(), which);
+    let mut linked = super::component_link::read_left_out_bodies(&mut doc, Some(path), s.validation(), which);
     let kept_current = kept.as_ref().is_some_and(|k| k.model.is_some() && k.current);
     // The file's cache from another build is used below only when this build kept no model for
     // the design, or did not take it: it is read then (#29815).
@@ -2677,6 +2677,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // ([`Session::settle_recheck`]).
     let compare = !rebuild && !kept_taken;
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
+    linked.extend(solidcraft_doc::occurrence_mirror::moving_after_open(&opened.doc, Some(&opened.model.state())));
     let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|m| compare && !m.is_unchecked()))?;
     if let Some(keep) = keep {
         keep.write(s);
@@ -5599,7 +5600,13 @@ fn export_sdf_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// bodies. Every path is checked before anything is written; the library goes first and the
 /// mesh file last, so a mesh file never names a library that is not there.
 fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions) -> Result<Value> {
-    let mtl_path = std::path::Path::new(path).with_extension("mtl");
+    // Only an `.obj` extension is replaced: the `.2` of `rev 1.2` is part of the name.
+    let mesh = std::path::Path::new(path);
+    let mtl_path = if mesh.extension().is_some_and(|e| e.eq_ignore_ascii_case("obj")) {
+        mesh.with_extension("mtl")
+    } else {
+        std::path::PathBuf::from(format!("{path}.mtl"))
+    };
     let mtl_name = mtl_path.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| String::from("model.mtl"));
     let files = solidcraft_io::export_obj(&s.doc.painted(&*s.world_state()?), bodies, &mtl_name, quality)?;
     let mut targets: Vec<(String, &[u8])> = Vec::new();
@@ -11121,6 +11128,21 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(failed.execute("file.save_as", &json!({"path":dir.join("missing-dir").join("plate.solidcraft")})).is_err());
         assert_eq!(failed.doc.name, "Untitled");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A part or assembly file given to Insert STEP is refused as `.sc` is: it is a design, and
+    /// no importer plugin is needed to read it.
+    #[test]
+    fn insert_step_does_not_ask_for_an_importer_plugin_for_a_design_file() {
+        let dir = name_dir("insert-design-kinds");
+        let mut s = Session::default();
+        for name in ["block.sc", "block.scprt", "block.scasm", "BLOCK.SCPRT"] {
+            let message = match s.execute("file.insert_step", &json!({"path": dir.join(name)})) {
+                Ok(reply) => panic!("{name}: {reply}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(message.contains("only STEP, IGES") && !message.contains("plugin"), "{name}: {message}");
+        }
     }
 
     /// `.scprt` and `.scasm` are the `.sc` design file under another name (a Linked design's

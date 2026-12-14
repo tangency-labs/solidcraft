@@ -1,0 +1,1 @@
+sketch: a sketch Intersect's plane trim of the faces it cuts keeps only the stretch inside the plane's own domain and reports a stretch along a plane narrower than the tolerance once (#32270)
