@@ -4318,6 +4318,7 @@ impl SolveApp {
         if let Some(mut d) = dialogs::Dialog::for_command(self, id) {
             if let Some(sketch) = finished_sketch {
                 d.take_sketch_profile(&self.session, sketch);
+                d.name_finished_sketch(&self.session, sketch);
             }
             // Not in `for_command`, which also builds the dialog an edit fills in.
             hole_presets::recall_last(self, &mut d);

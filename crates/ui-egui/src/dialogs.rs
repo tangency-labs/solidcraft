@@ -1986,9 +1986,12 @@ impl Dialog {
         {
             input.multi = true;
         }
-        // Split Face's tool takes the 3D curves selected, all of them (#22414).
+        // Split Face's tool takes the 3D curves selected, all of them (#22414). Curves selected in
+        // the sketch the command finished hold no sketch id yet: they are all taken, and named and
+        // kept to one if planar once the dialog knows that sketch (`name_finished_sketch`).
         if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
-            && crate::dialogs_surface::split_tool_takes_several(s, &preselection)
+            && (crate::dialogs_surface::split_tool_takes_several(s, &preselection)
+                || preselection.iter().filter(|x| matches!(x, Sel::SketchCurve { sketch: None, .. })).count() > 1)
             && let Some(input) = d.inputs.get_mut(crate::dialogs_surface::SPLIT_TOOL)
         {
             input.multi = true;
@@ -2312,6 +2315,22 @@ impl Dialog {
         self.extra.insert("name_default".into(), json!(name.clone()));
         self.extra.insert("name".into(), json!(name));
         self
+    }
+
+    /// Split Face's tool: a curve selected in the sketch the command finished as it started is
+    /// held without that sketch's id. It is named by it, as a pick in the view names it, so the
+    /// curves of one sketch stay together (#22414).
+    pub(crate) fn name_finished_sketch(&mut self, s: &Session, sketch: u64) {
+        if matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+            && let Some(tool) = self.inputs.get_mut(crate::dialogs_surface::SPLIT_TOOL)
+        {
+            crate::dialogs_surface::name_open_sketch(Some(sketch), &mut tool.items);
+            // Planar curves are one pick, as before 3D curves.
+            if !crate::dialogs_surface::split_tool_takes_several(s, &tool.items) {
+                tool.items.truncate(1);
+            }
+            tool.multi = crate::dialogs_surface::split_tool_takes_several(s, &tool.items);
+        }
     }
 
     /// Extrude and Revolve take the sketch they start from (#14128).
@@ -3342,6 +3361,10 @@ impl Dialog {
         if matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
             && self.active == crate::dialogs_surface::SPLIT_TOOL
         {
+            // Curves of the open sketch named by its id, as the view names them.
+            let mut picked = picked;
+            crate::dialogs_surface::name_open_sketch(s.active_sketch, &mut picked);
+            crate::dialogs_surface::name_open_sketch(s.active_sketch, &mut inp.items);
             if crate::dialogs_surface::split_tool_pick_is_whole(s, &picked) {
                 inp.items = picked.into_iter().take(1).collect();
             } else {

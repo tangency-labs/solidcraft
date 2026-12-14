@@ -910,7 +910,9 @@ pub(crate) fn tidy_split_tool(picks: &mut Vec<Sel>) {
 /// again keeps it. A 3D curve is added to the picks and, clicked again, taken out.
 pub(crate) fn split_tool_pick_is_whole(s: &solidcraft_engine::Session, picked: &[Sel]) -> bool {
     let st = crate::open_meshing::session_world(s);
-    let is_3d_curve = |sketch: Option<u64>, id: &str| sketch.and_then(|k| st.sketch(k)).is_some_and(|ss| ss.sketch.wire_index(id).is_some());
+    // A curve without its sketch's id is the open sketch's.
+    let is_3d_curve =
+        |sketch: Option<u64>, id: &str| sketch.or(s.active_sketch).and_then(|k| st.sketch(k)).is_some_and(|ss| ss.sketch.wire_index(id).is_some());
     !picked.iter().any(|x| match x {
         Sel::ExternalSketchCurve { sketch, id } => is_3d_curve(Some(*sketch), id),
         Sel::SketchCurve { sketch, id } => is_3d_curve(*sketch, id),
@@ -925,10 +927,23 @@ pub(crate) fn split_tool_takes_several(s: &solidcraft_engine::Session, picks: &[
     !picks.is_empty() && !split_tool_pick_is_whole(s, picks)
 }
 
+/// A curve of the open sketch held without its sketch's id (as a selection made in the sketch
+/// holds it), named by that id as a pick in the view names it, so the curves of one sketch stay
+/// together in Split Face's tool ([`tidy_split_tool`]).
+pub(crate) fn name_open_sketch(active: Option<u64>, picks: &mut [Sel]) {
+    let Some(sketch) = active else { return };
+    for x in picks.iter_mut() {
+        if let Sel::SketchCurve { id, sketch: None } = x {
+            *x = Sel::ExternalSketchCurve { sketch, id: std::mem::take(id) };
+        }
+    }
+}
+
 /// Split Face's tool after its picks change: what one split can take ([`tidy_split_tool`]), and
 /// several picks only while those are 3D curves ([`split_tool_takes_several`]).
 pub(crate) fn sync_split_tool(s: &solidcraft_engine::Session, inputs: &mut [SelInput]) {
     if let Some(tool) = inputs.get_mut(SPLIT_TOOL) {
+        name_open_sketch(s.active_sketch, &mut tool.items);
         tidy_split_tool(&mut tool.items);
         tool.multi = split_tool_takes_several(s, &tool.items);
     }
