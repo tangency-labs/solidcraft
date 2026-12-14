@@ -5913,6 +5913,101 @@ fn a_drafted_block_less_a_box_whose_walls_its_top_stops_a_hair_inside() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The tool of `a_drafted_block_less_a_box_whose_walls_its_top_stops_a_hair_inside` with a
+/// notch k wide (in x) over y in [13k, 18k] taken out of the top of its wall x = 3k, down to
+/// zp = z* + f h, h = 25k - z* the strip's height: the block's side strip inside the wall and
+/// the wall's strip are U-shaped, and the mean of the block strip's vertices, at about
+/// y = 17.75k and z* + (0.5 + f / 4) h, lies over the notch, where the tool has no material
+/// (#32502 review). The strip takes the class of a point it contains, its foot on the wall
+/// (docs/booleans.md §6): at the vertices' mean the side strip was taken for outside the tool,
+/// and for every g from 1e-5 the cut was no solid, the union refused and the intersection
+/// empty. The notch's part of the block, Q = 5k ((4k)(25k - zp) - s (25k² - zp²) / 2), is cut
+/// off with it: the cut is two solids, F(0, 25k) - I + Q, the union
+/// F(0, 25k) + T - I + Q with T the notched tool's volume, the intersection I - Q. Open: a floor
+/// at 0.45 h for g 5e-6, 2.25e-6 off the wall, is refused, at the review's head too.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_drafted_block_less_a_notched_box_whose_strip_is_u_shaped() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for k in [0.01, 1.0, 1000.0] {
+        let (a, b, c, t) = (60.0 * k, 40.0 * k, 25.0 * k, 3.0 * k);
+        let (y1, y2, w) = (13.0 * k, 18.0 * k, k);
+        for at in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+            for g in [5e-6, 1e-5, 1.5e-5, 1.9e-5] {
+                for f in [0.3, 0.45] {
+                    if g == 5e-6 && f == 0.45 {
+                        continue;
+                    }
+                    let s = (t + g) / c;
+                    let z = t / s;
+                    let zp = z + f * (c - z);
+                    let block = || {
+                        let body = make_box(at, [a, b, c]).unwrap();
+                        let (r, order) = body.to_record().unwrap();
+                        let sides = [
+                            flat_record_face(&r, 0, at[0]),
+                            flat_record_face(&r, 0, at[0] + a),
+                            flat_record_face(&r, 1, at[1]),
+                            flat_record_face(&r, 1, at[1] + b),
+                        ];
+                        let up = [0.0, 0.0, 1.0];
+                        solidcore_ops::draft(&body, &order, &sides, at, up, up, det::atan(s))
+                            .unwrap();
+                        body
+                    };
+                    let tool = || {
+                        let corner = [at[0] + t, at[1] + t, at[2] + t];
+                        let tool = make_box(corner, [a - 2.0 * t, b - 2.0 * t, c]).unwrap();
+                        let notch = make_box(
+                            [at[0] + t - w, at[1] + y1, at[2] + zp],
+                            [2.0 * w, y2 - y1, c + 2.0 * t - zp],
+                        )
+                        .unwrap();
+                        boolean(tool, notch, BooleanOp::Subtract).unwrap().unwrap()
+                    };
+                    let section = |p: f64, q: f64| {
+                        a * b * (q - p) - (a + b) * s * (q * q - p * p)
+                            + 4.0 / 3.0 * s * s * (q * q * q - p * p * p)
+                    };
+                    let inside = (a - 2.0 * t) * (b - 2.0 * t) * (z - t) + section(z, c);
+                    let whole = section(0.0, c);
+                    let notched = (a - 2.0 * t) * (b - 2.0 * t) * c - w * (y2 - y1) * (t + c - zp);
+                    let q = (y2 - y1) * ((t + w) * (c - zp) - s * (c * c - zp * zp) / 2.0);
+                    for (what, op, solids, want) in [
+                        ("cut", BooleanOp::Subtract, 2, whole - inside + q),
+                        ("union", BooleanOp::Union, 1, whole + notched - inside + q),
+                        ("intersection", BooleanOp::Intersect, 1, inside - q),
+                    ] {
+                        let bound = if at[0] == 0.0 { 1e-9 } else { 1e-8 };
+                        match boolean(block(), tool(), op) {
+                            Ok(Some(got)) => {
+                                let report = got.check(CheckLevel::All).unwrap();
+                                let (n, v) = (got.solid_count().unwrap(), volume(&got));
+                                if !report.is_valid()
+                                    || n != solids
+                                    || (v - want).abs() > bound * want
+                                {
+                                    wrong.push(format!(
+                                        "k {k} at {at:?} g {g} f {f} {what}: {n} solids of \
+                                         {v}, closed form {want}: {}",
+                                        report.text
+                                    ));
+                                }
+                            }
+                            other => {
+                                wrong
+                                    .push(format!("k {k} at {at:?} g {g} f {f} {what}: {other:?}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The half-torus pair of tangency-labs/solidcraft#18235 (the 0.46.1 regression) in the band
 /// past `two_pins_overlapping_by_the_tolerance_join_under_a_half_torus`: two pins of radius 0.95
 /// and height 1.9 under the flat face of a half torus (radii 30 and 8) at x = 36.4, their axes

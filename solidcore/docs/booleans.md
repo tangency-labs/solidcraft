@@ -1028,7 +1028,15 @@ What the port does today:
   one of its edges lies on that plane to the contact tolerance (the crossing), and every
   vertex's foot falls within that face's box. The two strips lie on opposite sides of each
   other's planes, unlike two cylinders' strips, which each lie inside the other: each takes
-  the class of the point a hundred intersection tolerances off its middle on its own side. A
+  the class of the point a hundred intersection tolerances off a point of the strip on its own
+  side. That point is the crossing's middle stepped across it, in the strip's plane, half the
+  way to the nearest other edge of the strip that line meets, and it must classify into the
+  strip and its foot into the other face, against their loops, or the strip is left to the
+  radial sector: the vertices' mean is not enough, since a U-shaped strip's lies in its notch
+  (a notch out of the top of the box's wall leaves both strips U-shaped, and at the mean, over
+  the notch, the side's strip was taken for outside the box: for every g from 1e-5 the cut was
+  no solid, the union refused, the intersection empty;
+  `a_drafted_block_less_a_notched_box_whose_strip_is_u_shaped`). A
   cut then drops both and ends the walls at the crossing line, a union keeps the wall's strip
   and an intersection the side's. Two parallel planes within the tolerance are the coincident
   case of §5, not a strip. The two faces must also bound their bodies on the same side (outward
