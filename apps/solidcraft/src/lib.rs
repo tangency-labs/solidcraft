@@ -2927,6 +2927,8 @@ pub fn run() -> eframe::Result {
             view: false,
             // As a guest SolidCraft keeps its own look until it takes a host's (feature `look`).
             look: false,
+            // Its tools are served to agents by its own MCP server, not yet to a host's.
+            mcp: false,
         };
         craft_dock::eframe_guest::run(
             &solidcraft_ui_egui::dock_workspace::app_info(),
