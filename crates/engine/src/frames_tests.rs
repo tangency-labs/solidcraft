@@ -3018,6 +3018,89 @@ fn a_combine_offset_on_a_face_of_a_moved_and_turned_tool_grows_that_face() {
     assert!((v - 4900.0).abs() < 1e-6, "as saved: {v}");
 }
 
+/// A point `[x, y, z]` in every form a plane's or an axis' origin takes: the array, the object,
+/// and each of the two written with length expressions.
+fn point_forms(p: &Value) -> [Value; 4] {
+    let c = |i: usize| format!("{} mm", p[i].as_f64().unwrap());
+    [p.clone(), json!({"x": p[0], "y": p[1], "z": p[2]}), json!([c(0), c(1), c(2)]), json!({"x": c(0), "y": c(1), "z": c(2)})]
+}
+
+/// A revolve about an axis given as `{origin, dir}` in a part moved and turned in the assembly,
+/// with the part, the root or another component active, the moves captured or left pending: the
+/// axis is where the part is shown, so it holds the sketch. With the root or another component
+/// active and the moves pending, it was read where the design has the part and refused: "the
+/// revolve axis does not lie in the sketch plane".
+#[test]
+fn a_revolve_about_an_axis_object_finds_the_sketch_where_the_part_is_shown() {
+    let build = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "Ring"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, 5]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let quarter = std::f64::consts::PI * (10.0 * 10.0 - 5.0 * 5.0) * 5.0 / 4.0;
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(build, true, placing);
+        let z = solidcraft_doc::apply_vector(&frame, Vec3::Z);
+        let axis = json!({"origin": shown(&frame, 0.0, 0.0, 0.0), "dir": [z.x, z.y, z.z]});
+        for (n, form) in point_forms(&axis["origin"]).into_iter().enumerate() {
+            let name = format!("Turn{n}");
+            let axis = json!({"origin": form, "dir": axis["dir"]});
+            // The sketch named, or left to the revolve: the last one.
+            let mut p = json!({"axis": axis, "angle": "90 deg", "operation": "new", "body_name": name});
+            if n % 2 == 0 {
+                p["sketch"] = json!("Ring");
+            }
+            if let Err(e) = s.execute("solid.revolve", &p) {
+                panic!("{placing:?}, {p}: {e}");
+            }
+            let got = body_volume(&s, &name);
+            assert!((got - quarter).abs() < 1e-3 * quarter, "{placing:?}, {p}: the ring turned to {got}, want {quarter}");
+        }
+    }
+}
+
+/// An extrude up to a plane given as an object, or up to a point in the air, in a part moved and
+/// turned in the assembly with the root or another component active and its moves pending: the
+/// plane and the point are where the part is shown, so the extent is as it is in the part left
+/// where it was. The plane stayed in the world while the sketch was read where the design has the
+/// part, and a 10 x 10 foot reaching a plane 30 mm over its sketch came out 34.8 mm high.
+#[test]
+fn an_extrude_up_to_a_plane_or_a_point_in_the_air_measures_from_where_the_part_is_shown() {
+    let build = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(build, true, placing);
+        let up = solidcraft_doc::apply_vector(&frame, Vec3::Z);
+        let over = shown(&frame, 0.0, 0.0, 30.0);
+        let under = shown(&frame, 10.0, 10.0, -8.0);
+        for (n, form) in point_forms(&over).into_iter().enumerate() {
+            let name = format!("Rod{n}");
+            let to = json!({"plane": {"origin": form, "normal": [up.x, up.y, up.z]}});
+            // The sketch named, or left to the extrude: the last one.
+            let mut p = json!({"to": to, "operation": "new", "body_name": name});
+            if n % 2 == 0 {
+                p["sketch"] = json!("Foot");
+            }
+            run(&mut s, "solid.extrude", p.clone());
+            let got = body_volume(&s, &name);
+            assert!((got - 3000.0).abs() < 1e-3, "{placing:?}, {p}: up to a plane the foot holds {got}, want 3000");
+        }
+        for (n, to2) in [under.clone(), json!({"x": under[0], "y": under[1], "z": under[2]})].into_iter().enumerate() {
+            let name = format!("Point{n}");
+            let mut p = json!({"distance": 10, "to2": to2, "operation": "new", "body_name": name});
+            if n % 2 == 0 {
+                p["sketch"] = json!("Foot");
+            }
+            run(&mut s, "solid.extrude", p.clone());
+            let got = body_volume(&s, &name);
+            assert!((got - 1800.0).abs() < 1e-3, "{placing:?}, {p}: up to a point in the air the foot holds {got}, want 1800");
+        }
+    }
+}
+
 /// Align to a plane given as a plane object, or from one, on a part moved and turned in the
 /// assembly, with the part, the root or another component active, the moves captured or left
 /// pending: the plane is read where the part is shown, as the picked faces are. The plane stayed
@@ -3047,4 +3130,48 @@ fn align_to_a_plane_object_lands_on_it_in_a_moved_and_turned_part() {
             );
         }
     }
+}
+
+/// The height of the 10 x 10 foot of the sketch `Foot` extruded up to `to`, a point of the shown
+/// model in the air.
+fn foot_height(s: &mut Session, to: Value) -> f64 {
+    run(s, "solid.extrude", json!({"sketch": "Foot", "to": to, "operation": "new", "body_name": "Rod"}));
+    body_volume(s, "Rod") / 100.0
+}
+
+fn foot_part() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// A part placed twice, the first placement moved and not captured, the second one active: the
+/// sketch is the active component's, so the target is read in the active placement, and the move
+/// of the other one changes nothing.
+#[test]
+fn an_extrude_to_a_point_in_the_air_ignores_the_pending_move_of_another_placement() {
+    let mut s = foot_part();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 0, 10], "capture": false}));
+    run(&mut s, "component.activate", json!({"component": "Part", "occurrence": second, "path": [second]}));
+    let frame = s.active_component_frame();
+    let got = foot_height(&mut s, shown(&frame, 10.0, 10.0, 30.0));
+    assert!((got - 30.0).abs() < 1e-6, "the foot is {got} high, want 30");
+}
+
+/// Only the active component has a move not captured, and the sketch is in another one left where
+/// it is: the foot is built where the sketch is shown, so it reaches the height of the target.
+#[test]
+fn an_extrude_to_a_point_in_the_air_with_only_the_active_component_moved() {
+    let mut s = foot_part();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Other:1", "translate": [0, 0, 100], "capture": false}));
+    run(&mut s, "component.activate", json!({"component": "Other"}));
+    let got = foot_height(&mut s, json!([10, 10, 30]));
+    assert!((got - 30.0).abs() < 1e-6, "the foot is {got} high, want 30");
 }

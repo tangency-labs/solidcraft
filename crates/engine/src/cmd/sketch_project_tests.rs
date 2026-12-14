@@ -7527,6 +7527,7 @@ fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
         from: Box::new(from),
         distance: 1.0,
         tolerance: None,
+        flip: false,
     };
     let (found, _, r) = solidcraft_doc::project::face_offset(&st, &src).unwrap_or_else(|e| panic!("{e}"));
     let mut far = 0.0f64;

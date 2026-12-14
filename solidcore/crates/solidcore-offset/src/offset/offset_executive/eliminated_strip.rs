@@ -64,6 +64,17 @@
 //! does all the way). The band's sides are then mated arc by arc
 //! (`OffsetExecutive::eliminate_closed_bands`).
 //!
+//! **Sectors of a band** (solidcraft#31609). Where the chamfer between a side and a bottom
+//! runs on round a rounded corner, the corner's piece is a sector of such a cone: one loop of
+//! four edges, two opposite arcs on N1 (the corner's cylinder) and N2 (the bottom), and two
+//! ends on the plane strips beside it. Its section is the band's, so it closes at the same
+//! distance as the strips, and it is mated and its ends squeezed out as theirs are
+//! ([`rails`]). Unlike a whole band's neighbours, a sector's need not meet each other: once
+//! the lines' part between N1' and N2' is empty, so is any part of it off the axis, and where
+//! the ridge has passed the axis N1, a cylinder, has no inset. Then nothing is mated along
+//! the sector's arcs: the planes beside N1 are mated across it and the arc on N2 shrinks to
+//! their corner.
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
 //!
 //! References: O. Aichholzer, F. Aurenhammer, D. Alberts, B. Gärtner, "A novel type of
@@ -137,9 +148,26 @@ fn neighbour(b: &Brep, p: FaceId, u: EdgeuseId) -> Result<Option<(EdgeId, FaceId
     Ok((n != p && (*f == p || *g == p)).then_some((e, n)))
 }
 
-/// The two rails of original face `p` where its inset by `d` is empty between them (the
-/// module notes), `tan_tol_deg` the tangency tolerance and `unmoved` the faces the offset
-/// leaves in place. `None` for any other face.
+/// Whether face `f` lies on a cylinder.
+fn is_cylinder(b: &Brep, f: FaceId) -> Result<bool> {
+    let support = face2::surface(b, f)?.and_then(AnalyticSupport::of);
+    Ok(matches!(support, Some(AnalyticSupport::Cylinder { .. })))
+}
+
+/// What an inset makes of a strip ([`rails`]) that is empty between its rails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Eliminated {
+    /// The neighbours' offsets meet across it: mated along these rails.
+    Mated([EdgeId; 2]),
+    /// A sector on a cylinder as thin as the wall, which has no offset either: the corner is
+    /// its other neighbours', and no edge runs along the strip's rails.
+    WithItsCylinder,
+}
+
+/// The two rails of original face `p`, a plane strip or a sector of a band of revolution,
+/// where its inset by `d` is empty between them (the module notes), `tan_tol_deg` the
+/// tangency tolerance and `unmoved` the faces the offset leaves in place. `None` for any
+/// other face.
 ///
 /// # Errors
 ///
@@ -151,10 +179,7 @@ pub(super) fn rails(
     d: f64,
     tan_tol_deg: f64,
     unmoved: &[FaceId],
-) -> Result<Option<[EdgeId; 2]>> {
-    let Some(strip) = plane(b, p)? else {
-        return Ok(None);
-    };
+) -> Result<Option<Eliminated>> {
     // the face is on the body's outside: `plane` gives its normal out of the material
     let Some(fu) = face2::outer_faceuse(b, p)? else {
         return Ok(None);
@@ -189,7 +214,17 @@ pub(super) fn rails(
         if e1 == e2 || f1 == f2 || unmoved.contains(&f1) || unmoved.contains(&f2) {
             continue;
         }
-        let (Some(n1), Some(n2)) = (plane(b, f1)?, plane(b, f2)?) else {
+        let (Some(strip), Some(n1), Some(n2)) = (plane(b, p)?, plane(b, f1)?, plane(b, f2)?) else {
+            let Some(ridge) = closed_section(k, b, [p, f1, f2], d, tan_tol_deg)? else {
+                continue;
+            };
+            if ridge > tolerance {
+                return Ok(Some(Eliminated::Mated([e1, e2])));
+            }
+            // past the axis only a cylinder is gone; a cone goes on above its new apex
+            if is_cylinder(b, f1)? || is_cylinder(b, f2)? {
+                return Ok(Some(Eliminated::WithItsCylinder));
+            }
             continue;
         };
         // the three planes are parallel to one direction, and N1' and N2' meet
@@ -212,7 +247,7 @@ pub(super) fn rails(
         };
         // both rails convex, and the neighbours' ridge on the strip's inset or inside it
         if rail_1 < -tolerance && rail_2 < -tolerance && ridge <= tolerance {
-            return Ok(Some([e1, e2]));
+            return Ok(Some(Eliminated::Mated([e1, e2])));
         }
     }
     Ok(None)
@@ -282,6 +317,77 @@ fn crossing_radius(a: Plane, b: Plane, d: f64) -> Option<f64> {
     r.is_finite().then_some(r)
 }
 
+/// Where the first of `faces` is a surface of revolution between the other two, all three
+/// planes, cylinders or cones about one axis, and its inset by `d` is empty between theirs
+/// (the module notes, "Bands of revolution"): the distance from the axis of the ridge of the
+/// neighbours' insets, zero or less where it has passed the axis. `None` for any other faces.
+///
+/// # Errors
+///
+/// Those of the topology queries and the surface evaluations.
+fn closed_section(
+    k: &Kernel,
+    b: &Brep,
+    faces: [FaceId; 3],
+    d: f64,
+    tan_tol_deg: f64,
+) -> Result<Option<f64>> {
+    let [p, f1, f2] = faces;
+    // the axis: the first cylinder's or cone's of the three
+    let mut axis = None;
+    for f in faces {
+        if let Some(
+            AnalyticSupport::Cylinder { placement, .. } | AnalyticSupport::Cone { placement, .. },
+        ) = face2::surface(b, f)?.and_then(AnalyticSupport::of)
+        {
+            axis = Some((placement.origin(), placement.z_axis()));
+            break;
+        }
+    }
+    let Some((origin, axis)) = axis else {
+        return Ok(None);
+    };
+    let (Some(strip), Some(n1), Some(n2)) = (
+        meridian_plane(k, b, p, origin, axis)?,
+        meridian_plane(k, b, f1, origin, axis)?,
+        meridian_plane(k, b, f2, origin, axis)?,
+    ) else {
+        return Ok(None);
+    };
+    // N1' and N2' meet, and neither meets the band within the tangency tolerance
+    let parallel = det::sin(tan_tol_deg.to_radians());
+    if [(n1, n2), (strip, n1), (strip, n2)].iter().any(|(a, b)| {
+        let sine = a.normal.cross(b.normal).length();
+        sine.is_nan() || sine <= parallel
+    }) {
+        return Ok(None);
+    }
+    let tolerance = b.tolerance();
+    // the face's two circles, and the neighbours' ridge before the inset, lie off the axis
+    let off_axis = [
+        crossing_radius(strip, n1, 0.0),
+        crossing_radius(strip, n2, 0.0),
+        crossing_radius(n1, n2, 0.0),
+    ]
+    .iter()
+    .all(|r| r.is_some_and(|r| r > tolerance));
+    if !off_axis {
+        return Ok(None);
+    }
+    let (Some(rail_1), Some(rail_2), Some(ridge)) = (
+        rail_from(strip, n1, n2),
+        rail_from(strip, n2, n1),
+        ridge_outside(strip, n1, n2, d),
+    ) else {
+        return Ok(None);
+    };
+    // both circles convex, and the neighbours' ridge on the face's inset or inside it
+    if rail_1 < -tolerance && rail_2 < -tolerance && ridge <= tolerance {
+        return Ok(crossing_radius(n1, n2, d));
+    }
+    Ok(None)
+}
+
 /// The two neighbours of original face `p` where it is a band of revolution whose inset by
 /// `d` is empty between them (the module notes, "Bands of revolution"), `tan_tol_deg` the
 /// tangency tolerance and `unmoved` the faces the offset leaves in place. `None` for any
@@ -333,58 +439,10 @@ pub(super) fn band(
     if unmoved.contains(&f1) || unmoved.contains(&f2) {
         return Ok(None);
     }
-    // the axis: the first cylinder's or cone's of the three
-    let mut axis = None;
-    for f in [p, f1, f2] {
-        if let Some(
-            AnalyticSupport::Cylinder { placement, .. } | AnalyticSupport::Cone { placement, .. },
-        ) = face2::surface(b, f)?.and_then(AnalyticSupport::of)
-        {
-            axis = Some((placement.origin(), placement.z_axis()));
-            break;
-        }
-    }
-    let Some((origin, axis)) = axis else {
-        return Ok(None);
-    };
-    let (Some(strip), Some(n1), Some(n2)) = (
-        meridian_plane(k, b, p, origin, axis)?,
-        meridian_plane(k, b, f1, origin, axis)?,
-        meridian_plane(k, b, f2, origin, axis)?,
-    ) else {
-        return Ok(None);
-    };
-    // N1' and N2' meet, and neither meets the band within the tangency tolerance
-    let parallel = det::sin(tan_tol_deg.to_radians());
-    if [(n1, n2), (strip, n1), (strip, n2)].iter().any(|(a, b)| {
-        let sine = a.normal.cross(b.normal).length();
-        sine.is_nan() || sine <= parallel
-    }) {
-        return Ok(None);
-    }
-    let tolerance = b.tolerance();
-    // the band's two circles, and the neighbours' ridge before and after, lie off the axis:
-    // the ridge moves on a line, so it does all the way
-    let off_axis = [
-        crossing_radius(strip, n1, 0.0),
-        crossing_radius(strip, n2, 0.0),
-        crossing_radius(n1, n2, 0.0),
-        crossing_radius(n1, n2, d),
-    ]
-    .iter()
-    .all(|r| r.is_some_and(|r| r > tolerance));
-    if !off_axis {
-        return Ok(None);
-    }
-    let (Some(rail_1), Some(rail_2), Some(ridge)) = (
-        rail_from(strip, n1, n2),
-        rail_from(strip, n2, n1),
-        ridge_outside(strip, n1, n2, d),
-    ) else {
-        return Ok(None);
-    };
-    // both circles convex, and the neighbours' ridge on the band's inset or inside it
-    Ok((rail_1 < -tolerance && rail_2 < -tolerance && ridge <= tolerance).then_some([f1, f2]))
+    // the neighbours' circle after the inset lies off the axis too: the ridge moves on a
+    // line, so it does all the way
+    let ridge = closed_section(k, b, [p, f1, f2], d, tan_tol_deg)?;
+    Ok(ridge.is_some_and(|r| r > b.tolerance()).then_some([f1, f2]))
 }
 
 #[cfg(test)]

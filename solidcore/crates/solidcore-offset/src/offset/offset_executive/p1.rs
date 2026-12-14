@@ -252,6 +252,8 @@ pub struct OffsetExecutive {
     merge_results: bool,
     create_offset_solid: bool,
     shell_faces: Vec<FaceId>,
+    /// The cavity source's collapsed triangles were given planar charts.
+    pub(super) recharted_shell_triangles: bool,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
@@ -415,6 +417,7 @@ impl OffsetExecutive {
             merge_results: false,
             create_offset_solid: false,
             shell_faces: Vec::new(),
+            recharted_shell_triangles: false,
             offset_brep: None,
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),
@@ -2750,7 +2753,10 @@ impl OffsetExecutive {
                     stitch::stitch_into_shell_with(kernel, result, true, stitch_tol_3d, edits)?;
                     Ok(false)
                 } else {
-                    let stitched = stitch::stitch_into_solid_with(kernel, result, edits)?;
+                    // (not upstream) each sheet is the image of a face of the input body:
+                    // two vertices an edge of a sheet joins stay two however near their
+                    // tolerances put them ([`Stitch::keep_edge_ends`])
+                    let stitched = stitch::stitch_into_solid_with(kernel, result, edits, true)?;
                     Ok(stitched.produces_a_solid)
                 }
             };
