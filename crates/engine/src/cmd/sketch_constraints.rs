@@ -7,7 +7,7 @@ use serde_json::Value;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
-use super::sketch::{add_c, dof_now, edit, keep_redundant, listed, redundancy, residual_of};
+use super::sketch::{add_c, dof_now, edit, keep_redundant, listed, redundancy, residual_of, solved_freedom};
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, req_vec2, str_, string_list, vec2};
@@ -891,13 +891,20 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let given = crate::params::bool_(p, "suppressed");
     let mut now = false;
+    // The rows whose flag the call changes, in the order given: one already as asked is left out.
+    let mut changed: Vec<String> = Vec::new();
     let (_, info) = edit(s, p, cmd, true, |sk, _| {
+        changed.clear();
         let mut found = Vec::new();
         for id in &ids {
             let c = sk.constraints.iter().find(|c| c.id == *id).ok_or_else(|| bad(cmd, format!("no constraint `{id}`")))?;
             found.push(c.suppressed);
         }
         now = given.unwrap_or(!found.iter().all(|x| *x));
+        // While unsuppressing: the freedom with the rows restored so far, and the sketch solved
+        // with them (none before the first: the sketch as it is). Each restored row is read where
+        // the ones before it put the geometry, at one solve a row.
+        let mut restored: Option<(usize, Option<Sketch>)> = None;
         for id in &ids {
             let Some(ci) = sk.constraints.iter().position(|c| c.id == *id) else { continue };
             let Some(c) = sk.constraints.get(ci).cloned() else { continue };
@@ -906,15 +913,23 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(slot) = sk.constraints.get_mut(ci) {
                     slot.suppressed = true;
                 }
+                if !c.suppressed {
+                    changed.push(id.clone());
+                }
             } else if c.suppressed {
                 super::sketch_group::refuse_held(sk, id, cmd)?;
-                let freedom = dof_now(sk);
+                let (freedom, solved) = match restored.take() {
+                    Some(r) => r,
+                    None => (dof_now(sk), None),
+                };
+                let residual = solidcraft_sketch::kind_residual(solved.as_ref().unwrap_or(sk), &c.kind);
                 if let Some(slot) = sk.constraints.get_mut(ci) {
                     slot.suppressed = false;
                 }
+                let (after, trial) = solved_freedom(sk);
                 // Removing no freedom and holding: the others already determine it. (One that
                 // does not hold is a conflict, which the solve refuses, naming it.)
-                if dof_now(sk) >= freedom && residual_of(sk, id).is_some_and(|r| r <= solidcraft_sketch::CONSISTENT) {
+                if after >= freedom && residual <= solidcraft_sketch::CONSISTENT {
                     let by: Vec<String> = solidcraft_sketch::determined_by(sk, ci)
                         .into_iter()
                         .filter_map(|k| sk.constraints.get(k))
@@ -922,11 +937,13 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
                         .collect();
                     return Err(bad(cmd, format!("that would over-constrain the sketch (`{id}` is already determined by {})", listed(&by))));
                 }
+                restored = Some((after, Some(trial)));
+                changed.push(id.clone());
             }
         }
         Ok(())
     })?;
-    reply(cmd, SuppressResult { constraints: ids, suppressed: now, sketch: info, param_warnings: Vec::new() })
+    reply(cmd, SuppressResult { constraints: changed, suppressed: now, sketch: info, param_warnings: Vec::new() })
 }
 
 /// Every constraint of a sketch as a row, optionally only those on some curves or points.

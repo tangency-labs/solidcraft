@@ -4131,7 +4131,14 @@ fn direction_conflicts(sk: &Sketch, new: &[String]) -> Vec<String> {
 
 /// Degrees of freedom of a sketch as it is.
 pub(super) fn dof_now(sk: &Sketch) -> usize {
-    solve_with(&mut sk.clone(), &Hold::default(), None, Analysis::Freedom, None).dof
+    solved_freedom(sk).0
+}
+
+/// [`dof_now`], with the sketch as that solve leaves it.
+pub(super) fn solved_freedom(sk: &Sketch) -> (usize, Sketch) {
+    let mut solved = sk.clone();
+    let dof = counted_solve(&mut solved, &Hold::default(), None, Analysis::Freedom, None).dof;
+    (dof, solved)
 }
 
 /// A constraint just added that removes no degree of freedom (`before` → the edit's `info`) is

@@ -4531,7 +4531,8 @@ fn suppress_and_unsuppress_are_one_undo_step_each() {
 }
 
 /// With no `suppressed`, the ids are suppressed unless every one is already, then unsuppressed,
-/// like `sketch.construction`; several ids are one step and a duplicate id counts once.
+/// like `sketch.construction`; several ids are one step and a duplicate id counts once. The reply
+/// names only the ids it changed: one already as asked is left out.
 #[test]
 fn suppress_with_no_direction_toggles_like_construction() {
     let mut s = new_sketch();
@@ -4541,14 +4542,17 @@ fn suppress_with_no_direction_toggles_like_construction() {
     assert!(suppressed(&s, &d1) && !suppressed(&s, &d2));
     let steps = s.undo.len();
     let r = run(&mut s, "sketch.suppress", json!({"constraints": [d1, d2, d1]}));
-    assert_eq!((r["suppressed"].clone(), ids(&r["constraints"])), (json!(true), vec![d1.clone(), d2.clone()]), "{r}");
+    assert_eq!((r["suppressed"].clone(), ids(&r["constraints"])), (json!(true), vec![d2.clone()]), "{r}");
     assert!(suppressed(&s, &d1) && suppressed(&s, &d2), "one not yet suppressed: they are all suppressed");
     assert_eq!(s.undo.len(), steps + 1, "several ids are one undo step");
     assert_eq!(freedom(&s), dof + 2);
     let r = run(&mut s, "sketch.suppress", json!({"constraints": [d1, d2]}));
     assert_eq!(r["suppressed"], json!(false), "{r}");
     assert!(!suppressed(&s, &d1) && !suppressed(&s, &d2), "all were suppressed: they are all unsuppressed");
+    assert_eq!(ids(&r["constraints"]), vec![d1.clone(), d2.clone()], "{r}");
     assert_eq!(freedom(&s), dof);
+    let r = run(&mut s, "sketch.suppress", json!({"constraints": [d2, d1], "suppressed": false}));
+    assert_eq!(ids(&r["constraints"]), Vec::<String>::new(), "neither changed: {r}");
     // An id that is not a constraint of the sketch refuses the lot and names it.
     let before = s.doc.to_json();
     let e = refused(&mut s, "sketch.suppress", json!({"constraints": [d1, "k999"]}));
@@ -4683,6 +4687,45 @@ fn unsuppressing_a_redundant_dimension_is_refused_naming_what_determines_it() {
     let e = refused(&mut s, "sketch.suppress", json!({"constraints": [d2, d1], "suppressed": false}));
     assert!(e.contains("already determined by"), "{e}");
     assert_eq!(s.doc.to_json(), before, "all or nothing");
+}
+
+/// Two suppressed dimensions that ask the same of the geometry, unsuppressed in one call: the
+/// second is read where the first puts the geometry, so it is refused as determined by the first,
+/// and neither is unsuppressed. Here both hold the bottom side at 40, while the side is 30 (a
+/// third dimension, suppressed too, put it there): read on the geometry as it is, neither held,
+/// so the second looked like a conflict for the solve to refuse, and the solve, which keeps a
+/// consistent repeat, let both in.
+#[test]
+fn unsuppressing_two_dimensions_that_repeat_each_other_is_refused() {
+    let mut s = new_sketch();
+    let ((d1, _), _) = dimensioned_rectangle(&mut s);
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1], "suppressed": true}));
+    let again = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    let again = dimension_id(&s, again["param"].as_str().unwrap());
+    run(&mut s, "sketch.suppress", json!({"constraints": [again], "suppressed": true}));
+    let shorter = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 30}));
+    let shorter = dimension_id(&s, shorter["param"].as_str().unwrap());
+    run(&mut s, "sketch.suppress", json!({"constraints": [shorter], "suppressed": true}));
+    assert!((side_length(&s, "l1") - 30.0).abs() < 1e-6, "the side is 30 now");
+    let before = s.doc.to_json();
+    let e = refused(&mut s, "sketch.suppress", json!({"constraints": [d1, again], "suppressed": false}));
+    assert!(e.contains("already determined by") && e.contains(&d1), "{e}");
+    assert_eq!(s.doc.to_json(), before, "all or nothing");
+}
+
+/// Unsuppressing several dimensions solves once for the freedom before, then once a row with
+/// the rows before it restored, not twice a row: over what suppressing the same two costs, two
+/// rows cost three solves.
+#[test]
+fn unsuppressing_several_solves_once_a_row() {
+    let mut s = new_sketch();
+    let ((d1, _), (d2, _)) = dimensioned_rectangle(&mut s);
+    crate::cmd::sketch::solve_counts::take();
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1, d2], "suppressed": true}));
+    let (edit, _) = crate::cmd::sketch::solve_counts::take();
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1, d2], "suppressed": false}));
+    let (unsuppress, _) = crate::cmd::sketch::solve_counts::take();
+    assert_eq!(unsuppress, edit + 3, "{edit} solves to suppress, {unsuppress} to unsuppress");
 }
 
 /// Constraints a group holds, the pattern and the offset own, and driven (reference) dimensions
