@@ -169,7 +169,8 @@ impl CentreDraft {
             CentrePicked::Model(picked) => picked.turn,
         };
         // Two lines that meet, or a pitch circle's radius with a line: the angle between them, in
-        // the sector the pointer is in; two radii, the angle at the circle's centre.
+        // the sector the pointer is in; two radii, the angle at the circle's centre, round the other
+        // side of it (reflex) with the pointer on the far side of the centre from the holes.
         if let Some((one, other)) = self.first.line_on_view().zip(second.line_on_view()) {
             let meet = smaller_angle(one, other);
             let radii = (self.first.is_radius(), second.is_radius());
@@ -177,7 +178,11 @@ impl CentreDraft {
                 let (a, b) = (self.first.angle_line()?, second.angle_line()?);
                 let t = turn.back(at);
                 let outside = |(vertex, d0, sweep): (Vec2, Vec2, f64)| !(in_sector(d0, sweep, t - vertex) || in_sector(-d0, sweep, t - vertex));
-                let other_side = !(radii.0 && radii.1) && meet.is_some_and(outside);
+                let holes_side = |(vertex, ..): (Vec2, Vec2, f64)| {
+                    let out = |[p, q]: [Vec2; 2]| (if p.dist(vertex) >= q.dist(vertex) { p } else { q } - vertex).normalized();
+                    out(one).zip(out(other)).is_none_or(|(u, v)| (t - vertex).dot(u + v) >= 0.0)
+                };
+                let other_side = if radii.0 && radii.1 { meet.is_some_and(|m| !holes_side(m)) } else { meet.is_some_and(outside) };
                 let kind = json!({"centre_angle": {"a": a, "b": b, "other_side": other_side}});
                 return Some(json!({"view": view, "kind": kind, "line_through_mm": [at.x, at.y]}));
             }

@@ -1614,8 +1614,8 @@ fn a_centres_dimension_saves_its_ends_by_id_and_refuses_a_slanted_line() {
 
 /// An angle between centre lines saves each line by what it is, a radius by its circle's id and its
 /// hole, and reads back as saved. A radius whose circle no longer goes through its hole is lost,
-/// naming the hole; radii of two circles, the other side of two radii, and one line twice are
-/// refused.
+/// naming the hole. Round the other side of two radii it saves as the reflex angle; radii of two
+/// circles and one line twice are refused.
 #[test]
 fn a_centre_angle_saves_its_radii_by_circle_and_hole() {
     use crate::drawing::centre_circle::CentreCircle;
@@ -1665,8 +1665,9 @@ fn a_centre_angle_saves_its_radii_by_circle_and_hole() {
     assert_eq!(lost[0].status, Status::lost(format!("pitch circle `{circle_id}` no longer goes through hole `F4:hole|F1:front`")));
 
     let damaged = |why: &str| format!("damaged drawing: dimension {angle_id}: {why}");
-    let other_side = |v: &mut Value| dim(v, &angle_id)["kind"]["centre_angle"]["other_side"] = json!(true);
-    assert_eq!(refused(&d, other_side), damaged("not supported yet: the angle round the other side of a pitch circle's centre"));
+    let mut reflex = file(&d);
+    dim(&mut reflex, &angle_id)["kind"]["centre_angle"]["other_side"] = json!(true);
+    assert!(Drawing::from_json(&reflex.to_string()).is_ok(), "round the other side of the centre: the reflex angle");
     let twice = |v: &mut Value| {
         let a = dim(v, &angle_id)["kind"]["centre_angle"]["a"].clone();
         dim(v, &angle_id)["kind"]["centre_angle"]["b"] = a;

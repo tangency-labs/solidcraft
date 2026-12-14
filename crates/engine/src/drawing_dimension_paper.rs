@@ -493,10 +493,11 @@ fn pieces(
             Some(vec![linear(a, b, coords, offset, place, text())])
         }
         (DimensionKind::Angle { other_side, .. }, &[a0, a1, b0, b1]) => Some(vec![angular([a0, a1], [b0, b1], *other_side, offset, place, text())?]),
-        // Two radii of a pitch circle run out from its centre: the side the holes are on, as a cone's.
-        (DimensionKind::CentreAngle { a, b, other_side, .. }, &[a0, a1, b0, b1]) => {
-            let side = if at_pitch_centre(a, b) { (a1 - a0).dot(b1 - b0) < 0.0 } else { *other_side };
-            Some(vec![angular([a0, a1], [b0, b1], side, offset, place, text())?])
+        (DimensionKind::CentreAngle { a, b, other_side, .. }, &[a0, a1, b0, b1]) if at_pitch_centre(a, b) => {
+            Some(vec![at_centre([a0, a1], [b0, b1], *other_side, offset, place, text())?])
+        }
+        (DimensionKind::CentreAngle { other_side, .. }, &[a0, a1, b0, b1]) => {
+            Some(vec![angular([a0, a1], [b0, b1], *other_side, offset, place, text())?])
         }
         // As an angle's, between its silhouettes running out from the apex, whatever its size: the
         // larger side when they are more than a right angle apart.
@@ -1076,6 +1077,22 @@ fn angular(a: [Vec2; 2], b: [Vec2; 2], other_side: bool, offset: f64, place: &Te
     let towards = at_of(place).and_then(|at| (at - vertex).normalized());
     let at = towards.map_or(DimText::Across(offset.abs()), |u| DimText::At(u * offset.abs()));
     Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach: [None, None], text })
+}
+
+/// The angle at a pitch circle's centre between two of its radii (each from one end to the other):
+/// the side the holes are on, as a cone's, or with `reflex` the rest of the turn round the centre,
+/// from the other hole's ray on.
+fn at_centre(a: [Vec2; 2], b: [Vec2; 2], reflex: bool, offset: f64, place: &TextPlace, text: Text) -> Option<Piece> {
+    let piece = angular(a, b, (a[1] - a[0]).dot(b[1] - b[0]) < 0.0, offset, place, text)?;
+    let DimFrame::Angular { vertex, d0, sweep } = piece.frame else { return Some(piece) };
+    if !reflex {
+        return Some(piece);
+    }
+    let ray = |[p, q]: [Vec2; 2]| (if p.dist(vertex) >= q.dist(vertex) { p } else { q } - vertex).normalized();
+    let (from_a, from_b) = (ray(a)?, ray(b)?);
+    // The holes' sweep starts on one ray and ends on the other: the reflex one starts where it ends.
+    let start = if d0.dist(from_a) <= d0.dist(from_b) { from_b } else { from_a };
+    Some(Piece { frame: DimFrame::Angular { vertex, d0: start, sweep: TAU - sweep }, ..piece })
 }
 
 /// A circle's or an arc's radius or diameter, from its centre and the arc's start, middle and end,

@@ -437,7 +437,8 @@ pub enum DimensionKind {
     /// The angle between lines `a` and `b`, where either may be a centre line or a pitch circle's
     /// radius through one of its holes ([`AngleLine`]): as `Angle` between lines, the smaller one
     /// or with `other_side` π minus it; between two radii of one pitch circle, the angle at its
-    /// centre from one hole to the other, up to π.
+    /// centre from one hole to the other, up to π, or with `other_side` the reflex angle round the
+    /// other side of the centre, 2π minus it.
     CentreAngle {
         a: AngleLine,
         b: AngleLine,
@@ -689,13 +690,12 @@ impl Drawing {
                 check_direction(*direction, *reading)?;
                 check_centres(a, b, *direction, *reading)?;
             }
-            DimensionKind::CentreAngle { a, b, other_side, .. } => {
+            DimensionKind::CentreAngle { a, b, .. } => {
                 self.check_angle_line(a, d.view)?;
                 self.check_angle_line(b, d.view)?;
                 require(a != b, || "it names one line twice".into())?;
                 if let (AngleLine::Radius { circle: one, .. }, AngleLine::Radius { circle: other, .. }) = (a, b) {
                     require(one == other, || "an angle between radii is at the centre of one pitch circle".into())?;
-                    require(!*other_side, || "not supported yet: the angle round the other side of a pitch circle's centre".into())?;
                 }
             }
             DimensionKind::Chain { points, direction } => {
@@ -2176,8 +2176,13 @@ impl<'a> Lookup<'a> {
                 let (a, exact_a) = self.angle_line(drawing, a, basis)?;
                 let (b, exact_b) = self.angle_line(drawing, b, basis)?;
                 let between = measure::angle(basis, (a[0], a[1]), AngleFrom::Edge(b[0], b[1]), *reading).map_err(unmeasurable)?;
-                // Two radii run out from the centre: the angle from one hole to the other, unfolded.
-                let value = if rays { between.value } else { between_lines(between.value, *other_side) };
+                // Two radii run out from the centre: the angle from one hole to the other, unfolded,
+                // or round the other side of the centre, the rest of the turn.
+                let value = match (rays, *other_side) {
+                    (true, false) => between.value,
+                    (true, true) => std::f64::consts::TAU - between.value,
+                    (false, _) => between_lines(between.value, *other_side),
+                };
                 Ok(Found::new(Measured { value, ..between }, vec![a[0], a[1], b[0], b[1]], exact_a && exact_b))
             }
             DimensionKind::Chain { points, direction } => {
