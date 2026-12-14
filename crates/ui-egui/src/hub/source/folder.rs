@@ -79,7 +79,9 @@ fn plain(name: &str) -> bool {
     }
     let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
     let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].iter().any(|d| stem.eq_ignore_ascii_case(d))
-        || (stem.len() == 4 && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+        || (stem.len() == 4
+            && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
     !device
 }
 
@@ -323,7 +325,11 @@ fn inspect(path: &Path, is_drawing: bool) -> Option<Inspected> {
 fn drawn(drawing: &solidcraft_engine::doc::drawing::Drawing, file: &Path) -> Drawn {
     Drawn {
         name: drawing.name.clone(),
-        sources: drawing.sources.iter().map(|s| s.path.as_deref().filter(|p| !p.trim().is_empty()).map(|p| dependencies::resolve_link(file, p))).collect(),
+        sources: drawing
+            .sources
+            .iter()
+            .map(|s| s.path.as_deref().filter(|p| !p.trim().is_empty()).map(|p| dependencies::resolve_link(file, p)))
+            .collect(),
     }
 }
 
@@ -379,7 +385,8 @@ impl Source for FolderSource {
         if taken(&dir, &name, None) {
             return Err(SourceError::Exists(name));
         }
-        std::fs::create_dir(dir.join(&name)).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { SourceError::Exists(name.clone()) } else { e.into() })?;
+        std::fs::create_dir(dir.join(&name))
+            .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { SourceError::Exists(name.clone()) } else { e.into() })?;
         Ok(join(parent, &name))
     }
 

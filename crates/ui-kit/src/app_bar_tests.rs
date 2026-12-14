@@ -977,7 +977,7 @@ fn app_bar_old_show_golden() {
                 quick_ids: &[],
                 mark: &|_, _| {},
                 name: if has(6) { "A Considerably Longer Application" } else { "App" },
-                    home: button("home", true, false),
+                home: button("home", true, false),
                 file: "File",
                 file_open: false,
                 hub_open: false,

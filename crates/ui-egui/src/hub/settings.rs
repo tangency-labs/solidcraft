@@ -457,7 +457,10 @@ fn editor(ui: &mut Ui, draft: &mut Draft, kept: &[ProjectConfig], browse: bool, 
     let editing = draft.editing.is_some();
     let heading = if editing { draft.display_name() } else { tr!("hub.settings_pick").to_string() };
     ui_kit::heading(ui, &heading);
-    let mut blank = Draft { editing: Some(Editing { project: ProjectConfig { source: "folder".into(), ..Default::default() }, ..Default::default() }), ..Default::default() };
+    let mut blank = Draft {
+        editing: Some(Editing { project: ProjectConfig { source: "folder".into(), ..Default::default() }, ..Default::default() }),
+        ..Default::default()
+    };
     let mut ignored = Acts::default();
     let (form, form_acts) = if editing { (&mut *draft, &mut *acts) } else { (&mut blank, &mut ignored) };
     ui.add_enabled_ui(editing, |ui| {
@@ -563,7 +566,8 @@ fn source_fields(ui: &mut Ui, draft: &mut Draft, browse: bool, acts: &mut Acts) 
                 if draft.keychain {
                     let mut typed = draft.editing.as_ref().and_then(|e| e.typed.get(&name)).cloned().unwrap_or_default();
                     let hint = if draft.stored.contains(&name) { tr!("hub.settings_secret_saved") } else { "" };
-                    let r = ui_kit::row(ui, label, |ui| ui_kit::password_field(ui, Id::unique("sc_hub_settings_secret").with(&name), &mut typed, hint));
+                    let r =
+                        ui_kit::row(ui, label, |ui| ui_kit::password_field(ui, Id::unique("sc_hub_settings_secret").with(&name), &mut typed, hint));
                     solidcraft_ui_registry::publish_target(&format!("hub:settings:field:{}", field.key), r.rect);
                     if r.changed()
                         && let Some(e) = draft.editing.as_mut()

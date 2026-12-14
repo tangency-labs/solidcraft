@@ -17016,11 +17016,8 @@ fn browser_and_history_float_where_let_go_dock_again_resize_and_restore() {
         h.app.preferences.ui_scale = scale;
         h.frames(4);
         for instance in ["browser", "history"] {
-            let others: Vec<_> = ["browser", "history"]
-                .into_iter()
-                .filter(|other| *other != instance)
-                .map(|other| (other, app_zone(&h, other)))
-                .collect();
+            let others: Vec<_> =
+                ["browser", "history"].into_iter().filter(|other| *other != instance).map(|other| (other, app_zone(&h, other))).collect();
             let drop = app_empty_point(&h, instance);
             let from = app_header(&h, instance);
             let preview = app_drag(&mut h, from, drop).unwrap_or_else(|| panic!("{scale} {instance}: a drag preview"));

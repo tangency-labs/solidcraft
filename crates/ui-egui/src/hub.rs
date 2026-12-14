@@ -891,7 +891,8 @@ fn contents(app: &mut SolveApp, hub: &mut HubState, ui: &mut Ui, body: Rect, now
         }
         Some(Act::Carry(id, moving)) => {
             let node = hub.tree().and_then(|t| t.node(id));
-            hub.carried = node.map(|n| Carried { project: hub.active, location: n.location.clone(), name: n.name.clone(), folder: n.is_folder(), moving });
+            hub.carried =
+                node.map(|n| Carried { project: hub.active, location: n.location.clone(), name: n.name.clone(), folder: n.is_folder(), moving });
         }
         Some(Act::Delete(id)) => hub.deleting = Some(id),
         Some(Act::Rename(id)) => {
@@ -1471,16 +1472,14 @@ fn drag_chip(ui: &egui::Ui, name: &str) {
     let Some(at) = ui.ctx().pointer_interact_pos() else { return };
     let t = Tokens::get();
     let container = Container::new(ui.ctx(), Surface::Popup);
-    container
-        .area(Id::unique("sc_hub_drag"))
-        .order(egui::Order::Tooltip)
-        .fixed_pos(at + vec2(t.space_14, t.space_10))
-        .interactable(false)
-        .show(ui.ctx(), |ui| {
+    container.area(Id::unique("sc_hub_drag")).order(egui::Order::Tooltip).fixed_pos(at + vec2(t.space_14, t.space_10)).interactable(false).show(
+        ui.ctx(),
+        |ui| {
             container.tooltip_frame(ui.ctx()).show(ui, |ui| {
                 ui.label(egui::RichText::new(name).color(t.form_ink).size(t.font_small));
             });
-        });
+        },
+    );
 }
 
 /// What is being copied or moved, and the button that puts it in the folder shown.

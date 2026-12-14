@@ -124,7 +124,8 @@ fn a_link_loop_in_the_folders_is_walked_once() {
     design(&dir, "a/Plate.sc", &[], None);
     let link = dir.join("a/back");
     #[cfg(windows)]
-    let made = std::os::windows::fs::symlink_dir(&dir, &link).is_ok() || std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&dir).output().is_ok_and(|o| o.status.success());
+    let made = std::os::windows::fs::symlink_dir(&dir, &link).is_ok()
+        || std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&dir).output().is_ok_and(|o| o.status.success());
     #[cfg(unix)]
     let made = std::os::unix::fs::symlink(&dir, &link).is_ok();
     #[cfg(not(any(windows, unix)))]

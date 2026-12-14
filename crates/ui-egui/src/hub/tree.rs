@@ -14,11 +14,15 @@ pub const MAX_NAME: usize = 80;
 pub enum Kind {
     Folder,
     /// A SolidCraft design; its form is `None` until the source has read the file.
-    Design { form: Option<Form> },
+    Design {
+        form: Option<Form>,
+    },
     /// A drawing kept in a drawing file of its own (`.scdwg`).
     Drawing,
     /// A STEP or mesh file, which opens and inserts as an import.
-    Import { format: Format },
+    Import {
+        format: Format,
+    },
     /// Something the source installs rather than opens (a Workshop parts library).
     Package,
 }

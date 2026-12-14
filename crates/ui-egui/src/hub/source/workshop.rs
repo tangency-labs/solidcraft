@@ -72,11 +72,8 @@ impl WorkshopSource {
         let Some(get) = self.context.workshop_get.clone() else {
             return Err(SourceError::Io(tr!("hub.workshop_no_service").to_string()));
         };
-        let keys: Vec<(&str, &str)> = if self.keys.is_empty() {
-            index::KEYS.to_vec()
-        } else {
-            self.keys.iter().map(|(id, key)| (id.as_str(), key.as_str())).collect()
-        };
+        let keys: Vec<(&str, &str)> =
+            if self.keys.is_empty() { index::KEYS.to_vec() } else { self.keys.iter().map(|(id, key)| (id.as_str(), key.as_str())).collect() };
         let now = self.now.unwrap_or_else(crate::workshop::unix_now);
         crate::workshop::current_index(&keys, &|url: &str| get(url), self.context.workshop_sequence.as_deref(), now).map_err(|r| refused(&r))
     }
@@ -112,7 +109,8 @@ impl Source for WorkshopSource {
             let author = item.author.name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(&item.author.handle).to_string();
             if let Some(node) = tree.node_mut(id) {
                 node.size = Some(resolved.file.size);
-                node.info = Some(Info { author, licence: item.licence.clone(), summary: item.summary.clone(), version: resolved.version.to_string() });
+                node.info =
+                    Some(Info { author, licence: item.licence.clone(), summary: item.summary.clone(), version: resolved.version.to_string() });
             }
         }
         Ok(tree)

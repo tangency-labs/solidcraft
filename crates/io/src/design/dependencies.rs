@@ -320,7 +320,13 @@ mod tests {
         expected.drawings[0] = Arc::new(d);
         let (a, e) = (after.to_json(), expected.to_json());
         let at = a.bytes().zip(e.bytes()).position(|(x, y)| x != y).unwrap_or(0);
-        assert_eq!(a, e, "first difference at {at}: {:?} vs {:?}", &a[at.saturating_sub(80)..(at + 80).min(a.len())], &e[at.saturating_sub(80)..(at + 80).min(e.len())]);
+        assert_eq!(
+            a,
+            e,
+            "first difference at {at}: {:?} vs {:?}",
+            &a[at.saturating_sub(80)..(at + 80).min(a.len())],
+            &e[at.saturating_sub(80)..(at + 80).min(e.len())]
+        );
         assert_eq!(after.format, expected.format);
         assert_eq!(links(&path), [("new/old.sc".to_string(), true), ("keep.sc".to_string(), true)]);
         let untouched = std::fs::read(&path).unwrap();

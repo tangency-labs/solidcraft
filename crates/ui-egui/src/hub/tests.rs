@@ -152,7 +152,8 @@ fn config(id: &str, name: &str) -> ProjectConfig {
     ProjectConfig { id: id.into(), name: name.into(), source: "memory".into(), ..Default::default() }
 }
 
-const TEAM: &[&str] = &["Rover/", "Rover/Chassis/", "Rover/Chassis/Base plate.sc", "Rover/Chassis/Side bracket.sc", "Rover/Hinge.sc", "Archive/", "Motor flange.sc"];
+const TEAM: &[&str] =
+    &["Rover/", "Rover/Chassis/", "Rover/Chassis/Base plate.sc", "Rover/Chassis/Side bracket.sc", "Rover/Hinge.sc", "Archive/", "Motor flange.sc"];
 
 /// A harness with the panel open on two projects kept in memory (the first one writable), its
 /// slide over and the first project read.
@@ -163,7 +164,8 @@ fn opened_panel(home: bool) -> (Harness, Arc<Memory>) {
     let team = Memory::new(TEAM, true);
     let club = Memory::new(&["Season/", "Field marker.sc"], false);
     let as_source = |m: &Arc<Memory>| -> Result<Arc<dyn Source>, SourceError> { Ok(m.clone()) };
-    h.app.hub.projects = vec![Project::with_source(config("p1", "Workshop team"), as_source(&team)), Project::with_source(config("p2", "Club"), as_source(&club))];
+    h.app.hub.projects =
+        vec![Project::with_source(config("p1", "Workshop team"), as_source(&team)), Project::with_source(config("p2", "Club"), as_source(&club))];
     h.app.hub.loaded = true;
     h.frames(3);
     click(&mut h, "appbar:hub");

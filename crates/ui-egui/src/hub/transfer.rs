@@ -230,7 +230,13 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), SourceEr
 
 /// Plan the copy of the item at `location` of `origin` into `dest_folder` of `destination`.
 /// Reads both; writes nothing. Runs on a worker thread.
-pub(crate) fn plan(origin: &dyn Source, location: &str, is_folder: bool, destination: &dyn Source, dest_folder: Option<&str>) -> Result<Plan, SourceError> {
+pub(crate) fn plan(
+    origin: &dyn Source,
+    location: &str,
+    is_folder: bool,
+    destination: &dyn Source,
+    dest_folder: Option<&str>,
+) -> Result<Plan, SourceError> {
     let item_path = origin_path(origin, location, is_folder)?;
     let item_path = std::fs::canonicalize(&item_path).map_err(|_| SourceError::NotFound(location.to_string()))?;
     let anchor = item_path.parent().unwrap_or(&item_path).to_path_buf();
@@ -415,7 +421,14 @@ pub(crate) fn run(plan: &Plan, destination: &dyn Source, dest_folder: Option<&st
     Ok(report)
 }
 
-fn write_one(plan: &Plan, i: usize, file: &PlannedFile, destination: &dyn Source, folder: Option<&str>, staging: &Path) -> Result<String, SourceError> {
+fn write_one(
+    plan: &Plan,
+    i: usize,
+    file: &PlannedFile,
+    destination: &dyn Source,
+    folder: Option<&str>,
+    staging: &Path,
+) -> Result<String, SourceError> {
     let name = file.from.file_name().ok_or_else(|| SourceError::NotFound(file.to.clone()))?;
     let dir = staging.join(i.to_string());
     std::fs::create_dir_all(&dir)?;
@@ -443,7 +456,11 @@ enum Event {
 enum Stage {
     Planning(Receiver<Result<Plan, SourceError>>),
     Choosing(Plan),
-    Running { events: Receiver<Event>, done: usize, total: usize },
+    Running {
+        events: Receiver<Event>,
+        done: usize,
+        total: usize,
+    },
     Done(Report),
     /// Nothing was written and the window is gone.
     Closed,
@@ -464,7 +481,14 @@ pub(crate) struct Transfer {
 
 /// Start a copy of `item_location` of `from` into `to_folder` of `to` (named `to_name` in the
 /// window). Planning runs on a worker thread; the window shows the summary when it is done.
-pub(crate) fn start(from: Arc<dyn Source>, item_location: String, item_is_folder: bool, to: Arc<dyn Source>, to_folder: Option<String>, to_name: String) -> Transfer {
+pub(crate) fn start(
+    from: Arc<dyn Source>,
+    item_location: String,
+    item_is_folder: bool,
+    to: Arc<dyn Source>,
+    to_folder: Option<String>,
+    to_name: String,
+) -> Transfer {
     let item = item_location.rsplit('/').next().unwrap_or_default().to_string();
     let (sender, receiver) = channel();
     let (dest, folder) = (to.clone(), to_folder.clone());
@@ -607,7 +631,11 @@ pub(super) fn show(app: &mut SolveApp, transfer: &mut Option<Transfer>, ctx: &eg
         Stage::Running { done, total, .. } => {
             let (done, total) = (*done, *total);
             let _ = confirm(id, &title, "", false).show(ctx, false, |ui| {
-                ui_kit::text(ui, &tr!("hub.transfer_copying", done = &done.to_string(), total = &total.to_string()), ui_kit::Text::Report("hub:transfer:copying", false));
+                ui_kit::text(
+                    ui,
+                    &tr!("hub.transfer_copying", done = &done.to_string(), total = &total.to_string()),
+                    ui_kit::Text::Report("hub:transfer:copying", false),
+                );
                 ui_kit::progress(ui, "hub_transfer", if total == 0 { 0.0 } else { done as f32 / total as f32 });
             });
         }
@@ -682,7 +710,6 @@ fn summary(ui: &mut egui::Ui, plan: &mut Plan, to_name: &str) {
         solidcraft_ui_registry::publish_target(&format!("hub:transfer:file:{i}"), rect);
     }
 }
-
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

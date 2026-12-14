@@ -408,7 +408,8 @@ fn tree_row(hub: &mut HubState, ui: &mut Ui, rect: Rect, node: &Node, face: &Fac
         rename(hub, ui, Rect::from_min_max(pos2(left, rect.top()), pos2(end, rect.bottom())));
     }
     sync_mark(hub, ui, mark, node, face, false);
-    let asked = if folder { out.resp.as_ref().and_then(|response| details::show(hub, response, rect, node)) } else { arrow(hub, ui, rect, more, node) };
+    let asked =
+        if folder { out.resp.as_ref().and_then(|response| details::show(hub, response, rect, node)) } else { arrow(hub, ui, rect, more, node) };
     act.or(asked)
 }
 

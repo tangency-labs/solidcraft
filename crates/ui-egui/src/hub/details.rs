@@ -104,7 +104,12 @@ fn head(ui: &Ui, rect: Rect, node: &Node) {
     ui_kit::paint_text(ui, kind.with_min_x(kind.left() + 20.0), kind_name(node), FontId::proportional(t.font_label), t.text_dim, false);
     let text = match (node.latest(), &node.info) {
         (Some(last), _) => tr!("hub.last_saved", when = &when(last.saved), who = author(&last.author)),
-        (None, Some(info)) => [info.version.as_str(), info.author.as_str(), info.licence.as_str()].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(" · "),
+        (None, Some(info)) => [info.version.as_str(), info.author.as_str(), info.licence.as_str()]
+            .iter()
+            .filter(|p| !p.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" · "),
         (None, None) => tr!("hub.saved_on", when = &when(node.modified)),
     };
     if !text.is_empty() {
@@ -181,7 +186,8 @@ fn drawings(hub: &HubState, ui: &mut Ui, node: &Node) -> Option<Act> {
     egui::ScrollArea::vertical().id_salt("sc_hub_drawings").auto_shrink([false, false]).show(ui, |ui| {
         for (i, drawing) in node.drawings.iter().enumerate() {
             let file = hub.tree().and_then(|t| t.node(drawing.design)).map(|n| n.name.clone()).unwrap_or_default();
-            let row = ui_kit::Row { compact: true, icon: "drawing_base_view", label: &drawing.name, name: true, secondary: &file, ..Default::default() };
+            let row =
+                ui_kit::Row { compact: true, icon: "drawing_base_view", label: &drawing.name, name: true, secondary: &file, ..Default::default() };
             let out = ui_kit::tree_row(ui, Id::unique(("sc_hub_drawing", node.id, i)), &row);
             if let Some(rect) = out.rect {
                 crate::scenario::publish_target(&format!("hub:link:{}", drawing.name), rect);

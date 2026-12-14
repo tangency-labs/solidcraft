@@ -110,7 +110,12 @@ fn added(app: &SolveApp, v: &Value) -> Result<ProjectConfig, String> {
     }
     let name = match v.get("name") {
         None => kind.default_name(&settings),
-        Some(n) => n.as_str().filter(|t| t.len() <= MAX_TEXT && !t.chars().any(char::is_control)).ok_or("ui.hub: add: name must be a short text")?.trim().to_string(),
+        Some(n) => n
+            .as_str()
+            .filter(|t| t.len() <= MAX_TEXT && !t.chars().any(char::is_control))
+            .ok_or("ui.hub: add: name must be a short text")?
+            .trim()
+            .to_string(),
     };
     let sync = match v.get("sync") {
         None => None,
