@@ -197,6 +197,11 @@ pub mod form_subdivision {
         refused("Form subdivision")
     }
 
+    /// Refused: no kernel makes a step's faces.
+    pub fn step_faces(faces: &[Vec<usize>], points: usize, edges: usize, edge: impl Fn(usize, usize) -> Option<usize>) -> Result<Vec<Vec<usize>>> {
+        refused("Form subdivision")
+    }
+
     /// Refused: no kernel makes display normals.
     pub fn vertex_normals(points: &[Vec3], triangles: &[[u32; 3]]) -> Result<Vec<Vec3>> {
         refused("Form display normals")
@@ -240,6 +245,17 @@ pub mod form_subdivision {
     /// Unanswered: a net of NaN.
     pub fn regular_bezier(net: [Vec3; 16]) -> [Vec3; 16] {
         unanswered("form_services::regular_bezier", [nan(); 16])
+    }
+
+    /// Unanswered: nothing.
+    pub fn regular_net(
+        faces: &[Vec<usize>],
+        edges: &[StepEdge],
+        incident: &[Vec<usize>],
+        sharp: impl Fn(usize) -> bool,
+        face: usize,
+    ) -> Option<[usize; 16]> {
+        unanswered("form_services::regular_net", None)
     }
 
     /// Refused: no kernel checks a trim wall.

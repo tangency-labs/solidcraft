@@ -37,13 +37,13 @@ use crate::math::det;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::query::QueryFailure;
 use crate::geom::certified::{gamma, Verdict};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::geom::vector2d::Point2;
-use crate::intersect::point_class::PointClassType;
+use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::{no_unsure_region, region_material};
 use crate::math::{Point3, Vec3};
@@ -158,14 +158,21 @@ fn common_origin(k: &Kernel, a: &Brep, b: &Brep) -> Result<Point3> {
 /// that no part's box meets is proved clear of the curve.
 const TRIM_PARTS: usize = 16;
 
-/// The boxes, `[u0, u1, v0, v1]`, of a UV trim curve's NURBS form: each Bézier segment cut in
-/// [`TRIM_PARTS`] by de Casteljau on its homogeneous points, each part in the box of its
-/// Euclidean points (its hull: positive weights), widened by the subdivision's rounding;
-/// `None` for a form whose weights are not positive.
-fn nurb_boxes(c: &crate::nurbs::crv_basic::Curve) -> Result<Option<Vec<[f64; 4]>>> {
+/// The homogeneous control points of each Bézier segment of a UV trim curve's NURBS form; `None`
+/// for a curve without one, or with weights that are not positive (no hull).
+pub fn trim_segments(c: &Curve) -> Result<Option<Vec<Vec<[f64; 3]>>>> {
     use crate::nurbs::math::NOW;
+    let nurb = match c.kind() {
+        CurveKind::BSpline(x) => x.gw_nurb(),
+        CurveKind::Ellipse(x) => x.base().gw_nurb(),
+        CurveKind::Hyperbola(x) => x.base().gw_nurb(),
+        CurveKind::Parabola(x) => x.base().gw_nurb(),
+        CurveKind::Line(x) => x.base().gw_nurb(),
+        _ => None,
+    };
+    let Some(nurb) = nurb else { return Ok(None) };
     let mut out = Vec::new();
-    for seg in c.decompose_bez()? {
+    for seg in nurb.decompose_bez()? {
         let pts: Vec<[f64; 3]> = seg
             .cpts()
             .iter()
@@ -180,6 +187,17 @@ fn nurb_boxes(c: &crate::nurbs::crv_basic::Curve) -> Result<Option<Vec<[f64; 4]>
         {
             return Ok(None);
         }
+        out.push(pts);
+    }
+    Ok(Some(out))
+}
+
+/// The boxes, `[u0, u1, v0, v1]`, of a UV trim curve's Bézier segments ([`trim_segments`]): each
+/// cut in [`TRIM_PARTS`] by de Casteljau on its homogeneous points, each part in the box of its
+/// Euclidean points (its hull: positive weights), widened by the subdivision's rounding.
+fn segment_boxes(segments: Vec<Vec<[f64; 3]>>) -> Vec<[f64; 4]> {
+    let mut out = Vec::new();
+    for pts in segments {
         let size = pts.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
         let wmin = pts.iter().fold(f64::INFINITY, |m, q| m.min(q[2]));
         // the right part from t: de Casteljau at t on the homogeneous points
@@ -231,11 +249,11 @@ fn nurb_boxes(c: &crate::nurbs::crv_basic::Curve) -> Result<Option<Vec<[f64; 4]>
             out.push([lo[0] - widen, hi[0] + widen, lo[1] - widen, hi[1] + widen]);
         }
     }
-    Ok(Some(out))
+    out
 }
 
 /// The boxes of face `f`'s own UV trim curves (each its NURBS form's parts,
-/// [`nurb_boxes`], or the curve's whole box where it has none); `None` where a trim curve or
+/// [`segment_boxes`], or the curve's whole box where it has none); `None` where a trim curve or
 /// its box is missing.
 pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[f64; 4]>>> {
     let Some(fu) = b.face(f)?.faceuse else {
@@ -248,19 +266,9 @@ pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[
             let Some(c) = eu1::uv_trim_curve(b, eu)?.0 else {
                 return Ok(None);
             };
-            let nurb = match c.kind() {
-                CurveKind::BSpline(x) => x.gw_nurb(),
-                CurveKind::Ellipse(x) => x.base().gw_nurb(),
-                CurveKind::Hyperbola(x) => x.base().gw_nurb(),
-                CurveKind::Parabola(x) => x.base().gw_nurb(),
-                CurveKind::Line(x) => x.base().gw_nurb(),
-                _ => None,
-            };
-            if let Some(n) = nurb {
-                if let Some(boxes) = nurb_boxes(n)? {
-                    out.extend(boxes);
-                    continue;
-                }
+            if let Some(segments) = trim_segments(c)? {
+                out.extend(segment_boxes(segments));
+                continue;
             }
             let interval: Extent1d = c.natural_interval();
             let boxes = c.calculate_bounding_box(
@@ -333,7 +341,7 @@ impl Prepared {
 /// ([`Piece::extent_along`]), each rounded down. The axis steers which bound is tight, never
 /// whether either holds: any direction separates the hulls by at most their distance.
 fn pair_lower(a: &Piece, b: &Piece, axis: Option<[f64; 3]>) -> Result<f64> {
-    let by_box = box_lower(a, b)?;
+    let by_box = boxes_apart(a.widened_box()?, b.widened_box()?);
     let Some(u) = axis else {
         return Ok(by_box);
     };
@@ -349,18 +357,31 @@ fn pair_lower(a: &Piece, b: &Piece, axis: Option<[f64; 3]>) -> Result<f64> {
     Ok(by_box.max(by_axis))
 }
 
-/// The distance of two pieces' widened boxes, rounded down.
-fn box_lower(a: &Piece, b: &Piece) -> Result<f64> {
-    let ((al, ah), (bl, bh)) = (a.widened_box()?, b.widened_box()?);
+/// The distance of two boxes, each its low and high corner, rounded down: the length of their
+/// gaps along the three axes, or the largest of the gaps (no more than the distance) where the
+/// squares do not round by a share of themselves, past the largest number or below
+/// [`SQUARES_ROUND_BY_SHARE`].
+pub fn boxes_apart((al, ah): ([f64; 3], [f64; 3]), (bl, bh): ([f64; 3], [f64; 3])) -> f64 {
     let mut sum = 0.0_f64;
+    let mut widest = 0.0_f64;
     for (((&x0, &x1), &y0), &y1) in al.iter().zip(&ah).zip(&bl).zip(&bh) {
         let gap = (y0 - x1).max(x0 - y1).max(0.0);
         // (the difference rounded up by at most gamma_1 of its terms)
         let gap = (gap - gamma(1) * (x0.abs() + x1.abs() + y0.abs() + y1.abs())).max(0.0);
+        widest = widest.max(gap);
         sum += gap * gap;
     }
-    Ok(sum.sqrt() * (1.0 - gamma(5)))
+    if sum.is_finite() && sum >= SQUARES_ROUND_BY_SHARE {
+        sum.sqrt() * (1.0 - gamma(5))
+    } else {
+        widest
+    }
 }
+
+/// The least sum of squares whose terms' underflow is within the sum's own rounding: a square
+/// below the least normal number rounds by up to half the smallest positive one, far less than
+/// a rounding of a sum this large.
+const SQUARES_ROUND_BY_SHARE: f64 = f64::MIN_POSITIVE / f64::EPSILON;
 
 /// Where a piece stands against its face: `Some(true)` proved on it and decisively inside
 /// at its centre, `Some(false)` proved off it (no trim curve's box meets its rectangle and
@@ -671,20 +692,13 @@ fn point_in(
                 if !far {
                     continue;
                 }
-                let pc = match classifier.point_3d_classify(k, p, tol, true) {
-                    Ok(pc) => pc,
-                    Err(e) if e.is_cancelled() => return Err(e),
-                    Err(_) => return Ok(None),
-                };
-                match (pc.point_class(), pc.object()) {
-                    (PointClassType::Region, Some(EntityRef::Region(r))) => {
-                        if region_material(classifier.brep(), r)? {
-                            return Ok(Some(true));
-                        }
+                let class = classifier.point_3d_classify(k, p, tol, true);
+                match classified_material(classifier.brep(), class)? {
+                    Some(false) => {
                         shell_outside = true;
                         break 'shell;
                     }
-                    _ => return Ok(None),
+                    other => return Ok(other),
                 }
             }
         }
@@ -693,6 +707,27 @@ fn point_in(
         }
     }
     Ok(Some(false))
+}
+
+/// Whether a point of this classification is in the material of `b`; `None` on its boundary and
+/// for a classification that failed.
+///
+/// # Errors
+///
+/// A cancelled classification; those of [`region_material`].
+pub fn classified_material(
+    b: &Brep,
+    class: Result<PointClassification<EntityRef>>,
+) -> Result<Option<bool>> {
+    let class = match class {
+        Ok(class) => class,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    match (class.point_class(), class.object()) {
+        (PointClassType::Region, Some(EntityRef::Region(r))) => region_material(b, r).map(Some),
+        _ => Ok(None),
+    }
 }
 
 /// Whether `a` and `b` meet at `tol` (module docs), `a` prepared once for several `b`s.
@@ -1769,4 +1804,28 @@ fn analytic_separating_cylinder_certifies_disjoint(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::boxes_apart;
+
+    /// Two points 3, 4 and 12 apart along the axes are 13 apart; the bound is just below. At
+    /// 1e155 the square is past the largest number, at 2e-162 it is below the smallest: the
+    /// bound stays below the distance there too (it was infinite, and 2.2e-162).
+    #[test]
+    fn the_distance_of_boxes_is_never_above_it() {
+        let point = |x: f64, y: f64, z: f64| ([x, y, z], [x, y, z]);
+        let origin = point(0.0, 0.0, 0.0);
+        let d = boxes_apart(origin, point(3.0, 4.0, 12.0));
+        assert!(d <= 13.0 && d > 13.0 - 1e-12, "{d}");
+        let d = boxes_apart(point(1.0, 1.0, 1.0), ([0.0; 3], [2.0; 3]));
+        assert!(d == 0.0, "{d}");
+        let d = boxes_apart(origin, point(1e155, 0.0, 0.0));
+        assert!(d <= 1e155 && d > 0.999_999e155, "{d:e}");
+        let d = boxes_apart(origin, point(0.0, 2e-162, 0.0));
+        assert!(d <= 2e-162 && d > 1.999_999e-162, "{d:e}");
+        let d = boxes_apart(origin, point(0.0, 0.0, 1e-200));
+        assert!(d <= 1e-200 && d > 0.999_999e-200, "{d:e}");
+    }
 }
