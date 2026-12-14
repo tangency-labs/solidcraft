@@ -1660,6 +1660,65 @@ pub(crate) fn sheet_rule_name(v: &Value) -> std::result::Result<&str, &'static s
     v.as_str().map(str::trim).filter(|n| !n.is_empty() && n.len() <= 128).ok_or("`name` is required")
 }
 
+/// The unit a sheet metal or plastic rule reads its bare numbers in after `p` types into it
+/// (#9015), and the untouched fields to write anew for that. What a person types reads in the
+/// design's unit. A length field `p` leaves as it was that reads a bare number keeps what it
+/// makes: the rule keeps the unit it was typed in (`now`), or, when a typed length reads a bare
+/// number too, that field is written with `now` made explicit (`w - 0.15 in`) and the rule takes
+/// the design's unit. A field is typed only when `p` gives it text other than the rule had
+/// (`before`, by field name): the rule dialogs send every field on OK, and restating a field is
+/// not typing it.
+pub(super) fn typed_rule_units<'a>(
+    s: &Session,
+    p: &Value,
+    fields: impl IntoIterator<Item = (&'static str, &'a String, solidcraft_doc::expr::Kind)>,
+    before: &[(&'static str, String)],
+    now: &str,
+) -> std::result::Result<(String, Vec<(&'static str, String)>), String> {
+    use solidcraft_doc::expr::{self, Kind, Value as Quantity};
+    let design = s.doc.rule_units();
+    if now == design {
+        return Ok((design, Vec::new()));
+    }
+    let (vals, _) = s.doc.param_values();
+    let look = |n: &str| {
+        if n == "Thickness" {
+            Ok(Quantity::length(1.0))
+        } else {
+            vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")))
+        }
+    };
+    let typed = |k: &str| {
+        self::expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
+    };
+    let (mut kept, mut retyped) = (Vec::new(), false);
+    for (k, e, kind) in fields {
+        if kind == Kind::Length && expr::reads_bare_length(e, &look) {
+            if typed(k) {
+                retyped = true;
+            } else {
+                kept.push((k, e));
+            }
+        }
+    }
+    if kept.is_empty() {
+        return Ok((design, Vec::new()));
+    }
+    if !retyped {
+        return Ok((now.to_string(), Vec::new()));
+    }
+    // A rule with no unit reads its bare numbers in mm.
+    let unit = if now.is_empty() { "mm" } else { now };
+    let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
+    let mut written = Vec::new();
+    for (k, e) in kept {
+        let new = expr::with_unit_on_added_numbers(e, unit, scale, &look)
+            .ok_or_else(|| format!("`{k}` is `{e}`, whose bare number reads in {unit}: give `{k}` again with that unit written after the number"))?;
+        written.push((k, new));
+    }
+    Ok((design, written))
+}
+
 fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.manage_rules";
     let name = sheet_rule_name(p.get("name").unwrap_or(&Value::Null)).map_err(|why| bad(cmd, why))?.to_string();
@@ -1690,6 +1749,7 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut rule =
         s.doc.sheet.rules.iter().find(|r| r.name == name).cloned().unwrap_or_else(|| SheetRule { name: name.clone(), ..s.doc.sheet_rule(None) });
+    let before: Vec<(&'static str, String)> = rule.fields().into_iter().map(|(k, e, _)| (k, e.clone())).collect();
     let picked = library_material(cmd, p, &mut rule)?;
     // A bare length is in the design's unit, as the Sheet Metal Rules dialog saves it: `0.05` is
     // `0.05 in` in an inch design.
@@ -1734,6 +1794,13 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(display) = p.get("angle_display").filter(|v| !v.is_null()) {
         let display = display.as_str().and_then(sheet::AngleDisplay::parse);
         rule.angle_display = display.ok_or_else(|| bad(cmd, "`angle_display` must be bend or included"))?.name().into();
+    }
+    let (units, written) = typed_rule_units(s, p, rule.fields(), &before, &rule.units).map_err(|why| bad(cmd, why))?;
+    rule.units = units;
+    for (k, slot) in rule.fields_mut() {
+        if let Some((_, e)) = written.iter().find(|(name, _)| *name == k) {
+            slot.clone_from(e);
+        }
     }
     let (vals, _) = s.doc.param_values();
     let values = s.doc.rule_values(&vals, &rule).map_err(|e| bad(cmd, e.to_string()))?;
