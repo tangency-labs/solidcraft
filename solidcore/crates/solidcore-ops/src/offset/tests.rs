@@ -4459,15 +4459,30 @@ fn a_large_bores_wall_moved_sideways_keeps_its_seam() {
             b.check_solid().unwrap();
             let report = b.check(crate::CheckLevel::All).unwrap();
             assert_eq!(report.failures, 0, "turn {turn} m {m}: {}", report.text);
-            // one shell, and the moved wall is still the one cylinder among the block's planes
+            // one shell, and the moved wall is still the one round face among the block's
+            // planes, written as a cylinder or (at the largest move) a cone of a half angle
+            // the volume above already holds under 3e-9
             let (record, _) = b.to_record().unwrap();
             assert_eq!(record.shells.len(), 1, "turn {turn} m {m}");
-            let cylinders = record
+            let round = record
                 .faces
                 .iter()
-                .filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Cylinder { .. }))
+                .filter(|f| match f.surface {
+                    solidcore_record::brep::Surface::Cylinder { radius, .. } => {
+                        (radius - 5000.0).abs() < 1e-6
+                    }
+                    solidcore_record::brep::Surface::Cone { half_angle, .. } => {
+                        half_angle.abs() < 1e-9
+                    }
+                    _ => false,
+                })
                 .count();
-            assert_eq!(cylinders, 1, "turn {turn} m {m}");
+            let planes = record
+                .faces
+                .iter()
+                .filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Plane { .. }))
+                .count();
+            assert_eq!([round, planes], [1, 6], "turn {turn} m {m}");
         }
     }
 }
