@@ -3597,6 +3597,7 @@ fn select_boundary_takes_the_rim_of_a_face_set_and_leaves_its_holes() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// #18094: one rim edge of a pocket selects the pocket's rim, the loop of the flat top face that
 /// holds the edge, from the exact topology; `face` picks another of the edge's faces, and a call
 /// that names no edge, half an edge, a face the edge doesn't bound or an unknown key is refused
@@ -4302,6 +4303,7 @@ fn remove_history_freezes_valid_body_as_native_records_with_zero_warnings_on_reo
     assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn remove_history_squashes_unlinked_inserted_step_import_in_place() {
     let dir = std::env::temp_dir().join(format!("solidcraft-rm-hist-step-{}", std::process::id()));
@@ -4393,6 +4395,7 @@ fn remove_history_keeps_step_fallback_when_body_fails_smlib_check() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn remove_history_does_not_replace_import_in_place_when_intermediate_feature_reads_its_topology() {
     let dir = std::env::temp_dir().join(format!("solidcraft-rm-hist-midref-{}", std::process::id()));
@@ -4765,6 +4768,7 @@ fn timeline_edit_refuses_face_and_profile_picks_past_history_marker() {
     assert!(result.warning.is_none(), "{:?}", result.warning);
 }
 
+#[cfg(feature = "solidcore")]
 /// Repeated `timeline.dependents` calls followed by `timeline.delete` must not pin superseded
 /// alternate timelines or historical intermediate kernel forms in `EvalCache`.
 #[test]
@@ -5135,6 +5139,7 @@ fn timeline_move_shell_outer_sketch_before_shell_keeps_support_and_projection() 
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// A face selection follows its boundary when a later hole moves before the round (#25469).
 #[test]
 fn face_fillet_re_resolves_hole_edges_after_timeline_move() {
@@ -5644,4 +5649,117 @@ fn a_body_named_with_the_history_rolled_back_skips_the_names_of_later_bodies() {
     let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
     reopened.refresh();
     assert!((volume(&reopened, "B") - before).abs() < 1e-6);
+}
+
+/// An error that names another feature takes that feature's new name at once, and keeps it
+/// through a later suppress and an undo: the cached result does not bring back the old name.
+#[test]
+fn timeline_rename_renames_the_feature_in_the_errors_that_name_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Base"}));
+    let hole = |s: &mut Session, sketch: &str, height: u32| {
+        run(s, "sketch.create", json!({"plane": {"face": [20, 15, height]}, "name": sketch}));
+        run(s, "sketch.circle.center", json!({"center": [20, 15], "radius": height / 5}));
+        run(s, "sketch.finish", json!({}));
+    };
+    hole(&mut s, "SkBoss", 10);
+    run(&mut s, "solid.extrude", json!({"sketch": "SkBoss", "distance": 10, "operation": "join", "name": "Boss"}));
+    hole(&mut s, "SkPocket", 20);
+    run(&mut s, "solid.extrude", json!({"sketch": "SkPocket", "distance": -5, "operation": "cut", "name": "Pocket"}));
+    let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+    let fresh = |s: &Session| {
+        let mut f = Session::new((*s.doc).clone());
+        f.refresh();
+        errors(&f)
+    };
+    let check = |s: &Session, name: &str| {
+        let live = errors(s);
+        assert!(live.first().is_some_and(|e| e.contains(name)), "{live:?}");
+        assert_eq!(live, fresh(s));
+    };
+    let suppress = |s: &mut Session, on: bool| {
+        let id = s.doc.features.iter().find(|f| f.name == "Boss" || f.name == "Nub").unwrap().id;
+        run(s, "timeline.suppress", json!({"feature": id, "suppressed": on}));
+    };
+
+    suppress(&mut s, true);
+    check(&s, "Boss");
+    run(&mut s, "timeline.rename", json!({"feature": "Boss", "name": "Nub"}));
+    check(&s, "Nub");
+    run(&mut s, "edit.undo", json!({}));
+    check(&s, "Boss");
+
+    // Renamed while nothing fails: a suppress afterwards reads the new name too.
+    suppress(&mut s, false);
+    run(&mut s, "timeline.rename", json!({"feature": "Boss", "name": "Nub"}));
+    suppress(&mut s, true);
+    check(&s, "Nub");
+}
+
+/// An open sketch renamed while its extrude is suppressed keeps the new name in the states cached
+/// for the features after it, so an error built from them names it.
+#[test]
+fn timeline_rename_renames_the_sketch_in_the_cached_states_after_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Boss"}));
+    let drawn = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [30, 0, 0], "name": "Block"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Boss", "distance": 5, "operation": "new_body", "name": "Pad"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Pad"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Boss"}));
+    run(&mut s, "sketch.delete", json!({"entities": [drawn["curves"][0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "timeline.rename", json!({"feature": "Boss", "name": "Nub"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"width": "30"}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"width": "20"}}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Pad", "suppressed": false}));
+
+    let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+    let live = errors(&s);
+    assert!(live.first().is_some_and(|e| e.contains("Nub has no closed profiles")), "{live:?}");
+    let mut fresh = Session::new((*s.doc).clone());
+    fresh.refresh();
+    assert_eq!(live, errors(&fresh));
+}
+
+/// A sheet metal body keeps the name of the feature that changed it outside its sheet features,
+/// for the flat pattern's refusal: a rename of that feature reaches it, at once and after undo.
+#[test]
+fn timeline_rename_renames_the_feature_in_the_flat_pattern_refusal() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2.5, "name": "Block"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 20], "p1": [60, 35]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Block", "distance": 10, "operation": "join", "name": "Pad"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [200, 0, 0], "name": "Aside"}));
+    let refusal = |s: &mut Session| s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
+    let check = |s: &mut Session, name: &str| {
+        let live = refusal(s);
+        assert!(live.contains(&format!("can't include {name},")), "{live}");
+        let mut fresh = Session::new((*s.doc).clone());
+        fresh.refresh();
+        assert_eq!(live, refusal(&mut fresh));
+    };
+
+    check(&mut s, "Pad");
+    run(&mut s, "timeline.rename", json!({"feature": "Pad", "name": "Lug"}));
+    check(&mut s, "Lug");
+    run(&mut s, "timeline.suppress", json!({"feature": "Aside"}));
+    check(&mut s, "Lug");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, "Pad");
+
+    // Renamed while it is suppressed, so no result shows its name then: the states cached
+    // before must not bring the old one back.
+    run(&mut s, "timeline.suppress", json!({"feature": "Pad"}));
+    run(&mut s, "timeline.rename", json!({"feature": "Pad", "name": "Lug"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Lug", "suppressed": false}));
+    check(&mut s, "Lug");
 }

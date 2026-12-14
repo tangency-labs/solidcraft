@@ -574,6 +574,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.active_sheet_sketch = snap.active_sheet_sketch;
     s.prune_sheet_sketch_edit();
     s.pending_moves = snap.pending_moves;
+    s.exploded = snap.exploded;
     s.pending_move_records = snap.pending_move_records;
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
@@ -3997,6 +3998,14 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
     param_names
 }
 
+/// Whether `old` is a revolve whose To reference no longer finds what it names, such as a
+/// construction plane deleted after the revolve was made.
+fn revolve_reference_gone(s: &Session, old: &Feature) -> bool {
+    let FeatureKind::Revolve { to_ref: Some(r), .. } = &old.kind else { return false };
+    let (vals, _) = s.doc.param_values();
+    solidcraft_doc::construct::object_at_in(&s.doc, &vals, &s.model.state(), old.component, r).is_err()
+}
+
 /// An extrude's To, From and second side's To references, and a revolve's or a hole's To
 /// reference (#8527), through an edit. The Extrude, Revolve and Hole dialogs reopen a reference as
 /// the point stored with it and send that point back unchanged: the same point keeps the
@@ -4209,6 +4218,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::surface::COMMANDS)
         .chain(super::surface_boundary::COMMANDS)
         .chain(super::surface_morph::COMMANDS)
+        .chain(super::surface_match::COMMANDS)
         .any(|candidate| candidate.id == spec.id)
         || matches!(
             spec.id,
@@ -4385,6 +4395,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("join_profile_arcs").or_insert_with(|| json!(join_profile_arcs));
         parameters.entry("join_profile_curves").or_insert_with(|| json!(join_profile_curves));
     }
+    let mut swapped_revolve_to = false;
     // The Revolve dialog reopens a To reference as the point stored with it and sends that point
     // back (#8527; the frames step has already put a component's point back as stored). The
     // trial turns to the reference itself, as the revolve will. As a plain point the stored point
@@ -4393,10 +4404,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let FeatureKind::Revolve { to: Some(stored), to_ref: Some(r), .. } = &old.kind
         && cid == "solid.revolve"
         && params.get("to").and_then(crate::params::vec3).is_some_and(|to| to.dist(stored.0) < 1e-6)
-        && let Ok(reference) = serde_json::to_value(&r.0)
+        && !revolve_reference_gone(s, &old)
         && let Some(parameters) = params.as_object_mut()
     {
-        parameters.insert("to".into(), reference);
+        // A redefine in a component runs with its frame already applied to the picks (`frames`), so
+        // the stored reference, which is in that frame, goes in as it is. The trial only checks
+        // that the revolve builds; the stored reference itself is put back after it, so it keeps
+        // exactly what it was (a plane of a moved component is never mapped again).
+        if let Ok(reference) = serde_json::to_value(&r.0) {
+            parameters.insert("to".into(), reference);
+            swapped_revolve_to = true;
+        }
     }
     if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, .. } = &old.kind
         && cid == "surface.revolve"
@@ -4876,7 +4894,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let r = {
         // Offset Plane and Trim have no parameter mapping in `frames::map_local`: their constructors
         // map a world plane themselves, or capture a face directly in the authoring frame.
-        let _world = matches!(spec.id, "construct.plane.offset" | "frame.trim").then(crate::frames::world_geometry);
+        // The surface commands and Pipe take their picks in the world, as a new one does, and no
+        // table row maps them: their constructors take them into the component's frame.
+        let _world = (matches!(spec.id, "construct.plane.offset" | "frame.trim") || crate::frames::picks_stay_world(spec.id))
+            .then(crate::frames::world_geometry);
         spec.run_nested_continuing(&mut trial, &params)
     };
     trial.construct_only = false;
@@ -4894,6 +4915,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    // The trial turned to the reference to see that the revolve builds. The feature keeps the
+    // reference as it is stored, and its point.
+    if swapped_revolve_to
+        && let (FeatureKind::Revolve { to: was, to_ref: was_ref, .. }, FeatureKind::Revolve { to, to_ref, .. }) = (&old.kind, &mut new.kind)
+    {
+        *to = *was;
+        *to_ref = was_ref.clone();
+    }
     if let FeatureKind::Pattern { components, occurrences, .. } = &old.kind
         && !occurrences.is_empty()
     {
@@ -5021,7 +5050,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let given = match &new.kind {
         FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some(), extent.to2_ref.is_some()],
-        FeatureKind::Revolve { to_ref, .. } => [to_ref.is_some(), false, false],
+        // A revolve's reference that is gone (its construction plane was deleted) is not brought
+        // back: the stored point it was shown as stays what the revolve turns to.
+        FeatureKind::Revolve { to_ref, .. } => [to_ref.is_some() || revolve_reference_gone(s, &old), false, false],
         FeatureKind::Hole { to_ref, .. } => [to_ref.is_some(), false, false],
         _ => [false; 3],
     };

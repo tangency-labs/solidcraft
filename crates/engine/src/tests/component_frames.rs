@@ -386,6 +386,29 @@ fn sweep_from_root_sketches_keeps_the_captured_position_of_its_component() {
     assert!(near(b.min.x, 38.0) && near(b.max.x, 42.0), "the swept body must keep the captured position: {b:?}");
 }
 
+/// A pipe in a component, along a path of the root, is built where the path is shown. When the
+/// component is moved and the move is captured, the pipe moves with it, as a sweep along the same
+/// path does (#27764), also after the design is saved and reopened.
+#[test]
+fn pipe_from_a_root_path_moves_with_its_component() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -40]], "ids": ["down"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "component.create", json!({"name": "Rail", "activate": true}));
+    let occurrence = made["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "path": ["down"], "diameter": 4, "operation": "new"}));
+    let near = |a: f64, e: f64| (a - e).abs() < 1e-5;
+    let b = s.world_state().unwrap().body("Body1").unwrap().mesh().bounds();
+    assert!(near(b.min.x, -2.0) && near(b.max.x, 2.0), "the pipe is built on its path: {b:?}");
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0], "capture": true, "move_grounded": true}));
+    let b = s.world_state().unwrap().body("Body1").unwrap().mesh().bounds();
+    assert!(near(b.min.x, 48.0) && near(b.max.x, 52.0), "the pipe must move with its component: {b:?}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let b = reopened.world_state().unwrap().body("Body1").unwrap().mesh().bounds();
+    assert!(near(b.min.x, 48.0) && near(b.max.x, 52.0), "the reopened pipe stays with its component: {b:?}");
+}
+
 /// An extrude in a child component from a shared root sketch captures the relative sketch frame
 /// at creation time, so joining or moving that component later moves the extruded body rigidly
 /// with the component instead of pulling it back to the root sketch's world placement.
