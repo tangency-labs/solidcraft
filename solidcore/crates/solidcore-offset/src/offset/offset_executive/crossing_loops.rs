@@ -824,10 +824,10 @@ fn present<T>(value: Option<T>, why: &'static str) -> Result<T> {
 const INDEX_PAST_END: &str = "an index into the crossings' own lists is past their end, though \
                               every index is taken from those lists";
 
-/// A wall strip's result: a strip that cannot be made is `None`, as [`crate::error::ignored`]
-/// reads it. A defect (the kernel's fault, [`SolidError::is_defect`]) is passed on with its
-/// reason, never read as a strip that cannot be made
-/// (`solidcore/docs/failure-codes-and-reproduction.md` §6, rule 5).
+/// A wall strip's result, or whether one is needed: what cannot be made or told is `None`,
+/// as [`crate::error::ignored`] reads it. A defect (the kernel's fault,
+/// [`SolidError::is_defect`]) is passed on with its reason, never read as a strip that cannot
+/// be made (`solidcore/docs/failure-codes-and-reproduction.md` §6, rule 5).
 fn strip_result<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
         Err(e) if e.is_defect() => Err(e),
@@ -1993,8 +1993,23 @@ impl OffsetExecutive {
             let opens = !self.shell_faces().is_empty();
             if opens && !self.under_an_opening(original, b, &stretches, chain)? {
                 // the region lies within a wall: the walls across it are carried on past it so
-                // the merge cuts them where they meet
-                walled.push(chain.clone());
+                // the merge cuts them where they meet, unless they already pass through each
+                // other from its ends (solidcraft#31742): a strip past such walls meets nothing,
+                // and its ends lie beside the corners the walls meet in. Where the crossings do
+                // not tell, the walls are carried on; a crossing is a point of a wall as far off
+                // it as a strip's ends are
+                let wall_tol = self.approximation_tol_3d().max(b.tolerance()) * 10.0;
+                let passing = strip_result(
+                    crossings_of(kernel, b, &edgeuses, &uvs, &cuts).and_then(|crossings| {
+                        self.walls_pass_round_region(
+                            kernel, original, b, f, &crossings, &stretches, chain, wall_tol,
+                        )
+                    }),
+                )?
+                .unwrap_or(false);
+                if !passing {
+                    walled.push(chain.clone());
+                }
                 continue;
             }
             if !self.floor_is_cavity(kernel, original, b, f, &stretches, chain)? {
@@ -2239,17 +2254,15 @@ impl OffsetExecutive {
 
     /// (not in the fork, solidcraft#18374) Whether at every crossing of `crossings` the
     /// walls across the two edge uses it cuts leave offset face `f` on opposite sides of
-    /// its surface: each wall's binormal at the crossing (into the wall, square to its
-    /// edge) points along the face's normal there for one edge use's walls and against it
-    /// for the other's. Two such walls meet only at the crossing, on their edges, so the
-    /// stitch closes the body there once their edges are split; walls on one side pass
-    /// through each other, which only the merge cuts. An edge use with no offset face across
-    /// it (a sheet's open edge) does not tell: a thickened sheet's wall is built along it
-    /// later, so it is not proved apart.
+    /// its surface ([`Self::wall_sides_at`]). Two such walls meet only at the crossing, on
+    /// their edges, so the stitch closes the body there once their edges are split; walls on
+    /// one side pass through each other, which only the merge cuts. An edge use with no
+    /// offset face across it (a sheet's open edge) does not tell: a thickened sheet's wall is
+    /// built along it later, so it is not proved apart.
     ///
     /// # Errors
     ///
-    /// Those of the closest points, binormals and normals.
+    /// Those of [`Self::wall_sides_at`].
     fn walls_part_at_crossings(
         &self,
         kernel: &Kernel,
@@ -2260,48 +2273,110 @@ impl OffsetExecutive {
         tol_3d: f64,
     ) -> Result<bool> {
         for crossing in crossings {
-            let normal = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?.evaluate_normal(
-                kernel,
-                crossing.uv,
-                Side::Left,
-                Side::Left,
-            )?;
-            let mut sides = [0.0_f64; 2];
-            for (side, &edgeuse) in sides.iter_mut().zip(&crossing.edgeuses) {
-                let walls = self.walls_across(original, b, f, edgeuse)?;
-                if walls.is_empty() {
-                    return Ok(false);
-                }
-                for wall in walls {
-                    let Some(cp) = closest_point(kernel, b, wall, crossing.point)? else {
-                        return Ok(false);
-                    };
-                    if !(cp.distance.is_finite() && cp.distance <= tol_3d) {
-                        return Ok(false);
-                    }
-                    let wall_use = present(b.edge(wall)?.edgeuses.first().copied(), EDGE_NO_EU)?;
-                    let into = eu3::evaluate_binormal(
-                        kernel,
-                        b,
-                        wall_use,
-                        cp.parameter,
-                        false,
-                        &eu3::BinormalOptions::default(),
-                    )?
-                    .binormal
-                    .dot(normal);
-                    // every wall across one edge use leaves the face the same way
-                    if !(into.is_finite() && into != 0.0 && *side * into >= 0.0) {
-                        return Ok(false);
-                    }
-                    *side = into;
-                }
-            }
-            if !(sides[0].is_finite() && sides[1].is_finite() && sides[0] * sides[1] < 0.0) {
-                return Ok(false);
+            match self.wall_sides_at(kernel, original, b, f, crossing, tol_3d)? {
+                Some([s, t]) if s * t < 0.0 => {}
+                _ => return Ok(false),
             }
         }
         Ok(true)
+    }
+
+    /// (not in the fork, solidcraft#31742) Whether the walls across the region `chain` of
+    /// offset face `f` pass through each other from every crossing the region ends at: they
+    /// leave `f` there on the same side of it, each more than the angle tolerance off its
+    /// surface. Both walls hold the crossing on their edges, so the line their planes meet in
+    /// runs from it into both. A crossing that does not tell, or none, is not proved.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::wall_sides_at`].
+    #[allow(clippy::too_many_arguments)] // the crossing routine's state
+    fn walls_pass_round_region(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        f: FaceId,
+        crossings: &[Crossing],
+        stretches: &[LoopStretch],
+        chain: &[usize],
+        tol_3d: f64,
+    ) -> Result<bool> {
+        let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
+        let mut passing = false;
+        for &ss in chain {
+            let Ok(node) = usize::try_from(at(stretches, ss)?.start) else {
+                // a vertex the two stretches of one loop share
+                continue;
+            };
+            let crossing = present(crossings.get(node), INDEX_PAST_END)?;
+            match self.wall_sides_at(kernel, original, b, f, crossing, tol_3d)? {
+                Some([s, t]) if (s > sine && t > sine) || (s < -sine && t < -sine) => {
+                    passing = true;
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(passing)
+    }
+
+    /// (not in the fork, solidcraft#18374) The side of offset face `f` the walls across each
+    /// of the two edge uses `crossing` cuts leave it on there: the wall's binormal at the
+    /// crossing (into the wall, square to its edge) along the face's unit normal, positive or
+    /// negative. `None` where an edge use has no wall, a wall does not pass the crossing
+    /// within `tol_3d`, runs along the face, or leaves it on the other side than another wall
+    /// across the same edge use.
+    ///
+    /// # Errors
+    ///
+    /// Those of the closest points, binormals and normals.
+    fn wall_sides_at(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        f: FaceId,
+        crossing: &Crossing,
+        tol_3d: f64,
+    ) -> Result<Option<[f64; 2]>> {
+        let Ok(normal) = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?
+            .evaluate_normal(kernel, crossing.uv, Side::Left, Side::Left)?
+            .unitize()
+        else {
+            return Ok(None);
+        };
+        let mut sides = [0.0_f64; 2];
+        for (side, &edgeuse) in sides.iter_mut().zip(&crossing.edgeuses) {
+            let walls = self.walls_across(original, b, f, edgeuse)?;
+            if walls.is_empty() {
+                return Ok(None);
+            }
+            for wall in walls {
+                let Some(cp) = closest_point(kernel, b, wall, crossing.point)? else {
+                    return Ok(None);
+                };
+                if !(cp.distance.is_finite() && cp.distance <= tol_3d) {
+                    return Ok(None);
+                }
+                let wall_use = present(b.edge(wall)?.edgeuses.first().copied(), EDGE_NO_EU)?;
+                let into = eu3::evaluate_binormal(
+                    kernel,
+                    b,
+                    wall_use,
+                    cp.parameter,
+                    false,
+                    &eu3::BinormalOptions::default(),
+                )?
+                .binormal
+                .dot(normal);
+                // every wall across one edge use leaves the face the same way
+                if !(into.is_finite() && into != 0.0 && *side * into >= 0.0) {
+                    return Ok(None);
+                }
+                *side = into;
+            }
+        }
+        Ok(Some(sides))
     }
 
     /// (not in the fork, solidcraft#25317) Drops `orig_e` (and its edge uses) from the kept
