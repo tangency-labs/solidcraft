@@ -1,0 +1,1387 @@
+//! The stub build's modelling operations and reads the solidcore build names at the crate root
+//! but kernel-api's families do not hold yet (`docs/design/kernel-layer.md` §3, "The acceptance
+//! test"): each under the solidcore build's name and signature, so a caller compiles in both
+//! builds. An operation refuses with the words "this build has no geometry kernel"; a read that
+//! cannot refuse answers a value no caller takes for an answer ([`super::unanswered`]).
+
+use solidcraft_kernel_api::history::History;
+use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
+
+use super::body::{Body, SplitTool, refused};
+use super::unanswered;
+use crate::{PathSeg, RegionWithHistory, Result};
+
+/// `body` with the corner at each vertex of `vertices` cut off by the plane through the points
+/// `distances` along its three straight edges.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer_vertices(_body: &Body, _vertices: &[Vec3], _distances: [f64; 3]) -> Result<Body> {
+    refused("chamfer vertices")
+}
+
+/// Chord-length fillet: each edge rounded so that the blend is `chord` wide across, from contact
+/// to contact at every station, its radius following the face angle along the edge.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_chord(_body: &Body, _edges: &[Vec3], _chord: f64) -> Result<Body> {
+    refused("fillet chord")
+}
+
+/// `crate::fillet` whose corners where three or more rounded edges meet are G2 patches, set
+/// back as `setbacks` says.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_g2_corners(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    refused("fillet g2 corners")
+}
+
+/// `fillet_g2` (curvature-continuous sections) whose corners where three or more rounded edges
+/// meet are G2 patches, as `fillet_g2_corners` builds them.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_g2_with_g2_corners(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    refused("fillet g2 with g2 corners")
+}
+
+/// A tangent conic fillet of the edges nearest `edges` with a setback on each adjacent face.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_two_distances(_body: &Body, _edges: &[Vec3], _distances: [f64; 2], _flip: bool) -> Result<Body> {
+    refused("fillet two distances")
+}
+
+/// An equal chamfer of the edges nearest to the given points.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer(_body: &Body, _edges: &[Vec3], _distance: f64) -> Result<Body> {
+    refused("chamfer")
+}
+
+/// `chamfer`, and where a single concave chamfer runs off the flat face it rolls on, that face
+/// carried on.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer_carrying_face(_body: &Body, _edges: &[Vec3], _distance: f64) -> Result<Body> {
+    refused("chamfer carrying face")
+}
+
+/// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
+/// (the one facing up most, the other with `flip`), the second side by distance or angle.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer_sides(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flip: bool) -> Result<Body> {
+    refused("chamfer sides")
+}
+
+/// `chamfer_sides`, carrying a flat face on as `chamfer_carrying_face`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer_sides_carrying_face(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flip: bool) -> Result<Body> {
+    refused("chamfer sides carrying face")
+}
+
+/// Tilt the faces near `faces` by `angle` about their line on the neutral plane, so that they
+/// lean in (positive angle) going along `pull`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn draft(_b: &Body, _faces: &[Vec3], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<Body> {
+    refused("draft")
+}
+
+/// `region` extruded `length` along `dir_sign` × the plane's normal with its sides sloping by
+/// `taper` (radians), sharp corners closed as `corner` says.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extrude_tapered(_plane: &Plane, _region: &Region2, _length: f64, _dir_sign: f64, _taper: f64, _corner: DraftCorner) -> Result<Body> {
+    refused("extrude tapered")
+}
+
+/// `extrude_tapered` from `from` to `to`, the region being the section at 0, standing straight
+/// for `foot` above `from` before the sides slope (`Taper`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extrude_tapered_between(
+    _plane: &Plane,
+    _region: &Region2,
+    _from: f64,
+    _to: f64,
+    _foot: f64,
+    _dir_sign: f64,
+    _taper: f64,
+    _corner: DraftCorner,
+) -> Result<Body> {
+    refused("extrude tapered between")
+}
+
+/// `extrude` with each run of profile lines that continue one another in a straight line swept
+/// into one side face, and each run of free-form segments that `one_curve` says are pieces of one
+/// curve swept as that curve into one wall (`ExtrudeSides::Whole`). For the Extrude feature;
+/// other builders keep a face per segment.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extrude_whole_sides(
+    _plane: &Plane,
+    _regions: &[Region2],
+    _start: f64,
+    _end: f64,
+    _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Vec<Body>> {
+    refused("extrude whole sides")
+}
+
+/// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
+/// faces around the edges is refused with `crate::KernelError::TooLarge` (`crate::fillet_max`
+/// finds the largest that works).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet(_body: &Body, _edges: &[Vec3], _radius: f64) -> Result<Body> {
+    refused("fillet")
+}
+
+/// The fillet of each edge at its own radius (`radii` in `edges`' order), in one blend.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_each(_body: &Body, _edges: &[Vec3], _radii: &[f64], _turn: FilletTurn) -> Result<Body> {
+    refused("fillet each")
+}
+
+/// `fillet`, its rounds turning at side edges as `turn` says, with the picks whose edges are
+/// gone: where some rounds overflow their faces those are built first, and a picked edge one of
+/// them removes whole is not rounded; a single concave round running off the flat face it rolls
+/// on carries that face on.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_removing(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    refused("fillet removing")
+}
+
+/// Constant-radius rounds set back from the corners at the vertices nearest each point by its
+/// distance, with a patch between the rounds there.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_setback(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    refused("fillet setback")
+}
+
+/// A loft through regions with matching hole counts: hole walls are built alongside the outline
+/// and share the end caps.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_regions(_sections: &[(Plane, Region2)]) -> Result<Body> {
+    refused("loft regions")
+}
+
+/// A solid from a planar loop of straight segments to an apex point off its plane (a pyramid).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_to_point(_plane: &Plane, _lp: &Loop2, _apex: Vec3) -> Result<Body> {
+    refused("loft to point")
+}
+
+/// `loft_to_point` with a tangent tip: the solid closes in a dome instead of a point, its walls
+/// reaching the apex tangent to the plane through it parallel to `plane`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_to_point_tangent(_plane: &Plane, _lp: &Loop2, _apex: Vec3) -> Result<Body> {
+    refused("loft to point tangent")
+}
+
+/// `loft_to_point` following 1…`MAX_LOFT_RAILS` guide `rails` (polylines from the loop
+/// to the apex), `fit` saying how one or two reshape the section on the way. Without rails, the
+/// plain loft to a point.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_to_point_with_rails(_plane: &Plane, _lp: &Loop2, _apex: Vec3, _rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Body> {
+    refused("loft to point with rails")
+}
+
+/// Whether the material of the solids `parts`, placed in one frame, is its own mirror image in
+/// the plane through `origin` square to `normal` (`Modelling::mirror_symmetric`): `None` where
+/// the kernel does not decide it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mirror_symmetric(_parts: &[&Body], _origin: Vec3, _normal: Vec3) -> Result<Option<bool>> {
+    refused("mirror symmetric")
+}
+
+/// `regions` on `plane`, turned by `angle` (radians) about the axis through `axis_origin` along
+/// `axis_dir` (plane coordinates).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn revolve(_plane: &Plane, _regions: &[Region2], _axis_origin: Vec2, _axis_dir: Vec2, _angle: f64) -> Result<Vec<Body>> {
+    refused("revolve")
+}
+
+/// `revolve` with contiguous pieces of the same circle joined before turning each profile.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn revolve_joining_arcs(_plane: &Plane, _regions: &[Region2], _axis_origin: Vec2, _axis_dir: Vec2, _angle: f64) -> Result<Vec<Body>> {
+    refused("revolve joining arcs")
+}
+
+/// `revolve_joining_arcs` and `revolve_whole_sides` at once: contiguous pieces of one circle
+/// joined, and each run of free-form segments that `one_curve` says are pieces of one curve turned
+/// as that curve into one face (`RevolveSides::JoinArcsAndFreeForm`). For the Revolve feature.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn revolve_joining_arcs_and_curves(
+    _plane: &Plane,
+    _regions: &[Region2],
+    _axis_origin: Vec2,
+    _axis_dir: Vec2,
+    _angle: f64,
+    _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Vec<Body>> {
+    refused("revolve joining arcs and curves")
+}
+
+/// `revolve`, as the whole revolution's form where the angle is a full turn.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn revolve_whole(_plane: &Plane, _regions: &[Region2], _axis_origin: Vec2, _axis_dir: Vec2, _angle: f64) -> Result<Vec<Body>> {
+    refused("revolve whole")
+}
+
+/// `revolve` with each run of free-form segments that `one_curve` says are pieces of one curve
+/// turned as that curve into one face (`RevolveSides::JoinFreeForm`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn revolve_whole_sides(
+    _plane: &Plane,
+    _regions: &[Region2],
+    _axis_origin: Vec2,
+    _axis_dir: Vec2,
+    _angle: f64,
+    _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Vec<Body>> {
+    refused("revolve whole sides")
+}
+
+/// A sphere.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sphere(_center: Vec3, _radius: f64) -> Result<Body> {
+    refused("sphere")
+}
+
+/// Split a body into the closed parts on either side of a tool, those on its back first; a body
+/// the tool misses or only nicks comes back whole. Each part's history is over `[body]`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn split_body(_body: &Body, _tool: &SplitTool) -> Result<Vec<Body>> {
+    refused("split body")
+}
+
+/// Split a body with faces of another body exactly as they are, never extended: `faces` (in
+/// `sheet`'s face order) and `face` are the tool, `face` gives the sides. Refused unless they cut
+/// it into closed solids.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn split_body_by_faces(_body: &Body, _sheet: &Body, _face: usize, _faces: &[usize]) -> Result<Vec<Body>> {
+    refused("split body by faces")
+}
+
+/// `split_faces_with_map`, except that a listed face the tool misses is left whole and named
+/// in the third value instead of refusing the split; a tool that misses them all is refused. A
+/// body a held kernel keeps is split by that kernel the same way; a kernel that does not leave
+/// missed faces whole splits every listed face or refuses.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn split_faces_where_crossed(_body: &Body, _faces: &[usize], _tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    refused("split faces where crossed")
+}
+
+/// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
+/// the path; at sharp corners the walls meet in mitres.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep(_plane: &Plane, _region: &Region2, _path: &[PathSeg]) -> Result<Body> {
+    refused("sweep")
+}
+
+/// Sweep a planar region's outer loop along a helix about `axis` through `axis_origin`: `turns`
+/// revolutions (right-handed about `axis`), rising `pitch` per turn, the profile keeping its
+/// attitude to the axis as a screw motion does.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_helix(_plane: &Plane, _region: &Region2, _axis_origin: Vec3, _axis: Vec3, _pitch: f64, _turns: f64) -> Result<Body> {
+    refused("sweep helix")
+}
+
+/// `sweep_helix` with the profile moved off the axis as it turns, `offset` piecewise linear
+/// through `law`'s (turn, offset) pairs; `continuous_flanks` joins the spline walls across
+/// cylinder seams.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_helix_radial(
+    _plane: &Plane,
+    _region: &Region2,
+    _axis_origin: Vec3,
+    _axis: Vec3,
+    _pitch: f64,
+    _turns: f64,
+    _law: &[(f64, f64)],
+    _continuous_flanks: bool,
+) -> Result<Body> {
+    refused("sweep helix radial")
+}
+
+/// A ring torus about the z axis through `center`; needs `major > minor > 0`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn torus(_center: Vec3, _major: f64, _minor: f64) -> Result<Body> {
+    refused("torus")
+}
+
+/// Rotate one face's support about `axis` through `origin` by `angle` radians, then translate
+/// it. The neighbouring faces extend or trim to meet it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn transform_face(_b: &Body, _at: Vec3, _translate: Vec3, _origin: Vec3, _axis: Vec3, _angle: f64) -> Result<Body> {
+    refused("transform face")
+}
+
+/// A surface body trimmed by a tool, keeping what `keep` says. Each kept face is the face it is
+/// a piece of (its history is over `[body]`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn trim_keep(_body: &Body, _tool: &SplitTool, _keep: TrimKeep) -> Result<Body> {
+    refused("trim keep")
+}
+
+/// The wedge of the axis-aligned box `size` from `corner`. Its face at y = `size.y` spans x in
+/// `top_x` and z in `top_z`, each `[low, high]` measured from `corner`; a span past the box flares
+/// that face outward, and a collapsed span makes it an edge (`Primitive::Wedge`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn wedge(_corner: Vec3, _size: Vec3, _top_x: [f64; 2], _top_z: [f64; 2]) -> Result<Body> {
+    refused("wedge")
+}
+
+/// Centroids of `tool`'s planar faces that lie back to back on a planar face of `target`; `None`
+/// where either record doesn't convert or the kernel fails. Bodies are a kernel's, so the stub
+/// build, which has none, has no such call.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn flush_contact_points(_target: &Body, _tool: &Body) -> Option<Vec<[f64; 3]>> {
+    unanswered("flush_contact_points", None)
+}
+
+/// A surface extruded from chains of sketch segments on `plane` from `start` to `end` along its
+/// normal.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extrude_sheet(_plane: &Plane, _chains: &[Vec<Seg2>], _start: f64, _end: f64) -> Result<Body> {
+    refused("extrude sheet")
+}
+
+/// `extrude_sheet` with each run of segments that `one_curve` says are pieces of one curve
+/// swept into one face.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extrude_sheet_whole_curves(
+    _plane: &Plane,
+    _chains: &[Vec<Seg2>],
+    _start: f64,
+    _end: f64,
+    _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    refused("extrude sheet whole curves")
+}
+
+/// A surface turned from chains of sketch segments on `plane` about the axis through
+/// `axis_origin` along `axis_dir`, from `start` round `sweep` (radians).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn revolve_sheet(_plane: &Plane, _chains: &[Vec<Seg2>], _axis_origin: Vec2, _axis_dir: Vec2, _start: f64, _sweep: f64) -> Result<Body> {
+    refused("revolve sheet")
+}
+
+/// `revolve_sheet` as designs saved before it faced its faces built it
+///.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn revolve_sheet_legacy_sides(
+    _plane: &Plane,
+    _chains: &[Vec<Seg2>],
+    _axis_origin: Vec2,
+    _axis_dir: Vec2,
+    _start: f64,
+    _sweep: f64,
+) -> Result<Body> {
+    refused("revolve sheet legacy sides")
+}
+
+/// `revolve_sheet` with each run of segments that `one_curve` says are pieces of one curve
+/// turned into one face.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn revolve_sheet_whole_curves(
+    _plane: &Plane,
+    _chains: &[Vec<Seg2>],
+    _axis_origin: Vec2,
+    _axis_dir: Vec2,
+    _start: f64,
+    _sweep: f64,
+    _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    refused("revolve sheet whole curves")
+}
+
+/// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
+/// largest gap left at its boundaries.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn blend_between(
+    _a: &Body,
+    _picks_a: &[Vec3],
+    _b: &Body,
+    _picks_b: &[Vec3],
+    _orders: [Continuity; 2],
+    _crown: [f64; 2],
+    _align: Option<[Vec3; 2]>,
+    _seam: Option<[Vec3; 2]>,
+    _samples: usize,
+    _stitch: bool,
+) -> Result<(Body, f64)> {
+    refused("blend between")
+}
+
+/// Faces of a body, picked by points on them, copied out as a surface body.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn copy_faces(_body: &Body, _at: &[Vec3]) -> Result<Body> {
+    refused("copy faces")
+}
+
+/// One rim of `body` closed on `support`'s face `face`, to `tolerance`
+///.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_edges_on_face(_body: &Body, _at: &[Vec3], _support: &Body, _face: usize, _tolerance: f64) -> Result<Body> {
+    refused("patch edges on face")
+}
+
+/// A body with the faces `faces` (indices in its face order) taken away and the gap left open
+///.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn remove_faces(_body: &Body, _faces: &[usize]) -> Result<Body> {
+    refused("remove faces")
+}
+
+/// A surface body with the picked faces turned over.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn reverse_faces(_body: &Body, _at: &[Vec3]) -> Result<Body> {
+    refused("reverse faces")
+}
+
+/// Surface bodies sewn along edges that coincide within `tol`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch(_bodies: &[&Body], _tol: f64) -> Result<Body> {
+    refused("stitch")
+}
+
+/// A body's faces taken apart: each picked face its own surface body, and the faces left, if
+/// any, one surface body.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn unstitch(_body: &Body, _at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    refused("unstitch")
+}
+
+/// The point halfway along the edge each of `picks` takes, as a blend takes it (`blend_edges`),
+/// one per pick and in their order: where a moved copy of the body finds the same edge again. A
+/// pick itself need not: at the vertex two edges share (the halves of a rim a seam splits) it is
+/// as near to each, and on a copy rounding takes either (#16934). The middle is on the edge's own
+/// curve, at the middle of its parameter interval. Picks that find no edge are refused.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn blend_edge_middles(_body: &Body, _picks: &[Vec3]) -> Result<Vec<Vec3>> {
+    refused("blend edge middles")
+}
+
+/// The edge each pick takes, as a blend takes it (an index in the body's edge order, the order
+/// of its mesh's edges): the nearest, and at a vertex where a seam or a smooth join meets a sharp
+/// edge (a cylinder's seam at its rim), the sharp edge. Picks that find no edge are refused.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
+    refused("blend edges")
+}
+
+/// `fillet_max` for each group of the edges that may limit each other's radius (sharing a
+/// face or a vertex, directly or through other edges in the group), so a round that fits isn't
+/// reduced for a tight edge elsewhere. The radius per edge (in `edges`' order) and the result,
+/// `Ok(None)` when no radius fits. One radius for all (as `fillet_max`) when the groups,
+/// each reduced to fit, are too large together, or there are too many to search (each search is
+/// up to 22 fillets, and this runs in the live preview). Any failure other than a refusal as too
+/// large is the error.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_max_each(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn, _hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
+    refused("fillet max each")
+}
+
+/// Whether each pick takes a smooth edge, as a blend takes it (`blend_edges`): its faces meet
+/// tangentially all along it, so a blend of it is refused (there is nothing to round).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn smooth_picks(_body: &Body, _picks: &[Vec3]) -> Result<Vec<bool>> {
+    refused("smooth picks")
+}
+
+/// `made` (a boundary surface) sewn into `target` along the edges they share: one body, a solid
+/// when it closes the gap. Refused when they share no edge.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn boundary_join(_target: &Body, _made: &Body) -> Result<Body> {
+    refused("boundary join")
+}
+
+/// The edges of `body` a path, rail or boundary pick of edges `edges` (the record's edge indices,
+/// which are the display's) stands for with its curve chain: the picked edges (each once, in
+/// order), then every edge that continues one of them within `angle` radians at a shared vertex,
+/// and so on, stopping at a branch (`solidcore_ops::tangent::curve_chain_ordered`). Unlike a
+/// blend's chain (`crate::tangent_chain_edges`) the faces play no part.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn curve_chain_of_edges(_body: &Body, _edges: &[usize], _angle: f64) -> Result<Vec<usize>> {
+    refused("curve chain of edges")
+}
+
+/// Choose the per-profile axis sign whose positive rotation follows the sketch normal.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn canonical_revolve_axis(_plane: &Plane, _region: &Region2, _axis_origin: Vec2, _axis_dir: Vec2) -> Result<Vec3> {
+    refused("canonical revolve axis")
+}
+
+/// Where the line along `sketch`'s normal through `point` meets `plane`, as a level along that
+/// normal (`solidcore_ops::prism::level_on_plane`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn level_on_plane(_sketch: &Plane, _point: Vec3, _plane: &Plane) -> Result<f64> {
+    refused("level on plane")
+}
+
+/// Offset every segment of a loop to its right by `d` (outward for a region's outer loop and
+/// holes alike), each segment as one of the same kind (`None`: a line the offset swallows, whose
+/// neighbours now meet at one point). Loops of arcs on one circle, and loops of lines, arcs and
+/// free curves (spline and conic pieces, such as the outlines of text) where the arcs meet their
+/// neighbours tangentially are supported.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_loop(_lp: &Loop2, _d: f64) -> Result<Vec<Option<Seg2>>> {
+    refused("offset loop")
+}
+
+/// The path as a polyline: its first point, then each segment's points (arcs within 0.01 mm of
+/// their chords).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_polyline(_path: &[PathSeg]) -> Result<Vec<Vec3>> {
+    refused("path polyline")
+}
+
+/// The least and the most of `to`'s level above `sketch` less `from`'s over the profiles' outer
+/// loops (`solidcore_ops::prism::plane_gap`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn plane_gap(_sketch: &Plane, _from: &Plane, _to: &Plane, _regions: &[Region2]) -> Result<(f64, f64)> {
+    refused("plane gap")
+}
+
+/// `plane` moved by `by` along `sketch`'s normal (`solidcore_ops::prism::plane_raised`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn plane_raised(_sketch: &Plane, _plane: &Plane, _by: f64) -> Result<Plane> {
+    refused("plane raised")
+}
+
+/// The least and the most level of `plane` above `sketch` over the profiles' outer loops
+/// (`solidcore_ops::prism::plane_rise`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn plane_rise(_sketch: &Plane, _plane: &Plane, _regions: &[Region2]) -> Result<(f64, f64)> {
+    refused("plane rise")
+}
+
+/// The solid of revolution about the line through `at` along `dir` of the profile `pts`, each point
+/// as (distance from the axis, height above `at` against `dir`). Nothing when no solid can be made.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn revolve_about_axis(_at: Vec3, _dir: Vec3, _pts: &[[f64; 2]]) -> Vec<Body> {
+    unanswered("revolve_about_axis", Vec::new())
+}
+
+/// Which side of `from` and of `to` holds what lies between them along `travel`, `true` for the
+/// side each plane's normal points to (`solidcore_ops::prism::slab_sides`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn slab_sides(_travel: Vec3, _from: &Plane, _to: &Plane) -> Result<(bool, bool)> {
+    refused("slab sides")
+}
+
+/// Delete faces (indices in the body's face order, as in its mesh's `tri_face`) and heal the
+/// gap by extending the neighbours. The result's history is over `[body]`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn delete_faces(_body: &Body, _faces: &[usize]) -> Result<Body> {
+    refused("delete faces")
+}
+
+/// The dome of `height` on face `face` of `b` (a face index of the body's record): `shape` is
+/// the cap's shape, and `reverse` would cut it into the body (refused until it is built).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn dome(_b: &Body, _face: usize, _height: f64, _shape: DomeShape, _reverse: bool) -> Result<Body> {
+    refused("dome")
+}
+
+/// Whether a screw motion sweeps `region` on `plane` without folding over itself: about `axis`
+/// through `axis_origin`, rising `pitch` per turn. Per radian of turn a point `r` from the axis
+/// origin moves `k × r + (pitch / 2π) k`, so its speed across the plane, along the plane's unit
+/// normal `n`, is `n · (k × r) + (pitch / 2π) (n · k)`: affine over the plane. While it keeps one
+/// sign over the whole profile, every point of the profile leaves the plane on the same side and
+/// the sweep is a solid (a plane across the axis: a twisted extrusion, each slice square to the axis
+/// the profile turned, volume area × height; a plane parallel to the axis off it: volume
+/// 2π · turns · area · the centroid's distance from the line in the plane nearest the axis).
+/// Where it changes sign or reaches zero inside the profile, the profile sweeps back over
+/// itself. A section in one half-plane through the axis is not tested here: there the speed is
+/// the distance from the axis. Solidcore's test of that half-plane refuses a section that crosses
+/// the axis on a plane through it, whose two sides' coils meet along the axis alone (#23808).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn require_unfolded_screw_section(_plane: &Plane, _region: &Region2, _axis_origin: Vec3, _axis: Vec3, _pitch: f64) -> Result<()> {
+    refused("require unfolded screw section")
+}
+
+/// The isoparametric curve of face `face` of `body` through the point `at` on it, the pieces of
+/// it inside the face, each as its exact record curve on its interval: along the surface's first
+/// parameter (`along_u`; around a cylinder, cone, sphere or torus) or its second (along them).
+/// On a B-spline surface the curve is the surface's row at the point's other parameter (each
+/// control point the column through it evaluated there, exactly); on an analytic surface its
+/// line or circle. The pieces are where the curve crosses the face's loops (their pcurves).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn iso_curves(_body: &Body, _face: usize, _at: Vec3, _along_u: bool) -> Result<Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+    refused("iso curves")
+}
+
+/// A loft through `sections` (2…50 closed loops, in order) that follows `centerline`, a chain
+/// of lines and arcs meeting tangent that crosses the plane of every section once, in the
+/// sections' order.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_along_centerline(_sections: &[(Plane, Loop2)], _centerline: &[PathSeg]) -> Result<Body> {
+    refused("loft along centerline")
+}
+
+/// Whether `rail` (a polyline) runs through the middle of every one of `sections` (closed loops
+/// on their planes, in loft order) rather than along their outlines (T-5169): solidcore's
+/// (`solidcore_ops::sweep::centerline::rail_through_middles`). Such a rail cannot guide the
+/// loft, as it touches no section, but it is the loft's centerline.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn loft_rail_runs_through_middles(_sections: &[(Plane, Loop2)], _rail: &[Vec3]) -> bool {
+    unanswered("loft_rail_runs_through_middles", false)
+}
+
+/// The length along a loft section's outline polyline `points` at each of its points, from 0 at
+/// the first, and whether it closes (solidcore's `solidcore_ops::sweep::loft_outline_lengths`).
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn loft_outline_lengths(_points: &[Vec3]) -> (Vec<f64>, bool) {
+    unanswered("loft_outline_lengths", (Vec::new(), false))
+}
+
+/// The place along a loft section's outline polyline `points` (its length from the first point;
+/// `lengths` as `loft_outline_lengths` gives them) of its point nearest `point` (solidcore's
+/// `solidcore_ops::sweep::loft_outline_place`).
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn loft_outline_place(_points: &[Vec3], _lengths: &[f64], _point: Vec3) -> f64 {
+    unanswered("loft_outline_place", f64::NAN)
+}
+
+/// The fraction (0 to 1) of a curve given as `pieces` of equal share nearest `point`, and how far
+/// it is, searching piece `hint` alone where it is given (solidcore's
+/// `solidcore_ops::sweep::profile_curve_fraction`). `None` for no pieces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn profile_curve_fraction(_pieces: &[Seg2], _point: Vec2, _hint: Option<usize>) -> Result<Option<(f64, f64)>> {
+    refused("profile curve fraction")
+}
+
+/// The point at `fraction` (0 to 1) of a curve given as `pieces` of equal share (solidcore's
+/// `solidcore_ops::sweep::profile_curve_point`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn profile_curve_point(_pieces: &[Seg2], _fraction: f64) -> Result<Vec2> {
+    refused("profile curve point")
+}
+
+/// Rebuild the face of `body` picked by `faces` (points on it) so that its boundary nearest the
+/// chain of `target`'s edges picked by `target_pick` takes that chain's place and repeats the
+/// target's own shape along it up to `order` — position, tangent, curvature vector, and the
+/// change of that curvature vector along the direction the match leaves in. The boundary
+/// opposite keeps its place and the original surface's own frame, and the middle is shaped to
+/// stay as close to the original surface as the conditions allow. Its history is over
+/// `[body, target]`: the face is the body's face, modified; its edges are new.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn match_surface(_body: &Body, _faces: &[Vec3], _target: &Body, _target_pick: &[Vec3], _order: Continuity) -> Result<Body> {
+    refused("match surface")
+}
+
+/// Create a reduced copy using SolidCore's checked connectivity, without import-time welding.
+/// Exact repeated facets are removed before simplification; closed results repaired by duplicate
+/// removal use the outward-winding convention. Returns the mesh and its achieved triangle count;
+/// it may exceed the target.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn reduce_mesh(_body: &Body, _target: usize) -> Result<(Body, usize)> {
+    refused("reduce mesh")
+}
+
+/// Whether B-rep bodies `a` and `b` are apart: their exact boxes, each grown by twice its
+/// record's tolerance (as `union_apart` takes them), do not meet. Never for a mesh body. The
+/// way to skip work on bodies that cannot meet: a mesh's box is not the body's.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn apart(_a: &Body, _b: &Body) -> Result<bool> {
+    refused("apart")
+}
+
+/// `body` cut by every one of `planes` at once, keeping what lies on the side each normal points away from (the
+/// side `half_space` keeps with `positive` false): one boolean with their common region, made of boxes, where
+/// cutting plane by plane would be one each. Planes its box lies wholly behind are passed over, and none left is no
+/// boolean. Also the region cut with (`None` when no plane cut).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn behind_planes(_body: &Body, _planes: &[Plane]) -> Result<(Option<Body>, Option<Body>)> {
+    refused("behind planes")
+}
+
+/// The part of a body on one side of a plane (`None` when nothing is there), and the tool it is
+/// cut with: the part is the body's intersection with `half_box` (the tool), whose history it
+/// carries, over the body and the box. The box's face in the plane, the part's cut face, is its
+/// start cap on the positive side and its end cap on the negative side.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn half_space(_body: &Body, _plane: &Plane, _positive: bool) -> Result<(Option<Body>, Body)> {
+    refused("half space")
+}
+
+/// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
+/// construction face roles are cleared before the intersection.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn intersect_prism(_body: &Body, _plane: &Plane, _region: &Region2, _start: f64, _end: f64) -> Result<Option<Body>> {
+    refused("intersect prism")
+}
+
+/// Bodies the caller knows are apart (no two meet or touch), as one body of several pieces,
+/// without any intersection work: `union_apart` without its check, for tools whose making
+/// shows they are apart. Each face and edge of the result is its piece's own (its history over
+/// `bodies`). `None` for fewer than two bodies or a mesh.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn join_apart(_bodies: &[Body]) -> Result<Option<Body>> {
+    refused("join apart")
+}
+
+/// Candidate index pairs `[a, b]` (`a < b`) of `pieces` whose exact bounding boxes (each grown
+/// by its record tolerance) meet, swept along x. Pieces whose exact bounds are unavailable or
+/// non-finite are conservatively paired with every other piece.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn overlapping_piece_pairs(_pieces: &[Body]) -> Vec<[usize; 2]> {
+    unanswered("overlapping_piece_pairs", Vec::new())
+}
+
+/// `transform_matrix` for showing a body where an assembly places it (world placement).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn place_matrix(_body: &Body, _m: [[f64; 4]; 4]) -> Result<Body> {
+    refused("place matrix")
+}
+
+/// The union of bodies when no two of them meet or touch, as one body of several pieces (see
+/// `join_apart`); `None` when fewer than two are given, one is a mesh, or two of them are not
+/// apart (their exact boxes, grown by the bodies' tolerances, overlap; two bodies whose vertex
+/// boxes overlap are not apart without measuring the exact boxes).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn union_apart(_bodies: &[Body]) -> Result<Option<Body>> {
+    refused("union apart")
+}
+
+/// The point a fraction `t` of the way along `path` (its segments end to end) by arc length, and
+/// the unit direction of travel there: 0 is where the path starts, 1 where it ends. Each
+/// segment's length and its point at a length are exact (`PathSeg::length`,
+/// `PathSeg::along`): closed forms for lines and arcs, the arc-length parameter of a free-form
+/// span. A `t` outside 0…1 is refused: the path does not go on past its ends.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn along_path(_path: &[PathSeg], _t: f64) -> Result<(Vec3, Vec3)> {
+    refused("along path")
+}
+
+/// The record curve `c` on `[t0, t1]` as path segments (`edge_path`); the numbers are checked
+/// first (they may come from a design file).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn curve_path(_c: &solidcraft_kernel_api::record::brep::Curve, _: [f64; 2]) -> Result<Vec<PathSeg>> {
+    refused("curve path")
+}
+
+/// Edge `edge` of `body` (its index in the body's edge order) as the path segments that are its
+/// curve exactly, from its start vertex to its end: a line, an arc, rational quadratic spans of
+/// an ellipse, the lines of a polyline, the Bézier spans of a B-spline between its knots. An
+/// intersection curve, which the record holds only as its surfaces and a leader near it, is
+/// refused.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn edge_path(_body: &Body, _edge: usize) -> Result<Vec<PathSeg>> {
+    refused("edge path")
+}
+
+/// The face `face` of `body` through `at` cut along `along` by the plane through `at` that holds
+/// the face's normal there (its exact normal from the record) and `along`: SMLib's section curves
+/// on that face, as record curves on their intervals.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn face_section_along(
+    _body: &Body,
+    _face: usize,
+    _at: Vec3,
+    _along: Vec3,
+) -> Result<Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+    refused("face section along")
+}
+
+/// The sketch segments `segs` on `plane` projected along `direction` (pointing from them toward
+/// the face) onto the face of `body` at `face_at`, as the record curves SMLib's projection makes
+/// (one per piece of the projection that stays on the face), each on its interval.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn project_onto_face(
+    _body: &Body,
+    _face_at: Vec3,
+    _plane: &Plane,
+    _segs: &[Seg2],
+    _direction: Vec3,
+) -> Result<Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+    refused("project onto face")
+}
+
+/// A tool grown for a cut's clearance: the faces of the closed solid `b` (every face, or the
+/// faces at the points `faces`) moved `distance` along their outward normals (negative: in), the
+/// faces around them extended or trimmed to meet them. With `round`, each edge between two moved
+/// faces that the move opens (convex for a tool grown, concave for one shrunk) is rounded with
+/// that radius; a radius equal to the distance makes every point of a moved face's surround the
+/// distance from the tool, as a rolling ball. A radius too large for the faces round an edge is
+/// the fillet's refusal (`KernelError::TooLarge`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_tool(_b: &Body, _faces: Option<&[Vec3]>, _distance: f64, _round: Option<f64>) -> Result<Body> {
+    refused("offset tool")
+}
+
+/// The depth margin the fill of the channel between `left` and `right` keeps from what a face
+/// touches, solidcore's (`solidcore_ops::prism::fill_margin`): for a caller that compares walls
+/// against the fill's own margin rather than computing it again.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fill_margin(_left: &[Seg2], _right: &[Seg2]) -> Result<f64> {
+    refused("fill margin")
+}
+
+/// The same planar boolean, with each result boundary's exact input sources alongside its
+/// segments. Unknown sources remain unknown; callers must not use them as certified names.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn planar_regions_boolean_with_history(_a: &[Region2], _b: &[Region2], _op: BoolOp, _tolerance: f64) -> Result<Vec<RegionWithHistory>> {
+    refused("planar regions boolean with history")
+}
+
+/// A split tool of 3D curves (`wires`, each its segments end to end) for the faces `faces` of
+/// `body`: each swept along `along`, or with none along the mean normal of the faces at the curve
+/// (at each of its sample points the normal at the nearest point of the nearest face,
+/// `solidcore_ops::curve_sweep::sweep_direction`). Refused: no curves, a curve with no segments
+/// or a point that is not finite, a zero direction, normals that cancel out, and a sweep that
+/// lies in the face's tangent plane, or within 1° of it, at every sample of a curve (the sheet
+/// would touch the face, or cross it too shallowly for where it crosses to be reliable,
+/// `solidcore_ops::curve_sweep::ALONG_FACE`, for the curve's whole length).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn curves3d_tool(_body: &Body, _faces: &[usize], _wires: Vec<Vec<PathSeg>>, _along: Option<Vec3>) -> Result<SplitTool<'static>> {
+    refused("curves3d tool")
+}
+
+/// `tool`, a prism run on past the surface of `face` of `target`, cut at that surface carried on
+/// past the face's edges (a plane without end, a cylinder, cone, sphere or torus along its
+/// surface), keeping the pieces that start at `start`: no on-face test, as the whole profile ends
+/// on the extended surface. `None` when a kept piece still has its end cap at `far`: the
+/// surface does not cross the prism's path over some of the profile (a cone's apex side, a plane
+/// running along the path), so that part has no end.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn face_split_extended(_tool: &Body, _target: &Body, _face: usize, _plane: &Plane, _start: f64, _far: f64) -> Result<Option<Vec<Body>>> {
+    refused("face split extended")
+}
+
+/// `tool`, a prism through the surface of `face` of `target` (run on past it), cut at that
+/// surface (extended) where it crosses it the way it does at `near`, a point of the face
+/// (`split_at_facing_side`: on a cylinder the half the face lies on, #20389), keeping the
+/// pieces that start at `start`: the planar faces square to
+/// `plane`'s normal at that height along it. Whether the start lies in air or inside the
+/// target's material does not matter, and a piece never passes the face.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn face_split_if_on_face(
+    _tool: &Body,
+    _target: &Body,
+    _face: usize,
+    _near: Vec3,
+    _plane: &Plane,
+    _start: f64,
+    _far: f64,
+) -> Result<Option<Vec<Body>>> {
+    refused("face split if on face")
+}
+
+/// Whether `body` has a planar face square to `plane`'s normal at `height` along it (a prism's
+/// cap there), by the body's own tolerance never over a quarter of `span`
+/// (`solidcore_ops::cap::is_square_plane_at_height`).
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn has_cap_at(_body: &Body, _plane: &Plane, _height: f64, _span: f64) -> bool {
+    unanswered("has_cap_at", false)
+}
+
+/// `tool`, a prism run along `travel`, cut at the surface of face `face` of `sheet` where it
+/// crosses that surface the way it does at `near` (a point of the face): the pieces, as
+/// `split_body` gives them. A cylinder, extended, meets a line along the travel twice, once on
+/// each half of it either side of its axis, and only the half the face's pick lies on ends the
+/// tool there (#20389): the tool is cut by that half, its long edges carried on tangentially
+/// along the travel (back the way it came where the tool leaves the cylinder at the pick, on
+/// ahead where it goes in), a smooth sheet a line along the travel crosses once at most; the
+/// sheet reaches past the tool every way. Every other surface (and a travel along the axis, or a
+/// pick on the cylinder's edge as seen along the travel) splits at the face's surface extended,
+/// as `split_body` does.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn split_at_facing_side(_tool: &Body, _sheet: &Body, _face: usize, _near: Vec3, _travel: Vec3) -> Result<Vec<Body>> {
+    refused("split at facing side")
+}
+
+/// Replace a complete planar face by a matched open skin.
+/// Returns `None` unless positive-weight control hulls prove that the skin lies
+/// on the opposite side of a separating plane (union), or inside every half-space of a convex polyhedron (cut).
+/// The sewn result must be one valid closed shell. History is over `[base, skin]`.
+/// This deliberately does not qualify intersecting or unsupported surfaces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn replace_matched_face(_base: &Body, _face: usize, _skin: &Body, _cut: bool, _tolerance: f64) -> Result<Option<Body>> {
+    refused("replace matched face")
+}
+
+/// Two surface bodies trimmed by each other: `a` cut where `b`'s surface (extended) meets it,
+/// keeping what `keep_a` says, and `b` by `a`'s, keeping `keep_b`. A surface that stops short of
+/// the other is extended to meet it when `extend` is set (naturally, its nearest boundary edge
+/// up to the other's surface), else that is an error; one that ends on the other is kept whole.
+/// Each body must be one face (its surface is the other's tool). The results' histories are over
+/// `[a]` and `[b]`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _extend: bool) -> Result<(Body, Body)> {
+    refused("mutual trim")
+}
+
+/// A surface body split by the complete bounded surface body `sheet` into its connected regions,
+/// each region its own body: the faces are cut where the sheet's faces meet them, as they are
+/// and never extended, as `trim_sheet_keep` cuts them. Every region is kept, so together the
+/// parts are the whole of `body`. `None` when the sheet separates no region of `body` (it
+/// misses it, only touches it, or ends inside a face): one of several tools may cross only some
+/// of the pieces the others leave. Each part's history is over `[body]`, each face the face of
+/// `body` it is a piece of. `body` may be closed: a closed sheet (a full turn of a surface, which
+/// `Body::is_surface` cannot tell from a solid) splits into open regions the same way, so the
+/// caller decides that `body` is a surface.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn split_sheet_where_it_cuts(_body: &Body, _sheet: &Body) -> Result<Option<Vec<Body>>> {
+    refused("split sheet where it cuts")
+}
+
+/// The walls of a surface extrude (`walls`, swept along `along`) cut where they first run into
+/// `bodies`, as solidcore-ops does it (`solidcore_ops::stop::stop_at_bodies`): each body's
+/// faces exactly as they are, bounded where they end and never extended, imprinted on the walls
+/// in turn. The pieces kept are those joined to the walls' start, without crossing an edge a
+/// body cut: `starts` are corners of the walls at their start, one on each chain. Mesh bodies
+/// and bodies apart from the walls cut nothing.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stop_at_bodies(_walls: &Body, _bodies: &[&Body], _starts: &[Vec3], _along: Vec3) -> Result<(Body, bool)> {
+    refused("stop at bodies")
+}
+
+/// A surface body trimmed along sketch curves (chains of segments in `plane`) dropped square
+/// onto it: each point of a curve goes to its foot on a face's surface (the nearest point of
+/// that surface, along its normal there), wherever the sketch lies, and each chain cuts the
+/// faces it bounds a region on (solidcore's `trim::trim_by_dropped_curves`); a chain that bounds
+/// no region on any face is refused, never left out. Dropped
+/// curves have no one side, so every point of `keep` picks the region of the face nearest it,
+/// as it does for a tool of several sketch curves. Each kept face is the face it is a piece of
+/// (the result's history is over `[body]`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn trim_dropped_keep(_body: &Body, _plane: &Plane, _curves: &[Vec<Seg2>], _keep: TrimKeep) -> Result<Body> {
+    refused("trim dropped keep")
+}
+
+/// Trim by the complete bounded cutting sheet, keeping the connected regions picked by
+/// `keep`. A multi-face sheet has no single global side: `Side` picks its connected region,
+/// as it does for a tool of several sketch curves. The result's history is over `[body]`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn trim_sheet_keep(_body: &Body, _sheet: &Body, _keep: TrimKeep) -> Result<Body> {
+    refused("trim sheet keep")
+}
+
+/// The faces at `a` and `b` of a surface body rounded between two surfaces, refused when either
+/// point is nearer a round (a face the body's history says a fillet or chamfer made from an edge)
+/// than to its own face, or both are on one face: the check `rounded_parts` makes, for a body
+/// that is kept whole.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn check_round_picks(_body: &Body, _a: Vec3, _b: Vec3) -> Result<()> {
+    refused("check round picks")
+}
+
+/// `extrude_sheet` with leaning walls: the side walls of `crate::extrude_tapered_between`'s
+/// solids, without their caps. Each region stands as drawn on `plane` moved `start` along its
+/// normal and is swept from there to `end` (offsets in mm), its walls leaning by `taper` as they
+/// go (radians; positive grows the region, so its outer wall leans out and the walls of its holes
+/// lean in), its sharp corners closed by its rule in `corners` (one a region, as each solid
+/// takes its own). Every loop closes: a wall leans away from the inside of its loop, which an
+/// open chain does not have. Each region's solid is built and its caps left out, so what the
+/// solid refuses (a taper that closes the region before the far end, a hole that meets the outer
+/// wall) is refused here for the same reason. The walls form one surface body facing out of the
+/// regions; each face comes from the profile segments the solid's wall does, numbered through
+/// the regions in order (each its outer loop, then its holes).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extrude_sheet_tapered(_plane: &Plane, _regions: &[Region2], _corners: &[DraftCorner], _start: f64, _end: f64, _taper: f64) -> Result<Body> {
+    refused("extrude sheet tapered")
+}
+
+/// Whether the ends of an ordered planar section meet, at the sketch chain's join tolerance.
+/// This distinguishes a loop from an open chain; it does not validate the section.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn loft_section_closed(_chain: &[Seg2]) -> bool {
+    unanswered("loft_section_closed", false)
+}
+
+/// Whether a planar sketch chain spans a plane of its own (solidcore's
+/// `loft_section_spans_plane`): a section `loft_sheet_square_ends` can be square to.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn loft_section_spans_plane(_chain: &[Seg2]) -> bool {
+    unanswered("loft_section_spans_plane", false)
+}
+
+/// An uncapped loft through two closed planar sketch sections with a single G1 end. The
+/// original segments are the position constraints and name the walls; `tangent_at` selects
+/// section 0 or 1, `crown` shapes that end, and `faced` sets the side of the sheet as in
+/// `loft_sheet_with_rails`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_planar_g1(_sections: &[(Plane, Vec<Seg2>); 2], _tangent_at: usize, _crown: f64, _faced: bool) -> Result<Body> {
+    refused("loft sheet planar g1")
+}
+
+/// `loft_sheet_shaped` whose ends meet the straight extrusion of their section square to its
+/// plane (#20545), as a solid loft's do (`LoftShape::continuity`): `continuity[e]` `g0` passes
+/// through that section, `g1` leaves it square to its plane, `g2` also with no bend across it,
+/// `g3` also with no change of that bend, all exactly (solidcore's square ends,
+/// `solidcore_ops::sweep::loft_sheet_with_ends`). `crown[e]` (−0.9 to 3) scales how fast a square
+/// end leaves, as the sampled blend's crown does: 0 at the speed of the straight way to the next
+/// section. The sections are planar sketch chains, joined as `loft_sheet_shaped` takes them, with
+/// no rails, connectors or end angles; at least one end is above `g0`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_square_ends(
+    _sections: &[(Plane, Vec<Seg2>)],
+    _joins: &[Vec<bool>],
+    _faced: bool,
+    _continuity: [Continuity; 2],
+    _crown: [f64; 2],
+) -> Result<Body> {
+    refused("loft sheet square ends")
+}
+
+/// A planar surface filling a sketch region. Its history has no operands: the face is new.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_region(_plane: &Plane, _region: &Region2) -> Result<Body> {
+    refused("patch region")
+}
+
+/// The faces of a surface body rounded between two surfaces along one seam or more, as surface
+/// bodies: the face at `a`, then the rounds, rounds that share an edge together as one body, in
+/// the order of the seam edges they were made from. Their histories are over `[body]`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn rounded_parts(_body: &Body, _a: Vec3, _b: Vec3) -> Result<(Body, Vec<Body>)> {
+    refused("rounded parts")
+}
+
+/// Form a symmetric wall by joining two one-sided half walls. Require the join
+/// to keep both offset skins whole and remove the common source skin.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn thicken_opposite_sides(_body: &Body, _thickness: f64) -> Result<(Body, History)> {
+    refused("thicken opposite sides")
+}
+
+/// Per edge (in `Body::edges` order): is it a seam of a curved surface, between two pieces of it
+/// or where one face of it meets itself (a whole turn of a cylinder, its seam used twice)?
+/// `mesh` is the body's tessellation, whose edges are the record's.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn seam_flags(_b: &Body, _mesh: &Mesh) -> Vec<bool> {
+    unanswered("seam_flags", Vec::new())
+}
+
+/// The record edges (in `Body::edges` order, sorted, `edge` among them) that are one edge to the
+/// user with `edge`: the pieces a seam of a curved surface cuts it into. A sphere cut by a slot
+/// ends its seam on the slot's rim, so that rim's arc is two record edges where its mirror image
+/// is one (#16122). Two edges are one through a vertex they share when both lie between the same
+/// two faces (or pieces of one curved surface, split only by seams), neither is a seam
+/// (`seam_flags`), every other edge at the vertex is a seam (or there is none), and one runs
+/// on into the other there, their exact curves' tangents within `crate::smooth_edges::ANGLE`
+/// of one line. A real corner, two tangent arcs of different radii and an authored split (a
+/// line Split Face made, even across a curved face) leave a non-seam edge or a turn at the
+/// vertex, so they stay apart. So do the pieces on either side of a point where the two faces
+/// touch but cross along the pieces (a mitre's ellipse between two tubes, where the tubes are
+/// tangent): a blend takes each side on its own. Just `edge` for a seam, an index out of range or a mesh body.
+/// Reads exact geometry only (the record, or what the kernel holding the body gives), never a
+/// mesh; each step scans the body's edges once.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn whole_edge(_b: &Body, _edge: usize) -> Vec<usize> {
+    unanswered("whole_edge", Vec::new())
+}
+
+/// The faces nearest `at` moved `distance` along their normals.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_faces(_b: &Body, _at: &[Vec3], _distance: f64) -> Result<Body> {
+    refused("offset faces")
+}
+
+/// The body hollowed to `thickness`, open at the faces nearest `open`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
+    refused("shell")
+}
+
+/// The isoparametric curves of face `face` of `body` for Isocurve Analysis, `count` each way.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn iso_grid(_body: &Body, _face: usize, _count: usize, _chord: f64) -> Result<Vec<solidcraft_kernel_api::op_values::IsoLine>> {
+    refused("iso grid")
+}
+
+/// Where `a` (or its faces `a_face`) meets `b` (or its faces `b_face`): the edges where they meet,
+/// their points at `chord` mm.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn meeting_edges(
+    _a: &Body,
+    _a_face: Option<&[usize]>,
+    _b: &Body,
+    _b_face: Option<&[usize]>,
+    _chord: f64,
+) -> Result<Vec<solidcraft_kernel_api::op_values::MeetingEdge>> {
+    refused("meeting edges")
+}
+
+/// A ruled surface along the picked edges, with the interior control points of free strips' far
+/// curves given.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn ruled_surface_with(_body: &Body, _at: &[Vec3], _r: &solidcraft_kernel_api::op_values::Ruled, _handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
+    refused("ruled surface with")
+}
+
+/// How far an extension goes, over the stub's body.
+pub type ExtendLimit<'a> = solidcraft_kernel_api::op_values::ExtendLimit<'a, Body>;
+/// What an extension of a surface does, over the stub's body.
+pub type ExtendOptions<'a> = solidcraft_kernel_api::op_values::ExtendOptions<'a, Body>;
+
+/// The faces at `at` extended past their edges as `opts` says.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extend_surface(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<Body> {
+    refused("extend surface")
+}
+
+/// Face `face` with its holes `holes` (and its outer trim, when `outer`) removed.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn untrim(_body: &Body, _face: usize, _holes: solidcraft_kernel_api::op_values::UntrimHoles, _outer: bool, _in_place: bool) -> Result<Body> {
+    refused("untrim")
+}
+
+/// An offset of an edge or curves along face `face`, `distance` toward `toward`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_on_face(
+    _body: &Body,
+    _face: usize,
+    _from: solidcraft_kernel_api::op_values::OffsetFrom<'_>,
+    _distance: f64,
+    _toward: Vec3,
+    _tolerance: f64,
+) -> Result<solidcraft_kernel_api::op_values::FaceOffset> {
+    refused("offset on face")
+}
+
+/// Where a loft end's arrows point: unanswered in the stub build.
+#[must_use]
+pub fn loft_end_arrows(_given: &solidcraft_kernel_api::op_values::LoftArrowsGiven) -> Option<(Vec3, Option<Vec3>)> {
+    unanswered("loft_end_arrows", None)
+}

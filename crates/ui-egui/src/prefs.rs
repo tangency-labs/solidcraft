@@ -10057,6 +10057,48 @@ mod tests {
         }
     }
 
+    /// #9083: every built-in theme's name shows whole on its card at 1280 x 720 (one line, no
+    /// ellipsis), paging the row from start to end.
+    #[test]
+    fn every_built_in_theme_name_shows_whole_on_its_card() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.call("ui.prefs", json!({"theme":"dark","language":"en","open":"Appearance"}));
+        h.frames(4);
+        let choices = theme_choices(&h.app);
+        for _ in 0..=choices.len() {
+            if crate::scenario::rect_of("prefs:theme_previous").is_none() {
+                break;
+            }
+            h.step(&json!({"click":{"handle":"prefs:theme_previous"}})).unwrap();
+            h.frames(3);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..=choices.len() {
+            for shape in &h.shapes {
+                crate::test_support::each_shape(&shape.shape, &mut |shape| {
+                    if let egui::Shape::Text(text) = shape
+                        && let Some((id, name)) = choices.iter().find(|(_, name)| *name == text.galley.job.text)
+                        && let Some(card) = crate::scenario::rect_of(&format!("prefs:theme:{id}"))
+                        && card.contains(text.pos + text.galley.size() / 2.0)
+                    {
+                        let rows: Vec<_> = text.galley.rows.iter().map(|row| row.text()).collect();
+                        assert_eq!(rows, [name.as_str()], "{id}: one line, no ellipsis");
+                        seen.insert(id.clone());
+                    }
+                });
+            }
+            if crate::scenario::rect_of("prefs:theme_next").is_none() {
+                break;
+            }
+            h.step(&json!({"click":{"handle":"prefs:theme_next"}})).unwrap();
+            h.frames(3);
+        }
+        assert_eq!(seen, choices.into_iter().map(|(id, _)| id).collect(), "every card's name was checked");
+        h.call("ui.prefs", json!({"button":"cancel"}));
+    }
+
     /// #11445: the theme row opens on the theme in use each time Preferences or its page shows it,
     /// and the arrows still move it freely while it stays in view.
     #[test]
