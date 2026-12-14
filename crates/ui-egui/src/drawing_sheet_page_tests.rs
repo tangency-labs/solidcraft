@@ -7184,3 +7184,93 @@ fn the_section_menu_flips_it() {
     assert_eq!((letter_now, place_now), (letter, place));
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
 }
+
+/// A plain sheet with one balloon on a front view (#32740): a component's 40 x 20 x 20 box, its front
+/// view at 1:1 centred at (140, 150), and a balloon on its top edge at (45, 35) from the view's centre.
+fn balloon_sheet() -> (Harness, u64) {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    let occ = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let view =
+        h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 150]})).unwrap()["view"]
+            .clone();
+    let added = h.app.run("drawing.balloon.add", json!({"view": view, "edge": {"point": [20, 0, 20], "path": [occ]}, "at": [45, 35]})).unwrap();
+    let balloon = solidcraft_engine::doc::ids::decode(added["balloon"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    (h, balloon)
+}
+
+/// Presses `handle` of `object` selected alone, moves it, drops the drag each way (Esc, an undo,
+/// another selection, the pan tool) and lets go: `kept` reads the same and nothing was sent.
+fn drop_each_way(h: &mut Harness, object: u64, handle: &str, kept: &dyn Fn(&Harness) -> String) {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    for way in ["escape", "undo", "selection", "pan"] {
+        let note = h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "N"})).unwrap();
+        settle(h);
+        select_only(h, object);
+        let (before, undo) = (kept(h), h.app.session.undo.len());
+        let from = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("{handle} is shown"));
+        h.frame_with(vec![egui::Event::PointerMoved(from), button(from, true)]);
+        let to = from + egui::vec2(30.0, -20.0);
+        h.frame_with(vec![egui::Event::PointerMoved(to)]);
+        h.frames(2);
+        match way {
+            "escape" => {
+                h.step(&json!({"key": "Escape"})).unwrap();
+            }
+            "undo" => {
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            "selection" => h.app.session.selection.clear(),
+            _ => h.app.viewport.nav = Some(crate::viewport::NavMode::Pan),
+        }
+        h.frames(2);
+        h.frame_with(vec![button(to, false)]);
+        h.app.viewport.nav = None;
+        settle(h);
+        assert_eq!(kept(h), before, "{handle}, {way}: as it was");
+        let expected = if way == "undo" { undo - 1 } else { undo };
+        assert_eq!(h.app.session.undo.len(), expected, "{handle}, {way}: nothing sent: {note}");
+    }
+}
+
+/// A detail's region and a balloon's arrow tip are on the shared grips (#32740): each drops its drag
+/// on Esc, an undo, another selection and the pan tool, and letting go then sends nothing.
+#[test]
+fn each_grip_set_cancels_on_undo_selection_and_navigation() {
+    let (mut h, front) = plate_sheet();
+    let detail = selected_detail(&mut h, &front, json!({"circle": {"centre": [140, 180], "radius": 10}}));
+    let region = move |h: &Harness| format!("{:?}", h.app.session.drawing("drawing.inspect").unwrap().view(detail).map(|view| &view.kind));
+    drop_each_way(&mut h, detail, "detail_region_radius", &region);
+    let (mut h, balloon) = balloon_sheet();
+    let tip = move |h: &Harness| format!("{:?}", h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon).map(|b| b.tip));
+    drop_each_way(&mut h, balloon, "balloon_tip", &tip);
+}
+
+/// A balloon's arrow tip drags on the shared grips (#32740): mid-drag nothing runs, and its grip and
+/// the previewed leader are where the pointer is; letting go runs one `drawing.balloon.edit`, one
+/// undo step, and the balloon keeps the tip.
+#[test]
+fn a_balloon_tip_drag_runs_no_command_until_release() {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let (mut h, balloon) = balloon_sheet();
+    select_only(&mut h, balloon);
+    let (doc, undo, revision) = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision);
+    let from = crate::scenario::handle_at("balloon_tip").expect("the tip's grip");
+    h.frame_with(vec![egui::Event::PointerMoved(from), button(from, true)]);
+    for step in 1..=5 {
+        h.frame_with(vec![egui::Event::PointerMoved(from + egui::vec2(4.0 * step as f32, 0.0))]);
+    }
+    h.frames(2);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision), (doc, undo, revision), "nothing runs mid-drag");
+    let grip = crate::scenario::handle_at("balloon_tip").expect("the tip's grip mid-drag");
+    assert!((grip - (from + egui::vec2(20.0, 0.0))).length() < 1.0, "the grip follows the pointer: {grip:?} from {from:?}");
+    h.frame_with(vec![button(from + egui::vec2(20.0, 0.0), false)]);
+    settle(&mut h);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the release runs one");
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon).unwrap().tip.is_some(), "the tip is kept");
+}
