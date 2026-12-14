@@ -436,10 +436,12 @@ drawing.view.edit .set<ViewSet>.boundary<DetailBoundaryParam>.rectangle.min Poin
 drawing.view.edit .set<ViewSet>.boundary_mm<DetailBoundaryParam>.circle.centre Point2
 drawing.view.edit .set<ViewSet>.boundary_mm<DetailBoundaryParam>.rectangle.max Point2
 drawing.view.edit .set<ViewSet>.boundary_mm<DetailBoundaryParam>.rectangle.min Point2
+drawing.view.edit .set<ViewSet>.line<CuttingLineParam>.points[] Point2
 drawing.view.flat .position_mm Point2
 drawing.view.move .to_mm Point2
 drawing.view.move_to_sheet .position_mm Point2
 drawing.view.section .line<CuttingLineParam>.points[] Point2
+drawing.view.section .line_mm<CuttingLineParam>.points[] Point2
 drawing.view.snapshot .measure[]<MeasureParam>.aligned.from Point3
 drawing.view.snapshot .measure[]<MeasureParam>.aligned.to Point3
 drawing.view.snapshot .measure[]<MeasureParam>.angle.edge[] Point3

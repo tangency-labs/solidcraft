@@ -322,6 +322,23 @@ pub fn split_body_by_faces(_body: &Body, _sheet: &Body, _face: usize, _faces: &[
     refused("split body by faces")
 }
 
+/// Split the given faces (indices in `body`'s face order) where the tool meets them, with the
+/// body face each face of the result came from (in face order).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn split_faces_with_map(_body: &Body, _faces: &[usize], _tool: &SplitTool) -> Result<(Body, Vec<usize>)> {
+    refused("split faces")
+}
+
+/// [`split_faces_with_map`] without the map.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn split_faces(_body: &Body, _faces: &[usize], _tool: &SplitTool) -> Result<Body> {
+    refused("split faces")
+}
+
 /// `split_faces_with_map`, except that a listed face the tool misses is left whole and named
 /// in the third value instead of refusing the split; a tool that misses them all is refused. A
 /// body a held kernel keeps is split by that kernel the same way; a kernel that does not leave
@@ -331,14 +348,6 @@ pub fn split_body_by_faces(_body: &Body, _sheet: &Body, _face: usize, _faces: &[
 /// Always, in the stub build.
 pub fn split_faces_where_crossed(_body: &Body, _faces: &[usize], _tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
     refused("split faces where crossed")
-}
-
-/// Split the listed faces of `body` with `tool` (`split_faces_with_map` without the map).
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn split_faces(_body: &Body, _faces: &[usize], _tool: &SplitTool) -> Result<Body> {
-    refused("split faces")
 }
 
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
@@ -2130,7 +2139,16 @@ pub fn fitted_nurbs_sheet<S: ?Sized>(_surface: &S, _tolerance: f64) -> Result<(B
     refused("fitted nurbs sheet")
 }
 
-/// A tensor spline surface as an open sheet on its own parameters. The solidcore build takes
+/// [`fitted_nurbs_sheet`] for the region of the surface inside closed straight wires in its
+/// parameter plane.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fitted_nurbs_region_sheet<S: ?Sized>(_surface: &S, _boundaries: &[Vec<[f64; 2]>], _tolerance: f64) -> Result<(Body, f64)> {
+    refused("fitted nurbs region sheet")
+}
+
+/// A tensor spline surface as an open sheet on its own chart. The solidcore build takes
 /// solidcraft-geom's `NurbsSurface`; the stub reads no surface, so it takes any.
 ///
 /// # Errors
@@ -2146,15 +2164,6 @@ pub fn nurbs_sheet<S: ?Sized>(_surface: &S) -> Result<Body> {
 /// Always, in the stub build.
 pub fn nurbs_region_sheet<S: ?Sized>(_surface: &S, _boundaries: &[Vec<[f64; 2]>]) -> Result<Body> {
     refused("nurbs region sheet")
-}
-
-/// [`fitted_nurbs_sheet`] for the region of the surface inside closed straight wires in its
-/// parameter plane.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn fitted_nurbs_region_sheet<S: ?Sized>(_surface: &S, _boundaries: &[Vec<[f64; 2]>], _tolerance: f64) -> Result<(Body, f64)> {
-    refused("fitted nurbs region sheet")
 }
 
 /// One trimmed face of a tensor spline surface inside closed straight wires in its parameter
