@@ -2271,6 +2271,129 @@ fn a_right_handed_coil_cut_on_a_rod_builds_like_its_twin() {
     assert_eq!(cut(false), twin);
 }
 
+/// tangency-labs/solidcraft#30859: a modelled M4 thread in a cross hole of an imported tube. A
+/// tube along x (outer radius 10, bore radius 4, x 0 to 40) has a hole of radius 1.65 drilled
+/// along z at x = 26, from its outside into its bore. The groove SolidCraft cuts for an M4x0.7
+/// internal thread is the screw sweep about the hole's axis (pitch 0.7, right-handed about +z)
+/// of a trapezoid in the plane x = 26: 60° flanks, a flat of P/8 = 0.0875 at radius 2.01858
+/// (half-width b = 0.04375) widening by tan 30° per mm inwards to radius 1.579 inside the hole
+/// (half-width a = 0.29754). It starts 1.05617 below the bore's top, in the bore's air, and
+/// runs 0.7 past the tube's top, in the outside air, so neither end cap meets material.
+///
+/// The tube's rim where the hole meets its outside is a saddle whose slope along the hole's
+/// circumference reaches r² / 2R = 0.136 mm per radian; the groove's flanks rise 0.7 / 2π =
+/// 0.111. So the rim runs nearly parallel to a flank over tens of degrees. A STEP import gives
+/// every edge of the tube the file's tolerance of 0.01, and at that width the rim lies in the
+/// flank's band over that whole stretch: the cut was refused, the intersection loop left open
+/// across the cut. At 0.005 it built.
+///
+/// The cut's volume is the groove's part inside the tube's wall: over the hole's polar
+/// coordinates (ρ from 1.65 to 2.01858, φ), the length in z of the wall (z from √(16 − y²) to
+/// √(100 − y²), y = ρ sin φ) that the groove's band (half-width b + (2.01858 − ρ) tan 30°
+/// about the helix of each turn) covers, integrated with ρ dρ dφ: 10.9022944 mm³ (Gauss
+/// quadrature, stable to 3e-7 from 64 to 128 points in ρ and 2000 to 8000 in φ). The groove's
+/// walls lie within the sweep's tolerance of their screw surfaces, so the cut is within the
+/// groove's area times that tolerance of it. The tube read at the import's tolerance is the
+/// same exact geometry as the tube built at the kernel's, so both cuts give one valid solid of
+/// the same face, edge and vertex counts.
+#[test]
+fn a_thread_in_a_cross_hole_of_a_tube_imported_at_a_loose_tolerance_cuts() {
+    use solidcore_ops::sweep::{screw_sweep_with, ScrewSweepOptions, ScrewWalls};
+    all_fixes();
+    // z to x: a quarter turn about y
+    let along_x = |b: Body| {
+        b.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        b
+    };
+    let tube = |tolerance: Option<f64>| {
+        let outer = along_x(solidcore_ops::make_cylinder([0.0; 3], 10.0, 40.0).unwrap());
+        let bore = along_x(solidcore_ops::make_cylinder([0.0, 0.0, -1.0], 4.0, 42.0).unwrap());
+        let tube = boolean(outer, bore, BooleanOp::Subtract).unwrap().unwrap();
+        // the walls' seams to y = -10 and y = -4, away from the hole
+        tube.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let hole = solidcore_ops::make_cylinder([26.0, 0.0, 2.0], 1.65, 10.0).unwrap();
+        let drilled = boolean(tube, hole, BooleanOp::Subtract).unwrap().unwrap();
+        let (mut record, _) = drilled.to_record().unwrap();
+        // as a STEP import reads it: the file's tolerance on the body, every edge and vertex
+        if let Some(t) = tolerance {
+            record.tolerance = t;
+            record.edges.iter_mut().for_each(|e| e.tolerance = t);
+            record.vertices.iter_mut().for_each(|v| v.tolerance = t);
+        }
+        Body::from_record(&record, true).unwrap().0
+    };
+    let (r1, r2) = (1.578_999_985_516_339_2, 2.018_581_654_009_754_5);
+    let (a, b) = (0.297_542_594_635_495, 0.043_75);
+    let (pitch, below, tolerance) = (0.7, 1.056_169_603_019_37, 7e-5);
+    let z0 = 4.0 - below;
+    let turns = (10.0 - 4.0 + below + pitch) / pitch;
+    let groove = || {
+        let corners = [
+            [26.0, r1, z0 - a],
+            [26.0, r2, z0 - b],
+            [26.0, r2, z0 + b],
+            [26.0, r1, z0 + a],
+        ];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance,
+            walls: ScrewWalls::Joined,
+        };
+        let swept = screw_sweep_with(
+            &profile,
+            [26.0, 0.0, z0],
+            [0.0, 0.0, 1.0],
+            pitch,
+            turns,
+            &options,
+        );
+        // as SolidCraft hands it to the cut: through its record
+        Body::from_record(&swept.unwrap().to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    let exact = 10.902_294_4;
+    let cut = |at: Option<f64>| {
+        let stock = tube(at);
+        let before = volume(&stock);
+        let coil = groove();
+        let bound = coil.area(1e-8).unwrap() * tolerance + 1e-6;
+        let r = boolean(stock, coil, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("tolerance {at:?}: {e:?}"))
+            .unwrap();
+        let report = r.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "tolerance {at:?}: {}", report.text);
+        assert_eq!(r.solid_count().unwrap(), 1, "tolerance {at:?}");
+        let removed = before - volume(&r);
+        assert!(
+            (removed - exact).abs() <= bound,
+            "tolerance {at:?}: {removed} vs {exact} (bound {bound})"
+        );
+        r.counts().unwrap()
+    };
+    // the twin first: it built before this change too
+    let twin = cut(None);
+    assert_eq!(cut(Some(0.01)), twin);
+}
+
 /// tangency-labs/solidcore#3446: a helical groove cut into a shaft from its end face. A circle
 /// of radius 1 on the top face of a cylinder of radius 10 and height 30, centred on the rim at
 /// (10, 0), is carried 6 turns at pitch 3 down the axis by a screw motion (`s = -1`: the axis
