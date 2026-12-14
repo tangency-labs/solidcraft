@@ -1,0 +1,207 @@
+//! Where the moved segments of a planar profile loop meet again at a corner (#32786): an arc
+//! meeting a line, or two arcs of different circles, no longer meet at their old ends once each is
+//! moved square to itself, so the corner goes to where their moved carriers cross, nearest the
+//! old corner, and each arc is cut there.
+
+use cad_values::{Seg2, Vec2};
+
+use crate::det::DetMath;
+use crate::prelude::*;
+
+/// The carrier a segment is moved onto: the circle of its moved arc, or its line moved `d` to its
+/// right (a point on it and its unit direction).
+enum Carrier {
+    Circle(Vec2, f64),
+    Line(Vec2, Vec2),
+}
+
+/// `s`'s carrier once moved: `moved`'s circle where it is an arc, else `s`'s line moved `d` to
+/// its right; `None` for a free curve, or a line of no length.
+fn carrier(s: &Seg2, moved: Option<&Seg2>, d: f64) -> Option<Carrier> {
+    match (s, moved) {
+        (_, Some(Seg2::Arc { center, radius, .. })) => Some(Carrier::Circle(*center, *radius)),
+        (Seg2::Line { a, b }, None) => {
+            let len = a.dist(*b);
+            (len > 0.0).then(|| {
+                let t = (*b - *a) * (1.0 / len);
+                Carrier::Line(*a + Vec2::new(t.y, -t.x) * d, t)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Where the moved carriers of two segments meeting at `corner` cross, nearest `corner`: each is
+/// the circle of its moved arc (`prev_moved`, `next_moved`), or its line moved `d` to its right.
+/// `None` for a free curve, two lines (their corner is a line crossing, found elsewhere), or
+/// carriers that don't cross.
+#[must_use]
+pub fn moved_corner(
+    prev: &Seg2,
+    prev_moved: Option<&Seg2>,
+    next: &Seg2,
+    next_moved: Option<&Seg2>,
+    corner: Vec2,
+    d: f64,
+) -> Option<Vec2> {
+    let nearest = |p: Vec2, q: Vec2| {
+        if p.dist(corner) <= q.dist(corner) {
+            p
+        } else {
+            q
+        }
+    };
+    match (carrier(prev, prev_moved, d)?, carrier(next, next_moved, d)?) {
+        (Carrier::Circle(c, r), Carrier::Line(p, t))
+        | (Carrier::Line(p, t), Carrier::Circle(c, r)) => {
+            // p + s t on the circle: s^2 + 2 b s + (|w|^2 - r^2) = 0, t a unit vector
+            let w = p - c;
+            let b = w.dot(t);
+            let disc = b * b - (w.dot(w) - r * r);
+            (disc >= 0.0).then(|| {
+                let root = disc.sqrt();
+                nearest(p + t * (-b - root), p + t * (-b + root))
+            })
+        }
+        (Carrier::Circle(c0, r0), Carrier::Circle(c1, r1)) => {
+            let l = c0.dist(c1);
+            if !(l > 1e-12) {
+                return None;
+            }
+            let u = (c1 - c0) * (1.0 / l);
+            let x = (l * l + r0 * r0 - r1 * r1) / (2.0 * l);
+            let h2 = r0 * r0 - x * x;
+            (h2 >= 0.0).then(|| {
+                let (m, n) = (c0 + u * x, Vec2::new(-u.y, u.x) * h2.sqrt());
+                nearest(m + n, m - n)
+            })
+        }
+        (Carrier::Line(..), Carrier::Line(..)) => None,
+    }
+}
+
+/// `arc` cut to run from `a` to `b` on its circle, turning the same way; `None` for a segment that
+/// is not an arc, or a cut that keeps no arc or turns it round (no section of its loop).
+#[must_use]
+pub fn arc_between(arc: &Seg2, a: Vec2, b: Vec2) -> Option<Seg2> {
+    let Seg2::Arc {
+        center,
+        radius,
+        sweep,
+        ..
+    } = *arc
+    else {
+        return None;
+    };
+    let s0 = (a.y - center.y).det_atan2(a.x - center.x);
+    let s1 = (b.y - center.y).det_atan2(b.x - center.x);
+    let turn = std::f64::consts::TAU;
+    let mut sw = (s1 - s0).rem_euclid(turn);
+    if sweep < 0.0 {
+        sw -= turn;
+    }
+    (sw.abs() > 1e-9 && sw.abs() < turn && (sw.abs() - sweep.abs()).abs() < std::f64::consts::PI)
+        .then_some(Seg2::Arc {
+            center,
+            radius,
+            start: s0,
+            sweep: sw,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A half disc of radius 11 on the x axis, its arc moved in by 1 (radius 10) and its diameter
+    /// moved up by 1 (y = 1): the corners go to where the circle crosses the line, x = ±sqrt(99),
+    /// not to the old ends' (±10, 0). Two arcs of different circles meet where the circles cross.
+    #[test]
+    fn a_moved_arc_and_line_meet_where_circle_and_line_cross() {
+        let o = Vec2::new(0.0, 0.0);
+        let arc = Seg2::Arc {
+            center: o,
+            radius: 11.0,
+            start: 0.0,
+            sweep: std::f64::consts::PI,
+        };
+        let moved = Seg2::Arc {
+            center: o,
+            radius: 10.0,
+            start: 0.0,
+            sweep: std::f64::consts::PI,
+        };
+        // the diameter from (-11, 0) to (11, 0): its right is -y, so a move of -1 lifts it to y = 1
+        let line = Seg2::Line {
+            a: Vec2::new(-11.0, 0.0),
+            b: Vec2::new(11.0, 0.0),
+        };
+        let at =
+            moved_corner(&arc, Some(&moved), &line, None, Vec2::new(-11.0, 0.0), -1.0).unwrap();
+        assert!(
+            (at.x + 99f64.sqrt()).abs() < 1e-12 && (at.y - 1.0).abs() < 1e-12,
+            "{at:?}"
+        );
+        let at = moved_corner(&line, None, &arc, Some(&moved), Vec2::new(11.0, 0.0), -1.0).unwrap();
+        assert!(
+            (at.x - 99f64.sqrt()).abs() < 1e-12 && (at.y - 1.0).abs() < 1e-12,
+            "{at:?}"
+        );
+        // circles of radius 5 about (0, 0) and (6, 0) cross at x = 3, y = ±4: the one nearest (3, 5)
+        let c1 = Seg2::Arc {
+            center: Vec2::new(6.0, 0.0),
+            radius: 5.0,
+            start: 0.0,
+            sweep: 1.0,
+        };
+        let c0 = Seg2::Arc {
+            center: o,
+            radius: 5.0,
+            start: 0.0,
+            sweep: 1.0,
+        };
+        let at = moved_corner(&c0, Some(&c0), &c1, Some(&c1), Vec2::new(3.0, 5.0), 0.0).unwrap();
+        assert!(
+            (at.x - 3.0).abs() < 1e-12 && (at.y - 4.0).abs() < 1e-12,
+            "{at:?}"
+        );
+        // two lines are not this corner's; a line that misses the circle has none
+        assert!(moved_corner(&line, None, &line, None, o, 1.0).is_none());
+        assert!(moved_corner(&arc, Some(&moved), &line, None, o, -20.0).is_none());
+    }
+
+    /// The moved arc cut between the corners keeps its turn: from sqrt(99) round to -sqrt(99)
+    /// through the top, counter-clockwise; a cut to one point keeps nothing.
+    #[test]
+    fn an_arc_cut_between_two_points_keeps_its_turn() {
+        let o = Vec2::new(0.0, 0.0);
+        let moved = Seg2::Arc {
+            center: o,
+            radius: 10.0,
+            start: 0.0,
+            sweep: std::f64::consts::PI,
+        };
+        let (a, b) = (
+            Vec2::new(99f64.sqrt(), 1.0),
+            Vec2::new(-(99f64.sqrt()), 1.0),
+        );
+        let Some(Seg2::Arc {
+            start,
+            sweep,
+            radius,
+            ..
+        }) = arc_between(&moved, a, b)
+        else {
+            panic!("no arc");
+        };
+        let half = 1.0f64.det_atan2(99f64.sqrt());
+        assert!(
+            (start - half).abs() < 1e-12
+                && (sweep - (std::f64::consts::PI - 2.0 * half)).abs() < 1e-12
+        );
+        assert!((radius - 10.0).abs() < 1e-15);
+        assert!(arc_between(&moved, a, a).is_none());
+        let line = Seg2::Line { a, b };
+        assert!(arc_between(&line, a, b).is_none());
+    }
+}

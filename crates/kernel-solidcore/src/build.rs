@@ -3,6 +3,7 @@
 //! ([`planar_face_record`]).
 
 use cad_geom::det::DetMath;
+use cad_geom::loop_corner::{arc_between, moved_corner};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -637,66 +638,6 @@ pub(crate) fn section_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
         return offset_loop(lp, d);
     }
     offset_segments(lp, d, true)
-}
-
-/// Where the moved carriers of two segments meeting at `corner` cross, nearest `corner`: each is
-/// the circle of its moved arc, or its line moved `d` to its right. `None` for a free curve, or
-/// where they don't cross.
-fn moved_corner(prev: &Seg2, prev_moved: Option<&Seg2>, next: &Seg2, next_moved: Option<&Seg2>, corner: Vec2, d: f64) -> Option<Vec2> {
-    enum Carrier {
-        Circle(Vec2, f64),
-        Line(Vec2, Vec2),
-    }
-    let carrier = |s: &Seg2, m: Option<&Seg2>| match (s, m) {
-        (_, Some(Seg2::Arc { center, radius, .. })) => Some(Carrier::Circle(*center, *radius)),
-        (Seg2::Line { a, b }, None) => {
-            let t = (*b - *a) * (1.0 / a.dist(*b));
-            Some(Carrier::Line(*a + Vec2::new(t.y, -t.x) * d, t))
-        }
-        _ => None,
-    };
-    let nearest = |p: [Vec2; 2]| if p[0].dist(corner) <= p[1].dist(corner) { p[0] } else { p[1] };
-    let line_circle = |p: Vec2, t: Vec2, c: Vec2, r: f64| {
-        let w = p - c;
-        let b = w.dot(t);
-        let disc = b * b - (w.dot(w) - r * r);
-        (disc >= 0.0 && t.dot(t) > 0.5).then(|| nearest([p + t * (-b - disc.sqrt()), p + t * (-b + disc.sqrt())]))
-    };
-    match (carrier(prev, prev_moved)?, carrier(next, next_moved)?) {
-        (Carrier::Circle(c, r), Carrier::Line(p, t)) | (Carrier::Line(p, t), Carrier::Circle(c, r)) => line_circle(p, t, c, r),
-        (Carrier::Circle(c0, r0), Carrier::Circle(c1, r1)) => {
-            let l = c0.dist(c1);
-            if !(l > 1e-12) {
-                return None;
-            }
-            let u = (c1 - c0) * (1.0 / l);
-            let x = (l * l + r0 * r0 - r1 * r1) / (2.0 * l);
-            let h2 = r0 * r0 - x * x;
-            (h2 >= 0.0).then(|| {
-                let (m, n) = (c0 + u * x, Vec2::new(-u.y, u.x) * h2.sqrt());
-                nearest([m + n, m - n])
-            })
-        }
-        (Carrier::Line(..), Carrier::Line(..)) => None,
-    }
-}
-
-/// `arc` cut to run from `a` to `b` on its circle, turning the same way.
-fn arc_between(arc: &Seg2, a: Vec2, b: Vec2) -> Option<Seg2> {
-    let Seg2::Arc { center, radius, sweep, .. } = *arc else { return None };
-    let (s0, s1) = ((a.y - center.y).det_atan2(a.x - center.x), (b.y - center.y).det_atan2(b.x - center.x));
-    let turn = std::f64::consts::TAU;
-    let mut sw = (s1 - s0).rem_euclid(turn);
-    if sweep < 0.0 {
-        sw -= turn;
-    }
-    // A cut that keeps no arc, or turns it round, is no section of this loop.
-    (sw.abs() > 1e-9 && sw.abs() < turn && (sw.abs() - sweep.abs()).abs() < std::f64::consts::PI).then_some(Seg2::Arc {
-        center,
-        radius,
-        start: s0,
-        sweep: sw,
-    })
 }
 
 /// The moved arcs of an all-arc loop made to meet again: where two arcs of different circles meet
