@@ -410,13 +410,27 @@ fn body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_valu
     Ok((body, faces))
 }
 
+/// [`body_faces`] with every point on a face of the body, within the reach of a pick. The kernel
+/// takes the nearest face however far the point is, so a slip would change some other face.
+fn picked_body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_values::Vec3>)> {
+    let (body, faces) = body_faces(s, p, cmd)?;
+    let state = s.model.state();
+    if let Some(mb) = state.body(&body).filter(|b| !b.body.is_mesh()) {
+        let reach = solidcraft_doc::appearance::pick_tolerance(mb);
+        if let Some(at) = faces.iter().find(|at| mb.body.face_at(**at, reach).is_none()) {
+            return Err(bad(cmd, format!("no face of `{body}` at {at}")));
+        }
+    }
+    Ok((body, faces))
+}
+
 fn unstitch(s: &mut Session, p: &Value) -> Result<Value> {
-    let (body, faces) = body_faces(s, p, "surface.unstitch")?;
+    let (body, faces) = picked_body_faces(s, p, "surface.unstitch")?;
     add_feature(s, p, FeatureKind::Unstitch { body: BodyName(body), faces: faces.into_iter().map(Position).collect() })
 }
 
 fn reverse_normal(s: &mut Session, p: &Value) -> Result<Value> {
-    let (body, faces) = body_faces(s, p, "surface.reverse_normal")?;
+    let (body, faces) = picked_body_faces(s, p, "surface.reverse_normal")?;
     add_feature(s, p, FeatureKind::ReverseNormal { body: BodyName(body), faces: faces.into_iter().map(Position).collect() })
 }
 
@@ -7635,5 +7649,26 @@ mod tests {
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
         let a = area(&s, "Mid");
         assert!((a - 101.6 * 101.6).abs() < 1e-3, "the mid-surface of a 4 in square plate, not {a} mm²");
+    }
+
+    /// A point on no face of the body is refused, naming it: the nearest face, however far, is not
+    /// unstitched or turned over in its place.
+    #[test]
+    fn unstitch_and_reverse_normal_refuse_a_point_on_no_face() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "YZ", "B", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+        let before = s.doc.features.len();
+        for command in ["surface.unstitch", "surface.reverse_normal"] {
+            for faces in [json!([[50, 50, 50]]), json!([[5, 5, 0], [5, 5, 3]])] {
+                let said = s.execute(command, &json!({"body": "A", "faces": faces})).map(|v| v.to_string()).unwrap_or_else(|e| e.to_string());
+                assert!(said.contains("no face of `A` at"), "{command} {faces}: {said}");
+            }
+        }
+        assert_eq!(s.doc.features.len(), before);
+        // A point on a face, and one just off it as a pick on the display is, both take it.
+        run(&mut s, "surface.reverse_normal", json!({"body": "A", "faces": [[5, 5, 0.01]]}));
+        run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 0]]}));
     }
 }
