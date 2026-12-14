@@ -93,6 +93,63 @@ fn an_equal_chamfer_wider_than_its_wall_is_refused_naming_the_largest_that_fits(
     run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": fits}));
 }
 
+/// #25210: a periodic spline plate 1 mm thick shelled to a 0.24 mm wall, the upper rim of its
+/// sealed cavity chamfered 0.2 mm, with Certify geometry off. The fast run fails inside the blend
+/// (status 1001), and refusing that as too large (#12906) named 0.167 mm and ended the feature
+/// before its certified run, which builds the chamfer. The failure is left to that run, for an
+/// equal chamfer and a two-sided one alike, and both build as they do with Certify geometry on.
+#[test]
+fn a_chamfer_the_fast_run_fails_inside_the_blend_builds_in_its_certified_run() {
+    let outline = [[500.0, 0.0], [379.0, 75.7], [0.0, 90.0], [-379.0, 75.7], [-500.0, 0.0], [-329.0, -65.7], [0.0, -110.0], [329.0, -65.7]];
+    solidcraft_kernel::rigor::following_designs(|| {
+        for (scale, want) in [(1.0, 77374.4834), (0.3, 7027.5780), (0.1, 801.0401)] {
+            let points: Vec<[f64; 2]> = outline.iter().map(|p| [p[0] * scale, p[1] * scale]).collect();
+            let edge = json!([[0.0, -110.0 * scale + 0.24, 0.76]]);
+            for two_sided in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "document.certify_geometry", json!({"on": false}));
+                run(&mut s, "sketch.create", json!({"plane": "XY"}));
+                run(&mut s, "sketch.spline.fit_point", json!({"periodic": true, "points": points}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"distance": 1, "operation": "new", "body_name": "Part"}));
+                run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.24, "body": "Part"}));
+                let chamfer =
+                    if two_sided { json!({"edges": edge, "distance": 0.2, "distance2": 0.2}) } else { json!({"edges": edge, "distance": 0.2}) };
+                run(&mut s, "solid.chamfer", chamfer);
+                assert_eq!(chamfer_error(&s), None, "scale {scale}, two-sided: {two_sided}");
+                let v = volume(&mut s);
+                assert!((v - want).abs() < 1e-2, "scale {scale}, two-sided: {two_sided}: {v}, want {want}");
+            }
+        }
+    });
+}
+
+/// The same plate beside a 10 x 10 x 1 block, one chamfer on an edge of each: the two bodies are
+/// blended on their own threads, and the plate's thread is inside the fast run's certified-retry
+/// scope as well, its failure left to the certified run (#25210).
+#[test]
+fn a_chamfer_over_two_bodies_leaves_the_fast_runs_blend_failure_to_its_certified_run() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        run(&mut s, "document.certify_geometry", json!({"on": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 1, "corner": [600, 0, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({"periodic": true, "points": [[500, 0], [379, 75.7], [0, 90], [-379, 75.7], [-500, 0], [-329, -65.7], [0, -110], [329, -65.7]]}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 1, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.24, "body": "Part"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[605, 0, 1], [0, -109.76, 0.76]], "distance": 0.2}));
+        assert_eq!(chamfer_error(&s), None);
+        // The plate's 77374.4834 and the block's 100 less its 0.2 mm chamfer along 10 mm.
+        let v = volume(&mut s);
+        assert!((v - 77474.2834).abs() < 1e-2, "{v}");
+    });
+}
+
 /// #199's bar, 14 x 6 x 10, its four upright edges rounded: past a full round of its 6 mm ends
 /// the two rounds on each end would cross. Refused, naming 3 mm: the kernel's refusal carries a
 /// size and the edge it was found for (`SolidError::FilletRefused`), and the message names the
@@ -259,9 +316,12 @@ fn shallow_ellipse_boss_round_builds_at_and_below_its_height() {
 fn shallow_circle_boss_refuses_a_round_above_its_height() {
     let mut s = shallow_boss_on_plate("sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
     let error = s.execute("solid.fillet", &json!({"edges": [[4, 0, 2]], "radius": 0.6, "tangent_chain": true})).unwrap_err().to_string();
-    // A circular boss already refused through the rail-misses-edge fit, which keeps a margin of
-    // a thousand edge tolerances below the 0.3 mm height, so it names 0.29 mm.
-    assert!(error.contains("it builds at a radius of 0.29 mm"), "{error}");
+    // A circular boss already refused through the rail-misses-edge fit, whose estimate keeps a
+    // margin of a thousand edge tolerances below the 0.3 mm height (0.29 mm). The radius named is
+    // the one next under the height that "reduce to fit" takes (it steps by 0.0001 mm for a
+    // 0.6 mm round), which builds: 0.2999 mm (#27832: the refusal named 0.29 mm and reduce then
+    // built a larger radius).
+    assert!(error.contains("it builds at a radius of 0.2999 mm"), "{error}");
     assert!(!error.contains("SMLib"), "{error}");
 }
 
@@ -966,4 +1026,94 @@ fn a_huge_round_whose_corner_fails_is_reduced_to_one_that_builds() {
     let removed = before - volume(&mut s);
     let most = (1.0 - PI / 4.0) * applied * applied * (41.17 + 10.0 + PI / 2.0 * (21.0 + applied));
     assert!(removed > 0.0 && removed < most, "removed {removed} at r {applied}, at most {most}");
+}
+
+/// #27832's shape, made here: a block 60 x 20 (z 15 to 30) with a ridged prism joined in front
+/// of its wall z = 15, the ridge along z at x = 25, rising 2 per mm to it and falling 0.3 per
+/// mm past it, its top `low` below the block's top (y = 20). With `low` 0 the ridge just
+/// reaches the top face: the wall has no height at (25, 20, 15), and its top edge is in two
+/// pieces that run on into each other there.
+fn ridge_before_a_wall(low: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let profile = [[16.0, 2.0 - low], [50.0, 2.0 - low], [50.0, 12.5 - low], [25.0, 20.0 - low]];
+    run(&mut s, "sketch.line", json!({"points": profile, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 15, "operation": "new", "body_name": "Main"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 15, "operation": "join"}));
+    s
+}
+
+/// #27832: a 2 mm round along the wall's top edge, picked on one side of the point where the
+/// ridge touches the top face and taken through it by its tangent chain, builds. Each side's
+/// round ends at the point on the ridge's face on its side, carried on behind the wall, so the
+/// round takes off its section (1 - π/4) r² along the 60 mm edge less what the two ridge faces
+/// keep, r³ (5/6 - π/4) / m for a face falling m per mm (the section's first moment in depth).
+#[test]
+fn a_round_builds_through_the_point_where_a_ridge_touches_its_face() {
+    let mut s = ridge_before_a_wall(0.0);
+    let before = volume(&mut s);
+    let reply = run(&mut s, "solid.fillet", json!({"edges": [[10, 20, 15]], "radius": 2}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    let state = s.model.state();
+    let body = &state.body("Main").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let r: f64 = 2.0;
+    let expected = (1.0 - PI / 4.0) * r * r * 60.0 - r.det_powi(3) * (5.0 / 6.0 - PI / 4.0) * (1.0 / 2.0 + 1.0 / 0.3);
+    let removed = before - volume(&mut s);
+    assert!((removed - expected).abs() < 1e-3, "removed {removed}, expected {expected}");
+}
+
+/// #27832: with the ridge's top 1.0043 mm below the block's top, the wall is 1.0043 mm high at
+/// its lowest and a 2 mm round is refused as too large. The refusal named the kernel's estimate
+/// (the bound less its 0.01 mm margin, 0.9943) while `fit: reduce` then built 1.004 mm, the
+/// largest of its 0.001 mm steps under the bound; the refusal names the radius reduce builds.
+#[test]
+fn a_refused_round_names_the_radius_reduce_to_fit_builds() {
+    let mut s = ridge_before_a_wall(1.0043);
+    let error = s.execute("solid.fillet", &json!({"edges": [[10, 20, 15]], "radius": 2})).unwrap_err().to_string();
+    assert!(error.contains("it builds at a radius of 1.004 mm"), "{error}");
+    let out = run(&mut s, "solid.fillet", json!({"edges": [[10, 20, 15]], "radius": 2, "fit": "reduce"}));
+    let applied = out["radius_applied"].as_f64().unwrap_or_else(|| panic!("{out}"));
+    assert!((applied - 1.004).abs() < 1e-9, "{out}");
+}
+
+/// #29960: a slab between two S-shaped spline sides, its four long edges rounded (5, 4, 4 and
+/// 3 mm), then the edges round its flat end rounded 1.75 mm. Where the end's round turns from a
+/// spline side onto an earlier round, the section the two rounds share ends on a corner of the
+/// second round's parameter domain. Its trim on that round was the line joining the section's
+/// ends, slipping along the arc by up to 0.14 mm, because the foot of the section's end on the
+/// round was not found there. The display plan refuses a trim farther from its edge than 10
+/// chords, so at the Ultra quality (a 0.0073 mm chord on this 73 mm part) it left the faces beside
+/// the section out of the mesh. Built as the app builds a design without Certify geometry (a few
+/// seconds; certified, these rounds take minutes), every face meshes at Ultra.
+#[test]
+fn a_round_ending_on_an_earlier_round_meshes_every_face_at_ultra() {
+    use crate::doc::display_quality::DisplayQuality;
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 20], [40, 0], [60, 20]]}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 20], [20, 40], [40, 20], [60, 40]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]]}));
+        run(&mut s, "sketch.line", json!({"points": [[60, 20], [60, 40]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10}));
+        for (edge, radius) in [([20, 20, 10], 5), ([20, 40, 10], 4), ([20, 40, 0], 4), ([20, 20, 0], 3)] {
+            run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": radius}));
+        }
+        run(&mut s, "solid.fillet", json!({"faces": [[60, 30, 5]], "radius": 1.75}));
+        let state = s.model.state();
+        let body = &state.bodies.first().unwrap().body;
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let ultra = DisplayQuality::Ultra;
+        let tolerance = solidcraft_kernel::MeshTolerance { chord: ultra.chord(body.size()), angle: Some(ultra.angle()) };
+        let plan = body.mesh_plan(&tolerance).unwrap();
+        let meshed = plan.faces_with_triangles(body.face_count());
+        assert!(meshed.iter().all(|&m| m), "faces left out of the mesh: {meshed:?}");
+    });
 }
