@@ -153,9 +153,8 @@ fn issue_32354_shell_large_round_far_from_origin() {
     let (r0, r1, h, rho, t) = (30_000.0_f64, 21_000.0_f64, 40_000.0_f64, 12_000.0_f64, 3_000.0_f64);
     let cos_t = ((r0 - r1) / h).det_atan().det_cos();
     let sin_t = ((r0 - r1) / h).det_atan().det_sin();
-    let cone_cap_want =
-        rounded_frustum_vol(r0, r1, h, rho) - rounded_frustum_vol(r0 - t / cos_t, r1 - t * (1.0 - sin_t) / cos_t, h - t, rho - t);
-    assert!((cone_cap_want - 20_574_874_478_302.666_64).abs() < 1.0, "{cone_cap_want}");
+    let cone_cap_want = rounded_frustum_vol(r0, r1, h, rho) - rounded_frustum_vol(r0 - t / cos_t, r1 - t * (1.0 - sin_t) / cos_t, h - t, rho - t);
+    assert!((cone_cap_want - 20_574_874_478_302.67).abs() < 1.0, "{cone_cap_want}");
 
     let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
     let mut failures = Vec::new();
@@ -163,10 +162,7 @@ fn issue_32354_shell_large_round_far_from_origin() {
     for (pose_name, base) in [("origin", Vec3::ZERO), ("far", far)] {
         // 1. chain.cone_cap.f87c570f6d
         {
-            let region = Region2 {
-                outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(r0, 0.0), Vec2::new(r1, h), Vec2::new(0.0, h)]),
-                holes: vec![],
-            };
+            let region = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(r0, 0.0), Vec2::new(r1, h), Vec2::new(0.0, h)]), holes: vec![] };
             let plane = Plane::new(base, Vec3::X, Vec3::Z).unwrap();
             let body = revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
             let edge_pt = base + Vec3::new(0.6 * r1, 0.8 * r1, h);
