@@ -11564,6 +11564,152 @@ fn assistant_follow_opened_tabs_off_keeps_active_tab_on_document_activate_and_ta
     assert_eq!(app.session.undo.len(), 2, "pre-turn box plus one merged Assistant turn entry");
 }
 
+/// `document.activate` that leaves the design behind (Follow tabs opened by the Assistant off) says
+/// so: a plain ok made the next `component.insert_design`'s refusal look like a contradiction.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-follow-off-activate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part = dir.join("part.solidcraft");
+    save_box_design(&part, 10.0);
+
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+    let mut second = solidcraft_engine::Session::default();
+    second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = second.document_id.clone();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+
+    send(&mut app, &ctx, "insert a part into the other design".into());
+    let activated = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(app.session.document_id, doc_a, "the design shown stays shown");
+    assert_eq!(activated["result"]["document_id"], json!(doc_b), "{activated}");
+    assert_eq!(activated["result"]["background"], true, "the reply must say the design was not brought to the front: {activated}");
+    let note = activated["result"]["note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains("Follow tabs opened by the Assistant")
+            && note.contains("component.insert_design")
+            && note.contains("turn that setting on and then send document.activate again"),
+        "{activated}"
+    );
+
+    // What the note announces: the insert needs the design on screen.
+    let inserted = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.insert_design", "params": {"path": part}, "allow_paths": [&dir]}),
+    );
+    assert_eq!(inserted["ok"], false, "{inserted}");
+    assert!(inserted["error"].as_str().is_some_and(|e| e.contains("requires the design tab to be active")), "{inserted}");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 1, "nothing was inserted");
+
+    // Turning the setting on alone leaves the turn on the background tab: the insert is still
+    // refused until `document.activate` is sent again.
+    app.preferences.agent_follow_opened_tabs = true;
+    let still_refused = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.insert_design", "params": {"path": part}, "allow_paths": [&dir]}),
+    );
+    assert_eq!(still_refused["ok"], false, "{still_refused}");
+    assert!(still_refused["error"].as_str().is_some_and(|e| e.contains("requires the design tab to be active")), "{still_refused}");
+
+    // Re-activated with the setting on: brought to the front, plain reply, and the insert succeeds.
+    let shown = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+    assert_eq!(shown["ok"], true, "{shown}");
+    assert_eq!(app.session.document_id, doc_b);
+    assert!(shown["result"].get("background").is_none() && shown["result"].get("note").is_none(), "{shown}");
+
+    let inserted = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.insert_design", "params": {"path": part}, "allow_paths": [&dir]}),
+    );
+    assert_eq!(inserted["ok"], true, "{inserted}");
+    assert!(inserted["result"]["component"].as_u64().is_some(), "{inserted}");
+    assert!(app.session.doc.features.len() > 1, "the part was inserted into the now-active design");
+
+    ended(&script, "");
+    frame(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An Assistant turn working in a tab behind the shown one asks `document.list`: it names the
+/// design the turn's commands act on as active, as `document.revision` does, and the shown design
+/// as `shown_document_id`. A client at the window still gets the shown design as active.
+#[test]
+fn document_list_from_a_turn_in_a_background_tab_names_the_design_its_commands_act_on() {
+    // Follow-opened-tabs off: `document.activate` leaves the asked design behind. Else the person
+    // shows another tab while the turn runs, and the turn stays on its own.
+    for person_switches in [false, true] {
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = true;
+        app.preferences.agent_follow_opened_tabs = false;
+        app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+        let doc_a = app.session.document_id.clone();
+        let mut second = solidcraft_engine::Session::default();
+        second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+        let doc_b = second.document_id.clone();
+        crate::documents::open_tab(&mut app, second).unwrap();
+        crate::documents::switch(&mut app, 0);
+
+        send(&mut app, &ctx, "work behind the shown tab".into());
+        let (worked, shown) = if person_switches {
+            crate::documents::switch(&mut app, 1);
+            (doc_a.clone(), doc_b.clone())
+        } else {
+            let activated =
+                chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+            assert_eq!(activated["ok"], true, "{activated}");
+            (doc_b.clone(), doc_a.clone())
+        };
+        assert_eq!(app.session.document_id, shown, "person_switches={person_switches}");
+        assert!(busy_other_tab(&app).is_some(), "person_switches={person_switches}");
+
+        let revision = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.revision", "params": {}}));
+        assert_eq!(revision["result"]["document_id"], json!(worked), "{revision}");
+        // Asked plainly (answered with the background tab), and with a `document` selector
+        // (answered by the window, as a command that lists every tab).
+        for request in [json!({"command": "document.list", "params": {}}), json!({"command": "document.list", "params": {}, "document": worked})] {
+            let listed = chat_tool(&mut app, &tx, &ctx, "engine.execute", request.clone());
+            assert_eq!(listed["ok"], true, "{request} {listed}");
+            let listed = &listed["result"];
+            assert_eq!(listed["active_document_id"], json!(worked), "person_switches={person_switches} {request} {listed}");
+            assert_eq!(listed["shown_document_id"], json!(shown), "{request} {listed}");
+            let active: Vec<&Value> =
+                listed["documents"].as_array().unwrap().iter().filter(|d| d["active"] == true).map(|d| &d["document_id"]).collect();
+            assert_eq!(active, vec![&json!(worked)], "{request} {listed}");
+        }
+
+        // A client at the window, outside the turn: the shown design is active, and nothing else is said.
+        let outside = app.run("document.list", json!({})).unwrap();
+        assert_eq!(outside["active_document_id"], json!(shown), "{outside}");
+        assert!(outside.get("shown_document_id").is_none(), "{outside}");
+
+        ended(&script, "");
+        frame(&mut app);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn assistant_follow_opened_tabs_off_opens_in_background_with_file_operations_wait_and_on_blank_tab() {
