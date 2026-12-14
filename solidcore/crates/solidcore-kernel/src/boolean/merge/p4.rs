@@ -3209,7 +3209,7 @@ fn void_sided_cone(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
     }
     let point = face::calculate_an_internal_point(k, b, f)?;
     let (mut without, map) = crate::topology::brep::p3::brep_copy_mapped(k, b)?;
-    let Some(EntityRef::Face(copy)) = map.get(EntityRef::Face(f)) else {
+    let Some(EntityRef::Face(copy)) = map.get_at(Some(EntityRef::Face(f)))? else {
         return Ok(false);
     };
     crate::topology::brep::p5::remove_faces(k, &mut without, true, &[copy])?;
