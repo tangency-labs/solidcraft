@@ -3106,7 +3106,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc.resolve_component(&key).map_err(|error| bad(cmd, error.to_string()))?.ok_or_else(|| bad(cmd, format!("no component `{key}`")))?;
     let part = s.doc.parts.get(&comp).cloned().ok_or_else(|| bad(cmd, "that component is not a standard part"))?;
     let size = str_(p, "size").map(|s| canonical_size(&part.family, s)).unwrap_or(part.size.clone());
-    let length = length_param(p, cmd)?.or(if size == canonical_size(&part.family, &part.size) { part.length } else { None });
+    // A part saved with another spelling (`m6`) is still that size: it keeps its length.
+    let same_size = canonical_size(&part.family, &size) == canonical_size(&part.family, &part.size);
+    let length = length_param(p, cmd)?.or(if same_size { part.length } else { None });
     let sh = shape(&part.family, &size, length).map_err(|e| bad(cmd, e))?;
     let mode = thread_mode(p, cmd, &part.family, ThreadMode::of(&part))?;
     check_turns(&part.family, &sh, mode).map_err(|e| bad(cmd, e))?;
@@ -3688,6 +3690,29 @@ mod tests {
         // A nut is named by its standard's size too.
         let out = run(&mut s, "parts.insert", json!({"family": "hex_nut_inch", "size": "1/4-20 unc"}));
         assert_eq!(out["name"].as_str().map(|n| n.starts_with("Hex Nut 1/4-20 UNC")), Some(true), "{out}");
+    }
+
+    #[test]
+    fn a_part_saved_with_another_spelling_keeps_its_length() {
+        for (family, size, saved, length) in [("socket_head_cap_screw", "M6", "m6", 20.0), ("hex_cap_screw_inch", "1/4-20 UNC", "1/4-20 unc", 25.4)] {
+            let mut s = Session::default();
+            let out = run(&mut s, "parts.insert", json!({"family": family, "size": size, "length": length}));
+            let comp = out["component"].as_u64().unwrap_or(0);
+            // As a design saved before the size was respelled holds it.
+            if let Some(part) = s.doc_mut().parts.get_mut(&comp) {
+                part.size = saved.to_string();
+            }
+            let held = |s: &Session| s.doc.parts.get(&comp).map(|p| (p.size.clone(), p.length));
+            // Only a metric part has a thread mode to change.
+            let mut change = json!({"component": comp});
+            if family == "socket_head_cap_screw" {
+                change["thread"] = json!("modeled");
+            }
+            run(&mut s, "parts.resize", change);
+            assert_eq!(held(&s), Some((saved.to_string(), Some(length))), "{saved}: no size given");
+            run(&mut s, "parts.resize", json!({"component": comp, "size": saved}));
+            assert_eq!(held(&s), Some((size.to_string(), Some(length))), "{saved}: its own size given");
+        }
     }
 
     #[test]
