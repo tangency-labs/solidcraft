@@ -17,7 +17,7 @@
 
 use serde_json::{Value, json};
 
-use solidcraft_doc::{ModelBody, ModelState, persistent_name};
+use solidcraft_doc::{Document, FeatureKind, ModelBody, ModelState, persistent_name};
 use solidcraft_geom::prelude::*;
 use solidcraft_io::markups::{self as set, Anchor, Image, Markup, Message, Outcome, Set, Status, View};
 use solidcraft_kernel::api::record::Vec3;
@@ -183,9 +183,10 @@ fn reach(b: &ModelBody) -> f64 {
 }
 
 /// The body called `name` that the feature `maker` made (a later body can be given a gone one's
-/// name), else the one body `maker` made (a body renamed since).
-fn find_body<'a>(st: &'a ModelState, name: &str, maker: u64) -> Option<&'a ModelBody> {
-    st.body(name).filter(|b| maker == 0 || b.feature == maker).or_else(|| {
+/// name) or that Convert to Sheet Metal has remade under it, else the one body `maker` made (a body
+/// renamed since).
+fn find_body<'a>(doc: &Document, st: &'a ModelState, name: &str, maker: u64) -> Option<&'a ModelBody> {
+    st.body(name).filter(|b| maker == 0 || b.feature == maker || converted(doc, b, maker)).or_else(|| {
         let mut made = st.bodies.iter().filter(|b| b.feature == maker && maker != 0);
         match (made.next(), made.next()) {
             (Some(b), None) => Some(b),
@@ -194,9 +195,18 @@ fn find_body<'a>(st: &'a ModelState, name: &str, maker: u64) -> Option<&'a Model
     })
 }
 
+/// Whether `b` is the sheet converted from the body of its own name, with `maker` still in the design.
+fn converted(doc: &Document, b: &ModelBody, maker: u64) -> bool {
+    doc.feature(maker).is_some()
+        && doc.feature(b.feature).is_some_and(
+            |f| matches!(&f.kind, FeatureKind::SheetConvert { body, .. } | FeatureKind::SheetSurfaceConvert { body, .. } if *body == b.name),
+        )
+}
+
 /// The body a markup is on now, as `markup.list` finds it; `face` or `edge` is the saved name of
 /// what was marked on it and `at` the point marked. The window selects through this too.
 pub fn marked_body<'a>(
+    doc: &Document,
     st: &'a ModelState,
     body: &str,
     maker: u64,
@@ -206,22 +216,22 @@ pub fn marked_body<'a>(
 ) -> Option<&'a ModelBody> {
     let at = at.map(vec);
     match (face, edge, at) {
-        (Some(face), _, Some(at)) => find_face(st, body, maker, face, at).map(|(b, _)| b),
-        (_, Some(edge), Some(at)) => find_edge(st, body, maker, edge, at).map(|(b, _)| b),
-        _ => find_body(st, body, maker),
+        (Some(face), _, Some(at)) => find_face(doc, st, body, maker, face, at).map(|(b, _)| b),
+        (_, Some(edge), Some(at)) => find_edge(doc, st, body, maker, edge, at).map(|(b, _)| b),
+        _ => find_body(doc, st, body, maker),
     }
 }
 
 /// The body with the face named `face` marked at `at`, and its faces of that name.
-fn find_face<'a>(st: &'a ModelState, body: &str, maker: u64, face: &str, at: Vec3) -> Option<(&'a ModelBody, Vec<usize>)> {
-    find_marked(st, body, maker, |b| faces_named(b, face), |b, f| nearest_on_face(b, f, at).map(|(_, d)| d))
+fn find_face<'a>(doc: &Document, st: &'a ModelState, body: &str, maker: u64, face: &str, at: Vec3) -> Option<(&'a ModelBody, Vec<usize>)> {
+    find_marked(doc, st, body, maker, |b| faces_named(b, face), |b, f| nearest_on_face(b, f, at).map(|(_, d)| d))
 }
 
 /// The body with the edge named `edge` marked at `at`, and its edges of that name.
-fn find_edge<'a>(st: &'a ModelState, body: &str, maker: u64, edge: &str, at: Vec3) -> Option<(&'a ModelBody, Vec<usize>)> {
+fn find_edge<'a>(doc: &Document, st: &'a ModelState, body: &str, maker: u64, edge: &str, at: Vec3) -> Option<(&'a ModelBody, Vec<usize>)> {
     let of =
         |b: &ModelBody| edge_face_names(b).iter().enumerate().filter(|(_, n)| !n.is_empty() && same_edge_faces(n, edge)).map(|(i, _)| i).collect();
-    find_marked(st, body, maker, of, |b, i| solidcraft_kernel::edge_distance(&b.body, i, at).ok().flatten())
+    find_marked(doc, st, body, maker, of, |b, i| solidcraft_kernel::edge_distance(&b.body, i, at).ok().flatten())
 }
 
 /// The body a marked face or edge is on now, and which of its faces or edges carry the saved name
@@ -231,6 +241,7 @@ fn find_edge<'a>(st: &'a ModelState, body: &str, maker: u64, edge: &str, at: Vec
 /// marked, `maker`'s first (renamed, or joined into another), else `maker`'s one body (renamed and
 /// moved). Each body's reach goes by its size, so it is tested before distances are compared.
 fn find_marked<'a>(
+    doc: &Document,
     st: &'a ModelState,
     name: &str,
     maker: u64,
@@ -238,7 +249,7 @@ fn find_marked<'a>(
     off: impl Fn(&ModelBody, usize) -> Option<f64>,
 ) -> Option<(&'a ModelBody, Vec<usize>)> {
     let away = |b: &ModelBody, found: &[usize]| found.iter().filter_map(|i| off(b, *i)).min_by(f64::total_cmp);
-    let named = find_body(st, name, maker).filter(|b| !b.body.is_mesh()).map(|b| (b, of(b))).filter(|(_, found)| !found.is_empty());
+    let named = find_body(doc, st, name, maker).filter(|b| !b.body.is_mesh()).map(|b| (b, of(b))).filter(|(_, found)| !found.is_empty());
     let by_name = named.as_ref().is_some_and(|(b, _)| b.name == name);
     if let Some((b, found)) = &named
         && by_name
@@ -649,8 +660,8 @@ pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
                 }
             };
             let p = vec(*at);
-            let Some((b, faces)) = find_face(st, body, *maker, face, p) else {
-                return gone_or_hidden(&match find_body(st, body, *maker) {
+            let Some((b, faces)) = find_face(&s.doc, st, body, *maker, face, p) else {
+                return gone_or_hidden(&match find_body(&s.doc, st, body, *maker) {
                     Some(b) => format!("the face of `{}` it was on", b.name),
                     None => format!("the body `{body}` this face was on"),
                 });
@@ -681,8 +692,8 @@ pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
                 }
             };
             let p = vec(*at);
-            let Some((b, edges)) = find_edge(st, body, *maker, edge, p) else {
-                return gone_or_hidden(&match find_body(st, body, *maker) {
+            let Some((b, edges)) = find_edge(&s.doc, st, body, *maker, edge, p) else {
+                return gone_or_hidden(&match find_body(&s.doc, st, body, *maker) {
                     Some(b) => format!("the edge of `{}` it was on", b.name),
                     None => format!("the body `{body}` this edge was on"),
                 });
@@ -700,7 +711,7 @@ pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
                 None => Found::Unchecked { why: format!("the edge of `{}` could not be measured", b.name) },
             }
         }
-        Anchor::Body { body, maker, at, config } => match find_body(st, body, *maker) {
+        Anchor::Body { body, maker, at, config } => match find_body(&s.doc, st, body, *maker) {
             Some(_) => Found::Anchored { at: *at },
             None => {
                 let what = format!("the body `{body}`");

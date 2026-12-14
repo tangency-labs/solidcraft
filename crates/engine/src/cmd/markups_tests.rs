@@ -488,7 +488,7 @@ fn a_markup_follows_its_body_when_bodies_of_one_feature_are_renamed() {
         let a = rows.iter().find(|m| m["id"] == json!(face)).map(|m| m["anchor"].clone()).unwrap();
         let st = s.model.state();
         let (body, maker) = (a["body"].as_str().unwrap(), a["maker"].as_u64().unwrap());
-        crate::marked_body(&st, body, maker, a["face"].as_str(), None, Some([5.0, 5.0, 5.0])).map(|b| b.name.clone())
+        crate::marked_body(&s.doc, &st, body, maker, a["face"].as_str(), None, Some([5.0, 5.0, 5.0])).map(|b| b.name.clone())
     };
     assert_eq!(marked(&mut s).as_deref(), Some("Lid"));
     // The other body takes the old name: the face and edge stay where they were marked.
@@ -546,4 +546,16 @@ fn a_markup_on_a_selected_mesh_body_is_found() {
     run(&mut s, "select.set", json!({"items": [{"type": "body", "name": name}]}));
     let id = mark(&mut s, json!({"text": "Too coarse."}));
     assert_eq!(state_of(&mut s, id), "anchored");
+}
+
+#[test]
+fn a_markup_on_a_body_converted_to_sheet_metal_stays_on_it() {
+    let (mut s, _dir) = session("converted");
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 2, "body_name": "Plate"}));
+    let id = mark(&mut s, json!({"body": "Plate", "text": "Too thin."}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, 2]}));
+    assert_eq!(state_of(&mut s, id), "anchored");
+    let maker = listed(&mut s)[0]["anchor"]["maker"].as_u64().unwrap();
+    let st = s.world_state().unwrap();
+    assert_eq!(crate::marked_body(&s.doc, &st, "Plate", maker, None, None, None).map(|b| b.name.as_str()), Some("Plate"));
 }
