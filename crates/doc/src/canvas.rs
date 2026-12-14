@@ -2,9 +2,11 @@
 //! The image file travels inside the design, as a part of the container of its own, so it
 //! reopens without the original. The design holds its bytes, never text.
 
+use cad_geom::det::DetMath;
+use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_image_orientation as image_orientation;
 
 use crate::PlaneRef;
 
@@ -27,8 +29,14 @@ pub struct Canvas {
     /// decoded as it opens.
     #[serde(default, skip_serializing, deserialize_with = "crate::blob::lenient")]
     pub data: crate::blob::Blob,
-    /// Pixel size of the image.
+    /// Pixel size of the image, as the file stores it.
     pub pixels: [u32; 2],
+    /// The EXIF orientation the canvas shows its picture by, 1 to 8 (#19112): the file's, read when
+    /// it was inserted, so a photo a phone stored on its side shows upright. A canvas from a design
+    /// saved before has none and shows its picture as stored, as it always did. A value outside 1
+    /// to 8 shows it as stored too ([`image_orientation::shown`]).
+    #[serde(default = "as_stored", skip_serializing_if = "is_as_stored")]
+    pub orientation: u8,
     pub plane: PlaneRef,
     /// Centre of the image on the plane (plane coordinates, mm).
     pub center: Vec2,
@@ -77,6 +85,14 @@ fn is_root(c: &u64) -> bool {
     *c == 0
 }
 
+fn as_stored() -> u8 {
+    1
+}
+
+fn is_as_stored(o: &u8) -> bool {
+    *o == 1
+}
+
 fn half() -> f64 {
     0.5
 }
@@ -85,15 +101,28 @@ fn yes() -> bool {
 }
 
 impl Canvas {
+    /// Its width and height in pixels as it shows, its orientation applied: what it is shaped by.
+    pub fn shown_pixels(&self) -> [u32; 2] {
+        image_orientation::shown(self.pixels, self.orientation)
+    }
+    /// Whether the canvas lies on a face itself, turned over or not (a decal), rather than on a
+    /// plane offset, turned or passed through a point from one (#25562).
+    pub fn on_face(&self) -> bool {
+        let mut plane = &self.plane;
+        while let PlaneRef::Flipped { base, .. } = plane {
+            plane = base;
+        }
+        matches!(plane, PlaneRef::Face { .. })
+    }
     pub fn height(&self) -> f64 {
-        let [w, h] = self.pixels;
+        let [w, h] = self.shown_pixels();
         if w == 0 { self.width } else { self.width * f64::from(h) / f64::from(w) }
     }
     /// The four corners on the plane (plane coordinates): bottom-left, bottom-right, top-right,
     /// top-left of the image.
     pub fn corners(&self) -> [Vec2; 4] {
         let (hw, hh) = (self.width / 2.0, self.height() / 2.0);
-        let (s, c) = self.angle.sin_cos();
+        let (s, c) = self.angle.det_sin_cos();
         let rot = |x: f64, y: f64| self.center + Vec2::new(x * c - y * s, x * s + y * c);
         let f = if self.flip { -1.0 } else { 1.0 };
         [rot(-hw * f, -hh), rot(hw * f, -hh), rot(hw * f, hh), rot(-hw * f, hh)]
@@ -107,7 +136,7 @@ impl Canvas {
     /// image's shape makes it, its top to the left of the bottom edge's direction. Mirrored left
     /// to right like the canvas. `None` for a frame with no area.
     pub fn frame_corners(&self, bl: Vec2, br: Vec2, tl: Option<Vec2>) -> Option<[Vec2; 4]> {
-        let [pw, ph] = self.pixels;
+        let [pw, ph] = self.shown_pixels();
         let aspect = if pw == 0 { 1.0 } else { f64::from(ph) / f64::from(pw) };
         // The kernel's frame: both edges long enough and not along one line.
         let xy = |p: Vec2| [p.x, p.y];
@@ -197,6 +226,91 @@ impl crate::Document {
         self.feature_index(anchor.sketch).is_some_and(|i| i >= marker)
     }
 
+    /// The face canvas `c` is placed on (its plane is the face, turned over or not), with the
+    /// map from that body's own coordinates into `c`'s component frame: the face found as the
+    /// plane resolves it, by its exact attachment ([`Document::anchored_face_indices`], every
+    /// piece of it) or, on an older design, by its name at the picked point. `None` for a canvas
+    /// on any other plane, or when the face is gone.
+    fn canvas_face<'a>(&self, c: &Canvas, state: &'a crate::ModelState) -> Option<(&'a crate::ModelBody, Vec<usize>, crate::Mat)> {
+        if !c.on_face() {
+            return None;
+        }
+        let mut plane = &c.plane;
+        while let PlaneRef::Flipped { base, .. } = plane {
+            plane = base;
+        }
+        match plane {
+            PlaneRef::Face { anchor: Some(anchor), .. } => {
+                let body = self.anchored_body(state, &anchor.target)?;
+                let (faces, _) = self.anchored_face_indices(state, body, &anchor.target).ok()?;
+                let to_canvas = anchor.source_to_author(self, c.component, body).ok()?;
+                Some((body, faces, to_canvas))
+            }
+            PlaneRef::Face { at, name: Some(name), anchor: None, .. } => {
+                let hit = crate::naming::locate_face(state, name, *at)?;
+                Some((state.bodies.get(hit.body)?, vec![hit.face], crate::IDENTITY))
+            }
+            _ => None,
+        }
+    }
+
+    /// The part of canvas `c` its face shows (#25562), for a canvas placed on a face (a decal):
+    /// the face's exact region within the image, so that a hole cut after the image, or the
+    /// face's own edge, leaves the image out there. Filled with triangles whose corners are
+    /// image coordinates `[s, t]`: 0 to 1 from the bottom-left corner, along the bottom edge and
+    /// up the left edge, as [`Document::canvas_local_corners`] gives the corners. Empty when the
+    /// face does not reach the image. `None` for a canvas on any other plane, a face of a mesh
+    /// body, or a face whose edges cannot be read: then the whole image shows, as on a plane.
+    pub fn canvas_face_cover(
+        &self,
+        vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+        c: &Canvas,
+        state: &crate::ModelState,
+    ) -> Option<Vec<[[f64; 2]; 3]>> {
+        let (body, faces, to_canvas) = self.canvas_face(c, state)?;
+        if body.body.is_mesh() || faces.is_empty() {
+            return None;
+        }
+        let plane = self.canvas_plane_local(vals, c, state).ok()?;
+        // A canvas following a sketch of another component is placed in that one's frame.
+        let (owner, corners) = self.canvas_local_corners(vals, c, state).ok()?;
+        if owner != c.component {
+            return None;
+        }
+        // The face is read in the canvas's plane, carried into the body's own coordinates.
+        let in_body = crate::map_plane(&solidcraft_kernel::affine::inverse(&to_canvas).ok()?, &plane)?;
+        let size = body.body.size();
+        let (tol, sag) = ((size * 1e-6).max(1e-6), (size * 1e-4).max(1e-4));
+        let q = solidcraft_feature_sheet_metal::Query::of(&body.body);
+        let mut face = Vec::with_capacity(faces.len());
+        for f in faces {
+            let (_, out) = crate::sheet_surface_convert::planar_face(&body.body, &q, f, tol)?;
+            face.push(crate::sheet_surface_convert::face_region(&body.body, &q, &in_body, out, f, tol)?);
+        }
+        let on_plane = corners.map(|p| plane.to_local(p));
+        let [bl, br, _, tl] = on_plane;
+        let image = cad_values::Region2 { outer: cad_values::Loop2::polygon(&on_plane).ccw(), holes: Vec::new() };
+        let shown = solidcraft_kernel::planar_regions_boolean(&face, &[image], solidcraft_kernel::BoolOp::Intersect, tol).ok()?;
+        // Plane coordinates to image coordinates: the inverse of the map taking (s, t) to
+        // bl + s (br - bl) + t (tl - bl).
+        let frame = [[br.x - bl.x, br.y - bl.y, 0.0, 0.0], [tl.x - bl.x, tl.y - bl.y, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [bl.x, bl.y, 0.0, 1.0]];
+        let to_image = solidcraft_kernel::affine::inverse(&frame).ok()?;
+        let mut cover = Vec::new();
+        for region in &shown {
+            let loops: Vec<Vec<[f64; 2]>> = region.loops().map(|l| l.polyline(sag).into_iter().map(|p| [p.x, p.y]).collect()).collect();
+            let (points, fill) = solidcraft_kernel::tessellate::triangulate_planar(&loops).ok()?;
+            let st = |i: u32| {
+                let [x, y] = *points.get(i as usize)?;
+                let [s, t, _] = solidcraft_kernel::affine::apply_point(&to_image, [x, y, 0.0]);
+                Some([s, t])
+            };
+            for [i, j, k] in fill {
+                cover.push([st(i)?, st(j)?, st(k)?]);
+            }
+        }
+        Some(cover)
+    }
+
     /// A canvas's owner component and four corners in that component's frame (bottom-left,
     /// bottom-right, top-right and top-left), ready to be placed at each occurrence of that
     /// component. An anchored canvas follows its sketch's solved points in the sketch's component
@@ -272,36 +386,10 @@ impl crate::Document {
     }
 }
 
-/// Image kind and pixel size from the file header (PNG or JPEG).
+/// Image kind and pixel size from the file header (PNG or JPEG), as the file stores them: before its
+/// EXIF orientation ([`image_orientation`], which reads the header).
 pub fn image_info(b: &[u8]) -> Option<(&'static str, [u32; 2])> {
-    if b.len() > 24 && b.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let w = u32::from_be_bytes([*b.get(16)?, *b.get(17)?, *b.get(18)?, *b.get(19)?]);
-        let h = u32::from_be_bytes([*b.get(20)?, *b.get(21)?, *b.get(22)?, *b.get(23)?]);
-        return (w > 0 && h > 0).then_some(("png", [w, h]));
-    }
-    if b.starts_with(&[0xFF, 0xD8]) {
-        // Walk the markers to a start-of-frame.
-        let mut i = 2;
-        while i + 9 < b.len() {
-            if *b.get(i)? != 0xFF {
-                i += 1;
-                continue;
-            }
-            let m = *b.get(i + 1)?;
-            if m == 0xD8 || m == 0x01 || (0xD0..=0xD7).contains(&m) || m == 0xFF {
-                i += if m == 0xFF { 1 } else { 2 };
-                continue;
-            }
-            let len = usize::from(u16::from_be_bytes([*b.get(i + 2)?, *b.get(i + 3)?]));
-            if matches!(m, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
-                let h = u32::from(u16::from_be_bytes([*b.get(i + 5)?, *b.get(i + 6)?]));
-                let w = u32::from(u16::from_be_bytes([*b.get(i + 7)?, *b.get(i + 8)?]));
-                return (w > 0 && h > 0).then_some(("jpeg", [w, h]));
-            }
-            i += 2 + len;
-        }
-    }
-    None
+    image_orientation::header(b).map(|header| (header.format, header.stored))
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -372,6 +460,7 @@ mod tests {
             format: "png".into(),
             data: b"bytes".into(),
             pixels,
+            orientation: 1,
             plane: PlaneRef::Origin { name: "XY".into() },
             center: Vec2::new(0.0, 0.0),
             width: 10.0,

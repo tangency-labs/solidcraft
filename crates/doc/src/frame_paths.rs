@@ -5,7 +5,7 @@ use solidcraft_geom::prelude::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use solidcore_record::{Plane, Region2, Vec2, Vec3};
+use cad_values::{Plane, Region2, Vec2, Vec3};
 use solidcraft_feature_frames::frame_data::{PieceData, Segment};
 use solidcraft_feature_frames::frames_api::{PathFailure, PathRefusal};
 use solidcraft_kernel as kernel;
@@ -65,11 +65,22 @@ fn check_options(kind: &FeatureKind) -> Result<()> {
 }
 
 pub(super) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState) -> Result<()> {
-    let FeatureKind::FrameMember { body_name, names, continuous, .. } = &f.kind else {
+    let FeatureKind::FrameMember { body_name, names, continuous, turns: own_turns, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
     let Layout { paths, regions, description, at, turn, turns, centre } = layout(doc, vals, f, st)?;
     let ids = path_keys(&paths, *continuous);
+    // A member's own turn is on straight stock only, as a Rotate step is (a design file may say otherwise).
+    let straight = |path: &[Piece]| -> Result<bool> {
+        let [piece] = path else { return Ok(false) };
+        let length = solidcraft_feature_frames::frames_route::stock_line_length(&piece.geometry).map_err(|e| path_error(path, e))?;
+        Ok(length.is_some())
+    };
+    for (id, path) in ids.iter().zip(&paths) {
+        if own_turns.contains_key(id) && !straight(path)? {
+            return Err(DocError::Invalid(format!("not supported yet: rotation on curved frame members (`{id}`)")));
+        }
+    }
     let mut made = Vec::with_capacity(paths.len());
     for (id, path) in ids.iter().zip(&paths) {
         let first = path.first().ok_or_else(|| DocError::Invalid("a member path is empty".into()))?;
@@ -373,7 +384,9 @@ pub(super) fn wire_line(w: &solidcraft_sketch::Wire) -> Result<Option<PieceData>
         && let [a, b] = w.fit.as_slice()
     {
         solidcraft_feature_frames::frames_route::stock_line(*a, *b)
-    } else if let [solidcraft_sketch::WireCurve { curve: solidcore_record::brep::Curve::Line { start, end }, interval }] = w.exact.as_slice() {
+    } else if let [solidcraft_sketch::WireCurve { curve: solidcraft_kernel::api::record::brep::Curve::Line { start, end }, interval }] =
+        w.exact.as_slice()
+    {
         solidcraft_feature_frames::frames_route::stock_retained_line(Vec3::from(*start), Vec3::from(*end), *interval)
     } else {
         return Ok(None);

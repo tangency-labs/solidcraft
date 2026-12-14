@@ -6,9 +6,9 @@
 //! `sketch_cursor_coordinates`) turns it off, whether a tool is running or not. Numeric
 //! dimension and coordinate input fields remain available. Drawing changes no model state.
 
+use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use crate::SolveApp;
 use crate::viewport::Proj;

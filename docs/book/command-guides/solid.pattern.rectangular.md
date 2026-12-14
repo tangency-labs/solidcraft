@@ -4,6 +4,7 @@ Repeat a hole, a pocket or a whole body in a row or a grid: a row of tapped hole
 
 - Make one of the thing you want to repeat first, such as one hole in the corner of the grid.
 - Choose what to copy with Object Type. Bodies copies whole solid bodies. Features repeats a step from the History, such as a Hole or a cut Extrude, on the same body. Components places a whole component again, such as a part in an assembly.
+- Copies of a feature that made a new body are named after that body: a feature that made `mount` gives `mount (2)`, `mount (3)`, and so on.
 - A sketch is neither. To repeat sketch curves, use the sketch's own Rectangular Pattern, or extrude the sketch first.
 - You need a direction for each row: an origin axis, a sketch line or a straight edge of the part.
 

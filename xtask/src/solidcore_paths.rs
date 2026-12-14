@@ -34,13 +34,14 @@ pub struct Site {
 }
 
 /// The names code uses for solidcore's crates (`solidcore`, `solidcore_ops`, ...): `solidcore`
-/// and each `solidcore-*` package under solidcore/ (package names from its manifests).
+/// and each `solidcore-*` package under solidcore/ (package names from its manifests), except the
+/// open maths crates ([`crate::layers::NEUTRAL_CRATES`]), which any crate may name.
 pub fn solidcore_idents(manifests: &[(String, String)]) -> Vec<String> {
     let mut out = vec!["solidcore".to_owned()];
     for (_, text) in manifests {
         let Ok(doc) = text.parse::<toml::Table>() else { continue };
         let Some(name) = doc.get("package").and_then(|p| p.get("name")).and_then(toml::Value::as_str) else { continue };
-        if name.starts_with("solidcore-") {
+        if name.starts_with("solidcore-") && !crate::layers::NEUTRAL_CRATES.contains(&name) {
             out.push(name.replace('-', "_"));
         }
     }
