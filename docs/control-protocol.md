@@ -995,7 +995,10 @@ lines then also carries `changes`:
   of.
 - `features` holds three lists: `created`, `changed` and `deleted`. Created and changed are in
   timeline order, deleted in the order the features had. Read each named feature with
-  `timeline.inspect`.
+  `timeline.inspect`. Its `definition` holds the fields `timeline.edit` can change. Its
+  `pick_names` holds the names the feature follows its picked edges and faces by: `edge_names`,
+  `edge_refs` and `face_names`, as the design file stores them. A key is left out when the
+  feature stores none of that kind, and `pick_names` is left out when the feature stores none.
 - Each entry is `{id, component}`. `component` is the id of the component the feature is in, 0
   for the root. A deleted feature carries the component it was in.
 - A feature is changed when its definition changed, or a parameter value it reads. A feature
