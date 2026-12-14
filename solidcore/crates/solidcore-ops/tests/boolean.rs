@@ -13725,15 +13725,29 @@ fn issue_32155_linked_tori_touching_along_two_circles_intersect_empty() {
                 [shift[0], shift[1], shift[2], 1.0],
             ];
         }
-        // Rigid rotation about (1, 2, 3)/sqrt(14) by 0.7 rad, followed by translation `shift`.
-        let n = (14.0_f64).sqrt();
-        let (ux, uy, uz) = (1.0 / n, 2.0 / n, 3.0 / n);
+        // Rigid rotation about (1, 2, 2)/3 by 0.7 rad, followed by translation `shift`.
+        let (ux, uy, uz) = (1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0);
         let (c, s) = (0.7_f64.det_cos(), 0.7_f64.det_sin());
         let t = 1.0 - c;
         [
-            [t * ux * ux + c, t * ux * uy + s * uz, t * ux * uz - s * uy, 0.0],
-            [t * uy * ux - s * uz, t * uy * uy + c, t * uy * uz + s * ux, 0.0],
-            [t * uz * ux + s * uy, t * uz * uy - s * ux, t * uz * uz + c, 0.0],
+            [
+                t * ux * ux + c,
+                t * ux * uy + s * uz,
+                t * ux * uz - s * uy,
+                0.0,
+            ],
+            [
+                t * uy * ux - s * uz,
+                t * uy * uy + c,
+                t * uy * uz + s * ux,
+                0.0,
+            ],
+            [
+                t * uz * ux + s * uy,
+                t * uz * uy - s * ux,
+                t * uz * uz + c,
+                0.0,
+            ],
             [shift[0], shift[1], shift[2], 1.0],
         ]
     };
@@ -13741,10 +13755,16 @@ fn issue_32155_linked_tori_touching_along_two_circles_intersect_empty() {
     let far = [100_000.0, -200_000.0, 50_000.0];
     let cases: &[(&str, f64, bool, [f64; 3])] = &[
         ("scale 0.01 origin", 0.01, false, [0.0; 3]),
+        ("scale 0.01 turned", 0.01, true, [0.0; 3]),
+        ("scale 0.01 far", 0.01, false, far),
         ("scale 0.01 turned+far", 0.01, true, far),
         ("scale 1 origin", 1.0, false, [0.0; 3]),
+        ("scale 1 turned", 1.0, true, [0.0; 3]),
+        ("scale 1 far", 1.0, false, far),
         ("scale 1 turned+far", 1.0, true, far),
         ("scale 1000 origin", 1000.0, false, [0.0; 3]),
+        ("scale 1000 turned", 1000.0, true, [0.0; 3]),
+        ("scale 1000 far", 1000.0, false, far),
         ("scale 1000 turned+far", 1000.0, true, far),
     ];
 
