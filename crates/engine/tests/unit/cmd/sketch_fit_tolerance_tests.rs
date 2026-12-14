@@ -1,6 +1,7 @@
 //! `sketch.spline.fit_tolerance`: one spline through as few of a contour's many points as keep
 //! every point within a tolerance (#20048).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
@@ -16,7 +17,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 }
 
 fn new_sketch() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     s
 }
@@ -41,7 +42,7 @@ fn sine_points() -> Vec<[f64; 2]> {
     (0..800)
         .map(|i| {
             let x = 80.0 * i as f64 / 799.0;
-            [x, 10.0 * (x / 10.0).sin()]
+            [x, 10.0 * (x / 10.0).det_sin()]
         })
         .collect()
 }
@@ -74,7 +75,7 @@ fn a_closed_contour_extrudes_to_its_body_within_the_tolerance() {
     let pts: Vec<[f64; 2]> = (0..800)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / 799.0;
-            [10.0 * a.cos(), 10.0 * a.sin()]
+            [10.0 * a.det_cos(), 10.0 * a.det_sin()]
         })
         .collect();
     let mut s = new_sketch();

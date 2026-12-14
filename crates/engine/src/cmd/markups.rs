@@ -207,12 +207,10 @@ fn faces_named(b: &ModelBody, name: &str) -> Vec<usize> {
 /// `model.edges` lists them, without the number that tells repeated ones apart).
 fn edge_face_names(b: &ModelBody) -> Vec<String> {
     let faces = solidcraft_doc::naming::face_names(b);
-    b.body
-        .record()
-        .edges
-        .iter()
+    let topology = b.body.topology();
+    (0..topology.edge_count())
         .map(|e| {
-            let mut n: Vec<&str> = e.uses.iter().filter_map(|u| faces.get(u.face as usize).map(String::as_str)).collect();
+            let mut n: Vec<&str> = topology.edge_faces(e).iter().filter_map(|&f| faces.get(f).map(String::as_str)).collect();
             n.sort_unstable();
             n.dedup();
             n.join("|")
@@ -248,7 +246,7 @@ fn nearest_on_face(b: &ModelBody, face: usize, p: Vec3) -> Option<(Vec3, f64)> {
 /// A point on edge `edge` of `b` near `p`, exactly: `p` taken onto the edge's two faces in turn
 /// until it lies on both (an edge is where they meet).
 fn near_edge(b: &ModelBody, edge: usize, p: Vec3) -> Option<Vec3> {
-    let faces: Vec<usize> = b.body.record().edges.get(edge)?.uses.iter().map(|u| u.face as usize).collect();
+    let faces: Vec<usize> = b.body.topology().edge_uses(edge)?.map(|u| u.face as usize).collect();
     let (first, second) = (*faces.first()?, *faces.get(1).or(faces.first())?);
     let mut q = p;
     for _ in 0..8 {
@@ -388,7 +386,12 @@ fn capture(s: &Session, p: &Value, cmd: &str) -> Result<Option<Anchor>> {
     if let Some(feature) = p.get("feature").filter(|v| !v.is_null()) {
         let f = match feature {
             Value::Number(n) => n.as_u64().and_then(|id| s.doc.features.iter().find(|f| f.id == id)),
-            Value::String(t) => s.doc.features.iter().find(|f| f.name == *t),
+            // By the rule every name lookup follows (#11258, #28953): a name several features
+            // share is refused with their ids, never read as the first of them.
+            Value::String(t) => s.doc.find_one_feature_in(t, Some(s.active_component), |_| true).map_err(|ids| {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                bad(cmd, format!("several features are called `{t}` (ids {ids}): give the feature's id"))
+            })?,
             _ => None,
         }
         .ok_or_else(|| bad(cmd, "`feature` must name a feature of the timeline, by id or name"))?;

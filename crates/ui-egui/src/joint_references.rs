@@ -82,9 +82,9 @@ fn collect<'a>(snap: &'a Snap, n: &mut Names<'a>, depth: usize) {
 fn side_references(app: &SolveApp, side: &JointOrigin, out: &mut Vec<Sel>) {
     let n = names(&side.snap);
     if let Some(plane) = n.plane
-        && let Some(name) = plane_name(app, side, plane)
+        && let Some((name, feature)) = plane_name(app, side, plane)
     {
-        out.push(Sel::Plane { name });
+        out.push(Sel::Plane { name, feature });
     }
     if n.faces.is_empty() && n.edges.is_empty() {
         return;
@@ -143,13 +143,14 @@ fn pick_of(snap: &Snap) -> cad_values::Vec3 {
 
 /// The name the view gives the plane a side is on: one of the design's origin planes, or a
 /// construction plane by its feature. A placement's own origin planes and other plane kinds
-/// have no plane of their own drawn in the view.
-fn plane_name(app: &SolveApp, side: &JointOrigin, plane: &PlaneRef) -> Option<String> {
+/// have no plane of their own drawn in the view. A construction plane comes with its feature id.
+fn plane_name(app: &SolveApp, side: &JointOrigin, plane: &PlaneRef) -> Option<(String, Option<u64>)> {
     match plane {
-        PlaneRef::Origin { name } if side.occurrence == 0 => Some(name.clone()),
-        PlaneRef::Construction { feature, .. } => {
-            solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|(id, _, _)| *id == feature.0).map(|(_, name, _)| name)
-        }
+        PlaneRef::Origin { name } if side.occurrence == 0 => Some((name.clone(), None)),
+        PlaneRef::Construction { feature, .. } => solidcraft_engine::view::construction_planes(&app.session)
+            .into_iter()
+            .find(|(id, _, _)| *id == feature.0)
+            .map(|(id, name, _)| (name, Some(id))),
         _ => None,
     }
 }

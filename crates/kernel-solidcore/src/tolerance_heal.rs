@@ -20,93 +20,18 @@
 //! fails as read (with the check's warning) and Repair starts from the part as it is, as
 //! before the heal.
 
-use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::body::Body;
 use crate::validation::CheckFailure;
 use crate::{KernelError, Result};
 
-/// Whether imports and Repair heal tolerance-scale defects ([`heals_tolerance_defects`]).
-static HEALS: AtomicBool = AtomicBool::new(true);
-
-thread_local! {
-    /// The preference a test holds on this thread ([`heal_preference_for_tests`]), in place of
-    /// [`HEALS`]: `None` unless one is held, so always in the app.
-    static HELD: Cell<Option<bool>> = const { Cell::new(None) };
-}
-
-/// Whether a STEP read from now on heals the parts SMLib's check fails, and Repair heals a part
-/// first (as the app sets [`crate::RepairOptions::heal_first`]): the preference
-/// `heal_tolerance_defects`, on unless [`set_heals_tolerance_defects`] turned it off.
-pub fn heals_tolerance_defects() -> bool {
-    HELD.with(Cell::get).unwrap_or_else(|| HEALS.load(Ordering::Relaxed))
-}
-
-/// Heal (`true`, the default) or keep as read the parts of the STEP files read from now on, and
-/// have Repair heal first or not ([`heals_tolerance_defects`]). A read already done keeps what it
-/// was read with: the cache of recent reads keeps the two apart. On a thread where a test holds
-/// the preference ([`heal_preference_for_tests`]) it turns that thread's alone.
-pub fn set_heals_tolerance_defects(on: bool) {
-    let held = HELD.with(|h| {
-        let held = h.get().is_some();
-        if held {
-            h.set(Some(on));
-        }
-        held
-    });
-    if !held {
-        HEALS.store(on, Ordering::Relaxed);
-    }
-}
-
-/// Holds the tolerance heal preference for a test that turns it ([`heal_preference_for_tests`]),
-/// on the test's own thread; the thread has the preference it had before when it drops.
-#[doc(hidden)]
-pub struct HealPreferenceForTests {
-    before: Option<bool>,
-    /// Held by the thread it turns.
-    _thread: PhantomData<*const ()>,
-}
-
-impl Drop for HealPreferenceForTests {
-    fn drop(&mut self) {
-        HELD.with(|h| h.set(self.before));
-    }
-}
-
-/// For tests that turn the preference: sets it to `on` for the calling thread alone (turn it
-/// again with [`set_heals_tolerance_defects`] while held). Under `cargo test` a crate's tests
-/// run on threads of one process, and a test turning the process's switch changed the
-/// evaluations of the tests running beside it (their cost tests saw work no change asked
-/// for). The kernel reads the preference on the thread a read or Repair starts on, and its
-/// workers take it from there, so the whole of the test's work sees what it holds.
-#[doc(hidden)]
-pub fn heal_preference_for_tests(on: bool) -> HealPreferenceForTests {
-    let before = HELD.with(|h| h.replace(Some(on)));
-    HealPreferenceForTests { before, _thread: PhantomData }
-}
-
-/// The calling thread's held heal preference override (`None` outside tests that hold one),
-/// so worker threads started by [`crate::par::map_on_threads`] inherit the same setting.
-pub(crate) fn held_current() -> Option<bool> {
-    HELD.with(Cell::get)
-}
-
-/// Run `f` with this thread's held heal preference set to `held`, restoring it on exit.
-pub(crate) fn within_held<R>(held: Option<bool>, f: impl FnOnce() -> R) -> R {
-    let before = HELD.with(|h| h.replace(held));
-    struct Restore(Option<bool>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            HELD.with(|h| h.set(self.0));
-        }
-    }
-    let _restore = Restore(before);
-    f()
-}
+/// The app's preference whether imports and Repair heal at all, kept by kernel-api (a value and a
+/// switch, the same in every build).
+pub use solidcraft_kernel_api::heal_preference::{
+    HealPreferenceForTests, heal_preference_for_tests, heals_tolerance_defects, set_heals_tolerance_defects,
+};
+pub(crate) use solidcraft_kernel_api::heal_preference::{held_current, within_held};
 
 /// What [`heal_tolerance_defects`] did.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -204,6 +129,21 @@ pub fn heal_tolerance_defects(body: &Body) -> Result<Option<(Body, ToleranceHeal
 /// # Errors
 /// As [`heal_tolerance_defects`].
 pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(Body, ToleranceHeal)>> {
+    // Tried on this record before, deciding on the same check, and nothing kept: the heal is a
+    // function of the record and that check (`crate::validation::Known`).
+    if let Some(heal) = crate::validation::tried(body).tolerance.filter(|h| h.on == crate::validation::decided_on(body, own)) {
+        return heal.untaken.again();
+    }
+    let healed = tolerance_heal_of(body, own);
+    if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| crate::validation::settled(body)) {
+        let on = crate::validation::decided_on(body, own);
+        crate::validation::know(body, |k| k.tried.tolerance = Some(crate::validation::Heal { untaken, on }));
+    }
+    healed
+}
+
+/// [`heal_given_check`], run.
+fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(Body, ToleranceHeal)>> {
     let Some(form) = body.ops_body() else {
         return Ok(None);
     };
@@ -238,7 +178,7 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
         log::debug!(target: "repair", "tolerance heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(None);
     }
-    let check = crate::validation::failing_check(&out).map_err(|e| match e {
+    let check = crate::validation::failing_check(&out).and_then(crate::validation::Checked::gate).map_err(|e| match e {
         e @ KernelError::Internal(_) => e,
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the healed body: {e}"))),
@@ -255,7 +195,9 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
         let own = match own {
             Some(own) => Some(own),
             None => {
-                checked = crate::validation::failing_check(body).map_err(|e| match e {
+                // A body SMLib's check does not run on sets the strictest bar, no failures:
+                // the heal is then kept only where its own result's check ran and passed.
+                checked = crate::validation::failing_check(body).map(crate::validation::Checked::into_failure).map_err(|e| match e {
                     e @ KernelError::Internal(_) => e,
                     _ if stopped() => KernelError::Heal(HealFailure::Stopped),
                     e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
@@ -348,6 +290,20 @@ pub fn heal_curve_cusps(body: &Body) -> Result<Option<(Body, CurveCuspHeal)>> {
 /// # Errors
 /// As [`heal_curve_cusps`].
 pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(Body, CurveCuspHeal)>> {
+    // As [`heal_given_check`]: tried on this record and check before, and nothing kept.
+    if let Some(heal) = crate::validation::tried(body).cusps.filter(|h| h.on == crate::validation::decided_on(body, own)) {
+        return heal.untaken.again();
+    }
+    let healed = curve_cusp_heal_of(body, own);
+    if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| crate::validation::settled(body)) {
+        let on = crate::validation::decided_on(body, own);
+        crate::validation::know(body, |k| k.tried.cusps = Some(crate::validation::Heal { untaken, on }));
+    }
+    healed
+}
+
+/// [`heal_curve_cusps_given_check`], run.
+fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(Body, CurveCuspHeal)>> {
     let Some(form) = body.ops_body() else {
         return Ok(None);
     };
@@ -376,7 +332,7 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
         log::debug!(target: "repair", "curve cusp heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(None);
     }
-    let check = crate::validation::failing_check(&out).map_err(|e| match e {
+    let check = crate::validation::failing_check(&out).and_then(crate::validation::Checked::gate).map_err(|e| match e {
         e @ KernelError::Internal(_) => e,
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the cusp-healed body: {e}"))),
@@ -390,7 +346,9 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
         let own = match own {
             Some(own) => Some(own),
             None => {
-                checked = crate::validation::failing_check(body).map_err(|e| match e {
+                // A body SMLib's check does not run on sets the strictest bar, no failures:
+                // the heal is then kept only where its own result's check ran and passed.
+                checked = crate::validation::failing_check(body).map(crate::validation::Checked::into_failure).map_err(|e| match e {
                     e @ KernelError::Internal(_) => e,
                     _ if stopped() => KernelError::Heal(HealFailure::Stopped),
                     e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
@@ -496,7 +454,22 @@ pub(crate) fn gap_or_trim_failure_summary(check: &CheckFailure) -> Option<String
 /// its SMLib check fails fewer tests than both the deciding solidcore check and SMLib's own check of
 /// `body`, with zero regressed test classes.
 pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailure>) -> Result<GapRepairOutcome> {
-    repair_bad_gaps_exempt(body, max_gap, own, &[])
+    // Tried on this record at this gap, deciding on the same check, and nothing kept: the repair
+    // is a function of the three (`crate::validation::Known`), and says again what it refused.
+    if let Some(tried) = crate::validation::tried_gap(body, max_gap, &crate::validation::decided_on(body, own)) {
+        return tried.map(|refused| GapRepairOutcome::Unchanged { refused });
+    }
+    let repaired = repair_bad_gaps_exempt(body, max_gap, own, &[]);
+    let tried = match &repaired {
+        Ok(GapRepairOutcome::Unchanged { refused }) => Some(Ok(refused.clone())),
+        Ok(GapRepairOutcome::Healed(..)) | Err(KernelError::Heal(HealFailure::Stopped) | KernelError::Internal(_)) => None,
+        Err(e) => Some(Err(e.clone())),
+    };
+    if let Some(tried) = tried.filter(|_| crate::validation::settled(body)) {
+        let on = crate::validation::decided_on(body, own);
+        crate::validation::know(body, |k| k.gaps.push((max_gap.to_bits(), on, tried)));
+    }
+    repaired
 }
 
 /// [`repair_bad_gaps`], ignoring test numbers in `exempt` when judging SMLib's check of `body`
@@ -546,7 +519,7 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         }
         return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     }
-    let raw_check = crate::validation::failing_check(&out).map_err(|e| match e {
+    let raw_check = crate::validation::failing_check(&out).and_then(crate::validation::Checked::gate).map_err(|e| match e {
         e @ KernelError::Internal(_) => e,
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the repaired body: {e}"))),
@@ -571,7 +544,9 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         match own {
             Some(own) => Some(own),
             None => {
-                checked = crate::validation::failing_check(body).map_err(|e| match e {
+                // A body SMLib's check does not run on sets the strictest bar, no failures:
+                // the heal is then kept only where its own result's check ran and passed.
+                checked = crate::validation::failing_check(body).map(crate::validation::Checked::into_failure).map_err(|e| match e {
                     e @ KernelError::Internal(_) => e,
                     _ if stopped() => KernelError::Heal(HealFailure::Stopped),
                     e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
@@ -672,11 +647,45 @@ pub(crate) enum SeamHealOutcome {
     Unchanged,
 }
 
+/// Whether `check` reports any defect class that [`heal_periodic_seams`] detects and repairs
+/// (`SmFace::Test #29`, `#31`, `#36`, or `SmVertexuse::Test #5`). Unrecognized test names return
+/// `true` conservatively so the healer still inspects the body.
+fn has_periodic_seam_failure(check: &CheckFailure) -> bool {
+    check.tests.iter().any(|t| match kind(&t.name).as_deref() {
+        Some("SmFace::Test #29" | "SmFace::Test #31" | "SmFace::Test #36" | "SmVertexuse::Test #5") | None => true,
+        Some(_) => false,
+    })
+}
+
 /// Repairs periodic-surface seam defects (`SmFace::Test #36` near-miss, `#29` crossed, `#31`
 /// missing, `SmVertexuse::Test #5`) on `body` without growing any vertex, edge, or face
 /// tolerance, keeping the result only when SMLib takes it and its check strictly improves with
 /// zero regressed test classes.
 pub(crate) fn heal_periodic_seams(body: &Body, own: Option<&CheckFailure>) -> Result<SeamHealOutcome> {
+    // As [`heal_given_check`]: tried on this record and check before, and nothing kept.
+    if let Some(heal) = crate::validation::tried(body).seams.filter(|h| h.on == crate::validation::decided_on(body, own)) {
+        return heal.untaken.again::<()>().map(|_| SeamHealOutcome::Unchanged);
+    }
+    let healed = periodic_seam_heal_of(body, own);
+    let untaken = match &healed {
+        Ok(SeamHealOutcome::Unchanged) => Some(crate::validation::Untaken::NotKept),
+        Ok(SeamHealOutcome::Healed(..)) => None,
+        Err(e) => crate::validation::Untaken::of::<()>(&Err(e.clone())),
+    };
+    if let Some(untaken) = untaken.filter(|_| crate::validation::settled(body)) {
+        let on = crate::validation::decided_on(body, own);
+        crate::validation::know(body, |k| k.tried.seams = Some(crate::validation::Heal { untaken, on }));
+    }
+    healed
+}
+
+/// [`heal_periodic_seams`], run.
+fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<SeamHealOutcome> {
+    if let Some(check) = own
+        && !has_periodic_seam_failure(check)
+    {
+        return Ok(SeamHealOutcome::Unchanged);
+    }
     let Some(form) = body.ops_body() else {
         return Ok(SeamHealOutcome::Unchanged);
     };
@@ -711,7 +720,7 @@ pub(crate) fn heal_periodic_seams(body: &Body, own: Option<&CheckFailure>) -> Re
         log::debug!(target: "repair", "periodic-seam heal not kept: SMLib refuses the healed body: {}", refused.why);
         return Ok(SeamHealOutcome::Unchanged);
     }
-    let check = crate::validation::failing_check(&out).map_err(|e| match e {
+    let check = crate::validation::failing_check(&out).and_then(crate::validation::Checked::gate).map_err(|e| match e {
         e @ KernelError::Internal(_) => e,
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the healed body: {e}"))),
@@ -724,7 +733,9 @@ pub(crate) fn heal_periodic_seams(body: &Body, own: Option<&CheckFailure>) -> Re
     let own = match own {
         Some(own) => Some(own),
         None => {
-            checked = crate::validation::failing_check(body).map_err(|e| match e {
+            // A body SMLib's check does not run on sets the strictest bar, no failures:
+            // the heal is then kept only where its own result's check ran and passed.
+            checked = crate::validation::failing_check(body).map(crate::validation::Checked::into_failure).map_err(|e| match e {
                 e @ KernelError::Internal(_) => e,
                 _ if stopped() => KernelError::Heal(HealFailure::Stopped),
                 e => KernelError::Heal(HealFailure::CouldNotRun(format!("SMLib's check of the body: {e}"))),
@@ -837,7 +848,10 @@ mod tests {
     fn failed(tests: &[(&str, usize)]) -> CheckFailure {
         CheckFailure {
             failures: tests.iter().map(|t| t.1).sum(),
-            tests: tests.iter().map(|&(name, times)| FailedTest { name: name.into(), number: None, owners: Vec::new(), times }).collect(),
+            tests: tests
+                .iter()
+                .map(|&(name, times)| FailedTest { name: name.into(), number: None, owners: Vec::new(), edges: Vec::new(), times })
+                .collect(),
         }
     }
 
@@ -860,6 +874,23 @@ mod tests {
         assert!(more.is_some_and(|w| w.contains("SmFace::Test #34")), "a kind failed more often");
         let as_many = worse(&before, Some(&failed(&[("SmEdge::Test #7 Bad Edge Length", 2), ("SmFace::Test #34 Face has", 1)])));
         assert!(as_many.is_some_and(|w| w.contains("fails 3 tests, the body's 3")), "as many failed tests");
+    }
+
+    #[test]
+    fn has_periodic_seam_failure_matches_only_seam_tests_and_unknown_kinds() {
+        for seam in [
+            "SmFace::Test #29 Face OuterLoop crosses seam",
+            "SmFace::Test #31 Face missing SeamEdge",
+            "SmFace::Test #36 Face Near missing Seam",
+            "SmVertexuse::Test #5 Vertexuse sector missing seam",
+        ] {
+            assert!(has_periodic_seam_failure(&failed(&[(seam, 1)])), "{seam}");
+        }
+        assert!(!has_periodic_seam_failure(&failed(&[
+            ("SmEdge::Test #7 Bad Edge Length: less than edge tolerance", 3),
+            ("SmFace::Test #34 Face has partially Coincident Edges", 1),
+        ])));
+        assert!(has_periodic_seam_failure(&failed(&[("unparsed check failure", 1)])));
     }
 
     /// A test that turns the preference turns it on its own thread alone. `cargo test` runs a

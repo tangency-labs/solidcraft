@@ -469,13 +469,12 @@ mod seed_tests {
 mod edit_tests {
     use super::*;
     use crate::Services;
-    use solidcraft_engine::Session;
 
     /// Edit Feature refills the picks and rows; OK sends each kept plate back with its stored
     /// key and near point, a new plate as a plain name, and `next_plate_key`.
     #[test]
     fn tab_slot_for_feature_sends_the_stored_keys_back() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (corner, size, name) in [([0, 0, 0], [160, 100, 6], "Bottom"), ([20, 30, 6], [120, 6, 60], "Wall")] {
             let p = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name, "operation": "new"});
             s.execute("solid.box", &p).unwrap();
@@ -505,7 +504,7 @@ mod edit_tests {
     fn tab_slot_summary_from_the_reply() {
         // The counts are formatted from the catalogs, which the host installs (English in tests).
         crate::i18n::install();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (corner, size, name) in [([0, 0, 0], [160, 100, 6], "Bottom"), ([20, 30, 6], [120, 6, 60], "Wall")] {
             let p = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name, "operation": "new"});
             s.execute("solid.box", &p).unwrap();
@@ -534,7 +533,7 @@ mod edit_tests {
             (json!({"relief": "dogbone", "bit_diameter": "3 mm"}), (1, "3 mm", 0, true)),
             (json!({}), (0, "", 0, true)),
         ] {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             for (corner, size, name) in [([0, 0, 0], [160, 100, 6], "Bottom"), ([20, 30, 6], [120, 6, 60], "Wall")] {
                 let p = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name, "operation": "new"});
                 s.execute("solid.box", &p).unwrap();

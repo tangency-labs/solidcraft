@@ -1,6 +1,9 @@
 //! #2421: shelling a circular-meridian barrel must retain its curved wall through the rim.
 
 // The adapter's own tests and examples, written against the router's name for it.
+use cad_geom::det;
+use cad_geom::det::DetMath;
+
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcraft_geom::prelude::*;
@@ -15,8 +18,8 @@ const CENTRE: f64 = -10.0;
 const HALF_HEIGHT: f64 = 13.4;
 
 fn barrel() -> Body {
-    let angle = (HALF_HEIGHT / RADIUS).asin();
-    let end_radius = CENTRE + RADIUS * angle.cos();
+    let angle = (HALF_HEIGHT / RADIUS).det_asin();
+    let end_radius = CENTRE + RADIUS * angle.det_cos();
     let region = Region2 {
         outer: Loop2 {
             segs: vec![
@@ -35,7 +38,7 @@ fn barrel() -> Body {
 // Integral of pi * (CENTRE + sqrt(r^2 - (z-HALF_HEIGHT)^2))^2.
 fn integral(r: f64, z: f64) -> f64 {
     let u = z - HALF_HEIGHT;
-    PI * ((CENTRE * CENTRE + r * r) * u - u.powi(3) / 3.0 + CENTRE * (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()))
+    PI * ((CENTRE * CENTRE + r * r) * u - u.det_powi(3) / 3.0 + CENTRE * (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()))
 }
 
 fn check_volume(body: &Body, lo: f64, hi: f64) {
@@ -57,7 +60,7 @@ fn shell_of_a_revolved_barrel() {
     let volume = measure(&barrel).unwrap().volume;
     assert!((volume - full).abs() < full * 1e-3, "{volume} vs {full}");
     for turn in [0.0, 1.0, 2.5, 4.0] {
-        let (c, s) = (f64::cos(turn), f64::sin(turn));
+        let (c, s) = (det::cos(turn), det::sin(turn));
         assert!(
             barrel.classify_point(Vec3::new(13.8 * c, 13.8 * s, HALF_HEIGHT)).unwrap() == solidcraft_kernel::PointClass::Inside
                 && barrel.classify_point(Vec3::new(14.2 * c, 14.2 * s, HALF_HEIGHT)).unwrap() == solidcraft_kernel::PointClass::Outside
@@ -103,4 +106,55 @@ fn barrel_shell_opens_either_or_both_caps_and_refuses_a_vanished_cavity() {
     for thickness in [11.0, 24.0] {
         assert!(shell(&barrel, &[Vec3::ZERO], thickness).is_err());
     }
+}
+
+/// Issue #32126: shelling an open box whose cavity is narrow relative to the box size
+/// must succeed across scales and placements with exact analytical volume.
+#[test]
+fn issue_32126_shell_open_narrow_cavity_on_large_block() {
+    let cases = [
+        ("60k far cavity 0.02", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.02),
+        ("60k origin cavity 0.02", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.02),
+        ("60k far cavity 0.03", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.03),
+        ("60k origin cavity 0.03", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.03),
+        ("60k far cavity 0.04", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.04),
+        ("60k origin cavity 0.04", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.04),
+        ("60k far cavity 0.05", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.05),
+        ("60k origin cavity 0.05", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.05),
+        ("4k far cavity 0.003", [100_000.0, -200_000.0, 50_000.0], [6_000.0, 4_000.0, 2_500.0], 0.003),
+        ("4k origin cavity 0.003", [0.0, 0.0, 0.0], [6_000.0, 4_000.0, 2_500.0], 0.003),
+    ];
+    let mut failures = Vec::new();
+    for (label, corner, size, cavity) in cases {
+        let [a, b, c] = size;
+        let t = 0.5 * (b - cavity);
+        let lo = Vec3::new(corner[0], corner[1], corner[2]);
+        let hi = Vec3::new(corner[0] + a, corner[1] + b, corner[2] + c);
+        let blk = box_solid(lo, hi).unwrap();
+        let top = Vec3::new(corner[0] + 0.5 * a, corner[1] + 0.5 * b, corner[2] + c);
+        let shelled = match shell(&blk, &[top], t) {
+            Ok(s) => s,
+            Err(e) => {
+                failures.push(format!("{label}: shell failed: {e}"));
+                continue;
+            }
+        };
+        let sb = smlib_body(&shelled).unwrap();
+        let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            failures.push(format!("{label}: check failed: {}", report.text));
+            continue;
+        }
+        let full_vol = a * b * c;
+        let want_cavity = (a - 2.0 * t) * (b - 2.0 * t) * (c - t);
+        let got = sb.volume(1e-7).unwrap();
+        let got_cavity = full_vol - got;
+        let tol = 1e-6 * want_cavity;
+        // Sanity check that an unchanged box cannot pass the cavity-volume bound.
+        assert!(want_cavity > tol, "{label}: tolerance {tol} exceeds cavity {want_cavity}");
+        if !got.is_finite() || (got_cavity - want_cavity).abs() > tol {
+            failures.push(format!("{label}: cavity={got_cavity:.6} vs want={want_cavity:.6} (tol={tol:.6})"));
+        }
+    }
+    assert!(failures.is_empty(), "#32126 failures:\n{}", failures.join("\n"));
 }

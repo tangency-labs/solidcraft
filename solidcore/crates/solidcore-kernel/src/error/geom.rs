@@ -226,6 +226,17 @@ pub enum GeomFailure {
     /// reports (for the goldens only) and where it was built. The form not yet reviewed:
     /// new code builds [`GeomFailure::Defect`], a named cause or a refusal instead.
     StageFailed,
+    /// A construction's measured gap exceeds the bound its inputs certify (validity §8):
+    /// the two stored entities stand for the same exact entity, each within its own
+    /// tolerance, so their distance is at most the sum. Growing a tolerance past the sum
+    /// would turn a wrong construction into a claim the body makes about itself.
+    /// [`ErrorKind::Failed`].
+    ToleranceGrowthPastBound {
+        /// The measured gap that is past the bound.
+        needed: f64,
+        /// The bound the inputs certify: the two entities' tolerances, summed.
+        bound: f64,
+    },
     /// The tolerance to set is below the smallest tolerance the kernel tells apart from
     /// zero.
     ToleranceTooSmall {
@@ -335,6 +346,7 @@ impl GeomFailure {
             | Self::NearlySingular
             | Self::NoNodeToSubdivide { .. }
             | Self::PointOutsideExtent { .. }
+            | Self::ToleranceGrowthPastBound { .. }
             | Self::ZeroDifferenceStep { .. } => ErrorKind::Failed,
             Self::CollinearPoints { .. }
             | Self::NoPerpendicular
@@ -460,6 +472,10 @@ impl core::fmt::Display for GeomFailure {
                 "the span from {from} to {to} does not lie in the period [0, {period}]"
             ),
             Self::StageFailed => write!(f, "{}", ErrorKind::StageFailed),
+            Self::ToleranceGrowthPastBound { needed, bound } => write!(
+                f,
+                "the measured gap needs the tolerance {needed:e}, past the {bound:e} the inputs certify"
+            ),
             Self::ToleranceTooSmall { tolerance } => write!(
                 f,
                 "the tolerance {tolerance} is too small to tell apart from zero"
@@ -687,6 +703,7 @@ mod tests {
             "form_match",
             "form_pipe",
             "form_subdivision",
+            "form_symmetry",
         ] {
             assert_eq!(
                 super::super::query::tests::bare_statuses_in(area, 1),
