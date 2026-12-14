@@ -25,7 +25,7 @@ The raised lip is highlighted in orange. It stands 2 mm above the 1 mm wide ledg
 | Rim Edge | **Inside** follows the edge next to the opening. **Outside** follows the outside perimeter. |
 | Width | Sets how far the band extends across the rim from the chosen edge. |
 | Height | Sets how far the lip rises above the rim, or how deep the groove is cut. |
-| Clearance | For **Groove**, adds room to the width and depth for the mating lip. Leave it empty to use the body's plastic rule, or zero clearance if no rule is assigned. |
+| Clearance | For **Groove**, adds room to the width and depth for the mating lip. Leave it blank to use the rule assigned to the body. If the body has no rule, SolidCraft uses the active rule. With neither rule, clearance is zero. |
 
 #### If the face is refused
 
