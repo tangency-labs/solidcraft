@@ -26,9 +26,6 @@ enum K {
     /// A list of picks on the body `tool.body` names, not `body`: Split Body's other tool faces
     /// lie on its tool, and `body` is what it cuts (#9305).
     ToolPicks,
-    /// A list of picks (or one) on the body `with` names, not `body`: a mutual trim's points to
-    /// keep on its other sheet, which it reads in that sheet's frame.
-    WithPicks,
     /// A trim's tool face `{body, point}` or curves `{sketch, curves, direction}`, which the trim
     /// reads in its own component's frame: the point into the active component's frame, a
     /// direction `[x, y, z]` turned with it (one given by name stays).
@@ -199,9 +196,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // and the command is not taken whole into the active component's frame on top.
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
         // A trim cuts its sheet in the sheet's own frame: the points to keep go there (a mutual
-        // trim's other ones into the other sheet's), and so does a cutting plane given by points.
+        // trim's on the other sheet too: it is cut where the first one is), and so does a cutting
+        // plane given by points.
         // Its tool face and curves it reads in its own component, as the whole trim was taken.
-        "surface.trim" => &[("keep", Picks), ("keep_with", WithPicks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
+        "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],
@@ -1792,6 +1790,16 @@ fn map_local_with_input(
                 }
             }
         }
+        // The Trim window shows no box for the direction its curves cut along and gives it back as
+        // saved, in the feature's frame: turning it again would turn the cut.
+        if let (solidcraft_doc::FeatureKind::SurfaceTrim { curves: Some(c), .. }, "surface.trim") = (&feature.kind, cmd)
+            && let Some(dir) = c.direction
+            && let Some(given) = params.get("params").and_then(|p| p.get("curves")).and_then(|c| c.get("direction"))
+            && same_coordinates(given, &pt(dir.0))
+            && let Some(curves) = inner.get_mut("curves").and_then(Value::as_object_mut)
+        {
+            curves.insert("direction".into(), given.clone());
+        }
         // A combine's offset faces given back as it saved them (`timeline.inspect`), in its
         // target's frame, stay as they are; picked again, they are points in the world.
         if let (solidcraft_doc::FeatureKind::Combine { offset_faces, .. }, "solid.combine") = (&feature.kind, cmd)
@@ -2013,7 +2021,6 @@ fn map_local_with_input(
                 Pick => m.pick(v, body.as_deref()),
                 Picks => m.picks(v, body.as_deref()),
                 ToolPicks => m.picks(v, obj.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str)),
-                WithPicks => m.picks(v, obj.get("with").and_then(Value::as_str)),
                 ActiveTool => m.active_tool(v),
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
