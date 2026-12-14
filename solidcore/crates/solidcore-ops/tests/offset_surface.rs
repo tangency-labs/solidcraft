@@ -446,6 +446,144 @@ fn a_block_rounded_by_a_ball_shells_with_one_vertex_at_each_corner() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// solidcraft#32347: hollowing a cylinder `(R, h) = (20s, 30s)` whose top rim is chamfered
+/// `(d1, d2) = (3s, 4s)` (3-4-5 right triangle; the offset chamfer closes to the circle
+/// `(r, z) = (14s, 24s)` at wall `t = 6s`) must succeed far from the origin `(100000, -200000, 50000)`
+/// at every scale (`0.01`, `1`, `1000`) and for walls below, at, and above `6s`, with the
+/// exact closed-form volume and a valid body.
+#[test]
+fn issue_32347_shell_chamfered_cylinder_far_from_origin() {
+    use solidcore_ops::{chamfer_sides_facing, pick, shell, ChamferSecond, CheckLevel};
+    all_fixes();
+
+    let pi = PI;
+    let exact_vol = |s: f64, t: f64| -> f64 {
+        let (r, h, d1, d2) = (20.0 * s, 30.0 * s, 3.0 * s, 4.0 * s);
+        let r_top_out = r - d1;
+        let v_out = pi * r * r * (h - d2)
+            + (pi * d2 / 3.0) * (r * r + r * r_top_out + r_top_out * r_top_out);
+        let (r_in, z_in) = (r - t, h - t);
+        let v_in = if t >= 6.0 * s {
+            pi * r_in * r_in * z_in
+        } else {
+            let hyp = d1.hypot(d2);
+            let r_top_in = r - d1 + (d1 - hyp) * t / d2;
+            let z_side_in = h - d2 + (d2 - hyp) * t / d1;
+            let d2_in = z_in - z_side_in;
+            pi * r_in * r_in * z_side_in
+                + (pi * d2_in / 3.0) * (r_in * r_in + r_in * r_top_in + r_top_in * r_top_in)
+        };
+        v_out - v_in
+    };
+
+    // Sanity-check the closed-form formula against the issue's exact values.
+    assert!((exact_vol(1.0, 6.0) - 7068.0 * pi).abs() < 1e-10);
+    assert!((exact_vol(1.0, 6.5) - 7489.125 * pi).abs() < 1e-10);
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    // Covers all 13 `chamfer_cap` corpus items in #32347 (both absolute `6s + eps` and scaled
+    // `(6 + eps) * s` wall readings):
+    // - s=1 far: 5.99 (4e319efac6), 5.9999 (d7a31eda86), 5.99998 (46101396fd),
+    //   6.0 (6a7b5d3093), 6.00002 (f999232820), 6.5 (14722bb90e).
+    // - s=0.01 far: 0.05 (e903f8ee85 abs), 0.0599 (79130c18a3 abs / e903f8ee85 scaled),
+    //   0.05998 (0be88c7372 abs), 0.05999 (79130c18a3 scaled), 0.0599998 (0be88c7372 scaled),
+    //   0.06 (1e57bb0896), 0.0600002 (f77c35f2d3 scaled), 0.06002 (f77c35f2d3 abs),
+    //   0.065 (e9c3b331d0).
+    // - s=1000 far: 6000.01 (9d211d5d01 abs), 6010.0 (9d211d5d01 scaled), plus boundary walls.
+    let cases: &[(&str, [f64; 3], f64, &[f64])] = &[
+        ("s=1 origin", [0.0; 3], 1.0, &[5.99998, 6.0, 6.00002, 6.5]),
+        (
+            "s=1 far",
+            far,
+            1.0,
+            &[5.99, 5.9999, 5.99998, 6.0, 6.00002, 6.5],
+        ),
+        (
+            "s=0.01 origin",
+            [0.0; 3],
+            0.01,
+            &[0.0599998, 0.06, 0.0600002, 0.065],
+        ),
+        (
+            "s=0.01 far",
+            far,
+            0.01,
+            &[
+                0.05, 0.0599, 0.05998, 0.05999, 0.0599998, 0.06, 0.0600002, 0.06002, 0.065,
+            ],
+        ),
+        (
+            "s=1000 far",
+            far,
+            1000.0,
+            &[
+                5999.98, 5999.99998, 6000.0, 6000.00002, 6000.01, 6010.0, 6500.0,
+            ],
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for &(label, base, s, walls) in cases {
+        let (r, h, d1, d2) = (20.0 * s, 30.0 * s, 3.0 * s, 4.0 * s);
+        for &t in walls {
+            let want = exact_vol(s, t);
+            let body = make_cylinder(base, r, h).unwrap();
+            let top_rim = [base[0], base[1] + r, base[2] + h];
+            let rim_edges = pick::edges(&body, &[top_rim], 1e-3 * r).unwrap().unwrap();
+            chamfer_sides_facing(
+                &body,
+                &rim_edges,
+                d1,
+                ChamferSecond::Distance(d2),
+                [0.0, 0.0, 1.0],
+            )
+            .unwrap_or_else(|e| panic!("{label} t={t}: chamfer failed: {e:?}"));
+            let body = rt(&body);
+            let bottom = pick::faces(&body, &[base], 1e-3 * r).unwrap().unwrap();
+            let order = body.own_order();
+            match shell(&body, &order, &bottom, -t) {
+                Ok(()) => {
+                    let body = rt(&body);
+                    let report = body.check(CheckLevel::All).unwrap();
+                    if report.is_valid() {
+                        let [got_faces, _, _] = body.counts().unwrap();
+                        let d1_in = 0.5 * (6.0 * s - t);
+                        let face_ok = if t >= 6.0 * s {
+                            got_faces == 6
+                        } else if d1_in > 2e-5 * s.max(1.0) {
+                            got_faces == 7
+                        } else {
+                            got_faces == 6 || got_faces == 7
+                        };
+                        if !face_ok {
+                            failures.push(format!("{label} t={t}: unexpected faces={got_faces}"));
+                        }
+                        let got = body.volume(1e-7).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                            failures.push(format!("{label} t={t}: vol={got:.9} vs want={want:.9}"));
+                        }
+                    } else {
+                        failures.push(format!("{label} t={t}: invalid: {}", report.text));
+                    }
+                }
+                Err(e) => failures.push(format!("{label} t={t}: shell failed: {e:?}")),
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32347 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// SolidCraft #32442: shelling a plate with a chamfered hemispherical ball pocket when the
 /// wall consumes the chamfer must build consistently across pocket positions, wall
 /// thicknesses, and both open-bottom and closed shells, with exact cavity volume.
