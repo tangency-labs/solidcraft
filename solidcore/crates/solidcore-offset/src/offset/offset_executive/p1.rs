@@ -4061,8 +4061,12 @@ fn has_edge_within_vertex_pair_tolerance(kernel: &Kernel, body: &Brep) -> Result
             continue;
         }
         let (a, z) = (body.vertex(a)?, body.vertex(z)?);
-        let rounding = gamma(8) * (a.point.length() + z.point.length());
-        let separation = a.point.distance(z.point) - rounding;
+        let Some((length, _)) = (a.point - z.point).length_and_unit() else {
+            continue;
+        };
+        // The stored endpoints are exact inputs. The subtraction and scaled norm round
+        // relative to their difference, even when both endpoints are far from the origin.
+        let separation = length * (1.0 - gamma(12));
         if separation > body.tolerance() && separation <= a.tolerance + z.tolerance {
             return Ok(true);
         }
