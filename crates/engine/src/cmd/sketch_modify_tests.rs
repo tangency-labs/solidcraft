@@ -10127,3 +10127,75 @@ fn sketch_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
         points.iter().map(|p| p.pos).collect::<Vec<_>>()
     );
 }
+
+/// Break kept one piece under the old curve's id, and a feature that listed the curve silently
+/// used only that piece: a sweep, pipe, sheet or thin wall along a broken line came out half as
+/// long, with no error. Every piece is now listed, and undo, redo and reopening agree.
+#[test]
+fn features_along_a_curve_follow_every_piece_of_a_break_or_trim() {
+    let features = [
+        ("sweep", "solid.sweep", json!({"sketch": "Ring", "path_sketch": "Path", "path": ["a"], "body_name": "B"})),
+        ("pipe", "solid.pipe", json!({"path_sketch": "Path", "path": ["a"], "diameter": 2, "operation": "new", "body_name": "B"})),
+        ("surface extrude", "surface.extrude", json!({"sketch": "Path", "curves": ["a"], "distance": 10, "body_name": "B"})),
+        (
+            "thin extrude",
+            "solid.extrude",
+            json!({"sketch": "Path", "thin": true, "curves": ["a"], "thickness": 2, "distance": 10, "operation": "new", "body_name": "B"}),
+        ),
+    ];
+    // Break keeps the whole line. A trim of its middle leaves two thirds of it in two pieces.
+    let cuts = [
+        ("break", "sketch.break", json!({"curve": "a", "at": [15, 0]}), 1.0),
+        ("trim", "sketch.trim", json!({"curve": "a", "at": [15, 0]}), 2.0 / 3.0),
+    ];
+    // Every body the feature made: the pieces of a trimmed wall are two.
+    let size = |s: &Session| -> f64 {
+        s.model
+            .state()
+            .bodies
+            .iter()
+            .map(|b| {
+                let m = solidcraft_kernel::measure(&b.body).unwrap();
+                if m.volume.abs() > 1.0 { m.volume } else { m.area }
+            })
+            .sum()
+    };
+    for (name, feature, params) in &features {
+        for (how, command, args, share) in &cuts {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"]}));
+            for (x, id) in [(10, "m"), (20, "n")] {
+                run(&mut s, "sketch.line", json!({"points": [[x, -5], [x, 5]], "ids": [id], "construction": true}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Ring"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, feature, params.clone());
+            let whole = size(&s);
+            run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+            let before = s.doc.to_json();
+            run(&mut s, command, args.clone());
+            let after = s.doc.to_json();
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc.to_json(), before, "{name} {how}: one undo");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(s.doc.to_json(), after, "{name} {how}: redo");
+            run(&mut s, "sketch.finish", json!({}));
+            // A thin wall's two pieces have a gap after the trim; a sweep's path does not build across one.
+            if *how == "break" || *name == "surface extrude" || *name == "thin extrude" {
+                let now = size(&s);
+                assert!((now - whole * share).abs() < 0.01 * whole, "{name} {how}: {now} of {whole}");
+                let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                reopened.refresh();
+                assert!((size(&reopened) - now).abs() < 1e-6, "{name} {how}: reopened");
+            } else {
+                // The path now has a gap: the feature says so, instead of using one side of it.
+                let report = run(&mut s, "document.inspect", json!({"measure": false}));
+                let failed = report["timeline"].as_array().unwrap().iter().any(|f| !f["error"].is_null());
+                assert!(failed, "{name} {how}: {report}");
+            }
+        }
+    }
+}
