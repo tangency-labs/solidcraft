@@ -16,6 +16,7 @@
 //! preparing doesn't depend on the view, so each body is prepared once for the sheet, and both of a
 //! view's `hlr` calls use it.
 
+use cad_geom::det::DetMath;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -26,7 +27,6 @@ use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
-use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
 use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
@@ -806,7 +806,7 @@ fn prepare(
             result => classified.push(result.flatten()),
         }
     }
-    // The records of the classified bodies still to prepare, in order (`None` for a mesh body),
+    // The classified bodies still to prepare, in order (`None` for a mesh body),
     // with the section's edges and the tangent edges left out.
     let wanted: Vec<_> = firsts
         .iter()
@@ -819,16 +819,16 @@ fn prepare(
             } else {
                 Vec::new()
             };
-            Some(((!item.body.body.is_mesh()).then(|| item.body.body.record()), omit, left_out))
+            Some(((!item.body.body.is_mesh()).then_some(&item.body.body), omit, left_out))
         })
         .collect();
-    let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |(record, omit, left_out)| {
+    let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |(body, omit, left_out)| {
         // A body not started by the time of a cancel is not prepared at all: the workers take
         // every queued body, and preparing one reads and copies it before the kernel looks.
         if cancel() {
             return None;
         }
-        let made = prepare_body(*record, opts, cancel, *omit, left_out);
+        let made = prepare_body(*body, opts, cancel, *omit, left_out);
         // Only a finished body moves the count; a cancelled one is told by the next check.
         if made.is_some() {
             done();
@@ -884,18 +884,18 @@ enum Made {
     Fallback(Fallback),
 }
 
-/// `record` (`None` for a mesh body) prepared for `hlr` with `opts`. `None` when cancelled.
+/// `body` (`None` for a mesh body) prepared for `hlr` with `opts`. `None` when cancelled.
 ///  `omit` is the section's edges that draw differently ([`SectionEdges`]), `left_out` the tangent
 /// edges a view hiding them leaves out.
 fn prepare_body(
-    record: Option<&Brep>,
+    body: Option<&solidcraft_kernel::Body>,
     opts: &hlr::Options,
     cancel: &(dyn Fn() -> bool + Sync),
     omit: Option<&SectionEdges>,
     left_out: &[usize],
 ) -> Option<Made> {
-    let Some(record) = record else { return Some(Made::Fallback(Fallback::MeshBody)) };
-    Some(match hlr::prepare_unless_freeform(record, opts, cancel) {
+    let Some(body) = body else { return Some(Made::Fallback(Fallback::MeshBody)) };
+    Some(match hlr::prepare_body_unless_freeform(body, opts, cancel) {
         Err(HlrError::Cancelled) => return None,
         Err(_) => Made::Fallback(Fallback::Unread),
         Ok(None) => Made::Fallback(Fallback::Unsupported),
@@ -1058,8 +1058,8 @@ fn circular(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Seg2> {
     }
     // Half the turn is the angle between a leg and the chord, and the centre lies along the normal
     // to the leg at `a`, on the chord's side.
-    let half = w.acos();
-    let radius = length / half.tan();
+    let half = w.det_acos();
+    let radius = length / half.det_tan();
     let side = if leg.perp().dot(chord) >= 0.0 { 1.0 } else { -1.0 };
     let center = a + leg.perp() * (side * radius / length);
     let arc = Seg2::Arc { center, radius, start: (a - center).angle(), sweep: side * 2.0 * half };
@@ -1360,12 +1360,12 @@ mod tests {
     #[test]
     fn an_edge_on_circle_draws_end_to_end_over_its_whole_diameter() {
         let (r, phase, w) = (2.0, 20_f64.to_radians(), FRAC_1_SQRT_2);
-        let on = |angle: f64| Vec2::new(3.0 + r * (angle - phase).cos(), 5.0);
+        let on = |angle: f64| Vec2::new(3.0 + r * (angle - phase).det_cos(), 5.0);
         let mut path: Vec<Seg2> = Vec::new();
         let mut turned = 0;
         for k in 0..4 {
             let (from, to) = (f64::from(k) * FRAC_PI_2, f64::from(k + 1) * FRAC_PI_2);
-            let apex = Vec2::new(3.0 + r * ((from + to) / 2.0 - phase).cos() / w, 5.0);
+            let apex = Vec2::new(3.0 + r * ((from + to) / 2.0 - phase).det_cos() / w, 5.0);
             let segs = edge_on(on(from), apex, on(to), w).unwrap();
             assert!(segs.iter().all(|seg| matches!(seg, Seg2::Line { .. })), "{segs:?}");
             if segs.len() == 2 {

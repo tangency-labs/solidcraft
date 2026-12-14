@@ -6,6 +6,7 @@
 //! `foreshortened` says a measured line isn't parallel to the view's plane, so the two differ. The
 //! view's scale and place on the sheet never change a measurement.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 
 use super::dimension::SetKind;
@@ -244,7 +245,7 @@ impl Sphere {
     /// wide as its diameter: its contour, the great circle square to the view's normal, so its size
     /// reads true.
     pub fn contour_point(&self, basis: &Plane, angle: f64) -> Vec3 {
-        self.center + (basis.x * angle.cos() + basis.y * angle.sin()) * self.radius
+        self.center + (basis.x * angle.det_cos() + basis.y * angle.det_sin()) * self.radius
     }
 }
 
@@ -274,13 +275,13 @@ impl Cone {
         let along = basis.normal().dot(axis);
         let across = basis.normal() - axis * along;
         let u = across.normalized().ok_or_else(|| end_on.clone())?;
-        let (sin, cos) = self.half_angle.sin_cos();
+        let (sin, cos) = self.half_angle.det_sin_cos();
         let at = along * sin / (across.len() * cos);
         if at.abs() >= 1.0 - EPS {
             return Err(end_on);
         }
-        let (v, off) = (axis.cross(u), at.acos());
-        let side = |phi: f64| axis * cos + (u * phi.cos() + v * phi.sin()) * sin;
+        let (v, off) = (axis.cross(u), at.det_acos());
+        let side = |phi: f64| axis * cos + (u * phi.det_cos() + v * phi.det_sin()) * sin;
         Ok(([side(off), side(-off)], out_of_plane(basis, axis)))
     }
 }
@@ -416,7 +417,7 @@ fn on_view(basis: &Plane, d: Vec3) -> Result<Vec3> {
 fn between(u: Vec3, v: Vec3) -> Result<f64> {
     let sine = u.cross(v).len();
     require(sine > PARALLEL * u.len() * v.len(), "the lines are parallel: there is no angle between them")?;
-    Ok(sine.atan2(u.dot(v)))
+    Ok(sine.det_atan2(u.dot(v)))
 }
 
 /// Whether `d` leaves the view's plane: the sine of its angle to the plane is over [`PARALLEL`].

@@ -3196,7 +3196,7 @@ fn validate_whole_profiles_str(s: &str) -> Result<()> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<Vec<String>>, A::Error> {
             let mut holes = Vec::new();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                if holes.len() >= 128 {
+                if holes.len() >= crate::profile_refs::MAX_MODEL_WHOLE_HOLES {
                     return Err(de::Error::custom("too many holes"));
                 }
                 let hole = parse_whole_loop(raw.get(), self.total).map_err(|_| de::Error::custom("invalid hole"))?;
@@ -3894,7 +3894,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -3930,10 +3930,14 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
+                split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 metadata: w.metadata,
                 kind: crate::FeatureKind::Sketch { plane: w.plane, sketch: w.sketch },
@@ -3978,7 +3982,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -4022,10 +4026,14 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
+                split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 metadata: w.metadata,
                 kind: crate::FeatureKind::Import {
@@ -4077,7 +4085,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -4113,10 +4121,14 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
+                split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 metadata: w.metadata,
                 kind: crate::FeatureKind::MeshImport { file: w.file, meshes: w.meshes },

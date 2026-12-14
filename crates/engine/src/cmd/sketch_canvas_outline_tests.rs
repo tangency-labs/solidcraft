@@ -1,5 +1,6 @@
 //! `weld` (the corners and lines of `fill_outline`) against the scan it replaced.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 
 use super::{NEAR_TESTS, weld};
@@ -8,7 +9,7 @@ type Ends = [(Vec2, usize); 2];
 type Welded = (Vec<(Vec2, usize)>, Vec<(usize, usize)>);
 
 fn dist(a: Vec2, b: Vec2) -> f64 {
-    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+    ((a.x - b.x).det_powi(2) + (a.y - b.y).det_powi(2)).sqrt()
 }
 
 /// The code `weld` replaced, verbatim, with the number of corner tests and of line comparisons.

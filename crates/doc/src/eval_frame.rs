@@ -2,6 +2,7 @@
 //! (#15705), its cross-section a profile laid square to the line (`section_axes`) and run
 //! from one end to the other.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2395,7 +2396,7 @@ fn placed_profile(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, s
 /// The profile point on the line of a member a Rotate step turns `t` (radians) further (#15070): the profile turns
 /// about `centre`, which stays where it was, so the point on the line moves from `at`.
 pub(super) fn turned_at(at: Vec2, centre: Vec2, t: f64) -> Vec2 {
-    let (c, s) = (t.cos(), t.sin());
+    let (c, s) = (t.det_cos(), t.det_sin());
     let d = centre - at;
     centre - Vec2::new(c * d.x + s * d.y, c * d.y - s * d.x)
 }

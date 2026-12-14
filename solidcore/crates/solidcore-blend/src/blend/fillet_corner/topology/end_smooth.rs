@@ -228,6 +228,9 @@ fn is_crease_at(
     ) else {
         return Ok(false);
     };
+    if n0.dot(n1) < 0.0 {
+        return Ok(true);
+    }
     let off = b1.dot(n0).abs().max(b0.dot(n1).abs());
     Ok(det::asin(off) > angle_rad)
 }

@@ -1,6 +1,7 @@
 //! World-axis component dimensions use the same endpoints as the displayed measurement.
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
@@ -722,6 +723,32 @@ fn dual_measure_shows_a_selected_edges_length_in_both_units() {
     dual_measure_evidence(&mut h, "dual-measure-edge.png");
 }
 
+/// The design changes under an open Measure (a parameter edited in its window, by a script or an
+/// agent): the same picks are measured again, as the quick readout does, not shown as they were.
+#[test]
+fn measure_follows_a_design_change_under_the_same_picks() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name":"len","expression":"30 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length":"len","width":10,"height":5,"body_name":"Box"})).unwrap();
+    let point = cad_values::Vec3::new(15., 0., 0.);
+    let index = {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let mesh = st.body("Box").unwrap().mesh();
+        mesh.edges.iter().position(|e| e.windows(2).any(|w| point.dist_to_segment(w[0], w[1]) < 1e-6)).unwrap()
+    };
+    h.app.session.selection = vec![Sel::Edge { body: "Box".into(), index, point }];
+    h.app.start("inspect.measure");
+    h.frames(2);
+    let length = |h: &Harness| result(h)["items"][0]["length_mm"].as_f64();
+    assert!(length(&h).is_some_and(|l| (l - 30.0).abs() < 1e-9), "{}", result(&h));
+    h.app.run("parameters.change", json!({"name":"len","expression":"50 mm"})).unwrap();
+    h.frames(2);
+    let picks = h.app.dialog.as_ref().expect("Measure stays open").inputs[0].items.clone();
+    assert_eq!(*result(&h), h.app.session.measure_items(&picks), "the design as it is now");
+    assert!(length(&h).is_some_and(|l| (l - 50.0).abs() < 1e-9), "{}", result(&h));
+}
+
 /// A 400 × 40 × 5 panel with 3 mm holes at x = 22.5, 111.25, 200 and 377.5 on y = 20: three at
 /// a pitch of 88.75 and one 177.5 further on, where a hole is left out. Measure is open on it.
 fn panel_with_a_row_of_holes() -> Harness {
@@ -746,7 +773,7 @@ fn panel_with_a_row_of_holes() -> Harness {
 fn hole_wall(h: &Harness, x: f64) -> Sel {
     let st = crate::open_meshing::session_world(&h.app.session);
     let mesh = st.body("Panel").unwrap().mesh();
-    let on_wall = |p: &cad_values::Vec3| ((p.x - x).hypot(p.y - 20.0) - 1.5).abs() < 1e-3;
+    let on_wall = |p: &cad_values::Vec3| ((p.x - x).det_hypot(p.y - 20.0) - 1.5).abs() < 1e-3;
     let index =
         mesh.triangles.iter().zip(&mesh.tri_face).find_map(|(tri, face)| mesh.tri(tri)?.iter().all(on_wall).then_some(*face as usize)).unwrap();
     Sel::Face { body: "Panel".into(), index, point: cad_values::Vec3::new(x + 1.5, 20.0, 2.5) }

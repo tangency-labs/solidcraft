@@ -34,6 +34,16 @@ macro_rules! design_preferences {
             /// Scales true size on the drawing sheet so 100 % measures 1 mm as 1 mm on this screen, against
             /// a ruler held to the 100 mm bar in Preferences.
             drawing_calibration: f32 = 1.0, PAGE_DESIGN, accept(0.5..=2.0) => slider("ui.sheet_page.calibration", 0.5..=2.0, 0.005, |v| format!("{v:.3}×"), "prefs:drawing_calibration");
+            /// Your colour for a drawing's centre lines, or `None` for the theme's (a theme file's
+            /// `paper_lines`, else SolidCraft's red), on screen and in exports (#18991,
+            /// `crate::drawing_sheet_page::line_colours`).
+            drawing_centre_line_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
+            /// Your colour for a drawing's dimension, extension and leader lines, or `None` for the theme's.
+            drawing_dimension_line_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
+            /// Your colour for the words of a drawing's dimensions and notes, or `None` for the theme's.
+            drawing_dimension_text_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
+            /// Your colour for a drawing's hidden lines, or `None` for the theme's.
+            drawing_hidden_line_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
             /// The on-screen drawing canvas pattern: datum_cloud, grid or none (default none, a plain background).
             drawing_sheet_backdrop: String = "none".into(), PAGE_DESIGN;
             /// The drawing sheet's colour on screen: `auto` (follows the theme: White in a light theme, the

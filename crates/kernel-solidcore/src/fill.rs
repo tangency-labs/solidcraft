@@ -14,8 +14,9 @@
 //! order asked: the neighbour as a height over its tangent plane to that order
 //! (`solidcraft_geom::linkage`).
 
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::{ExactSurface, Starts};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
 use solidcraft_geom::bspline::{HPoint, SplineError};
@@ -395,7 +396,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
         let prev = (k + n - 1) % n;
         let (Some(a), Some(b)) = (sides.get(prev), sides.get(k)) else { continue };
         let (Some(arrive), Some(leave)) = (a.direction(1.0), b.direction(0.0)) else { continue };
-        *slot = arrive.dot(leave) < CORNER_TURN_DEG.to_radians().cos();
+        *slot = arrive.dot(leave) < CORNER_TURN_DEG.to_radians().det_cos();
     }
     let mut stations = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Station>, String> {
         let (Some(side), Some(face)) = (sides.get_mut(k), beside.get(k)) else { return Err("no such edge".into()) };
@@ -562,9 +563,12 @@ fn iso_edge(record: &b::Brep, piece: &Piece) -> Result<IsoEdge> {
 
 /// The face beside a G1 … G4 edge, read at points of the edge: its record surface, which side of
 /// it is outward, whether its boundary runs the edge the loop's way, and how much of it is read
-/// (`order`: its tangent plane for G1, and its jet to that order above).
+/// (`order`: its tangent plane for G1, and its jet to that order above). `starts` keeps the
+/// surface's projection search grid, a function of the surface alone, so the stations read along
+/// the edge project from one grid instead of building it at each.
 struct Beside {
     surface: ExactSurface,
+    starts: Starts,
     side: f64,
     along: bool,
     edge: usize,
@@ -600,6 +604,7 @@ impl Beside {
         let runs_forward = used_forward == outward;
         Ok(Beside {
             surface,
+            starts: Starts::default(),
             side: if outward { 1.0 } else { -1.0 },
             along: runs_forward == forward,
             edge: e,
@@ -622,8 +627,10 @@ impl Beside {
         let curve = ExactCurve::read(edge.parameters()).map_err(|e| KernelError::Invalid(e.to_string()))?;
         let Some((p, d)) = curve.derivs(tau) else { return Ok(None) };
         let Some(tangent) = (d * if self.forward { 1.0 } else { -1.0 }).normalized() else { return Ok(None) };
-        let uv =
-            self.surface.project(p, None, self.reach).ok_or_else(|| KernelError::Invalid("a picked edge is not on the face beside it".into()))?;
+        let uv = self
+            .surface
+            .project_with(&self.starts, p, None, self.reach)
+            .ok_or_else(|| KernelError::Invalid("a picked edge is not on the face beside it".into()))?;
         let (_, su, sv) =
             self.surface.derivs(uv[0], uv[1]).ok_or_else(|| KernelError::Failed("patch: the face beside an edge has no derivatives".into()))?;
         let normal =
@@ -1213,6 +1220,7 @@ pub(crate) fn face_tolerance(body: &Body) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use solidcore_ops::eval_curve::ExactCurve;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::brep::{self as b};
@@ -1378,7 +1386,7 @@ mod tests {
         }
         let q = s.point([u, v])?;
         *start = Some((u, v));
-        ((q.x - x).hypot(q.y - y) < 1e-9).then_some(q.z)
+        ((q.x - x).det_hypot(q.y - y) < 1e-9).then_some(q.z)
     }
 
     /// The volume the cut prism gains with the fill for its top: the fill's height above the
@@ -1577,7 +1585,7 @@ mod tests {
         let ax = Vec3::new(1.0, 2.0, 3.0).normalized().unwrap();
         let turn = |p: Vec3| {
             // Rodrigues' rotation by 0.7 about `ax`, then the shift.
-            let (c, s) = (0.7f64.cos(), 0.7f64.sin());
+            let (c, s) = (0.7f64.det_cos(), 0.7f64.det_sin());
             p * c + ax.cross(p) * s + ax * (ax.dot(p) * (1.0 - c)) + Vec3::new(130.0, -70.0, 40.0)
         };
         let moved_rim: Vec<Vec3> = rim.iter().map(|p| turn(*p)).collect();
@@ -1598,7 +1606,7 @@ mod tests {
         let open = copy_faces(&solid, &[&[Vec3::ZERO][..], &sides].concat()).unwrap();
         let rim: Vec<Vec3> = [-0.98, 2.18]
             .map(|a: f64| {
-                let (x, y) = (10.0 * a.cos(), 10.0 * a.sin());
+                let (x, y) = (10.0 * a.det_cos(), 10.0 * a.det_sin());
                 Vec3::new(x, y, cut_height(x))
             })
             .to_vec();
@@ -1755,7 +1763,7 @@ mod tests {
             let rim: Vec<Vec3> = (0..12)
                 .map(|k| {
                     let a = k as f64 * std::f64::consts::TAU / 12.0 + 0.2;
-                    let (x, y) = (10.0 * a.cos(), 10.0 * a.sin());
+                    let (x, y) = (10.0 * a.det_cos(), 10.0 * a.det_sin());
                     Vec3::new(x, y, height(x, y))
                 })
                 .collect();
@@ -1769,6 +1777,45 @@ mod tests {
             eprintln!("rim cut at {tilt:?}: {edges} intersection curves, planar face, volume {got} against {want}");
             assert!((got - want).abs() < want * 1e-6, "{got} vs {want}");
         }
+    }
+
+    /// The face beside an edge projects every station from one kept search grid: the conditions
+    /// it reads are those of a grid built afresh for each station, bit for bit (the grid is the
+    /// surface's alone). The faces are splines (two cups' rims patched, each lid kept as a sheet
+    /// on its own), so their projections do search the grid; the two lids are read in turn, so a
+    /// grid shared between faces would project one lid's stations from the other's.
+    #[test]
+    fn stations_read_from_a_kept_grid_are_those_of_a_fresh_one() {
+        let size_of = |b: &Body| b.size().max(solidcraft_geom::LINEAR_TOL);
+        let mut lids = Vec::new();
+        for (corners, inside) in [(regular(5, 0.3), Vec2::ZERO), (regular(7, 1.1), Vec2::new(1.0, -2.0))] {
+            let (_, open, rim) = cup(&corners, inside);
+            let lid = patch_edges(&open, &rim).unwrap();
+            assert!(matches!(first_surface(&lid), b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }), "{:?}", first_surface(&lid));
+            let r = record(&lid);
+            let mut kept = Vec::new();
+            for e in 0..r.edges.len() {
+                assert_eq!(r.edges[e].uses.len(), 1, "the lid on its own: one face beside each edge");
+                for forward in [true, false] {
+                    kept.push((e, forward, super::Beside::new(&r, e, forward, super::Continuity::G2, size_of(&lid)).unwrap()));
+                }
+            }
+            lids.push((r, size_of(&lid), kept));
+        }
+        let mut read = 0;
+        for k in 0..=16 {
+            for (r, size, kept) in &lids {
+                for (e, forward, beside) in kept {
+                    let [a, z] = r.edges[*e].interval;
+                    let t = a + (z - a) * k as f64 / 16.0;
+                    let fresh = super::Beside::new(r, *e, *forward, super::Continuity::G2, *size).unwrap();
+                    let (got, want) = (beside.across(r, t).unwrap(), fresh.across(r, t).unwrap());
+                    assert_eq!(format!("{got:?}"), format!("{want:?}"), "edge {e} forward {forward} at {t}");
+                    read += usize::from(got.is_some_and(|x| x.jet.is_some()));
+                }
+            }
+        }
+        assert!(read >= (5 + 7) * 2 * 15, "only {read} stations read a jet");
     }
 
     #[test]
@@ -1828,7 +1875,7 @@ mod tests {
             let ends = |k: &[f64]| [k[0], k[k.len() - 1]];
             let ([bu0, bu1], [bv0, bv1]) = (ends(u_knots), ends(v_knots));
             let (uc, vc) = ((bu0 + bu1) / 2.0, (bv0 + bv1) / 2.0);
-            let size = (bu1 - bu0).hypot(bv1 - bv0);
+            let size = (bu1 - bu0).det_hypot(bv1 - bv0);
             let bump = a.point([uc, vc]).unwrap().dist(b.point([uc, vc]).unwrap());
             let want = (crown * size).abs();
             eprintln!("crown {crown}: the middle moved {bump:.6}, wanted {want:.6}");
@@ -1903,16 +1950,16 @@ mod tests {
         let r = 10.0;
         let step = 2.0 * PI / n as f64;
         let sweep = PI - step;
-        let handle = 4.0 / 3.0 * (sweep / 4.0).tan() * r;
+        let handle = 4.0 / 3.0 * (sweep / 4.0).det_tan() * r;
         let lifted = |p: Vec2| [p.x, p.y, lift * (p.x * p.x - p.y * p.y)];
-        let tangent = |a: f64| Vec2::new(-a.sin(), a.cos());
+        let tangent = |a: f64| Vec2::new(-a.det_sin(), a.det_cos());
         // Circle j touches the next at the cusps on the angles j·step and (j + 1)·step; its arc
         // runs from the second to the first, so the loop takes the circles from the last down.
         let arcs: Vec<(Vec3, b::Curve)> = (0..n)
             .rev()
             .map(|j| {
                 let middle = (j as f64 + 0.5) * step;
-                let centre = Vec2::from_angle(middle) * (r / (PI / n as f64).sin());
+                let centre = Vec2::from_angle(middle) * (r / (PI / n as f64).det_sin());
                 let (from, to) = (middle + PI - sweep / 2.0, middle + PI + sweep / 2.0);
                 let (p0, p3) = (centre + Vec2::from_angle(from) * r, centre + Vec2::from_angle(to) * r);
                 let points = [p0, p0 + tangent(from) * handle, p3 - tangent(to) * handle, p3].map(lifted).to_vec();

@@ -2914,7 +2914,7 @@ const FACES_BESIDE: usize = 4;
 /// (taken mutably, its missing UV trims made first, as the face loop makes them:
 /// [`make_trims_in_face_order`]), so no face makes anything on it; no attribute of its own
 /// on any face; and a helper that does not decline ([`crate::beside::declines`]: a cancel
-/// token whose polls are counted, one core, the browser build), asked before any trim is
+/// token whose polls are counted, one thread: the browser build without its worker pool), asked before any trim is
 /// made. A face's integration reads
 /// the body and writes only its own surface's continuation flags ([`Unclamped`], each face
 /// owning its surface, and its closure a copy of it) and the kernel's caches, whose hits are
@@ -2935,67 +2935,57 @@ fn summands_beside(
     origin: Point3,
     estimated: f64,
 ) -> Option<Vec<Vec<Summand>>> {
-    #[cfg(target_arch = "wasm32")]
+    if faces.len() < FACES_BESIDE
+        || crate::beside::declines(k)
+        || faces
+            .iter()
+            .any(|&f| attributes.has_mass(EntityRef::Face(f)))
     {
-        let _ = (
-            k, b, faces, attributes, behavior, accuracy, origin, estimated,
-        );
-        None
+        return None;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if faces.len() < FACES_BESIDE
-            || crate::beside::declines(k)
-            || faces
-                .iter()
-                .any(|&f| attributes.has_mass(EntityRef::Face(f)))
+    // (no face has a mass attribute: each face's is the behaviour's)
+    let mass = {
+        let mut m = Vec3::new(behavior.density, behavior.face_thickness, 0.0);
+        if m.x < EFF_ZERO {
+            m.x = 1.0;
+        }
+        m
+    };
+    if let QueryTopology::Mutable(_) = b {
+        if !matches!(missing_uv_trim(b, None), Ok(None))
+            && make_trims_in_face_order(k, b, faces, mass, behavior).is_err()
         {
             return None;
         }
-        // (no face has a mass attribute: each face's is the behaviour's)
-        let mass = {
-            let mut m = Vec3::new(behavior.density, behavior.face_thickness, 0.0);
-            if m.x < EFF_ZERO {
-                m.x = 1.0;
-            }
-            m
-        };
-        if let QueryTopology::Mutable(_) = b {
-            if !matches!(missing_uv_trim(b, None), Ok(None))
-                && make_trims_in_face_order(k, b, faces, mass, behavior).is_err()
-            {
-                return None;
-            }
-        }
-        let read: &Brep = b;
-        let made = crate::beside::work_beside(k, faces.len(), |wk, i| {
-            let &f = faces.get(i)?;
-            face_summands(
-                wk,
-                &mut QueryTopology::Prepared(read),
-                f,
-                mass,
-                behavior,
-                accuracy,
-                origin,
-                estimated,
-            )
-            .ok()
-        })?;
-        let made: Vec<_> = made
-            .into_iter()
-            .map(|(summands, counted)| summands.map(|s| (s, counted)))
-            .collect::<Option<_>>()?;
-        // (the workers' work is the integration's: counted where it was made)
-        Some(
-            made.into_iter()
-                .map(|(summands, counted)| {
-                    k.work_counters.add_counted(&counted);
-                    summands
-                })
-                .collect(),
-        )
     }
+    let read: &Brep = b;
+    let made = crate::beside::work_beside(k, faces.len(), |wk, i| {
+        let &f = faces.get(i)?;
+        face_summands(
+            wk,
+            &mut QueryTopology::Prepared(read),
+            f,
+            mass,
+            behavior,
+            accuracy,
+            origin,
+            estimated,
+        )
+        .ok()
+    })?;
+    let made: Vec<_> = made
+        .into_iter()
+        .map(|(summands, counted)| summands.map(|s| (s, counted)))
+        .collect::<Option<_>>()?;
+    // (the workers' work is the integration's: counted where it was made)
+    Some(
+        made.into_iter()
+            .map(|(summands, counted)| {
+                k.work_counters.add_counted(&counted);
+                summands
+            })
+            .collect(),
+    )
 }
 
 /// [`brep_properties_in_box`], recording its summands on `terms` when given.
@@ -3743,7 +3733,15 @@ fn estimate(
     )?;
     valid_api_number(properties.mass)?;
     valid_api_number(properties.volume)?;
-    if properties.mass < EFF_ZERO || properties.volume < EFF_ZERO {
+    // The floor under which a mass or volume counts as nonpositive scales with the body below
+    // a millimetre: the cube of its box's diagonal, capped at 1 mm³, times `EFF_ZERO`. A true
+    // solid smaller than a millimetre has a volume far under 1e-12 mm³ (the tip a block leaves
+    // of a cone, 0.00002 mm high: 4.7e-15 mm³, #29866) and is measured; a body of a millimetre
+    // or more keeps the absolute floor, and an inverted or empty one is still refused.
+    let size = bbox.size();
+    let diagonal_sq = size.x * size.x + size.y * size.y + size.z * size.z;
+    let floor = EFF_ZERO * (diagonal_sq * diagonal_sq.sqrt()).min(1.0);
+    if !(properties.mass >= floor && properties.volume >= floor && properties.volume > 0.0) {
         return Err(SolidError::invalid_input(OP, "nonpositive mass or volume"));
     }
     // [4] = static moment S about the midpoint; [7] = moments of inertia
@@ -4623,6 +4621,45 @@ mod tests {
         assert!(near(p.inertia.x, shifted, 1e-6), "{p:?}");
         assert!(near(p.inertia.y, shifted, 1e-6), "{p:?}");
         assert!(near(p.inertia.z, along, 1e-6), "{p:?}");
+    }
+
+    /// #29866: a solid far smaller than a millimetre is measured, not refused as having no
+    /// volume: a cylinder of radius 0.000015 and height 0.00002 (the size of the tip a block
+    /// leaves of a cone) has volume `pi r^2 h` = 1.4e-14, under the 1e-12 a body of a
+    /// millimetre or more must have, at the origin and 0.3 away from it. Its lengths are exact
+    /// to a few rounding units of 0.3 (6e-17, 4e-12 of the radius), so 1e-7 of the volume
+    /// holds with room beside the 1e-8 asked for.
+    #[test]
+    fn a_solid_smaller_than_a_micrometre_is_measured() {
+        let (r, h) = (0.000_015, 0.000_02);
+        for base in [Point3::new(0.0, 0.0, 0.0), Point3::new(0.3, 0.2, 0.19998)] {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_cylinder(&mut k, base, r, h).unwrap();
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            let c = brep_mass_properties_estimated(
+                &k,
+                &mut b,
+                1e-8,
+                &MassPropertyRequest::centroidal(),
+                &attrs,
+            )
+            .unwrap_or_else(|e| panic!("{base:?}: {e}"));
+            let volume = PI * r * r * h;
+            assert!(
+                (c.volume - volume).abs() <= 1e-7 * volume,
+                "{base:?}: {c:?}"
+            );
+            let centre = base + Vec3::new(0.0, 0.0, h / 2.0);
+            assert!(
+                (c.centroid - centre).length() <= 1e-6 * r,
+                "{base:?}: {c:?}"
+            );
+        }
     }
 
     /// #27205: a body far from the origin holding a curve of a kind with no transform is not
