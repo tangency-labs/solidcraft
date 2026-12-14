@@ -3,11 +3,27 @@
 //! tools (`mcp.docked.tools`) and runs them (`mcp.docked.call`) for SolidCraft's MCP server, which
 //! offers them to its agents beside its own. Nothing here knows how a provider reaches its app.
 
-use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-/// How a docked tool call ends: the MCP `CallToolResult`, or why it could not run. Called once,
-/// from any thread.
-pub type Answer = Box<dyn FnOnce(Result<Value, String>) + Send>;
+use serde_json::{Value, json};
+use solidcraft_control::Progress;
+use solidcraft_control::docked::Ended;
+
+/// One call to a docked app's tool.
+pub struct ToolCall {
+    /// The tool's name in the app.
+    pub name: String,
+    pub arguments: Value,
+    /// The folders the agent's files are kept to; `None`: anywhere.
+    pub roots: Option<Vec<String>>,
+    /// Gets how the call ended, once, from any thread.
+    pub answer: Box<dyn FnOnce(Ended) + Send>,
+    /// Takes how far the call is, from any thread.
+    pub progress: Box<dyn Fn(Progress) + Send + Sync>,
+    /// Set when the caller asks the call to stop; it still answers.
+    pub cancel: Arc<AtomicBool>,
+}
 
 /// One docked app's MCP tools, as its own MCP server serves them.
 pub trait ToolProvider {
@@ -17,10 +33,8 @@ pub trait ToolProvider {
     fn name(&self) -> &str;
     /// Its tools now: MCP `Tool`s, named as its own MCP server names them.
     fn tools(&self) -> Vec<Value>;
-    /// Start tool `name` with `arguments` and return at once; `answer` gets the result. The app
-    /// checks the call itself. A call is neither cancelled nor reports progress here yet: the
-    /// control channel has no way to carry either for a request the app does not run itself.
-    fn call(&mut self, name: &str, arguments: Value, answer: Answer);
+    /// Start `call` and return at once. The app checks the call itself.
+    fn call(&mut self, call: ToolCall);
 }
 
 /// The providers of the apps docked now, and whether their tools changed since the subscribed
@@ -62,10 +76,75 @@ impl Registry {
         json!({"apps": apps})
     }
 
-    /// `mcp.docked.call`: start tool `name` of app `app`; `Err` when no such app is docked.
-    pub(crate) fn call(&mut self, app: &str, name: &str, arguments: Value, answer: Answer) -> Result<(), String> {
+    /// `mcp.docked.call`: start `call` on app `app`; `Err` when no such app is docked.
+    pub(crate) fn call(&mut self, app: &str, call: ToolCall) -> Result<(), String> {
         let provider = self.providers.iter_mut().find(|p| p.id() == app).ok_or_else(|| format!("no app `{app}` is docked in SolidCraft"))?;
-        provider.call(name, arguments, answer);
+        provider.call(call);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+    use solidcraft_control::docked::Ended;
+    use solidcraft_control::{Cancel, Progress};
+
+    use super::{ToolCall, ToolProvider};
+    use crate::control::{ControlRequest, Outcome, handle};
+
+    /// A docked app whose calls wait until the test ends them.
+    struct Waiting {
+        calls: Arc<Mutex<Vec<ToolCall>>>,
+    }
+
+    impl ToolProvider for Waiting {
+        fn id(&self) -> &str {
+            "fieldcraft"
+        }
+        fn name(&self) -> &str {
+            "FieldCraft"
+        }
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"name": "execute", "inputSchema": {"type": "object"}})]
+        }
+        fn call(&mut self, call: ToolCall) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    /// A registered app's tools are listed; a call answers when the app does, with the agent's
+    /// folders as its roots, its progress and a cancel going through the request's ticket; an app
+    /// that left is refused.
+    #[test]
+    fn a_docked_call_answers_when_the_app_does() {
+        let mut h = crate::scenario::Harness::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        h.app.docked_tools.register(Box::new(Waiting { calls: Arc::clone(&calls) }));
+        let listed = h.call("mcp.docked.tools", json!({}));
+        assert_eq!(listed["result"]["apps"][0]["id"], "fieldcraft", "{listed}");
+        assert_eq!(listed["result"]["apps"][0]["tools"][0]["name"], "execute", "{listed}");
+
+        let params = json!({"app": "fieldcraft", "name": "execute", "arguments": {"command": "solve.run"}, "allow_paths": [std::env::temp_dir()]});
+        let (req, rx) = ControlRequest::new("mcp.docked.call", params);
+        assert!(matches!(handle(&mut h.app, &h.ctx, &req), Outcome::Deferred));
+        assert!(rx.try_recv().is_err(), "no answer before the app's");
+        let call = calls.lock().unwrap().pop().unwrap();
+        assert_eq!((call.name.as_str(), &call.arguments), ("execute", &json!({"command": "solve.run"})));
+        assert!(call.roots.as_ref().is_some_and(|roots| !roots.is_empty()), "{:?}", call.roots);
+        (call.progress)(Progress { done: 120.0, total: Some(400.0), message: Some("Iteration 120".into()) });
+        assert_eq!(req.ticket.progress().map(|p| (p.done, p.total)), Some((120.0, Some(400.0))));
+        assert_eq!(req.ticket.cancel(), Cancel::Asked);
+        assert!(call.cancel.load(Ordering::SeqCst));
+        (call.answer)(Ended::Cancelled("stopped at iteration 120".into()));
+        assert_eq!(rx.try_recv().unwrap(), json!({"ok": true, "result": {"cancelled": "stopped at iteration 120"}}));
+
+        h.app.docked_tools.unregister("fieldcraft");
+        assert!(h.app.docked_tools.take_change());
+        let gone = h.call("mcp.docked.call", json!({"app": "fieldcraft", "name": "execute"}));
+        assert_eq!(gone["ok"], false, "{gone}");
     }
 }

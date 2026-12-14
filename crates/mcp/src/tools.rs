@@ -1209,6 +1209,7 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
         "call_command" => return call_command(b, a, opts, ctx),
         "inspect_design" if opts.compact => inspect_design_compact(b, a),
+        "pending" => return pending_result(b, opts),
         _ => dispatch(b, name, a),
     };
     match r {
@@ -1691,7 +1692,6 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             design_joints(b, a, &mut d);
             Ok(d)
         }
-        "pending" => pending(b),
         "measure" => {
             if let Some(items) = a.get("items") {
                 let mut p = measure_region_params(a);
@@ -2016,13 +2016,30 @@ impl CommandQuery {
     }
 }
 
+/// What `pending` found: the end of a docked app's tool call, which is that app's tool result, or
+/// any other request's reply.
+enum Pending {
+    Docked(Value),
+    Reply(Value),
+}
+
+/// `pending` as a tool result: a docked app's tool result as the app made it (pictures and
+/// `isError` kept), anything else as text.
+fn pending_result(b: &mut dyn Backend, opts: Options) -> Value {
+    match pending(b) {
+        Ok(Pending::Docked(result)) => result,
+        Ok(Pending::Reply(v)) => text_result(&v, false, opts),
+        Err(e) => text_result(&Value::String(e), true, opts),
+    }
+}
+
 /// `pending`: the end of a request still running when its call returned (bridged only; a
 /// headless session runs every request to its end).
-fn pending(b: &mut dyn Backend) -> Result<Value, String> {
+fn pending(b: &mut dyn Backend) -> Result<Pending, String> {
     let p = b.call("control.pending", json!({}))?;
     let what = p.get("pending").cloned().unwrap_or(Value::Null);
     if what.is_null() {
-        return Ok(json!({"pending": null, "note": "nothing is running"}));
+        return Ok(Pending::Reply(json!({"pending": null, "note": "nothing is running"})));
     }
     let name = what.as_str().unwrap_or("the request").to_string();
     if p.get("cancelled").and_then(Value::as_bool) == Some(true) {
@@ -2036,12 +2053,18 @@ fn pending(b: &mut dyn Backend) -> Result<Value, String> {
     }
     if p.get("done").and_then(Value::as_bool) == Some(true) {
         let reply = p.get("reply").cloned().unwrap_or(Value::Null);
+        let result = reply.get("result").cloned().unwrap_or(Value::Null);
         return match reply.get("ok").and_then(Value::as_bool) {
-            Some(true) => Ok(json!({"pending": what, "done": true, "result": reply.get("result").cloned().unwrap_or(Value::Null)})),
+            Some(true) if p["method"] == "mcp.docked.call" => {
+                crate::docked_tools::ended("the docked app", &name, result).map(Pending::Docked).map_err(|e| e.0)
+            }
+            Some(true) => Ok(Pending::Reply(json!({"pending": what, "done": true, "result": result}))),
             _ => Err(format!("{name} failed: {}", reply.get("error").and_then(Value::as_str).unwrap_or("no reply"))),
         };
     }
-    Ok(json!({"pending": what, "done": false, "running_s": p.get("running_s"), "note": "still running: call pending again to keep waiting"}))
+    Ok(Pending::Reply(
+        json!({"pending": what, "done": false, "running_s": p.get("running_s"), "note": "still running: call pending again to keep waiting"}),
+    ))
 }
 
 /// How a tool step's result is cut down to what the tool itself would reply.

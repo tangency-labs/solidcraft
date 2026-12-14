@@ -529,7 +529,7 @@ fn parse_subscription_event(msg: &Value) -> Option<ChangeEvent> {
     match event {
         "design.changed" => DesignState::from_revision_reply(msg.get("params")?).map(ChangeEvent::Changed),
         "events.dropped" => Some(ChangeEvent::Resync),
-        solidcraft_control::DOCKED_TOOLS_CHANGED => Some(ChangeEvent::DockedToolsChanged),
+        solidcraft_control::docked::TOOLS_CHANGED => Some(ChangeEvent::DockedToolsChanged),
         _ => None,
     }
 }
