@@ -9104,7 +9104,8 @@ mod dome_emboss {
         let far = [-5.0, 0.5].map(|x| nearest_on(&s, "Loft", Vec3::new(x, 0.0, -40.0)));
         let both = emboss_mark(&mut s, top(), &[a[0], a[1], b[0], b[1]], "Loft", at).unwrap();
         assert!((both - (one_a + one_b)).abs() < 1e-3, "{both} {one_a} {one_b}");
-        let body = &s.model.state().body("Loft").unwrap().body;
+        let state = s.model.state();
+        let body = &state.body("Loft").unwrap().body;
         for p in far {
             let classes = body.classify_points(&[Vec3::new(p.x, p.y, p.z - 0.5), Vec3::new(p.x, p.y, p.z + 0.5)]).unwrap();
             assert_eq!(classes, [PointClass::Outside, PointClass::Inside], "{p:?}");
