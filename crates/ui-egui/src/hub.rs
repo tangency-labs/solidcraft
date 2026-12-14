@@ -451,9 +451,11 @@ impl HubState {
             View::Compact => (1, vec2(width, t.control_height + t.space_2), Vec2::ZERO),
             View::Large => (1, vec2(width, LARGE_ROW), vec2(0.0, t.space_6)),
         };
-        let height = rows.len().div_ceil(columns) as f32 * (cell.y + gap.y);
+        // One cell and the gap after it: the pitch of the columns and the rows.
+        let pitch = cell + gap;
+        let height = rows.len().div_ceil(columns) as f32 * pitch.y;
         let place = |(i, (id, depth)): (usize, (NodeId, usize))| {
-            let at = vec2((i % columns) as f32 * (cell.x + gap.x), (i / columns) as f32 * (cell.y + gap.y));
+            let at = vec2((i % columns) as f32 * pitch.x, (i / columns) as f32 * pitch.y);
             Place { id, depth, rect: Rect::from_min_size(at.to_pos2(), cell) }
         };
         (rows.into_iter().enumerate().map(place).collect(), height)

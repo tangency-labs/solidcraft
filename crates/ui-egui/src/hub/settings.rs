@@ -535,8 +535,10 @@ fn source_fields(ui: &mut Ui, draft: &mut Draft, browse: bool, acts: &mut Acts) 
                         let show_browse = browse && field.kind == FieldKind::Folder;
                         let browse_label = tr!("hub.settings_browse");
                         let button_w = if show_browse {
-                            ui.painter().layout_no_wrap(browse_label.to_string(), egui::FontId::proportional(t.font_label), t.form_ink).size().x
-                                + 2.0 * ui.spacing().button_padding.x
+                            // The label's width and the button's padding on both sides.
+                            let padding = 2.0 * ui.spacing().button_padding.x;
+                            ui.painter().layout_no_wrap(browse_label.to_string(), egui::FontId::proportional(t.font_label), t.form_ink).rect.width()
+                                + padding
                         } else {
                             0.0
                         };
