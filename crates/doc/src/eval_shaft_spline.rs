@@ -29,7 +29,7 @@ use std::collections::HashSet;
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
-use solidcore_record::{Loop2, Seg2};
+use cad_values::{Loop2, Seg2};
 use solidcraft_feature_shaft_spline::round_face_data::End;
 use solidcraft_feature_shaft_spline::shaft_spline_data::{
     ChamferSection, ChamferSize, CutterSection, EndChamfer, LoopPiece, OutlinePiece as Piece, RoundFace, SeatFrame, SeatRefusal, SpaceRegion,

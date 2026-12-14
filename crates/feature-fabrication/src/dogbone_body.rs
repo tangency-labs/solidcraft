@@ -11,10 +11,10 @@ pub use crate::ops::dogbone::{BodyOptions, Cylinder, Options, Plan, Side, Skip, 
 
 use cad_values::Vec3;
 
-use solidcraft_kernel::body::Body;
+use solidcraft_kernel::Body;
 use solidcraft_kernel::{KernelError, Result, guard};
 
-/// The reliefs of `body` at its record edges `edges` and at the corners of the faces under the
+/// The reliefs of `body` at its edges `edges` and at the corners of the faces under the
 /// points `faces` (see `crate::ops::dogbone::plan`). Each point picks the face nearest it on
 /// the exact faces as trimmed, no farther than `reach` (`crate::ops::dogbone::faces_at`).
 ///
@@ -37,6 +37,6 @@ pub fn plan(body: &Body, edges: &[usize], faces: &[Vec3], reach: f64, options: &
             }
             idx
         };
-        crate::ops::dogbone::plan(body.record(), edges, &face_idx, options).map_err(|e| KernelError::Invalid(format!("dogbone: {e}")))
+        crate::ops::dogbone::plan(body, edges, &face_idx, options).map_err(|e| KernelError::Invalid(format!("dogbone: {e}")))
     })
 }

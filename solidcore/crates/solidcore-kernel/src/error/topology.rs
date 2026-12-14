@@ -35,6 +35,7 @@
 //! | [`TopologyFailure::CurvesNotAdjacent`] | `SM_ERR` |
 //! | [`TopologyFailure::CurvesNotInOneLoop`] | `SM_ERR` |
 //! | [`TopologyFailure::CurvesNotJoined`] | `SM_ERR` |
+//! | [`TopologyFailure::CurvesNotOneCurve`] | `SM_ERR` |
 //! | [`TopologyFailure::Defect`]              | `SM_ERR` (or the site's, through `with_status`) |
 //! | [`TopologyFailure::DefinitionWithoutSourceTopology`] | `SM_ERR_NULL_POINTER` |
 //! | [`TopologyFailure::DegenerateEdgeInterval`] | `SM_ERR` |
@@ -336,6 +337,11 @@ pub enum TopologyFailure {
     /// failure is the cause. Class `failed`; whether it is a defect or a refusal is its
     /// cause's ([`crate::SolidError::is_defect`] follows the chain).
     CurvesNotJoined,
+    /// Not upstream (#30988): two edges meeting at different parameters of their curves are
+    /// not one curve running on through the vertex (their curvatures there differ by more than
+    /// the joined edge's tolerance allows over the deleted edge), so they are not joined.
+    /// [`ErrorKind::Unsupported`].
+    CurvesNotOneCurve,
     /// A failure that is the kernel's fault, reviewed at its site, with the written reason:
     /// `why` names the step that failed and why that is the kernel's fault, not the
     /// geometry's. A defect ([`ErrorKind::StageFailed`]); status `SM_ERR` unless its site
@@ -1114,7 +1120,7 @@ impl DropStop {
     /// The stop's [`ErrorKind`]: [`ErrorKind::OutsideDomain`] and
     /// [`ErrorKind::NotWithinTolerance`] for those two stops, [`ErrorKind::Failed`] for the
     /// other named ones (an unwritten record too, for now), and the status's kind
-    /// ([`ErrorKind::of_status`]) for a failed step.
+    /// ([`super::kind_of_status`]) for a failed step.
     #[must_use]
     pub const fn kind(self) -> ErrorKind {
         match self {
@@ -1123,7 +1129,7 @@ impl DropStop {
             Self::DegenerateSurface | Self::NoDegenerateParameter | Self::Unrecorded => {
                 ErrorKind::Failed
             }
-            Self::Step(status) => ErrorKind::of_status(status),
+            Self::Step(status) => super::kind_of_status(status),
         }
     }
 }
@@ -1149,6 +1155,7 @@ impl TopologyFailure {
             | Self::CurvesNotAdjacent
             | Self::CurvesNotInOneLoop
             | Self::CurvesNotJoined
+            | Self::CurvesNotOneCurve
             | Self::Defect { .. }
             | Self::DegenerateEdgeInterval
             | Self::DegenerateUvDomain
@@ -1528,6 +1535,7 @@ impl TopologyFailure {
             Self::CurveEndWithoutTangent
             | Self::CurveNotBSpline { .. }
             | Self::CurveStoreFull
+            | Self::CurvesNotOneCurve
             | Self::EdgeCurveNotJoinable { .. }
             | Self::EdgeNotDeletable
             | Self::EdgeNotManifold
@@ -1627,6 +1635,9 @@ impl core::fmt::Display for TopologyFailure {
             Self::CurvesNotAdjacent => f.write_str("the two curves are not adjacent in their loop"),
             Self::CurvesNotInOneLoop => f.write_str("the curves are not in one loop"),
             Self::CurvesNotJoined => f.write_str("the edges' curves could not be joined"),
+            Self::CurvesNotOneCurve => {
+                f.write_str("the edges' curves do not run on as one curve through the vertex")
+            }
             Self::Defect { why } => write!(f, "{}: {why}", ErrorKind::StageFailed),
             Self::DefinitionWithoutSourceTopology => {
                 f.write_str("the definition has no source topology")
@@ -2638,6 +2649,7 @@ mod tests {
                 K::Unsupported,
             ),
             (TopologyFailure::CurvesNotJoined, SM_ERR, K::Failed),
+            (TopologyFailure::CurvesNotOneCurve, SM_ERR, K::Unsupported),
             (
                 TopologyFailure::EdgeWithoutCurve,
                 SM_ERR_NULL_POINTER,
@@ -3290,7 +3302,7 @@ mod tests {
     }
 
     /// A stop gives back the status it was made from, and `DropFailed` keeps the status and
-    /// the kind it had when it carried that status (`ErrorKind::of_status`); only a drop that
+    /// the kind it had when it carried that status (`kind_of_status`); only a drop that
     /// succeeded makes no stop (RFC 0024 §8.4). The statuses are every number a goldens
     /// runner writes into a drop record (0 to 1100), the named stops, both sides of them and
     /// the extremes.
@@ -3304,7 +3316,11 @@ mod tests {
             assert_eq!(stop.status(), status, "{stop:?}");
             let failure = TopologyFailure::DropFailed { stop };
             assert_eq!(failure.comparison_status(), status, "{stop:?}");
-            assert_eq!(failure.kind(), ErrorKind::of_status(status), "{stop:?}");
+            assert_eq!(
+                failure.kind(),
+                crate::error::kind_of_status(status),
+                "{stop:?}"
+            );
         }
         for (status, stop) in [
             (SM_ERR_DEGENERATE_SURFACE, DropStop::DegenerateSurface),

@@ -1,8 +1,8 @@
 //! Persisted source topology of a qualified two-Form weld.
 use crate::{DocError, Document, FeatureId, FeatureKind, Operation, Result};
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
-use solidcraft_geom::subdivision::hierarchy::{FreeRimSide, Hierarchy};
+use solidcraft_feature_forms::hierarchy::{FreeRimSide, Hierarchy};
 
 const MAX_RIM_SIDES: usize = 256;
 
@@ -59,7 +59,7 @@ impl RefinedWeldSeam {
         }
         let a_ends = fitted_ends(document, first, &a, tolerances[0])?;
         let b_ends = fitted_ends(document, second, &b, tolerances[1])?;
-        use crate::kernel::form_curves::{RimPhase, reversed_rim_phase};
+        use crate::kernel::form_maths::{RimPhase, reversed_rim_phase};
         let phase = match reversed_rim_phase(&a_ends, &b_ends, super::weld_native::SEW_TOLERANCE) {
             RimPhase::Unique(phase) => phase,
             RimPhase::Missing => return Err(invalid("the two refined Form rims are not aligned")),

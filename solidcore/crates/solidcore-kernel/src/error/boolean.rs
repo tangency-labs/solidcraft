@@ -298,6 +298,10 @@ pub enum BooleanFailure {
         /// The entity of the other operand it was asked to be related to.
         asked: PlacedEntity,
     },
+    /// The union, intersection or difference of two manifold solids kept faces that bound
+    /// no material: every region of the result is void, so its volume is 0 though faces are
+    /// left (solidcraft#31708). A defect ([`ErrorKind::StageFailed`]); status `SM_ERR`.
+    ResultBoundsNoMaterial,
     /// An intersection curve from a vertex back to it leaves the reach of its ends (the
     /// vertex definition's tolerance, the proto edge's and the distance to its ends), so it
     /// can be neither split onto the vertex nor dropped (WR-214). Class `failed`.
@@ -344,19 +348,22 @@ pub enum BooleanFailure {
         /// The code.
         code: i64,
     },
-    /// An imprint tolerance would cover the edge's certified full length (invariant 7),
-    /// or, in a two-B-rep boolean, an intersection curve classified along an edge lies
-    /// so far from it that covering the gap would give the edge a tolerance at or past
-    /// [`crate::geom::tol::LARGE_SMALL_SIZE_RATIO`] times the result's body tolerance, the edge
-    /// tolerance pointer test 59 refuses (`docs/validity-and-tolerances.md` §5.1). The curve does
-    /// not run along the edge; growing the edge would close the intersection loop there across a
-    /// gap and classify faces across it, so the merge is refused instead. The values stay in
-    /// the fields; the message carries none, and is the one [`Self::LOOP_LEFT_OPEN`] of both
-    /// refusals of an open loop, so it reads the same on every platform. Class `failed`.
+    /// An imprint's measured gap, or a tolerance its merge would write, is past the bound the
+    /// construction certifies. An intersection curve classified along an edge or a face imprint
+    /// stands for the same exact intersection as the edge or the surface it is merged into, so
+    /// their distance is at most the sum of their tolerances; a gap past it refutes one of the
+    /// two certificates, and covering it would close the intersection loop across the gap and
+    /// classify faces across it. A tolerance that would cover the edge's certified full length
+    /// is refused for the same reason ([`crate::curve::length_bound::proved_length_at_most`],
+    /// invariant 7). The construction is wrong, so the imprint is refused
+    /// (`docs/validity-and-tolerances.md` §8, §9). The values stay in the fields; the message
+    /// carries none, and is the one [`Self::LOOP_LEFT_OPEN`] of both refusals of an open loop,
+    /// so it reads the same on every platform. Class `failed`.
     EdgeMergeOverreaches {
-        /// The tolerance covering the gap would need.
+        /// The measured gap, or the tolerance covering it, that is past the bound.
         needed: f64,
-        /// The check's limit it reaches, or a certified upper bound on the covered length.
+        /// The certified bound it is past: the two entities' tolerances summed, or a certified
+        /// upper bound on the edge's covered length.
         limit: f64,
     },
     /// The intersection loop is left open, and a face of one operand, classified at one
@@ -376,6 +383,8 @@ pub enum BooleanFailure {
         edge: crate::topology::EdgeId,
         /// Whether the face and edge are the other operand's.
         in_other: bool,
+        /// Whether the merge had deleted every face of the primary B-rep.
+        result_empty: bool,
     },
     /// A shell vertex of one operand classifies to no region of the other: it lies on the
     /// other's boundary (a face, an edge or a vertex) or the classification found nothing.
@@ -401,6 +410,12 @@ impl BooleanFailure {
         cut: the curves where the two bodies meet do not close within a tolerance the result \
         can carry, so the faces on either side of the gap cannot take one class";
 
+    /// Not upstream (#31708): the message of [`Self::ResultBoundsNoMaterial`], shared with
+    /// `solidcore-ops` so the kernel and its callers report the same named cause.
+    pub const RESULT_BOUNDS_NO_MATERIAL: &'static str = "the result of two solids keeps faces \
+        that bound no material: every region of it is void, so its volume is 0 though faces \
+        are left";
+
     /// The entity the failure names, if any.
     #[must_use]
     pub fn entity(&self) -> Option<EntityRef> {
@@ -409,6 +424,7 @@ impl BooleanFailure {
             Self::StageFailed { .. }
             | Self::EntityMissing { .. }
             | Self::RelateConflict { .. }
+            | Self::ResultBoundsNoMaterial
             | Self::MergedVertexReaches { .. }
             | Self::SelfLoopSplitReachesVertex { .. }
             | Self::AbsorbedCoverReachesVertex { .. }
@@ -481,6 +497,7 @@ impl BooleanFailure {
             | Self::IntervalEdgeNotMade
             | Self::OverlapGroupNotReplaced
             | Self::RelateConflict { .. }
+            | Self::ResultBoundsNoMaterial
             | Self::SelfLoopLeavesReach { .. }
             | Self::SelfLoopSplitReachesVertex { .. }
             | Self::SliceNeedsSheet
@@ -536,7 +553,7 @@ impl BooleanFailure {
             | Self::StageFailed { .. }
             | Self::TreeBooleanFailed
             | Self::VertexInNoRegion => ErrorKind::Failed,
-            Self::Defect { .. } => ErrorKind::StageFailed,
+            Self::Defect { .. } | Self::ResultBoundsNoMaterial => ErrorKind::StageFailed,
             Self::DegenerateCurveOnEdges
             | Self::EdgeListLimit { .. }
             | Self::FaceListLimit { .. }
@@ -686,6 +703,7 @@ impl core::fmt::Display for BooleanFailure {
                  another entity is already related to the other one",
                 BooleanStage::Relate
             ),
+            Self::ResultBoundsNoMaterial => f.write_str(Self::RESULT_BOUNDS_NO_MATERIAL),
             Self::SelfLoopLeavesReach { reach } => write!(
                 f,
                 "{} failed: an intersection curve from a vertex back to it leaves the reach \
@@ -977,6 +995,16 @@ mod tests {
             assert_eq!(e.sm_status(), Some(status), "{e:?}");
             assert!(e.to_string().ends_with(why), "{e}");
         }
+        // named defect cause (#31708): keeps SM_ERR and StageFailed (is_defect)
+        let void_result = SolidError::boolean("boolean::op", F::ResultBoundsNoMaterial);
+        assert!(void_result.is_defect(), "{void_result:?}");
+        assert_eq!(void_result.sm_status(), Some(SM_ERR));
+        assert_eq!(void_result.kind(), K::StageFailed);
+        assert_eq!(void_result.entity(), None);
+        assert_eq!(
+            void_result.to_string(),
+            format!("boolean::op: {}", F::RESULT_BOUNDS_NO_MATERIAL)
+        );
     }
 
     /// The sites that build a Boolean phrase cause only fall:

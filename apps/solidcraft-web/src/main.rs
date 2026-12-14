@@ -55,6 +55,17 @@ fn browser_switches_tabs(key: &str, ctrl: bool) -> bool {
     ctrl && key == "Tab"
 }
 
+/// The keys the browser owns in its own window: its tab-switching keys
+/// ([browser_switches_tabs]) and F11, which toggles the browser's fullscreen. The page leaves
+/// them to the browser. Taken as well, one F11 press both went fullscreen and entered Clean
+/// Window, and the next press only left fullscreen, so the app stayed in Clean Window in a normal
+/// window (#26128). The desktop app keeps F11 for Clean Window; in the browser that is the View
+/// layout menu's item, and Escape still leaves it.
+#[cfg(any(target_arch = "wasm32", test))]
+fn browser_owns_key(key: &str, ctrl: bool) -> bool {
+    browser_switches_tabs(key, ctrl) || key == "F11"
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 fn query_flag(query: &str, name: &str) -> bool {
     url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes()).any(|(key, _)| key == name)
@@ -454,11 +465,12 @@ mod web {
     }
 
     /// eframe cancels the browser's action for every Tab it gets, so the browser couldn't switch
-    /// tabs while the app has the keyboard. Its tab-switching keys stop here, on the way down to
-    /// the canvas, before eframe sees them; the browser then acts on them as usual.
-    fn leave_tab_switching_to_browser(window: &web_sys::Window) {
+    /// tabs while the app has the keyboard. The keys the browser owns ([crate::browser_owns_key])
+    /// stop here, on the way down to the canvas, before eframe sees them; the browser then acts on
+    /// them as usual.
+    fn leave_browser_keys_to_the_browser(window: &web_sys::Window) {
         let on_key = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|e: web_sys::KeyboardEvent| {
-            if crate::browser_switches_tabs(&e.key(), e.ctrl_key()) {
+            if crate::browser_owns_key(&e.key(), e.ctrl_key()) {
                 e.stop_propagation();
             }
         });
@@ -520,6 +532,8 @@ mod web {
         autosave_discard: bool,
         /// A stored design being renamed: (its name, the new name).
         renaming: Option<(String, String)>,
+        /// Renames whose copy is being stored: (old name, new name, the store's reply).
+        rename_pending: Vec<(String, String, std::sync::mpsc::Receiver<files::SaveOutcome>)>,
         /// The rename field takes the keyboard when it appears.
         rename_focus: bool,
         /// The start page's recent designs were filled from the stored ones.
@@ -742,6 +756,48 @@ mod web {
             }
             self.all_kept = self.keep_tick(Some(ctx), false);
             self.autosave_tick(ctx);
+            self.rename_tick();
+        }
+
+        /// A rename whose copy is stored moves the design's references to the new name; one whose
+        /// copy failed leaves them, and the design, under the old name.
+        fn rename_tick(&mut self) {
+            let mut i = 0;
+            while let Some((_, _, done)) = self.rename_pending.get(i) {
+                let result = match done.try_recv() {
+                    Ok(result) => result,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        i += 1;
+                        continue;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the browser stopped storing the copy".into()),
+                };
+                let (from, name, _) = self.rename_pending.remove(i);
+                if let Err(e) = result {
+                    self.app.set_status(format!("{e}: the design keeps its name {from}"), true);
+                    files::rename_settled(&self.files, &from);
+                    continue;
+                }
+                // Recent designs follow the new name.
+                let (old, new) = (format!("{}{from}", files::OPFS), format!("{}{name}", files::OPFS));
+                for r in &mut self.app.home.recent {
+                    if *r == old {
+                        *r = new.clone();
+                    }
+                }
+                if let Some(at) = self.app.home.opened_at.remove(&old) {
+                    self.app.home.opened_at.insert(new.clone(), at);
+                }
+                // A forgotten design follows its new name.
+                if self.app.home.forgotten.remove(&old) {
+                    self.app.home.forgotten.insert(new.clone());
+                }
+                // An open tab of that file keeps its path and, when the name came from the file,
+                // the title that matches the file list (#11375).
+                solidcraft_ui_egui::documents::follow_file_rename(&mut self.app, &old, &new);
+                // Only now, with the tabs on the new name, may the two names be saved again.
+                files::rename_settled(&self.files, &from);
+            }
         }
 
         fn autosave_tick(&mut self, ctx: &egui::Context) {
@@ -1221,25 +1277,8 @@ mod web {
                 "rename" => {
                     if let Some((from, _)) = self.renaming.take() {
                         match files::rename(&self.files, &from, &name) {
-                            Ok(()) => {
-                                // Recent designs follow the new name.
-                                let (old, new) = (format!("{}{from}", files::OPFS), format!("{}{name}", files::OPFS));
-                                for r in &mut self.app.home.recent {
-                                    if *r == old {
-                                        *r = new.clone();
-                                    }
-                                }
-                                if let Some(at) = self.app.home.opened_at.remove(&old) {
-                                    self.app.home.opened_at.insert(new.clone(), at);
-                                }
-                                // A forgotten design follows its new name.
-                                if self.app.home.forgotten.remove(&old) {
-                                    self.app.home.forgotten.insert(new.clone());
-                                }
-                                // An open tab of that file keeps its path and, when the name came
-                                // from the file, the title that matches the file list (#11375).
-                                solidcraft_ui_egui::documents::follow_file_rename(&mut self.app, &old, &new);
-                            }
+                            // The design takes its new name once the copy is stored (`rename_tick`).
+                            Ok(done) => self.rename_pending.push((from, name.trim().to_string(), done)),
                             Err(e) => self.app.set_status(e, true),
                         }
                     }
@@ -1526,8 +1565,11 @@ mod web {
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
             // First, so everything after sees the buttons the browser holds.
             crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
+            // Match named and unnamed pen mirrors before duplicate-press recovery runs.
+            let input = std::mem::take(&mut *self.pointer_stream.borrow_mut());
+            let pen_touches = self.app.pointers.pen_touch_ids(&input, &raw.events);
             // The browser's buttons are already right: a focus move inside the page lets go of none.
-            solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons(ctx, raw);
+            solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons_and_pen_touches(ctx, raw, &pen_touches);
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
             if let Some(delay) = self.wheel_gestures.update(raw, now, self.app.preferences.browser_scroll_wheel) {
                 ctx.request_repaint_after(delay);
@@ -1542,8 +1584,6 @@ mod web {
             }
             // Before the app's own hook, which adds the control channel's events.
             self.space_mouse.raw_input_hook(ctx, self.app.preferences.space_mouse_enabled, raw);
-            // The raw pointer stream: Pencil mode and pen clicks read the source from it.
-            let input = std::mem::take(&mut *self.pointer_stream.borrow_mut());
             self.app.raw_input_hook_with_input(ctx, raw, input);
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1664,7 +1704,7 @@ mod web {
             if launch.persists() {
                 ask_before_unload(&window);
             }
-            leave_tab_switching_to_browser(&window);
+            leave_browser_keys_to_the_browser(&window);
             keep_ctrl_w_for_the_design(&window);
             let Some(document) = window.document() else { return };
             let Some(canvas) = document.get_element_by_id(CANVAS_ID).and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok()) else {
@@ -1698,6 +1738,7 @@ mod web {
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
+                        let (many_panel, many_opener) = (files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
                         let mut services = if !launch.persists() { Services::default() } else { Services {
                             // Open shows the browser's open dialog for a design where it has one
@@ -1716,6 +1757,22 @@ mod web {
                                     disk::OpenRoute::Panel => {
                                         panel.panel.set(true);
                                         Box::pin(std::future::ready(None))
+                                    }
+                                }
+                            })),
+                            // Insert Mesh: the same kinds of file, and the dialog allows several.
+                            pick_open_many: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
+                                let offered = solidcraft_ui_egui::OpenFilter::every(filters);
+                                let exts: Vec<&str> = offered.iter().map(String::as_str).collect();
+                                match disk::open_route(disk::supported(), &exts) {
+                                    disk::OpenRoute::Disk => {
+                                        let opener = many_opener.clone();
+                                        Box::pin(async move { disk::pick_open(&opener).await.into_iter().collect() })
+                                    }
+                                    disk::OpenRoute::Upload => Box::pin(files::pick_uploads(&many_opener, &exts)),
+                                    disk::OpenRoute::Panel => {
+                                        many_panel.panel.set(true);
+                                        Box::pin(std::future::ready(Vec::new()))
                                     }
                                 }
                             })),
@@ -1824,6 +1881,7 @@ mod web {
                             autosave_exists: false,
                             autosave_discard: false,
                             renaming: None,
+                            rename_pending: Vec::new(),
                             rename_focus: false,
                             recents_synced: false,
                             recents_checked: Vec::new(),
@@ -1873,6 +1931,11 @@ mod web {
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
+    // The command families that live in crates of their own, before the first command lookup.
+    solidcraft_engine_app::install();
+    // The commit and build date, stamped by this crate's build script, not the library crates'.
+    solidcraft_engine::io::set_source_commit(env!("SOLIDCRAFT_COMMIT"));
+    solidcraft_ui_egui::help::set_build(env!("SOLIDCRAFT_SHORT_COMMIT"), env!("SOLIDCRAFT_BUILD_DATE"));
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
     // Each design's work runs with its own "Certify geometry" (tests and the rig, which never
@@ -2007,6 +2070,19 @@ mod tests {
         // Tab and Shift+Tab move between the app's fields; Ctrl with other keys stays the app's.
         assert!(!browser_switches_tabs("Tab", false));
         assert!(!browser_switches_tabs("s", true));
+    }
+
+    #[test]
+    fn f11_is_left_to_the_browser_and_the_app_keeps_its_own_keys() {
+        // F11 is the browser's fullscreen key, so the page leaves it to the browser: taking it
+        // as well made one press both go fullscreen and enter Clean Window, and the next press
+        // only left fullscreen (#26128).
+        assert!(browser_owns_key("F11", false));
+        // Ctrl+Tab and Ctrl+Shift+Tab (the event's key is "Tab" either way) switch browser tabs.
+        assert!(browser_owns_key("Tab", true));
+        // Tab and Shift+Tab move between the app's fields; Ctrl with other keys stays the app's.
+        assert!(!browser_owns_key("Tab", false));
+        assert!(!browser_owns_key("s", true));
     }
 
     #[test]

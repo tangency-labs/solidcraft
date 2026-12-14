@@ -829,7 +829,7 @@ fn unqualified_executors_refuse_glass_models_and_caustics_before_acquiring_a_lea
         opacity: 1.0,
         surface: None,
         transmission: Some(
-            crate::transmission::Transmission::new(solidcraft_kernel_api::record::Vec3::ZERO, None)
+            crate::transmission::Transmission::new(cad_values::Vec3::ZERO, None)
                 .unwrap()
                 .with_model(crate::glass_model::GlassModel { roughness: 0.3, ..Default::default() })
                 .unwrap(),
@@ -1434,8 +1434,8 @@ impl ImageExecutor for FailingBeginExecutor {
 fn failed_begin_releases_captured_scene_and_reservation_before_signalling() {
     let host = ImageHost::cooperative_with(Arc::new(FailingBeginExecutor));
     let mesh = Arc::new(Mesh {
-        positions: vec![solidcraft_kernel_api::record::Vec3::ZERO, solidcraft_kernel_api::record::Vec3::X, solidcraft_kernel_api::record::Vec3::Y],
-        normals: vec![solidcraft_kernel_api::record::Vec3::Z; 3],
+        positions: vec![cad_values::Vec3::ZERO, cad_values::Vec3::X, cad_values::Vec3::Y],
+        normals: vec![cad_values::Vec3::Z; 3],
         triangles: vec![[0, 1, 2]],
         ..Default::default()
     });
@@ -1788,7 +1788,7 @@ fn celestial_cancelled_capture_retains_only_exact_boxes_and_fixed_header_until_l
 mod prepared_optical_submission {
     use super::*;
     use crate::job::{DielectricBoundary, DielectricOptions, RaytraceOptions};
-    use solidcraft_kernel_api::record::Vec3;
+    use cad_values::Vec3;
 
     fn host(limit: u64) -> CpuHost {
         ImageHost(Arc::new(Owner {
@@ -2296,12 +2296,12 @@ mod capture_credit {
         let maps = Arc::new(RuntimeTextures::new(vec![binding]).unwrap());
         let mesh = Mesh {
             positions: vec![
-                solidcraft_kernel_api::record::Vec3::new(-10., -10., 0.),
-                solidcraft_kernel_api::record::Vec3::new(10., -10., 0.),
-                solidcraft_kernel_api::record::Vec3::new(10., 10., 0.),
-                solidcraft_kernel_api::record::Vec3::new(-10., 10., 0.),
+                cad_values::Vec3::new(-10., -10., 0.),
+                cad_values::Vec3::new(10., -10., 0.),
+                cad_values::Vec3::new(10., 10., 0.),
+                cad_values::Vec3::new(-10., 10., 0.),
             ],
-            normals: vec![solidcraft_kernel_api::record::Vec3::Z; 4],
+            normals: vec![cad_values::Vec3::Z; 4],
             triangles: vec![[0, 1, 2], [0, 2, 3]],
             tri_face: vec![0, 0],
             ..Default::default()
@@ -2313,7 +2313,7 @@ mod capture_credit {
                 mesh: Arc::new(mesh),
                 color: [255; 3],
                 opacity: 1.0,
-                surface: Some(OpaqueSurface::new(solidcraft_kernel_api::record::Vec3::new(1., 1., 1.), 0., 0.5, 1.).unwrap()),
+                surface: Some(OpaqueSurface::new(cad_values::Vec3::new(1., 1., 1.), 0., 0.5, 1.).unwrap()),
                 transmission: None,
                 faces: Vec::new(),
             }],
@@ -2593,11 +2593,7 @@ fn actual_cpu_texture_worker_releases_sources_after_completion_or_cancel_while_s
         );
         let weak = Arc::downgrade(&resources);
         let mesh = Mesh {
-            positions: vec![
-                solidcraft_kernel_api::record::Vec3::ZERO,
-                solidcraft_kernel_api::record::Vec3::X,
-                solidcraft_kernel_api::record::Vec3::Y,
-            ],
+            positions: vec![cad_values::Vec3::ZERO, cad_values::Vec3::X, cad_values::Vec3::Y],
             triangles: vec![[0, 1, 2]],
             ..Default::default()
         };
