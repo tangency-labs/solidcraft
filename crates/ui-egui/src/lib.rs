@@ -1356,6 +1356,8 @@ pub struct SolveApp {
     /// A pen tip has touched since the app started: the pen does the tools' work, so fingers move
     /// the view during a tool or a dialog too (`navigation::handle`).
     pub(crate) pen_seen: bool,
+    /// The desktop app reads a pen as a pen here (the X11 reader runs); the web app always does.
+    pub desktop_pen_reader: bool,
     held_pen_release: Option<egui::Pos2>,
     held_pen_line_press: Option<egui::Pos2>,
     /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
@@ -1748,6 +1750,7 @@ impl SolveApp {
             pen_release: None,
             touch_nav_seen: None,
             pen_seen: false,
+            desktop_pen_reader: false,
             held_pen_release: None,
             held_pen_line_press: None,
             synthetic_press: false,
