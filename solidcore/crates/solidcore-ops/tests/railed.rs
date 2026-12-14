@@ -314,7 +314,8 @@ fn a_rail_through_the_sections_middles_moves_them_along_it() {
     };
     let body = loft_rails(&sections, &[rail], &how).unwrap();
     let area = body.area(1e-10).unwrap();
-    let want = 200.0 * (5.0_f64.sqrt() / 2.0 + 2.0_f64.asinh() / 4.0);
+    // 200 (√5/2 + asinh 2 / 4), written out: ops computes no geometry.
+    let want = 295.788_571_508_919_5;
     assert!((area - want).abs() <= 1e-5 * want, "{area} against {want}");
     // A rail crossing the middle between the sections still has nothing to turn about there.
     let crossing = line([-5.0, 0.0, 0.0], [5.0, 0.0, 10.0]);
