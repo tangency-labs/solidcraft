@@ -459,6 +459,7 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
         (Some(_), None) => return Err(bad(cmd, "`text` must be a string")),
         (None, Some(_)) => return Err(bad(cmd, "`text_expression` must be a string")),
     };
+    let text = solidcraft_sketch::clean_text(&text);
     if text.trim().is_empty() {
         return Err(bad(cmd, "`text` must not be empty"));
     }

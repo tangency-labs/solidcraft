@@ -8,9 +8,9 @@
 //! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled in;
 //! [`which`], the kernel that runs each operation; and the families whose dispatch moved up
 //! ([`affine`], [`assemble`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
-//! [`step_brep_with_forms`]), [`form_maths`], [`forms_view`], [`hatch`], [`mesh_edit`], [`morph`],
-//! [`nets`], [`planar`], [`points`], [`probe`], [`profiles`], [`projection`], [`query`], [`runtime`],
-//! [`sections`], [`tessellate`], [`threads`]; the primitives, [`box_solid`] and its kind; the
+//! [`step_brep_with_forms`]), [`form_maths`], [`forms_view`], [`hatch`], [`mesh_edit`], [`midsurface`],
+//! [`morph`], [`nets`], [`planar`], [`points`], [`probe`], [`profiles`], [`projection`], [`query`],
+//! [`runtime`], [`sections`], [`tessellate`], [`threads`]; the primitives, [`box_solid`] and its kind; the
 //! extrusions and revolutions, [`extrude`], [`revolve`] and their kinds; the [`boolean`]; the
 //! fillets and chamfers, [`fillet`], [`chamfer`] and their kinds; [`shell`], [`thicken`],
 //! [`offset_faces`], [`transform_face`], [`draft`]; the splits and [`trim_keep`]; the sweeps,
@@ -192,7 +192,9 @@ pub use solidcraft_kernel_api::{
 };
 pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
 /// What a file import brought in and its warnings, as values (kernel-api's), in every build.
-pub use solidcraft_kernel_api::{FileMaterial, ImportCheckProgress, ImportCheckStage, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode};
+pub use solidcraft_kernel_api::{
+    FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
+};
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
 pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
 /// A sweep path through 3D sketch curves and its pieces, kernel-api's, in every build.
@@ -257,6 +259,8 @@ pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
 /// Meshes fitted as solids and repaired, by the kernel that runs the call.
 pub mod mesh_fit;
+/// The midsurface feature's geometry, answered by the kernel that runs the call.
+pub mod midsurface;
 /// A morph's checks, answered by the kernel that runs the call.
 pub mod morph;
 #[cfg(feature = "solidcore")]

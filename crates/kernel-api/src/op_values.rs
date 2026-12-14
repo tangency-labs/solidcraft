@@ -172,12 +172,19 @@ pub enum ExtendLimit<'a, B> {
     Distance(f64),
     /// To where it meets a plane, or the surface of a face (extended).
     UpTo(&'a crate::SplitTool<'a, B>),
-    /// To where it first runs into a whole body, any face of it as it is, never extended (natural
-    /// or law). An extension part of which never meets the body is refused.
+    /// To where it first runs into a whole body (natural or law): its faces as they are where they
+    /// stop all of the extension; where the body is smaller than the extension, the surfaces of
+    /// the faces it meets first, extended (as up to one face). An extension that meets no face of
+    /// the body from in front, or runs on past those surfaces too, is refused.
     UpToBody(&'a B),
     /// Back to the surface's own bounds (natural only), undoing a trim: a free-form surface's
     /// parameter box, an analytic surface's the box of the face's own span.
     Bounds,
+    /// Two faces at each other: two edges picked, the end edge of each of two faces at a corner
+    /// they share; each face continued past its edge until it reaches the other's surface, both
+    /// cut where they meet and sewn there (natural, tangent or curvature; not law, which builds
+    /// a new strip).
+    EachOther,
 }
 
 /// What an extension of a surface (`extend_surface`) does, over a build's body `B`.
