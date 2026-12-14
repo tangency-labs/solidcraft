@@ -297,6 +297,55 @@ fn rims_that_cannot_cut_or_break_through_run_no_intersection() {
     assert!(k.work_counters.band_face_solves() > 0);
 }
 
+/// Tangency tests of rims chamfered 0.5 on a 40 x 40 x 10 plate with `n` x `n` holes of
+/// radius 2 at pitch `40 / n`, and the chamfered volume against Pappus's (as above).
+fn holed_plate_rim_tangency_tests(n: u32) -> u64 {
+    use std::f64::consts::PI;
+    let pitch = 40.0 / f64::from(n);
+    let mut k = kernel();
+    let mut b = create_box(&mut k, Point3::ZERO, 40.0, 40.0, 10.0).unwrap();
+    let mut rims = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            let (x, y) = (pitch * (f64::from(i) + 0.5), pitch * (f64::from(j) + 0.5));
+            let hole = create_cylinder(&mut k, Point3::new(x, y, -1.0), 2.0, 12.0).unwrap();
+            b = boolean_difference(&mut k, b, hole).unwrap();
+            rims.push(Point3::new(x + 2.0, y, 10.0));
+        }
+    }
+    let edges: Vec<EdgeId> = rims.iter().map(|&q| pick(&k, &b, q)).collect();
+    k.work_counters.reset();
+    let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+    session
+        .prepare_constant_radius_edges(&mut k, &edges, 0.5, 0, 2, 0.0)
+        .unwrap();
+    let done = session.do_fillet(&mut k);
+    assert!(done.is_ok(), "{done:?}: {}", session.error_info().comment);
+    drop(session);
+    let tests = k.work_counters.tangent_rollover_tests();
+    let holes = f64::from(n * n);
+    let want = 1600.0 * 10.0 - holes * (PI * 4.0 * 10.0 + 0.125 * 2.0 * PI * (2.0 + 0.5 / 3.0));
+    let v = volume(&k, &mut b);
+    assert!((v - want).abs() <= 1e-7 * want, "{n} x {n}: {v} vs {want}");
+    tests
+}
+
+/// #6478: each round's rollover check asks every edge of the faces beside its rails whether
+/// those faces meet tangentially there, and the plate's top lies beside every rim. Each edge
+/// is now asked once for all the rounds of a pass, so four times the rims make about four
+/// times the tests; asked again by each round, they made sixteen times (a 408-hole plate's
+/// chamfer asked the same 1632 rim edges for each of its 408 rounds).
+#[test]
+fn rims_on_one_face_ask_each_edge_its_tangency_once() {
+    let (four, sixteen) = (
+        holed_plate_rim_tangency_tests(2),
+        holed_plate_rim_tangency_tests(4),
+    );
+    eprintln!("tangency tests: 2 x 2 holes {four}, 4 x 4 holes {sixteen}");
+    assert!(four > 0);
+    assert!(sixteen <= 6 * four, "{four} -> {sixteen}");
+}
+
 /// Rolling past (how fillets saved before #30466 build), the bridged block rounded r9 takes all
 /// of the bridge: refused naming where `d(r) = r - sqrt(2 r - 1) = 4`, `r = 5 + 2 sqrt 2`, the
 /// fit that less a thousand edge tolerances of 1e-5 (the fork's 7.8184271464117412).

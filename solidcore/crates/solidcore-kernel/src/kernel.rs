@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 81;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -334,6 +334,7 @@ pub struct WorkCounters {
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
     band_pairs_sampled: Cell<u64>,
+    tangent_rollover_tests: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
     cylinder_rings: Cell<u64>,
@@ -872,6 +873,14 @@ impl WorkCounters {
         self.band_pairs_sampled.get()
     }
 
+    /// Edges asked whether the faces beside them meet tangentially, for a blend's rail to
+    /// roll over them (`blend::fillet_solver::test_manifold_tangent_rollover`). Not the
+    /// fork's (#6478).
+    #[must_use]
+    pub fn tangent_rollover_tests(&self) -> u64 {
+        self.tangent_rollover_tests.get()
+    }
+
     /// Shells made of a whole body (`offset::offset_executive::p2::shell_brep_simple`), built
     /// or refused: an inward shell refused for a thin feature makes one more for each step
     /// that takes features off (`offset::thin_features`), each as costly as the first. Not
@@ -1078,6 +1087,7 @@ impl WorkCounters {
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
         self.band_pairs_sampled.set(0);
+        self.tangent_rollover_tests.set(0);
         self.shells.set(0);
         self.booleans.set(0);
         self.cylinder_rings.set(0);
@@ -1150,6 +1160,12 @@ impl WorkCounters {
     pub fn add_band_pair_sampled(&self) {
         self.band_pairs_sampled
             .set(self.band_pairs_sampled.get().saturating_add(1));
+    }
+
+    /// Counts one edge asked whether a rail may roll over it.
+    pub fn add_tangent_rollover_test(&self) {
+        self.tangent_rollover_tests
+            .set(self.tangent_rollover_tests.get().saturating_add(1));
     }
 
     /// Counts one shell of a whole body.
@@ -1475,6 +1491,7 @@ impl WorkCounters {
             band_face_solves,
             band_edge_solves,
             band_pairs_sampled,
+            tangent_rollover_tests,
             shells,
             booleans,
             cylinder_rings,
@@ -1557,6 +1574,7 @@ impl WorkCounters {
             band_face_solves,
             band_edge_solves,
             band_pairs_sampled,
+            tangent_rollover_tests,
             shells,
             booleans,
             cylinder_rings,
