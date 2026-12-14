@@ -1918,6 +1918,67 @@ fn shell_just_short_of_closing_a_rim_chamfer_builds() {
     assert!(rel(v, want) < 1e-12, "{v} vs {want}");
 }
 
+/// #31382: a closed hollow whose sphere or torus faces show a short arc. A box's eight corners
+/// cut by a ball leave a patch each that shrinks with the wall (R 37 mm, wall 1.4: a degree and a
+/// half of it), and a ring's tube cut by a small ball sweeps about half a degree of the ring. Read
+/// back from its record, such a patch's sphere or torus was fitted to the arc, 7e-11 to 3e-9 mm
+/// off the spline form beside it, and the body's check refused the result. The solid is the body
+/// less its inward offset, each integrated in closed form but for one smooth Gauss sum.
+#[test]
+fn a_closed_hollow_with_a_short_sphere_or_torus_patch_builds() {
+    // Gauss-Legendre, 8 points on each of 8 equal pieces
+    let gauss = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| -> f64 {
+        const X: [(f64, f64); 4] = [
+            (0.183_434_642_495_649_8, 0.362_683_783_378_362),
+            (0.525_532_409_916_329, 0.313_706_645_877_887_3),
+            (0.796_666_477_413_626_7, 0.222_381_034_453_374_48),
+            (0.960_289_856_497_536_3, 0.101_228_536_290_376_26),
+        ];
+        let h = (b - a) / 16.0;
+        (0..8).map(|i| a + h * f64::from(2 * i + 1)).map(|m| X.iter().map(|&(x, w)| w * h * (f(m - h * x) + f(m + h * x))).sum::<f64>()).sum()
+    };
+    // a box of half sides a, b, c less what a centred ball of radius r leaves of its 8 corners
+    let block = |a: f64, b: f64, c: f64, r: f64| {
+        let beyond = |z: f64| {
+            let q = r * r - z * z;
+            let x0 = (q - b * b).sqrt();
+            let under = |x: f64| 0.5 * (x * (q - x * x).sqrt() + q * (x / q.sqrt()).det_asin());
+            b * (a - x0) - (under(a) - under(x0))
+        };
+        8.0 * (a * b * c - gauss((r * r - a * a - b * b).max(0.0).sqrt(), c, &beyond))
+    };
+    for (r, wall) in [(37.0, 0.8), (37.0, 1.4), (37.0, 1.6), (37.0, 1.7), (36.5, 2.2), (36.5, 2.4), (35.75, 3.5), (35.75, 3.8)] {
+        let b = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 25.0)).unwrap();
+        let b = boolean(&b, &sphere(Vec3::new(0.0, 0.0, 12.5), r).unwrap(), BoolOp::Intersect).unwrap().unwrap();
+        let s = shell(&b, &[], wall).unwrap_or_else(|e| panic!("ball {r}, wall {wall}: {e}"));
+        let want = block(30.0, 20.0, 12.5, r) - block(30.0 - wall, 20.0 - wall, 12.5 - wall, r - wall);
+        let v = measure(&s).unwrap().volume;
+        assert!(rel(v, want) < 1e-12, "ball {r}, wall {wall}: {v} vs {want}");
+    }
+    // a ring of radius 50 mm whose tube has radius m, within a ball of radius r about its tube's
+    // centre: at (rho, t) of the tube's section the ball leaves |sin(phi / 2)| <= w
+    let lens = |m: f64, r: f64| {
+        let n = 48;
+        gauss(0.0, m, &|rho| {
+            let ring = (0..n).map(|j| {
+                let s = 50.0 + rho * (2.0 * PI * f64::from(j) / f64::from(n)).det_cos();
+                4.0 * s * ((r * r - rho * rho) / (200.0 * s)).sqrt().det_asin()
+            });
+            rho * 2.0 * PI / f64::from(n) * ring.sum::<f64>()
+        })
+    };
+    let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::new(0.0, 0.0, -1.0)).unwrap();
+    let ring = Region2 { outer: Loop2::circle(Vec2::new(50.0, 0.0), 0.5), holes: vec![] };
+    for wall in [0.02, 0.03, 0.04, 0.05] {
+        let t = revolve(&xz, std::slice::from_ref(&ring), Vec2::ZERO, Vec2::new(0.0, -1.0), 2.0 * PI).unwrap().pop().unwrap();
+        let b = boolean(&t, &sphere(Vec3::new(50.0, 0.0, 0.0), 0.6).unwrap(), BoolOp::Intersect).unwrap().unwrap();
+        let s = shell(&b, &[], wall).unwrap_or_else(|e| panic!("ring, wall {wall}: {e}"));
+        let want = lens(0.5, 0.6) - lens(0.5 - wall, 0.6 - wall);
+        let v = measure(&s).unwrap().volume;
+        assert!(rel(v, want) < 1e-10, "ring, wall {wall}: {v} vs {want}");
+    }
+}
+
 #[test]
 fn shell_non_convex() {
     // An L-shaped block opened at the top of its tall part.
