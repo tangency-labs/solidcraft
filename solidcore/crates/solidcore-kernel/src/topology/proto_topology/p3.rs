@@ -2904,7 +2904,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// other body's face of the same surface (a bore recut coaxially at its own radius). One pass
     /// finds them all: deleting a spur leaves its loose proto vertex without proto edges and an
     /// odd number of others at its other one, so it makes no new spur, and a spur found before
-    /// is checked again before it goes. Returns the curves deleted.
+    /// is checked again before it goes. The caller runs it only where both B-reps are closed
+    /// and manifold: other bodies' curves may end on an open boundary, where such a piece is
+    /// the loop's own end (the shell an offset rounds an inset with keeps its pieces). Returns
+    /// the curves deleted.
     ///
     /// # Errors
     ///

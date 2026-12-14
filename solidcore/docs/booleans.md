@@ -457,9 +457,11 @@ across the tube's outside, which meets the rim at -15° and -82° only. Imprinte
 open. A proto edge on an edge of one body and in a face of the other, one end of which no other
 proto edge reaches while an even number of others (at least two) run through the other, is taken for
 such a spur and deleted after `ResolveOverlappingProtoEdges` (`drop_loose_edge_in_face_pieces`,
-`proto_topology/p3.rs`). A piece with both ends loose (two bodies touching along a line) or one that
-continues a chain stays: the merge may close the loop with it. So does a piece coincident with a
-face, the copy of an edge a coincident pair places whole on the other body's face of the same
+`proto_topology/p3.rs`), where both bodies are closed and manifold. Another body's curves may end on
+its open boundary, where such a piece is the loop's own end, so there it stays (the shell an offset
+rounds an inset with). A piece with both ends loose (two bodies touching along a line) or one
+that continues a chain stays too: the merge may close the loop with it. So does a piece coincident
+with a face, the copy of an edge a coincident pair places whole on the other body's face of the same
 surface (a bore recut coaxially at its own radius, above).
 
 **A curve end on the face's boundary.** An interval of a curve inside a face used to take an end
