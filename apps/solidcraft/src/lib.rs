@@ -1346,6 +1346,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             Box::pin(async move { folder.answer(kind, future.await) })
         })),
         graphics_adapters: Vec::new(),
+        graphics_adapter_at_start: None,
         graphics_backend: None,
         graphics_backend_override: std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty()),
         graphics_restart: graphics_restart_program(
@@ -1907,7 +1908,8 @@ pub fn run() -> eframe::Result {
     // before anything else: no window, no crash handler, nothing written.
     if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
-        gpu_probe::child(&rest, |backend| wgpu_options(false, backend));
+        let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
+        gpu_probe::child(&rest, adapter.as_deref(), |backend| wgpu_options(false, backend));
     }
     // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
     // program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it has no
@@ -2839,6 +2841,11 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samp
             (info.name.clone(), format!("{} ({:?}, {:?})", info.name, info.device_type, info.backend))
         })
         .collect();
+    // The card saved when the window's adapter was chosen: read at the first setup and kept for
+    // a new device after a lost one.
+    if app.services.graphics_adapter_at_start.is_none() {
+        app.services.graphics_adapter_at_start = Some(app.preferences.graphics_adapter.clone());
+    }
     let info = rs.adapter.get_info();
     app.services.graphics_backend = match info.backend {
         eframe::wgpu::Backend::Vulkan => Some("vulkan"),
@@ -2847,7 +2854,7 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samp
         eframe::wgpu::Backend::Metal => Some("metal"),
         _ => None,
     };
-    if !app.preferences.graphics_adapter.is_empty() && !info.name.eq_ignore_ascii_case(app.preferences.graphics_adapter.as_str()) {
+    if !app.preferences.graphics_adapter.is_empty() && !solidcraft_ui_egui::prefs::same_graphics_card(&app.preferences.graphics_adapter, &info.name) {
         solidcraft_engine::note!(
             "SolidCraft graphics: preferred adapter {:?} was not used; using {:?} instead",
             app.preferences.graphics_adapter,
