@@ -1863,6 +1863,24 @@ mod tests {
     }
 
     #[test]
+    fn surface_solve_keeps_the_conservative_plane_bound_for_a_distant_tangent_origin() {
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let surface = Surface::from(Plane::new(
+            Point3::new(2e15, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        let point = Point3::new(0.0, 0.0, 2.0);
+        // The shared bound subtracts gamma(10) * 6 * 2e15, which exceeds the
+        // exact distance of 2. It therefore cannot certify discarding this candidate.
+        let bound = surface_solve_distance_lower_bound(&k, &surface, &domain, point, 1.0).unwrap();
+        assert_eq!(bound, Some(0.0));
+    }
+
+    #[test]
     fn plane_depth_ignores_a_distant_tangent_origin_and_keeps_its_side() {
         let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
         let plane = Plane::new(
