@@ -1588,7 +1588,7 @@ fn cylinder_axis(s: &Surface) -> Option<(Axis2Placement, f64)> {
             placement,
             base_radius,
             semi_angle_deg,
-        } if semi_angle_deg == 0.0 => Some((placement, base_radius)),
+        } => (semi_angle_deg == 0.0).then_some((placement, base_radius)),
         _ => None,
     }
 }
@@ -1712,43 +1712,39 @@ fn local_operation_on(
                 ),
                 _ => (None, None),
             };
-            let opposed = match sides {
-                (Some(o), Some(n)) => o != n,
-                _ => {
-                    // (not upstream, which takes the middle of the new surface's domain)
-                    // the new normal where the new surface passes nearest the old face's
-                    // middle: a full cylinder's domain middle is across the axis from a
-                    // round's middle, so the two normals there oppose though the surfaces
-                    // face the same way. Where there is no nearest point, or no normal at
-                    // it (a cone's apex), upstream's point is kept: the new rule only
-                    // replaces it where it applies.
-                    // (`EvaluateNormal(uv, TRUE, TRUE, ..)`: from the left)
-                    let nearest = match new.drop_point::<NoObject>(
-                        k,
-                        old.evaluate_point(k, old_uv)?,
-                        &domain,
-                        &DropPointOptions::default(),
-                    ) {
-                        Ok(dropped) if dropped.success => {
-                            Some(new.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left))
-                        }
-                        Ok(_) => None,
-                        Err(e) => Some(Err(e)),
-                    };
-                    let new_normal = match nearest {
-                        Some(Ok(n)) => n,
-                        Some(Err(e)) if e.is_unported_or_cancelled() => return Err(e),
-                        _ => new.evaluate_normal(
-                            k,
-                            domain.evaluate(0.5, 0.5),
-                            Side::Left,
-                            Side::Left,
-                        )?,
-                    };
-                    let old_normal = old.evaluate_normal(k, old_uv, Side::Left, Side::Left)?;
-                    // when surface normals oppose - reverse the input surface's orientation
-                    old_normal.dot(new_normal) < 0.0
-                }
+            let opposed = if let (Some(o), Some(n)) = sides {
+                o != n
+            } else {
+                // (not upstream, which takes the middle of the new surface's domain)
+                // the new normal where the new surface passes nearest the old face's
+                // middle: a full cylinder's domain middle is across the axis from a
+                // round's middle, so the two normals there oppose though the surfaces
+                // face the same way. Where there is no nearest point, or no normal at
+                // it (a cone's apex), upstream's point is kept: the new rule only
+                // replaces it where it applies.
+                // (`EvaluateNormal(uv, TRUE, TRUE, ..)`: from the left)
+                let nearest = match new.drop_point::<NoObject>(
+                    k,
+                    old.evaluate_point(k, old_uv)?,
+                    &domain,
+                    &DropPointOptions::default(),
+                ) {
+                    Ok(dropped) if dropped.success => {
+                        Some(new.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left))
+                    }
+                    Ok(_) => None,
+                    Err(e) => Some(Err(e)),
+                };
+                let new_normal = match nearest {
+                    Some(Ok(n)) => n,
+                    Some(Err(e)) if e.is_unported_or_cancelled() => return Err(e),
+                    _ => {
+                        new.evaluate_normal(k, domain.evaluate(0.5, 0.5), Side::Left, Side::Left)?
+                    }
+                };
+                let old_normal = old.evaluate_normal(k, old_uv, Side::Left, Side::Left)?;
+                // when surface normals oppose - reverse the input surface's orientation
+                old_normal.dot(new_normal) < 0.0
             };
             if opposed {
                 new.reverse(k, SurfParamType::U)?;
