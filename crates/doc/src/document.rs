@@ -1839,6 +1839,11 @@ pub enum FeatureKind {
         /// Only the format note sets it; an edit keeps it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         half_turn_flanks: bool,
+        /// A modelled tapped thread saved before such holes were drilled at the thread's size keeps
+        /// its hole drilled at `diameter`, the thread then setting the wall to its size (#28931).
+        /// Only the format note sets it; an edit keeps it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        drilled_then_sized: bool,
         /// To Object: drill down to the face (or point) here instead of `depth`. With `to_ref` it is
         /// only a point on the reference, so it names no face.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3867,6 +3872,8 @@ pub enum FeatureKind {
     /// (tangent, curvature), or a strip built from the edges themselves leaving them at `angle`
     /// to the surface (law; 0° when missing). `neighbours`: the edges next to an extended edge
     /// are lengthened to meet it (else the extension's sides run square to the edge).
+    /// `extend_target`: up to a whole body smaller than the extension, the faces of that body it
+    /// stops on grow to meet it too (#31077; else only their surfaces are extended for the cut).
     SurfaceExtend {
         body: BodyName,
         edges: Vec<Position>,
@@ -3886,6 +3893,10 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// Up to a whole body: the target body's faces the extension stops on grow to meet it
+        /// (#31077). Saved only when set; designs saved before it leave the target as it is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extend_target: bool,
     },
     /// A blend surface bridging two picked edge chains of two bodies (`surface.blend`): each end
     /// repeats the surface it leaves up to its requested continuity, with the fullness `bulge`.
@@ -4362,6 +4373,10 @@ pub enum ExtendMode {
     /// A ruled run-off in the surface's tangent plane (G1).
     Tangent,
     /// A run-off that keeps the surface's curvature across the edge (G2).
+    ///
+    /// Natural, Tangent and Curvature extend a trimmed edge of a curved face too: its trim grows
+    /// across the surface (the edge moved by its offset along the surface, its neighbours always
+    /// carried on to meet it), the surface continued where the new trim passes its bounds.
     Curvature,
     /// A ruled strip built from the edges themselves, leaving them at the feature's angle to the
     /// surface (trimmed edges too).
@@ -4409,6 +4424,10 @@ pub enum ExtendTo {
     Body(BodyName),
     /// The surface's own bounds (natural only): a trim undone.
     Bounds,
+    /// Each other: the two picked edges are the end edges of two faces at a corner they share,
+    /// each face continued until it reaches the other's surface, both cut where they meet and
+    /// sewn there (saved as `"each_other"`; natural, tangent or curvature).
+    EachOther,
 }
 
 /// How a fillet's size is given.
@@ -5397,6 +5416,11 @@ pub enum PatternKind {
         skip: Vec<PatternAddress>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skip_members: Vec<PatternMember>,
+        /// `spacing` is the straight distance from each copy's start to the next one's, both on
+        /// the path, instead of the distance along it: a chain's links on their pins. With
+        /// `orient` each copy also lies along the line to the next one's start.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        straight_spacing: bool,
     },
 }
 
@@ -6306,6 +6330,13 @@ pub struct Feature {
     /// when a configuration suppresses the feature using it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_kept_names: Vec<String>,
+    /// Names for the pieces a join that keeps touching bodies apart (`Touching::Separate`) splits
+    /// off its targets, past each target's first piece, which keeps the target's name (#30840):
+    /// in the order the join lists them; missing ones are named after the target (`A (1)`). Kept
+    /// apart from `body_names`, which hold the names of the bodies a feature makes itself, and
+    /// those a primitive made before it was turned into a join.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_names: Vec<String>,
     /// For a constructor feature (`Extrude`, `Revolve`, `SurfaceExtrude`, `SurfaceRevolve`,
     /// `Sweep`) built from a profile sketch owned by another component: the rigid transform of
     /// this feature's component relative to the lowest common ancestor of both components at
@@ -7397,8 +7428,35 @@ impl Document {
 
     /// Reserve an identity in the saved counter. Removing an item never rewinds this counter.
     pub fn allocate_id(&mut self) -> Result<u64> {
-        let id = self.next_item_id()?;
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let floor = self.next_item_id()?;
+        Self::take_id(&mut self.next_id, floor)
+    }
+
+    /// A new design object's id: the one function that makes one. Today it is the numbered id
+    /// [`Self::allocate_id`] reserves, so files and replies stay as they were; stage 4 of #1017
+    /// makes it random.
+    pub fn new_object_id(&mut self) -> Result<crate::ids::ObjectId> {
+        Ok(crate::ids::ObjectId::numbered(self.allocate_id()?))
+    }
+
+    /// The id [`Self::allocate_model_id`] gives next, reserving nothing.
+    pub fn next_model_id(&self) -> u64 {
+        self.next_id.max(1)
+    }
+
+    /// Reserve an identity for a feature, a component or an occurrence. These kinds take the
+    /// counter alone: unlike [`Self::allocate_id`] they skip the floor over the other kinds'
+    /// ids, which gives the same id in a healthy design, where the counter is past every id.
+    pub fn allocate_model_id(&mut self) -> Result<u64> {
+        Self::take_id(&mut self.next_id, 1)
+    }
+
+    /// Where every new id is taken from the counter: the counter, or `floor` if that is larger,
+    /// and the counter moves past it. Used directly only where the counter is borrowed apart
+    /// from the rest of the design.
+    pub(crate) fn take_id(counter: &mut u64, floor: u64) -> Result<u64> {
+        let id = (*counter).max(floor);
+        *counter = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
         Ok(id)
     }
 
@@ -8384,8 +8442,7 @@ impl Document {
         self.normalise_component_color_indices()?;
         let color_index = self.next_component_color_index;
         let next_color_index = color_index.checked_add(1).ok_or_else(|| DocError::Invalid("component colour sequence exhausted".into()))?;
-        let id = self.next_id.max(1);
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = self.allocate_model_id()?;
         let name = match name.map(str::trim) {
             Some(n) if !n.is_empty() => n.to_string(),
             _ => {
@@ -8746,8 +8803,7 @@ impl Document {
         if self.name_clash(&kind, &name, component) {
             return Err(DocError::Invalid(format!("another feature is called `{name}`")));
         }
-        let id = self.next_id.max(1);
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = self.allocate_model_id()?;
         let f = Feature {
             id,
             name,
@@ -8775,6 +8831,7 @@ impl Document {
             keep_removed: false,
             kept_names: Vec::new(),
             requested_kept_names: Vec::new(),
+            split_names: Vec::new(),
             profile_frame: None,
             kind,
         };
@@ -8796,7 +8853,8 @@ impl Document {
         self.check_form_pattern_order(&f.kind)?;
         crate::normalise_box_turn(&mut f.kind)?;
         if f.id == 0 {
-            f.id = self.next_id.max(1);
+            // Reserved below, with a kept id, once nothing refuses the feature.
+            f.id = self.next_model_id();
         } else if f.id > MAX_FEATURE_ID {
             return Err(DocError::Invalid(format!("feature id {} is out of range", f.id)));
         } else if self.feature(f.id).is_some() {
@@ -9615,6 +9673,7 @@ impl Document {
             }
             if let Some(e) = &exprs.text {
                 let words = self.eval_words(e, vals).map_err(|error| DocError::Expr(format!("text: {error}")))?;
+                let words = solidcraft_sketch::clean_text(&words);
                 if words.trim().is_empty() || words.chars().count() > solidcraft_sketch::MAX_TEXT_CHARS {
                     return Err(DocError::Invalid(format!("text: `{e}` gives no words, or too many")));
                 }
@@ -9885,6 +9944,30 @@ impl<'a> BodyCreators<'a> {
             _ => None,
         };
         sources.unwrap_or(CopyMaterialSources::None)
+    }
+
+    /// The feature that made `body` as a copy of a body picked at a placement (a body pattern or a
+    /// mirror whose `placements` give that body a non-empty occurrence path), the seed's name and
+    /// that path. `None` for any other body, and for copies a pattern joins or a mirror combines,
+    /// which have no single seed.
+    pub(crate) fn placed_copy_source(&self, body: &str) -> Option<(&'a Feature, &'a str, &'a [u64])> {
+        let (f, idx) = self.find(body)?;
+        let (bodies, placements, i) = match &f.kind {
+            FeatureKind::Pattern { bodies, placements, components, occurrences, join: false, .. }
+                if !bodies.is_empty() && components.is_empty() && occurrences.is_empty() =>
+            {
+                let per = f.body_names.len() / bodies.len();
+                if per == 0 || !f.body_names.len().is_multiple_of(bodies.len()) {
+                    return None;
+                }
+                (bodies, placements, idx / per)
+            }
+            FeatureKind::Mirror { bodies, placements, combine: false, .. } => (bodies, placements, idx),
+            _ => return None,
+        };
+        let seed = bodies.get(i)?.0.as_str();
+        let path = placements.get(i).filter(|path| !path.is_empty())?;
+        (seed != body).then_some((f, seed, path.as_slice()))
     }
 }
 

@@ -212,6 +212,33 @@ fn a_round_hole_is_one_bore_with_its_extent() {
     assert_eq!(b[0].slot, None);
 }
 
+/// A round hole whose wall is held on a NURBS form, as a body mirror leaves it: the form's `v` is
+/// the height above z = 0 (0 to 2), but its label runs the other way, down −z from z = 10, and its
+/// top rim is no whole circle, so the extent comes from the form, not from the rims' centres. The
+/// wall reaches from 8 to 10 down the label's axis (the plate's z = 2 to 0), not from 0 to 2.
+#[test]
+fn a_wall_whose_form_runs_against_its_label_is_measured_along_the_label() {
+    let mut record = round_hole();
+    let (r, s) = (2.5, std::f64::consts::FRAC_1_SQRT_2);
+    // A rational quadratic circle of radius r about z, counter-clockwise, in u; z = v.
+    let ring = [(r, 0.0, 1.0), (r, r, s), (0.0, r, 1.0), (-r, r, s), (-r, 0.0, 1.0), (-r, -r, s), (0.0, -r, 1.0), (r, -r, s), (r, 0.0, 1.0)];
+    let homogeneous = ring.iter().map(|&(x, y, w)| [0.0, 2.0].map(|z| [x * w, y * w, z * w, w]).to_vec()).collect();
+    let face = &mut record.faces[0];
+    face.nurbs = Some(Surface::RationalSpline {
+        u_knots: vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 2.0, 2.0],
+        homogeneous,
+    });
+    face.surface = Surface::Cylinder { frame: Frame { origin: [0.0, 0.0, 10.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, -1.0, 0.0] }, radius: 2.5 };
+    face.domain = [[0.0, 1.0], [0.0, 2.0]];
+    record.edges[2] = line_edge([2.5, 0.0, 2.0], [-2.5, 0.0, 2.0]);
+    let b = bores(&record).unwrap();
+    assert_eq!(b.len(), 1, "{b:?}");
+    assert_eq!(b[0].point, Vec3::new(0.0, 0.0, 10.0), "{b:?}");
+    let [lo, hi] = b[0].t;
+    assert!((lo - 8.0).abs() < 1e-9 && (hi - 10.0).abs() < 1e-9, "{b:?}");
+}
+
 #[test]
 fn a_boss_is_not_a_bore() {
     let mut r = round_hole();
