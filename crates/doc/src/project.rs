@@ -5020,26 +5020,67 @@ fn piece_ends(g: &LinkGeom) -> Option<[Vec2; 2]> {
     }
 }
 
+/// Whether `p` lies on `host` and is farther than `tol` from both of `host`'s own ends.
+fn strictly_inside(host: &LinkGeom, p: Vec2, tol: f64) -> bool {
+    let Some([a, b]) = piece_ends(host) else { return false };
+    if a.dist(p) <= tol || b.dist(p) <= tol {
+        return false;
+    }
+    solidcraft_kernel::projection::near(&outline_piece(host.clone()), p, tol)
+}
+
+/// `geom` without a straight piece whose ends lie strictly inside two different other pieces.
+///
+/// A partial cylinder seen edge-on projects each rim as the line between its true extremes, so
+/// one real end of the wall sits across the inside of that outline. The sketch then refuses the
+/// boundary and stops following the face (#32007). That line is removed. A line that only lies
+/// along one other piece, or that meets another piece at its end, stays. A spline is never a
+/// host: [`solidcraft_kernel::projection::near`] does not test one. More than 512 pieces is left
+/// as given, the same bound the sketch uses when it decides a boundary is one loop.
+fn without_interior_lines(geom: Vec<LinkGeom>, tol: f64) -> Vec<LinkGeom> {
+    if !tol.is_finite() || tol < 0.0 || geom.len() < 3 || geom.len() > 512 {
+        return geom;
+    }
+    let crosses = |index: usize, a: Vec2, b: Vec2| {
+        geom.iter().enumerate().any(|(i, host)| {
+            i != index
+                && strictly_inside(host, a, tol)
+                && geom.iter().enumerate().any(|(j, other)| j != i && j != index && strictly_inside(other, b, tol))
+        })
+    };
+    geom.iter()
+        .enumerate()
+        .filter(|(index, g)| match g {
+            LinkGeom::Line(a, b) => !crosses(*index, *a, *b),
+            _ => true,
+        })
+        .map(|(_, g)| g)
+        .cloned()
+        .collect()
+}
+
 /// `geom`, the projected edges of curved face `face` of `body`, closed with the face's exact
 /// silhouettes where its edges leave the outline open: a cylinder's side seen across its axis
 /// projects its rims as two lines, and the silhouettes are the sides between them (#21295). Only
 /// a silhouette both of whose ends close open ends of `geom` is taken: the kernel traces one
 /// silhouette for all the faces on a surface, and one that lies on a neighbouring face meets
 /// this face's edges nowhere. `geom` as it is when it has no open end, the face is planar or
-/// meshed, or the kernel cannot trace its silhouette exactly.
+/// meshed, or the kernel cannot trace its silhouette exactly. A line across the inside of the
+/// outline is dropped on every path ([`without_interior_lines`]).
 fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, geom: Vec<LinkGeom>) -> Vec<LinkGeom> {
     use solidcraft_kernel::hlr;
     let size = body.body.size().max(1e-9);
     let tol = size * 1e-6;
+    let outline = |geom: Vec<LinkGeom>| without_interior_lines(geom, tol);
     let ends: Vec<Vec2> = geom.iter().filter_map(piece_ends).flatten().collect();
     let open: Vec<Vec2> = ends.iter().copied().filter(|p| ends.iter().filter(|q| q.dist(*p) <= tol).count() == 1).collect();
     // A face bounded by seams alone (a sphere, a whole revolved spline) projects no edge: its
     // outline is its silhouettes, every one of them (#27331).
     let whole = geom.is_empty();
     if (open.is_empty() && !whole) || body.body.is_mesh() || body.body.planar_face(face).is_some() {
-        return geom;
+        return outline(geom);
     }
-    let Some(def) = body.body.outline_prepared() else { return geom };
+    let Some(def) = body.body.outline_prepared() else { return outline(geom) };
     // A free-form face's silhouette is contoured, its ends within the trim's chords of the edges.
     let freeform = def.report.freeform_faces.contains(&face);
     let opts =
@@ -5047,7 +5088,7 @@ fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, ge
     let reach = if freeform { tol.max(8.0 * def.report.max_trim_chord + size * 1e-7) } else { tol };
     let view = hlr::View { x: plane.x, y: plane.y, d: plane.normal() };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
-    let Ok(silhouettes) = hlr::silhouettes(def, &placed, &view, &opts) else { return geom };
+    let Ok(silhouettes) = hlr::silhouettes(def, &placed, &view, &opts) else { return outline(geom) };
     let closes = |p: Vec2| open.iter().any(|q| q.dist(p) <= reach);
     let mut sides = Vec::new();
     for s in silhouettes {
@@ -5066,12 +5107,12 @@ fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, ge
         }
     }
     if sides.is_empty() {
-        return geom;
+        return outline(geom);
     }
     let mut out: Vec<_> = geom.into_iter().map(outline_piece).collect();
     out.extend(sides.into_iter().map(outline_piece));
     let out = solidcraft_kernel::projection::meet_at_shared_ends(out, reach);
-    solidcraft_kernel::projection::drop_coincident(out, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect()
+    outline(solidcraft_kernel::projection::drop_coincident(out, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect())
 }
 
 /// The outline of a body seen along the sketch normal: mesh edges between triangles facing the
