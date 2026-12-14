@@ -1990,9 +1990,10 @@ pub enum FeatureKind {
         face_as_drawn: bool,
         /// A modelled thread with a designation sets its face to that thread's size however far
         /// off it the face is (a 14 mm shaft threaded 1/2 NPT grows to the pipe's 21.336 mm),
-        /// instead of refusing a face its series would give another size. Only a thread whose user
-        /// chose the refusal's fix has it (the Thread window's "Resize the shaft to ..." button, or
-        /// `fit_face: true`); every other thread, older designs' included, keeps the refusal.
+        /// instead of refusing a face its series would give another size; and with no `from`, it
+        /// starts at the end nearer its pick rather than asking. Every modelled thread made or
+        /// redefined now has it (unless given `fit_face: false`); threads of older designs don't,
+        /// and rebuild as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fit_face: bool,
         /// A Thread of a design saved before threads saved their series, with no form and a

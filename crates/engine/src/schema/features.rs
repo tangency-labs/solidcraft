@@ -2665,10 +2665,11 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "continuous_flanks", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub continuous_flanks: Option<bool>,
-    /// True, on a modelled thread with a designation: the face is set to the thread's size however
-    /// far off it is (a shaft's to its major diameter, a hole's to its minor, a taper thread's shaft
-    /// to its pipe and its hole to its tap drill, either way). False refuses a face its series gives
-    /// another size, and the refusal says the size `fit_face: true` would set it to. Default: false.
+    /// Modelled threads. True: with a designation the face is set to the thread's size however far
+    /// off it is (a shaft's to its major diameter, a hole's to its minor, a taper thread's shaft
+    /// to its pipe and its hole to its tap drill, either way), and with no `from` an unclear start
+    /// is the end nearer the `face` point. False refuses a face its series gives another size, and
+    /// a pick midway between two alike ends. A cosmetic thread ignores it. Default: true.
     #[serde(default, deserialize_with = "fit_face", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub fit_face: Option<bool>,
@@ -2713,7 +2714,7 @@ pub struct ThreadFeatureResult {
     /// Left out with `face`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<Vec<super::inspect::ModelThread>>,
-    /// With `fit_face`: the first face's diameter before and after the modelled thread set it to
+    /// On a modelled thread: the first face's diameter before and after the modelled thread set it to
     /// the thread's size. Left out when the face was already at that size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resized: Option<ThreadResized>,

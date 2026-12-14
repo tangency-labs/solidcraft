@@ -1652,12 +1652,17 @@ fn plates(after: &ModelState, report: Option<&Value>) -> Vec<(String, Arc<Mesh>)
 }
 
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
-const REPORTS: &[&str] = &["solid.tab_slot", "frame.end_plate.inspect"];
+const REPORTS: &[&str] = &["solid.tab_slot", "solid.thread", "frame.end_plate.inspect"];
 
 /// The reply a dialog reports on. An Endplate Connector's inspect reply also carries the ends
 /// its feature command (the first) left out.
 fn report(cmds: &[(String, Value)], replies: &[Value]) -> Option<Value> {
-    let mut r = cmds.iter().zip(replies).find(|((c, _), _)| REPORTS.contains(&c.as_str())).map(|(_, r)| r.clone())?;
+    // An edit reports as the command it redefines the feature with.
+    let ran = |c: &str, p: &Value| {
+        let c = if c == "timeline.redefine" { p.get("command").and_then(Value::as_str).unwrap_or(c) } else { c };
+        REPORTS.contains(&c)
+    };
+    let mut r = cmds.iter().zip(replies).find(|((c, p), _)| ran(c, p)).map(|(_, r)| r.clone())?;
     if let (Some(o), Some(left_out)) = (r.as_object_mut(), replies.first().and_then(|f| f.get("left_out"))) {
         o.insert("left_out".into(), left_out.clone());
     }
