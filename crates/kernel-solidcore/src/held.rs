@@ -702,10 +702,15 @@ mod tests {
     }
 
     /// The edges a blend picks on a held body are grouped where they meet from its kernel's
-    /// topology, triangles and edge curves (no solidcore form behind it, unlike the loopback):
-    /// solidcore's groups on the same shape, with no record made.
+    /// topology, triangles and edge curves (no solidcore form behind it, unlike the loopback),
+    /// whose ids are its own: every face, edge and vertex id the record's index moved up by
+    /// 1000, in its topology, its triangles and its edge curves. Solidcore's groups on the same
+    /// shape, with no record made; an id the router leaves unmapped reaches no curve.
     #[test]
     fn a_held_bodys_blend_edge_groups_read_its_kernel_with_no_record() {
+        use solidcraft_kernel_api::{HeldLoop, HeldShell};
+        /// The kernel's ids: the record's indices moved up by this much.
+        const K: u64 = 1000;
         #[derive(Debug)]
         struct Grouped(Body);
         impl HeldBody for Grouped {
@@ -726,10 +731,35 @@ mod tests {
                 Some((self.0.face_count(), self.0.edge_count()))
             }
             fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
-                Some(Ok(solidcraft_kernel_api::topology::of_record(self.0.record())))
+                let mut t = solidcraft_kernel_api::topology::of_record(self.0.record());
+                let up = |i: &mut u64| *i += K;
+                for shell in t.regions.iter_mut().flat_map(|r| &mut r.shells) {
+                    match shell {
+                        HeldShell::Faces { faces, wires } => {
+                            faces.iter_mut().for_each(|(f, _)| up(f));
+                            wires.iter_mut().for_each(up);
+                        }
+                        HeldShell::Wire { edges } => edges.iter_mut().for_each(up),
+                        HeldShell::Vertex { vertex } => up(vertex),
+                    }
+                }
+                for f in &mut t.faces {
+                    up(&mut f.id);
+                    for l in &mut f.loops {
+                        match l {
+                            HeldLoop::Edges(edges) => edges.iter_mut().for_each(|(e, _)| up(e)),
+                            HeldLoop::Vertex(v) => up(v),
+                        }
+                    }
+                }
+                for e in &mut t.edges {
+                    up(&mut e.id);
+                    e.vertices.iter_mut().for_each(up);
+                }
+                Some(Ok(t))
             }
             fn tessellate(&self, chord: f64, angle: Option<f64>) -> Option<Result<solidcraft_kernel_api::HeldMesh, BackendError>> {
-                // Solidcore's triangles of the same shape; its ids are the record's indices.
+                // Solidcore's triangles of the same shape, in the kernel's ids.
                 let m = match self.0.mesh(&crate::MeshTolerance { chord, angle }) {
                     Ok(m) => m,
                     Err(e) => return Some(Err(BackendError::from(e))),
@@ -739,18 +769,24 @@ mod tests {
                     positions: m.positions.iter().copied().map(p).collect(),
                     normals: m.normals.iter().copied().map(p).collect(),
                     triangles: m.triangles.clone(),
-                    tri_face: m.tri_face.iter().copied().map(u64::from).collect(),
+                    tri_face: m.tri_face.iter().map(|&f| u64::from(f) + K).collect(),
                     edges: m.edges.iter().map(|e| e.iter().copied().map(p).collect()).collect(),
-                    edge_faces: m.edge_faces.iter().map(|fs| fs.iter().copied().map(u64::from).collect()).collect(),
-                    edge_ids: (0u64..).take(m.edges.len()).collect(),
+                    edge_faces: m.edge_faces.iter().map(|fs| fs.iter().map(|&f| u64::from(f) + K).collect()).collect(),
+                    edge_ids: (K..).take(m.edges.len()).collect(),
                     seams: m.seams.clone(),
                     smooth: m.smooth_edges.clone(),
                     sharp: m.sharp_edges.clone(),
                 }))
             }
             fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn solidcraft_kernel_api::HeldCurve>, BackendError>> {
-                let curve = usize::try_from(edge).ok().and_then(|e| self.0.edge_curve(e))?;
-                Some(Ok(Box::new(Curve(curve))))
+                // An id below K is a record index the router did not map: refused, so the test
+                // fails rather than falling back to the mesh's polyline.
+                let curve = edge.checked_sub(K).and_then(|e| usize::try_from(e).ok()).and_then(|e| self.0.edge_curve(e));
+                Some(
+                    curve
+                        .map(|c| Box::new(Curve(c)) as Box<dyn solidcraft_kernel_api::HeldCurve>)
+                        .ok_or_else(|| BackendError::Invalid(format!("no edge {edge}"))),
+                )
             }
         }
         /// Solidcore's curve of the same edge, in its own parameter.
