@@ -55,9 +55,15 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                             }
                         }
                     } else {
-                        // The desktop reads a pen where the platform reports one (docs/input-sources.md); where
-                        // it reports a pen as a finger, the pen never shows up here, so the line says so.
-                        let status = if cfg!(target_arch = "wasm32") { tr!(app, "ui.pen_none") } else { tr!(app, "ui.pen_none_native") };
+                        // The desktop reads pens only through the X11 reader (docs/input-sources.md): elsewhere
+                        // the line says this build doesn't, and where it runs, that a pen may come as a finger.
+                        let status = if cfg!(target_arch = "wasm32") {
+                            tr!(app, "ui.pen_none")
+                        } else if app.desktop_pen_reader {
+                            tr!(app, "ui.pen_none_native")
+                        } else {
+                            tr!(app, "ui.pen_not_read_here")
+                        };
                         let response = ui_kit::text(ui, status, ui_kit::Text::Report("pen_status", false));
                         crate::scenario::publish_target("prefs:pen_status", response.rect);
                     }

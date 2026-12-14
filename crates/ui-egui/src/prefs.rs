@@ -8728,6 +8728,11 @@ mod tests {
         h.call("ui.prefs", json!({"language": "en"}));
         open_at(&mut h.app, PAGE_PEN);
         h.frames(4);
+        // A desktop build with no pen reader says so.
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_some());
+        h.app.desktop_pen_reader = true;
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_none());
         let asks = "Touch the view with a pen to see what it can do. Some systems report a pen as a finger, and then it doesn't show up here.";
         assert!(h.widget(asks).is_some());
         let mut frame = crate::input_sources::PointerFrame::default();
