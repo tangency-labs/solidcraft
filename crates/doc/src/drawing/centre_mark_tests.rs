@@ -35,6 +35,7 @@ fn marked() -> (Drawing, u64) {
         edge: ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: vec![7] },
         overshoot_mm: 2.0,
         end_overshoot_mm: None,
+        along: None,
     })]);
     (d, id)
 }
@@ -462,6 +463,63 @@ fn centre_style_round_trips_and_none_saves_as_before() {
             assert!(error.contains("centre style"), "{style:?}: {error}");
         }
     }
+}
+
+/// A centre mark that lies along a straight edge (#32487) saves the edge as `along` and reads back
+/// as it was. A mark on the sheet's axes saves exactly the text the last release (v0.64.0) wrote,
+/// byte for byte, and that release's record still reads it; it can't read `along`, so it sets an
+/// aligned mark aside and keeps it, as `a_newer_centre_annotation_is_set_aside_and_kept` shows of
+/// this build. Put back on the axes, the drawing saves as before. An unnamed edge is refused, and a
+/// body rename renames the edge's body too.
+#[test]
+fn an_aligned_mark_round_trips_and_unaligned_saves_as_before() {
+    use serde_json::{Value, json};
+
+    /// A centre mark as v0.64.0 reads one.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct ReleasedMark {
+        id: String,
+        view: String,
+        edge: ModelEdge,
+        overshoot_mm: f64,
+    }
+
+    let (mut d, id) = marked();
+    let before = d.to_json().unwrap();
+    let saved = serde_json::to_string(d.centre_mark(id).unwrap()).unwrap();
+    let released = format!(
+        r#"{{"id":"{}","view":"{}","edge":{{"body":"Part","origin_feature":1,"name":"rim","path":[7]}},"overshoot_mm":2.0}}"#,
+        ids::encode(id),
+        ids::encode(d.views[0].id)
+    );
+    assert_eq!(saved, released, "a mark on the sheet's axes saves as v0.64.0 wrote it");
+    assert!(serde_json::from_str::<ReleasedMark>(&saved).is_ok());
+
+    let slope = ModelEdge { body: "Part".into(), origin_feature: 1, name: "slope".into(), path: vec![7] };
+    Arc::make_mut(&mut d.centre_marks[0]).along = Some(slope.clone());
+    d.validate().unwrap();
+    let text = d.to_json().unwrap();
+    let reopened = Drawing::from_json(&text).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.centre_mark(id).unwrap().along.as_ref(), Some(&slope));
+    let file: Value = serde_json::from_str(&text).unwrap();
+    let record = &file["centre_marks"][0];
+    assert_eq!(record["along"], json!({"body": "Part", "origin_feature": 1, "name": "slope", "path": [7]}), "{record}");
+    assert!(serde_json::from_value::<ReleasedMark>(record.clone()).is_err(), "v0.64.0 can't read it, so it sets it aside");
+
+    let mut unnamed = d.clone();
+    Arc::make_mut(&mut unnamed.centre_marks[0]).along = Some(ModelEdge { name: String::new(), ..slope.clone() });
+    assert!(unnamed.validate().is_err(), "an edge with no name");
+
+    let mut renamed = d.clone();
+    renamed.rename_body("Part", "Plate");
+    let mark = renamed.centre_mark(id).unwrap();
+    assert_eq!((mark.edge.body.as_str(), mark.along.as_ref().map(|edge| edge.body.as_str())), ("Plate", Some("Plate")));
+
+    Arc::make_mut(&mut d.centre_marks[0]).along = None;
+    assert_eq!(d.to_json().unwrap(), before, "back on the sheet's axes: saved as before");
 }
 
 /// The centre style's break at dimensions (#32487): 1 mm by default, today's break each side of a

@@ -2704,6 +2704,58 @@ fn center_mark_and_center_line_tools_start_from_the_drawings_centre_style() {
     h.frames(4);
     assert_eq!(crate::drawing_workspace::centre_line::overshoot(&h.app).as_deref(), Some("4 mm"));
 }
+
+/// Align to Edge (#32487) on the plate's sheet with the hole through its middle and its top right
+/// edge chamfered 10 along the top and 5 down the side: the front view (1:2) draws the chamfer's
+/// edge from (160, 185) to (165, 182.5) on paper. With the hole's mark selected, the sheet's menu
+/// offers Align to Edge, and no Align to Sheet while the mark lies on the sheet's axes. Align to
+/// Edge opens the Center Mark tool to pick the edge: a click on the round hole changes nothing and
+/// says what to pick; a click on the chamfer's edge aligns the mark to it in one undo step and puts
+/// the tool away. The menu then offers Align to Sheet, which puts the mark back in one step.
+#[test]
+fn align_marks_to_a_clicked_edge() {
+    let (mut h, front) = plate_sheet();
+    crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+    let cut = json!({"radius": 6, "height": 100, "base": [50, -10, 10], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    h.app.run("solid.cylinder", cut).unwrap();
+    h.app.run("solid.chamfer", json!({"edges": [[100, 40, 20]], "distance": 10, "distance2": 5, "body": "Plate"})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    let added = h.app.run("drawing.center_mark.add", json!({"view": front, "edge": [56, 0, 10], "overshoot_mm": 2.0})).unwrap();
+    let mark = solidcraft_engine::doc::ids::decode(added["mark"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    let along = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().centre_mark(mark).unwrap().along.clone();
+    let labels = |h: &Harness| -> Vec<String> {
+        let menu = crate::context_menu::describe(&h.app);
+        menu["items"].as_array().into_iter().flatten().filter_map(|item| item["label"].as_str().map(str::to_owned)).collect()
+    };
+
+    select_drawing_objects(&mut h, &[mark]);
+    right_click_paper(&mut h);
+    let rows = labels(&h);
+    assert!(rows.iter().any(|row| row == "Align to Edge") && !rows.iter().any(|row| row == "Align to Sheet"), "{rows:?}");
+    crate::context_menu::pick(&mut h.app, "Align to Edge").unwrap();
+    h.frames(4);
+    assert!(crate::drawing_workspace::placing_centre_mark(&h.app), "the Center Mark tool picks the edge");
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), "Center Mark");
+
+    let undo = h.app.session.undo.len();
+    click_paper(&mut h, 143.0, 180.0);
+    assert_eq!((along(&h), status(&h)), (None, Some(tr!("ui.drawing_centre_mark_tool.align_pick"))), "a round edge");
+    assert_eq!(h.app.session.undo.len(), undo);
+    click_paper(&mut h, 162.5, 183.75);
+    let edge = along(&h).unwrap_or_else(|| panic!("not aligned: {:?}", status(&h)));
+    assert!(edge.body == "Plate" && !edge.name.is_empty(), "{edge:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert!(!crate::drawing_workspace::placing_centre_mark(&h.app), "and the tool is put away");
+
+    select_drawing_objects(&mut h, &[mark]);
+    right_click_paper(&mut h);
+    crate::context_menu::pick(&mut h.app, "Align to Sheet").unwrap();
+    h.frames(2);
+    assert_eq!(along(&h), None, "back on the sheet's axes");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "in one undo step");
+}
+
 /// #25975's curve where two fillets meet is round as the front view draws it, but no circle in the
 /// model, so it has no centre to mark. Center Mark passes over it as it does a straight edge: the
 /// click says what to pick and marks nothing.

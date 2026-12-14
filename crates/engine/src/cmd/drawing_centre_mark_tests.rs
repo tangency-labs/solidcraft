@@ -970,6 +970,124 @@ fn center_style_set_changes_only_what_it_names_in_one_undo_step() {
     }
 }
 
+/// A box 80 x 40 x 30 with two Ø8 holes through it along Y, at x = 20 and 50 and z = 15, and its top
+/// right edge chamfered 10 along the top and 5 down the side ("Slope"), so the chamfer's front edge
+/// runs from (70, 30) to (80, 25) in x and z, falling a half for each one across. A 1:1 front view
+/// sees x and z as they are. The session, the view and a mark on each hole's front rim.
+fn chamfered_box() -> (Session, u64, [Value; 2]) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    for (x, name) in [(20, "Left hole"), (50, "Right hole")] {
+        let hole = json!({"radius": 4, "height": 42, "base": [x, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": name});
+        run(&mut s, "solid.cylinder", hole);
+    }
+    run(&mut s, "solid.chamfer", json!({"edges": [[80, 20, 30]], "distance": 10, "distance2": 5, "body": "Box", "name": "Slope"}));
+    run(&mut s, "drawing.create", json!({}));
+    let view =
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]}))["view"].clone();
+    let marks = [20, 50].map(|x| run(&mut s, ADD, json!({"view": view, "edge": [x + 4, 0, 15], "overshoot_mm": 2.0}))["mark"].clone());
+    (s, ids::decode(view.as_str().unwrap()).unwrap(), marks)
+}
+
+/// Centre marks turned to lie along a straight edge (#32487). Before, each mark's first stroke (from
+/// its -x arm's end to its +x arm's end) runs along the sheet's x. Aligned to the chamfer's edge in
+/// one undo step, it falls a half for each one across, the edge's slope as the view draws it,
+/// running rightwards, as long as before (2 x (4 + 2)). The same alignment again changes nothing.
+/// When the chamfer turns (5 down becomes 2) the marks turn with it. With the chamfer gone the marks
+/// are back on the sheet's axes, and their inspect reply says why; undo brings the turn back. Put
+/// back on the axes in one step, the marks save the bytes they saved before. A list empty or with
+/// a mark twice, an unknown mark, a round edge, an edge seen end on, marks on two views and an
+/// unknown key are each refused with nothing changed.
+#[test]
+fn aligned_marks_turn_with_their_edge_in_one_undo_step() {
+    use solidcraft_geom::paper::Item;
+    use solidcraft_kernel::api::record::Seg2;
+    let (mut s, view, marks) = chamfered_box();
+    // The marks as the drawing saves them: the model changes below may move what else it saves.
+    let saved = |s: &Session| serde_json::from_str::<Value>(&s.drawing("test").unwrap().to_json().unwrap()).unwrap()["centre_marks"].to_string();
+    let before = saved(&s);
+    let slope = json!([75, 0, 27.5]);
+    // Each mark's first stroke on paper, as (dx, dy, length), once its view is drawn.
+    let first_strokes = |s: &mut Session| -> Vec<[f64; 3]> {
+        let sheet = s.drawing("test").unwrap().sheets[0].id;
+        crate::drawing_scene::extract(s, sheet).unwrap();
+        let drawing = s.drawing("test").unwrap().clone();
+        crate::drawing_scene::settle(s, &drawing);
+        let scene = crate::drawing_scene::extract(s, sheet).unwrap();
+        marks
+            .iter()
+            .map(|mark| {
+                let id = ids::decode(mark.as_str().unwrap()).unwrap();
+                let group =
+                    scene.scene.groups.iter().find(|g| g.object == id).unwrap_or_else(|| panic!("not drawn: {:?}", scene.annotation_failures));
+                let Some(Item::Stroke { path, .. }) = group.items.first() else { panic!("{:?}", group.items) };
+                let [Seg2::Line { a, b }] = path.as_slice() else { panic!("{path:?}") };
+                [b.x - a.x, b.y - a.y, a.dist(*b)]
+            })
+            .collect()
+    };
+    let falls = |strokes: &[[f64; 3]], slope: f64| {
+        strokes.iter().all(|[dx, dy, length]| *dx > 0.0 && ((dy / dx).abs() - slope).abs() < 1e-9 && (length - 12.0).abs() < 1e-9)
+    };
+    assert!(falls(&first_strokes(&mut s), 0.0), "on the sheet's axes: {:?}", first_strokes(&mut s));
+
+    let steps = s.undo.len();
+    let aligned = run(&mut s, ALIGN, json!({"marks": marks, "edge": slope}));
+    assert_eq!((aligned["changed"].clone(), s.undo.len()), (json!(marks), steps + 1), "both, in one undo step: {aligned}");
+    let record = run(&mut s, INSPECT, json!({"mark": marks[0]}))["record"].clone();
+    assert_eq!(record["along"]["body"], "Box", "{record}");
+    let strokes = first_strokes(&mut s);
+    assert!(falls(&strokes, 0.5), "along the chamfer's edge: {strokes:?}");
+    assert_eq!(run(&mut s, ALIGN, json!({"marks": marks, "edge": slope}))["changed"], json!([]), "the same again");
+    assert_eq!(s.undo.len(), steps + 1, "and no step for it");
+
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    let list = run(&mut s, "parameters.list", json!({"filter": "feature"}));
+    let down = list["parameters"].as_array().unwrap().iter().find(|p| p["value"].as_f64() == Some(5.0)).unwrap()["name"].clone();
+    run(&mut s, "parameters.change", json!({"name": down, "expression": "2 mm"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let strokes = first_strokes(&mut s);
+    assert!(falls(&strokes, 0.2), "the marks turn with the chamfer: {strokes:?}");
+
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature": "Slope"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let lost = run(&mut s, INSPECT, json!({"mark": marks[0]}));
+    assert_eq!(lost["status"], "ok", "its circle is still there: {lost}");
+    let warned = lost["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|w| w.contains("drawn on the sheet's axes"));
+    assert!(warned, "{lost}");
+    let strokes = first_strokes(&mut s);
+    assert!(falls(&strokes, 0.0), "back on the sheet's axes: {strokes:?}");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let strokes = first_strokes(&mut s);
+    assert!(falls(&strokes, 0.5), "undo brings the turn back: {strokes:?}");
+
+    let steps = s.undo.len();
+    let back = run(&mut s, ALIGN, json!({"marks": marks, "edge": null}));
+    assert_eq!((back["changed"].clone(), s.undo.len()), (json!(marks), steps + 1), "{back}");
+    assert_eq!(saved(&s), before, "back on the sheet's axes: the marks save as before");
+
+    let other =
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 60]}))["view"].clone();
+    let elsewhere = run(&mut s, ADD, json!({"view": other, "edge": [24, 0, 15], "overshoot_mm": 2.0}))["mark"].clone();
+    let one = |edge: Value| json!({"marks": [marks[0]], "edge": edge});
+    for (params, why) in [
+        (json!({"marks": [], "edge": slope}), "1 to 10000 centre marks"),
+        (json!({"marks": [marks[0], marks[0]], "edge": slope}), "twice"),
+        (json!({"marks": [ids::encode(view)], "edge": slope}), "no centre mark"),
+        (json!({"marks": [marks[0], elsewhere], "edge": slope}), "more than one view"),
+        (one(json!([24, 0, 15])), "isn't straight"),
+        (one(json!([0, 20, 0])), "is seen end on"),
+        (json!({"marks": [marks[0]], "edge": slope, "turn": 30}), "turn"),
+    ] {
+        refused_without_change(&mut s, ALIGN, params, why);
+    }
+}
+
 /// `drawing.center_style.set` takes the break at dimensions too (#32487): 1 mm unless set, set in
 /// one undo step and named in the reply. A negative break is refused with nothing changed.
 #[test]

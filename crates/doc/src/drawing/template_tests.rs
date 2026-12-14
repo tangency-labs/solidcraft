@@ -268,7 +268,7 @@ fn a_template_drops_centre_annotations_with_their_views() {
     let mut ids = IdSource::seeded(9419);
     let edge = ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: Vec::new() };
     let mark = d.allocate_id(&mut ids).unwrap();
-    d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge, overshoot_mm: 2.0, end_overshoot_mm: None })]);
+    d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge, overshoot_mm: 2.0, end_overshoot_mm: None, along: None })]);
     let point = |name: &str| {
         ModelPoint::Body(BodyPoint {
             body: "Part".into(),

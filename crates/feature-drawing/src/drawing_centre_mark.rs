@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use cad_geom::circle_points::{gapped_cross, radial_through};
+use cad_geom::circle_points::{cross_turn, gapped_cross, radial_through, turned_about};
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_math::prelude::*;
@@ -61,6 +61,32 @@ pub fn styled_strokes(centre_mm: Vec2, radius_mm: f64, overshoot_mm: [f64; 4], g
         Some((arms, small)) => arms.into_iter().chain(small.into_iter().filter(|_| mark_mm > 0.0)).map(line).collect(),
         None => plain.to_vec(),
     })
+}
+
+/// [`styled_strokes`] turned about the centre to lie along a straight edge whose ends on paper are
+/// `along`: the +x arm along the edge's way nearest the sheet's +x, the others a quarter turn apart,
+/// in the same order ([`cross_turn`]). The caller has found the edge straight and not end on in
+/// its view; one with no length on paper leaves the mark on the sheet's axes.
+pub fn turned_strokes(
+    centre_mm: Vec2,
+    radius_mm: f64,
+    overshoot_mm: [f64; 4],
+    gap_mm: f64,
+    mark_mm: f64,
+    along: [Vec2; 2],
+) -> Result<Vec<Seg2>, Invalid> {
+    let strokes = styled_strokes(centre_mm, radius_mm, overshoot_mm, gap_mm, mark_mm)?;
+    let Some(x) = cross_turn(along, 0.0) else { return Ok(strokes) };
+    // Turned, an arm can reach past the scene's limit along an axis where it fitted before.
+    let turn = |p| Some(turned_about(centre_mm, x, p)).filter(|p: &Vec2| p.is_finite() && p.x.abs().max(p.y.abs()) <= MAX_COORDINATE_MM);
+    let unfit = || Invalid("the mark must fit within the paper scene's coordinate limit");
+    strokes
+        .into_iter()
+        .map(|stroke| match stroke {
+            Seg2::Line { a, b } => Ok(Seg2::Line { a: turn(a).ok_or_else(unfit)?, b: turn(b).ok_or_else(unfit)? }),
+            other => Ok(other),
+        })
+        .collect()
 }
 
 /// A centre line between two already projected paper points, extended by `overshoot_mm` at each

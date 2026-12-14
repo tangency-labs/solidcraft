@@ -57,8 +57,30 @@ pub struct EditParams {
     pub end: Option<MarkArm>,
 }
 
-/// One arm of a centre mark, by its name in [`ARMS`] (`+x`, `+y`, `-x`, `-y`, along the sheet's axes):
-/// its index there.
+/// Centre marks of one view turned to lie along a straight edge, or put back on the sheet's axes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct AlignParams {
+    /// The marks, each once, all on one view.
+    pub marks: Vec<MarkId>,
+    /// The straight edge they lie along, drawn in their view; left out or null puts them back on
+    /// the sheet's axes.
+    #[serde(default)]
+    pub edge: Option<EdgeParam>,
+}
+
+/// The marks an alignment named, and those whose alignment it changed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AlignResult {
+    pub marks: Vec<String>,
+    pub changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// One arm of a centre mark, by its name in [`ARMS`] (`+x`, `+y`, `-x`, `-y`, along the mark's own
+/// axes: the sheet's, or its edge's for a mark that lies along one): its index there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarkArm(pub usize);
 
@@ -77,7 +99,7 @@ impl JsonSchema for MarkArm {
         "DrawingCentreMarkArm".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "A centre mark's arm, out from its centre along the sheet's axes", "type": "string", "enum": ARMS})
+        json_schema!({"description": "A centre mark's arm, out from its centre along its own axes (the sheet's, or its edge's)", "type": "string", "enum": ARMS})
     }
 }
 

@@ -243,3 +243,29 @@ fn a_styled_cross_has_its_gap_and_mark_size() {
     }
     assert!(styled_strokes(centre, -1.0, [2.0; 4], 1.0, 2.0).is_err(), "the plain cross's own refusals still hold");
 }
+
+/// A cross turned to lie along an edge (#32487) keeps its strokes in their order, each turned about
+/// the centre: along an edge that falls a half for each one across, the plain cross about (30, 40)
+/// with arms 5 long runs from 5 back along the edge to 5 on, then square to it; the gapped cross's
+/// +x arm runs out along the edge. An edge with no length on paper leaves the cross as it was, and
+/// an arm the turn takes past the scene's limit is refused.
+#[test]
+fn a_turned_cross_lies_along_its_edge_in_the_same_order() {
+    let centre = Vec2::new(30.0, 40.0);
+    let u = Vec2::new(2.0, -1.0) * (1.0 / 5f64.sqrt());
+    let square = Vec2::new(-u.y, u.x);
+    let along = [Vec2::new(0.0, 0.0), Vec2::new(-4.0, 2.0)];
+    let near = |s: &Seg2, a: Vec2, b: Vec2| s.start().dist(a) < EPS && s.end().dist(b) < EPS;
+    let plain = turned_strokes(centre, 3.0, [2.0; 4], 0.0, 3.0, along).unwrap();
+    assert_eq!(plain.len(), 2, "{plain:?}");
+    assert!(near(&plain[0], centre - u * 5.0, centre + u * 5.0), "{plain:?}");
+    assert!(near(&plain[1], centre - square * 5.0, centre + square * 5.0), "{plain:?}");
+    let gapped = turned_strokes(centre, 5.0, [2.0; 4], 1.0, 2.0, along).unwrap();
+    assert_eq!(gapped.len(), 6, "{gapped:?}");
+    assert!(near(&gapped[0], centre + u * 2.0, centre + u * 7.0), "{gapped:?}");
+    let flat = [Vec2::new(3.0, 4.0); 2];
+    assert_eq!(turned_strokes(centre, 3.0, [2.0; 4], 0.0, 3.0, flat), styled_strokes(centre, 3.0, [2.0; 4], 0.0, 3.0));
+    let (edge, uneven) = (Vec2::new(MAX_COORDINATE_MM - 4.0, 0.0), [0.5, 50.0, 0.5, 50.0]);
+    assert!(styled_strokes(edge, 1.0, uneven, 0.0, 3.0).is_ok(), "on the axes its short arms point at the limit");
+    assert!(turned_strokes(edge, 1.0, uneven, 0.0, 3.0, [Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.9)]).is_err(), "turned it doesn't");
+}
