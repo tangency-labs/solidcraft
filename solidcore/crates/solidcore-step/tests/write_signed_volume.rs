@@ -1849,7 +1849,7 @@ fn cylinder_cross_hole_reads_back_with_kernel_trims() {
         &Header::default(),
     )
     .unwrap();
-    let read = solidcore_step::topology::read_solids(&p21::parse(&text).unwrap());
+    let read = solidcore_step::topology::read_solids_with(&p21::parse(&text).unwrap(), &solidcore_ops::pcurve::KernelTrims);
     assert!(read.failures.is_empty(), "{:?}", read.failures);
     assert_eq!(read.solids.len(), 1);
     let (body, _) = Body::from_record(&read.solids[0].brep, false).unwrap();
