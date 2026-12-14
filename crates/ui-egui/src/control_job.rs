@@ -872,6 +872,17 @@ impl SolveApp {
         Ok(())
     }
 
+    /// Wait for the worker of the agent's design change computing ahead (on its channel, not a
+    /// sleep), and leave its result for the frame that polls it.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn wait_control_job_for_test(&mut self) {
+        let job = self.control_job.as_mut().expect("a design change computes ahead");
+        let result = job.done.recv().expect("the worker answers");
+        let (tx, done) = std::sync::mpsc::channel();
+        let _ = tx.send(result);
+        job.done = done;
+    }
+
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn advance_form_validation_for_test(&mut self, stamp: Option<&FormStamp>, input: Option<&Arc<FormInput>>, error: Option<&str>) {
         self.poll_form_validation_prepared(stamp, input, error);
