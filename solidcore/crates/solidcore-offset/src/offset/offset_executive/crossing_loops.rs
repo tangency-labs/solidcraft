@@ -580,7 +580,14 @@ fn cut_at_crossings_refusing_touch(
 /// each other meet the face in one point within the body's tolerance (`cut_passing_walls`),
 /// so the contact is the curves' intersection near it (Newton's method,
 /// [`local_curve_intersect`]), kept where it is closer than the contact found and neither
-/// edge's point moves farther than `tol_3d`; otherwise the contact found.
+/// edge's point moves farther than `tol_3d`; otherwise the contact found. The polish only
+/// improves a contact that the operation can use as found, so it never fails it: an
+/// evaluation or solver error keeps the contact found ([`polished_or_found`]).
+///
+/// # Errors
+///
+/// A cancellation or spent work budget ([`SolidError::is_cancelled`]); an edge with no
+/// curve, which the contact's check after it reads as well.
 fn polished_contact(
     kernel: &Kernel,
     b: &Brep,
@@ -589,7 +596,19 @@ fn polished_contact(
     t: [f64; 2],
     tol_3d: f64,
 ) -> Result<(f64, f64)> {
-    let (curve_a, curve_b) = (edge_curve(b, edges[0])?, edge_curve(b, edges[1])?);
+    let curves = [edge_curve(b, edges[0])?, edge_curve(b, edges[1])?];
+    polished_or_found(nearer_contact(kernel, curves, spans, t, tol_3d), t)
+}
+
+/// (not upstream, solidcraft#32075) The intersection of `curves` near `t` that
+/// [`polished_contact`] keeps, or `None`.
+fn nearer_contact(
+    kernel: &Kernel,
+    [curve_a, curve_b]: [&Curve; 2],
+    spans: [Extent1d; 2],
+    t: [f64; 2],
+    tol_3d: f64,
+) -> Result<Option<(f64, f64)>> {
     let (p, q) = (
         curve_a.evaluate_point(kernel, t[0])?,
         curve_b.evaluate_point(kernel, t[1])?,
@@ -603,10 +622,21 @@ fn polished_contact(
             && curve_a.evaluate_point(kernel, x.my_param)?.distance(p) <= tol_3d
             && curve_b.evaluate_point(kernel, x.other_param)?.distance(q) <= tol_3d
         {
-            return Ok((x.my_param, x.other_param));
+            return Ok(Some((x.my_param, x.other_param)));
         }
     }
-    Ok((t[0], t[1]))
+    Ok(None)
+}
+
+/// (not upstream, solidcraft#32075) The contact a polish gives (`polished`), or the contact
+/// found (`found`) where it gives none or fails: a cancellation or spent work budget passes
+/// through, any other error keeps the contact found.
+fn polished_or_found(polished: Result<Option<(f64, f64)>>, found: [f64; 2]) -> Result<(f64, f64)> {
+    match polished {
+        Ok(Some(t)) => Ok(t),
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(None) | Err(_) => Ok((found[0], found[1])),
+    }
 }
 
 /// (not upstream, solidcraft#16983) The points of the vertices edge uses `a` and `b`
@@ -3724,6 +3754,40 @@ mod tests {
         assert!(!failed.is_defect());
         assert_eq!(strip_result::<u8>(Err(failed)).ok(), Some(None));
         assert_eq!(strip_result(Ok(7_u8)).ok(), Some(Some(7)));
+    }
+
+    /// #32075 (review): the polish of a loop contact never fails the contact it polishes. A
+    /// cancellation and a spent work budget pass through; an evaluation or solver failure, a
+    /// defect among them, keeps the contact found, as does a polish that finds nothing
+    /// nearer; a polish that finds one gives it.
+    #[test]
+    fn a_failed_polish_keeps_the_contact_found_and_a_cancellation_passes() {
+        let found = [0.25, 0.75];
+        let cancelled = SolidError::cancelled(OP);
+        assert_eq!(
+            polished_or_found(Err(cancelled.clone()), found),
+            Err(cancelled)
+        );
+        let spent = SolidError::OutOfFuel {
+            operation: OP,
+            spent: 2,
+            limit: 1,
+        };
+        assert_eq!(polished_or_found(Err(spent.clone()), found), Err(spent));
+        let failures = [
+            SolidError::invalid_input(OP, "no step found"),
+            at(&[0_u8], 1).unwrap_err(),
+            present(None::<u8>, EVAL_1ST).unwrap_err(),
+        ];
+        for failure in failures {
+            assert!(!failure.is_cancelled(), "{failure:?}");
+            assert_eq!(polished_or_found(Err(failure), found), Ok((0.25, 0.75)));
+        }
+        assert_eq!(polished_or_found(Ok(None), found), Ok((0.25, 0.75)));
+        assert_eq!(
+            polished_or_found(Ok(Some((0.25 + 1e-6, 0.75 - 1e-6))), found),
+            Ok((0.25 + 1e-6, 0.75 - 1e-6))
+        );
     }
 
     /// #22806, #27064: in a local operation, `resolve_crossing_loops` passes over a kept
