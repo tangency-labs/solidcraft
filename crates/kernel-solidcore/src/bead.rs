@@ -6,8 +6,8 @@
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
 pub use solidcore_ops::bead::{
-    AngleRange, BeadFace, BeadStop, BeadStretch, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, PlacedStop, Run,
-    Size, StopCause, legs_and_throat, stretches,
+    AngleRange, BeadFace, BeadStop, BeadStretch, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, PlacedStop, Run, Size,
+    StopCause, legs_and_throat, stretches,
 };
 use solidcore_record::Vec3;
 
