@@ -775,6 +775,26 @@ resolve (`LoopCrossing::Unmerged`, `offset_executive/crossing_loops.rs`). Only t
 point (`local_operation_simple`) takes this path; a partial wall, a plane, or a draft that moves a
 wall outward still goes through the local operation.
 
+**A face the drafted faces close off** (#32349). A shelled box's outer sides drafted to lean in as
+far as its inner walls at the top: the top of the walls, trimmed by the drafted planes, shrinks
+until its outer loop meets its inner loop (the local operation refuses the walls as touching,
+`OffsetFailure::WallsTouch`) and, past the inner walls, crosses to the inside of it (the face comes
+out inside out, the check's loop nesting test). The right body has no top there: the walls end
+where the drafted sides cut them, below it, a change of topology the local operation, which only
+extends and trims the faces around the drafted ones, does not make. The part as modelled, drafted
+before the cavity was cut, is built instead: the pocket filled (its faces taken off and the face
+it opens on run on across its mouth), the faces drafted, and the pocket cut again by the prism of
+its floor's loop along the face's normal, from the floor up past the face's plane
+(`offset_faces/pockets.rs`). With O the filled body, P the pocket and W what the draft takes away
+or adds (bounded by the drafted faces and their neighbours, which B and O share but for the face
+P opens on, whose plane is the same), (O − W) − P = B − W, and (O ∪ W) − P = B ∪ W since W lies
+outside O. Only a plain pocket (walls that are planes or cylinders along the face's normal to the
+tolerance over the depth, one flat floor parallel to the face, the pocket touching no other face,
+not even at a vertex, and no face of the body over its mouth within the prism's reach), and only
+after the draft as it stands refuses; the cut must take material and no more than the pocket
+holds. That failing too, the first refusal stands. A wall left within twice the tolerance of the
+drafted side at the top is still refused: the cut's merge fails there.
+
 **A draft into another shell.** A cone or cylinder drafted about the pull sweeps, at each height h
 above its hinge circle, the points whose ψ = atan t − atan((ρ − r0) / h) lies between 0 and the
 lean (`largest_clear_angle`, `offset/draft.rs`). A cavity's wall (or another lump) bounded by cones,
