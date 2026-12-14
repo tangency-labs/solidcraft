@@ -1,0 +1,16 @@
+{
+  "en": {
+    "ui.weld.wrap_all_corners": "Wrap all corners",
+    "ui.weld.corner.to_mitred": "Click to mitre this corner",
+    "ui.weld.corner.to_rounded": "Click to round this corner",
+    "ui.weld.corner.to_wrapped": "Click to wrap this corner round",
+    "ui.weld.corner.only_wrapped": "Only wrapped here: a mitre needs both beads the same size, on walls square to the floor, along straight joints between flat faces"
+  },
+  "de": {
+    "ui.weld.wrap_all_corners": "Alle Ecken umrunden",
+    "ui.weld.corner.to_mitred": "Klicken, um diese Ecke auf Gehrung zu schweißen",
+    "ui.weld.corner.to_rounded": "Klicken, um diese Ecke zu runden",
+    "ui.weld.corner.to_wrapped": "Klicken, um diese Ecke zu umrunden",
+    "ui.weld.corner.only_wrapped": "Hier nur umrundet: Eine Gehrung braucht zwei gleich große Nähte an Wänden rechtwinklig zum Boden, entlang gerader Stöße zwischen ebenen Flächen"
+  }
+}

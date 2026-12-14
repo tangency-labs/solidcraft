@@ -596,6 +596,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
         || app.dialog.as_ref().and_then(|d| d.path_plane_grip).is_some_and(|grip| grip.contains(p))
         || weld_section_at(app, proj, p)
+        || weld_corner_at(app, proj, p)
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
 }
 
@@ -805,6 +806,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     weld_extent_arrows(app, ui, painter, proj, &mut d);
     weld_sections_view(app, ui, painter, proj, &mut d);
+    weld_corners_view(ui, painter, proj, &mut d);
     if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
     {
@@ -2616,6 +2618,78 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         let line = ArrowLine { base, bs: ls, n, l: length, signed: false, clear_px: 0.0, look: ArrowLook::Plain, max: None, head_on_value: false, give_way: None, base_dot: false };
         let id = egui::Id::unique("sc_weld_extent_length");
         drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, &mut p.extent_length, second_inks());
+    }
+}
+
+/// How near (px) the pointer takes a corner of the Weld panel's preview (pg2 W2).
+const CORNER_REACH: f32 = 9.0;
+
+/// The box round a corner of the Weld panel's preview on screen that takes the pointer.
+fn corner_box(at: Pos2) -> egui::Rect {
+    egui::Rect::from_center_size(at, vec2(2.0 * CORNER_REACH, 2.0 * CORNER_REACH))
+}
+
+/// The corners of the Weld panel's preview on screen: each one's place in the list and point.
+fn weld_corner_points(p: &crate::weld_panel::WeldPanelState, proj: &Proj) -> Vec<(usize, Pos2)> {
+    p.preview_corners.iter().enumerate().filter_map(|(k, c)| Some((k, proj.to_screen(Vec3::new(c.0[0], c.0[1], c.0[2]))?))).collect()
+}
+
+/// Is `p` on the handle of a corner of the open Weld panel's preview that a click turns?
+fn weld_corner_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return false };
+    let corners = &state.panel.preview_corners;
+    weld_corner_points(&state.panel, proj).iter().any(|&(k, at)| corners.get(k).is_some_and(|c| c.2) && corner_box(at).contains(p))
+}
+
+/// The ghost corners of the Weld panel's preview (pg2 W2, decided 13 Dec): at each outside corner
+/// that turns either way, the shape a click gives drawn see-through white with its edges dashed,
+/// and a round handle; a click turns the corner so, saved with the weld. A corner that turns one
+/// way only has no handle: the pointer over it says why.
+fn weld_corners_view(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    if state.panel.preview_corners.is_empty() {
+        return;
+    }
+    let t = Tokens::get();
+    for line in crate::dialogs_weld::ghost_edges(state) {
+        let points: Vec<Pos2> = line.iter().filter_map(|q| proj.to_screen(Vec3::new(q[0], q[1], q[2]))).collect();
+        // a line partly behind the camera is left out, not drawn short
+        if points.len() == line.len() {
+            painter.extend(egui::Shape::dashed_line(&points, Stroke::new(1.5, t.text), 4.0, 3.0));
+        }
+    }
+    let p = &mut state.panel;
+    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.ctx().dragged_id().is_none());
+    let mut told = None;
+    for (k, at) in weld_corner_points(p, proj) {
+        let Some(&(point, now, swaps)) = p.preview_corners.get(k) else { continue };
+        let over = hover.is_some_and(|h| corner_box(at).contains(h));
+        if !swaps {
+            if over {
+                told = Some((at, tr!("ui.weld.corner.only_wrapped").to_string()));
+            }
+            continue;
+        }
+        let r = crate::motion::handle(ui, corner_box(at), egui::Id::unique("sc_weld_corner").with(k), egui::Sense::click());
+        if r.clicked() {
+            p.turn_corner(point, now);
+        }
+        painter.circle(at, 6.0, t.panel, Stroke::new(1.5, if over { t.accent } else { t.text }));
+        if over {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let next = match p.corner_next(now) {
+                "mitred" => tr!("ui.weld.corner.to_mitred"),
+                "rounded" => tr!("ui.weld.corner.to_rounded"),
+                _ => tr!("ui.weld.corner.to_wrapped"),
+            };
+            told = Some((at, next.to_string()));
+        }
+    }
+    if let Some((at, text)) = told {
+        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_small), t.text);
+        let rect = egui::Rect::from_min_size(at + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
+        painter.rect_filled(rect, 4.0, t.panel);
+        painter.galley(rect.min + vec2(4.0, 4.0), galley, t.text);
     }
 }
 

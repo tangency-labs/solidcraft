@@ -101,7 +101,7 @@ fn a_cap_wraps_round_a_corner_with_a_notice() {
     };
     let e = edge_weld(&weld).unwrap();
     check(&e.body, "corner");
-    assert!(matches!(e.notices[..], [EdgeNotice::Path(SeamNotice::Corner { joint: 1, .. })]), "{:?}", e.notices);
+    assert!(matches!(e.notices[..], [EdgeNotice::Path(SeamNotice::Corner { joint: 1, .. }), EdgeNotice::Corner { .. }]), "{:?}", e.notices);
     // two straight caps share at most their overlap at the corner, a w x w x h box; the wrap adds
     // at most a quarter of the segment turned at w / 2
     let two = 2.0 * segment(6.0, 1.5) * 30.0;
@@ -185,6 +185,38 @@ fn a_sharp_corner_runs_the_cap_on_to_its_mitre() {
             }
         }
     }
+}
+
+/// pg2 W2: a corner clicked on its own turns as asked, the others as the whole weld; each corner
+/// is told by its point, for the Weld panel to draw.
+#[test]
+fn each_corner_turns_as_its_own_point_asks() {
+    // up +y, right along +x, down -y: two right turns, at (0, 30) and (30, 30); the first sharp,
+    // the second wrapped as the weld, so the cap is one sharp corner's run-on more than all wrapped
+    let face = EdgeFace::Convex { height: 1.5 };
+    let weld = EdgeWeld {
+        start: [0.0, 0.0, 0.0],
+        path: vec![SeamPiece::Line { to: [0.0, 30.0, 0.0] }, SeamPiece::Line { to: [30.0, 30.0, 0.0] }, SeamPiece::Line { to: [30.0, 0.0, 0.0] }],
+        normal: [0.0, 0.0, 1.0],
+        across: vec![[-3.0, 3.0]],
+        face,
+    };
+    let wrap = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], EdgeCorner::Wrap).unwrap();
+    let one = EdgeCorners { all: EdgeCorner::Wrap, at: vec![([0.0, 30.0, 0.0], EdgeCorner::Material)] };
+    let mixed = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], one).unwrap();
+    check(&mixed.body, "one corner sharp");
+    let more = (2.0 * FRAC_PI_4.tan() - FRAC_PI_2) * outer_moment(face);
+    close(volume(&mixed.body) - volume(&wrap.body), more, 1e-6, "one sharp corner against all wrapped");
+    let told: Vec<[f64; 3]> = mixed
+        .notices
+        .iter()
+        .filter_map(|n| match n {
+            EdgeNotice::Corner { at } => Some(*at),
+            _ => None,
+        })
+        .collect();
+    let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-9);
+    assert!(told.len() == 2 && near(told[0], [0.0, 30.0, 0.0]) && near(told[1], [30.0, 30.0, 0.0]), "{told:?}");
 }
 
 #[test]

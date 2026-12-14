@@ -328,3 +328,53 @@ fn weld_timing_on_the_playground_models() {
         println!("{row}");
     }
 }
+
+/// pg2 W2, local only (the playground file): the box section on its plate in
+/// all-weld-types-with-pipes.sc, its outside foot edge clicked once, All around, a3, face
+/// standard, square ends, as the Weld panel sends it: the preview is one bead, corners wrapped
+/// (the doc test's 1880 mm³). Run with
+/// `cargo test -p solidcraft-engine --test weld_timing -- --ignored box_section`.
+#[test]
+#[ignore = "opens the playground file on this PC: run by hand"]
+fn box_section_all_around_from_one_foot_edge_on_the_playground_file() {
+    // (a test binary links engine-app's commands only where it names the crate)
+    solidcraft_engine_app::install();
+    let path = r"F:\Solidcraft Fork\claude-code-kit\weld-playground-models\sc\all-weld-types-with-pipes.sc";
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let world = s.world_state().unwrap();
+    let name = "Box section on plate: tube 60x40x5";
+    let tube = &world.body(name).expect("the box section").body;
+    let foot = tube
+        .edge_faces_and_points()
+        .iter()
+        .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.z - 10.0).abs() < 1e-6 && (q.y - 520.0).abs() < 1e-6))
+        .expect("the foot edge at y 520");
+    let mut volumes = Vec::new();
+    for corners in [None, Some("mitred")] {
+        let mut params = json!({
+            "weld_type": "fillet", "size": {"a": "3 mm"}, "face": "standard", "ends": "square", "all_around": true, "side": "arrow",
+            "picks": {"line": [{"edge": [410.0, 520.0, 10.0], "body": name, "index": foot}]}
+        });
+        // (as the panel sends it: no key for Wrapped)
+        if let Some(corners) = corners {
+            params["corners"] = json!(corners);
+        }
+        let beads = s.weld_preview(&params).unwrap();
+        let v: f64 = beads.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        println!("W2 PLAYGROUND {corners:?}: {} beads, volume {v:.1} (wrapped 1880.0, mitred 1901.8, open 1800.0)", beads.len());
+        // what the view draws: faces the mesher left out show as holes (open corners) although
+        // the solid is whole
+        for b in &beads {
+            use solidcraft_engine::geom::MeshGeom;
+            let unmeshed = b.unmeshed_faces();
+            let mesh = b.mesh(&solidcraft_doc::kernel::MeshTolerance::chord(0.05)).unwrap();
+            println!("W2 PLAYGROUND MESH {corners:?}: {} faces, {unmeshed} unmeshed (coarse), mesh volume {:.1}", b.face_count(), mesh.measure().volume);
+            assert_eq!(unmeshed, 0, "{corners:?}: faces the view leaves out");
+            assert!((mesh.measure().volume - v).abs() < 0.01 * v, "{corners:?}: the drawn bead has holes");
+        }
+        volumes.push((beads.len(), v));
+    }
+    assert!(volumes[0].0 == 1 && (volumes[0].1 - 1880.0).abs() < 4.0, "wrapped: {volumes:?}");
+    assert!(volumes[1].0 == 1 && (volumes[1].1 - 1901.8).abs() < 4.0, "mitred: {volumes:?}");
+}

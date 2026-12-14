@@ -184,6 +184,16 @@ pub struct Stake {
     pub notices: Vec<SeamNotice>,
 }
 
+/// A stake weld's width at the faying surface, where the skin meets the web: the size its symbol
+/// carries (ISO 2553:2019 5.13, Table 6 No. 5.3: d). The zone runs straight from the skin's outer
+/// face, `width` wide there as drawn, to `depth` into the web ([`stake_weld`]), so a tapered one
+/// is narrower at the faying surface than on top.
+#[must_use]
+pub fn faying_width(width: f64, skin: f64, depth: f64, shape: FusionShape) -> f64 {
+    let (top, bottom) = shape.zone_radii(width);
+    2.0 * (top + (bottom - top) * skin / (skin + depth))
+}
+
 /// The bodies of `weld` on `skin` and `web`, which are read, never changed.
 ///
 /// # Errors

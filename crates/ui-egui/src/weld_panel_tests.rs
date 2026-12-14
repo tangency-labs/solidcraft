@@ -36,7 +36,8 @@ fn weld_panel_fillet_board_section_heights_and_order() {
     let ctx = context();
     let mut state = WeldPanelState::specimen(WeldType::Fillet, false);
     let (_, m) = render(&ctx, &mut state, false, vec![]);
-    let board = ["type", "where", "size", "face", "advanced", "notices", "process"];
+    // Length (From/To) sits under the size on the types that build it
+    let board = ["type", "where", "size", "length", "face", "advanced", "notices", "process"];
     println!(
         "Weld fillet measured heights: {:?}; total {}",
         m.sections.iter().map(|(key, rect)| (*key, rect.height())).collect::<Vec<_>>(),
@@ -339,8 +340,8 @@ fn weld_panel_horizontal_host_keeps_width_and_vertical_section_order() {
                 card.sections.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
                 baseline.sections.iter().map(|(key, _)| *key).collect::<Vec<_>>()
             );
-            let outer: Vec<_> = card.sections.iter().filter(|(key, _)| *key != "advanced").collect();
-            for pair in outer.windows(2) {
+            // Advanced is its own section between the finish and the process, as in the vertical host
+            for pair in card.sections.windows(2) {
                 close(pair[0].1.bottom(), pair[1].1.top(), 0.5);
             }
         }
@@ -1107,7 +1108,7 @@ fn weld_side_is_three_icons_with_the_side_names_as_hover_text() {
 }
 
 #[test]
-fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
+fn weld_fillet_all_around_is_offered_and_keeps_its_side_with_no_ends() {
     use crate::dialogs::tool_body::{Picks, ToolBody};
     use crate::tool_form::Field;
 
@@ -1138,25 +1139,56 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
     state.spans = true;
     assert!(has(&shown(&mut state), "ends_hint"));
     state.spans = false;
-    // a ring round a stud is all around by itself: no other side, no ends
+    // a ring round a tube is all around by itself, with no ends; it keeps its side (12 Dec: other
+    // side = the tube's inside, both = inside and outside) (Test change: the side was hidden)
     state.closed_run = true;
     state.side = 1;
     let closed = shown(&mut state);
     assert!(
-        has(&closed, "all_around") && has(&closed, "all_around_hint") && !has(&closed, "side") && !has(&closed, "ends") && !has(&closed, "last_end"),
+        has(&closed, "all_around") && has(&closed, "all_around_hint") && has(&closed, "side") && !has(&closed, "ends") && !has(&closed, "last_end"),
         "{closed:?}"
     );
-    // the side set in the symbol editor is kept; the editor says the ring has no other side
     assert_eq!((state.side, state.both_sides), (1, false));
-    assert!(super::sections::symbol_form::not_built(&state).iter().any(|said| said.contains("no other side")));
-    // all around an open joint: a bead on each side, so no side to choose; its ends stay
+    assert!(!super::sections::symbol_form::not_built(&state).iter().any(|said| said.contains("other side")), "the inside is built");
+    // all around an open joint keeps its side too, and has no ends (Test change: the side was
+    // hidden and the ends shown)
     state.closed_run = false;
     state.all_around = true;
     let around = shown(&mut state);
-    assert!(!has(&around, "side") && has(&around, "ends") && has(&around, "all_around_hint"), "{around:?}");
+    assert!(has(&around, "side") && !has(&around, "ends") && !has(&around, "last_end") && has(&around, "all_around_hint"), "{around:?}");
     // another weld type has no such mark in the panel
     state.pick_type(WeldType::Butt);
     assert!(!has(&shown(&mut state), "all_around"));
+}
+
+/// pg2 task 8: a point of a sketch picked for spots offers all the sketch's points; a fillet, or
+/// no sketch point picked, does not.
+#[test]
+fn weld_spots_on_a_sketch_point_offer_all_its_points() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Field;
+
+    #[derive(Default)]
+    struct Host(Vec<String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            self.0.extend(fields.iter().map(|field| field.id.to_string()));
+        }
+    }
+
+    crate::i18n::install();
+    let offered = |weld_type: WeldType, sketch_points: bool| {
+        let mut state = WeldPanelState::default();
+        state.pick_type(weld_type);
+        state.sketch_points = sketch_points;
+        let mut host = Host::default();
+        let _event = show_body(&mut host, &mut state);
+        host.0.iter().any(|id| id == "all_sketch_points")
+    };
+    assert!(offered(WeldType::Spot, true));
+    assert!(!offered(WeldType::Spot, false));
+    assert!(!offered(WeldType::Fillet, true));
 }
 
 /// 6a: the Length section shows the path's length its preview told, with or without From/To, and

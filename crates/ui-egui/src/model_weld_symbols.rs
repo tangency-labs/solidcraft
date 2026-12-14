@@ -124,6 +124,13 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
             // The parts as they are placed now, every one as the bead build takes them: a groove
             // picked on one plate finds the plate beside it among them (its broken arrow line).
             let parts: Vec<(&str, &solidcraft_engine::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+            // a seam on a skin over a web is a stake weld: its own symbol, sized at the faying
+            // surface as the parts stand now
+            let symbol = if solidcraft_engine::doc::weld_build::seam_is_stake(&record.settings, &parts) {
+                symbol.as_stake(solidcraft_engine::doc::weld_build::stake_size(&record.settings, &parts))
+            } else {
+                symbol
+            };
             let placement = record.symbol_place.unwrap_or_default();
             let stand = |tie: Tie| Stand { at: tie.resolve(&placement), tie };
             let place = weld_tie(&record.settings, &parts).ok().flatten().map(stand);

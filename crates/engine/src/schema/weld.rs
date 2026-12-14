@@ -108,6 +108,7 @@ mod tests {
                 "blend_toes",
                 "both_sides",
                 "corners",
+                "corners_at",
                 "density",
                 "different_halves",
                 "ends",
@@ -494,6 +495,9 @@ pub struct WeldCreateParams {
     /// or wrapped. Omitted: the type's own (an edge weld's wrap_corners).
     #[serde(default)]
     pub corners: Option<String>,
+    /// Corners turned on their own, each by its point. Omitted: every corner as `corners`.
+    #[serde(default)]
+    pub corners_at: Option<Vec<WeldCornerAtParams>>,
     /// merge crossing. Default: true.
     #[serde(default)]
     pub merge_crossing: Option<bool>,
@@ -667,6 +671,17 @@ pub struct WeldSectionParams {
     /// Left out. Default: false.
     #[serde(default)]
     pub skip: Option<bool>,
+}
+
+/// One corner of the weld's path turned on its own, against `corners` (clicked in the Weld
+/// panel's preview).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WeldCornerAtParams {
+    /// The corner's point in mm, as the weld's build reads it.
+    pub at: [f64; 3],
+    /// mitred, rounded or wrapped.
+    pub corners: String,
 }
 
 /// A fixed point, or an edge/face with a body name and exact topology index.

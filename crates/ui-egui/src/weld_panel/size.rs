@@ -64,6 +64,7 @@ fn words(weld_type: WeldType, face: Face, letter: &str) -> &'static str {
         (_, "h") if face == Face::Concave => "Face depth",
         (_, "h") => "Face height",
         (WeldType::Fillet, "s") => "Throat with penetration",
+        (WeldType::Seam, "s") => "Depth into the web",
         (_, "s") => "Depth",
         (_, "d") => "Diameter",
         (WeldType::Surfacing, "w") => "Row width",

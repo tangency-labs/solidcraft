@@ -85,6 +85,15 @@ impl FusionShape {
     pub const fn of_process(beam: bool) -> Self {
         if beam { Self::Tapered } else { Self::Straight }
     }
+
+    /// The zone's half widths for a weld `w` wide: at the top face and at its bottom.
+    #[must_use]
+    pub fn zone_radii(self, w: f64) -> (f64, f64) {
+        match self {
+            Self::Straight => (0.35 * w, 0.35 * w),
+            Self::Tapered => (0.5 * w, 0.175 * w),
+        }
+    }
 }
 
 /// How deep a new fusion weld reaches into the second sheet, as a fraction of its thickness.
@@ -155,10 +164,7 @@ pub fn fusion_weld(weld: &FusionWeld) -> Result<Fusion> {
     }
     let tol = profiles::zone_tolerance()?;
     let w = weld.width;
-    let (top, bottom) = match weld.shape {
-        FusionShape::Straight => (0.35 * w, 0.35 * w),
-        FusionShape::Tapered => (0.5 * w, 0.175 * w),
-    };
+    let (top, bottom) = weld.shape.zone_radii(w);
     let through = weld.depth >= 1.0;
     let sizes = Sizes { t1, t2, cap: (0.5 * w, 0.08 * w), zone: (top, bottom, weld.depth * t2), root: through.then_some((1.2 * bottom, 0.05 * w)) };
     if [sizes.cap.1, bottom, 0.05 * w].iter().any(|&l| l < tol) {
