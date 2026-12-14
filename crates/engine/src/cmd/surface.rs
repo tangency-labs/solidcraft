@@ -2892,6 +2892,7 @@ mod tests {
         assert!(s.execute("surface.unstitch", &json!({})).is_err());
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn thicken_a_saved_sculpted_refined_form_keeps_source_and_requires_a_valid_solid() {
         use solidcraft_kernel::api::Vec3;
@@ -3045,6 +3046,7 @@ mod tests {
         assert_eq!(saved_state.body("BothSides").unwrap().body.record(), updated_solid.record());
     }
 
+    #[cfg(feature = "solidcore")]
     #[test]
     fn thicken_a_saved_sculpted_planar_form_keeps_the_wall_and_exact_names() {
         use solidcraft_doc::naming::{edge_names, face_name_exact, face_names};
@@ -3931,6 +3933,7 @@ mod tests {
         assert_eq!(out(&s, "NewWalls"), 4);
     }
 
+    #[cfg(feature = "solidcore")]
     /// Surface Loft through sections drawn in a 3D sketch (#15367): two 3D lines 30 apart make a
     /// 30 × √1700 strip; a section of two 3D lines meeting end to end, lofted to a line of a
     /// planar sketch 30 away, a 40 × 30 strip; a 3D line lofted to a box edge 30 and 40 away, drawn
@@ -4049,6 +4052,7 @@ mod tests {
         close(area(&s, "Tangent"), 30.0 * 1700f64.sqrt());
     }
 
+    #[cfg(feature = "solidcore")]
     /// Surface Loft through 3D sketch sections (and mixed planar + 3D sketch sections) guided by
     /// 1, 2, and 3 guide rails (#15367): both `scale` and `stretch` follow every section and rail;
     /// edge sections + rails, non-G0 continuity + rails, and closed 3D sections + rails remain
@@ -4556,6 +4560,7 @@ mod tests {
         assert!((area(&cold, "Draft") - area(&s, "Draft")).abs() < 1e-9);
     }
 
+    #[cfg(feature = "solidcore")]
     /// A lip off the long edge of a skin lofted through three 3D sketch curves (at x = 0, 300 and
     /// 600, each through five points), 20 wide, along the skin's normal and continuing the skin.
     /// The skin's run repeats a knot at the middle curve, and the lip's far edge crosses it
@@ -4596,6 +4601,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// #30988, the issue's script: a 20 × 20 floor and a wall 10 tall standing on its back edge
     /// over x 0…10, stitched into one body; the wall's free side x = 10 pushed 5 grows the wall
     /// along the floor's edge: 400 + 150 = 550, one body of two faces and eight edges, the wall's
@@ -4831,6 +4837,7 @@ mod tests {
         assert_eq!(solidcraft_doc::naming::face_names(s.model.state().body("Half").unwrap()).first(), Some(&name), "the face keeps its name");
     }
 
+    #[cfg(feature = "solidcore")]
     /// The plate written to STEP and inserted back: its imported top face untrims to the whole
     /// rectangle, outer boundary restored too.
     #[test]
@@ -4957,6 +4964,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// Wall A on x = 0 from (0, 0, 0) (0, 20, 0) (0, 20, 4) (0, 0, 8) and wall B on y = 0 from
     /// (0, 0, 0) (20, 0, 0) (20, 0, 4) (0, 0, 8), stitched: both tops and B's far end (x = 20)
     /// extended 5 together. The tops fall 0.2 a unit alike, so each moved 5 along its in-plane
@@ -6064,6 +6072,167 @@ mod tests {
         assert!((area(&s, "Floor") - 70.0).abs() < 1e-9);
     }
 
+    /// A sheet in a component placed 50 mm along X is cut where it is shown, by a tool of the root
+    /// that the root, the active component, reads where it is shown too. The floor is drawn at
+    /// local x -50…-40 (y 0…10), so it is shown at x 0…10. A cutting sheet at x = 3 (a tool face
+    /// of it, or the sheet whole) keeps x > 3: 7 × 10 = 70. A sketch arc of radius 8 about the
+    /// origin keeps the quarter disc 16 pi. Read at the floor's local x -50…-40 none of them
+    /// reaches the floor.
+    #[test]
+    fn trim_of_a_sheet_in_a_placed_component_by_a_tool_of_the_root_cuts_where_it_is_shown() {
+        for form in ["body", "face", "curves"] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "FloorPart", "grounded": false}));
+            sheet(&mut s, "XY", "Floor", [-50.0, 0.0], [-40.0, 10.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "FloorPart:1", "space": "world", "translate": [50, 0, 0]}));
+            let (params, want) = if form == "curves" {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+                let r = 8.0 / 2f64.sqrt();
+                run(&mut s, "sketch.arc.three_point", json!({"start": [8, 0], "end": [0, 8], "through": [r, r]}));
+                run(&mut s, "sketch.finish", json!({}));
+                (json!({"body": "Floor", "curves": {"sketch": "Cut"}, "keep": [1, 1, 0]}), 16.0 * std::f64::consts::PI)
+            } else {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall sketch"}));
+                let made = run(&mut s, "sketch.line", json!({"points": [[3, -5], [3, 15]]}));
+                let ids = made["created"]["curves"].clone();
+                run(&mut s, "sketch.finish", json!({}));
+                run(
+                    &mut s,
+                    "surface.extrude",
+                    json!({"sketch": "Wall sketch", "curves": ids, "start_offset": -5, "distance": 10, "body_name": "Wall"}),
+                );
+                let tool = if form == "face" { json!({"body": "Wall", "point": [3, 5, 0]}) } else { json!({"body": "Wall"}) };
+                (json!({"body": "Floor", "tool": tool, "keep": [6, 5, 0]}), 70.0)
+            };
+            run(&mut s, "surface.trim", params);
+            let check = |s: &Session| {
+                assert!((area(s, "Floor") - want).abs() < 1e-3, "{form}: {} vs {want}: {:?}", area(s, "Floor"), bbox(s, "Floor"));
+                let bb = bbox(s, "Floor");
+                assert!(bb.min.x > -1e-6 && bb.max.x <= 10.0 + 1e-6, "{form}: the piece is where the floor is shown: {bb:?}");
+            };
+            check(&s);
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        }
+    }
+
+    /// A trim by a tool is cut again when the sheet's part or the tool's part moves after it
+    /// (#31859): the floor is 0…10 × 0…10 and the tool stands at x = 3, so it keeps 70. The floor
+    /// moved 2 mm along x is cut at its own x = 1 (90); the tool moved 2 mm cuts at x = 5 (50).
+    /// A tool face is picked at a point: turned 30 deg about that point it is still there, and the
+    /// cut leans (the piece reaches x = 3 - 5 tan 30); slid 2 mm off it, the face is not found and
+    /// the floor stays whole, as when the file is rebuilt.
+    #[test]
+    fn a_trim_by_a_tool_follows_the_sheets_part_and_the_tools_part_moved_after_it() {
+        for (form, moved, want) in [
+            ("body", "FloorPart", Some(90.0)),
+            ("body", "ToolPart", Some(50.0)),
+            ("face", "FloorPart", Some(90.0)),
+            ("face", "ToolPart", Some(100.0)),
+            ("face", "ToolPart turned", Some(70.0)),
+            ("curves", "FloorPart", None),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "FloorPart", "grounded": false}));
+            sheet(&mut s, "XY", "Floor", [0.0, 0.0], [10.0, 10.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let params = if form == "curves" {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+                let r = 8.0 / 2f64.sqrt();
+                run(&mut s, "sketch.arc.three_point", json!({"start": [8, 0], "end": [0, 8], "through": [r, r]}));
+                run(&mut s, "sketch.finish", json!({}));
+                json!({"body": "Floor", "curves": {"sketch": "Cut"}, "keep": [1, 1, 0]})
+            } else {
+                run(&mut s, "component.create", json!({"name": "ToolPart", "grounded": false}));
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall sketch"}));
+                let made = run(&mut s, "sketch.line", json!({"points": [[3, -5], [3, 15]]}));
+                let ids = made["created"]["curves"].clone();
+                run(&mut s, "sketch.finish", json!({}));
+                run(
+                    &mut s,
+                    "surface.extrude",
+                    json!({"sketch": "Wall sketch", "curves": ids, "start_offset": -5, "distance": 10, "body_name": "Wall"}),
+                );
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                let tool = if form == "face" { json!({"body": "Wall", "point": [3, 5, 0]}) } else { json!({"body": "Wall"}) };
+                json!({"body": "Floor", "tool": tool, "keep": [6, 5, 0]})
+            };
+            run(&mut s, "surface.trim", params);
+            let before = (area(&s, "Floor"), bbox(&s, "Floor").min.x);
+            let turned = moved == "ToolPart turned";
+            let mv = if turned {
+                json!({"occurrence": "ToolPart:1", "space": "world", "axis": [0, 0, 1], "angle": "30 deg", "origin": [3, 5, 0]})
+            } else {
+                json!({"occurrence": format!("{moved}:1"), "space": "world", "translate": [2, 0, 0]})
+            };
+            run(&mut s, "occurrence.move", mv);
+            let got = area(&s, "Floor");
+            let fresh = area(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "Floor");
+            assert!((got - fresh).abs() < 1e-6, "{form}, {moved} moved: {got}, rebuilt afresh {fresh}");
+            let min_x = bbox(&s, "Floor").min.x;
+            assert!((got - before.0).abs() > 1.0 || (min_x - before.1).abs() > 1.0, "{form}, {moved} moved: still {got} from x = {min_x}");
+            if turned {
+                let lean = 3.0 - 5.0 / 3f64.sqrt();
+                assert!((min_x - lean).abs() < 1e-6, "{min_x} vs {lean}");
+            }
+            if let Some(want) = want {
+                assert!((got - want).abs() < 1e-6, "{form}, {moved} moved: {got} vs {want}");
+            }
+        }
+    }
+
+    /// The faces of a sheet in a moved part keep their names through a trim by a tool (#31859): the
+    /// sheet is moved to the tool's frame and back, and each kept face is still the one it was. A
+    /// two-faced sheet loses one face whole, either one, as in the part left where it was.
+    #[test]
+    fn a_trim_by_a_tool_of_a_sheet_in_a_moved_part_keeps_its_face_names() {
+        let names = |moved: f64, cut: [[f64; 2]; 2], keep: [f64; 3]| {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "FloorPart", "grounded": false}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+            let made = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10]]}));
+            let ids = made["created"]["curves"].clone();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "L", "curves": ids, "distance": 5, "body_name": "L"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            if moved != 0.0 {
+                run(&mut s, "occurrence.move", json!({"occurrence": "FloorPart:1", "space": "world", "translate": [moved, 0, 0]}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall sketch"}));
+            let line = json!([[cut[0][0] + moved, cut[0][1]], [cut[1][0] + moved, cut[1][1]]]);
+            let made = run(&mut s, "sketch.line", json!({"points": line}));
+            let ids = made["created"]["curves"].clone();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Wall sketch", "curves": ids, "start_offset": -5, "distance": 15, "body_name": "Wall"}));
+            let keep = json!([keep[0] + moved, keep[1], keep[2]]);
+            run(&mut s, "surface.trim", json!({"body": "L", "tool": {"body": "Wall"}, "keep": keep}));
+            solidcraft_doc::naming::face_names(s.model.state().body("L").unwrap()).to_vec()
+        };
+        for (cut, keep) in [([[-5.0, 5.0], [15.0, 5.0]], [10.0, 8.0, 2.0]), ([[5.0, -5.0], [5.0, 5.0]], [2.0, 0.0, 2.0])] {
+            let want = names(0.0, cut, keep);
+            assert_eq!(want.len(), 1, "{want:?}");
+            assert_eq!(names(50.0, cut, keep), want, "cut {cut:?}");
+        }
+    }
+
+    /// `trim-tool-moved-part-0.62.0.sc`: a floor drawn at x -7…13 in a part moved 7 mm along x
+    /// (shown at 0…20), trimmed by a root sheet at x = 2 keeping x > 6, saved by SolidCraft 0.62.0.
+    /// That cut the floor where it is modelled, at x = 2 of the drawing: 11 × 10 = 110. It opens
+    /// showing what it saved; the rebuild beside the window cuts it where it is shown (18 × 10 =
+    /// 180), says that the floor came out differently, and Undo shows the rebuilt one.
+    #[test]
+    fn a_trim_by_a_tool_saved_by_0_62_with_a_sheet_in_a_placed_component_rebuilds_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/trim-tool-moved-part-0.62.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((area(&s, "Floor") - 110.0).abs() < 1e-6, "shown as saved: {}", area(&s, "Floor"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Floor came out differently"), "{said}");
+        assert!((area(&s, "Floor") - 110.0).abs() < 1e-6, "kept as saved: {}", area(&s, "Floor"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "Floor") - 180.0).abs() < 1e-6, "the rebuilt trim: {}", area(&s, "Floor"));
+    }
+
     /// Extend up to a body in another component stops where that body is shown, as Trim's
     /// cutting body does. The block's near face is modelled at x = 15 and its part is moved 5 mm
     /// along x, so the sheet 0…10 grows to x = 20: 200, up to the whole body or to that face.
@@ -6321,6 +6490,7 @@ mod tests {
         assert!((area(&s, "Tube") - before).abs() < 1e-9, "{before}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// Automatic targets must not let a solid cut remove the bore wall of an open body.
     #[test]
     fn automatic_solid_booleans_refuse_open_bodies_without_losing_faces() {
@@ -6345,6 +6515,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// An automatic cut skips a touched surface while cutting solids; named surfaces still refuse.
     #[test]
     fn automatic_solid_cuts_preserve_touched_surface_bodies() {
@@ -6414,6 +6585,7 @@ mod tests {
         assert!((volume(&s, "Block") - 1000.0).abs() < 1e-6);
     }
 
+    #[cfg(feature = "solidcore")]
     /// Sheet-metal machining preserves separate surfaces before cutting any ordinary solids.
     #[test]
     fn automatic_solid_cuts_preserve_surfaces_beside_sheet_metal() {
@@ -6450,6 +6622,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// Later pattern copies still preserve surfaces after an earlier copy consumes the last sheet.
     #[test]
     fn automatic_cut_patterns_preserve_surfaces_after_consuming_sheet_metal() {
@@ -6477,6 +6650,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// A solid outside the automatic component scope cannot enable a surface-only cut.
     #[test]
     fn automatic_solid_cuts_skip_surfaces_only_with_solids_in_scope() {
@@ -6494,6 +6668,7 @@ mod tests {
         assert_eq!(s.world_state().unwrap().body("Sheet").unwrap().body.record(), surface.record());
     }
 
+    #[cfg(feature = "solidcore")]
     /// A cut still works on a solid beside a distant surface; an intersect must not delete the surface.
     #[test]
     fn automatic_solid_booleans_preserve_distant_surface_bodies() {
@@ -6516,6 +6691,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// The surface is tested where its component is placed, not at its local coordinates.
     #[test]
     fn automatic_solid_booleans_use_the_surface_components_placement() {
@@ -6544,6 +6720,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// A thickened tool leaves its source surface intact while cutting or intersecting solids.
     #[test]
     fn automatic_thicken_booleans_preserve_their_source_surfaces() {
@@ -6636,6 +6813,7 @@ mod tests {
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// #12326: a Thicken join that names no target joins the solid it meets. The surface it
     /// thickens and every other surface body are no solids to join, and stay as they were.
     #[test]
@@ -6973,6 +7151,7 @@ mod tests {
         assert!((area(&s, "Bridge") - 100.0).abs() < 1e-6, "kept as saved: {}", area(&s, "Bridge"));
     }
 
+    #[cfg(feature = "solidcore")]
     /// `surface.blend` between two tube rims: each rim runs along both halves of its tube's wall
     /// (two faces), the rims are closed, and the blend is the wall between them, straight up the
     /// axis. Picked `seam` points turn it, are saved with the design, and a closed rim does not
@@ -7153,6 +7332,7 @@ mod tests {
         assert!(s.execute("surface.fair", &json!({"body": "Shell", "tolerance": 0})).is_err());
     }
 
+    #[cfg(feature = "solidcore")]
     /// A loft through three sections whose first and last are edge chains of two boxes, with
     /// `continuity: ["g1","g1"]`: it leaves each box's top face tangentially (the run direction
     /// lies in that face) and passes through the sketch between them.

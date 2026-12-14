@@ -836,7 +836,7 @@ pub(crate) fn view_scene(app: &SolveApp, guides: solidcraft_engine::view::Guides
         solidcraft_engine::view::world_curve_parts,
         &palette,
         guides,
-        app.preferences.cosmetic_threads,
+        true,
     )
     .map_err(|e| e.to_string())?;
     scene.plain_cap = !crate::viewport::section_hatch(app);
@@ -866,7 +866,7 @@ pub(crate) fn view_scene_for(
         solidcraft_engine::view::world_curve_parts,
         &palette,
         guides,
-        preferences.cosmetic_threads,
+        true,
     )
     .map_err(|e| e.to_string())?;
     scene.plain_cap = !session.section_hatch;
@@ -5402,25 +5402,20 @@ pub(crate) mod tests {
 
     #[test]
     fn model_render_cosmetic_threads_preserve_section_hatch_preview() {
+        // Test change: cosmetic thread markings are always drawn now (owner, 2026-12-14), so the
+        // loop over the removed `cosmetic_threads` setting is gone; the hatch checks are unchanged.
         let mut app = SolveApp::new(Session::default(), Services::default());
-        for cosmetic_threads in [false, true] {
-            app.preferences.cosmetic_threads = cosmetic_threads;
-            for hatch in [false, true] {
-                app.session.section_hatch = hatch;
-                assert_eq!(view_scene(&app, Default::default()).unwrap().plain_cap, !hatch);
-                app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
-                app.start("inspect.section");
-                let Some(crate::dialogs::Kind::Section { hatch: preview_hatch, .. }) = app.dialog.as_mut().map(|d| &mut d.kind) else {
-                    panic!("no section dialog")
-                };
-                *preview_hatch = !hatch;
-                assert_eq!(
-                    view_scene(&app, Default::default()).unwrap().plain_cap,
-                    hatch,
-                    "the preview's hatch overrides the session with cosmetic_threads={cosmetic_threads}"
-                );
-                app.dialog = None;
-            }
+        for hatch in [false, true] {
+            app.session.section_hatch = hatch;
+            assert_eq!(view_scene(&app, Default::default()).unwrap().plain_cap, !hatch);
+            app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
+            app.start("inspect.section");
+            let Some(crate::dialogs::Kind::Section { hatch: preview_hatch, .. }) = app.dialog.as_mut().map(|d| &mut d.kind) else {
+                panic!("no section dialog")
+            };
+            *preview_hatch = !hatch;
+            assert_eq!(view_scene(&app, Default::default()).unwrap().plain_cap, hatch, "the preview's hatch overrides the session");
+            app.dialog = None;
         }
     }
 

@@ -23,7 +23,9 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::blend::fillet_section::interval::{round_down, round_up};
+use cad_geom::interval::norm3_upper;
+
+use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::query::QueryFailure;
 use crate::geom::certified::above;
@@ -414,6 +416,46 @@ pub fn plane_distance_lower_bound(plane: &crate::surface::plane::Plane, p: Point
     let dot = offset.dot(n).abs();
     let err = gamma(10) * 6.0 * size * xs * ys;
     let lo = round_down(round_down(dot - err) / n_hi * (1.0 - gamma(1)));
+    lo.is_finite().then_some(lo.max(0.0))
+}
+
+/// A certified lower bound on positive depth along the plane's normal, or against it
+/// when `reverse` is set. Zero when no positive depth on that side is proved.
+/// The cross and dot products are enclosed component by component. Exact zero
+/// components of the normal contribute zero even for a distant tangent origin.
+/// The upper norm bound scales before squaring to enclose subnormal products.
+/// `None` when the axes are not proved independent or the bound is not finite.
+#[must_use]
+pub fn plane_side_distance_lower_bound(
+    plane: &crate::surface::plane::Plane,
+    p: Point3,
+    reverse: bool,
+) -> Option<f64> {
+    let at = plane.position();
+    let [x0, x1, x2] = at.x_axis().to_array().map(Ivl::from);
+    let [y0, y1, y2] = at.y_axis().to_array().map(Ivl::from);
+    let normal = [
+        x1.mul_ulp(y2).sub_ulp(x2.mul_ulp(y1)),
+        x2.mul_ulp(y0).sub_ulp(x0.mul_ulp(y2)),
+        x0.mul_ulp(y1).sub_ulp(x1.mul_ulp(y0)),
+    ];
+    if !normal.iter().all(|n| n.is_finite()) || normal.iter().all(|n| n.mig() == 0.0) {
+        return None;
+    }
+    let n_hi = norm3_upper(normal.map(Ivl::mag));
+    let dot = p
+        .to_array()
+        .into_iter()
+        .zip(at.origin().to_array())
+        .zip(normal)
+        .fold(Ivl::from(0.0), |sum, ((p, o), n)| {
+            sum.add_ulp(Ivl::from(p).sub_ulp(Ivl::from(o)).mul_ulp(n))
+        });
+    if !dot.is_finite() {
+        return None;
+    }
+    let projection = if reverse { -dot.hi } else { dot.lo };
+    let lo = Ivl::from(projection.max(0.0)).div_ulp(Ivl::from(n_hi)).lo;
     lo.is_finite().then_some(lo.max(0.0))
 }
 
@@ -1829,6 +1871,62 @@ mod tests {
         let local = bound(0.0);
         assert!(local > 1.0 && local <= 2.0);
         assert_eq!(bound(1e15), local);
+    }
+
+    #[test]
+    fn surface_solve_keeps_the_conservative_plane_bound_for_a_distant_tangent_origin() {
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let surface = Surface::from(Plane::new(
+            Point3::new(2e15, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        let point = Point3::new(0.0, 0.0, 2.0);
+        // The shared bound subtracts gamma(10) * 6 * 2e15, which exceeds the
+        // exact distance of 2. It therefore cannot certify discarding this candidate.
+        let bound = surface_solve_distance_lower_bound(&k, &surface, &domain, point, 1.0).unwrap();
+        assert_eq!(bound, Some(0.0));
+    }
+
+    #[test]
+    fn plane_depth_ignores_a_distant_tangent_origin_and_keeps_its_side() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Plane::new(
+            Point3::new(2e15, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let front = Point3::new(0.0, 0.0, 2.0);
+        let back = Point3::new(0.0, 0.0, -2.0);
+        for (point, reverse) in [(front, false), (back, true)] {
+            let depth = plane_side_distance_lower_bound(&plane, point, reverse).unwrap();
+            assert!(depth > 1.999999999 && depth <= 2.0, "{depth}");
+            assert_eq!(
+                plane_side_distance_lower_bound(&plane, point, !reverse),
+                Some(0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn plane_depth_bounds_a_normal_whose_squared_length_is_subnormal() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        // A failed canonical placement leaves X as Z and retains the supplied Y.
+        let plane = Plane::new(
+            Point3::ZERO,
+            Vec3::ZERO,
+            Vec3::new(0.0, 2.5e-162, 0.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let depth =
+            plane_side_distance_lower_bound(&plane, Point3::new(-1.0, 0.0, 0.0), false).unwrap();
+        assert!(depth > 0.999999999 && depth <= 1.0, "{depth}");
     }
 
     /// A sphere of radius 1000 about (1, 2, 3): from its centre, 5 from it, on it (a 3-4-5

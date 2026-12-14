@@ -1691,9 +1691,14 @@ fn local_operation_on(
             // parameters at S + d n, and its apex can pass the image of an edge: that edge
             // then lifts onto no surface and is lost. The same cone is the face's own moved
             // along its axis and run on to its apex, on which the face's loops lift whole
-            if let Some(reanchored) =
-                moved_cone_past_its_apex(k, old, &new, &b.face(face)?.uv_domain, b.tolerance())?
-            {
+            if let Some(reanchored) = moved_cone_past_its_apex(
+                k,
+                old,
+                &new,
+                &b.face(face)?.uv_domain,
+                b.tolerance(),
+                false,
+            )? {
                 new = reanchored;
             }
             // (not upstream) a face that meets itself across seams keeps its UV loops on
@@ -2187,6 +2192,56 @@ fn closing_band(
     Ok(first.map(|(_, face, beside, largest)| (face, beside, largest)))
 }
 
+/// The common axis of revolution `(origin, unit_axis)` for a band face and its two
+/// neighbours: the first cylinder or cone among the three, else a revolution face's own axis,
+/// else the axis of a coaxial plane-and-sphere or two-sphere pair.
+pub(crate) fn band_axis(b: &Brep, faces: [FaceId; 3]) -> Result<Option<(Point3, Vec3)>> {
+    use crate::surface::surface::SurfaceKind;
+    let mut supports = [None, None, None];
+    for (slot, f) in supports.iter_mut().zip(faces) {
+        if let Some(s) = face_ops::surface(b, f)? {
+            let support = AnalyticSupport::of(s);
+            if let Some(
+                AnalyticSupport::Cylinder { placement, .. }
+                | AnalyticSupport::Cone { placement, .. },
+            ) = support
+            {
+                return Ok(Some((placement.origin(), placement.z_axis())));
+            }
+            *slot = support;
+        }
+    }
+    if let Some(s) = face_ops::surface(b, faces[0])? {
+        if let SurfaceKind::SurfOfRevolution(rev) = s.kind() {
+            let p = rev.position();
+            if let Ok(z) = p.x_axis().cross(p.y_axis()).unitize() {
+                return Ok(Some((p.origin(), z)));
+            }
+        }
+    }
+    match (supports[1], supports[2]) {
+        (
+            Some(AnalyticSupport::Plane { placement: pl, .. }),
+            Some(AnalyticSupport::Sphere { placement: sp, .. }),
+        )
+        | (
+            Some(AnalyticSupport::Sphere { placement: sp, .. }),
+            Some(AnalyticSupport::Plane { placement: pl, .. }),
+        ) => Ok(Some((sp.origin(), pl.z_axis()))),
+        (
+            Some(AnalyticSupport::Sphere { placement: s1, .. }),
+            Some(AnalyticSupport::Sphere { placement: s2, .. }),
+        ) => {
+            let diff = s2.origin() - s1.origin();
+            if diff.length() <= b.tolerance() {
+                return Ok(None);
+            }
+            Ok(diff.unitize().ok().map(|z| (s1.origin(), z)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// (not upstream, #19904) The rails of band `face` between `p` and `q` ([`closing_band`]), in
 /// opposite pairs: its edges but its seams, each shared with `p` or with `q`, are arcs of
 /// circles about the axis of the three coaxial surfaces (each side the meeting of the band's
@@ -2226,21 +2281,7 @@ pub(crate) fn band_pairs(
     let Some(mut both) = sides(b)? else {
         return Ok(None);
     };
-    // the axis: the first cylinder's or cone's of the three
-    let mut axis = None;
-    for f in [face, p, q] {
-        if let Some(s) = face_ops::surface(b, f)? {
-            if let Some(
-                AnalyticSupport::Cylinder { placement, .. }
-                | AnalyticSupport::Cone { placement, .. },
-            ) = AnalyticSupport::of(s)
-            {
-                axis = Some((placement.origin(), placement.z_axis()));
-                break;
-            }
-        }
-    }
-    let Some((origin, axis)) = axis else {
+    let Some((origin, axis)) = band_axis(b, [face, p, q])? else {
         return Ok(None);
     };
     // a point's height along the axis, distance from it and unit direction away from it
@@ -4346,12 +4387,16 @@ fn net_moved_translation(
 /// nappe, more than `tolerance` in radius from its apex. That is proved, nothing sampled
 /// (solidcore#3472): the moved cone against `own` at the same parameters by
 /// [`Cone::moved_parameter_gap`] (on the two NURBs, over `own`'s whole domain: the moved cone
-/// is built as a full turn, so on a cone that sweeps less, starts at another angle or was
-/// trimmed each parameter lands at another angle and it is not taken); its distance from
+/// is built over `own`'s sweep, so on a cone whose arcs have other weights each parameter
+/// lands at another angle and it is not taken); its distance from
 /// `new`'s cone by [`implicit::off_surface_bound`] (the cone's equation in Bernstein form
 /// on its net cut to the face's domain), and `new`'s radius `r + t s` over that cut by
 /// [`implicit::cone_radius_floor`] (linear in the height, the cut in its control points'
 /// hull).
+///
+/// With `to_apex`, a face that runs to `own`'s apex is taken too (#31521): where its end there
+/// lies within `tolerance` of `new`'s apex, the last two proofs are made over the half of the
+/// domain away from it ([`domain_past_apex`]).
 ///
 /// [`Cone::create_offset_surface`]: crate::surface::cone::Cone::create_offset_surface
 /// [`Cone::moved_along_axis_to_apex`]: crate::surface::cone::Cone::moved_along_axis_to_apex
@@ -4362,12 +4407,13 @@ fn net_moved_translation(
 /// Those of the apexes and the construction, of the moved cone's NURB form
 /// (`as_b_spline`) and of [`implicit::off_surface_bound`]'s and
 /// [`implicit::cone_radius_floor`]'s reading of its cut.
-fn moved_cone_past_its_apex(
+pub(crate) fn moved_cone_past_its_apex(
     k: &Kernel,
     own: &Surface,
     new: &Surface,
     face_domain: &crate::geom::extent2d::Extent2d,
     tolerance: f64,
+    to_apex: bool,
 ) -> Result<Option<Surface>> {
     use crate::blend::fillet_section::station::as_b_spline;
     use crate::boolean::topology_intersector::curved_strip::net_cut;
@@ -4419,7 +4465,18 @@ fn moved_cone_past_its_apex(
     let Some(form) = as_b_spline(k, &moved)? else {
         return Ok(None);
     };
-    let Some(cut) = net_cut(&form, face_domain) else {
+    let past_apex = if to_apex {
+        domain_past_apex(
+            &form,
+            own_cone.rev.swap_uv(),
+            face_domain,
+            new_apex.point,
+            tolerance,
+        )?
+    } else {
+        None
+    };
+    let Some(cut) = net_cut(&form, past_apex.as_ref().unwrap_or(face_domain)) else {
         return Ok(None);
     };
     // (borrowed: no knot fixup, the net certified is the cut itself)
@@ -4428,6 +4485,100 @@ fn moved_cone_past_its_apex(
     let least = implicit::cone_radius_floor(&cut, &equation, &form)?;
     let holds = off.is_some_and(|d| d <= tolerance) && least.is_some_and(|r| r > tolerance);
     Ok(holds.then_some(moved))
+}
+
+/// Whether the point `h / w` is proved within `tolerance` of `at`, its rounding counted:
+/// `h - w at` (homogeneous, nothing divided) is off by at most `rounding.0` in each
+/// coordinate and `w` by at most `rounding.1`, so the distance is at most
+/// `(|h - w at| + 2 rounding.0) / (w - rounding.1)` (`√3 < 2`), grown by the roundings of
+/// this function.
+fn certified_within(h: Vec3, w: f64, at: Point3, rounding: (f64, f64), tolerance: f64) -> bool {
+    use crate::nurbs::math::gamma;
+
+    // (the products and differences of `h - w at`, two roundings each)
+    let term = |h: f64, at: f64| (h - w * at).abs() + gamma(2) * (h.abs() + (w * at).abs());
+    let off = Vec3::new(term(h.x, at.x), term(h.y, at.y), term(h.z, at.z)).length();
+    let far = (off + 2.0 * rounding.0) * (1.0 + gamma(16));
+    let room = tolerance * (w - rounding.1);
+    // (not a number refuses)
+    room.is_finite() && room > 0.0 && far <= room
+}
+
+/// The half of `domain` away from the end at which the cone net `form`, its generator one
+/// linear span with each sweep row's two weights equal ([`Cone::moved_parameter_gap`] holds
+/// only there), comes to `apex`: the end whose control points all lie within `tolerance` of
+/// it. `None` where neither end does.
+///
+/// A point of the half left out is `(1 - s) c + s x`, `c` on the apex end and `x` on the
+/// middle of the domain at the same sweep parameter, `0 <= s <= 1`. The cone about `apex` is
+/// its own image scaled about it by `s`, so the point is no farther from the cone than
+/// `(1 - s) |c - apex| + s d(x)`, `d(x)` the distance of `x`: within `tolerance` where the
+/// half returned is.
+///
+/// [`Cone::moved_parameter_gap`]: crate::surface::cone::Cone::moved_parameter_gap
+///
+/// # Errors
+///
+/// Those of the net's control points.
+fn domain_past_apex(
+    form: &BSplineSurface,
+    swap_uv: bool,
+    domain: &crate::geom::extent2d::Extent2d,
+    apex: Point3,
+    tolerance: f64,
+) -> Result<Option<crate::geom::extent2d::Extent2d>> {
+    use crate::boolean::topology_intersector::curved_strip::net_cut;
+    use crate::geom::extent2d::Extent2d;
+    use crate::nurbs::math::gamma;
+
+    let Some(cut) = net_cut(form, domain) else {
+        return Ok(None);
+    };
+    let (n, m, _, _) = cut.array_sizes();
+    let (sweep, last) = if swap_uv { (m, n) } else { (n, m) };
+    // how far the cut's points may lie from the exact cut's (as `implicit::off_surface_bound`)
+    let Some(net) = form.gw_nurb() else {
+        return Ok(None);
+    };
+    let (Some(from), Some(to)) = (
+        implicit::net_size(net, apex),
+        implicit::net_size(&cut, apex),
+    ) else {
+        return Ok(None);
+    };
+    let (p, q) = cut.degrees();
+    let g = gamma(implicit::rounding_index(p, q));
+    let rounding = (g * from.0.max(to.0), g * from.1.max(to.1));
+    let comes_to_apex = |end: usize| -> Result<bool> {
+        for i in 0..=sweep {
+            let c = if swap_uv {
+                cut.cpt(end, i)?
+            } else {
+                cut.cpt(i, end)?
+            };
+            let w = if cut.is_rational() { c.w } else { 1.0 };
+            if !certified_within(Vec3::new(c.x, c.y, c.z), w, apex, rounding, tolerance) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let (lo, hi, mid) = (domain.min(), domain.max(), domain.evaluate(0.5, 0.5));
+    Ok(if comes_to_apex(0)? {
+        Some(if swap_uv {
+            Extent2d::from_bounds(mid.x, lo.y, hi.x, hi.y)
+        } else {
+            Extent2d::from_bounds(lo.x, mid.y, hi.x, hi.y)
+        })
+    } else if comes_to_apex(last)? {
+        Some(if swap_uv {
+            Extent2d::from_bounds(lo.x, lo.y, mid.x, hi.y)
+        } else {
+            Extent2d::from_bounds(lo.x, lo.y, hi.x, mid.y)
+        })
+    } else {
+        None
+    })
 }
 
 /// The face's own surface moved along its normal onto `given`'s plane, when `given` is a
@@ -7238,7 +7389,7 @@ mod tests {
             "the offset passes its apex inside the face"
         );
         assert!(
-            moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance)
+            moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance, false)
                 .unwrap()
                 .is_some(),
             "the offset is the moved cone"
@@ -7258,7 +7409,7 @@ mod tests {
         let mut turned = offset.clone();
         turned.transform(&k, &placement, None).unwrap();
         // how far the moved cone is from the turned one (all of it, not its truncated domain)
-        let moved = moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance)
+        let moved = moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance, false)
             .unwrap()
             .unwrap();
         let cone = AnalyticSupport::of(&turned).unwrap().implicit();
@@ -7279,22 +7430,50 @@ mod tests {
         let off = off(0.25);
         assert!(off > 100.0 * tolerance, "a quarter turn on: {off}");
         assert!(
-            moved_cone_past_its_apex(&k, &own, &turned, &face_domain, tolerance)
+            moved_cone_past_its_apex(&k, &own, &turned, &face_domain, tolerance, false)
                 .unwrap()
                 .is_none(),
             "the turned cone is taken as the moved one, {off} off it a quarter turn on"
         );
     }
 
-    /// solidcore#3472 (review): the moved cone is built as a full turn and reparameterised
-    /// onto the face's own NURB domain, so on a cone that sweeps less than a full turn (a
-    /// profile revolved by 90°) each parameter of the face lands at another angle: the moved
-    /// cone still lies on the given cone, but not at the face's points. Such a cone is taken
-    /// only where each of the face's parameters keeps its point, `own`'s point there moved by
-    /// the shift along the axis; here it does not (up to about 8 off), so the given cone is used as
-    /// it came, as before the bound.
+    /// #32420 (review): the endpoint test at the apex counts its rounding. The point
+    /// `(1e-8, 7e-9, 3e-9) / 0.7071067811865476` lies farther from the origin than the
+    /// tolerance by less than its rounding, where the rounded distance equals the tolerance.
     #[test]
-    fn a_part_cone_moved_past_its_apex_is_taken_only_where_its_parameters_keep_their_points() {
+    fn a_point_past_the_tolerance_by_less_than_its_rounding_is_not_within_it() {
+        let (h, w) = (
+            Vec3::new(1e-8, 7e-9, 3e-9),
+            core::f64::consts::FRAC_1_SQRT_2,
+        );
+        let tolerance = 1.777_638_883_463_117_5e-8;
+        assert!(
+            (h * (1.0 / w)).length() <= tolerance,
+            "the rounded distance"
+        );
+        let within =
+            |rounding, tolerance| certified_within(h, w, Point3::ZERO, rounding, tolerance);
+        assert!(!within((0.0, 0.0), tolerance));
+        assert!(within((0.0, 0.0), tolerance * (1.0 + 1e-12)));
+        // the net's own rounding, in the coordinates and in the weight
+        assert!(!within((1e-12, 0.0), tolerance * (1.0 + 1e-12)));
+        assert!(!within((0.0, 1e-6), tolerance * (1.0 + 1e-12)));
+        assert!(!within((0.0, 1.0), 1.0), "a weight that may be negative");
+        assert!(!certified_within(
+            h,
+            f64::NAN,
+            Point3::ZERO,
+            (0.0, 0.0),
+            1.0
+        ));
+    }
+
+    /// solidcore#3472 (review): the moved cone is taken only where each of the face's
+    /// parameters keeps its point, `own`'s point there moved by the shift along the axis. It
+    /// is built over the face's own sweep (#31521), so on a cone that sweeps less than a full
+    /// turn (a profile revolved by 90°) each does, and it is taken as on a full turn.
+    #[test]
+    fn a_part_cone_moved_past_its_apex_is_taken_where_its_parameters_keep_their_points() {
         use crate::surface::cone::Cone;
         let k = Kernel::default();
         let tolerance = 1e-6;
@@ -7321,19 +7500,18 @@ mod tests {
             .unwrap();
         let shift = (offset.apex(&k).unwrap().point - cone.apex(&k).unwrap().point).dot(axis);
         let offset = Surface::from(offset);
-        let moved = moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance).unwrap();
-        if let Some(moved) = &moved {
-            for (s, t) in [(0.0, 0.5), (0.5, 0.5), (1.0, 0.0), (1.0, 1.0)] {
-                let uv = face_domain.evaluate(s, t);
-                let at = moved.evaluate_point(&k, uv).unwrap();
-                let want = own.evaluate_point(&k, uv).unwrap() + shift * axis;
-                assert!(
-                    at.distance(want) <= tolerance,
-                    "at {uv:?} the moved cone is {} from the face's point moved by {shift}",
-                    at.distance(want)
-                );
-            }
+        let moved =
+            moved_cone_past_its_apex(&k, &own, &offset, &face_domain, tolerance, false).unwrap();
+        let moved = moved.expect("the part cone's moved cone is not taken");
+        for (s, t) in [(0.0, 0.5), (0.5, 0.5), (1.0, 0.0), (1.0, 1.0)] {
+            let uv = face_domain.evaluate(s, t);
+            let at = moved.evaluate_point(&k, uv).unwrap();
+            let want = own.evaluate_point(&k, uv).unwrap() + shift * axis;
+            assert!(
+                at.distance(want) <= tolerance,
+                "at {uv:?} the moved cone is {} from the face's point moved by {shift}",
+                at.distance(want)
+            );
         }
-        assert!(moved.is_none(), "the part cone's moved cone is taken");
     }
 }

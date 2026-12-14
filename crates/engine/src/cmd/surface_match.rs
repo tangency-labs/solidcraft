@@ -116,6 +116,7 @@ mod tests {
         run(s, "surface.extrude", json!({"sketch": "Skirt sketch", "curves": [arc], "distance": 30, "body_name": "Skirt"}));
     }
 
+    #[cfg(feature = "solidcore")]
     /// The seam of a matched skirt, measured back off the two bodies: how far the rebuilt boundary
     /// is from the picked seam line, the angle between the two surfaces' normals across it, and
     /// the continuity it holds.
@@ -126,6 +127,7 @@ mod tests {
         solidcraft_kernel::seam_continuity(&made, &target, &picks(s)).unwrap()
     }
 
+    #[cfg(feature = "solidcore")]
     /// `surface.match`: a skirt meets a cylinder's wall seam at g2; the body keeps its name, undo
     /// and redo move it back and forth, a cold reopen gives the same seam, and what cannot be
     /// matched is refused.

@@ -3597,6 +3597,7 @@ fn select_boundary_takes_the_rim_of_a_face_set_and_leaves_its_holes() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// #18094: one rim edge of a pocket selects the pocket's rim, the loop of the flat top face that
 /// holds the edge, from the exact topology; `face` picks another of the edge's faces, and a call
 /// that names no edge, half an edge, a face the edge doesn't bound or an unknown key is refused
@@ -4302,6 +4303,7 @@ fn remove_history_freezes_valid_body_as_native_records_with_zero_warnings_on_reo
     assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn remove_history_squashes_unlinked_inserted_step_import_in_place() {
     let dir = std::env::temp_dir().join(format!("solidcraft-rm-hist-step-{}", std::process::id()));
@@ -4393,6 +4395,7 @@ fn remove_history_keeps_step_fallback_when_body_fails_smlib_check() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn remove_history_does_not_replace_import_in_place_when_intermediate_feature_reads_its_topology() {
     let dir = std::env::temp_dir().join(format!("solidcraft-rm-hist-midref-{}", std::process::id()));
@@ -4765,6 +4768,7 @@ fn timeline_edit_refuses_face_and_profile_picks_past_history_marker() {
     assert!(result.warning.is_none(), "{:?}", result.warning);
 }
 
+#[cfg(feature = "solidcore")]
 /// Repeated `timeline.dependents` calls followed by `timeline.delete` must not pin superseded
 /// alternate timelines or historical intermediate kernel forms in `EvalCache`.
 #[test]
@@ -5135,6 +5139,7 @@ fn timeline_move_shell_outer_sketch_before_shell_keeps_support_and_projection() 
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// A face selection follows its boundary when a later hole moves before the round (#25469).
 #[test]
 fn face_fillet_re_resolves_hole_edges_after_timeline_move() {
