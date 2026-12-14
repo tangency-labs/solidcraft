@@ -1,0 +1,1 @@
+blend: a blend trimmed at its creases takes off whole the faces it cuts and rolls past, no longer refused when one of them reaches past the box of its edges (#32370)

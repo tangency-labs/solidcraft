@@ -1739,6 +1739,7 @@ fn a_cut_that_takes_a_whole_body_away_says_so() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -2251,7 +2252,7 @@ fn a_round_is_not_kept_without_the_note_of_a_body_added_by_its_pick() {
 fn block_with_a_refused_join() -> Document {
     let mut doc = Document::new("refused join");
     boxed(&mut doc, 0, "Before", -60.0, &["Before"]);
-    let step: std::sync::Arc<str> = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+    let step: std::sync::Arc<str> = std::fs::read_to_string(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap().into();
     let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
     let block = doc.add_feature(kind, Some("Block")).unwrap();
     doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
@@ -2803,7 +2804,7 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
         m.evaluate(&doc);
         no_errors(&m);
         let warning = m.result(id).and_then(|r| r.warning.clone());
-        let record = m.state().bodies.first().map(|b| b.body.record().clone()).unwrap();
+        let record = m.state().bodies.first().map(|b| b.body.try_record().unwrap().clone()).unwrap();
         (warning, record)
     };
     let (rolled_warning, rolled) = fillet(crate::FilletOverflow::RollPast);
@@ -3141,6 +3142,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -3227,6 +3229,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: true,
                 blend_copies_together: false,
             },
@@ -3325,6 +3328,7 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
                 body_name_template: None,
@@ -3541,6 +3545,7 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
         placements: Vec::new(),
         components: Vec::new(),
         occurrences: Vec::new(),
+        seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
     };
@@ -7491,6 +7496,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                 placements: vec![vec![occ_b]],
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -9058,6 +9064,7 @@ pub(crate) mod copy_lineage {
             placements: Vec::new(),
             components,
             occurrences: Vec::new(),
+            seeds: Vec::new(),
             join,
             blend_copies_together: false,
         }

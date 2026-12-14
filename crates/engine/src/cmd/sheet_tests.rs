@@ -3155,6 +3155,46 @@ fn an_edge_flange_made_after_a_cut_runs_along_the_edge_the_cut_left() {
     }
 }
 
+/// #32315: a base flange with rule A (K 0.3) and an edge flange given rule B (K 0.9). The edge
+/// flange took its sheet's rule and built without a word, its bend unfolding at K 0.3 (allowance
+/// π/2 × (2 + 0.3 × 2) = 4.084 mm), not B's 5.969. A rule other than the sheet's is now refused,
+/// saying whose rule the flange takes and which that is, and nothing is added. The sheet's own
+/// rule asks for what the flange does anyway: it builds the part no rule builds.
+#[test]
+fn an_edge_flange_given_another_rule_than_its_sheets_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "A", "thickness": 2, "bend_radius": 2, "k_factor": 0.3, "active": true}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "B", "thickness": 2, "bend_radius": 2, "k_factor": 0.9}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Outline", "rule": "A", "name": "Base"}));
+    let features = s.doc.features.len();
+    // B is the active rule now, so the sheet's rule is the one it was made with, not the active one.
+    run(&mut s, "sheet.manage_rules", json!({"name": "B", "active": true}));
+    let edge = |rule: Value| json!({"type": "edge", "edges": [[50, 50, 2]], "height": 30, "angle": 90, "name": "Edge", "rule": rule});
+    for rule in [json!("B"), json!("Unknown"), json!(7)] {
+        let e = s.execute("sheet.flange", &edge(rule.clone())).expect_err(&rule.to_string()).to_string();
+        assert!(e.contains("`rule` is only for base and contour flanges") && e.contains("the sheet it stands on uses `A`"), "{e}");
+        assert_eq!(s.doc.features.len(), features);
+    }
+    // The bend table of the part with no rule given (null is no rule, as for the other keys).
+    let allowance = FRAC_PI_2 * (2.0 + 0.3 * 2.0);
+    let built = |s: &mut Session, rule: Value| {
+        run(s, "sheet.flange", edge(rule));
+        let table = run(s, "sheet.export_bend_table", json!({"format": "json"})).to_string();
+        assert!(table.contains("\"A\"") || table.contains("\\\"A\\\""), "{table}");
+        assert!(table.contains(&format!("{allowance:.3}")), "{allowance:.3} in {table}");
+        let volume = volume(s);
+        run(s, "edit.undo", json!({}));
+        (table, volume)
+    };
+    let plain = built(&mut s, Value::Null);
+    assert_eq!(s.doc.features.len(), features);
+    // The sheet's own rule builds the same part.
+    assert_eq!(built(&mut s, json!("A")), plain);
+}
+
 /// A 200 x 100 plate (2 mm, K 0.5) with `cut`, a rectangle between two corners, cut through it.
 fn plate_with_a_cut(s: &mut Session, cut: [[f64; 2]; 2]) {
     run(s, "sheet.manage_rules", json!({"name": "R", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "1 mm", "active": true}));
@@ -13538,6 +13578,7 @@ fn named_sheet_faces(s: &mut Session) -> Vec<(String, bool, Vec3)> {
         .collect()
 }
 
+#[cfg(feature = "solidcore")]
 /// Every named face (`f`), edge (`e`) and vertex (`v`) of the sheet's body, with where it is: a
 /// face's centroid, an edge's middle, a vertex's point.
 fn sheet_names_by_place(s: &mut Session) -> Vec<(char, String, Vec3)> {
@@ -13593,6 +13634,7 @@ fn a_profile_flanges_hole_and_slot_walls_are_named_after_their_profile_curves() 
     assert!(walls.iter().filter(|w| in_hole(w.2)).all(|w| curve_of(&w.0).as_deref() == curves.first().map(String::as_str)), "{walls:?}");
 }
 
+#[cfg(feature = "solidcore")]
 /// #3516: an edit upstream of a profile flange's walls renames nothing it did not make: a hole
 /// added to the profile sketch, and a hole cut through the base before the flange. Every face,
 /// edge and vertex the part had keeps its name, compared where each is (a face the hole cuts
@@ -14426,4 +14468,85 @@ fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
     assert_eq!(in_return(&mut s), "inside", "kept as it was saved");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(in_return(&mut s), "outside", "rebuilt, it keeps the gap");
+}
+
+/// The holes of a perforation field are not in the body, so `solid.scale` cannot scale them
+/// there: what is measured takes them off at the scaled size and place.
+#[test]
+fn scaling_a_perforated_sheet_scales_its_holes() {
+    // A 20 x 10 x 0.8 panel with two radius-1 holes at (2, 2) and (12, 2).
+    let panel = || {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Panel 0.8", "thickness": "0.8", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Blank", "body_name": "Panel"}));
+        run(&mut s, "sheet.perforate", json!({"diameter": "2", "pitch": "10", "margin": "1", "pattern": "square"}));
+        s
+    };
+    let mut s = panel();
+    let removed = 2.0 * PI * 0.8;
+    let plain = 160.0 - removed;
+    let centre = [(160.0 * 10.0 - removed * 7.0) / plain, (160.0 * 5.0 - removed * 2.0) / plain, 0.4];
+    let check = |s: &mut Session, k: f64, mirrored: f64, what: &str| {
+        let got = volume(s);
+        assert!(rel(got, plain * k * k * k) < 1e-9, "{what}: {got}, not {}", plain * k * k * k);
+        let com = run(s, "inspect.center_of_mass", json!({}))["center"].clone();
+        for (i, want) in centre.iter().enumerate() {
+            let want = want * k * if i == 0 { mirrored } else { 1.0 };
+            assert!((com[i].as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-6, "{what}: {com}, axis {i} not {want}");
+        }
+    };
+    check(&mut s, 1.0, 1.0, "as made");
+    run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factor": 2}));
+    check(&mut s, 2.0, 1.0, "doubled");
+    run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factor": 1.5}));
+    check(&mut s, 3.0, 1.0, "scaled twice");
+    // A mirrored copy keeps its holes where the copy is.
+    run(&mut s, "solid.mirror", json!({"bodies": ["Panel"], "plane": "YZ"}));
+    let copy = run(&mut s, "inspect.measure", json!({}))["bodies"][1]["name"].clone();
+    let com = run(&mut s, "inspect.center_of_mass", json!({"bodies": [copy]}))["center"].clone();
+    for (i, want) in [-centre[0] * 3.0, centre[1] * 3.0, centre[2] * 3.0].into_iter().enumerate() {
+        assert!((com[i].as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-6, "mirrored: {com}, axis {i} not {want}");
+    }
+    // Factors that differ give a hole no exact area: said, never a wrong number.
+    run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factors": [2, 1, 1]}));
+    let why = s.execute("inspect.measure", &json!({})).map(|v| v.to_string()).unwrap_or_else(|e| e.to_string());
+    assert!(why.contains("under a scale whose factors differ"), "{why}");
+    // Holes cut into the solid are scaled with it, so no factors are refused for them.
+    let mut s = panel();
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "sheet.perforate", json!({"diameter": "2", "pitch": "10", "margin": "1", "pattern": "square", "cut": "model"}));
+    run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factors": [2, 1, 1]}));
+    let got = volume(&mut s);
+    assert!(rel(got, plain * 2.0) < 1e-6, "cut into the solid: {got}, not {}", plain * 2.0);
+    // A body named twice is scaled twice, and its holes with it.
+    let mut s = panel();
+    run(&mut s, "solid.scale", json!({"bodies": ["Panel", "Panel"], "factor": 2}));
+    check(&mut s, 4.0, 1.0, "named twice");
+    // A sheet feature that builds the body from the sheet again drops the scale, and the holes
+    // with it.
+    let mut s = panel();
+    run(&mut s, "sheet.unfold", json!({}));
+    let before_unfold = s.doc.features.len() - 1;
+    run(&mut s, "timeline.rollback", json!({"position": before_unfold}));
+    run(&mut s, "solid.scale", json!({"bodies": ["Panel"], "factor": 2}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let got = volume(&mut s);
+    assert!(rel(got, plain) < 1e-9, "built again: {got}, not {plain}");
+}
+
+/// A design 0.62.0 saved with a perforated panel scaled by 2 opens with its holes scaled with it:
+/// the saved sheet has no scale for them.
+#[test]
+fn a_saved_scale_of_a_perforated_sheet_opens_with_its_holes_scaled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("perforation-scaled.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-perforation-scaled-0.62.0.sc")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let want = (160.0 - 2.0 * PI * 0.8) * 8.0;
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-9, "opened: {got}, not {want}");
 }

@@ -42,6 +42,9 @@ pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 /// a kernel's adapter names records, curves, surfaces and histories through it, and needs no
 /// dependency of its own on the record's crate.
 pub use solidcore_record as record;
+/// A weld bead operation's plain values (`solidcore-weld-values`), named here so a build without
+/// solidcore has them.
+pub use solidcore_weld_values as bead_values;
 
 pub mod affine;
 pub mod asked;
@@ -79,6 +82,8 @@ pub mod measure;
 pub mod mesh_fit;
 pub mod modelling;
 pub mod nets;
+/// The values of the operations kernel-api's families do not hold yet, in every build.
+pub mod op_values;
 pub mod picks;
 pub mod pipe;
 pub mod planar;
