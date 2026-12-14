@@ -5293,6 +5293,11 @@ fn offset_group(
     for dd in runs {
         sides.push(offset_side(sk, cmd, &order, &sources, closed, convex, dd)?);
     }
+    // Every curve of the walk is spoken for, a short line the offset left out too (#32535): the
+    // offset keeps only the lines it copied as its sources, and a left-out line that was picked
+    // would otherwise count as a pick nothing offset.
+    let mut strays = strays;
+    strays.extend(sources.into_iter().map(|(id, _)| id).filter(|id| ids.contains(id)));
     Ok((sides, strays))
 }
 

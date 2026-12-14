@@ -5250,6 +5250,22 @@ fn offset_leaves_out_a_short_line_its_neighbours_run_over() {
     let e = longer.refresh_offsets().unwrap_err().to_string();
     assert!(e.contains("left out has room for a copy now"), "{e}");
 
+    // Started from the cut itself, the line that is left out: the same four corners. The pick
+    // counted as one the offset never took, and the command failed.
+    let mut s = new_sketch();
+    outline(&mut s);
+    let o = run(&mut s, "sketch.offset", json!({"curves": ["l3"], "distance": 4.5, "side": [47, 6], "chain": true}));
+    let made: Vec<&str> = o["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+    assert_eq!(made.len(), 4, "{o}");
+    let sk = sketch(&s);
+    for want in [(4.5, 4.5), (4.5, 43.5), (57.5, 4.5), (57.5, 43.5)] {
+        let ends = made.iter().filter(|id| {
+            let CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("{id} is no line") };
+            [a, b].iter().any(|p| sk.point(*p).unwrap().dist(Vec2::new(want.0, want.1)) < 1e-9)
+        });
+        assert_eq!(ends.count(), 2, "two of the four lines end at {want:?}: {o}");
+    }
+
     // Near enough from the start, the cut keeps its copy.
     let mut s = new_sketch();
     outline(&mut s);
