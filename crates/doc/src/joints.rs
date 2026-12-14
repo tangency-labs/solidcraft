@@ -1558,6 +1558,9 @@ pub struct Assembly {
     pub links: Vec<MotionLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contact_sets: Vec<crate::motion::ContactSet>,
+    /// Pairs of parts that touch or overlap by design (#32248).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended_contacts: Vec<crate::motion::IntendedContact>,
     /// Contact sets take effect.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub contact_enabled: bool,
@@ -1702,6 +1705,7 @@ impl Assembly {
             && self.origins.is_empty()
             && self.links.is_empty()
             && self.contact_sets.is_empty()
+            && self.intended_contacts.is_empty()
             && !self.contact_enabled
             && !self.contact_all
             && self.studies.is_empty()

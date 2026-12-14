@@ -2089,3 +2089,84 @@ fn contact_meshes_bench() {
         count("mesh_plan")
     );
 }
+
+/// #32248: a pair saved as an intended contact counts in every session. `inspect.interference`
+/// gives its overlap the intent `intended: declared (reason)` and `inspect.clearance` lists it
+/// under `intended` instead of `overlaps`; the design keeps it through a save and an open, one
+/// undo step takes it away, and a side the design no longer has matches nothing.
+#[test]
+fn a_saved_intended_contact_counts_in_every_session_and_in_clearance() {
+    let mut s = Session::default();
+    for (name, base, radius, height) in [("Board", [0, 0, 0], 20, 2), ("Wire", [0, 0, 1], 1, 10)] {
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": radius, "height": height, "body_name": format!("{name}Body")}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["interferences"][0]["intent"], "unintended", "{i}");
+
+    let saved = run(&mut s, "assembly.intended_contact.add", json!({"a": "Wire", "b": "BoardBody", "reason": " soldered to its pad "}));
+    assert_eq!(saved["count"], 1, "{saved}");
+    assert_eq!(saved["replaced"], false, "{saved}");
+    assert_eq!(saved["contact"]["reason"], "soldered to its pad", "{saved}");
+    assert_eq!(saved["contact"]["a"]["name"], "Wire:1", "{saved}");
+    assert_eq!(saved["contact"]["b"]["body"], "BoardBody", "{saved}");
+    let again = run(&mut s, "assembly.intended_contact.add", json!({"a": "BoardBody", "b": "Wire", "reason": "soldered to its pad"}));
+    assert_eq!((again["count"].as_u64(), again["replaced"].as_bool()), (Some(1), Some(true)), "the same pair in the other order: {again}");
+
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["interferences"][0]["intent"], "intended: declared (soldered to its pad)", "{i}");
+    let c = run(&mut s, "inspect.clearance", json!({"clearance": 1}));
+    assert_eq!(c["overlaps"], json!([]), "{c}");
+    assert_eq!(c["intended"][0]["reason"], "soldered to its pad", "{c}");
+    assert!(f(&c["intended"][0]["volume_mm3"]) > 0.0, "{c}");
+
+    // Saved with the design: another session opening it reads the pair.
+    let dir = std::env::temp_dir().join(format!("solidcraft-intended-contacts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("board.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let c = run(&mut opened, "inspect.clearance", json!({}));
+    assert_eq!((c["overlaps"].as_array().map(Vec::len), c["intended"].as_array().map(Vec::len)), (Some(0), Some(1)), "{c}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Removed, the overlap is a clash again; undo saves the pair again.
+    let removed = run(&mut s, "assembly.intended_contact.remove", json!({"a": "BoardBody", "b": "Wire"}));
+    assert_eq!(removed["count"], 0, "{removed}");
+    assert_eq!(run(&mut s, "inspect.interference", json!({}))["interferences"][0]["intent"], "unintended");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "assembly.intended_contact.list", json!({}))["contacts"][0]["a"]["found"], true);
+
+    // The wire deleted: the saved pair stays, says its side is gone, and matches nothing.
+    run(&mut s, "component.delete", json!({"component": "Wire"}));
+    let listed = run(&mut s, "assembly.intended_contact.list", json!({}));
+    assert_eq!(listed["contacts"][0]["a"]["found"], false, "{listed}");
+}
+
+/// Bad calls change nothing: a missing or blank reason, one too long, the same part twice, a
+/// part the design does not have, and removing a pair not saved.
+#[test]
+fn intended_contact_calls_refuse_what_they_cannot_save() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "B"}));
+    let before = s.doc.clone();
+    for (cmd, params, says) in [
+        ("assembly.intended_contact.add", json!({"a": "A", "b": "B"}), "reason"),
+        ("assembly.intended_contact.add", json!({"a": "A", "b": "B", "reason": "  "}), "reason"),
+        ("assembly.intended_contact.add", json!({"a": "A", "b": "B", "reason": "x".repeat(501)}), "500"),
+        ("assembly.intended_contact.add", json!({"a": "A", "b": "A", "reason": "same"}), "same part"),
+        ("assembly.intended_contact.add", json!({"a": "A", "b": "Nope", "reason": "why"}), "Nope"),
+        ("assembly.intended_contact.add", json!({"a": "A", "reason": "why"}), "`b`"),
+        ("assembly.intended_contact.remove", json!({"a": "A", "b": "B"}), "not saved"),
+    ] {
+        let e = s.execute(cmd, &params).expect_err(&params.to_string()).to_string();
+        assert!(e.contains(says), "{cmd} {params}: {e}");
+        assert_eq!(s.doc, before, "{params}");
+    }
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "A", "b": "B", "reason": "joined later"}));
+    let c = run(&mut s, "inspect.clearance", json!({}));
+    assert_eq!(c["intended"][0]["a"], "A", "two loose bodies by name: {c}");
+}

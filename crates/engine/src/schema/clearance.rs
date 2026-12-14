@@ -202,6 +202,12 @@ pub struct Clearance {
     pub overlaps: Vec<Overlap>,
     /// Pairs closer than `clearance`, nearest first; a pair in contact is at 0.
     pub near: Vec<NearPair>,
+    /// The pairs that overlap or are closer than `clearance` but were declared intended, for the
+    /// session (`inspect.interference`'s `exclude_pairs` with a reason) or saved in the design
+    /// (`assembly.intended_contact.add`): left out of `overlaps` and `near`. Absent when there are
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended: Vec<IntendedPair>,
     /// The pairs of `overlaps` and `near` that are a threaded part in a tapped hole of its own
     /// thread. Absent when there are none; left out of those two lists with
     /// `ignore_thread_engagement`.
@@ -242,6 +248,21 @@ pub struct Clearance {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A pair that overlaps or is too close, declared intended.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct IntendedPair {
+    pub a: String,
+    pub b: String,
+    /// Why the two are meant to meet, as declared.
+    pub reason: String,
+    /// The volume they share, when they overlap (mm³).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_mm3: Option<f64>,
+    /// How far apart they are, when they do not overlap (mm; 0 in contact).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_mm: Option<f64>,
 }
 
 /// A threaded part in a tapped hole of its own thread: the same designation, on the same axis.
