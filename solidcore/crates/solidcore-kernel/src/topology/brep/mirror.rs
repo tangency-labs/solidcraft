@@ -876,6 +876,56 @@ mod tests {
         }
     }
 
+    /// A whole torus (radii 40 and 12 about z, centred at (10, 0, 4)) mirrored in x = 0
+    /// (`SmBrep::Transform` of diag(−1, 1, 1)) is the mirror image torus: its face is held as a
+    /// torus, as a mirrored cylinder or sphere keeps its kind, of radii 40 and 12 centred at
+    /// (−10, 0, 4), on the same UV domain. The body stays valid, and its volume is the torus's,
+    /// 2π² · 40 · 12².
+    #[test]
+    fn a_reflected_torus_stays_a_torus() {
+        use crate::mass::integrator::properties::brep_volume_default;
+        use crate::primitive::api_primitives::create_torus;
+
+        let mut k = Kernel::default();
+        let mut b = create_torus(&mut k, Vec3::new(10.0, 0.0, 4.0), 40.0, 12.0).unwrap();
+        let faces = p1::faces(&b, None).unwrap();
+        let before: Vec<_> = faces
+            .iter()
+            .map(|&f| b.face(f).unwrap().uv_domain)
+            .collect();
+        let matrix = [
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        transform_matrix(&mut k, &mut b, &matrix, true).unwrap();
+        for (&f, d) in faces.iter().zip(&before) {
+            let face = b.face(f).unwrap();
+            let surface = face.surface.as_ref().unwrap();
+            let SurfaceKind::Torus(torus) = surface.kind() else {
+                panic!("face {f:?} is not held as a torus: {:?}", surface.kind());
+            };
+            assert!(
+                (torus.major_radius() - 40.0).abs() < 1e-9
+                    && (torus.minor_radius() - 12.0).abs() < 1e-9,
+                "radii {} and {}",
+                torus.major_radius(),
+                torus.minor_radius()
+            );
+            let centre = torus.base().position().origin();
+            assert!(
+                (centre - Vec3::new(-10.0, 0.0, 4.0)).length() < 1e-9,
+                "centre {centre:?}"
+            );
+            assert_eq!(face.uv_domain, *d, "face {f:?}");
+        }
+        assert!(level2_valid(&mut k, &mut b));
+        let volume = brep_volume_default(&k, &mut b, 1e-8).unwrap();
+        let want = 2.0 * crate::math::PI * crate::math::PI * 40.0 * 12.0 * 12.0;
+        assert!((volume - want).abs() <= 1e-9 * want, "{volume} {want}");
+    }
+
     /// A cylinder of radius 10 and height 100 at x = 50, mirrored in the plane x = 0: its two
     /// end circles stay circles of radius 10 (not the rational B-splines of their NURBs,
     /// WR-21139), and each edge parameter gives the mirror of the point it gave before, so

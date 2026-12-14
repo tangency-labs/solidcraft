@@ -1747,6 +1747,24 @@ fn a_mirrored_body_is_drawn_exact() {
     );
 }
 
+/// A quarter bend (a circle of diameter 24 whose centre is 40 from the Z axis, revolved a quarter
+/// turn about it) and its mirror image in the plane x = -30 are both drawn by exact hidden lines:
+/// the copy's tube is a torus as the bend's is, not a face only the mesh can draw (#26246). Asked
+/// to certify, the view draws nothing from the mesh.
+#[test]
+fn a_mirrored_bend_is_drawn_exact() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Tube"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 12}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Tube", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "Bend"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Bend"], "plane": {"origin": [-30, 0, 0], "normal": [1, 0, 0]}, "combine": false}));
+    let v = snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden"}));
+    assert_eq!(v["source"]["bodies"], 2, "{v}");
+    assert_eq!((&v["status"]["lines"], &v["status"]["provenance"]), (&json!("exact"), &json!("hidden_lines")), "{v}");
+    snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden", "max_error_mm": 1e-7}));
+}
+
 /// A cylinder split round its middle keeps its exact lines and draws only the split from the mesh,
 /// as the viewport does: `hlr` draws no edge between two faces of one surface yet (#2455). From the
 /// front at 1:1 its outline (two 30 mm sides and two 20 mm rims seen edge on) is analytic, and the
