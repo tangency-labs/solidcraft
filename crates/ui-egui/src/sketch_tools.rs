@@ -959,7 +959,8 @@ pub fn refine_snap(
     for h in hits.iter().cloned() {
         if let Hit::Vertex { point, body } = h {
             use solidcraft_engine::snap::SnapKind;
-            let vertex = Some(format!("vertex:{},{},{}", point.x, point.y, point.z));
+            // A later vertex can guide a click, but cannot become a linked sketch point.
+            let vertex = app.session.can_link_sketch_vertex(&body, point).then(|| format!("vertex:{},{},{}", point.x, point.y, point.z));
             let (label, arg) = match crate::snap_wake::woken_at(app, point).map(|p| p.kind) {
                 Some(SnapKind::Centre | SnapKind::FaceCentre) => ("Ctr", None),
                 Some(SnapKind::Middle) => ("Mid", None),

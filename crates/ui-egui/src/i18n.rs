@@ -685,6 +685,10 @@ pub fn tr_engine_error(error: &str) -> String {
         ("Boundary Fill cell points must be away from tool boundaries", "boundary_fill.error.boundary_point"),
         ("Boundary Fill needs closed solid tools; open surface and mesh tools are not supported", "boundary_fill.error.closed_tools"),
         ("Boundary Fill did not produce a closed solid cell", "boundary_fill.error.open_cell"),
+        (
+            "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch.",
+            "sketch.error.geometry_later_in_timeline",
+        ),
     ] {
         if text == english {
             return tr_by_id(id).to_string();

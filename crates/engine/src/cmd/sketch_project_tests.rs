@@ -358,6 +358,47 @@ fn projection_from_a_later_sketch_explains_timeline_order_without_changes() {
 }
 
 #[test]
+fn projection_in_place_refuses_later_bodies_and_new_geometry_on_an_earlier_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Base"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"corner":[3,3,10],"length":4,"width":4,"height":2,"operation":"join"}));
+    // The new body shares an edge with Base. The fallback for a missing source must not pick Base.
+    let part = run(&mut s, "component.create", json!({"name":"Part"}));
+    run(&mut s, "solid.box", json!({"corner":[10,0,0],"length":10,"width":10,"height":10,"body_name":"Later","operation":"new"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":part["component"],"translate":[30,0,0]}));
+    run(&mut s, "sketch.edit", json!({"sketch":sketch,"restore_marker":false}));
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    for source in [
+        json!({"body":"Later","edge":[10,5,10]}),
+        json!({"body":"Later (Part:2)","face":[45,5,10]}),
+        json!({"body":"Later"}),
+        json!({"body":"Base","edge":[5,3,12]}),
+        json!({"body":"Base","face":[5,5,12]}),
+        json!({"body":"Base","vertex":[3,3,12]}),
+    ] {
+        let error = s.execute("sketch.project", &json!({"refs":["origin",source]})).unwrap_err().to_string();
+        assert!(error.contains("comes after the sketch in the timeline"), "{source}: {error}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    for (cmd, params) in [
+        ("sketch.point", json!({"point":{"body":"Later","vertex":[10,0,10]}})),
+        ("sketch.isoparametric_curve", json!({"body":"Base","face":[5,5,12],"direction":"u"})),
+    ] {
+        let error = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(error.contains("comes after the sketch in the timeline"), "{cmd}: {error}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    // The edge on Base itself still exists at the sketch.
+    run(&mut s, "sketch.project", json!({"refs":[{"body":"Base","edge":[10,5,10]}]}));
+}
+
+#[test]
 fn projection_uses_timeline_order_after_reordering_sketches() {
     let mut s = Session::default();
     let target = run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Target"}))["sketch"].clone();

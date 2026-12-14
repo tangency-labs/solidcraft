@@ -417,6 +417,83 @@ pub(super) fn author_path(s: &Session, doc: &Document, id: u64, sk: &Sketch) -> 
     Ok(doc.first_path(comp))
 }
 
+/// A pick in the sketch's frame (as `frames` put it there), in the picked body's own frame.
+fn body_point(s: &Session, receiver: u64, found: &WorldBody, at: Vec3, cmd: &str) -> Result<Vec3> {
+    let placed = s.placed_document();
+    let sketch_frame = owner_frame(s, &placed, receiver);
+    let inverse = solidcraft_doc::mat_inverse(&found.frame).ok_or_else(|| bad(cmd, "the body's placement is singular"))?;
+    let picked = if crate::frames::placed(s) { solidcraft_doc::apply_point(&sketch_frame, at) } else { at };
+    Ok(solidcraft_doc::apply_point(&inverse, picked))
+}
+
+/// An in-place edit can show a body or a new edge on it that the sketch cannot read.
+/// Refuse the pick before link resolution can substitute a nearby earlier body or edge.
+fn projection_body(s: &Session, id: u64, src: &LinkSource, name: &str, path: Option<&[u64]>, cmd: &str) -> Result<Option<WorldBody>> {
+    let found = world_body(s, name, path);
+    if s.doc.features.last().is_some_and(|feature| feature.id == id) {
+        return Ok(found);
+    }
+    let own = found.as_ref().map_or(name, |b| b.own.as_str());
+    let shown = s.model.state();
+    let Some(now) = shown.body(own) else { return Ok(found) };
+    let before = s.model.state_before(id);
+    let later = || bad(cmd, "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch.");
+    let Some(then) = before.body(own) else { return Err(later()) };
+    if !then.body.same_shape(&now.body) && !then.body.is_mesh() && !now.body.is_mesh() {
+        let at = match src {
+            LinkSource::Edge { at, .. }
+            | LinkSource::Face { at, .. }
+            | LinkSource::Vertex { at, .. }
+            | LinkSource::OnSurface { at, .. }
+            | LinkSource::Iso { at, .. } => *at,
+            _ => return Ok(found),
+        };
+        let point = match &found {
+            Some(body) => body_point(s, s.doc.sketch_component(id), body, at, cmd)?,
+            None => at,
+        };
+        let has_pick = |b: &solidcraft_doc::ModelBody| {
+            let reach = solidcraft_doc::pick_reach(b);
+            match src {
+                LinkSource::Edge { .. } => solidcraft_kernel::comb_edge_near(&b.body, point).ok().flatten().is_some_and(|(d, _)| d <= reach),
+                LinkSource::Face { .. } | LinkSource::OnSurface { .. } | LinkSource::Iso { .. } => b.body.face_at(point, reach).is_some(),
+                LinkSource::Vertex { .. } => solidcraft_doc::naming::vertex_index_at(b, point).is_some(),
+                _ => false,
+            }
+        };
+        if !has_pick(then) && has_pick(now) {
+            return Err(later());
+        }
+    }
+    Ok(found)
+}
+
+/// Reference tools and named point snaps can construct links without going through `pick`.
+fn check_link_source(s: &Session, id: u64, src: &LinkSource, cmd: &str) -> Result<()> {
+    if let LinkSource::Intersection { a, b } = src {
+        check_link_source(s, id, a, cmd)?;
+        return check_link_source(s, id, b, cmd);
+    }
+    for name in src.bodies().into_iter().filter(|name| !name.is_empty()) {
+        projection_body(s, id, src, name, None, cmd)?;
+    }
+    Ok(())
+}
+
+impl Session {
+    /// Whether snapping to a visible vertex can create a projection into the open sketch.
+    /// Only an in-place edit can expose later bodies to the drawing tools.
+    pub fn can_link_sketch_vertex(&self, body: &str, point: Vec3) -> bool {
+        let Some(id) = self.active_sketch else { return true };
+        if body.is_empty() || self.sketch_restore_marker().is_some() || self.doc.features.last().is_some_and(|f| f.id == id) {
+            return true;
+        }
+        let at = world_to_sketch(self, &self.doc, id).map_or(point, |frame| solidcraft_doc::apply_point(&frame, point));
+        let src = LinkSource::Vertex { body: body.into(), at };
+        projection_body(self, id, &src, body, None, "sketch.project").is_ok()
+    }
+}
+
 /// What a reference picked for sketch `id` reads: the source, and for geometry of another
 /// component the exact placement it is read from (its `path`, or the instance its world body
 /// name names: "Body1 (A:2)"), with picked points moved into that body's own frame. A part
@@ -444,7 +521,7 @@ pub(super) fn pick(
     };
     match &mut src {
         LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at } => {
-            let Some(found) = world_body(s, body, explicit.as_deref()) else {
+            let Some(found) = projection_body(s, id, &legacy, body, explicit.as_deref(), cmd)? else {
                 return match explicit {
                     Some(_) => Err(bad(cmd, format!("no body `{body}` at that placement"))),
                     None => Ok((src, None)),
@@ -471,16 +548,11 @@ pub(super) fn pick(
             if is_singly_placed(doc, found.component) {
                 return Ok((src, None));
             }
-            // The pick is in the sketch's frame (as `frames` put it there): into the body's own.
-            let placed = s.placed_document();
-            let sketch_frame = if receiver == s.active_component { s.active_component_frame() } else { placed.component_transform(receiver) };
-            let inverse = solidcraft_doc::mat_inverse(&found.frame).ok_or_else(|| bad(cmd, "the body's placement is singular"))?;
-            let picked = if crate::frames::placed(s) { solidcraft_doc::apply_point(&sketch_frame, *at) } else { *at };
-            *at = solidcraft_doc::apply_point(&inverse, picked);
+            *at = body_point(s, receiver, &found, *at, cmd)?;
             Ok((src, Some(LinkPlacement { source: found.path, author, seen: None })))
         }
         LinkSource::Body { body } => {
-            let Some(found) = world_body(s, body, explicit.as_deref()) else {
+            let Some(found) = projection_body(s, id, &legacy, body, explicit.as_deref(), cmd)? else {
                 return match explicit {
                     Some(_) => Err(bad(cmd, format!("no body `{body}` at that placement"))),
                     None => Ok((src, None)),
@@ -1434,6 +1506,7 @@ pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<
 /// Add one link from `src` to the active sketch and report it.
 pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<LinkMade> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
+    check_link_source(s, id, &src, cmd)?;
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
         let what = src.describe();
@@ -1774,11 +1847,15 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             sk.add_constraint(ConstraintKind::Midpoint { p: pi, l }, None)?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
         } else if let Some(at) = vertex {
-            let l = add_link(s, d, id, sk, LinkKind::Project, LinkSource::Vertex { body, at }, None).map_err(|e| bad(cmd, format!("vertex: {e}")))?;
+            let src = LinkSource::Vertex { body, at };
+            check_link_source(s, id, &src, cmd)?;
+            let l = add_link(s, d, id, sk, LinkKind::Project, src, None).map_err(|e| bad(cmd, format!("vertex: {e}")))?;
             let pi = sk.link_points(&l).first().copied().ok_or_else(|| bad(cmd, "vertex projects to nothing"))?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
         } else if let Some(at) = edge {
-            let l = add_link(s, d, id, sk, LinkKind::Project, LinkSource::Edge { body, at }, None).map_err(|e| bad(cmd, format!("edge: {e}")))?;
+            let src = LinkSource::Edge { body, at };
+            check_link_source(s, id, &src, cmd)?;
+            let l = add_link(s, d, id, sk, LinkKind::Project, src, None).map_err(|e| bad(cmd, format!("edge: {e}")))?;
             let before = s.model.state_before(id);
             let plane = sketch_plane(d, id, &*state_for_sketch(s, d, id, &before, &[])?)?;
             let q = plane.to_local(at);

@@ -89,6 +89,43 @@ fn unchanged_sketch_edit_keeps_undo_and_redo() {
 }
 
 #[test]
+fn in_place_sketch_edits_keep_a_partial_marker_through_cancel_finish_and_undo() {
+    use serde_json::json;
+    let mut h = plate_and_cylinder();
+    let id = first_sketch(&h.app);
+    h.app.run("timeline.roll_to", json!({"position":2})).unwrap();
+    let before = h.app.session.doc.to_json();
+    let open = |app: &mut SolveApp| app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+    open(&mut h.app);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.active_sketch, None, "Undo closes an untouched edit");
+    assert_eq!(h.app.session.doc.to_json(), before);
+
+    open(&mut h.app);
+    assert_eq!(h.app.session.sketch_restore_marker(), None);
+    assert_eq!(h.app.session.doc.marker, Some(2));
+    h.app.run("sketch.delete", json!({"entities":["l1"]})).unwrap();
+    assert!(h.app.session.model.state().bodies.is_empty(), "the plate rebuilds as soon as its profile opens");
+    h.app.cancel_sketch();
+    assert_eq!(h.app.session.active_sketch, None);
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.session.model.state().bodies.len(), 1);
+
+    open(&mut h.app);
+    h.app.run("sketch.point", json!({"point":[5,5]})).unwrap();
+    let first = h.app.session.doc.to_json();
+    h.app.run("sketch.point", json!({"point":[10,10]})).unwrap();
+    h.app.finish_sketch();
+    assert_eq!(h.app.session.active_sketch, None);
+    assert_eq!(h.app.session.doc.marker, Some(2));
+    assert_ne!(h.app.session.doc.to_json(), first);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.active_sketch, Some(id));
+    assert_eq!(h.app.session.doc.to_json(), first, "Undo takes back only the last in-place edit");
+    assert_eq!(h.app.session.model.state().bodies.len(), 1);
+}
+
+#[test]
 fn edit_sketch_rolls_back_and_finish_restores() {
     let mut app = sample_app();
     let marker = app.session.doc.marker;

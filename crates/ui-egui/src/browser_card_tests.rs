@@ -606,6 +606,28 @@ fn browser_sketch_rename_stays_inline() {
 }
 
 #[test]
+fn browser_edit_sketch_in_place_keeps_later_sketches_visible() {
+    let mut h = Harness::new();
+    for name in ["Earlier", "Guide"] {
+        h.app.run("sketch.create", json!({"plane":"XY", "name":name})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[10,5]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    h.app.tree.expanded.insert("c0/sketches".into());
+    h.settle();
+    h.step(&json!({"click":{"handle":"row:Earlier"}, "button":"right"})).unwrap();
+    h.step(&json!({"widget":"Edit Sketch in Place"})).unwrap();
+    h.settle();
+    let earlier = h.app.session.doc.find_feature("Earlier").unwrap().id;
+    let guide = h.app.session.doc.find_feature("Guide").unwrap().id;
+    assert_eq!(h.app.session.active_sketch, Some(earlier));
+    assert!(h.app.session.selection.is_empty());
+    assert!(handle_at("row:Guide").is_some());
+    assert!(sketch_visible(&h.app, guide));
+    assert!(h.app.session.model.state().sketch(guide).is_some());
+}
+
+#[test]
 fn browser_sketches_after_history_marker_are_not_listed() {
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY","name":"Earlier"})).unwrap();
