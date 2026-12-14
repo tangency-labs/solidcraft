@@ -224,6 +224,7 @@ pub fn plug(
     for w in walls {
         let wa = w.a.normalized()?;
         if !w.o.is_finite()
+            || !w.r.is_finite()
             || wa.cross(a).len() > 1e-9
             || off_axis(w.o) > tol
             || (w.r - r).abs() > tol
