@@ -600,6 +600,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             turn: _,
             tangent_chain: _,
             edge_radii: _,
+            overflow: _,
         }
         | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _ } => {
             no_face_attachments(f)
@@ -652,6 +653,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             position_in_component: _,
             face_as_drawn: _,
             half_turn_flanks: _,
+            drilled_then_sized: _,
             far: _,
             clearance: _,
         } => {
@@ -681,6 +683,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             starts: _,
             ease_out: _,
             to_bottom: _,
+            clearance: _,
             tip: _,
             chamfer_angle: _,
             chamfer_depth: _,
@@ -753,6 +756,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         FeatureKind::Split {
             body,
             plane,
+            keep_name_at: _,
             tool,
             tool_plane: _,
             tool_sheet: _,
@@ -1115,6 +1119,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         text_params,
         next_component_color_index: _,
         materials,
+        // Display only: which file colour shows over a material's look.
+        file_materials: _,
         print_faces,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
@@ -1239,6 +1245,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         keep_removed,
         kept_names,
         requested_kept_names: _, // Naming provenance never changes evaluated geometry.
+        split_names,
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
@@ -1266,6 +1273,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *touching == b.touching
         && *keep_removed == b.keep_removed
         && *kept_names == b.kept_names
+        && *split_names == b.split_names
         && *profile_frame == b.profile_frame
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order

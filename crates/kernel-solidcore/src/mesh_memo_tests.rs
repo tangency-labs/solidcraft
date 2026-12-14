@@ -111,6 +111,33 @@ fn a_mesh_made_with_the_plan_is_the_mesh_planned_afresh() {
     assert!(same_mesh(&a.mesh_with_plan(&t, &plan).unwrap(), &b.mesh(&t).unwrap()));
 }
 
+/// A placed copy's mesh is made of the plan its share made of the original at that tolerance:
+/// the viewport asks for a copy's display plan first and its mesh next, and the original was
+/// planned a second time for the mesh (every new shared part of a large assembly twice, on the
+/// window thread). Here the share holds, under the display tolerance, the original's plan at a
+/// coarser one, so a mesh made of that plan is told apart from one planned again.
+#[test]
+fn a_placed_copys_mesh_takes_the_plan_its_share_made() {
+    let part = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let t = display_tolerance(part.size());
+    let coarse = crate::MeshTolerance { chord: t.chord * 20.0, angle: None };
+    let at = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [50., -20., 5., 1.]];
+    let share = DisplayShare::new(part.clone());
+    let copy = crate::transform(&part, Vec3::new(50.0, -20.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap().with_display_share(&share, at);
+    let held = share.0.original.mesh_plan_untimed(&coarse).map(MadePlan::new).unwrap();
+    share.0.plans.lock().unwrap().push((t.key(), std::sync::Arc::new(held)));
+    let want = part.mesh(&coarse).unwrap();
+    let afresh = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap().mesh(&t).unwrap();
+    assert_ne!(want.triangles.len(), afresh.triangles.len(), "the two tolerances mesh differently");
+    let mesh = copy.mesh(&t).unwrap();
+    assert_eq!(mesh.triangles, want.triangles, "the copy's mesh planned the original again");
+    assert_eq!(mesh.tri_face, want.tri_face);
+    // Moved into the copy's place, as before.
+    let placed = placed_mesh(&want, &at).unwrap();
+    let far = mesh.positions.iter().zip(&placed.positions).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
+    assert!(far < 1e-9, "{far}");
+}
+
 /// The mesh path is strict about its spec (an angle past the shaping's bound is refused, never
 /// clamped), and a mesh body gives its own triangles with nothing to report.
 #[test]

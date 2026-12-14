@@ -110,6 +110,26 @@ impl Cylinder {
         self.kernel().on_wall(vec(p), tol)
     }
 
+    /// The plane with normal `n`'s section of the cylinder from `a` to `b`, as a rational
+    /// quadratic curve over `[0, 1]` ([`cc::Cylinder::plane_section`]).
+    #[must_use]
+    pub fn plane_section(
+        &self,
+        n: [f64; 3],
+        a: [f64; 3],
+        b: [f64; 3],
+        tol: f64,
+    ) -> Option<solidcore_record::brep::Curve> {
+        self.kernel()
+            .plane_section(vec(n), vec(a), vec(b), tol)
+            .map(
+                |homogeneous| solidcore_record::brep::Curve::RationalSpline {
+                    knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    homogeneous: homogeneous.to_vec(),
+                },
+            )
+    }
+
     /// Whether the line from `a` to `b` is a ruling ([`cc::Cylinder::runs_along_axis`]).
     #[must_use]
     pub fn runs_along_axis(&self, a: [f64; 3], b: [f64; 3], tol: f64) -> bool {

@@ -101,7 +101,6 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         warnings.push("the cadmpeg reader does not provide product metadata; the split files have none".into());
     }
 
-    let children_of = |doc: &Document, parent: u64| -> Vec<u64> { doc.components.iter().filter(|c| c.parent == parent).map(|c| c.id).collect() };
     let is_leaf = |doc: &Document, id: u64| children_of(doc, id).is_empty();
 
     // Unique components under `top`, leaves first (post-order).
@@ -249,7 +248,7 @@ fn file_stem(path: &str, options: &StepOptions) -> String {
 
 /// Safe file-name stem for a product: separators → `_`, drop controls/format/bidi, trim dots and
 /// spaces, rename Windows device names with a leading `_`, empty → `Part`.
-fn sanitize_stem(name: &str) -> String {
+pub(crate) fn sanitize_stem(name: &str) -> String {
     let mut out = String::new();
     for ch in name.trim().chars() {
         match ch {
@@ -294,9 +293,10 @@ fn is_format_or_bidi(c: char) -> bool {
     )
 }
 
-/// ASCII case-folded key so `Gear.sc` and `gear.sc` collide (Windows / macOS; also within one run on Linux).
+/// Case-folded, NFC key so `Gear.sc` and `gear.sc`, `Étagère.sc` and `étagère.sc`, and one name in
+/// its composed and decomposed forms collide (Windows / macOS; also within one run on Linux).
 fn name_key(name: &str) -> String {
-    name.to_ascii_lowercase()
+    solidcraft_io::vfs::name_key(name)
 }
 
 /// File / directory names already in `folder`, keyed by [`name_key`]. Missing folder → empty.
@@ -497,6 +497,14 @@ pub(crate) fn test_fail_clear() {
 }
 
 /// Body names owned by `component` (ownership map first, then model bodies).
+/// The components `parent` holds: those made under it, and those it only places, such as a part
+/// it shares with a subassembly read before it (#30170).
+fn children_of(doc: &Document, parent: u64) -> Vec<u64> {
+    // Gathered once: asking the occurrences again for every component is cubic over a big walk.
+    let placed: HashSet<u64> = doc.occurrences.iter().filter(|o| o.parent == parent).map(|o| o.component).collect();
+    doc.components.iter().filter(|c| c.parent == parent || placed.contains(&c.id)).map(|c| c.id).collect()
+}
+
 fn owned_body_names(source: &Session, component: u64) -> Vec<String> {
     let mut body_names: Vec<String> = source.doc.body_components.iter().filter(|(_, c)| **c == component).map(|(n, _)| n.clone()).collect();
     if body_names.is_empty() {
@@ -541,8 +549,20 @@ fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>]
     let step = step_export_bodies(export, &header).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let sf = solidcraft_io::step_import_feature(step.as_bytes(), &format!("{name}.step")).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
+    let materials: Vec<Option<solidcraft_kernel::FileMaterial>> = sf.import.bodies.iter().map(|b| b.material.clone()).collect();
     if wrap {
-        let _ = import::add_in_component(dest, sf.kind, name, sf.body_names, &sf.invisible, &layers, name, import::Tree::Step(&sf.import), false)?;
+        let _ = import::add_in_component(
+            dest,
+            sf.kind,
+            name,
+            sf.body_names,
+            &sf.invisible,
+            &layers,
+            &materials,
+            name,
+            import::Tree::Step(&sf.import),
+            false,
+        )?;
     } else {
         let _ = import::add_into_component(
             dest,
@@ -553,6 +573,7 @@ fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>]
             sf.body_names,
             &sf.invisible,
             &layers,
+            &materials,
             import::Tree::StepFlat(&sf.import),
             false,
         )?;
@@ -728,7 +749,7 @@ fn save_assembly(
         });
         // A leaf part file has one Import component; keeping it would nest that envelope inside
         // the link. Only a child that is itself an assembly gets `structure`.
-        let child_is_assembly = source.doc.components.iter().any(|c| c.parent == child);
+        let child_is_assembly = !children_of(&source.doc, child).is_empty();
         if structure && child_is_assembly {
             params["structure"] = json!(true);
         }
