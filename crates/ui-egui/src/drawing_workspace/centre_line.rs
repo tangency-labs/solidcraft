@@ -14,6 +14,9 @@
 //! second straight edge places it at once, from `drawing.center_line.between`, and the next click
 //! starts a new set. A set takes one kind of pick: a hole in a set of edges, or an edge in a set of
 //! holes, is refused, saying why ([`placing_for`]).
+//!
+//! With no set started, a click on one outline of a whole cylinder seen from the side places its
+//! axis at once: the centre line from one rim's centre to the other's ([`place_axis`]).
 use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::drawing::centre_circle::HoleFit;
 use solidcraft_engine::doc::{Document, expr::Kind, ids};
@@ -32,6 +35,7 @@ use crate::{
 const OVERSHOOT: &str = "ui.drawing_centre_line_tool.overshoot";
 const FROM_HOLES: &str = "drawing.center_marks.from_holes";
 const BETWEEN: &str = "drawing.center_line.between";
+const AXIS: &str = "drawing.center_line.add";
 const REMOVE_CIRCLE: &str = "drawing.center_circle.remove";
 
 /// The tool's overshoot, kept while it is in hand, and the set being made.
@@ -110,6 +114,7 @@ pub(crate) fn on_sheet(
     }
     if clicked {
         match edge_pick::pick(app, sheet, point, band, true) {
+            Ok(Some((view, pick))) if pick.is_outline() => place_axis(app, &mut draft, view, pick),
             Ok(Some((view, pick))) => match kind_of(app, &pick) {
                 Some(kind) => click_pick(app, &mut draft, (sheet, view), kind, pick),
                 None => app.set_status(tr!("ui.drawing_centre_line_tool.not_a_pick").to_owned(), true),
@@ -119,10 +124,13 @@ pub(crate) fn on_sheet(
         }
     }
     // What a click would take is shaded before the click: a hole or a straight edge of the set's
-    // view and kind, not in the set yet.
+    // view and kind, not in the set yet, or with no set started, an outline seen from the side.
     if let Some((on, pick)) = edge_pick::hovered(app, at, sheet, point, band, true)
-        && let Some(kind) = kind_of(app, &pick)
-        && draft.picks.as_ref().is_none_or(|picks| picks.view == on && picks.kind == kind && !picks.picked.iter().any(|picked| picked.same(&pick)))
+        && match (kind_of(app, &pick), &draft.picks) {
+            (Some(kind), Some(picks)) => picks.view == on && picks.kind == kind && !picks.picked.iter().any(|picked| picked.same(&pick)),
+            (Some(_), None) => true,
+            (None, picks) => picks.is_none() && pick.is_outline() && matches!(pick.shape, Shape::Straight(_)),
+        }
     {
         edge_pick::paint_pick(painter, at, pick.shape, &pick.stroke);
     }
@@ -161,11 +169,7 @@ fn click_pick(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), 
             return;
         }
         Some(picks) if picks.kind != kind => {
-            let why = match picks.kind {
-                SetOf::Holes => tr!("ui.drawing_centre_line_tool.mixed_holes"),
-                SetOf::Edges => tr!("ui.drawing_centre_line_tool.mixed_edges"),
-            };
-            app.set_status(why.to_owned(), true);
+            say_mixed(app, picks.kind);
             return;
         }
         Some(picks) => picks.picked.clone(),
@@ -178,6 +182,43 @@ fn click_pick(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), 
         None => picked.push(pick),
     }
     change_set(app, draft, (sheet, view), kind, picked);
+}
+
+/// Says on the status line that a set of `kind` takes only picks of its own kind.
+fn say_mixed(app: &mut SolveApp, kind: SetOf) {
+    let why = match kind {
+        SetOf::Holes => tr!("ui.drawing_centre_line_tool.mixed_holes"),
+        SetOf::Edges => tr!("ui.drawing_centre_line_tool.mixed_edges"),
+    };
+    app.set_status(why.to_owned(), true);
+}
+
+/// A click on an outline (`pick`) of view `view`: with no set started, the centre line on the axis
+/// of the whole cylinder it outlines, from one rim's centre to the other's, in one undo step. It is
+/// refused, saying why, for the outline of part of a cylinder (a fillet's quarter round, which has
+/// no rim to rim length), of a face on no cylinder, or of one without two rims.
+fn place_axis(app: &mut SolveApp, draft: &mut Draft, view: u64, pick: Picked) {
+    if let Some(picks) = &draft.picks {
+        say_mixed(app, picks.kind);
+        return;
+    }
+    let pick = edge_pick::with_outline(app, view, pick);
+    let rims = pick.ends.filter(|_| pick.outline.is_some() && !pick.is_part_of_cylinder());
+    let Some([a, b]) = rims else {
+        app.set_status(tr!("ui.drawing_centre_line_tool.not_axis").to_owned(), true);
+        return;
+    };
+    let placed = overshoot_mm(&app.session.doc, &draft.overshoot).and_then(|overshoot_mm| {
+        let line = json!({"view": ids::encode(view), "a": pick.centre_of(a), "b": pick.centre_of(b), "overshoot_mm": overshoot_mm});
+        app.run(AXIS, line)
+    });
+    match placed {
+        Ok(_) => draft.refused = None,
+        Err(why) => {
+            app.set_status(why.clone(), true);
+            draft.refused = Some(why);
+        }
+    }
 }
 
 /// Changes the set being made to `picked`, of `kind`, on view `view` of sheet `sheet`, in one undo

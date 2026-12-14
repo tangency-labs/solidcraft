@@ -2527,6 +2527,48 @@ fn center_line_between_two_clicked_edges_places_a_midline_and_a_bisector() {
     assert_eq!((picked(&h.app), centre_records(&h)), (1, (0, 0, 0)), "the edge stays picked, alone");
 }
 
+/// One click on a cylinder's outline, seen from the side, places its axis (#32487): the centre line
+/// from one rim's centre to the other's, run past each by the tool's overshoot, in one undo step,
+/// with the tool still in hand. The Ø12 rod's rims are its ends at x = 0 and x = 100 on its axis.
+/// A rounded corner's outline (part of a cylinder) and a torus's are refused, saying why, and so is
+/// an outline clicked into a set already started.
+#[test]
+fn center_line_on_a_cylinder_outline_places_its_axis() {
+    let mut h = rod_dimensioning();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    click_paper(&mut h, 140.0, 183.0);
+    assert_eq!((centre_records(&h), h.app.session.undo.len()), ((0, 1, 0), undo + 1), "one click, one line, one undo step ({:?})", status(&h));
+    assert_eq!(crate::drawing_workspace::centre_line::picked(&h.app), 0, "it starts no set");
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "the tool stays in hand");
+    let (ends, record) = only_centre_line(&mut h);
+    let on_axis = ends.iter().zip([[0.0, 0.0], [100.0, 0.0]]).all(|(got, want)| (got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6);
+    assert!(on_axis, "rim centre to rim centre, on the axis: {ends:?}");
+    assert_eq!(record["overshoot_mm"], 2.0, "{record}");
+    assert!(record["a"]["centre"] == true && record["b"]["centre"] == true, "each end is a rim's centre: {record}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(30);
+    // The rod's left end, a rim seen edge on, starts a set of edges: an outline then is refused.
+    click_paper(&mut h, 115.0, 180.0);
+    assert_eq!(crate::drawing_workspace::centre_line::picked(&h.app), 1);
+    click_paper(&mut h, 140.0, 183.0);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.mixed_edges")));
+    assert_eq!(centre_records(&h), (0, 0, 0));
+
+    let (mut h, _, corner, ring_top) = block_and_torus();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    for (what, at) in [("a rounded corner", corner), ("a torus", ring_top)] {
+        h.app.status = None;
+        h.frames(30);
+        click_paper(&mut h, at.0, at.1);
+        assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.not_axis")), "{what}");
+        assert_eq!((centre_records(&h), h.app.session.undo.len()), ((0, 0, 0), undo), "{what}: nothing changes");
+    }
+}
+
 /// A plate 100 × 80 × 20 mm in component Part, placed once, seen face on in a 1:2 front view centred
 /// at (140, 180) on A3, with a parts list, in the Drawing workspace: on paper the plate's bottom edge
 /// is y = 175 from x = 115 to 165. The harness and Part's occurrence.
