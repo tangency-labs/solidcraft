@@ -479,6 +479,15 @@ fn a_g2_rounds_jets_hold_its_definition_over_a_box() {
     rows_hold_the_definition(&k, &def);
 }
 
+/// [`a_g2_rounds_jets_hold_its_definition_over_a_box`] at contact order 3 (the most
+/// `fillet_edges` builds) and thumbweight 0.7: four jets of each foot.
+#[test]
+fn a_g3_rounds_jets_hold_its_definition_over_a_box() {
+    let (k, def) = wr698_root_with(3, 0.7);
+    assert!(section_enclosable(&def) && !definition_enclosable(&def));
+    rows_hold_the_definition(&k, &def);
+}
+
 /// [`a_rounds_rows_hold_its_definition_over_a_box`] on the round reparameterized onto
 /// `[0, 3] x [0, 0.7]`, as an offset of a round leaves it: its map from the net's `(u, v)` to
 /// the definition's `(s, t)` then takes the net's knots to no float exactly, so a box at a
