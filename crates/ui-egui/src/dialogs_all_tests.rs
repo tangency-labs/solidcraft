@@ -2618,6 +2618,39 @@ fn surface_extend_editor_keeps_a_fixed_plane_in_a_placed_component() {
     assert_eq!(shown(&mut h), before, "OK without a change moved the placed component's extension");
 }
 
+/// Edit Feature of a Draft in a turned component sends its pull direction in the same world
+/// frame as its fixed neutral plane, so OK without a change keeps the faces and areas.
+#[test]
+fn draft_editor_keeps_a_fixed_plane_in_a_turned_component() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let plane = json!({"origin": [0.0, 0.0, 5.0], "normal": [0.0, 0.0, 1.0]});
+    let id = h.app.run("solid.draft", json!({"faces": [[0, 15, 10]], "body": "Block", "angle": 5, "neutral": plane})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let occurrence = h.app.session.doc.occurrences.last().map(|o| o.id).unwrap_or_default();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
+    let shown = |h: &mut Harness| {
+        let measured = h.app.run("inspect.measure", json!({})).unwrap();
+        measured["bodies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| format!("{} {} {}", b["name"], b["kernel"]["faces"], b["area_mm2"].as_f64().unwrap().round()))
+            .collect::<Vec<_>>()
+    };
+    let before = shown(&mut h);
+    h.app.edit_feature(id);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("edit draft: {e}"));
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (name, sent) in commands {
+        h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+    }
+    assert_eq!(shown(&mut h), before, "OK without a change moved the turned component's draft");
+}
+
 /// Trim's kept fixed plane is dropped when another tool is picked, by a click or a box, so
 /// deselecting the replacement does not bring the old plane back.
 #[test]
