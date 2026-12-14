@@ -6087,3 +6087,163 @@ fn a_chain_and_a_baseline_on_a_step_start_each_extension_past_its_in_line_edge()
         assert!(same_points(&starts, &want, 1e-9), "{kind}: {starts:?}");
     }
 }
+
+/// Each of `reply`'s extension lines' starts, leftmost first.
+fn extension_starts_by_x(reply: &Value) -> Vec<Vec2> {
+    let mut starts: Vec<Vec2> = layout_lines(reply, "extension_lines").iter().map(|line| line[0]).collect();
+    starts.sort_by(|a, b| a.x.total_cmp(&b.x));
+    starts
+}
+
+/// #32542: attach moves one end of a dimension that reads onto another corner, as one undo step,
+/// keeping its id, view, offset, text place and decimals. On the step ([`step`]), a horizontal linear
+/// from the bottom left corner (160, 120) to the riser's foot (200, 150), its line above the part,
+/// reads 40, its extension lines starting past the outline's left side (160, 181) and past the riser
+/// (200, 181). Its end `b` attached to the base edge's far corner (240, 150) reads 80, and that end's
+/// extension line starts a gap above the corner (240, 151): none runs along the riser or the base's
+/// top edge. Undone, the drawing is as it was; redone, as the attach left it.
+#[test]
+fn attach_moves_one_end_to_another_corner_in_one_undo_step() {
+    let (mut s, view) = drawn_from_the_front(step());
+    let kind = json!({"linear": {"a": [0, 0, 0], "b": [40, 0, 30], "direction": "horizontal"}});
+    let added = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": kind, "line_through_mm": [200.0, 200.0], "decimals": 1}));
+    reads(&added, 40.0, "40.0");
+    assert!(same_points(&extension_starts_by_x(&added), &[Vec2::new(160.0, 181.0), Vec2::new(200.0, 181.0)], 1e-9), "{added}");
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let steps = s.undo.len();
+    let attached = run(&mut s, ATTACH, json!({"dimension": added["dimension"], "slot": "b", "pick": {"corner": [80, 0, 30]}}));
+    reads(&attached, 80.0, "80.0");
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    assert_eq!((&attached["dimension"], &attached["view"]), (&added["dimension"], &added["view"]));
+    let (was, now) = (&added["record"], &attached["record"]);
+    for field in ["offset_mm", "text", "decimals"] {
+        assert_eq!(was[field], now[field], "{field} stays");
+    }
+    assert_eq!(was["kind"]["linear"]["a"], now["kind"]["linear"]["a"], "end `a` stays");
+    assert_ne!(was["kind"]["linear"]["b"], now["kind"]["linear"]["b"], "end `b` moved");
+    assert!(same_points(&extension_starts_by_x(&attached), &[Vec2::new(160.0, 181.0), Vec2::new(240.0, 151.0)], 1e-9), "{attached}");
+    let after = s.drawing("test").unwrap().to_json().unwrap();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), after);
+}
+
+/// An attach that doesn't fit is refused in add's words, and the drawing and its undo steps stay as
+/// they were: both ends on one point, a pick of another kind than the slot's reference, a slot the
+/// dimension hasn't got, a length's end given an edge, a pick that names nothing, a dimension the
+/// drawing hasn't got, and unknown keys.
+#[test]
+fn attach_refuses_both_ends_on_one_point() {
+    let (mut s, view) = front_view();
+    let linear = add(&mut s, view, json!({"linear": {"a": [0, 0, 0], "b": [80, 0, 0]}}))["dimension"].clone();
+    let length = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}))["dimension"].clone();
+    let (before, steps) = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
+    let call = |dimension: &Value, slot: Value, pick: Value| json!({"dimension": dimension, "slot": slot, "pick": pick});
+    let cases = [
+        (call(&linear, json!("b"), json!({"corner": [0, 0, 0]})), "a segment or edge has no length"),
+        (call(&linear, json!("a"), json!({"edge": [40, 0, 30]})), "this reference is a corner: give {corner: …}"),
+        (call(&linear, json!("edge"), json!({"corner": [80, 0, 30]})), "slots are `a` and `b`, its corners"),
+        (call(&length, json!("edge"), json!({"corner": [80, 0, 30]})), "this reference is an edge: give {edge: …}"),
+        (call(&length, json!("a"), json!({"edge": [40, 0, 0]})), "a length's ends `a` and `b` take {corner: …}"),
+        (call(&length, json!("edge"), json!({"edge": [40, 20, 15]})), "no edge at [40, 20, 15]"),
+        (call(&json!(ids::encode(99)), json!("a"), json!({"corner": [0, 0, 0]})), "the drawing has no dimension"),
+        (json!({"dimension": linear, "slot": "a", "pick": {"corner": [0, 0, 30]}, "set": {}}), "unknown field `set`"),
+    ];
+    for (p, why) in cases {
+        let e = s.execute(ATTACH, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+        assert!(e.contains(why), "{p}: {e}");
+    }
+    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
+}
+
+/// #32542 Q3: a corner given for one end of a length makes it a linear dimension from the length's
+/// other end, measuring the way the length did, in one undo step with its id and place kept. The box's
+/// top front edge's length is aligned, so it measures along the view's x. Given the bottom right corner
+/// (80, 0, 0) for one end: with the left end kept, it reads 80 along x, though the two corners are not
+/// level; with the right end kept, the two corners line up across x, so it is refused as reading 0.
+#[test]
+fn attach_turns_a_length_into_a_linear_along_its_old_direction() {
+    let (mut s, view) = front_view();
+    let length = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
+    let id = length["dimension"].clone();
+    let p = |slot: &str| json!({"dimension": id, "slot": slot, "pick": {"corner": [80, 0, 0]}});
+    let tried = ["a", "b"].map(|slot| s.scratch().execute(ATTACH, &p(slot)).map(drop).map_err(|e| e.to_string()));
+    let slot = match &tried {
+        [Ok(()), Err(e)] if e.contains("would read 0") => "a",
+        [Err(e), Ok(())] if e.contains("would read 0") => "b",
+        other => panic!("one end keeps the top left corner, the other the top right: {other:?}"),
+    };
+    let steps = s.undo.len();
+    let linear = run(&mut s, ATTACH, p(slot));
+    reads(&linear, 80.0, "80.00");
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    assert_eq!(linear["dimension"], id);
+    for field in ["offset_mm", "text", "decimals"] {
+        assert_eq!(linear["record"][field], length["record"][field], "{field} stays");
+    }
+    let record: Dimension = serde_json::from_value(linear["record"].clone()).unwrap();
+    let DimensionKind::Linear { direction: LinearDirection::Along(along), reading: Reading::Projected, .. } = record.kind else {
+        panic!("a linear dimension along the length's line: {linear}")
+    };
+    assert!(along.y.abs() < 1e-9 && along.x.abs() > 1.0, "{linear}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": id}))["record"], length["record"], "undone, the length again");
+}
+
+/// A dry run of attach answers what the attach made next answers, and changes nothing: not the
+/// drawing, its undo steps or whether it needs saving. The box's bottom corners, the right one moved to
+/// the top right corner: 85.44 aligned.
+#[test]
+fn attach_dry_run_changes_nothing() {
+    let (mut s, view) = front_view();
+    let id = add(&mut s, view, json!({"linear": {"a": [0, 0, 0], "b": [80, 0, 0]}}))["dimension"].clone();
+    let p = json!({"dimension": id, "slot": "b", "pick": {"corner": [80, 0, 30]}});
+    let before = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len(), s.is_dirty());
+    let mut dry = p.clone();
+    dry["dry_run"] = json!(true);
+    let mut answered = run(&mut s, ATTACH, dry);
+    assert_eq!(answered.as_object_mut().and_then(|o| o.remove("dry_run")), Some(json!(true)), "{answered}");
+    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len(), s.is_dirty()), before);
+    let attached = run(&mut s, ATTACH, p);
+    assert!(attached.get("dry_run").is_none(), "{attached}");
+    assert_eq!(answered, attached);
+    reads(&attached, 7300f64.sqrt(), "85.44");
+}
+
+/// A hostile value in each place of attach's parameters, at every depth (the slot, the pick's kind,
+/// its corner's edges and path, an intersection's lines, `dry_run`): never a panic, and the drawing
+/// keeps its rules.
+#[test]
+fn hostile_attach_params_never_panic() {
+    let (mut s, view) = front_view();
+    let linear = add(&mut s, view, json!({"linear": {"a": [0, 0, 0], "b": [80, 0, 0]}}))["dimension"].clone();
+    let length = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}))["dimension"].clone();
+    let chain = add(&mut s, view, json!({"chain": {"points": [[0, 0, 0], [80, 0, 0], [80, 0, 30]]}}))["dimension"].clone();
+    let corner = json!({"edges": [{"body": "Box", "index": 0}, {"point": [0, 0, 15]}], "path": [1]});
+    let calls = [
+        json!({"dimension": linear, "slot": "b", "pick": {"corner": corner}, "dry_run": true}),
+        json!({"dimension": length, "slot": "a", "pick": {"corner": [80, 0, 0]}}),
+        json!({"dimension": length, "slot": "edge", "pick": {"edge": {"body": "Box", "index": 0, "path": [1]}}}),
+        json!({"dimension": chain, "slot": 1, "pick": {"corner": {"intersection": {"a": {"edge": [40, 0, 30]}, "b": {"axis": [0, 0, 15]}}}}}),
+    ];
+    let mut values = crate::tests::hostile_values();
+    values.extend([json!({"body": "Box", "index": u64::MAX}), json!({"edges": []}), json!([1e308, 0, 0]), json!("x".repeat(600)), json!(63)]);
+    let mut internal = Vec::new();
+    for template in calls {
+        let mut at = Vec::new();
+        places(&template, String::new(), &mut at);
+        for (place, value) in at.iter().flat_map(|place| values.iter().map(move |value| (place, value))) {
+            let mut p = template.clone();
+            if let Some(slot) = p.pointer_mut(place) {
+                *slot = value.clone();
+            }
+            let mut copy = s.scratch();
+            if let Err(crate::EngineError::Internal(_, msg)) = copy.execute(ATTACH, &p) {
+                internal.push(format!("{p}: {msg}"));
+            }
+            copy.doc.drawings.iter().for_each(|d| d.validate().unwrap());
+        }
+    }
+    assert!(internal.is_empty(), "attach panicked:\n{}", internal.join("\n"));
+}

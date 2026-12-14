@@ -1,10 +1,10 @@
-//! `drawing.dimension.add`, `.edit`, `.repair` and `.inspect` (W19d, #4896; B5, #4892): a dimension
-//! on a saved view of the open drawing, its settings, a new name for a reference it lost, and what
-//! it reads now. What a dimension measures is picked (a point, or an edge's index) and saved by
-//! name, never by the point picked ([`solidcraft_doc::Document::edge_reference`]); its value comes
-//! from the model each time it is read ([`solidcraft_doc::Document::resolve_dimensions`]). Adding,
-//! editing and repairing are one undo step of the drawing each, and none of the commands evaluates
-//! the model.
+//! `drawing.dimension.add`, `.edit`, `.repair`, `.attach` and `.inspect` (W19d, #4896; B5, #4892;
+//! #32542): a dimension on a saved view of the open drawing, its settings, a new name for a reference
+//! it lost, a reference moved onto something else, and what it reads now. What a dimension measures
+//! is picked (a point, or an edge's index) and saved by name, never by the point picked
+//! ([`solidcraft_doc::Document::edge_reference`]); its value comes from the model each time it is read
+//! ([`solidcraft_doc::Document::resolve_dimensions`]). Adding, editing, repairing and attaching are one
+//! undo step of the drawing each, and none of the commands evaluates the model.
 
 use std::sync::Arc;
 
@@ -33,8 +33,9 @@ use crate::drawing_scene::{NO_PLACE, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
-    AddParams, ArrowResult, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam, EditParams, EditResult,
-    FaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam, SlotParam, ToleranceParam,
+    AddParams, ArrowResult, AttachParams, AttachPickParam, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet,
+    EdgeParam, EditParams, EditResult, FaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam,
+    SlotParam, ToleranceParam,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -47,6 +48,8 @@ const INSPECT: &str = "drawing.dimension.inspect";
 const INSPECT_CONTRACT: TypedContract<InspectParams> = TypedContract::new();
 const REPAIR: &str = "drawing.dimension.repair";
 const REPAIR_CONTRACT: TypedContract<RepairParams> = TypedContract::new();
+const ATTACH: &str = "drawing.dimension.attach";
+const ATTACH_CONTRACT: TypedContract<AttachParams> = TypedContract::new();
 
 /// How far a new dimension's line is from what it measures, on paper, until a dimension style
 /// gives it (D1). A new linear, length or chain dimension takes its side ([`side_by_default`]).
@@ -113,6 +116,22 @@ pub static COMMANDS: &[CommandSpec] = &[
              of the slot's kind passes back as it stands → what drawing.dimension.inspect answers for it. Saved by name; its id, \
              view, place and settings stay, and one the view can't measure is refused. One undo step; no model is evaluated.",
         ),
+    CommandSpec::new(ATTACH, "Attach Drawing Dimension", crate::checked!("drawing.dimension.attach", attach)).begins_edit()
+        .icon("dimension")
+        .in_drawing()
+        .doc_only()
+        .contract(&ATTACH_CONTRACT)
+        .output(output_schema_for::<DimensionResult>)
+        .params(
+            "dimension: its id; slot: which of its references, as repair names them, and a length's two ends `a` (its first end \
+             as measured) and `b`; pick: what that reference goes onto, {edge}, {corner} or {face}, each as add takes it, path? \
+             included; dry_run?: true to answer what it would make, changing nothing → what drawing.dimension.inspect answers for it. \
+             A reference that reads moves as well as a lost or ambiguous one, and it is named as add names a pick. A corner for a \
+             length's end makes it a linear dimension from its other end, measured the way the length was (an aligned, projected \
+             length along the line its view showed); two silhouettes of one cylinder make its cylinder dimension, as add has it. Its \
+             id, view, place and settings stay; one its view can't measure, or on a part it doesn't draw, is refused in add's words. \
+             Saved by name. One undo step, none when nothing changes; no model is evaluated.",
+        ),
     CommandSpec::new(INSPECT, "Inspect Drawing Dimension", crate::checked!("drawing.dimension.inspect", inspect))
         .icon("inspect")
         .in_drawing()
@@ -166,13 +185,11 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     // Which bodies this view draws, before the picks borrow `s`. A corner two bodies share is the
     // one the view draws (#25952). A view that can't be resolved keeps today's errors.
     let drawn = crate::drawing_view::drawn_view(s, &record, view).ok();
+    let names = Names { s, drawn: drawn.as_ref(), cmd: ADD };
     let (doc, model) = (&s.doc, &s.model);
-    let edge = |e: &EdgeParam| doc.edge_reference(model, &e.pick, &e.path).map_err(|why| bad(ADD, why.to_string()));
-    let corner = |c: &CornerParam| {
-        doc.corner_reference_drawn(model, &c.pick, &c.path, |name| body_is_drawn(drawn.as_ref(), &c.path, name))
-            .map_err(|why| bad(ADD, why.to_string()))
-    };
-    let face = |f: &FaceParam| doc.face_reference(model, &f.pick, &f.path).map_err(|why| bad(ADD, why.to_string()));
+    let edge = |e: &EdgeParam| names.edge(e);
+    let corner = |c: &CornerParam| names.corner(c);
+    let face = |f: &FaceParam| names.face(f);
     let choose_diameter = matches!(request.kind, KindParam::Radial { diameter: None, .. });
     let kind = match request.kind {
         KindParam::Linear { a, b, direction, reading } => DimensionKind::Linear {
@@ -263,6 +280,30 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         Ok(())
     })?;
     answer(s, ADD, id)
+}
+
+/// How `drawing.dimension.add` names what its picks pick, each on its own occurrence path: a corner
+/// among the bodies the view draws when `drawn` has the view (#25952), else among every body. One
+/// rule for add and attach.
+struct Names<'a> {
+    s: &'a Session,
+    drawn: Option<&'a crate::drawing_view::DrawnView>,
+    cmd: &'static str,
+}
+
+impl Names<'_> {
+    fn edge(&self, e: &EdgeParam) -> Result<ModelEdge> {
+        self.s.doc.edge_reference(&self.s.model, &e.pick, &e.path).map_err(|why| bad(self.cmd, why.to_string()))
+    }
+
+    fn corner(&self, c: &CornerParam) -> Result<ModelPoint> {
+        let drawn = |name: &str| body_is_drawn(self.drawn, &c.path, name);
+        self.s.doc.corner_reference_drawn(&self.s.model, &c.pick, &c.path, drawn).map_err(|why| bad(self.cmd, why.to_string()))
+    }
+
+    fn face(&self, f: &FaceParam) -> Result<ModelFace> {
+        self.s.doc.face_reference(&self.s.model, &f.pick, &f.path).map_err(|why| bad(self.cmd, why.to_string()))
+    }
 }
 
 /// The kind of an overall width or height of `body` on view `view` of `record`: its two bounding
@@ -543,11 +584,18 @@ impl Slot<'_> {
                 }
             }
             (Slot::Face(face), PickParam::Face(p)) => *face = doc.face_reference(model, p, &face.path).map_err(named)?,
-            (Slot::Edge(_), _) => return Err(bad(cmd, "this reference is an edge: give {edge: …}")),
-            (Slot::Point(_), _) => return Err(bad(cmd, "this reference is a corner: give {corner: …}")),
-            (Slot::Face(_), _) => return Err(bad(cmd, "this reference is a face: give {face: …}")),
+            (reference, _) => return Err(reference.refused(cmd)),
         }
         Ok(())
+    }
+
+    /// Why a pick of another kind doesn't go into this reference: the kind it takes.
+    fn refused(&self, cmd: &str) -> EngineError {
+        match self {
+            Slot::Edge(_) => bad(cmd, "this reference is an edge: give {edge: …}"),
+            Slot::Point(_) => bad(cmd, "this reference is a corner: give {corner: …}"),
+            Slot::Face(_) => bad(cmd, "this reference is a face: give {face: …}"),
+        }
     }
 }
 
@@ -572,8 +620,15 @@ pub(super) fn repair_reference(s: &mut Session, cmd: &str, now: Status, put: imp
 /// The reference of `kind` that `slot` names: a linear dimension's corners `a` and `b`, a length's
 /// or a radial one's `edge`, an angle's edges `a` and `b`, a chain's points by number, a set's `origin`
 /// and its targets by number, a cylinder's,
-/// a sphere's or a cone's `face`, and the faces `a` and `b` of silhouettes (each keeps its side) or of faces.
+/// a sphere's or a cone's `face`, and the faces `a` and `b` of silhouettes (each keeps its side) or of faces:
+/// a repair's ([`slot_as`]).
 fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
+    slot_as(kind, slot, REPAIR)
+}
+
+/// The reference of `kind` that `slot` names, as [`slot`] says, refused in `cmd`'s name for a slot
+/// `kind` hasn't got: one list for repair and attach.
+fn slot_as(kind: &mut DimensionKind, slot: SlotParam, cmd: &str) -> Result<Slot<'_>> {
     let fits = slots(kind);
     let found = match kind {
         DimensionKind::Linear { a, b, .. } => a_or_b(slot, a, b).map(Slot::Point),
@@ -594,7 +649,7 @@ fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
         DimensionKind::Silhouettes { a, b, .. } => a_or_b(slot, &mut a.face, &mut b.face).map(Slot::Face),
         DimensionKind::Faces { a, b, .. } => a_or_b(slot, a, b).map(Slot::Face),
     };
-    found.ok_or_else(|| bad(REPAIR, format!("this dimension's slots are {fits}")))
+    found.ok_or_else(|| bad(cmd, format!("this dimension's slots are {fits}")))
 }
 
 /// `a` for slot `a`, `b` for slot `b`, and nothing for any other.
@@ -619,6 +674,108 @@ fn slots(kind: &DimensionKind) -> String {
         DimensionKind::Cylinder { .. } | DimensionKind::Sphere { .. } | DimensionKind::Cone { .. } => "`face`".into(),
         DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => "`a` and `b`, its faces".into(),
     }
+}
+
+fn attach(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: AttachParams = crate::schema::read(ATTACH, p)?;
+    if request.dry_run == Some(true) {
+        // As add's dry run: the attach itself, on a copy of the session, so nothing it does stays.
+        let mut reply = attached(&mut s.scratch(), &request)?;
+        reply["dry_run"] = json!(true);
+        return Ok(reply);
+    }
+    attached(s, &request)
+}
+
+/// The dimension `request` names, with the reference its slot names put onto its pick
+/// ([`attached_kind`]), kept as one undo step, and what inspect answers for it. Its id, view, place
+/// and settings stay. Checked as add checks a new one: on parts its view draws, read before it is
+/// kept (one its view can't measure would show nothing), and its anchors clear of its view's breaks.
+fn attached(s: &mut Session, request: &AttachParams) -> Result<Value> {
+    let id = request.dimension.0;
+    let unknown = || no_dimension(ATTACH, id);
+    let mut copy = Drawing::clone(s.drawing(ATTACH)?);
+    let dimension = copy.dimension(id).ok_or_else(unknown)?.clone();
+    let kind = {
+        let drawn = crate::drawing_view::drawn_view(s, &copy, dimension.view).ok();
+        let names = Names { s, drawn: drawn.as_ref(), cmd: ATTACH };
+        attached_kind(s, &copy, &dimension, request.slot, &request.pick, &names)?
+    };
+    check_drawn(s, &copy, dimension.view, kind.references(), ATTACH)?;
+    let record = copy.dimension_index(id).and_then(|at| copy.dimensions.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
+    record.kind = kind;
+    let read = crate::drawing_view::ViewSessions::new(s)
+        .read_on(&copy, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
+        .map_err(|e| bad(ATTACH, e.to_string()))?;
+    if let Some(resolved) = read.first() {
+        if let Status::Unmeasurable(why) = &resolved.status {
+            return Err(bad(ATTACH, why.clone()));
+        }
+        let now = copy.dimension(id).ok_or_else(unknown)?;
+        super::drawing_break::check_dimension_anchors(&copy, now, resolved, ATTACH)?;
+    }
+    s.edit_drawing(ATTACH, |d| {
+        *d = copy;
+        Ok(())
+    })?;
+    answer(s, ATTACH, id)
+}
+
+/// `dimension`'s kind with the reference `slot_param` names put onto `pick`, named as add names a
+/// pick ([`Names`]), and made another kind of its family where add would make it: a corner for a
+/// length's end makes a linear dimension ([`length_to_linear`]), and two silhouettes of one cylinder
+/// its cylinder dimension. A reference that still finds what it names moves too, unlike a repair's.
+fn attached_kind(
+    s: &Session,
+    d: &Drawing,
+    dimension: &Dimension,
+    slot_param: SlotParam,
+    pick: &AttachPickParam,
+    names: &Names,
+) -> Result<DimensionKind> {
+    if matches!(dimension.kind, DimensionKind::Length { .. }) && matches!(slot_param, SlotParam::A | SlotParam::B) {
+        let AttachPickParam::Corner(corner) = pick else { return Err(bad(ATTACH, "a length's ends `a` and `b` take {corner: …}")) };
+        return length_to_linear(s, d, dimension, slot_param == SlotParam::A, corner, names);
+    }
+    let mut kind = dimension.kind.clone();
+    match (slot_as(&mut kind, slot_param, ATTACH)?, pick) {
+        (Slot::Edge(edge), AttachPickParam::Edge(p)) => *edge = names.edge(p)?,
+        (Slot::Point(point), AttachPickParam::Corner(p)) => *point = names.corner(p)?,
+        (Slot::Face(face), AttachPickParam::Face(p)) => *face = names.face(p)?,
+        (reference, _) => return Err(reference.refused(ATTACH)),
+    }
+    if let DimensionKind::Silhouettes { a, b, direction } = &kind {
+        kind = s.doc.silhouettes_kind(&s.model, a.clone(), b.clone(), Some(*direction)).map_err(|why| bad(ATTACH, why.to_string()))?;
+    }
+    Ok(kind)
+}
+
+/// A length given `corner` for one end (`first`: its first end as measured, else its second): a
+/// linear dimension from its other end, named as the corner it is there, to `corner` (#32542, Q3).
+/// It measures the way the length did, so the new end changes how far it reads, not which way: an
+/// aligned, projected length along the line its view showed; any other direction and reading as they
+/// were. Refused when the length's edge isn't found, or the end it keeps isn't a corner (as a round
+/// edge's line seen edge-on ends).
+fn length_to_linear(s: &Session, d: &Drawing, dimension: &Dimension, first: bool, corner: &CornerParam, names: &Names) -> Result<DimensionKind> {
+    let DimensionKind::Length { edge, direction, reading } = &dimension.kind else {
+        return Err(bad(ATTACH, "only a length's ends are `a` and `b` here"));
+    };
+    // Read on this design, where the picks are named, not where its view draws the parts.
+    let read = s.doc.resolve_dimensions(&s.model, d, &[dimension.id]).map_err(|e| bad(ATTACH, e.to_string()))?;
+    let ends = read.first().and_then(|r| Some([*r.points.first()?, *r.points.get(1)?]));
+    let [start, end] = ends.ok_or_else(|| bad(ATTACH, "this length's edge isn't found: repair it, then move its ends"))?;
+    let kept = names.corner(&CornerParam { pick: CornerPick::Point(if first { end } else { start }), path: edge.path.clone() })?;
+    let moved = names.corner(corner)?;
+    let direction = match (direction, reading) {
+        (LinearDirection::Aligned, Reading::Projected) => {
+            let basis = d.resolve_view(dimension.view).map_err(|why| bad(ATTACH, why.to_string()))?.basis;
+            let run = end - start;
+            LinearDirection::Along(Vec2::new(run.dot(basis.x), run.dot(basis.y)))
+        }
+        (other, _) => *other,
+    };
+    let (a, b) = if first { (moved, kept) } else { (kept, moved) };
+    Ok(DimensionKind::Linear { a, b, direction, reading: *reading })
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {

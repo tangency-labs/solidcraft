@@ -163,6 +163,7 @@ drawing.close                     a drawing: its tests in crates/engine/src/cmd/
 drawing.create                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.delete                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.add             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.dimension.attach          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.edit            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.from_model      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.inspect         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs

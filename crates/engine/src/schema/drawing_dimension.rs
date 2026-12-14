@@ -29,6 +29,7 @@ const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {ed
 const CORNER: &str =
     "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc} or {intersection: {a, b}}, with path?";
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}; a candidate of the slot's kind passes as it stands";
+const ATTACH_PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}, each as add takes it, path? included";
 const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, or a chain's point or a set's target by its number from 0";
 /// The most numbered slots a dimension has: a chain's points or a set's targets.
 const NUMBERED_SLOTS: usize = if MAX_CHAIN_POINTS > MAX_SET_TARGETS { MAX_CHAIN_POINTS } else { MAX_SET_TARGETS };
@@ -64,7 +65,16 @@ pub enum PickParam {
     Face(EdgePick),
 }
 
-/// Which reference of a dimension a repair is for.
+/// What an attach puts into a reference, by the reference's kind: as `drawing.dimension.add` picks
+/// one, path included, so an end can go onto another occurrence's part.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttachPickParam {
+    Edge(EdgeParam),
+    Corner(CornerParam),
+    Face(FaceParam),
+}
+
+/// Which reference of a dimension a repair or an attach is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SlotParam {
     A,
@@ -126,6 +136,11 @@ fn edge_pick(v: &Value) -> Result<EdgePick, String> {
 fn edge_param(v: &Value) -> Result<EdgeParam, String> {
     let path = path(v.get("path"))?;
     Ok(EdgeParam { pick: edge_pick(v)?, path })
+}
+
+fn face_param(v: &Value) -> Result<FaceParam, String> {
+    let path = path(v.get("path"))?;
+    Ok(FaceParam { pick: pick(v, "a face", FACE)?, path })
 }
 
 fn line_pick(v: &Value, default_path: &[u64], has_outer_path: bool, for_repair: bool) -> Result<LinePick, String> {
@@ -208,6 +223,18 @@ fn pick_param(v: &Value) -> Result<PickParam, String> {
     }
 }
 
+/// An attach's pick: one kind, its own path kept, as add reads it.
+fn attach_pick(v: &Value) -> Result<AttachPickParam, String> {
+    let o = keys(v, &["edge", "corner", "face"], ATTACH_PICK)?;
+    let (kind, inner) = o.iter().next().filter(|_| o.len() == 1).ok_or_else(|| ATTACH_PICK.to_string())?;
+    match kind.as_str() {
+        "edge" => edge_param(inner).map(AttachPickParam::Edge),
+        "corner" => corner_param(inner).map(AttachPickParam::Corner),
+        "face" => face_param(inner).map(AttachPickParam::Face),
+        _ => Err(ATTACH_PICK.to_string()),
+    }
+}
+
 fn slot_param(v: &Value) -> Result<SlotParam, String> {
     match v {
         Value::String(s) => match s.as_str() {
@@ -225,6 +252,12 @@ fn slot_param(v: &Value) -> Result<SlotParam, String> {
 impl<'de> Deserialize<'de> for PickParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         pick_param(&Value::deserialize(d)?).map_err(D::Error::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for AttachPickParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        attach_pick(&Value::deserialize(d)?).map_err(D::Error::custom)
     }
 }
 
@@ -248,9 +281,7 @@ impl<'de> Deserialize<'de> for CornerParam {
 
 impl<'de> Deserialize<'de> for FaceParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let v = Value::deserialize(d)?;
-        let path = path(v.get("path")).map_err(D::Error::custom)?;
-        Ok(FaceParam { pick: pick(&v, "a face", FACE).map_err(D::Error::custom)?, path })
+        face_param(&Value::deserialize(d)?).map_err(D::Error::custom)
     }
 }
 
@@ -297,6 +328,18 @@ impl JsonSchema for PickParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "description": "What a reference names now: {edge: an edge}, {corner: a corner} or {face: a face}, each as drawing.dimension.add takes it but without path (the reference keeps its own); a candidate inspect lists is one as it stands.",
+            "type": "object"
+        })
+    }
+}
+
+impl JsonSchema for AttachPickParam {
+    fn schema_name() -> Cow<'static, str> {
+        "DrawingDimensionAttachPick".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "What a reference goes onto: {edge: an edge}, {corner: a corner} or {face: a face}, each as drawing.dimension.add takes it, with path?: the occurrences its body is placed through, from the top.",
             "type": "object"
         })
     }
@@ -692,6 +735,22 @@ pub struct RepairParams {
     pub dimension: DimensionIdParam,
     pub slot: SlotParam,
     pub pick: PickParam,
+}
+
+/// What `drawing.dimension.attach` takes: the dimension, which of its references, what that
+/// reference goes onto, and whether only to answer.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct AttachParams {
+    pub dimension: DimensionIdParam,
+    /// As a repair's, and a length's two ends `a` (its first as measured) and `b`.
+    pub slot: SlotParam,
+    pub pick: AttachPickParam,
+    /// True to answer what it would make, changing nothing: no undo step. Default: false.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub dry_run: Option<bool>,
 }
 
 /// What `drawing.dimension.edit` returns.
