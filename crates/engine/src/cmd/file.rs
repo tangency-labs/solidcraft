@@ -45,6 +45,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session, store_link_names};
 
 const INSERT_MESH_CONTRACT: TypedContract<InsertMeshParams> = TypedContract::new();
+const STL_TO_STEP_CONTRACT: TypedContract<crate::schema::insert_mesh::StlToStepParams> = TypedContract::new();
 const INSERT_STEP_CONTRACT: TypedContract<InsertStepParams> = TypedContract::new();
 
 struct HostSave {
@@ -261,6 +262,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .any_part()
         .icon("export")
         .noundo()
+        .contract(&STL_TO_STEP_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::insert_mesh::StlToStepResult>)
         .params(concat!(
             "input: STL (.stl) file path; output: STEP (.step or .stp) file path; ",
             "units?: mm|cm|m|in|ft (default mm); ",
