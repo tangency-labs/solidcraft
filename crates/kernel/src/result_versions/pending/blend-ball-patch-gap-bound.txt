@@ -1,0 +1,1 @@
+blend: the stitch in a fillet bounds a joined edge's gap to a ball patch face in closed form, so its cover can prove another bound and raise the edge to another tolerance (#27726)
