@@ -6341,6 +6341,30 @@ fn a_refused_draft_s_head_line_says_how_many_faces_at_what_angle() {
     assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 2.5 }, 3), "Can't draft 3 faces at 2.5°.");
 }
 
+/// Parting Draft's advice names the features to move it before, as the agreed design shows it
+/// ("move Parting Draft before HoleA and HoleB in the History"), falls back to its plain advice
+/// when there are none, and tells a face tilted too little the angle it needs.
+#[test]
+fn parting_draft_s_advice_names_the_features_to_move_it_before() {
+    use solidcraft_engine::doc::{RefusedGroup, RefusedHead, RefusedWhy};
+    crate::i18n::install();
+    let head = RefusedHead::Draft { degrees: 3.0 };
+    let group = |why, before: &[&str]| RefusedGroup { why, faces: Vec::new(), move_before: before.iter().map(|f| f.to_string()).collect() };
+    let advice = |why, before: &[&str]| crate::dialogs::refused_advice(&group(why, before), &head);
+    assert_eq!(
+        advice(RefusedWhy::HoleAcross, &["HoleA", "HoleB"]),
+        "Keep them undrafted, or move Parting Draft before HoleA and HoleB in the History."
+    );
+    assert_eq!(
+        advice(RefusedWhy::HoleAcross, &["HoleA", "HoleB", "Slot"]),
+        "Keep them undrafted, or move Parting Draft before HoleA, HoleB and Slot in the History."
+    );
+    assert_eq!(advice(RefusedWhy::HoleAcross, &[]), "Keep them undrafted, or add them after the draft.");
+    assert_eq!(advice(RefusedWhy::Undercut, &["Slot"]), "Keep them undrafted, or move the parting plane.");
+    assert_eq!(advice(RefusedWhy::DraftedLess, &[]), "Give them at least 3° where they're made: their sketch or an earlier draft.");
+    assert_eq!(advice(RefusedWhy::TooLittle, &["Fillet1"]), "Move Parting Draft before Fillet1 in the History, so the rounds come after it.");
+}
+
 /// A refused face is ringed where the model has it now: found again by its name after a later
 /// feature renumbered the body's faces (a pocket cut into the post), and not at all once no
 /// face has the name.

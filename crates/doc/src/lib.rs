@@ -449,6 +449,10 @@ pub struct RefusedGroup {
     /// Why: a dialog says it, and what to do, in its own words.
     pub why: RefusedWhy,
     pub faces: Vec<RefusedFace>,
+    /// The features the refusing feature could be moved before in the History, so that these
+    /// faces come after it (Parting Draft: the later features that made them); empty where
+    /// moving it isn't the advice.
+    pub move_before: Vec<String>,
 }
 
 /// Why faces were refused ([`RefusedGroup`]).
@@ -469,6 +473,20 @@ pub enum RefusedWhy {
     NotManifold,
     /// The kernel refused the face for a reason it doesn't name.
     Other,
+    /// Part of the face leans back toward the parting plane (an undercut).
+    Undercut,
+    /// Kept undrafted, but tangent to a drafted wall: it can't stay as drawn.
+    KeptTangent,
+    /// A hole or inside round whose axis runs across the pull.
+    HoleAcross,
+    /// Already leans away from the parting plane, but by less than the angle.
+    DraftedLess,
+    /// A wall almost square to the pull, but not exactly.
+    NearlySquare,
+    /// A round with less than the angle somewhere that can't follow the drafted walls.
+    TooLittle,
+    /// Its draft can't be checked (a surface the kernel can't bound).
+    Unproved,
 }
 
 /// What kind of face a refused face is ([`RefusedFace`]), in the words a dialog lists it by:

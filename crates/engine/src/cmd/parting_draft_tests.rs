@@ -505,6 +505,86 @@ fn a_hole_across_the_pull_is_refused_as_a_hole() {
     );
 }
 
+/// The same hole's refusal carries its faces for the dialog's list, with its words unchanged: one
+/// group, holes across the pull, each face a hole wall from the cut that made it, and that cut
+/// named as the feature Parting Draft could move before. The face indices are the body's own.
+#[test]
+fn a_hole_across_the_pull_is_listed_as_hole_walls_to_move_the_draft_before() {
+    use solidcraft_doc::{RefusedHead, RefusedKind, RefusedWhy};
+    let mut s = block(-10.0, 10.0);
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 50, "base": [-25, 0, 5], "axis": "X", "operation": "cut", "targets": ["Part"]}));
+    let cut = s.doc.features.last().map(|f| f.name.clone()).expect("the cut");
+    let features = s.doc.features.len();
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    assert!(e.to_string().contains("is a hole or inside round across the pull") && e.to_string().contains("keep them undrafted, or drill"), "{e}");
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    assert_eq!(refused.body, "Part");
+    let RefusedHead::Draft { degrees } = refused.head else { panic!("{:?}", refused.head) };
+    assert!((degrees - 1.0).abs() < 1e-9, "{degrees}");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::HoleAcross);
+    assert_eq!(group.move_before, vec![cut.clone()]);
+    assert!(!group.faces.is_empty(), "{refused:?}");
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body("Part").expect("the block"));
+    for f in &group.faces {
+        assert_eq!((f.feature.as_deref(), f.kind), (Some(cut.as_str()), RefusedKind::HoleWall), "{f:?}");
+        assert_eq!(names.get(f.face), Some(&f.name), "the face index is the body's");
+    }
+    assert_eq!(s.doc.features.len(), features, "nothing is added");
+}
+
+/// A hole the body's own feature made (a block and a bore along X extruded from one YZ sketch)
+/// can't be drafted around by moving Parting Draft before it in the History, so its group names
+/// no feature to move before, and its faces are listed as that feature's hole walls.
+#[test]
+fn a_hole_made_with_the_body_names_no_feature_to_move_before() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [15, 10]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 5], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"profiles": [{"point": [10, -5]}], "distance": 40, "operation": "new_body", "body_name": "Part"}));
+    let made = s.doc.features.last().map(|f| f.name.clone()).expect("the extrude");
+    let features = s.doc.features.len();
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::HoleAcross);
+    assert!(group.move_before.is_empty(), "{:?}", group.move_before);
+    assert!(!group.faces.is_empty(), "{refused:?}");
+    for f in &group.faces {
+        assert_eq!((f.feature.as_deref(), f.kind), (Some(made.as_str()), RefusedKind::HoleWall), "{f:?}");
+    }
+    assert_eq!(s.doc.features.len(), features, "nothing is added");
+}
+
+/// A group that holds a hole the body's own feature made and one a later cut made names no feature
+/// to move before: moving Parting Draft before the cut would still leave the first hole refused.
+#[test]
+fn a_group_mixing_the_body_s_own_hole_and_a_later_one_names_no_feature_to_move_before() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [15, 10]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 5], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"profiles": [{"point": [10, -5]}], "distance": 40, "operation": "new_body", "body_name": "Part"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 50, "base": [20, -25, -5], "axis": "Y", "operation": "cut", "targets": ["Part"]}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::HoleAcross);
+    let makers: std::collections::BTreeSet<_> = group.faces.iter().filter_map(|f| f.feature.clone()).collect();
+    assert_eq!(makers.len(), 2, "both holes are listed: {refused:?}");
+    assert!(group.move_before.is_empty(), "{:?}", group.move_before);
+    // the error's words keep their fuller advice: the later cut to draft before, and the body's
+    // own hole to take out of the feature that made the body
+    let words = e.to_string();
+    assert!(words.contains("draft before") && words.contains("which made the body"), "{words}");
+}
+
 /// A boss standing on a plate away from the parting plane, its axis across the pull: the half of
 /// its side facing the parting plane has sand between it and the plane, an undercut, not a round
 /// that can't follow (pillow-block test, PB-2).

@@ -255,19 +255,83 @@ fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>) -> Sorted 
     Sorted { refused, done }
 }
 
+/// The reasons a face is refused, in the order a refusal lists them.
+const WHYS: [Why; 7] = [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::TooLittle, Why::Unproved];
+
+/// The feature of `doc` that made a face of `mb` named `name` (`F15:side`), and whether it is the
+/// one that made the body: drafting before that one can't be done, so its faces get other advice.
+fn made_face(doc: &Document, mb: &ModelBody, name: &str) -> Option<(String, bool)> {
+    let id: u64 = name.strip_prefix('F')?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    doc.features.iter().find(|f| f.id == id).map(|f| (f.name.clone(), id == mb.feature))
+}
+
+/// Where in the History the feature that made a face named `name` stands, and its name, when it
+/// comes after the feature that made `mb`: Parting Draft could move before it. `None` for a face
+/// made by the body's own feature or before it (a side of an earlier split, a combined body).
+fn later_than_body(doc: &Document, mb: &ModelBody, name: &str) -> Option<(usize, String)> {
+    let id: u64 = name.strip_prefix('F')?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    let body_at = doc.features.iter().position(|f| f.id == mb.feature)?;
+    let at = doc.features.iter().position(|f| f.id == id)?;
+    let feature = doc.features.get(at)?;
+    (at > body_at).then(|| (at, feature.name.clone()))
+}
+
+/// The refusal of faces `refused` of `mb` (faces of the body before the feature): its words are
+/// [`refusal_message`]'s, as before, and it carries the faces, grouped by why, for the dialog to
+/// list and light. A group of holes across the pull or of rounds that can't follow names the
+/// later features Parting Draft could move before, in History order, when every face in it was
+/// made by one of them; no other group does.
+fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle: f64, this: u64, mb_facts: &[FaceFacts]) -> DocError {
+    let message = refusal_message(doc, mb, refused, angle, this, mb_facts);
+    let names = crate::naming::face_names(mb);
+    let mut groups = Vec::new();
+    for why in WHYS {
+        let mut faces = Vec::new();
+        let mut later: Vec<(usize, String)> = Vec::new();
+        // moving before later features is the advice only when it frees every face of the group
+        let mut all_later = matches!(why, Why::HoleAcross | Why::TooLittle);
+        for &(k, _) in refused.iter().filter(|(_, w)| *w == why) {
+            let name = names.get(k).cloned().unwrap_or_else(|| format!("face {k}"));
+            let made = made_face(doc, mb, &name);
+            match later_than_body(doc, mb, &name) {
+                Some(feature) if all_later && !later.contains(&feature) => later.push(feature),
+                Some(_) => {}
+                None => all_later = false,
+            }
+            let kind = crate::refused_faces::kind_of(mb_facts.get(k), &name);
+            faces.push(crate::RefusedFace { face: k, feature: made.map(|(f, _)| f), kind, name });
+        }
+        later.sort();
+        let move_before = if all_later { later.into_iter().map(|(_, f)| f).collect() } else { Vec::new() };
+        if !faces.is_empty() {
+            groups.push(crate::RefusedGroup { why: refused_why(why), faces, move_before });
+        }
+    }
+    let faces = crate::RefusedFaces { body: mb.name.clone(), head: crate::RefusedHead::Draft { degrees: angle.to_degrees() }, groups };
+    DocError::RefusedFaces { message, faces: Box::new(faces), code: None }
+}
+
+/// Why a face is refused, as the refusal's list says it.
+fn refused_why(why: Why) -> crate::RefusedWhy {
+    match why {
+        Why::Undercut => crate::RefusedWhy::Undercut,
+        Why::KeptTangent => crate::RefusedWhy::KeptTangent,
+        Why::HoleAcross => crate::RefusedWhy::HoleAcross,
+        Why::DraftedLess => crate::RefusedWhy::DraftedLess,
+        Why::NearlySquare => crate::RefusedWhy::NearlySquare,
+        Why::TooLittle => crate::RefusedWhy::TooLittle,
+        Why::Unproved => crate::RefusedWhy::Unproved,
+    }
+}
+
 /// The refusal for faces `refused` of `mb` (faces of the body before the feature), grouped by
 /// why and by the feature that made them, with a few short names and what to do.
 fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle: f64, this: u64, mb_facts: &[FaceFacts]) -> String {
     let names = crate::naming::face_names(mb);
-    // The feature that made a face, and whether it is the one that made the body: drafting
-    // before that one can't be done, so its faces get other advice.
-    let feature_of = |name: &str| -> Option<(String, bool)> {
-        let id: u64 = name.strip_prefix('F')?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
-        doc.features.iter().find(|f| f.id == id).map(|f| (f.name.clone(), id == mb.feature))
-    };
+    let feature_of = |name: &str| made_face(doc, mb, name);
     let deg = degrees(angle);
     let mut parts = Vec::new();
-    for why in [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::TooLittle, Why::Unproved] {
+    for why in WHYS {
         let faces: Vec<String> =
             refused.iter().filter(|(_, w)| *w == why).map(|&(k, _)| names.get(k).cloned().unwrap_or_else(|| format!("face {k}"))).collect();
         if faces.is_empty() {
@@ -717,7 +781,7 @@ pub(crate) fn evaluate(
         let side = if hi > on_plane { 1.0 } else { -1.0 };
         let sorted = side_of(&input.body, side, &kept_input)?;
         if !sorted.refused.is_empty() {
-            return Err(DocError::Invalid(refusal_message(doc, &mb, &sorted.refused, a, f.id, &mb_facts)));
+            return Err(refusal_error(doc, &mb, &sorted.refused, a, f.id, &mb_facts));
         }
         let done: BTreeMap<usize, Done> = sorted.done.iter().copied().enumerate().collect();
         let faces = report(&mb, &done);
@@ -756,7 +820,7 @@ pub(crate) fn evaluate(
     }
     if !refused.is_empty() {
         let refused: Vec<(usize, Why)> = refused.into_iter().collect();
-        return Err(DocError::Invalid(refusal_message(doc, &mb, &refused, a, f.id, &mb_facts)));
+        return Err(refusal_error(doc, &mb, &refused, a, f.id, &mb_facts));
     }
     // What is done with each face, as faces of the body before the feature (the faces the cut
     // made, in the parting plane, are left out: they are no face of that body).

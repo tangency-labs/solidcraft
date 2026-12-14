@@ -6515,8 +6515,52 @@ fn refused_why_ids(why: solidcraft_engine::doc::RefusedWhy) -> (&'static str, &'
         W::LoopGap => ("refused_faces.loop_gap", "refused_faces.loop_gap_advice"),
         W::FailsCheck => ("refused_faces.fails_check", "refused_faces.fails_check_advice"),
         W::NotManifold => ("refused_faces.not_manifold", "refused_faces.not_manifold_advice"),
+        W::Undercut => ("refused_faces.undercut", "refused_faces.undercut_advice"),
+        W::KeptTangent => ("refused_faces.kept_tangent", "refused_faces.kept_tangent_advice"),
+        W::HoleAcross => ("refused_faces.hole_across", "refused_faces.hole_across_advice"),
+        W::DraftedLess => ("refused_faces.drafted_less", "refused_faces.drafted_less_advice"),
+        W::NearlySquare => ("refused_faces.nearly_square", "refused_faces.nearly_square_advice"),
+        W::TooLittle => ("refused_faces.too_little", "refused_faces.too_little_advice"),
+        W::Unproved => ("refused_faces.unproved", "refused_faces.unproved_advice"),
         _ => ("refused_faces.other", "refused_faces.other_advice"),
     }
+}
+
+/// What the dialog says to try for `group`'s faces, under `head`: where the group names features
+/// the refusing feature could move before in the History, the advice names them ("move Parting
+/// Draft before HoleA and HoleB in the History"); a face tilted less than the angle is told the
+/// angle it needs.
+pub(crate) fn refused_advice(group: &solidcraft_engine::doc::RefusedGroup, head: &solidcraft_engine::doc::RefusedHead) -> String {
+    use solidcraft_engine::doc::{RefusedHead as H, RefusedWhy as W};
+    let features = refused_feature_list(&group.move_before);
+    match (group.why, head) {
+        (W::HoleAcross, _) if !features.is_empty() => tr!("refused_faces.hole_across_advice_before", features = &features).to_string(),
+        (W::TooLittle, _) if !features.is_empty() => tr!("refused_faces.too_little_advice_before", features = &features).to_string(),
+        (W::DraftedLess, H::Draft { degrees }) => {
+            let angle = refused_angle(*degrees);
+            tr!("refused_faces.drafted_less_advice", angle = &angle).to_string()
+        }
+        (W::DraftedLess, _) => solidcraft_ui_text::tr_by_id("refused_faces.other_advice").to_string(),
+        (why, _) => solidcraft_ui_text::tr_by_id(refused_why_ids(why).1).to_string(),
+    }
+}
+
+/// `names` as one phrase: "HoleA", "HoleA and HoleB", "HoleA, HoleB and Slot".
+fn refused_feature_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => {
+            let rest = rest.join(solidcraft_ui_text::tr_by_id("refused_faces.list_separator"));
+            tr!("refused_faces.list_and", rest = &rest, last = last.as_str()).to_string()
+        }
+    }
+}
+
+/// `degrees` as the list says an angle: "20°", "2.5°", to three places at most.
+fn refused_angle(degrees: f64) -> String {
+    let d = format!("{degrees:.3}");
+    format!("{}°", d.trim_end_matches('0').trim_end_matches('.'))
 }
 
 /// The id of what a refused face of `kind` is called in the list.
@@ -6589,7 +6633,7 @@ fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
                 advice_id: format!("refused_advice_{g}"),
                 rows_id: format!("refused_rows_{g}"),
                 reason: solidcraft_ui_text::tr_by_id(refused_why_ids(group.why).0).to_string(),
-                advice: solidcraft_ui_text::tr_by_id(refused_why_ids(group.why).1).to_string(),
+                advice: refused_advice(group, &refused.head),
                 rows,
                 faces: group.faces.iter().map(|f| (f.face, f.name.clone())).collect(),
             }
@@ -6604,8 +6648,7 @@ pub(crate) fn refused_head(head: &solidcraft_engine::doc::RefusedHead, count: us
     use solidcraft_engine::doc::RefusedHead as H;
     match head {
         H::Draft { degrees } => {
-            let d = format!("{degrees:.3}");
-            let angle = format!("{}°", d.trim_end_matches('0').trim_end_matches('.'));
+            let angle = refused_angle(*degrees);
             if count == 1 {
                 tr!("refused_faces.head_draft_one", angle = &angle).to_string()
             } else {
