@@ -558,6 +558,33 @@ pub(crate) fn facet_normals(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<ca
         .collect()
 }
 
+/// A point well inside facet `facet` of the mesh body `b`: the centroid of its largest triangle.
+/// `None` for a B-rep body, whose faces give their own inside points, or a facet with no triangle.
+pub(crate) fn facet_inside(b: &solidcraft_doc::ModelBody, facet: u32) -> Option<cad_values::Vec3> {
+    use solidcraft_geom::prelude::*;
+    if !b.body.is_mesh() {
+        return None;
+    }
+    let m = b.mesh();
+    m.triangles
+        .iter()
+        .zip(&m.tri_face)
+        .filter(|(_, tf)| **tf == facet)
+        .filter_map(|(t, _)| m.tri(t))
+        .max_by(|[a, b, c], [x, y, z]| ((*b - *a).cross(*c - *a).len()).total_cmp(&((*y - *x).cross(*z - *x).len())))
+        .map(|[a, b, c]| (a + b + c) / 3.0)
+}
+
+/// The polylines of facet `facet`'s edges of the mesh body `b`, seams left out. Empty for a B-rep
+/// body, whose face edges come from their exact curves.
+pub(crate) fn facet_edges(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<Vec<cad_values::Vec3>> {
+    if !b.body.is_mesh() {
+        return Vec::new();
+    }
+    let m = b.mesh();
+    m.face_edges(facet).into_iter().filter(|e| !m.seams.get(*e).copied().unwrap_or(false)).filter_map(|e| m.edges.get(e).cloned()).collect()
+}
+
 /// The distance from `p` to the triangle abc (to its nearest side for a degenerate one: infinite).
 pub(crate) fn point_triangle_dist(p: cad_values::Vec3, a: cad_values::Vec3, b: cad_values::Vec3, c: cad_values::Vec3) -> f64 {
     use solidcraft_geom::prelude::*;

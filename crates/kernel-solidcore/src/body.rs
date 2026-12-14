@@ -2737,6 +2737,17 @@ impl Body {
         out
     }
 
+    /// A point on face `face` of `self` inside its trims, off its boundary: SMLib's internal point
+    /// of the face (`CalculateAnInternalPoint`), for a pick that must fall in the face's own region
+    /// (a profile drawn from the face). `Err` for a mesh body, which has no exact faces, and for a
+    /// face the kernel can't place a point in.
+    pub fn point_inside_face(&self, face: usize) -> Result<Vec3> {
+        if self.is_mesh() {
+            return Err(KernelError::Invalid("a point inside a face: a mesh body has no exact faces".into()));
+        }
+        crate::surface_untrim::face_point(self, face)
+    }
+
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.
     pub fn with_cylinder_certificate(mut self, producer: u64) -> Result<Self> {
         if producer == 0 {
