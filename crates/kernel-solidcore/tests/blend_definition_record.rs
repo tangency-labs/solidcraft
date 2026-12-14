@@ -69,3 +69,55 @@ fn a_ray_onto_the_round_meets_its_blend_face_with_its_normal() {
     assert!((hit.normal - normal).len() < 1e-6, "{hit:?}");
     assert!((hit.depth - 10.0).abs() < 1e-6, "{hit:?}");
 }
+
+#[test]
+fn issue_32211_fillet_large_block_near_origin_passes_surface_test_10() {
+    let edges = |c: [f64; 3]| {
+        let [x, y, z] = c;
+        vec![
+            Vec3::new(x + 30_000.0, y, z),
+            Vec3::new(x + 30_000.0, y, z + 25_000.0),
+            Vec3::new(x + 30_000.0, y + 40_000.0, z),
+            Vec3::new(x + 30_000.0, y + 40_000.0, z + 25_000.0),
+            Vec3::new(x, y + 20_000.0, z),
+            Vec3::new(x, y + 20_000.0, z + 25_000.0),
+            Vec3::new(x + 60_000.0, y + 20_000.0, z),
+            Vec3::new(x + 60_000.0, y + 20_000.0, z + 25_000.0),
+            Vec3::new(x, y, z + 12_500.0),
+            Vec3::new(x, y + 40_000.0, z + 12_500.0),
+            Vec3::new(x + 60_000.0, y, z + 12_500.0),
+            Vec3::new(x + 60_000.0, y + 40_000.0, z + 12_500.0),
+        ]
+    };
+    let expected_volume = |a: f64, b: f64, c: f64, r: f64| -> f64 {
+        let pi = std::f64::consts::PI;
+        let straight = 4.0 * (a + b + c - 6.0 * r) * (1.0 - pi / 4.0) * r * r;
+        let corners = (8.0 - (4.0 / 3.0) * pi) * r * r * r;
+        a * b * c - straight - corners
+    };
+    let cases = [
+        ("corner 0 r=2", [0.0, 0.0, 0.0], 2.0),
+        ("corner 10 r=2", [10.0, 10.0, 10.0], 2.0),
+        ("corner 100 r=2", [100.0, 100.0, 100.0], 2.0),
+        ("corner 1000 r=2", [1000.0, 1000.0, 1000.0], 2.0),
+        ("corner far r=2", [100_000.0, -200_000.0, 50_000.0], 2.0),
+        ("corner 0 r=20", [0.0, 0.0, 0.0], 20.0),
+    ];
+    let mut failures = Vec::new();
+    for (label, c, r) in cases {
+        let block = box_solid(Vec3::new(c[0], c[1], c[2]), Vec3::new(c[0] + 60_000.0, c[1] + 40_000.0, c[2] + 25_000.0)).unwrap();
+        let rounded = fillet(&block, &edges(c), r).unwrap();
+        let sb = smlib_body(&rounded).unwrap();
+        let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            failures.push(format!("{label}: {}", report.text));
+            continue;
+        }
+        let want = expected_volume(60_000.0, 40_000.0, 25_000.0, r);
+        let got = sb.volume(1e-7).unwrap();
+        if !got.is_finite() || (got - want).abs() > 1e-6 * want {
+            failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+        }
+    }
+    assert!(failures.is_empty(), "#32211 failures:\n{}", failures.join("\n"));
+}
