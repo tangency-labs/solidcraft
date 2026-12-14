@@ -42,6 +42,7 @@
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -357,10 +358,25 @@ pub fn analytic_thickness(k: &Kernel, a: &Surface, b: &Surface) -> Option<f64> {
 }
 
 /// `s`'s NURBS form over `box_`, its own patch cut out by knot insertion ([`extract_patch`]);
-/// `None` for a surface with no NURBS form in the face's parameters (an implicit offset, a
-/// surface bounded by curves), or a box the form does not span.
+/// `None` for a surface with no NURBS form (an implicit offset, a surface bounded by curves), a
+/// box the form does not span, or a form not in the surface's own parameters. The form is the
+/// surface ([`as_b_spline`]); its parameters are taken for the surface's only where the two give
+/// one point (within the zone tolerance) at the box's corners, the middles of its sides and its
+/// centre: a check that the box names the same part of both, not part of the proof (which is of
+/// the patch).
 fn patch(k: &Kernel, s: &Surface, box_: &Extent2d) -> Option<Nurb> {
     let form = as_b_spline(k, s).ok()??;
+    let zone = k.tolerances.zone_tol_3d;
+    let mid = box_.mid();
+    for u in [box_.u_min(), mid.x, box_.u_max()] {
+        for v in [box_.v_min(), mid.y, box_.v_max()] {
+            let uv = Point2::new(u, v);
+            match (s.evaluate_point(k, uv), form.evaluate_point(uv)) {
+                (Ok(x), Ok(y)) if x.distance(y) <= zone => {}
+                _ => return None,
+            }
+        }
+    }
     let nurb = form.gw_nurb()?;
     extract_patch(
         nurb,

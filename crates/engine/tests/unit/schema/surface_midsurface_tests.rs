@@ -720,31 +720,36 @@ fn a_hollow_sphere_and_torus_give_their_exact_mid_surfaces() {
     }
 }
 
-/// #24341: a shelled frustum (radii 20 and 10, height 30, ends open, wall 2) is a wall between
-/// coaxial cones of one half-angle a (tan a = 1/3): its sheet is the cone halfway between, the
-/// offset of one face by 1 along its normal. That keeps the face's slant length L = sqrt(1000) and
-/// moves each end's radius by cos a, so its area is pi (r_bottom + r_top) L with the sum
-/// 30 - 2 cos a (the outer face moved in) or 30 - 4 / cos a + 2 cos a (the inner face, whose ends
-/// are 2 / cos a in, moved out). Known limit: its ends stand 1 sin a off the end planes along the
-/// generator (the rims cross the wall at a slant), so the sheet's ends are not the true mid
-/// cone's (30 - 2 / cos a), which lies between the two.
+/// #24341: a shelled frustum (radii 20 and 10, height 30, ends open, wall t of 2 and of 4) is a
+/// wall between coaxial cones of one half-angle a (tan a = 1/3): its sheet is the cone halfway
+/// between, the offset of one face by t/2 along its normal. That keeps the face's slant length
+/// L = sqrt(1000) and moves each end's radius by (t/2) cos a, so its area is
+/// pi (r_bottom + r_top) L with the sum 30 - t cos a (the outer face moved in) or
+/// 30 - 2t / cos a + t cos a (the inner face, whose ends are t / cos a in, moved out). Known
+/// limit: its ends stand (t/2) sin a off the end planes along the generator (the rims cross the
+/// wall at a slant), so the sheet's ends are not the true mid cone's (30 - t / cos a), which lies
+/// between the two.
 #[test]
 fn a_shelled_frustum_gives_the_cone_halfway_between() {
     use std::f64::consts::PI;
-    let mut s = design(&[
-        ("solid.cone", json!({"radius": 20, "top_radius": 10, "height": 30, "body_name": "P"})),
-        ("solid.shell", json!({"body": "P", "faces": [[0, 0, 0], [0, 0, 30]], "thickness": 2})),
-    ]);
-    let (pairs, a) = analysed(&mut s, "P", json!({}));
-    let cos = 3.0 / 10.0_f64.sqrt();
-    one_exact_wall(&pairs, 2.0, 1e-9);
-    assert_eq!(leftovers_with(&a, "rim"), 2, "{a}");
-    let (area, _) = midsurface_area(&mut s, "P", json!({}));
-    let slant = 1000.0_f64.sqrt();
-    let from = |sum: f64| PI * sum * slant;
-    let (outer, inner, true_mid) = (from(30.0 - 2.0 * cos), from(30.0 - 4.0 / cos + 2.0 * cos), from(30.0 - 2.0 / cos));
-    assert!((area - outer).abs() <= 1e-6 * outer || (area - inner).abs() <= 1e-6 * inner, "{area}: {outer} or {inner}");
-    assert!(area > inner.min(outer) - 1e-6 && area < inner.max(outer) + 1e-6 && (area - true_mid).abs() < 0.02 * true_mid, "{area}");
+    // 4 thick, the balls from near one face's slanted end touch the other's surface past its edge
+    // (by about t sin α): the rim allowance keeps the wall whole
+    for t in [2.0_f64, 4.0] {
+        let mut s = design(&[
+            ("solid.cone", json!({"radius": 20, "top_radius": 10, "height": 30, "body_name": "P"})),
+            ("solid.shell", json!({"body": "P", "faces": [[0, 0, 0], [0, 0, 30]], "thickness": t})),
+        ]);
+        let (pairs, a) = analysed(&mut s, "P", json!({}));
+        let cos = 3.0 / 10.0_f64.sqrt();
+        one_exact_wall(&pairs, t, 1e-9);
+        assert_eq!(leftovers_with(&a, "rim"), 2, "{t}: {a}");
+        let (area, _) = midsurface_area(&mut s, "P", json!({}));
+        let slant = 1000.0_f64.sqrt();
+        let from = |sum: f64| PI * sum * slant;
+        let (outer, inner, true_mid) = (from(30.0 - t * cos), from(30.0 - 2.0 * t / cos + t * cos), from(30.0 - t / cos));
+        assert!((area - outer).abs() <= 1e-6 * outer || (area - inner).abs() <= 1e-6 * inner, "{t}: {area}: {outer} or {inner}");
+        assert!(area > inner.min(outer) - 1e-6 && area < inner.max(outer) + 1e-6 && (area - true_mid).abs() < 0.01 * t * true_mid, "{t}: {area}");
+    }
 }
 
 /// The loft of two cubic splines, thickened 2 (#24360's case): the wall between the loft and its

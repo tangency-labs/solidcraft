@@ -7,13 +7,19 @@
 //! **The reading.** Each face is read at the centres of a grid of [`GRID`] × [`GRID`] cells over
 //! its parameter box, the points that lie on the face itself (inside its trims), and at points
 //! along its edges ([`face_edge_points`]). From each point the ball that touches it and the other face's
-//! surface is found ([`medial_ball`]). A point inside the face *meets* the other face when the
-//! ball touches that face square (not held on a side of its box) at a point of the face itself,
-//! the two outward normals lean apart by no more than the largest draft, and the wall there is
-//! within the thickness limits. A point of an edge meets it when its ball touches the other face,
-//! or that face's surface within one wall's thickness past its edge: a wall's rim, crossed at a
-//! slant where the two faces' edges do not lie square across from each other (a cone's end). Both
-//! faces are read, each against the other. The grid is evidence of what the faces share and of
+//! surface is found ([`medial_ball`]), the search on the other face starting from the last square
+//! contact; a ball that does not touch square is searched again from the middle of the other
+//! face's box and from the global nearest point of its surface (a local search held on a side of
+//! the box, where the two faces' parameters run differently). A point inside the face *meets* the
+//! other face when the ball touches that face square at a point of the face itself, or of its
+//! surface within one wall's thickness past its edge, the two outward normals lean apart by no
+//! more than the largest draft, and the wall there is within the thickness limits. A point of an
+//! edge meets it when its ball touches the other face, or its surface within one wall's thickness
+//! past its edge. That allowance is a wall's rim crossed at a slant, where the two faces' edges do
+//! not lie square across from each other (a cone's end, a drafted rim): the ball from a point
+//! near one face's edge touches the other's surface just past its edge. Both faces are read, each
+//! against the other. A pair is first read on a coarse grid ([`COARSE`]) of each face, and one
+//! that meets nowhere there is not read further. The grid is evidence of what the faces share and of
 //! how the thickness runs, not a bound: what the wall's thickness is proved to be is
 //! [`offset_relation`]'s, made only for a pair whose every point met.
 //!
@@ -27,10 +33,13 @@
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
 use crate::error::{Result, SolidError};
+use crate::geom::extent3d::Extent3d;
 use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::query::api_queries::{face_bounding_box, face_normal_at_uv, face_parameters_at_point};
+use crate::query::api_queries::{
+    face_bounding_box, face_normal_at_uv, face_parameters_at_point, surface_closest_point,
+};
 use crate::query::brep::{face_hits, Ray};
 use crate::query::face::p1::point_on_face;
 use crate::query::face_surface_feet;
@@ -39,6 +48,7 @@ use crate::surface::face_surface::FaceSurface;
 use crate::surface::offset_wall::{
     ball_clear_of, medial_ball, offset_relation, Ball, Relation, Side,
 };
+use crate::topology::brep::p1 as bp1;
 use crate::topology::face::p2::loops;
 use crate::topology::loopuse::loop_edges;
 use crate::topology::{edge, face};
@@ -48,6 +58,10 @@ const OP: &str = "query::offset_wall::read_wall";
 
 /// Cells along each side of a face's parameter box that [`read_wall`] reads it at.
 pub const GRID: usize = 17;
+
+/// Cells along each side of a face's parameter box that [`read_wall`] first reads it at: a pair
+/// that meets nowhere on this grid of either face is no wall.
+pub const COARSE: usize = 3;
 
 /// The most rays [`read_wall`] casts a pair for something between its faces.
 pub const BLOCK_RAYS: usize = 25;
@@ -129,8 +143,9 @@ pub struct SideReading {
     pub met: usize,
     /// Of them, those whose ball found no face across within reach.
     pub missed: usize,
-    /// Of them, those whose ball touched the other face's surface outside the face, or not square
-    /// (past its end): the two faces do not cover the same part of the wall there.
+    /// Of them, those whose ball touched the other face's surface more than one wall's thickness
+    /// past its edge, or not square (past its end): the two faces do not cover the same part of
+    /// the wall there.
     pub off: usize,
     /// Of them, those whose two normals lean further apart than the largest draft.
     pub steep: usize,
@@ -165,8 +180,10 @@ pub struct WallReading {
     pub field: Vec<(Point3, f64)>,
     /// The mean, least and greatest diameter of the balls at points that met; `None` with none.
     pub thickness: Option<[f64; 3]>,
-    /// The first ball found from the first face, met or not: how far a face across is, for a
-    /// pair that is not a wall.
+    /// The first ball from inside the first face (the second's, when the first has none) that
+    /// touched the other face square, met or not (too steep, too thin or too thick): how far a
+    /// face across is, for a pair that is not a wall. `None` where every ball missed the other
+    /// face or touched it off its end.
     pub first: Option<Ball>,
     /// A face crossing a ball of the wall, and where: something between the two faces.
     pub blocked: Option<(FaceId, Point3)>,
@@ -332,87 +349,175 @@ pub fn wall_candidates(
     Ok(out)
 }
 
-/// One face's reading against the other ([`read_wall`]): the grid points on the face and the
-/// given edge points, each with its ball.
+/// One face's reading against the other ([`read_wall`]), as its points are read.
+#[derive(Default)]
 struct Read {
     side: SideReading,
     /// (point on the face, ball) at the points that met, interior first.
     met: Vec<(Point3, Ball)>,
+    /// The first ball from inside the face that touched the other face square (or its surface
+    /// within one wall past its edge): met, too steep, too thin or too thick.
     first: Option<Ball>,
+    /// Where the next ball's search on the other face starts: the last square contact.
+    guess: Option<[f64; 2]>,
 }
 
-fn read_side(
+/// The two faces of a pair, the first read against the second, and the limits they are read by.
+#[derive(Clone, Copy)]
+struct Pairing<'r, 's> {
+    faces: [FaceId; 2],
+    sides: [&'r Side<'s>; 2],
+    limits: &'r WallLimits,
+}
+
+/// The parameters of the centres of a `cells` × `cells` grid over `side`'s parameter box that lie
+/// on face `f` itself (inside its trims, within `slack`).
+fn grid_uvs(
     k: &Kernel,
     b: &mut Brep,
-    faces: [FaceId; 2],
-    sides: [&Side<'_>; 2],
-    edges: &[Point3],
-    limits: &WallLimits,
-) -> Result<Read> {
-    let [fa, fb] = faces;
-    let [a, other] = sides;
-    let cos_draft = det::cos(limits.max_draft_degrees * core::f64::consts::PI / 180.0);
-    let mut side = SideReading::default();
-    let mut met = Vec::new();
-    let mut first = None;
-    let mut guess = {
-        let m = other.face.uv_domain.mid();
-        [m.x, m.y]
-    };
-    let draft_of =
-        |ball: &Ball| det::acos((-ball.opposed).clamp(-1.0, 1.0)) * 180.0 / core::f64::consts::PI;
-    let [[u0, u1], [v0, v1]] = fe::face_domain(a.face);
-    let mut points: Vec<([f64; 2], bool)> = Vec::new();
-    let cell = |i: usize| (i as f64 + 0.5) / GRID as f64;
-    for i in 0..GRID {
-        for j in 0..GRID {
+    f: FaceId,
+    side: &Side<'_>,
+    cells: usize,
+    slack: f64,
+) -> Result<Vec<[f64; 2]>> {
+    let [[u0, u1], [v0, v1]] = fe::face_domain(side.face);
+    let cell = |i: usize| (i as f64 + 0.5) / cells as f64;
+    let mut out = Vec::new();
+    for i in 0..cells {
+        for j in 0..cells {
+            k.check_cancelled(OP)?;
             let uv = [u0 + cell(i) * (u1 - u0), v0 + cell(j) * (v1 - v0)];
-            let p = fe::point(k, a.face, uv)?;
-            if point_on_face(k, b, fa, p, limits.slack)?.is_some() {
-                points.push((uv, false));
+            let p = fe::point(k, side.face, uv)?;
+            if point_on_face(k, b, f, p, slack)?.is_some() {
+                out.push(uv);
             }
         }
     }
+    Ok(out)
+}
+
+/// The parameters on face `f` of the points `edges` of its edges ([`face_edge_points`]).
+fn edge_uvs(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    edges: &[Point3],
+    slack: f64,
+) -> Result<Vec<[f64; 2]>> {
+    let within = slack.max(face::tolerance(b, f)?);
+    let mut out = Vec::new();
     for &p in edges.iter().take(MAX_EDGE_POINTS) {
-        let within = limits.slack.max(face::tolerance(b, fa)?);
-        if let Some(uv) = face_parameters_at_point(k, b, fa, p, within)? {
-            points.push(([uv.x, uv.y], true));
+        k.check_cancelled(OP)?;
+        if let Some(uv) = face_parameters_at_point(k, b, f, p, within)? {
+            out.push([uv.x, uv.y]);
         }
     }
-    for (uv, on_edge) in points {
+    Ok(out)
+}
+
+/// The ball at `uv` of `a` that touches `other` ([`medial_ball`]), searched from `guess` on
+/// `other`. One that does not touch square (its contact held on a side of the parameter box, as a
+/// local search can be where the faces' parameters run differently, across a seam) is searched
+/// again from the middle of `other`'s box and from the global nearest point of its surface to the
+/// point; the first square ball is taken, else the first found. A refused search is no ball.
+fn ball_at(
+    k: &Kernel,
+    a: &Side<'_>,
+    uv: [f64; 2],
+    other: &Side<'_>,
+    guess: [f64; 2],
+    limits: &WallLimits,
+) -> Result<Option<Ball>> {
+    let solve = |seed: [f64; 2]| -> Result<Option<Ball>> {
+        match medial_ball(k, a, uv, other, seed, limits.max_thickness, limits.slack) {
+            Ok(ball) => Ok(ball),
+            Err(e) if e.is_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    };
+    let first = solve(guess)?;
+    if first.is_none_or(|ball| ball.square) {
+        return Ok(first);
+    }
+    let middle = {
+        let m = other.face.uv_domain.mid();
+        [m.x, m.y]
+    };
+    let global = match fe::point(k, a.face, uv)
+        .and_then(|p| surface_closest_point(k, &other.face.surface, p))
+    {
+        Ok(found) => found.uvs.first().map(|w| [w.x, w.y]),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => None,
+    };
+    for seed in [Some(middle), global].into_iter().flatten() {
+        if let Some(ball) = solve(seed)?.filter(|ball| ball.square) {
+            return Ok(Some(ball));
+        }
+    }
+    Ok(first)
+}
+
+/// Reads the points `uvs` of the pair's first face against its second, into `read`: points
+/// inside the face, or of its edges (`on_edge`), as the module docs say.
+fn read_points(
+    k: &Kernel,
+    b: &mut Brep,
+    pairing: Pairing<'_, '_>,
+    uvs: &[[f64; 2]],
+    on_edge: bool,
+    read: &mut Read,
+) -> Result<()> {
+    let Pairing {
+        faces: [_, fb],
+        sides: [a, other],
+        limits,
+    } = pairing;
+    let cos_draft = det::cos(limits.max_draft_degrees * core::f64::consts::PI / 180.0);
+    let draft_of =
+        |ball: &Ball| det::acos((-ball.opposed).clamp(-1.0, 1.0)) * 180.0 / core::f64::consts::PI;
+    let middle = {
+        let m = other.face.uv_domain.mid();
+        [m.x, m.y]
+    };
+    for &uv in uvs {
         k.check_cancelled(OP)?;
+        let side = &mut read.side;
         if on_edge {
             side.edges += 1;
         } else {
             side.interior += 1;
         }
-        let ball = match medial_ball(k, a, uv, other, guess, limits.max_thickness, limits.slack) {
-            Ok(b) => b,
-            Err(e) if e.is_cancelled() => return Err(e),
-            Err(_) => None,
-        };
-        let Some(ball) = ball else {
+        let guess = read.guess.unwrap_or(middle);
+        let Some(ball) = ball_at(k, a, uv, other, guess, limits)? else {
             if !on_edge {
                 side.missed += 1;
             }
             continue;
         };
-        if first.is_none() && !on_edge {
-            first = Some(ball);
+        // a contact not square is no start for the next search
+        if ball.square {
+            read.guess = Some(ball.contact_uv);
         }
-        guess = ball.contact_uv;
         let thickness = 2.0 * ball.radius;
+        // the other face, or its surface within one wall past its edge: a wall's rim crossed at
+        // a slant, where the ball from a point near one face's edge touches past the other's
+        let rim = thickness.max(limits.slack);
         if on_edge {
-            if point_on_face(k, b, fb, ball.contact, thickness.max(limits.slack))?.is_some() {
+            if point_on_face(k, b, fb, ball.contact, rim)?.is_some() {
                 side.edges_met += 1;
             }
             continue;
         }
-        let on_other =
-            ball.square && point_on_face(k, b, fb, ball.contact, limits.slack)?.is_some();
-        if !on_other {
+        let touches = ball.square && point_on_face(k, b, fb, ball.contact, rim)?.is_some();
+        if !touches {
             side.off += 1;
-        } else if ball.opposed > -cos_draft {
+            continue;
+        }
+        if read.first.is_none() {
+            read.first = Some(ball);
+        }
+        if ball.opposed > -cos_draft {
             side.steep += 1;
             side.draft_degrees = side.draft_degrees.max(draft_of(&ball));
         } else if thickness < limits.min_thickness - limits.slack {
@@ -422,10 +527,64 @@ fn read_side(
         } else {
             side.met += 1;
             side.draft_degrees = side.draft_degrees.max(draft_of(&ball));
-            met.push((ball.on_first, ball));
+            read.met.push((ball.on_first, ball));
         }
     }
-    Ok(Read { side, met, first })
+    Ok(())
+}
+
+/// The insides of the pair's first face, read against the second on a `cells` × `cells` grid.
+fn read_inside(k: &Kernel, b: &mut Brep, pairing: Pairing<'_, '_>, cells: usize) -> Result<Read> {
+    let [fa, _] = pairing.faces;
+    let uvs = grid_uvs(k, b, fa, pairing.sides[0], cells, pairing.limits.slack)?;
+    let mut read = Read::default();
+    read_points(k, b, pairing, &uvs, false, &mut read)?;
+    Ok(read)
+}
+
+/// The edges of the pair's first face, read against the second into `read`.
+fn read_edges(
+    k: &Kernel,
+    b: &mut Brep,
+    pairing: Pairing<'_, '_>,
+    read: &mut Read,
+) -> Result<usize> {
+    let [fa, _] = pairing.faces;
+    let (points, holes) = face_edge_points(k, b, fa)?;
+    let uvs = edge_uvs(k, b, fa, &points, pairing.limits.slack)?;
+    read_points(k, b, pairing, &uvs, true, read)?;
+    Ok(holes)
+}
+
+/// Whether the boxes `p` and `q` come within `reach` of each other on every axis.
+fn boxes_meet(p: &Extent3d, q: &Extent3d, reach: f64) -> bool {
+    p.min.x <= q.max.x + reach
+        && q.min.x <= p.max.x + reach
+        && p.min.y <= q.max.y + reach
+        && q.min.y <= p.max.y + reach
+        && p.min.z <= q.max.z + reach
+        && q.min.z <= p.max.z + reach
+}
+
+/// The reading of a pair that is no wall: nothing met from the coarse or the first reading.
+fn no_wall(
+    sides: [SideReading; 2],
+    first: Option<Ball>,
+    holes: [usize; 2],
+    limits: &WallLimits,
+) -> WallReading {
+    WallReading {
+        sides,
+        field: Vec::new(),
+        thickness: None,
+        first,
+        blocked: None,
+        unproved_balls: 0,
+        inside: [None, None],
+        holes,
+        tolerance: limits.tolerance_of(limits.max_thickness),
+        relation: Relation::Unproved,
+    }
 }
 
 /// The evidence that faces `fa` and `fb` of `b` bound one wall (module docs): each face read
@@ -433,6 +592,11 @@ fn read_side(
 /// give, whether something lies between them, and, for a pair whose every point met, whether the
 /// wall is an offset wall within twice `limits.tolerance` ([`offset_relation`]). `Ok(None)` for a
 /// face without a surface or an outer use.
+///
+/// A pair is first read on a [`COARSE`] × [`COARSE`] grid of each face: where points of both lie
+/// on their faces and none meets the other, the pair is no wall and is not read further (its
+/// sides are that reading's). The first face's edges, and the second face, are read only once a
+/// point inside the first met. So a pair that is no wall costs a few balls, whatever its faces.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for limits that are not finite or in range, or a face listed
@@ -463,26 +627,48 @@ pub fn read_wall(
             outward: out_b,
         },
     );
-    let (edges_a, holes_a) = face_edge_points(k, b, fa)?;
-    let (edges_b, holes_b) = face_edge_points(k, b, fb)?;
-    let holes = [holes_a, holes_b];
-    let ra = read_side(k, b, [fa, fb], [&sa, &sb], &edges_a, limits)?;
-    // a pair that meets nowhere from the first face is not a wall: the second is not read
-    if ra.side.met == 0 {
-        return Ok(Some(WallReading {
-            sides: [ra.side, SideReading::default()],
-            field: Vec::new(),
-            thickness: None,
-            first: ra.first,
-            blocked: None,
-            unproved_balls: 0,
-            inside: [None, None],
+    let ab = Pairing {
+        faces: [fa, fb],
+        sides: [&sa, &sb],
+        limits,
+    };
+    let ba = Pairing {
+        faces: [fb, fa],
+        sides: [&sb, &sa],
+        limits,
+    };
+    let holes_of = |b: &Brep, f: FaceId| -> Result<usize> {
+        Ok(loops(b, f, false, None)?.len().saturating_sub(1))
+    };
+    // coarse: a pair whose faces both read somewhere and meet nowhere is no wall
+    let (ca, cb) = (
+        read_inside(k, b, ab, COARSE)?,
+        read_inside(k, b, ba, COARSE)?,
+    );
+    if ca.side.interior > 0 && cb.side.interior > 0 && ca.side.met == 0 && cb.side.met == 0 {
+        let holes = [holes_of(b, fa)?, holes_of(b, fb)?];
+        return Ok(Some(no_wall(
+            [ca.side, cb.side],
+            ca.first.or(cb.first),
             holes,
-            tolerance: limits.tolerance_of(limits.max_thickness),
-            relation: Relation::Unproved,
-        }));
+            limits,
+        )));
     }
-    let rb = read_side(k, b, [fb, fa], [&sb, &sa], &edges_b, limits)?;
+    let mut ra = read_inside(k, b, ab, GRID)?;
+    // a pair that meets nowhere from the first face is not a wall: the rest is not read
+    if ra.side.met == 0 {
+        let holes = [holes_of(b, fa)?, holes_of(b, fb)?];
+        return Ok(Some(no_wall(
+            [ra.side, SideReading::default()],
+            ra.first.or(cb.first),
+            holes,
+            limits,
+        )));
+    }
+    let holes_a = read_edges(k, b, ab, &mut ra)?;
+    let mut rb = read_inside(k, b, ba, GRID)?;
+    let holes_b = read_edges(k, b, ba, &mut rb)?;
+    let holes = [holes_a, holes_b];
     let balls: Vec<f64> = ra
         .met
         .iter()
@@ -498,8 +684,15 @@ pub fn read_wall(
     let tolerance = thickness.map_or(limits.tolerance_of(limits.max_thickness), |[mean, ..]| {
         limits.tolerance_of(mean)
     });
-    // something between the faces: a face crossing a ball, read along the first face's normals;
-    // and the ball's contact proved the nearest point of the other face's surface
+    // something between the faces: a face crossing a ball, read along the first face's normals
+    // (only where another face's box comes near the ray at all); and the ball's contact proved
+    // the nearest point of the other face's surface
+    let mut others = Vec::new();
+    for f in bp1::faces(b, None)? {
+        if f != fa && f != fb {
+            others.push(face_bounding_box(k, b, f, false)?);
+        }
+    }
     let mut blocked = None;
     let mut unproved_balls = 0;
     for (p, ball) in spread(&ra.met, BLOCK_RAYS) {
@@ -514,6 +707,14 @@ pub fn read_wall(
             continue;
         };
         let reach = 2.0 * ball.radius - limits.slack;
+        let end = *p + ray.direction * reach;
+        let segment = Extent3d {
+            min: Point3::new(p.x.min(end.x), p.y.min(end.y), p.z.min(end.z)),
+            max: Point3::new(p.x.max(end.x), p.y.max(end.y), p.z.max(end.z)),
+        };
+        if !others.iter().any(|o| boxes_meet(o, &segment, limits.slack)) {
+            continue;
+        }
         let hit = face_hits(k, b, ray)?.into_iter().find(|h| {
             h.distance > limits.slack && h.distance < reach && h.face != fa && h.face != fb
         });
@@ -578,3 +779,7 @@ pub fn wall_holds(
         _ => false,
     }))
 }
+
+#[cfg(test)]
+#[path = "offset_wall_tests.rs"]
+mod tests;

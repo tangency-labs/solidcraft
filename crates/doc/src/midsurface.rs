@@ -1246,9 +1246,10 @@ fn free_pair(look: &Look, w: &OffsetWall) -> FreeRead {
     let [sa, sb] = &w.sides;
     let draft = sa.draft_degrees.max(sb.draft_degrees);
     let (Some([mean, least, most]), [Some(pa), Some(pb)]) = (w.thickness, w.inside) else {
-        // No point met: what the first face's balls found across, if anything.
+        // No point met: a face across that the balls touched square but too steep, thin or thick
+        // (the kernel's nearest is only such a ball), else nothing across.
         return match w.nearest {
-            Some(gap) if sa.steep > 0 && sa.steep >= sa.off => FreeRead::Missed { gap, steep: Some(draft) },
+            Some(gap) if sa.steep > 0 && sa.steep >= sa.too_thin + sa.too_thick => FreeRead::Missed { gap, steep: Some(draft) },
             Some(gap) => FreeRead::Missed { gap, steep: None },
             None => FreeRead::NoWall,
         };
@@ -1260,8 +1261,11 @@ fn free_pair(look: &Look, w: &OffsetWall) -> FreeRead {
         WallRelation::Unproved => (None, false),
     };
     let thickness = relation.map_or(mean, |(t, _)| t);
-    // The sheet is one face offset by half the wall, fitted within a quarter of the tolerance.
-    let fit = free_fit(w.tolerance);
+    // The sheet is one face offset by half the wall, fitted within a quarter of the tolerance;
+    // an analytic face's offset is analytic, exact, with no fit.
+    // (`face_surface` gives a face's analytic surface, and nothing for any other)
+    let analytic = faces.iter().all(|f| face_surface(body, *f).is_some());
+    let fit = if exact && analytic { 0.0 } else { free_fit(w.tolerance) };
     let deviation = relation.map(|(_, bound)| 0.5 * bound + fit).filter(|d| *d <= w.tolerance + fit);
     let mut notes = Vec::new();
     let [ha, hb] = w.holes;
@@ -1796,17 +1800,32 @@ fn rim_of(body: &Body, q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Resu
         return Ok(none());
     }
     let slack = tol * 100.0;
+    // A freeform wall's material is read on its two faces by the kernel, all the points at once
+    // first: a wall that holds them all is asked no more. A point it cannot read is not held.
+    let holds_all: Vec<bool> = near
+        .iter()
+        .map(|i| {
+            pairs
+                .get(*i)
+                .is_some_and(|pair| pair.free.is_some() && body.offset_wall_holds(pair.faces, pair.thickness, &points, slack).unwrap_or(false))
+        })
+        .collect();
     let mut held_by: Vec<Vec<usize>> = Vec::new();
     for p in &points {
         let mut holders = Vec::new();
-        for i in &near {
+        for (n, i) in near.iter().enumerate() {
             let Some(pair) = pairs.get(*i) else { continue };
-            // A freeform wall's material is read on its two faces by the kernel; a point it cannot
-            // read is not held.
-            let holds = if pair.free.is_some() {
+            // A point a wall's test refuses is not held by it; work that was stopped stops.
+            let holds = if holds_all.get(n).copied().unwrap_or(false) {
+                true
+            } else if pair.free.is_some() {
                 body.offset_wall_holds(pair.faces, pair.thickness, std::slice::from_ref(p), slack).unwrap_or(false)
             } else {
-                ms::wall_holds(&pair.wall, std::slice::from_ref(p), slack).map_err(ops_err(&format!("the rim test of face {face}")))?
+                match ms::wall_holds(&pair.wall, std::slice::from_ref(p), slack) {
+                    Ok(h) => h,
+                    Err(e) if stops(&e) => return Err(ops_error(format!("the rim test of face {face}"), e)),
+                    Err(_) => false,
+                }
             };
             if holds {
                 holders.push(*i);
@@ -3649,7 +3668,8 @@ pub fn flat_joints(body: &Body, analysis: &Analysis) -> Result<Vec<FlatJoint>> {
     // A joint not made, `a` and `b` in the order given. Walls not square to each other: the build
     // does not make every joint of walls meeting at a slant yet (#24285), and the entry says so.
     let open = |a: usize, b: usize, why: String| -> Result<FlatJoint> {
-        let slant = pairs.get(a).zip(pairs.get(b)).map(|(pa, pb)| planes_angle(&pa.mid, &pb.mid));
+        // (only two flat walls have halfway planes to measure)
+        let slant = pairs.get(a).zip(pairs.get(b)).filter(|(pa, pb)| pa.is_flat() && pb.is_flat()).map(|(pa, pb)| planes_angle(&pa.mid, &pb.mid));
         let why = match slant {
             Some(Ok(angle)) if !angle.square => format!(
                 "the walls meet at a slant ({:.1} degrees, not square), where the build does not make every joint yet (issue #24285); {why}",
