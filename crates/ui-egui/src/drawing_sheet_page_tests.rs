@@ -6831,6 +6831,7 @@ fn a_chain_or_a_sets_member_opens_the_edit_dimension_window_for_the_whole_set() 
         h.frames(3);
         let rows = menu_labels(&h);
         assert!(rows.iter().any(|row| row == "Edit Dimension…"), "{kind}: {rows:?}");
+        assert!(!rows.iter().any(|row| row == "Edit Text"), "{kind}: no Edit Text, which would open the same window: {rows:?}");
         crate::context_menu::pick(&mut h.app, "Edit Dimension…").unwrap();
         h.frames(4);
         assert!(crate::drawing_workspace::dimension_window::editing(&h.app), "{kind}: the menu opens the window");

@@ -1255,9 +1255,12 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                 flyout.children = to_sheet_rows(app, *one, copy);
                 v.push(flyout);
             }
-        } else if drawing.dimension(*one).is_some() {
-            v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object.clone()));
-            // A member of a chain or a set opens the window of the whole chain or set.
+        } else if let Some(dimension) = drawing.dimension(*one) {
+            // A member of a chain or a set has no text of its own: Edit Dimension… alone opens the
+            // window of the whole chain or set, as its double-click does.
+            if dimension.kind.takes_text() {
+                v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object.clone()));
+            }
             v.push(act("ui.drawingEditDimension", tr!(app, "ui.drawing_dimension_window.menu"), "edit").with(object));
         } else if drawing.notes.by_id(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Note", "edit").with(object));
