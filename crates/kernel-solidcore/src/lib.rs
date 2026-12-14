@@ -301,7 +301,7 @@ pub use blend::named_blend_fit;
 pub use blend::named_fit;
 pub use blend::names_largest_fit;
 pub use blend::scale_fit_note;
-pub use blend::sewn_chamfer_first_sides;
+pub use blend::sewn_seam_changing_chamfer_side;
 pub use blend::smooth_picks;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_beyond_points;

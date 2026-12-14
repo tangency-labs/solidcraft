@@ -1460,9 +1460,6 @@ mod tests {
         assert!((area(&cold, "A") - got).abs() < 1e-6);
     }
 
-    /// Surface Fillet and Chamfer still take surfaces of one face: the seams they round are every
-    /// edge two faces of the sewn body share, which would take in a sheet's own joins. A sheet
-    /// stitched from two patches is refused as not supported yet, before anything is cut.
     /// Surface Fillet and Chamfer of a surface of two faces (#32028): A is two coplanar patches
     /// (x -10..0 and 0..10, y -10..10) stitched into one sheet, B the crossing sheet of
     /// `surface_fillet_rounds_the_seam_of_two_crossing_sheets`. The seam (y = 0) runs across both
@@ -1524,7 +1521,7 @@ mod tests {
         assert!(b.is_surface() && b.shell_count() == 1, "{case}: {name} is not one surface");
         assert_eq!(b.face_count(), faces, "{case}: {name}");
         let got = area(s, name);
-        assert!((got - want).abs() < 1e-3, "{case}: {name} {got} vs {want}");
+        assert!((got - want).abs() < 1e-5 * want.max(1.0), "{case}: {name} {got} vs {want}");
     }
 
     /// Surface Fillet of the L on its floor (#32028), radius 2. The seam is the L's two legs at
@@ -1535,7 +1532,7 @@ mod tests {
     /// 18 + 2 sin t long: 2 (18 pi/2 + 2) = 18 pi + 4, and the other leg's alike; the walls are
     /// kept above z = 2 (2 x 20 x 8) and the floor is 20 x 20 less the strips the rounds stand on,
     /// each the integral of 20 - y over y 0..2, 38 (324). Kept outside (x > 20 or y < 0), the mitre
-    /// is x - y = 20 and each round 22 - 2 sin t long: 2 (11 pi - 2) each, 44 pi - 8 together; the
+    /// is the same plane, x = 20 + |y| below the leg, and each round 22 - 2 sin t long: 2 (11 pi - 2) each, 44 pi - 8 together; the
     /// floor keeps 30 x 25 less the L's 20 x 20 square and two strips of 42, 266. With `first` the L is cut
     /// back and sewn to the rounds and the floor is whole (30 x 25); with `none` both are whole
     /// and the two rounds are one new body (they meet in the mitre).
@@ -1642,8 +1639,8 @@ mod tests {
     }
 
     /// Surface Chamfer of the L on its floor (#32028), distance 2: each bevel is 2 sqrt 2 wide,
-    /// 20 long at the wall and 18 at the floor (the mitre), 38 sqrt 2 together with the flats of
-    /// the fillet (644). With `distance2` 1 the reference surface (the one whose normal points
+    /// 20 long at the wall and 18 at the floor (the mitre), 38 sqrt 2, so 76 sqrt 2 both, with the
+    /// flats of the fillet (644). With `distance2` 1 the reference surface (the one whose normal points
     /// most up) is the same at both edges of the seam: here the L, whose normal is level, as the
     /// floor's points down once it is sewn to the L (the stitch's choice): 2 along the walls, 1
     /// along the floor, so the walls keep 2 x 160, the floor 19 x 19 and the bevels, sqrt 5 wide,
@@ -1653,11 +1650,13 @@ mod tests {
         let mut s = l_on_a_floor();
         let at = json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "distance": 2});
         run(&mut s, "surface.chamfer", at.clone());
-        one_surface(&s, "L", 5, 644.0 + 38.0 * 2f64.sqrt(), "equal");
+        one_surface(&s, "L", 5, 644.0 + 76.0 * 2f64.sqrt(), "equal");
         let mut s = l_on_a_floor();
         let mut two = at;
         two["distance2"] = json!(1);
         run(&mut s, "surface.chamfer", two);
+        // Were the floor sewn pointing up, it would be the reference: 1 along the walls (2 x 180),
+        // 2 along the floor (18 x 18) and bevels 20 and 18 long, 38 sqrt 5 both.
         one_surface(&s, "L", 5, 320.0 + 361.0 + 39.0 * 5f64.sqrt(), "two distances");
     }
 

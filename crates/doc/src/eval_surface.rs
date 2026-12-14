@@ -1885,27 +1885,20 @@ fn seam_point(p: Vec3) -> String {
 /// the other) of the seams of `sewn` (each its edges' middles), refused where the reference
 /// surface would change partway along a seam. The reference is chosen at each edge (the face
 /// whose normal there points most upward, +Z, most downward with `flip`, as the chamfer builds
-/// it: [`kernel::sewn_chamfer_first_sides`]); along a seam that crosses faces leaning in turn
-/// more and less than the other surface's, it would be one surface at some edges and the other at
-/// the rest, the two distances swapping sides partway along. Which way a sewn face points is the
-/// stitch's choice, so such a swap is no result to build: the seam is refused, naming it, and an
-/// equal bevel (`distance` alone) builds it.
+/// it: [`kernel::sewn_seam_changing_chamfer_side`]); along a seam that crosses faces leaning in
+/// turn more and less than the other surface's, it would be one surface at some edges and the
+/// other at the rest, the two distances swapping sides partway along. Which way a sewn face
+/// points is the stitch's choice, so such a swap is no result to build: the seam is refused,
+/// naming it, and an equal bevel (`distance` alone) builds it.
 fn one_reference_along_each_seam(sewn: &kernel::Body, seams: &[Vec<Vec3>], flip: bool) -> Result<()> {
-    let sides = kernel::sewn_chamfer_first_sides(sewn, &seams.concat(), flip)?;
-    let mut sides = sides.into_iter();
-    for seam in seams {
-        let these: Vec<usize> = sides.by_ref().take(seam.len()).collect();
-        if these.iter().any(|s| Some(s) != these.first()) {
-            let at = seam.first().map(|p| seam_point(*p)).unwrap_or_default();
-            let way = if flip { "downward (-Z)" } else { "upward (+Z)" };
-            return Err(DocError::Invalid(format!(
-                "Surface Chamfer: along the seam through {at} mm the reference surface (the one whose normal points most {way}, chosen \
-                 at each edge of the seam) is one surface at some edges and the other at the rest, so the two distances would swap sides \
-                 partway along the seam: give `distance` alone for an equal bevel, which builds it"
-            )));
-        }
-    }
-    Ok(())
+    let Some(k) = kernel::sewn_seam_changing_chamfer_side(sewn, seams, flip)? else { return Ok(()) };
+    let at = seams.get(k).and_then(|seam| seam.first()).map(|p| seam_point(*p)).unwrap_or_default();
+    let way = if flip { "downward (-Z)" } else { "upward (+Z)" };
+    Err(DocError::Invalid(format!(
+        "Surface Chamfer: along the seam through {at} mm the reference surface (the one whose normal points most {way}, chosen at each \
+         edge of the seam) is one surface at some edges and the other at the rest, so the two distances would swap sides partway along \
+         the seam: give `distance` alone for an equal bevel, which builds it"
+    )))
 }
 
 /// Surface Fillet and Chamfer between a surface body (`sheet`) and a face of a solid body

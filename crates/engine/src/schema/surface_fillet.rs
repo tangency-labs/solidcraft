@@ -126,7 +126,8 @@ impl<'de> Deserialize<'de> for FilletTrimParam {
 /// any seam's bevel does not fit, nothing is made and the refusal names that seam by a point on
 /// it. A seam across several faces must keep one reference surface along its whole length: where
 /// the rule would pick `a` at some of its edges and `b` at others, a bevel by `distance2` or
-/// `angle` is refused, naming the seam (`distance` alone builds it). Each surface must be kept in
+/// `angle` is refused, naming the seam (`distance` alone builds it); seams that touch at a point
+/// count as one seam here. Each surface must be kept in
 /// one piece, as for `surface.fillet`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

@@ -799,10 +799,13 @@ pub fn rounded_parts(body: &Body, a: Vec3, b: Vec3) -> Result<(Body, Vec<Body>)>
     let pieces = Pieces::of(r, &rounds);
     let (fa, _) = picks_off_the_rounds(body, a, b, &rounds, &pieces)?;
     if pieces.count > 2 {
-        return Err(invalid("the body is not two surfaces and the rounds between them: a surface cut into more than one piece is not supported"));
+        return Err(invalid(format!(
+            "the body is not two surfaces and the rounds between them: its faces besides the rounds are {} separate pieces (a surface cut into more than one piece, or a body of separate sheets), which only trim `both` keeps",
+            pieces.count
+        )));
     }
-    let piece = pieces.of(fa).ok_or_else(|| invalid("the face at the first point is a round"))?;
-    let faces: Vec<(usize, bool)> = (0..r.faces.len()).filter(|&f| pieces.of(f) == Some(piece)).map(|f| (f, false)).collect();
+    let piece = pieces.piece_of(fa).ok_or_else(|| invalid("the face at the first point is a round"))?;
+    let faces: Vec<(usize, bool)> = (0..r.faces.len()).filter(|&f| pieces.piece_of(f) == Some(piece)).map(|f| (f, false)).collect();
     let face = taken(body, r, &faces)?;
     let groups = round_groups(body, &rounds)?;
     let groups = groups.iter().map(|g| taken(body, r, &g.iter().map(|&k| (k, false)).collect::<Vec<_>>())).collect::<Result<Vec<_>>>()?;
@@ -887,7 +890,7 @@ impl Pieces {
     }
 
     /// The piece of face `f`; `None` for a round or a face past the record's.
-    fn of(&self, f: usize) -> Option<usize> {
+    fn piece_of(&self, f: usize) -> Option<usize> {
         self.piece.get(f).copied().flatten()
     }
 }
@@ -898,30 +901,41 @@ impl Pieces {
 /// other such edges, in one seam; the seams in the order of their first edge. A seam is a chain
 /// of face pairs: it runs across as many faces of either body as it meets. Each body's own edges
 /// (where two of its faces meet: a crease, sharp or smooth, or a periodic face's own seam) and
-/// free edges are no seam's. Linear in the body's edges. Refused for a body whose history does
-/// not say which body each face was sewn from (one stitch operand per face).
+/// free edges are no seam's. Seams that meet at a point (two curves where the surfaces meet,
+/// touching at a vertex) are one seam. Linear in the body's edges. The stitch's history is
+/// best-effort: without it (or where it does not say which body a face was sewn from), a body of
+/// two faces, one from each, has every edge between them as its seam, as one face per surface
+/// always did; a body of more faces is refused, as its seams can't be told from a surface's own
+/// edges.
 pub fn sewn_seams(sewn: &Body) -> Result<Vec<Vec<usize>>> {
     sewn.require_brep("sewn seams")?;
-    let history = sewn.history().ok_or_else(|| invalid("the sewn body has no history to tell its seams by"))?;
     let r = sewn.record();
+    let history = sewn.history();
     let operand = |face: usize| -> Option<usize> {
-        let mut operands = history.faces.get(face)?.origins.iter().filter_map(|o| match o {
+        let mut operands = history?.faces.get(face)?.origins.iter().filter_map(|o| match o {
             FaceOrigin::Face { operand, .. } => Some(*operand),
             _ => None,
         });
         let first = operands.next()?;
         operands.all(|o| o == first).then_some(first)
     };
+    let two_faces = r.faces.len() == 2;
     let mut seam_edges = Vec::new();
     for (e, edge) in r.edges.iter().enumerate() {
         let [u, v] = edge.uses.as_slice() else { continue };
         if u.face == v.face {
             continue;
         }
-        let (Some(ou), Some(ov)) = (operand(u.face as usize), operand(v.face as usize)) else {
-            return Err(invalid("the sewn body's history does not say which surface each face was sewn from"));
+        let across = match (operand(u.face as usize), operand(v.face as usize)) {
+            (Some(ou), Some(ov)) => ou != ov,
+            _ if two_faces => true,
+            _ => {
+                return Err(invalid(
+                    "the sewn body's history does not say which surface each face was sewn from, so its seams can't be told from a surface's own edges",
+                ));
+            }
         };
-        if ou != ov {
+        if across {
             seam_edges.push(e);
         }
     }
@@ -1039,14 +1053,39 @@ pub fn check_round_picks(body: &Body, a: Vec3, b: Vec3) -> Result<()> {
 }
 
 /// The faces a fillet or chamfer made, by the body's history (its rounds), in face order: each
-/// face made from an edge, and each face that lies on no input face (a corner the rounds meet
-/// at); refused when there are none.
+/// face made from an edge, and each face that lies on no input face and borders one of those (a
+/// corner the rounds meet at); refused when there are none, and when a face that borders no round
+/// lies on no input face either (the history lost where it came from: it is neither a round nor
+/// one of the surfaces' faces for sure).
 fn rounds_of(body: &Body) -> Result<Vec<usize>> {
     let history = body.history().ok_or_else(|| invalid("the body has no history to tell its round by"))?;
-    let made = |f: &FaceProv| {
-        f.origins.iter().any(|o| matches!(o, FaceOrigin::Edge { .. })) || !f.origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. }))
-    };
-    let rounds: Vec<usize> = history.faces.iter().enumerate().filter(|(_, f)| made(f)).map(|(k, _)| k).collect();
+    let r = body.record();
+    let from_edge = |f: &FaceProv| f.origins.iter().any(|o| matches!(o, FaceOrigin::Edge { .. }));
+    let from_face = |f: &FaceProv| f.origins.iter().any(|o| matches!(o, FaceOrigin::Face { .. }));
+    let by_edge: Vec<bool> = history.faces.iter().map(from_edge).collect();
+    let mut borders_a_round = vec![false; history.faces.len()];
+    for edge in &r.edges {
+        let [u, v] = edge.uses.as_slice() else { continue };
+        let (u, v) = (u.face as usize, v.face as usize);
+        for (x, y) in [(u, v), (v, u)] {
+            if by_edge.get(y).copied().unwrap_or(false)
+                && let Some(slot) = borders_a_round.get_mut(x)
+            {
+                *slot = true;
+            }
+        }
+    }
+    let mut rounds = Vec::new();
+    for (k, f) in history.faces.iter().enumerate() {
+        if from_edge(f) {
+            rounds.push(k);
+        } else if !from_face(f) {
+            if !borders_a_round.get(k).copied().unwrap_or(false) {
+                return Err(invalid("the rounded body's history does not say where one of its faces came from"));
+            }
+            rounds.push(k);
+        }
+    }
     if rounds.is_empty() {
         return Err(invalid("the body has no round"));
     }
@@ -1060,7 +1099,7 @@ fn picks_off_the_rounds(body: &Body, a: Vec3, b: Vec3, rounds: &[usize], pieces:
     if rounds.contains(&fa) || rounds.contains(&fb) {
         return Err(invalid("pick a point on each surface that is farther from the seam than the radius"));
     }
-    if pieces.of(fa) == pieces.of(fb) {
+    if pieces.piece_of(fa) == pieces.piece_of(fb) {
         return Err(invalid(
             "the body is not two surfaces and the rounds between them: the faces at the two points are joined other than through the rounds (pick a point on each surface)",
         ));
@@ -4819,7 +4858,7 @@ mod tests {
         assert_eq!(seams.len(), 2, "{seams:?}");
         assert!(seams.iter().all(|s| s.len() == 1) && seams[0][0] < seams[1][0], "{seams:?}");
         let err = sewn_seams(&b).unwrap_err().to_string();
-        assert!(err.contains("does not say which surface each face was sewn from") || err.contains("no history"), "{err}");
+        assert!(err.contains("does not say which surface each face was sewn from"), "{err}");
     }
 
     /// The parts of a body rounded between two surfaces of any number of faces (#32028): the box's
