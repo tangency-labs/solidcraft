@@ -13717,3 +13717,46 @@ fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
         assert!(both <= alone + 1e-6, "{angle} deg: the corner ran a flange out to x = {both}, the shallow flange alone ends at {alone}");
     }
 }
+
+/// #29606, as reported (T-5707): a contour flange makes a U of walls 400 high joined by R30
+/// bends, on a rule of T 1.5 and R = T. A hem (length 15, flipped) on the walls' top edges beside
+/// one bend, on both edges at once or on one alone, built straight on to the bend's sharp, 30 mm
+/// (R·tan 45°, the sheet's surface lying on the bend's inside) past where the bend starts,
+/// hanging off the part beside the bend, with no error or warning. The wall's edge as the sheet
+/// holds it runs to the sharp. Each hem ends at the bend's tangent line (y = -320 on the left
+/// wall, x = -370 on the back wall) and warns
+/// that it stops there, or the feature says it can't be made there.
+#[test]
+fn a_hem_beside_a_contour_flanges_bend_stops_where_the_bend_starts() {
+    let (left, back) = (json!([-398.5, -159.25, 400]), json!([0, -348.5, 400]));
+    for (name, edges) in [("both edges", json!([left, back])), ("left edge", json!([left])), ("back edge", json!([back]))] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1.5 mm", "bend_radius": "1.5 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));
+        run(&mut s, "sketch.line", json!({"points": [[-400, 0], [-400, -350], [400, -350], [400, 0]], "ids": ["l1", "l2", "l3"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "U", "curves": ["l1", "l2", "l3"], "distance": 400, "radius": 30}));
+        let walls = s.model.state().surface_sheets[0].sheet.panels.len();
+        let made = s.execute("sheet.hem", &json!({"edges": edges, "length": 15, "flip": true}));
+        if made.is_err() || s.model.results.iter().any(|r| r.error.is_some()) {
+            continue;
+        }
+        let sh = &s.model.state().surface_sheets[0];
+        let places = sh.folded_places().expect("the sheet folds");
+        // Each hem's metal, in the body's coordinates: none of it past the tangent lines.
+        let mut past = Vec::new();
+        for (i, p) in sh.sheet.panels.iter().enumerate().skip(walls) {
+            let Some(Some(place)) = places.get(i) else { continue };
+            for v in p.region.outer.segs.iter().map(|g| g.start()) {
+                let w = place.point([v.x, v.y, 0.0].into());
+                if w.y < -320.0 - 1e-6 && w.x < -370.0 - 1e-6 {
+                    past.push(format!("panel {i} at ({:.3}, {:.3}, {:.3})", w.x, w.y, w.z));
+                }
+            }
+        }
+        assert!(past.is_empty(), "{name}: the hem runs past the bend's tangent lines: {past:?}");
+        // And it says so: the hem stops short of its edge's end.
+        let warning = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(warning.contains(solidcraft_doc::HEM_STOPS_AT_BEND), "{name}: {warning:?}");
+    }
+}

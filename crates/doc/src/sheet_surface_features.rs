@@ -3822,6 +3822,37 @@ impl SurfaceSheet {
         Ok(FreeEdge { a: a + d * lo, b: a + d * hi, ..edge })
     }
 
+    /// How far back from each end of the straight free edge `edge`, at `a` and at `b`, a bend of
+    /// the sheet that runs across the edge's line at that end starts: its tangent line on the
+    /// edge's panel, its setback in from the sharp the panel's outline runs to (measured along
+    /// the edge). 0 at an end no bend crosses, and for a hem's own half turns, which have no sharp.
+    pub fn bend_setbacks_at_ends(&self, edge: &FreeEdge) -> [f64; 2] {
+        let Ok((a, b, d)) = straight(edge) else { return [0.0; 2] };
+        let t = self.sheet.thickness;
+        let back = |p: Vec2| {
+            self.sheet
+                .joints
+                .iter()
+                .filter_map(|j| match &j.kind {
+                    JointKind::Bend(bend) if bend.datum == Datum::Sharp => [&j.a, &j.b]
+                        .into_iter()
+                        .find(|an| {
+                            let along = (p - an.origin).dot(an.dir);
+                            an.panel == edge.panel
+                                && an.dir.cross(d).abs() > 1e-6
+                                && an.dir.cross(p - an.origin).abs() <= 1e-6
+                                && along >= -1e-6
+                                && along <= bend.length + 1e-6
+                        })
+                        .map(|an| bend.setback(t) / an.dir.cross(d).abs()),
+                    _ => None,
+                })
+                .filter(|s| s.is_finite())
+                .fold(0.0, f64::max)
+        };
+        [back(a), back(b)]
+    }
+
     /// [`SurfaceSheet::add_hem`] on an edge already found.
     pub fn add_hem_on(&mut self, edge: FreeEdge, corners: [bool; 2], length: f64, gap: f64, flip: bool) -> Result<usize> {
         let (a, b, d) = straight(&edge)?;
@@ -3859,6 +3890,18 @@ impl SurfaceSheet {
         if !(len > 1e-9) {
             return err(format!(
                 "a hem on a hole's edge gives up the bend relief's width, {width:.3} mm, at each corner of the hole: this edge, {:.3} mm long, leaves it no width",
+                a.dist(b)
+            ));
+        }
+        // An end of the edge at a bend across it (a contour flange's walls, which run to the
+        // bend's sharp) is where the bend starts, not where the edge's line ends: the hem stops
+        // at the bend's tangent line, as a flange's set-back counts from there (#29606).
+        let back = self.bend_setbacks_at_ends(&edge);
+        let inset = (inset.0 + back[0], inset.1 + back[1]);
+        let len = len - back[0] - back[1];
+        if !(len > 1e-9) {
+            return err(format!(
+                "this edge, {:.3} mm long, lies within the bends at its ends: a hem stops where a bend starts and can't follow it",
                 a.dist(b)
             ));
         }
@@ -4251,6 +4294,9 @@ pub(crate) fn close_corners_on(
 /// the mitre would run the flange's end out `height / tan(angle)`, more than 3.7 times its height.
 const MITRE_MIN_SIN: f64 = 0.258_819_045_102_520_74;
 
+/// The warning of a hem whose edge runs into a bend at an end: it stops where the bend starts
+/// (#29606).
+pub const HEM_STOPS_AT_BEND: &str = "stops where the bend beside it starts: a hem can't follow a bend";
 /// What a Flange says of a corner [`close_corners_on`] leaves open on the outside of a bend.
 pub const OUTSIDE_BEND_OPEN: &str = "are left open: closed, the flanges would overlap in the flat pattern";
 /// Two flanges on the outside of a bend that can't be cut back to it, so that they would overlap
