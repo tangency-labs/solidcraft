@@ -150,6 +150,10 @@ impl ResourceError {
     }
 }
 
+/// Arguments a tool refused where it runs (JSON-RPC `-32602`, invalid params).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidParams(pub String);
+
 /// An app's tools, served by [`Server`].
 pub trait Tools {
     /// What every client is told at `initialize`.
@@ -167,10 +171,11 @@ pub trait Tools {
     /// panics on hostile arguments.
     fn call(&mut self, name: &str, args: &Value) -> Value;
     /// Run tool `name` with an optional [`ProgressReporter`] when the client supplied
-    /// `_meta.progressToken`. Default delegates to [`Tools::call`].
-    fn call_with_progress(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Value {
+    /// `_meta.progressToken`. `Err`: the arguments were refused where the tool runs, after the
+    /// server's own check (JSON-RPC invalid params). Default delegates to [`Tools::call`].
+    fn call_with_progress(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Result<Value, InvalidParams> {
         let _ = progress;
-        self.call(name, args)
+        Ok(self.call(name, args))
     }
     /// Called when the client sends `notifications/cancelled` for `request_id` (with an optional
     /// `reason`). Default does nothing.
@@ -513,7 +518,7 @@ impl<T: Tools> Server<T> {
                 check_arguments(definition.as_slice(), name, &args).map_err(|e| (INVALID_PARAMS, e))?;
                 let progress =
                     progress_token(params).and_then(|token| self.notifier.as_ref().and_then(|emit| ProgressReporter::new(token, Arc::clone(emit))));
-                Ok(self.tools.call_with_progress(name, &args, progress.as_ref()))
+                self.tools.call_with_progress(name, &args, progress.as_ref()).map_err(|InvalidParams(e)| (INVALID_PARAMS, e))
             }
             "resources/list" => Ok(json!({"resources": self.tools.resources()})),
             "resources/templates/list" => Ok(json!({"resourceTemplates": self.tools.resource_templates()})),
