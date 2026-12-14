@@ -126,13 +126,15 @@ pub enum WeldNotice {
     /// to lay them along, and a tack weld is laid out by its own length and pitch or count.
     SpansNotShown,
     /// A bead runs into the part named `part`, one the weld does not join (#24180 W60): they
-    /// share `volume` of material, its box from `from` to `to`, the stretch of the weld that
-    /// clashes. Told on the beads laid on the model ([`crate::weld_beads`]), not by the builder.
+    /// share `volume` of material, its box from `from` to `to` around `at`, the stretch of the
+    /// weld that clashes. Told on the beads laid on the model ([`crate::weld_beads`]), not by the
+    /// builder.
     Clash {
         part: String,
         volume: f64,
         from: [f64; 3],
         to: [f64; 3],
+        at: [f64; 3],
     },
 }
 
@@ -165,9 +167,9 @@ impl WeldNotice {
             WeldNotice::HoleUnderToe { joint, part } => {
                 Some(Told { code: "hole_under_toe", values: vec![("joint", *joint as f64)], words: vec![("part", part.clone())] })
             }
-            WeldNotice::Clash { part, volume, from, to } => Some(Told {
+            WeldNotice::Clash { part, volume, at, .. } => Some(Told {
                 code: "clash",
-                values: vec![("volume", *volume), ("x", (from[0] + to[0]) / 2.0), ("y", (from[1] + to[1]) / 2.0), ("z", (from[2] + to[2]) / 2.0)],
+                values: vec![("volume", *volume), ("x", at[0]), ("y", at[1]), ("z", at[2])],
                 words: vec![("part", part.clone())],
             }),
             _ => None,
