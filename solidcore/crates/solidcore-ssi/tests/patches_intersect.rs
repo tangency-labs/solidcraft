@@ -78,11 +78,45 @@ fn worst_residual(result: &Intersection, a: &[Patch], b: &[Patch]) -> f64 {
     let mut worst: f64 = 0.0;
     for curve in &result.curves {
         for q in &curve.points {
-            worst = worst.max(norm(sub(a[q.a.patch].evaluate(q.a.u, q.a.v).unwrap(), q.p)));
-            worst = worst.max(norm(sub(b[q.b.patch].evaluate(q.b.u, q.b.v).unwrap(), q.p)));
+            let da = norm(sub(a[q.a.patch].evaluate(q.a.u, q.a.v).unwrap(), q.p));
+            let db = norm(sub(b[q.b.patch].evaluate(q.b.u, q.b.v).unwrap(), q.p));
+            assert!(
+                da.is_finite() && db.is_finite(),
+                "nonfinite intersection residual: A={da}, B={db}"
+            );
+            worst = worst.max(da).max(db);
         }
     }
     worst
+}
+
+#[test]
+#[should_panic(expected = "nonfinite intersection residual")]
+fn residual_check_rejects_nan_curve_point() {
+    use solidcore_ssi::patches::{Curve, CurvePoint, Param, Stats};
+
+    let a = [square([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])];
+    let uv = Param {
+        patch: 0,
+        u: 0.5,
+        v: 0.5,
+    };
+    let result = Intersection {
+        curves: vec![Curve {
+            closed: false,
+            kind: CurveKind::Crossing,
+            points: vec![CurvePoint {
+                p: [f64::NAN, 0.5, 0.0],
+                a: uv,
+                b: uv,
+            }],
+            exact_certified: false,
+        }],
+        points: Vec::new(),
+        vertices: Vec::new(),
+        stats: Stats::default(),
+    };
+    let _ = worst_residual(&result, &a, &a);
 }
 
 #[test]

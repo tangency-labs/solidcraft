@@ -1485,8 +1485,9 @@ fn casteljau_eval_1ulp(net: &[(f64, f64)], t: f64) -> Option<(f64, f64)> {
         for i in 0..(n - r) {
             let a = *work.get(i)?;
             let b = *work.get(i + 1)?;
-            let next = if a == b {
-                // Identical endpoints `(1 - t) * a + t * a === a` identically over ℝ.
+            let next = if a == b && (in_unit || a.0 == a.1) {
+                // Equal ranges stay equal under a convex blend. Extrapolation can widen
+                // them unless both inputs are the same exact value.
                 a
             } else if in_unit {
                 // Monotone endpoint evaluation in `[0, 1]`:
@@ -2071,6 +2072,47 @@ pub fn loop_free(a: &Piece, b: &Piece) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_interval_poles_widen_when_extrapolated() {
+        let ranges = [(-1.0, 1.0); 2];
+        for t in [-0.25, 1.25] {
+            let (lo, hi) = casteljau_eval_1ulp(&ranges, t).unwrap();
+            assert!(lo <= -1.5 && hi >= 1.5, "{t}: [{lo}, {hi}]");
+            assert_eq!(casteljau_eval_1ulp(&[(2.0, 2.0); 2], t), Some((2.0, 2.0)));
+        }
+        assert_eq!(casteljau_eval_1ulp(&ranges, 0.25), Some((-1.0, 1.0)));
+    }
+
+    #[test]
+    fn both_weighted_evaluators_enclose_equal_interval_extrapolations() {
+        let piece = Piece::new(
+            0,
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            1,
+            1,
+            vec![
+                [0.0, 0.0, 0.0, 2.0],
+                [0.0, 3.0, 0.0, 3.0],
+                [0.0, 0.0, 2.0, 2.0],
+                [0.0, 3.0, 3.0, 3.0],
+            ],
+            [false; 2],
+        )
+        .with_hom_errs([1.0, 0.0, 0.0, 0.0], None);
+        for t in [-0.25, 1.25] {
+            // Each x numerator permits [-1, 1]. Opposite exact endpoints give
+            // +/-1.5 when extrapolated; the positive interpolated weight is 2+t.
+            let extreme = 1.5 / (2.0 + t);
+            for enclosure in [piece.eval_ivl(0.5, t), piece.eval_ivl_direct(0.5, t)] {
+                let (lo, hi) = enclosure.unwrap()[0];
+                assert!(lo <= -extreme && hi >= extreme, "{t}: [{lo}, {hi}]");
+            }
+        }
+    }
 
     #[test]
     fn translation_tile_matches_expanded_cone_or_declines() {
