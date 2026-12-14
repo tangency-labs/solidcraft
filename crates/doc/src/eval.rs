@@ -30860,11 +30860,9 @@ pub(crate) fn legacy_flange_plane(st: &ModelState, plane: &PlaneRef) -> Result<(
         part.as_ref().is_some_and(|p| matches!(&p.part, SheetPart::Cap { panel, .. } if panel == key))
             && crate::naming::face_name_exact(body, *index)
             && on_point.iter().any(|(i, _)| i == index)
-            && faces.iter().any(|f| {
-                f.index == *index
-                    && f.plane_normal.is_some_and(|n| n.dot(picked.normal()) > 1.0 - 1e-9)
-                    && (f.centroid - picked.origin).dot(picked.normal()).abs() <= 1e-6
-            })
+            && faces
+                .iter()
+                .any(|f| f.index == *index && f.plane_normal.is_some_and(|n| picked.matches_oriented_face(f.centroid, n, 1.0 - 1e-9, 1e-6)))
     });
     if !matches!((caps.next(), caps.next()), (Some(_), None)) {
         return Err(fail());
