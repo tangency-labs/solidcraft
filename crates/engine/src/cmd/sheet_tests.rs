@@ -14257,8 +14257,8 @@ fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
 /// (R·tan 45°, the sheet's surface lying on the bend's inside) past where the bend starts,
 /// hanging off the part beside the bend, with no error or warning. The wall's edge as the sheet
 /// holds it runs to the sharp. Each hem ends at the bend's tangent line (y = -320 on the left
-/// wall, x = -370 on the back wall) and warns
-/// that it stops there, or the feature says it can't be made there.
+/// wall, x = -370 on the back wall), one hem panel per edge, and the feature warns that it
+/// stops there.
 #[test]
 fn a_hem_beside_a_contour_flanges_bend_stops_where_the_bend_starts() {
     let (left, back) = (json!([-398.5, -159.25, 400]), json!([0, -348.5, 400]));
@@ -14270,24 +14270,29 @@ fn a_hem_beside_a_contour_flanges_bend_stops_where_the_bend_starts() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "sheet.flange", json!({"sketch": "U", "curves": ["l1", "l2", "l3"], "distance": 400, "radius": 30}));
         let walls = s.model.state().surface_sheets[0].sheet.panels.len();
-        let made = s.execute("sheet.hem", &json!({"edges": edges, "length": 15, "flip": true}));
-        if made.is_err() || s.model.results.iter().any(|r| r.error.is_some()) {
-            continue;
-        }
+        let count = edges.as_array().map_or(0, Vec::len);
+        run(&mut s, "sheet.hem", json!({"edges": edges, "length": 15, "flip": true}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: {:?}", s.model.results);
         let sh = &s.model.state().surface_sheets[0];
         let places = sh.folded_places().expect("the sheet folds");
-        // Each hem's metal, in the body's coordinates: none of it past the tangent lines.
-        let mut past = Vec::new();
+        // Each hem's leg, in the body's coordinates: the left wall's runs along y and ends at y =
+        // -320, the back wall's along x and ends at x = -370, the tangent lines.
+        let mut ends = Vec::new();
         for (i, p) in sh.sheet.panels.iter().enumerate().skip(walls) {
-            let Some(Some(place)) = places.get(i) else { continue };
-            for v in p.region.outer.segs.iter().map(|g| g.start()) {
-                let w = place.point([v.x, v.y, 0.0].into());
-                if w.y < -320.0 - 1e-6 && w.x < -370.0 - 1e-6 {
-                    past.push(format!("panel {i} at ({:.3}, {:.3}, {:.3})", w.x, w.y, w.z));
-                }
+            let place = places.get(i).copied().flatten().unwrap_or_else(|| panic!("{name}: hem panel {i} is placed"));
+            let w: Vec<_> = p.region.outer.segs.iter().map(|g| g.start()).map(|v| place.point([v.x, v.y, 0.0].into())).collect();
+            let min = |f: fn(&cad_values::Vec3) -> f64| w.iter().map(f).fold(f64::INFINITY, f64::min);
+            let max = |f: fn(&cad_values::Vec3) -> f64| w.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+            if max(|v| v.x) - min(|v| v.x) < 20.0 {
+                ends.push(("left", min(|v| v.y), -320.0));
+            } else {
+                ends.push(("back", min(|v| v.x), -370.0));
             }
         }
-        assert!(past.is_empty(), "{name}: the hem runs past the bend's tangent lines: {past:?}");
+        assert_eq!(ends.len(), count, "{name}: one hem panel per edge: {ends:?}");
+        for (wall, end, want) in &ends {
+            assert!((end - want).abs() < 1e-6, "{name}: the {wall} wall's hem ends at {end}, not at the bend's tangent line {want}");
+        }
         // And it says so: the hem stops short of its edge's end.
         let warning = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
         assert!(warning.contains(solidcraft_doc::HEM_STOPS_AT_BEND), "{name}: {warning:?}");
