@@ -153,7 +153,12 @@ fn a_rim_cut_by_a_ball_blends_past_the_points_the_balls_rim_is_split_at() {
                     }
                 };
                 assert!(b.validity().is_empty(), "{case}: {:?}", b.validity());
-                let v = (crate::measure(&b).unwrap().volume - before).abs();
+                let after = crate::measure(&b).unwrap().volume;
+                // taken off a rim cut into the plate, added at the foot of what stands on it
+                let v = match form {
+                    Bore(_) | Pocket(_) => before - after,
+                    Boss(_) | Ball(_) => after - before,
+                };
                 let want = blended(form, beside, apart, blend);
                 if (v - want).abs() > 1e-3 {
                     wrong.push(format!("{case}: {v} for {want}"));

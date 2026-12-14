@@ -449,30 +449,28 @@ fn on_b_now(
     // the edge's single midpoint lands on only one piece; recover any newly created sibling
     // piece whose own midpoint lies on a chain edge's original trimmed curve (one of the pieces
     // may keep the edge's id).
+    let mut curves = Vec::new();
+    for (i, mark) in marks.iter().enumerate() {
+        if let Some((curve, ivl)) = &mark.curve {
+            let mut on: Vec<FaceId> = mark.faces.iter().map(|&f| joined_into(joined, f)).collect();
+            on.sort();
+            curves.push((i, on, curve, ivl));
+        }
+    }
     for &x in &now {
         if left.iter().any(|&(_, y)| y == x) || edges.contains(&x) {
+            continue;
+        }
+        let mut faces = edge::faces(b, x, None)?;
+        faces.sort();
+        if curves.iter().all(|(_, on, ..)| *on != faces) {
             continue;
         }
         let Some(mid_x) = middle(k, b, x)? else {
             continue;
         };
-        let mut faces = edge::faces(b, x, None)?;
-        faces.sort();
         let near = b.tolerance().max(b.edge(x)?.tolerance);
-        for (i, mark) in marks.iter().enumerate() {
-            let EdgeMark {
-                faces: on,
-                curve: Some((curve, ivl)),
-                ..
-            } = mark
-            else {
-                continue;
-            };
-            let mut mapped: Vec<FaceId> = on.iter().map(|&f| joined_into(joined, f)).collect();
-            mapped.sort();
-            if mapped != faces {
-                continue;
-            }
+        for &(i, _, curve, ivl) in curves.iter().filter(|(_, on, ..)| *on == faces) {
             let dropped = curve.drop_point(
                 k,
                 ivl,

@@ -637,8 +637,8 @@ fn upright(base: [f64; 3], radius: f64, height: f64) -> Body {
 }
 
 /// `kind` of `size` on the whole rim, radius `r` about (0, 0) on the top of a 60 x 60 x 20
-/// plate, of the first of `forms`, each in turn cut out of the plate or joined to it: by how
-/// much the volume changes.
+/// plate, of the first of `forms`, each in turn cut out of the plate or joined to it: the volume
+/// taken off (cut) or added (joined).
 fn cut_rim_blended(
     forms: Vec<Body>,
     op: BooleanOp,
@@ -666,7 +666,10 @@ fn cut_rim_blended(
         }
     }
     let (after, _) = blended_counts(&b, kind, size, &rim)?;
-    Ok((after - before).abs())
+    Ok(match op {
+        BooleanOp::Subtract => before - after,
+        _ => after - before,
+    })
 }
 
 /// Each of `got` within 1e-3 of its volume, or a list of those that are not.

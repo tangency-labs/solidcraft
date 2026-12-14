@@ -788,8 +788,14 @@ fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
             "box+cyl1+cyl2: expected TooLarge(RailLeavesFace), got {refused:?}"
         );
         let polls = counted.polls().unwrap();
+        assert!(
+            polls < 40_000,
+            "box+cyl1+cyl2 refusal made {polls} polls in all"
+        );
         let seam_polls = seam_cleanup_polls(&body, &chain.members);
-        let refusal_polls = polls.saturating_sub(seam_polls);
+        let refusal_polls = polls
+            .checked_sub(seam_polls)
+            .expect("the seam cleanup alone polls less than the whole refusal");
         assert!(
             refusal_polls < 15_000,
             "box+cyl1+cyl2 refusal made {refusal_polls} polls beyond seam cleanup ({polls} total, {seam_polls} seam)"
