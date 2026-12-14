@@ -56,7 +56,9 @@ use solidcraft_doc::drawing::centre_circle::CentreCircle;
 use solidcraft_doc::drawing::centre_line::CentreLine;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
-use solidcraft_doc::drawing::dimension::{AngleLine, CentreEnd, Dimension, DimensionKind, LabelKind, MAX_DECIMALS, Reference, reading_label};
+use solidcraft_doc::drawing::dimension::{
+    AngleLine, CentreEnd, CentrePoint, Dimension, DimensionKind, LabelKind, MAX_DECIMALS, ModelPoint, Reference, reading_label,
+};
 use solidcraft_doc::drawing::fold::{Axonometry, FoldFor, FoldRefusal, FoldSide, auxiliary_side};
 use solidcraft_doc::drawing::gdt::Controls;
 use solidcraft_doc::drawing::measure::{self, AngleFrom, LinearDirection, Measured, Reading};
@@ -1661,6 +1663,13 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                     Some(at) => copies.get(at).map(|copy| *id = *copy),
                     None => Some(()),
                 };
+                // A chain's or a set's centre point, as a distance between centres names the same end.
+                let renamed_point = |point: &mut ModelPoint| match point {
+                    ModelPoint::Centre(CentrePoint::Mark(mark)) => renamed(&marked, &mark_copies, mark),
+                    ModelPoint::Centre(CentrePoint::LineEnd { line, .. }) => renamed(&lined, &line_copies, line),
+                    ModelPoint::Centre(CentrePoint::Circle(circle)) => renamed(&circled, &circle_copies, circle),
+                    ModelPoint::Body(_) | ModelPoint::Intersection(_) => Some(()),
+                };
                 let mut kind = original.kind.clone();
                 match &mut kind {
                     DimensionKind::Pitch { circle, .. } => renamed(&circled, &circle_copies, circle)?,
@@ -1681,6 +1690,16 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                                 AngleLine::Radius { circle, .. } => renamed(&circled, &circle_copies, circle)?,
                                 AngleLine::Edge(_) => {}
                             }
+                        }
+                    }
+                    DimensionKind::Chain { points, .. } => {
+                        for point in points {
+                            renamed_point(point)?;
+                        }
+                    }
+                    DimensionKind::Baseline { origin, targets, .. } | DimensionKind::Ordinate { origin, targets, .. } => {
+                        for point in std::iter::once(origin).chain(targets) {
+                            renamed_point(point)?;
                         }
                     }
                     _ => {}

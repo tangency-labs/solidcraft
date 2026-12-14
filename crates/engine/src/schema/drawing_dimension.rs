@@ -31,6 +31,7 @@ const CORNER: &str =
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner}, {face: a face} or {centre: a centre annotation}; a candidate of the slot's kind passes as it stands";
 const CENTRE_PICK: &str =
     "a centre annotation is {mark}, {line_end: {line, end: a or b}}, {line}, {circle} or {radius: {circle, hole}}, each by its id";
+const SET_POINT: &str = "a chain's point or a set's origin or target is a corner, or a centre annotation of the view: {mark}, {line_end: {line, end: a or b}} or {circle}, each by its id";
 const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, `circle`, or a chain's point or a set's target by its number from 0";
 /// The most numbered slots a dimension has: a chain's points or a set's targets.
 const NUMBERED_SLOTS: usize = if MAX_CHAIN_POINTS > MAX_SET_TARGETS { MAX_CHAIN_POINTS } else { MAX_SET_TARGETS };
@@ -47,6 +48,14 @@ pub struct EdgeParam {
 pub struct CornerParam {
     pub pick: CornerPick,
     pub path: Vec<u64>,
+}
+
+/// A chain's point or a set's origin or target: a centre annotation by its id, read as a repair
+/// names one ([`CentrePickParam`]; only a mark, a line's end or a pitch circle is a point), or a corner.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SetPointParam {
+    Centre(CentrePickParam),
+    Corner(CornerParam),
 }
 
 /// A face to measure, picked as [`EdgeParam`] picks an edge (its index among the body's faces).
@@ -266,6 +275,19 @@ impl<'de> Deserialize<'de> for CornerParam {
     }
 }
 
+impl<'de> Deserialize<'de> for SetPointParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        // A centre annotation's keys are never a corner's.
+        let centre =
+            v.as_object().is_some_and(|o| o.len() == 1 && o.keys().all(|k| ["mark", "line_end", "line", "circle", "radius"].contains(&k.as_str())));
+        if centre {
+            return CentrePickParam::deserialize(&v).map(SetPointParam::Centre).map_err(|_| D::Error::custom(SET_POINT));
+        }
+        corner_param(&v).map(SetPointParam::Corner).map_err(D::Error::custom)
+    }
+}
+
 impl<'de> Deserialize<'de> for FaceParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
@@ -305,6 +327,18 @@ impl JsonSchema for CornerParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "description": "A corner: a point [x, y, z] in the design's frame, or {point}, {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
+            "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
+        })
+    }
+}
+
+impl JsonSchema for SetPointParam {
+    fn schema_name() -> Cow<'static, str> {
+        "DrawingDimensionSetPoint".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A chain's point or a set's origin or target: a corner as a linear dimension takes one, or a centre annotation of the view by its id: {mark} for a centre mark's centre, {line_end: {line, end: `a` or `b`}} for a centre line's own end, or {circle} for a pitch circle's centre.",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
         })
     }
@@ -543,8 +577,8 @@ pub enum KindParam {
     },
     /// The distances from each point to the next, in order along one line as the view shows them.
     Chain {
-        /// 3 to 64 corners.
-        points: Vec<CornerParam>,
+        /// 3 to 64 corners or centre annotations.
+        points: Vec<SetPointParam>,
         /// As a linear dimension's; `aligned` (the default) is from the first point to the last.
         #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Value")]
@@ -553,10 +587,10 @@ pub enum KindParam {
     /// The distances from one origin to each target, in any order, along one line as the view shows
     /// them: a dimension each, stacked.
     Baseline {
-        /// A corner or a hole's centre to measure from.
-        origin: CornerParam,
-        /// 2 to 64 corners.
-        targets: Vec<CornerParam>,
+        /// A corner, a hole's centre or a centre annotation to measure from.
+        origin: SetPointParam,
+        /// 2 to 64 corners or centre annotations.
+        targets: Vec<SetPointParam>,
         /// As a linear dimension's; `aligned` (the default) is from the origin to the last target.
         #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Value")]
@@ -565,10 +599,10 @@ pub enum KindParam {
     /// A baseline set's distances, each shown at the end of a leader from its target, the origin's
     /// as 0.
     Ordinate {
-        /// A corner or a hole's centre to measure from.
-        origin: CornerParam,
-        /// 1 to 64 corners.
-        targets: Vec<CornerParam>,
+        /// A corner, a hole's centre or a centre annotation to measure from.
+        origin: SetPointParam,
+        /// 1 to 64 corners or centre annotations.
+        targets: Vec<SetPointParam>,
         /// As a linear dimension's; `aligned` (the default) is from the origin to the last target.
         #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Value")]
@@ -770,8 +804,8 @@ pub struct DimensionSet {
 pub struct TargetsSet {
     /// Targets taken out, by their numbers from 0 in the set as it is; each once.
     pub remove: Vec<usize>,
-    /// Corners added after the targets that stay.
-    pub add: Vec<CornerParam>,
+    /// Corners or centre annotations added after the targets that stay.
+    pub add: Vec<SetPointParam>,
 }
 
 /// What `drawing.dimension.repair` takes: the dimension, which of its references, and what that

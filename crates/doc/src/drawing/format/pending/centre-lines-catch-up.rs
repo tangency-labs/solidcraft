@@ -55,3 +55,12 @@
 //! and `other_side` (saved only when true) as an angle's. v0.64.0 sets each one aside, keeps it
 //! through a save without drawing it, and won't delete the centre line, pitch circle or view it
 //! names (`drawing/newer.rs`).
+//!
+//! A chain's point, or a set's origin or target, can also be a centre annotation of its view: a
+//! centre mark (`mark`), one of a centre line's own ends (`line_end` with `end` 0 or 1) or a pitch
+//! circle's centre (`circle`), by id, saved as a dimension between centres saves the same end. It is
+//! lost while that annotation is deleted. A chain or set of model corners saves as before, byte for
+//! byte, and an older drawing has none, so nothing in it is rewritten. v0.64.0 reads such a point as
+//! no point it knows, so it lists the dimension as one it doesn't understand and keeps it as it was
+//! saved, through a save, without drawing it; until it is updated it won't delete the centre
+//! annotations or the view such a dimension names (`drawing/newer.rs`).

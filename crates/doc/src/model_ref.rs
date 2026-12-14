@@ -133,13 +133,42 @@ pub struct IntersectionPoint {
     pub intersection: LineIntersection,
 }
 
-/// A named point: a corner or circle/arc centre on one body ([`BodyPoint`]), or the virtual sharp
-/// where two named lines intersect ([`IntersectionPoint`]).
+/// A drawing's centre annotation as a point of a chain or a set, by its id: saved as a distance
+/// between centres saves the same ends (`{"mark": id}`, `{"line_end": {"line": id, "end": 0}}`,
+/// `{"circle": id}`), and found again through the annotation's own references each time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CentrePoint {
+    /// A centre mark's centre.
+    Mark(#[serde(with = "crate::ids")] u64),
+    /// One of a centre line's own ends, `end` 0 for `a` and 1 for `b`.
+    LineEnd {
+        #[serde(with = "crate::ids")]
+        line: u64,
+        end: u8,
+    },
+    /// A pitch circle's centre.
+    Circle(#[serde(with = "crate::ids")] u64),
+}
+
+impl CentrePoint {
+    /// The centre annotation it is, by id.
+    pub fn annotation(&self) -> u64 {
+        match self {
+            CentrePoint::Mark(id) | CentrePoint::LineEnd { line: id, .. } | CentrePoint::Circle(id) => *id,
+        }
+    }
+}
+
+/// A named point: a corner or circle/arc centre on one body ([`BodyPoint`]), the virtual sharp
+/// where two named lines intersect ([`IntersectionPoint`]), or, in a drawing's chain or set only, a
+/// centre annotation's point ([`CentrePoint`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ModelPoint {
     Body(BodyPoint),
     Intersection(IntersectionPoint),
+    Centre(CentrePoint),
 }
 
 impl ModelPoint {
@@ -154,11 +183,20 @@ impl ModelPoint {
     }
 
     /// The underlying model references this point depends on: one for a corner or centre, two
-    /// (one per line) for a line intersection.
+    /// (one per line) for a line intersection. A centre annotation's are the annotation's.
     pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
             ModelPoint::Body(point) => vec![Reference::Point(point)],
             ModelPoint::Intersection(point) => vec![point.intersection.a.reference(), point.intersection.b.reference()],
+            ModelPoint::Centre(_) => Vec::new(),
+        }
+    }
+
+    /// The centre annotation it is, by id, if it is one.
+    pub fn annotation(&self) -> Option<u64> {
+        match self {
+            ModelPoint::Centre(point) => Some(point.annotation()),
+            ModelPoint::Body(_) | ModelPoint::Intersection(_) => None,
         }
     }
 }

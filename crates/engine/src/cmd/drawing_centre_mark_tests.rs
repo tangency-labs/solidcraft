@@ -942,6 +942,71 @@ fn a_dimension_between_centres_starts_its_extension_lines_past_the_annotations()
     assert!(either(read[1].reach[1], top_hole, x), "across the top mark's arms: {:?}", read[1].reach);
     assert_eq!(read[2].reach, [None, None], "a slanted distance reaches over no arm");
 }
+/// A chain and a set can run through centre annotations (#32487): a centre mark's centre, a centre
+/// line's own end and a pitch circle's centre are points among model corners, saved by id as a
+/// distance between centres saves them. A chain through a deleted mark is lost, saying which, until
+/// an undo; a set's lost target is repaired by naming another annotation; a set takes one as a new
+/// target; a copied view's set names the copies. An annotation the drawing doesn't have, one on
+/// another view and one as a linear dimension's corner are refused without a change.
+#[test]
+fn a_chain_and_a_set_run_through_centre_annotations() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
+    let on_view = ids::encode(view);
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let mark = run(&mut s, ADD, json!({"view": on_view, "edge": {"body": "Plate", "index": rims[1]}, "overshoot_mm": 2.0}))["mark"].clone();
+    let centre = |rim: usize| json!({"centre": {"body": "Plate", "index": rim}});
+    let line_params = json!({"view": on_view, "a": centre(rims[1]), "b": centre(rims[2]), "overshoot_mm": 2.0});
+    let line = run(&mut s, "drawing.center_line.add", line_params)["line"].clone();
+    let right_end = json!({"line_end": {"line": line, "end": "b"}});
+    let texts = |reply: &Value| reply["members"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+
+    // The left hole (24.02, 35), the circle's centre (50, 50) and the right hole (75.98, 35), across.
+    let points = json!([{"mark": mark}, {"circle": circle}, right_end]);
+    let chain = run(&mut s, DIMENSION_ADD, json!({"view": on_view, "kind": {"chain": {"points": points, "direction": "horizontal"}}}));
+    assert_eq!((chain["status"].as_str(), texts(&chain)), (Some("ok"), vec!["25.98".to_owned(), "25.98".to_owned()]), "{chain}");
+    let saved = &chain["record"]["kind"]["chain"]["points"];
+    assert_eq!((&saved[0], &saved[1]), (&json!({"mark": mark}), &json!({"circle": circle})), "{saved}");
+    assert_eq!(saved[2], json!({"line_end": {"line": line, "end": 1}}));
+    let set = json!({"baseline": {"origin": [0, 0, 0], "targets": [{"mark": mark}, {"circle": circle}], "direction": "horizontal"}});
+    let set = run(&mut s, DIMENSION_ADD, json!({"view": on_view, "kind": set}));
+    assert_eq!(texts(&set), ["24.02", "50.00"], "from the plate's corner: {set}");
+    let added = run(&mut s, DIMENSION_EDIT, json!({"dimension": set["dimension"], "set": {"targets": {"add": [right_end]}}}));
+    assert_eq!(texts(&run(&mut s, DIMENSION_INSPECT, json!({"dimension": added["dimension"]}))), ["24.02", "50.00", "75.98"]);
+
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let chained =
+        |first: Value| json!({"view": on_view, "kind": {"chain": {"points": [first, {"circle": circle}, right_end], "direction": "horizontal"}}});
+    let why = s.execute(DIMENSION_ADD, &chained(json!({"mark": on_view}))).unwrap_err().to_string();
+    assert!(why.contains("the drawing has no centre mark"), "{why}");
+    let linear = json!({"view": on_view, "kind": {"linear": {"a": {"mark": mark}, "b": [0, 0, 0]}}});
+    let why = s.execute(DIMENSION_ADD, &linear).unwrap_err().to_string();
+    assert!(why.contains("a corner is"), "a linear dimension's corner is a model point: {why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "a refusal changes nothing");
+
+    run(&mut s, REMOVE, json!({"mark": mark}));
+    let inspect = |s: &mut Session, id: &Value| run(s, DIMENSION_INSPECT, json!({"dimension": id}));
+    let lost = inspect(&mut s, &chain["dimension"]);
+    assert_eq!(lost["status"], "lost", "{lost}");
+    assert_eq!(lost["why"], format!("centre mark `{}` no longer exists", mark.as_str().unwrap()), "{lost}");
+    let repair = json!({"dimension": set["dimension"], "slot": 0, "pick": {"centre": {"line_end": {"line": line, "end": "a"}}}});
+    let repaired = run(&mut s, DIMENSION_REPAIR, repair);
+    assert_eq!((repaired["status"].as_str(), texts(&repaired)[0].as_str()), (Some("ok"), "24.02"), "the line's end at the left hole: {repaired}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(texts(&inspect(&mut s, &chain["dimension"])), ["25.98", "25.98"], "the undo finds the mark again");
+
+    let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": on_view, "sheet": sheet}));
+    let copy_view = ids::decode(copy["view"].as_str().unwrap()).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    let copied_mark = d.centre_marks.iter().find(|m| m.view == copy_view).unwrap().id;
+    let copied = d.dimensions.iter().find(|x| x.view == copy_view && x.kind.set().is_some()).unwrap();
+    assert_eq!(copied.kind.centre_annotations().first(), Some(&copied_mark), "on the copies");
+    assert_eq!(texts(&inspect(&mut s, &json!(ids::encode(copied.id)))), ["24.02", "50.00", "75.98"]);
+    let elsewhere = chained(json!({"mark": ids::encode(copied_mark)}));
+    let why = s.execute(DIMENSION_ADD, &elsewhere).unwrap_err().to_string();
+    assert!(why.contains("is on another view"), "{why}");
+}
 fn centre_angle(view: u64, a: Value, b: Value) -> Value {
     json!({"view": ids::encode(view), "kind": {"centre_angle": {"a": a, "b": b}}})
 }

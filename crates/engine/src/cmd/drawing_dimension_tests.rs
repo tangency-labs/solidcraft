@@ -2878,6 +2878,7 @@ fn each_slot_reaches_its_own_reference() {
                 Ok(Slot::Edge(e)) => Some(e.name.clone()),
                 Ok(Slot::Point(ModelPoint::Body(p))) => Some(p.edges.concat()),
                 Ok(Slot::Point(ModelPoint::Intersection(_))) => Some("intersection".into()),
+                Ok(Slot::Point(ModelPoint::Centre(_))) => Some("centre point".into()),
                 Ok(Slot::Face(f)) => Some(f.name.clone()),
                 Ok(Slot::Centre(_)) => Some("centre annotation".into()),
                 Err(e) => {
