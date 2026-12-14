@@ -85,7 +85,8 @@ fn a_hole_in_the_base_under_a_flange_whose_faces_differ_is_cut() {
     // The sheet's body, whatever it is called.
     let exact_volume =
         |s: &Session| s.model.state().bodies.first().map_or(f64::NAN, |b| solidcraft_kernel::measure_mass(&b.body).map_or(f64::NAN, |m| m.volume));
-    for x in [12.0, 60.0] {
+    // Under the end flange in the middle, clear of it, and under it near the side flange.
+    for (x, y) in [(12.0, 30.0), (60.0, 30.0), (12.0, 5.0)] {
         let mut s = session();
         run(&mut s, "sheet.manage_rules", json!({"name": "AL2", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "active": true}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
@@ -106,12 +107,12 @@ fn a_hole_in_the_base_under_a_flange_whose_faces_differ_is_cut() {
             "end_setback": "1", "name": "Side"});
         run(&mut s, "sheet.flange", side);
         let v0 = exact_volume(&s);
-        run(&mut s, "solid.hole", json!({"position": [x, 30, 0], "direction": [0, 0, 1], "diameter": "5", "depth": "2", "name": "H"}));
+        run(&mut s, "solid.hole", json!({"position": [x, y, 0], "direction": [0, 0, 1], "diameter": "5", "depth": "2", "name": "H"}));
         let want = v0 - PI * 2.5 * 2.5 * 2.0;
-        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "x {x}: {} vs {want}", exact_volume(&s));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "at {x}, {y}: {} vs {want}", exact_volume(&s));
         run(&mut s, "sheet.unfold", json!({}));
         run(&mut s, "sheet.refold", json!({}));
-        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "x {x}, refolded: {} vs {want}", exact_volume(&s));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "at {x}, {y}, refolded: {} vs {want}", exact_volume(&s));
     }
 }
 
