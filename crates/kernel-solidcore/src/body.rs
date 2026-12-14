@@ -2568,6 +2568,17 @@ impl Body {
         Some(boxes.into_iter().map(|[lo, hi]| Aabb3 { min: v3(lo), max: v3(hi) }).collect())
     }
 
+    /// Whether blends made in one call on `before`, giving this body, kept to their copies
+    /// (#6478): every group of faces they added or changed lies near the picks of exactly one
+    /// copy (`copies`, each copy's pick points on the edges it blends), judged from both bodies'
+    /// face boxes within the larger tolerance ([`cad_geom::blend_groups::blends_kept_apart`]).
+    /// `false` when either body gives no face boxes (a mesh, or one the kernel can't box).
+    pub fn blends_kept_apart_from(&self, before: &Body, copies: &[Vec<Vec3>]) -> bool {
+        let (Some(old), Some(new)) = (before.face_boxes(), self.face_boxes()) else { return false };
+        let tol = self.tolerance().max(before.tolerance());
+        cad_geom::blend_groups::blends_kept_apart(&old, &new, copies, tol)
+    }
+
     /// The face holding `p` within the body's modelling tolerance. Distances are to the exact
     /// trimmed faces, including their circular rims, never to display triangles. At a shared
     /// edge the nearest face wins, with record order breaking an exact tie. A point away from
