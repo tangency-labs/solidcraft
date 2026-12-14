@@ -403,7 +403,7 @@ pub(super) fn text_number_in(
         }
         Value::String(e) if !e.trim().is_empty() && e.len() <= 4096 => {
             let e = if paper { e.trim().to_string() } else { doc.with_design_unit(e.trim(), kind) };
-            match super::sketch::drawn_value(doc, &e, kind, paper) {
+            match super::sketch::rebuilt_value(doc, &e, kind, paper) {
                 Ok(x) => {
                     let x = crate::params::finite(x).ok_or_else(|| bad(cmd, must))?;
                     Ok((x, (!expr::references(&e).is_empty()).then_some(e)))
@@ -459,6 +459,7 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
         (Some(_), None) => return Err(bad(cmd, "`text` must be a string")),
         (None, Some(_)) => return Err(bad(cmd, "`text_expression` must be a string")),
     };
+    let text = solidcraft_sketch::clean_text(&text);
     if text.trim().is_empty() {
         return Err(bad(cmd, "`text` must not be empty"));
     }

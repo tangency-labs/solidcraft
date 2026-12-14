@@ -1,4 +1,4 @@
-//! What happens to the controls is tested in the kernel's `form_symmetry`; here the creases, the
+//! What happens to the controls is tested in cad-geom's `cage_symmetry`; here the creases, the
 //! record and the refusals as the user reads them.
 use super::*;
 use crate::primitives::Parameters;

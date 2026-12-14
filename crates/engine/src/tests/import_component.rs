@@ -2121,6 +2121,92 @@ fn split_to_files_keeps_pin_and_pin_distinct() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Names that differ by the case of a non-ASCII letter, or by Unicode form, are one file on a disk
+/// that ignores both (Windows, macOS): each part takes its own file, as `Pin` and `PIN` do. On a
+/// case-sensitive disk the names are told apart as well, so the result is the same on every system.
+#[test]
+fn split_to_files_keeps_names_that_differ_by_accent_case_or_form_distinct() {
+    let dir = temp_dir("split-accent-batch");
+    let sizes = [3.0, 4.0, 5.0];
+    let boxes: Vec<_> = sizes.iter().map(|&n| box_solid(Vec3::ZERO, Vec3::new(n, n, n)).unwrap()).collect();
+    // Composed capital, composed small, and the small letter as `e` plus an accent mark.
+    let names = ["\u{c9}tag\u{e8}re", "\u{e9}tag\u{e8}re", "e\u{301}tag\u{e8}re"];
+    let mut products = vec![ExportProduct {
+        name: "Asm".into(),
+        bodies: Vec::new(),
+        children: vec![(1, at(0.0, 0.0, 0.0), "p1".into()), (2, at(10.0, 0.0, 0.0), "p2".into()), (3, at(20.0, 0.0, 0.0), "p3".into())],
+    }];
+    for (name, body) in names.iter().zip(&boxes) {
+        products.push(ExportProduct {
+            name: (*name).into(),
+            bodies: vec![ExportBody { name: (*name).into(), body, color: None }],
+            children: Vec::new(),
+        });
+    }
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("shelf.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()}));
+    let parts: Vec<std::path::PathBuf> = r["split_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f.as_str())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| solidcraft_io::vfs::name_key(n).starts_with("\u{e9}tag\u{e8}re")))
+        .collect();
+    assert_eq!(parts.len(), 3, "{parts:?}; {r}");
+    let keys: std::collections::HashSet<_> = parts.iter().map(|p| solidcraft_io::vfs::name_key(&p.file_name().unwrap().to_string_lossy())).collect();
+    assert_eq!(keys.len(), 3, "names a case-insensitive disk takes for one file: {parts:?}");
+    let mut found = Vec::new();
+    for p in &parts {
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": p.to_string_lossy()}));
+        let boxes = shown_boxes(&part);
+        assert_eq!(boxes.len(), 1, "{}: {boxes:?}", p.display());
+        found.push(boxes[0]);
+    }
+    found.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    found.dedup();
+    assert_eq!(found.len(), 3, "each part keeps its own body: {found:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file already in the folder that differs only by a non-ASCII letter's case, or by Unicode form,
+/// is not replaced: with `overwrite` the new part takes `_1`; without it the split is refused.
+#[test]
+fn split_to_files_does_not_replace_a_file_that_differs_by_accent_case_or_form() {
+    for (stale, step_name) in [("\u{c9}TAG\u{c8}RE.sc", "\u{e9}tag\u{e8}re.step"), ("cafe\u{301}.sc", "caf\u{e9}.step")] {
+        let dir = temp_dir("split-accent-disk");
+        let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
+        let products = vec![ExportProduct {
+            name: "Pin".into(),
+            bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }],
+            children: Vec::new(),
+        }];
+        let path = dir.join(step_name);
+        std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+        let out = dir.join("parts");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join(stale), b"do-not-touch").unwrap();
+        let split = json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()});
+        let mut s = Session::default();
+        let err = s.execute("file.insert_step", &split).unwrap_err().to_string();
+        assert!(err.contains("collides"), "{stale}: {err}");
+        let mut with = split.clone();
+        with["overwrite"] = json!(true);
+        let r = run(&mut s, "file.insert_step", with);
+        let written = std::path::Path::new(r["split_files"][0].as_str().unwrap());
+        let stem = step_name.trim_end_matches(".step");
+        assert_eq!(written.file_name().and_then(|n| n.to_str()), Some(format!("{stem}_1.sc").as_str()), "{stale}: {r}");
+        assert_eq!(std::fs::read(out.join(stale)).unwrap(), b"do-not-touch", "{stale} must stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A pre-existing other-case file is not overwritten: with `overwrite` the new part takes `_1`.
 #[test]
 fn split_to_files_case_clash_on_disk_takes_suffix_with_overwrite() {
@@ -2416,4 +2502,70 @@ fn step_export_says_a_move_not_captured_yet() {
     let path = dir.path().join("moved.step");
     let out = run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
     assert!(out["warnings"].to_string().contains("capture_position"), "{out}");
+}
+
+/// #32276: a fresh insert of a 12,000-body STEP assembly imports all 12,000 placements with no
+/// warning, while a design saved under the earlier 10,000-body cap keeps a feature warning on open
+/// and re-save saying the import was cut at insert and to insert it again to bring the rest.
+#[test]
+fn old_design_cut_at_ten_thousand_step_bodies_keeps_cut_warning_on_open_and_resave() {
+    use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cube = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap();
+    let mut children = Vec::with_capacity(12_000);
+    for k in 0..12_000usize {
+        let (x, y) = ((k % 120) as f64 * 10.0, (k / 120) as f64 * 10.0);
+        let m = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, 0.0, 1.0]];
+        children.push((1, m, format!("P:{k}")));
+    }
+    let products = vec![
+        ExportProduct { name: "Assembly".into(), bodies: Vec::new(), children },
+        ExportProduct { name: "Block".into(), bodies: vec![ExportBody { name: "Block".into(), body: &cube, color: None }], children: Vec::new() },
+    ];
+    let step_path = dir.path().join("twelve-thousand.step");
+    std::fs::write(&step_path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+
+    // Fresh insert under the raised cap: all 12,000 placed bodies, no warning.
+    let mut fresh = Session::default();
+    let inserted = run(&mut fresh, "file.insert_step", json!({"path": step_path.to_string_lossy()}));
+    let feat_id = inserted["feature"].as_u64().unwrap();
+    assert_eq!(fresh.world_state().unwrap().bodies.len(), 12_000);
+    assert_eq!(fresh.model.result(feat_id).and_then(|r| r.warning.as_deref()), None);
+
+    // Simulate a 0.64.0 design saved when the STEP reader stopped at 10,000 bodies: only the top
+    // occurrence + the first 10,000 part occurrences were created, the feature stored 10,000 body
+    // slots, and the remaining assembly tree children had empty bodies/items.
+    let mut old_doc = (*fresh.doc).clone();
+    old_doc.occurrences.truncate(10_001);
+    let f = old_doc.feature_mut(feat_id).unwrap();
+    f.body_names.truncate(10_000);
+    if let solidcraft_doc::FeatureKind::Import { components, skip, .. } = &mut f.kind {
+        if let Some(root) = components.first_mut() {
+            for child in root.children.iter_mut().skip(10_000) {
+                child.bodies.clear();
+                child.items.clear();
+            }
+        }
+        skip.retain(|&idx| idx < 10_000);
+    }
+    let old_path = dir.path().join("cut-at-10000.sc");
+    std::fs::write(&old_path, solidcraft_io::write_design(&old_doc).unwrap()).unwrap();
+
+    // Opening the 0.64.0 design re-reads the STEP text (12,000 bodies) while placements stay at
+    // 10,000; the feature must carry an explicit warning instead of looking silently complete.
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": old_path.to_string_lossy()}));
+    assert_eq!(reopened.world_state().unwrap().bodies.len(), 10_000);
+    let warn = reopened.model.result(feat_id).and_then(|r| r.warning.clone()).expect("cut warning must remain on open");
+    assert!(warn.contains("cut at 10000 bodies") && warn.contains("insert it again"), "{warn}");
+
+    // Re-saving and reopening must keep the warning intact as well.
+    let resaved_path = dir.path().join("resaved.sc");
+    run(&mut reopened, "file.save_as", json!({"path": resaved_path.to_string_lossy()}));
+    let mut reopened_again = Session::default();
+    run(&mut reopened_again, "doc.open", json!({"path": resaved_path.to_string_lossy()}));
+    assert_eq!(reopened_again.world_state().unwrap().bodies.len(), 10_000);
+    let warn2 = reopened_again.model.result(feat_id).and_then(|r| r.warning.clone()).expect("cut warning must survive re-save");
+    assert!(warn2.contains("cut at 10000 bodies") && warn2.contains("insert it again"), "{warn2}");
 }

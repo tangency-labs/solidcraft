@@ -85,7 +85,8 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
 use super::coverage::{edge_makers, face_maker};
-use super::length_format::{LengthFormat, fractional_inches};
+use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
+use super::view::ResolvedView;
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
@@ -140,6 +141,26 @@ fn rounded_as_asked(value: f64, kind: expr::Kind, unit: &str, decimals: u8, conv
 }
 
 /// Fractional inches when the drawing asks for them, or a decimal in the resolved units.
+/// Where a length of `mm` reads on paper when `format` writes it as fractional inches in `units`,
+/// in model millimetres: the fraction [`length_in_format`] shows, read back. `None` when it is
+/// written as a decimal (another unit, the decimal format, or a length no fraction can show).
+fn fraction_shown_mm(mm: f64, units: &str, format: LengthFormat) -> Option<f64> {
+    let LengthFormat::FractionalInch { denominator } = format else { return None };
+    let (scale, _) = unit_scale(units);
+    let inch = unit_scale("in").0;
+    (scale == inch).then(|| rounded_to_fraction(mm * scale, denominator)).flatten().map(|inches| inches / inch)
+}
+
+/// Whether showing `shown` for `value` leaves `value` outside the shown nominal's tolerance
+/// (`lower` to `upper` from it, all in model millimetres), as [`DimensionWarning::RoundingOutsideTolerance`]
+/// says for a decimal. A nominal rounding doesn't move never warns.
+fn shown_leaves_tolerance(value: f64, shown: f64, upper: f64, lower: f64) -> bool {
+    // Reading the fraction back through the unit's scale puts an unmoved nominal a few
+    // floating-point steps away: allow for that, never a slack at the tolerance bounds.
+    let roundoff = 2.0 * f64::EPSILON * shown.abs().max(value.abs());
+    (shown - value).abs() > roundoff && !(shown + lower..=shown + upper).contains(&value)
+}
+
 fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat, number: NumberFormat) -> String {
     let (scale, unit) = unit_scale(units);
     let value = mm * scale;
@@ -734,6 +755,11 @@ pub struct Resolved {
     /// each silhouette measured (a cylinder's two, from its faces' one end along its axis to the
     /// other). Empty unless measured.
     pub points: Vec<Vec3>,
+    /// Optional 3D segments `[start, end]` in the design's frame for a linear dimension's two
+    /// endpoints when an endpoint is the centre of a circular or arc edge seen edge-on in the view:
+    /// extension lines then start a gap past the rim instead of from the centre inside the part.
+    /// `[None, None]` for all other dimensions.
+    pub reach: [Option<[Vec3; 2]>; 2],
 }
 
 /// One of a chain's members as the model has it now.
@@ -965,7 +991,9 @@ impl Document {
     /// body's exact box must reach no farther than the two. The dimension can also go to the
     /// tangent of an outside sphere or of a cylinder whose axis is square to the view's axis.
     /// A body bounded on both sides by one whole cylinder or circle takes that round's diameter
-    /// ([`Document::overall_round`], #25951).
+    /// ([`Document::overall_round`], #25951). Where a corner is the body's extreme on each side, as
+    /// a mitred end's is, it is a `linear` dimension between those corners
+    /// ([`Document::overall_to_corners`], #28319).
     pub fn overall_kind(&self, model: &Model, body: &str, path: &[u64], basis: &Plane, vertical: bool) -> Result<DimensionKind> {
         let state = model.state();
         let b = state.bodies.iter().find(|b| b.name == body && !b.body.is_mesh()).ok_or_else(|| self.no_exact_body(&state.bodies, body))?;
@@ -1021,6 +1049,7 @@ impl Document {
                 .or_else(|| {
                     let extent = body_extent_in_view(b, &frame, basis, vertical).ok()?;
                     self.overall_round(model, b, &frame, path, basis, vertical, extent)
+                        .or_else(|| self.overall_to_corners(model, b, &frame, path, basis, vertical, extent, tol))
                 })
                 .ok_or(refusal),
         }
@@ -1107,6 +1136,63 @@ impl Document {
         // Read as the dimension will read it, so what it saves measures the body's extent.
         let found = Lookup::new(self, model).faces(&a, &b, direction, basis).ok()?;
         ((found.measured.value - extent).abs() <= tol * 10.0).then_some(DimensionKind::Faces { a, b, direction })
+    }
+
+    /// The overall width or height of body `b` (placed by `frame`, through `path`) on the view
+    /// through `basis`, between two of its corners, when a corner is the body's extreme that way on
+    /// both sides: a mitred or slanted end, whose face isn't square to the way, reaches furthest at
+    /// a corner (#28319). The corners' distance along the way must be the body's `extent`, from its
+    /// exact box, so no round or curved face bulges past them. Of the corners at each extreme, the
+    /// first that names one point is taken. None when no corner is an extreme on either side.
+    #[allow(clippy::too_many_arguments)]
+    fn overall_to_corners(
+        &self,
+        model: &Model,
+        b: &ModelBody,
+        frame: &Mat,
+        path: &[u64],
+        basis: &Plane,
+        vertical: bool,
+        extent: f64,
+        tol: f64,
+    ) -> Option<DimensionKind> {
+        let along = if vertical { basis.y } else { basis.x };
+        let offset = |point: Vec3| solidcraft_kernel::affine::distance_along([0.0; 3], along.into(), point.into());
+        let corners: Vec<(Vec3, f64)> =
+            (0..b.body.vertex_count()).filter_map(|v| b.body.vertex_point(v)).map(|p| apply_point(frame, p)).map(|p| (p, offset(p))).collect();
+        let low = corners.iter().map(|c| c.1).min_by(f64::total_cmp)?;
+        let high = corners.iter().map(|c| c.1).max_by(f64::total_cmp)?;
+        if (high - low - extent).abs() > tol * 10.0 {
+            return None;
+        }
+        // A mitre's long point is shared with the member it meets, so the corner is this body's.
+        let name = b.name.as_str();
+        let named = |at: f64| -> Vec<(ModelPoint, Vec3)> {
+            corners
+                .iter()
+                .filter(|c| (c.1 - at).abs() <= tol)
+                .filter_map(|c| self.corner_reference_drawn(model, &CornerPick::Point(c.0), path, |body| body == name).ok().map(|r| (r, c.0)))
+                .collect()
+        };
+        // Of the corners at each extreme, the pair nearest one depth: a line in the view's plane
+        // isn't foreshortened, so its reading can't be switched to a longer true length.
+        let depth = |p: Vec3| solidcraft_kernel::affine::distance_along([0.0; 3], basis.normal().into(), p.into());
+        let (lows, highs) = (named(low), named(high));
+        let (a, b) = lows
+            .iter()
+            .flat_map(|l| highs.iter().map(move |h| (l, h)))
+            .min_by(|x, y| (depth(x.0.1) - depth(x.1.1)).abs().total_cmp(&(depth(y.0.1) - depth(y.1.1)).abs()))
+            .map(|(l, h)| (l.0.clone(), h.0.clone()))?;
+        let direction = if vertical { LinearDirection::Vertical } else { LinearDirection::Horizontal };
+        // Read where the dimension will find them, so what it saves measures the body's extent.
+        let mut lookup = Lookup::new(self, model);
+        let mut at = |p: &ModelPoint| match p {
+            ModelPoint::Body(point) => lookup.corner(point).ok().map(|(q, _)| q),
+            ModelPoint::Intersection(_) => None,
+        };
+        let (from, to) = (at(&a)?, at(&b)?);
+        let measured = measure::linear(basis, from, to, direction, Reading::Projected).ok()?;
+        ((measured.value - extent).abs() <= tol * 10.0).then_some(DimensionKind::Linear { a, b, direction, reading: Reading::Projected })
     }
 
     /// The overall width or height of body `b` (placed by `frame`, through `path`) on the view
@@ -1404,8 +1490,8 @@ impl Document {
             .iter()
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
-                let basis = drawing.resolve_view(d.view)?.basis;
-                Ok(lookup.resolve(d, &basis, units, d.length_format.unwrap_or(drawing.length_format), number))
+                let view = drawing.resolve_view(d.view)?;
+                Ok(lookup.resolve(d, &view, units, d.length_format.unwrap_or(drawing.length_format), number))
             })
             .collect()
     }
@@ -1629,6 +1715,7 @@ struct Found {
     measured: Measured,
     members: Vec<Measured>,
     points: Vec<Vec3>,
+    reach: [Option<[Vec3; 2]>; 2],
     exact: bool,
     /// What its number is, where the kind alone doesn't say: a sphere's SØ or SR.
     label: Option<LabelKind>,
@@ -1637,7 +1724,7 @@ struct Found {
 impl Found {
     /// One measurement, no chain, whose kind says what its number is.
     fn new(measured: Measured, points: Vec<Vec3>, exact: bool) -> Found {
-        Found { measured, members: Vec::new(), points, exact, label: None }
+        Found { measured, members: Vec::new(), points, reach: [None, None], exact, label: None }
     }
 }
 
@@ -1734,8 +1821,8 @@ impl<'a> Lookup<'a> {
         Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new() }
     }
 
-    fn resolve(&mut self, d: &Dimension, basis: &Plane, units: &str, format: LengthFormat, number: NumberFormat) -> Resolved {
-        let (status, found) = match self.measure(d, basis) {
+    fn resolve(&mut self, d: &Dimension, view: &ResolvedView, units: &str, format: LengthFormat, number: NumberFormat) -> Resolved {
+        let (status, found) = match self.measure(d, view) {
             // A text that shows the measured number follows the model, as a plain dimension does:
             // only one that hides the number is typed over it.
             Ok(found) => {
@@ -1747,8 +1834,8 @@ impl<'a> Lookup<'a> {
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
         let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number);
         let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, number));
-        let (members, points, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.exact));
-        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units);
+        let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
+        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
         Resolved {
             status,
             text,
@@ -1759,17 +1846,29 @@ impl<'a> Lookup<'a> {
             members: members.into_iter().map(|m| Member { measured: m, text: length(m) }).collect(),
             exact,
             points,
+            reach,
             measured,
         }
     }
 
-    /// `d` found and measured on the view through `basis`, else the status that says why not.
-    fn measure(&mut self, d: &Dimension, basis: &Plane) -> std::result::Result<Found, Status> {
+    /// `d` found and measured on `view`, else the status that says why not.
+    fn measure(&mut self, d: &Dimension, view: &ResolvedView) -> std::result::Result<Found, Status> {
+        let basis = &view.basis;
         let unmeasurable = |e: Invalid| Status::Unmeasurable(e.0.to_string());
         match &d.kind {
             DimensionKind::Linear { a, b, direction, reading } => {
-                let a = self.point(a, Some(basis))?;
-                let b = self.point(b, Some(basis))?;
+                let (a_ref, b_ref) = (a, b);
+                let a = self.point(a_ref, Some(basis))?;
+                let b = self.point(b_ref, Some(basis))?;
+                // A detail shows only its region of the parent's plane. Check the named points
+                // before scaling them onto paper, on every read in case the region or model moved.
+                if let Some(region) = view.detail
+                    && [a.at, b.at].into_iter().any(|point| !region.contains(basis.to_local(point)))
+                {
+                    return Err(Status::Unmeasurable(
+                        "a linear dimension point lies outside the detail view. Enlarge the detail or dimension the parent view".into(),
+                    ));
+                }
                 if *reading == Reading::True && (!a.in_3d || !b.in_3d) {
                     return Err(Status::Unmeasurable(
                         "a true length needs 3D points: an intersection of skew lines only meets in this view's projection".into(),
@@ -1779,7 +1878,8 @@ impl<'a> Lookup<'a> {
                 if !a.in_3d || !b.in_3d {
                     measured.foreshortened = true;
                 }
-                Ok(Found::new(measured, vec![a.at, b.at], a.exact && b.exact))
+                let reach = [self.edge_on_reach(a_ref, basis), self.edge_on_reach(b_ref, basis)];
+                Ok(Found { reach, ..Found::new(measured, vec![a.at, b.at], a.exact && b.exact) })
             }
             DimensionKind::Length { edge, direction, reading } => {
                 let found = self.edges(edge)?;
@@ -1962,6 +2062,12 @@ impl<'a> Lookup<'a> {
         Ok((radius, points, found.exact))
     }
 
+    /// How near two points on the body `edge` is on must be to be one ([`surface_tolerance`]).
+    pub(super) fn tolerance(&self, edge: &ModelEdge) -> std::result::Result<f64, Status> {
+        let (i, _) = self.body(&edge.body, edge.origin_feature, &edge.path)?;
+        self.state.bodies.get(i).map(surface_tolerance).ok_or_else(|| Status::lost("its body no longer exists"))
+    }
+
     /// The circle or arc that `piece` of `found` is, as the view through `basis` sees it face on:
     /// its radius, and its centre and its start, middle and end in the design's frame. Read exactly
     /// from the body, in the view's plane through the edge, so the points are the edge's: the arc
@@ -2076,6 +2182,20 @@ impl<'a> Lookup<'a> {
         }
         let end = |t: f64| apply_point(&found.frame, circle.center + along * t);
         Some([end(lo), end(hi)])
+    }
+
+    /// The edge-on projected segment `[start, end]` in the design's frame when `point` is the
+    /// centre of a circular or arc edge seen edge-on in `basis`, so linear extension lines can
+    /// start a gap past the rim instead of from the centre inside the part.
+    fn edge_on_reach(&mut self, point: &ModelPoint, basis: &Plane) -> Option<[Vec3; 2]> {
+        let ModelPoint::Body(bp) = point else { return None };
+        if !bp.centre {
+            return None;
+        }
+        let name = bp.edges.first()?;
+        let edge = ModelEdge { body: bp.body.clone(), origin_feature: bp.origin_feature, name: name.clone(), path: bp.path.clone() };
+        let found = self.edges(&edge).ok()?;
+        self.edge_on(&found, basis)
     }
 
     /// The point `point` names, in the design's frame: a body corner/centre, or the virtual sharp
@@ -2719,6 +2839,7 @@ fn resolve_display(
     label: Option<LabelKind>,
     number: Option<&str>,
     units: &str,
+    format: LengthFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
     let plain_fallback = || d.override_text.as_deref().map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
     let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, d.tolerance.as_ref()) else {
@@ -2770,7 +2891,14 @@ fn resolve_display(
             let Ok(formatted) = format_dimension(&value, &style) else {
                 return (plain_fallback(), None, warnings);
             };
-            if formatted.warnings.contains(&DimensionWarning::RoundingOutsideTolerance) {
+            // A length written as a fraction is read from the fraction, not from the decimal the
+            // number formatter rounded (#27833): 3.937 in at sixteenths reads 3 15/16.
+            let fraction = if is_angle { None } else { fraction_shown_mm(m.value, units, format) };
+            let outside = match fraction {
+                Some(shown) => shown_leaves_tolerance(m.value, shown, *plus, -*minus),
+                None => formatted.warnings.contains(&DimensionWarning::RoundingOutsideTolerance),
+            };
+            if outside {
                 warnings.push("rounding the dimension value puts the unrounded measurement outside its tolerance".into());
             }
             match formatted.tolerance {

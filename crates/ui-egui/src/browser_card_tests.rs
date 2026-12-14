@@ -1180,6 +1180,62 @@ fn alt_click_group_eye_shows_or_hides_everything_in_the_group() {
     assert!(!h.app.session.folder_hidden(&outer_key) && h.app.body_visible("One") && h.app.body_visible("Two"));
 }
 
+/// #31170: while the Bodies folder or a group is hidden, the rows of a body in it and of the
+/// feature that made it say so, on the eye and on the row, and leave the folder as it is. A row
+/// whose own eye is off only offers to show it.
+#[test]
+fn eyes_in_a_hidden_folder_name_the_folder() {
+    fn tooltip(h: &mut Harness, at: &str) -> Vec<String> {
+        let mut texts = Vec::new();
+        h.step(&json!({"move":[5,5]})).unwrap();
+        h.frames(3);
+        h.step(&json!({"move":{"handle":at}})).unwrap();
+        h.frames(6);
+        for clipped in &h.shapes {
+            crate::ui_kit::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    texts.push(text.galley.job.text.clone());
+                }
+            });
+        }
+        texts
+    }
+    let mut h = Harness::new();
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    three_bodies(&mut h);
+    let group =
+        h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":["One"],"name":"Frame"})).unwrap()["group"].as_u64().unwrap();
+    h.app.tree.expanded.insert("c0/features".into());
+    h.settle();
+    let says = |texts: &[String], note: &str| texts.iter().any(|text| text.contains(note));
+    for at in ["eye:One", "row:One", "eye:Box1"] {
+        let texts = tooltip(&mut h, at);
+        assert!(!says(&texts, "Hidden by the folder"), "{at}, all shown: {texts:?}");
+    }
+    for (key, name) in [("c0/bodies".to_string(), "Bodies"), (format!("c0/g{group}"), "Frame")] {
+        h.app.run("browser.visibility", json!({"tree_folders":[key],"visible":false})).unwrap();
+        h.settle();
+        let note = format!("Hidden by the folder {name}. Show the folder to see it.");
+        for at in ["eye:One", "row:One", "eye:Box1", "row:Box1"] {
+            let texts = tooltip(&mut h, at);
+            assert!(says(&texts, &note), "{at} in hidden {name}: {texts:?}");
+        }
+        // Off and on again by its own eye: the folder stays hidden, and the eye still says so.
+        h.step(&json!({"click":{"handle":"eye:Box1"}})).unwrap();
+        h.settle();
+        assert!(body_hidden(&h, "One"));
+        let texts = tooltip(&mut h, "eye:Box1");
+        assert!(!says(&texts, &note), "its own eye is off: {texts:?}");
+        h.step(&json!({"click":{"handle":"eye:Box1"}})).unwrap();
+        h.settle();
+        assert!(!body_hidden(&h, "One") && h.app.session.folder_hidden(&key) && !h.app.body_visible("One"));
+        let texts = tooltip(&mut h, "eye:Box1");
+        assert!(says(&texts, &note), "its own eye is on again: {texts:?}");
+        h.app.run("browser.visibility", json!({"tree_folders":[key],"visible":true})).unwrap();
+        h.settle();
+    }
+}
+
 /// Alt-click on the Sketches folder's eye shows every sketch in it, grouped or not, and hides
 /// them all when all of them show; the folder's menu names the same action (#29117).
 #[test]
