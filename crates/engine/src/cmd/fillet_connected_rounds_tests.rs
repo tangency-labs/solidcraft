@@ -1330,3 +1330,13 @@ fn issue3180_redefine_captures_verified_edge_points_outside_body_box() {
     let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
     assert!((volume(&mut reopened) - expected).abs() < 1e-3);
 }
+
+#[test]
+fn in_bounds_curve_picks_keep_main_points_exactly() {
+    let s = two_bodies();
+    same(
+        &s,
+        &fillet(vec![json!([0.5857864391788871, 0.5857864360749226, 0.0]), json!({"point": [40.0, 30.0, 5.0]}), index("Block", 14)]),
+        "solid.fillet",
+    );
+}

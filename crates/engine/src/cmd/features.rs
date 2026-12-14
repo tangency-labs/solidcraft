@@ -3522,11 +3522,16 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         }
         // Store the accepted edge point, not the nearby cursor position. In particular a
         // cursor outside the body's box must not make its freshly captured name untrusted.
-        // Only a single, verified named edge may move the pick; ambiguity was checked above.
+        // Preserve in-bounds points bit for bit, as for index picks. Re-projecting a point
+        // already on a curve can shift it by the numerical search's last bits.
+        // Only a single, verified named edge may move an out-of-bounds pick.
         let point = st
             .bodies
             .get(row.body)
             .and_then(|b| {
+                if b.outline_bounds().contains(hit.q) {
+                    return None;
+                }
                 let edge = hit.edge.filter(|_| chains == 1)?;
                 let (_, foot) = edge_foot(&b.body, edge, hit.q)?;
                 let names = solidcraft_doc::naming::edge_names(b);
