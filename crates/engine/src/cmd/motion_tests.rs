@@ -6104,3 +6104,41 @@ fn an_export_with_model_threads_writes_a_previewed_joints_placement() {
     assert!(rest != threaded, "the preview's turn changes the file");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #32658: a corner whose radius is less than half the cable's outside diameter cannot be bent
+/// without folding the cable's inner side, and Route Check says so on that turn. Half the 8 mm
+/// cable's diameter is 4: a 1 mm corner folds, a 4 mm or 6 mm one does not, and a route with no
+/// diameter is never flagged.
+#[test]
+fn route_check_flags_a_corner_tighter_than_half_the_cable() {
+    let folds = |radius: f64, od: Option<f64>| {
+        let mut s = Session::default();
+        for (name, corner, grounded) in [("A", [0.0, 0.0, 0.0], true), ("B", [60.0, 0.0, 0.0], true), ("C", [60.0, 60.0, 0.0], false)] {
+            s.execute("component.create", &json!({"name": name, "grounded": grounded})).unwrap();
+            s.execute("solid.box", &json!({"corner": corner, "length": 10, "width": 10, "height": 10})).unwrap();
+            s.execute("component.activate", &json!({"component": 0})).unwrap();
+        }
+        s.execute(
+            "joint.create",
+            &json!({"type": "slider", "a": {"occurrence": "A:1", "point": [5, 5, 10], "z": [0, 0, 1]}, "b": {"occurrence": "C:1", "point": [65, 65, 10], "z": [0, 0, 1]}, "name": "S", "flip": true}),
+        )
+        .unwrap();
+        let mut route = json!({"anchors": [
+            {"occurrence": "A:1", "point": [5, 5, 10]},
+            {"occurrence": "B:1", "point": [65, 5, 10], "radius": radius, "round": true},
+            {"occurrence": "C:1", "point": [65, 65, 10]}
+        ]});
+        if let Some(od) = od {
+            route["od"] = json!(od);
+        }
+        s.execute("route.create", &route).unwrap();
+        let r = s.execute("route.check", &json!({"route": "Route1", "joint": "S", "from": 0, "to": 1, "samples": 2})).unwrap();
+        let turn = &r["turns"][0];
+        assert_eq!(turn["anchor"], 1, "{r}");
+        turn["folds"].as_bool().unwrap_or(false)
+    };
+    assert!(folds(1.0, Some(8.0)));
+    assert!(!folds(4.0, Some(8.0)));
+    assert!(!folds(6.0, Some(8.0)));
+    assert!(!folds(1.0, None));
+}

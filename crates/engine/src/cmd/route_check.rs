@@ -51,7 +51,7 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      bends), routed_mm (each sample's cable along the path the route lays, bends included: the solved shape with lengths, the \
      rounded centreline with `round` corners, else the polyline; null where the shape does not solve or the arcs do not fit), \
      length {min_mm, max_mm, swing_mm}, worst {sample, length_mm}, shortest {sample, \
-     length_mm}, turns [{anchor, max_deg, at_sample, radius_mm?, arc_mm?, bulge_mm?}], stopped_at, stopped_by_loop, \
+     length_mm}, turns [{anchor, max_deg, at_sample, radius_mm?, arc_mm?, bulge_mm?, folds?: true when the anchor's radius is less than half the cable's outside diameter (the call's `od` or the saved route's own), so the cable cannot bend there without folding its inner side}], stopped_at, stopped_by_loop, \
      stopped_by_contact, excess_mm?, slack_loop? {span, at_sample, depth_mm}?, rounded? {corners: [the anchors marked `round`], \
      samples: [{result: fits, sample, length_mm: the centreline with the corners rounded, at their radii} | {result: short_span, sample, span, \
      deficit_mm} | {result: unrounded_corner, sample, corner, reason: fold_back|coincident} | {result: unresolved_span, sample, span, within_mm: \
@@ -489,10 +489,14 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let stopped_by_loop: Option<LoopStop> = serde_json::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
     let stopped_by_contact: Option<ContactStop> = serde_json::from_value(stop.2).map_err(|e| bad(cmd, e.to_string()))?;
     let measured = measure(&sampled, &radii, cut_length).ok_or_else(|| bad(cmd, "the motion took no samples"))?;
+    // A bend tighter than half the cable's outside diameter would fold its inner side on itself
+    // (#32658): flagged wherever the diameter is known, the call's or the saved route's.
+    let half_od = explicit_od.or(saved.and_then(|route| route.od)).map(|od| od / 2.0);
     let turns = measured
         .turns
         .into_iter()
         .map(|turn| RouteTurn {
+            folds: turn.max_deg > 0.0 && matches!((turn.radius_mm, half_od), (Some(r), Some(half)) if r < half),
             anchor: turn.anchor,
             max_deg: turn.max_deg,
             at_sample: turn.at_sample,

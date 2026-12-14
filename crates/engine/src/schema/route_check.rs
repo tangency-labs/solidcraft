@@ -231,6 +231,11 @@ pub struct RouteTurn {
     /// much the bend cuts inside the polyline corner — or `null` with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bulge_mm: Option<f64>,
+    /// Present, and `true`, when `radius_mm` is less than half the cable's outside diameter (the
+    /// call's `od` or the saved route's own): the cable cannot bend that tight without folding its
+    /// inner side on itself (#32658).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folds: bool,
 }
 
 /// The deepest slack loop the spare length of a `cut_length` cable can form.
