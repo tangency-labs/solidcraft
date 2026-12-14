@@ -128,6 +128,9 @@ const NAMES_A_FILE: &[&str] = &["path", "paths", "file", "files", "dir", "folder
 
 /// Commands that change nothing in the design and write a file: they run on a copy.
 const ANSWERED_ON_A_COPY: &[&str] = &[
+    // Opens, updates and saves the designs above a design, each in a session of its own, never
+    // this one (a dry run, the default, saves none).
+    "assembly.propagate",
     "file.export",
     "file.export_3mf",
     "file.export_mjcf",
@@ -179,6 +182,9 @@ const READ_ON_A_COPY: &[&str] = &[
     // up to a minute on an assembly of about a thousand bodies.
     "assembly.mass_properties",
     "inspect.center_of_mass",
+    // Reads the links of every design under a folder, never the design open here: 14 to 21 s
+    // on a large folder.
+    "inspect.where_used",
 ];
 
 /// Exports and readings computing at once; more run here (or wait when copy-read slots are full).
@@ -292,7 +298,9 @@ fn names_a_file(params: &Value) -> bool {
 /// Can `command` be evaluated ahead on a copy of the session with no effect outside it?
 pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
     let Some(id) = spec_id(command) else { return false };
-    if matches!(id, "edit.undo" | "edit.redo") {
+    // A checkpoint restored is evaluated ahead too (the copy takes it, `Session::ahead_for`); one
+    // only forgotten evaluates nothing.
+    if matches!(id, "edit.undo" | "edit.redo") || (id == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) != Some(true)) {
         return true;
     }
     let area = id.split('.').next().unwrap_or_default();
@@ -564,7 +572,7 @@ impl ControlJob {
                 revision: ahead.revision,
                 tries: ahead.tries,
                 kept: ahead.kept,
-                answers: None,
+                answers: ahead.answers,
             },
             done: ahead.done,
             started: ahead.started,
@@ -752,28 +760,14 @@ impl Steps {
     }
 }
 
-/// Evaluate `commands` ahead on a copy of the session, on a worker (with the folder scope
-/// `request` names, stopping early once `ticket` is cancelled). What it computes is kept for the
-/// run here.
-fn evaluate_ahead(
-    app: &SolveApp,
-    method: &str,
-    request: &Value,
-    in_chat_turn: bool,
-    ticket: &Ticket,
-    commands: Vec<(String, Value)>,
-) -> Option<(Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>)> {
-    let (rx, kept, steps, _) =
-        evaluate_ahead_for(&app.session, &app.preferences.language, method, request, in_chat_turn, ticket, commands, Vec::new())?;
-    Some((rx, kept, steps))
-}
-
 /// An evaluation ahead: its worker's channel, what it keeps, how far it has got, and the answers
 /// of the readings it computed ([`reads_ahead`]).
 type Evaluation = (Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>, Option<Arc<ReadAnswers>>);
 
-/// [`evaluate_ahead`], answering first the readings `reads` a batch starts with on a copy of
-/// their own ([`reads_ahead`]): what they answer comes back too.
+/// Evaluate `commands` ahead on a copy of the session, on a worker (with the folder scope
+/// `request` names, stopping early once `ticket` is cancelled). What it computes is kept for the
+/// run here. The readings `reads` a batch starts with are answered first, on a copy of their own
+/// ([`reads_ahead`]): what they answer comes back too.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_ahead_for(
     session: &solidcraft_engine::Session,
@@ -786,7 +780,7 @@ fn evaluate_ahead_for(
     reads: Vec<(String, Value)>,
 ) -> Option<Evaluation> {
     let scope = crate::control::request_scope_for_request(session, method, request, in_chat_turn).ok()?;
-    let ahead = session.ahead();
+    let ahead = session.ahead_for(&commands);
     let kept = ahead.kept();
     let steps = Steps::new_for(language, request, &commands, reads.len());
     let counting = steps.clone();
@@ -1038,7 +1032,7 @@ impl SolveApp {
 
     /// [`SolveApp::run_with_kept`], with the answers of the readings computed ahead at hand too
     /// ([`ReadAnswers`]).
-    fn run_with_ahead<R>(&mut self, kept: Arc<KeptResults>, answers: Option<Arc<ReadAnswers>>, run: impl FnOnce(&mut SolveApp) -> R) -> R {
+    pub(crate) fn run_with_ahead<R>(&mut self, kept: Arc<KeptResults>, answers: Option<Arc<ReadAnswers>>, run: impl FnOnce(&mut SolveApp) -> R) -> R {
         let before = std::mem::replace(&mut self.read_answers, answers);
         let r = self.run_with_kept(Some(kept), run);
         self.read_answers = before;
@@ -1068,20 +1062,25 @@ pub struct Ahead {
     doc: Arc<solidcraft_engine::doc::Document>,
     revision: u64,
     tries: u8,
+    /// The answers of the readings the batch starts with, computed ahead too ([`reads_ahead`]).
+    pub(crate) answers: Option<Arc<ReadAnswers>>,
 }
 
 impl Ahead {
     /// Start evaluating the design changes of the `request` (`method`: an `engine.execute` or an
-    /// `engine.batch`) the pointer acts out; `None` when it just runs once the pointer is there
-    /// (not computed off the window thread, or nothing to compute).
+    /// `engine.batch`) the pointer acts out, and answering the readings it starts with
+    /// ([`ahead_here`]); `None` when it just runs once the pointer is there (not computed off the
+    /// window thread, or nothing to compute).
     pub(crate) fn begin(app: &SolveApp, req: &ControlRequest) -> Option<Ahead> {
         app.apply_off_thread?;
         if !app.preferences.agent_off_thread || app.file_load_holds() || app.file_picker.is_some() {
             return None;
         }
-        Self::start(app, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, ahead_commands(&req.method, &req.params), 0)
+        let (reads, commands) = ahead_here(&req.method, &req.params);
+        Self::start(app, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, commands, reads, 0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start(
         app: &SolveApp,
         method: &str,
@@ -1089,12 +1088,14 @@ impl Ahead {
         in_chat_turn: bool,
         ticket: &Ticket,
         commands: Vec<(String, Value)>,
+        reads: Vec<(String, Value)>,
         tries: u8,
     ) -> Option<Ahead> {
-        let label = label(app, &commands.first()?.0);
-        let (done, kept, steps) = evaluate_ahead(app, method, request, in_chat_turn, ticket, commands.clone())?;
+        let label = label(app, &reads.first().or(commands.first())?.0);
+        let (done, kept, steps, answers) =
+            evaluate_ahead_for(&app.session, &app.preferences.language, method, request, in_chat_turn, ticket, commands.clone(), reads)?;
         let (doc, revision) = (app.session.doc.clone(), app.session.revision);
-        Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries })
+        Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries, answers })
     }
 
     /// A person's edit went first (as for [`Work::Ahead`]): this was computed for another design.
@@ -1104,7 +1105,8 @@ impl Ahead {
 
     /// Computed again for the design as it is now, off the window thread.
     pub(crate) fn restart(&self, app: &SolveApp, method: &str, request: &Value, in_chat_turn: bool, ticket: &Ticket) -> Option<Ahead> {
-        let again = Self::start(app, method, request, in_chat_turn, ticket, self.commands.clone(), self.tries + 1)?;
+        let reads = reads_ahead(method, request);
+        let again = Self::start(app, method, request, in_chat_turn, ticket, self.commands.clone(), reads, self.tries + 1)?;
         ticket.computing(false);
         Some(Ahead { started: self.started, ..again })
     }
@@ -2029,6 +2031,7 @@ impl SolveApp {
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                read_answers: None,
             };
             for slot in docs.background_mut() {
                 if !slot.jobs.chat_jobs.answering.is_empty() {
@@ -2162,16 +2165,16 @@ impl SolveApp {
                     let _ = job.req.reply.send(stopped_reply(&job.label, false));
                     continue;
                 }
-                let Work::Ahead { commands, doc, revision, tries, kept, .. } = job.work else { continue };
+                let Work::Ahead { commands, doc, revision, tries, kept, answers } = job.work else { continue };
                 let same = Arc::ptr_eq(&slot.session.doc, &doc);
                 if !shows_design(&slot.session, &doc) {
                     let _ = job.req.reply.send(design_replaced(&job.label));
                     continue;
                 }
+                let reads = reads_ahead(&job.req.method, &job.req.params);
                 if (!same || slot.session.revision != revision)
                     && tries < MAX_TRIES
-                    && let Some((work, rx, steps)) =
-                        begin_ahead_for(&slot.session, &bg.preferences.language, &job.req, commands, Vec::new(), tries + 1)
+                    && let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &job.req, commands, reads, tries + 1)
                 {
                     job.req.ticket.computing(false);
                     slot.jobs.chat_jobs.job = Some(ControlJob { work, done: rx, steps: Some(steps), ..job });
@@ -2179,6 +2182,8 @@ impl SolveApp {
                     continue;
                 }
                 slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
+                // Its readings take the answers computed ahead ([`ReadAnswers`]), as on the window.
+                bg.read_answers = answers;
                 slot.session.model.keep(Some(kept));
                 let reply = crate::control::handle_background_slot(
                     slot,
@@ -2187,6 +2192,7 @@ impl SolveApp {
                     &job.req,
                 );
                 slot.session.model.keep(None);
+                bg.read_answers = None;
                 let _ = job.req.reply.send(reply);
             }
             (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
@@ -2269,6 +2275,7 @@ impl SolveApp {
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                read_answers: None,
             };
             for slot in docs.background_mut() {
                 if held_tabs.contains(&slot.tab) {
@@ -2399,6 +2406,7 @@ impl SolveApp {
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                read_answers: None,
             };
             if let Some(req) = offload_background_chat_control(
                 slot,
@@ -2752,15 +2760,19 @@ fn offload_background_chat_control(
     if is_read_only_request(&req) {
         return Some(req);
     }
-    let commands = ahead_commands(&req.method, &req.params);
-    let Some(first) = commands.first().map(|(c, _)| c.clone()) else { return Some(req) };
-    let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, Vec::new(), 0) else { return Some(req) };
+    // As on the window's own design (`ahead_here`): the readings a batch starts with are answered
+    // on a copy too, and the design changes after them computed ahead.
+    let (reads, commands) = ahead_here(&req.method, &req.params);
+    let Some(first) = reads.first().or(commands.first()).map(|(c, _)| c.clone()) else { return Some(req) };
+    let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, reads, 0) else { return Some(req) };
     let job = ControlJob { label: label_for(&bg.preferences.language, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
     if within_wait_duration(apply_off_thread, &job.done).is_some() {
-        let Work::Ahead { kept, .. } = job.work else { return Some(job.req) };
+        let Work::Ahead { kept, answers, .. } = job.work else { return Some(job.req) };
+        bg.read_answers = answers;
         slot.session.model.keep(Some(kept));
         let reply = crate::control::handle_background_slot(slot, bg, shared_chat, &job.req);
         slot.session.model.keep(None);
+        bg.read_answers = None;
         let _ = job.req.reply.send(reply);
         return None;
     }
