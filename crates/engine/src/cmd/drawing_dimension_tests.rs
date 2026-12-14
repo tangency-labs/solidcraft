@@ -6280,3 +6280,43 @@ fn a_dimension_measures_to_an_edges_midpoint_and_an_end_attaches_onto_one() {
     let e = refused(&mut shaft, json!({"view": ids::encode(view), "kind": {"linear": {"a": rim, "b": [20, 0, 10]}}}));
     assert!(e.contains("isn't straight"), "{e}");
 }
+
+/// #32542 Q1: `drawing.dimension_spacing.set`. With no offset it changes nothing, adds no undo step and
+/// answers the default, the 10 mm a new dimension has always taken. Set to 14 mm, in one undo step, a
+/// new dimension given no offset is placed 14 mm from what it measures, on the side it takes by
+/// itself, and one already placed keeps its 10 mm. Undo puts the spacing back; set back to 10 the
+/// drawing keeps none. An offset that is 0, negative, longer than a sheet or not a number, and a key
+/// the spacing doesn't have, are refused with nothing changed.
+#[test]
+fn the_drawings_dimension_spacing_places_new_dimensions_and_keeps_placed_ones() {
+    let (mut s, view) = front_view();
+    let saved = |s: &Session| (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
+    let first = add(&mut s, view, json!({"linear": {"a": [0, 0, 0], "b": [80, 0, 0], "direction": "horizontal"}}));
+    assert_eq!(first["record"]["offset_mm"], json!(-10.0), "below the bottom edge: {first}");
+    let before = saved(&s);
+    let read = s.execute(SPACING, &json!({})).unwrap();
+    assert_eq!(
+        (read["spacing"].clone(), read["own"].clone(), read["changed"].clone()),
+        (json!({"offset_mm": 10.0}), json!(false), json!([])),
+        "{read}"
+    );
+    assert_eq!(saved(&s), before, "no change, no undo step");
+
+    let set = s.execute(SPACING, &json!({"offset_mm": 14})).unwrap();
+    assert_eq!((set["changed"].clone(), set["own"].clone(), s.undo.len()), (json!(["offset_mm"]), json!(true), before.1 + 1), "{set}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(saved(&s).0, before.0, "undo puts the spacing back");
+    run(&mut s, "edit.redo", json!({}));
+    let second = add(&mut s, view, json!({"linear": {"a": [0, 0, 30], "b": [80, 0, 30], "direction": "horizontal"}}));
+    assert_eq!(second["record"]["offset_mm"], json!(14.0), "above the top edge: {second}");
+    let offsets: Vec<f64> = s.drawing("test").unwrap().dimensions.iter().map(|d| d.offset_mm).collect();
+    assert_eq!(offsets, [-10.0, 14.0], "the first keeps its offset");
+
+    for params in [json!({"offset_mm": 0}), json!({"offset_mm": -1}), json!({"offset_mm": 1e9}), json!({"offset_mm": "wide"}), json!({"gap_mm": 1})] {
+        let unchanged = saved(&s);
+        assert!(s.execute(SPACING, &params).is_err(), "accepted: {params}");
+        assert_eq!(saved(&s), unchanged, "{params}");
+    }
+    let back = s.execute(SPACING, &json!({"offset_mm": 10})).unwrap();
+    assert_eq!((back["own"].clone(), s.drawing("test").unwrap().dimension_spacing), (json!(false), None), "{back}");
+}

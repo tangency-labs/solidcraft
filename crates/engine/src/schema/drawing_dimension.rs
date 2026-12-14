@@ -755,6 +755,31 @@ pub struct AttachParams {
     pub dry_run: Option<bool>,
 }
 
+/// What `drawing.dimension_spacing.set` takes: the drawing's dimension spacing, on paper, in
+/// millimetres. Left out, it keeps its value.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct SpacingParams {
+    /// How far a new dimension's line sits from what it measures when add is given no offset or
+    /// drag: more than 0, at most 5000.
+    #[serde(default)]
+    pub offset_mm: Option<f64>,
+}
+
+/// What `drawing.dimension_spacing.set` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SpacingResult {
+    /// The spacing the drawing places new dimensions at now, in millimetres.
+    pub spacing: Value,
+    /// Whether the drawing keeps a spacing of its own; false: the default, saved as nothing.
+    pub own: bool,
+    /// The fields this call changed.
+    pub changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `drawing.dimension.edit` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct EditResult {

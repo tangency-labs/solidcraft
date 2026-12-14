@@ -472,6 +472,23 @@ fn is_last_good(value: f64) -> bool {
     (0.0..=MAX_REAL).contains(&value)
 }
 
+/// How a drawing spaces a new dimension from what it measures ([`Drawing::dimension_spacing`]), in
+/// millimetres on paper, whatever a view's scale (#32542).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DimensionSpacing {
+    /// How far a new dimension's line sits from what it measures when the command adding it gives
+    /// no offset or drag, more than 0 and at most [`MAX_SIDE_MM`]. A linear, length, chain or set one
+    /// takes its side by itself. A dimension keeps the offset it was placed with.
+    pub offset_mm: f64,
+}
+
+impl DimensionSpacing {
+    /// The spacing a drawing with none of its own uses: the 10 mm every new dimension has always
+    /// taken, so such a drawing places as before.
+    pub const DEFAULT: Self = Self { offset_mm: 10.0 };
+}
+
 impl Drawing {
     /// Adds `dimensions`, each where its id puts it, as [`Drawing::add_views`] adds views.
     pub fn add_dimensions(&mut self, dimensions: impl IntoIterator<Item = Arc<Dimension>>) {
@@ -492,6 +509,25 @@ impl Drawing {
     /// Where dimension `id` is in [`Drawing::dimensions`].
     pub fn dimension_index(&self, id: u64) -> Option<usize> {
         self.dimensions.binary_search_by_key(&id, |d| d.id).ok()
+    }
+
+    /// How it spaces a new dimension: its own spacing, else [`DimensionSpacing::DEFAULT`].
+    pub fn dimension_spacing(&self) -> DimensionSpacing {
+        self.dimension_spacing.unwrap_or(DimensionSpacing::DEFAULT)
+    }
+
+    /// Sets how it spaces a new dimension. The default is kept as none, so a drawing set back to it
+    /// saves as before.
+    pub fn set_dimension_spacing(&mut self, spacing: DimensionSpacing) {
+        self.dimension_spacing = (spacing != DimensionSpacing::DEFAULT).then_some(spacing);
+    }
+
+    /// Its own spacing's rule ([`DimensionSpacing::offset_mm`]).
+    pub(super) fn check_dimension_spacing(&self) -> Result<()> {
+        let Some(spacing) = &self.dimension_spacing else { return Ok(()) };
+        require(spacing.offset_mm > 0.0 && spacing.offset_mm <= MAX_SIDE_MM, || {
+            format!("the drawing's dimension spacing is more than 0 and at most {MAX_SIDE_MM} mm")
+        })
     }
 
     /// The dimensions' rules (the module's notes). The views are checked first, so they are in id

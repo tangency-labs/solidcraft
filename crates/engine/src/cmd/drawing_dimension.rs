@@ -1,7 +1,8 @@
 //! `drawing.dimension.add`, `.edit`, `.repair`, `.attach` and `.inspect` (W19d, #4896; B5, #4892;
 //! #32542): a dimension on a saved view of the open drawing, its settings, a new name for a reference
-//! it lost, a reference moved onto something else, and what it reads now. What a dimension measures
-//! is picked (a point, or an edge's index) and saved by name, never by the point picked
+//! it lost, a reference moved onto something else, and what it reads now; and
+//! `drawing.dimension_spacing.set`, how far the drawing places a new one from what it measures. What
+//! a dimension measures is picked (a point, or an edge's index) and saved by name, never by the point picked
 //! ([`solidcraft_doc::Document::edge_reference`]); its value comes from the model each time it is read
 //! ([`solidcraft_doc::Document::resolve_dimensions`]). Adding, editing, repairing and attaching are one
 //! undo step of the drawing each, and none of the commands evaluates the model.
@@ -12,8 +13,9 @@ use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
-    Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace, ModelPoint,
-    Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
+    Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionSpacing, DimensionTolerance, EdgePick, LinePick, ModelEdge,
+    ModelFace, ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length,
+    check_set_targets,
 };
 use solidcraft_doc::drawing::length_format::LengthFormat;
 use solidcraft_doc::drawing::line_maths::LineCoords;
@@ -35,7 +37,7 @@ use crate::params::bad;
 use crate::schema::drawing_dimension::{
     AddParams, ArrowResult, AttachParams, AttachPickParam, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet,
     EdgeParam, EditParams, EditResult, FaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam,
-    SlotParam, ToleranceParam,
+    SlotParam, SpacingParams, SpacingResult, ToleranceParam,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -50,10 +52,9 @@ const REPAIR: &str = "drawing.dimension.repair";
 const REPAIR_CONTRACT: TypedContract<RepairParams> = TypedContract::new();
 const ATTACH: &str = "drawing.dimension.attach";
 const ATTACH_CONTRACT: TypedContract<AttachParams> = TypedContract::new();
+const SPACING: &str = "drawing.dimension_spacing.set";
+const SPACING_CONTRACT: TypedContract<SpacingParams> = TypedContract::new();
 
-/// How far a new dimension's line is from what it measures, on paper, until a dimension style
-/// gives it (D1). A new linear, length or chain dimension takes its side ([`side_by_default`]).
-const DEFAULT_OFFSET_MM: f64 = 10.0;
 /// How far beside a line's middle, on paper, [`side_by_default`] looks for material.
 const LOOK_PAST_MM: f64 = 0.5;
 /// How near the middle of a view's model box, in model mm, a line's middle is on it.
@@ -90,7 +91,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              toward the last target, and a target before the origin reads negative}; an edge is a point on it [x, y, z] in the design's frame, {point} or {body, index}, and a \
              corner a point, {point}, {edges: [2 to 16 edges, or one: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc}, {midpoint: a straight edge, its middle} or {intersection: {a, b}} (the virtual sharp where two lines meet, each {edge} or {axis: a cylinder or cone face}, with its own path?), and a face a point on \
              it, {point} or {body, index}, each with path?: the \
-             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper, signed, on the view's own axes: a linear, length, chain or set one's line \n             is above or left of what it measures when positive, below or right when negative, and a turned view turns those sides with it (default 10; \n             a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall dimension, chain or baseline uses the other side if only that side fits in the drawing space; a chain or baseline can also move closer if both sides cross the border; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); text_height?: the height its \n             text is set at, in millimetres, 1 to 50 (default: the drawing's); length_format?: decimal (with its own decimals) or \n             fractional_inch, where the drawing's unit is the inch (default: the drawing's), with fraction_denominator?: 2, 4, 8, 16, 32 or 64; override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); tolerance?: {plus, minus}, {upper, lower} (in the drawing's units, degrees for an angle) or {fit: \"H7\"} \n             shown in ISO 129-1 layout (not a chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
+             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper, signed, on the view's own axes: a linear, length, chain or set one's line \n             is above or left of what it measures when positive, below or right when negative, and a turned view turns those sides with it (default the drawing's dimension spacing, 10 unless drawing.dimension_spacing.set changes it; \n             a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall dimension, chain or baseline uses the other side if only that side fits in the drawing space; a chain or baseline can also move closer if both sides cross the border; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); text_height?: the height its \n             text is set at, in millimetres, 1 to 50 (default: the drawing's); length_format?: decimal (with its own decimals) or \n             fractional_inch, where the drawing's unit is the inch (default: the drawing's), with fraction_denominator?: 2, 4, 8, 16, 32 or 64; override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); tolerance?: {plus, minus}, {upper, lower} (in the drawing's units, degrees for an angle) or {fit: \"H7\"} \n             shown in ISO 129-1 layout (not a chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
              view can't measure, or on a part it doesn't draw, is refused. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. This is the way to dimension a view, never a free line or text note; drawing.dimension.from_model brings the model's own dimensions in. One undo step; no model is evaluated.",
         ),
     CommandSpec::new(EDIT, "Edit Drawing Dimension", crate::checked!("drawing.dimension.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
@@ -131,6 +132,18 @@ pub static COMMANDS: &[CommandSpec] = &[
              length along the line its view showed); two silhouettes of one cylinder make its cylinder dimension, as add has it. Its \
              id, view, place and settings stay; one its view can't measure, or on a part it doesn't draw, is refused in add's words. \
              Saved by name. One undo step, none when nothing changes; no model is evaluated.",
+        ),
+    CommandSpec::new(SPACING, "Set Dimension Spacing", crate::checked!("drawing.dimension_spacing.set", spacing))
+        .icon("edit")
+        .in_drawing()
+        .doc_only()
+        .contract(&SPACING_CONTRACT)
+        .output(output_schema_for::<SpacingResult>)
+        .params(
+            "offset_mm?: how far a new dimension's line sits from what it measures, on paper, when add is given no offset or \
+             drag: more than 0, at most 5000 (default 10) → {spacing: {offset_mm}, own: whether the drawing keeps a spacing of its \
+             own (false: the default, saved as nothing), changed: [fields]}. A dimension already placed keeps its offset. With no \
+             offset it changes nothing and answers the spacing. One undo step if changed.",
         ),
     CommandSpec::new(INSPECT, "Inspect Drawing Dimension", crate::checked!("drawing.dimension.inspect", inspect))
         .icon("inspect")
@@ -375,7 +388,8 @@ pub(crate) fn placed(
         id,
         view: new.view,
         kind: new.kind,
-        offset_mm: new.offset_mm.unwrap_or(DEFAULT_OFFSET_MM),
+        // The drawing's spacing, until a linear, length, chain or set one takes its side below.
+        offset_mm: new.offset_mm.unwrap_or(record.dimension_spacing().offset_mm),
         text: new.text.unwrap_or(TextPlace::Centred),
         decimals: new.decimals.unwrap_or(DEFAULT_DECIMALS),
         override_text: new.override_text,
@@ -423,7 +437,7 @@ pub(crate) fn placed(
         | DimensionKind::Ordinate { direction, .. } = &dimension.kind
         && let Some(r) = read.first()
     {
-        dimension.offset_mm = DEFAULT_OFFSET_MM * side_by_default(from, record, new.view, *direction, &r.points);
+        dimension.offset_mm = record.dimension_spacing().offset_mm * side_by_default(from, record, new.view, *direction, &r.points);
     }
     if fit_sheet
         && let Some(r) = read.first()
@@ -674,6 +688,22 @@ fn slots(kind: &DimensionKind) -> String {
         DimensionKind::Cylinder { .. } | DimensionKind::Sphere { .. } | DimensionKind::Cone { .. } => "`face`".into(),
         DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => "`a` and `b`, its faces".into(),
     }
+}
+
+/// `drawing.dimension_spacing.set`: the offset given replaces the drawing's own. A spacing back at
+/// the default is kept as none, so the drawing saves as before ([`Drawing::set_dimension_spacing`]).
+fn spacing(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: SpacingParams = crate::schema::read(SPACING, p)?;
+    let before = s.drawing(SPACING)?.dimension_spacing();
+    let after = DimensionSpacing { offset_mm: request.offset_mm.unwrap_or(before.offset_mm) };
+    s.edit_drawing(SPACING, |d| {
+        d.set_dimension_spacing(after);
+        Ok(())
+    })?;
+    let changed = (before != after).then(|| "offset_mm".to_owned()).into_iter().collect();
+    let own = s.drawing(SPACING)?.dimension_spacing.is_some();
+    let spacing = serde_json::to_value(after).map_err(EngineError::from)?;
+    serde_json::to_value(SpacingResult { spacing, own, changed, param_warnings: Vec::new() }).map_err(EngineError::from)
 }
 
 fn attach(s: &mut Session, p: &Value) -> Result<Value> {
