@@ -93,12 +93,7 @@ pub fn chart_parameters(
     near: Option<[f64; 2]>,
     tolerance: f64,
 ) -> Option<[f64; 2]> {
-    solidcore::eval::plan::uv::qualified_parameters(
-        surface,
-        solidcore_convert::vec3(point),
-        near,
-        tolerance,
-    )
+    solidcore::eval::plan::uv::qualified_parameters(surface, point, near, tolerance)
 }
 
 /// Verify that one outer trim follows all sides of the chart rectangle.
@@ -279,6 +274,20 @@ impl FaceSurface {
     pub fn normal(&self, uv: [f64; 2]) -> Result<[f64; 3]> {
         run("face_surface::normal", |k| {
             fe::normal(k, &self.face, uv).map(triple)
+        })
+    }
+
+    /// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the face's (u, v), signed
+    /// positive where the surface bends towards [`Self::normal`]: the exact surface's, so a
+    /// blend's are its definition's, not its net's.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal at a singular point (a pole, an apex), where the fundamental forms
+    /// degenerate, or of the evaluation.
+    pub fn principal_curvatures(&self, uv: [f64; 2]) -> Result<[f64; 2]> {
+        run("face_surface::principal_curvatures", |k| {
+            fe::principal_curvatures(k, &self.face, uv)
         })
     }
 

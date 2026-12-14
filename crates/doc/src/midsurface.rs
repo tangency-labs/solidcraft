@@ -24,22 +24,19 @@
 //! ray, a rim's width the exact points of its edges against the wall (solidcore's
 //! `mid_sheet::wall_holds`). The geometry itself (facing faces, joints and the curves they lie on,
 //! areas, projections) is
-//! solidcore's (`solidcraft_kernel::services::{face_pair, mid_joint, mid_sheet}`); this module chooses and
+//! solidcore's (through `solidcraft_kernel::midsurface`); this module chooses and
 //! sequences.
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
-use solidcraft_kernel::services::face_pair::{
-    CylinderFace, DraftedPlanes, OutwardPlane, axial_range_in, drafted_contact_offset, drafted_planes, drafted_thickness, drafted_thickness_gradient,
-    facing_cylinders, facing_planes, inset, material_toward_axis, round_directions, wall_steps,
+pub use solidcraft_kernel::midsurface::WallsMeet;
+use solidcraft_kernel::midsurface::{
+    self as ms, CylinderFace, DraftedPlanes, Frame, JointCircle, Line, Meeting, MidRefused, OutwardPlane, PlaneCylinder, SheetOnPlane, Wall,
+    along_axis_to_plane, axial_range_in, drafted_contact_offset, drafted_planes, drafted_thickness, drafted_thickness_gradient, ellipse_in_frame,
+    facing_cylinders, facing_planes, inset, join_on_circles, joint_lines, material_toward_axis, move_edge_onto_line, onto_cylinder,
+    plane_meets_cylinder, planes_angle, planes_meeting, round_directions, wall_steps,
 };
-pub use solidcraft_kernel::services::mid_joint::WallsMeet;
-use solidcraft_kernel::services::mid_joint::{
-    JointCircle, Line, Meeting, PlaneCylinder, SheetOnPlane, along_axis_to_plane, ellipse_in_frame, join_on_circles, joint_lines,
-    move_edge_onto_line, onto_cylinder, plane_meets_cylinder, planes_angle, planes_meeting,
-};
-use solidcraft_kernel::services::mid_sheet::{self as ms, Frame, Wall};
 use solidcraft_kernel::{
     Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, extend_surface, face_surface, offset_surface, patch_region,
     planar_regions_boolean, smooth_picks, stitch,
@@ -635,22 +632,21 @@ fn frame_of(p: &Plane) -> Frame {
     Frame { origin: array(p.origin), x: array(p.x), y: array(p.y) }
 }
 
-fn ops_err(what: &str) -> impl Fn(solidcraft_kernel::services::Error) -> DocError + '_ {
+fn ops_err(what: &str) -> impl Fn(MidRefused) -> DocError + '_ {
     move |e| ops_error(what, e)
 }
 
 /// Whether the ops error `e` stopped the work (cancelled, out of fuel, or a call made inside
 /// another) rather than refused the input.
-fn stops(e: &solidcraft_kernel::services::Error) -> bool {
-    use solidcraft_kernel::services::Error;
-    matches!(e, Error::Cancelled | Error::OutOfFuel { .. } | Error::Reentered)
+fn stops(e: &MidRefused) -> bool {
+    e.stopped
 }
 
 /// The doc error for the ops error `e`, met at `what`. Work that was stopped ([`stops`]) is the
 /// kernel's failure, [`DocError::Kernel`]; a refusal of the input is [`DocError::Invalid`]. Every
 /// ops error here is mapped through this, so the survey [`flat_joints`] reads tells the two apart
 /// ([`stopped`]) and passes a stop on rather than listing it as a joint not made.
-fn ops_error(what: impl std::fmt::Display, e: solidcraft_kernel::services::Error) -> DocError {
+fn ops_error(what: impl std::fmt::Display, e: MidRefused) -> DocError {
     let words = format!("midsurface: {what}: {e}");
     if stops(&e) { DocError::Kernel(solidcraft_kernel::KernelError::Failed(words)) } else { DocError::Invalid(words) }
 }
@@ -3099,7 +3095,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
     // onto the plate's halfway line: nothing is left of it, and the plate already holds that
     // material. Only a sheet a joint moved: a small plate no joint touched keeps its sheet.
     for ((_, sheet), before) in built.iter_mut().zip(&original) {
-        if !sheet.curved && sheet.corners != *before && ms::polygon_area(&sheet.corners).map_err(ops_err("a sheet's area"))? <= matching * matching {
+        if !sheet.curved && sheet.corners != *before && ms::corners_area(&sheet.corners).map_err(ops_err("a sheet's area"))? <= matching * matching {
             sheet.collapsed = true;
             sheet.notes.push("its edges met on the joint lines: it lies within the walls it joins and is absorbed into them".to_string());
         }
@@ -3226,7 +3222,7 @@ struct FlatPass {
 fn join_side(sheet: &mut Sheet, before: &[[f64; 3]], k: usize, joint: &Line, matching: f64) -> Result<bool> {
     // A sheet its earlier joints already closed up (a rib as tall as the plate) has no edge left
     // to move: it is absorbed, and needs no more joints.
-    if sheet.corners != *before && ms::polygon_area(&sheet.corners).map_err(ops_err("a sheet's area"))? <= matching * matching {
+    if sheet.corners != *before && ms::corners_area(&sheet.corners).map_err(ops_err("a sheet's area"))? <= matching * matching {
         return Ok(true);
     }
     let moved =
@@ -3451,7 +3447,7 @@ pub fn flat_joints(body: &Body, analysis: &Analysis) -> Result<Vec<FlatJoint>> {
 /// What [`flat_joints`] gives when the kernel does not read the joint lines (`e`): work that was
 /// stopped is the error; a refusal (too many meetings to read) lists every two flat walls
 /// meeting unread, as the build itself never reads the lines and its joints are not known.
-fn lines_unread(body: &Body, pairs: &[Pair], e: solidcraft_kernel::services::Error) -> Result<Vec<FlatJoint>> {
+fn lines_unread(body: &Body, pairs: &[Pair], e: MidRefused) -> Result<Vec<FlatJoint>> {
     if stops(&e) {
         return Err(ops_error("where the sheets meet", e));
     }
@@ -6328,9 +6324,8 @@ mod tests {
     fn a_stopped_survey_is_an_error_and_a_refused_reading_lists_the_joints_unread() {
         // Stopped work (cancelled, out of fuel, a call inside another) is the kernel's failure,
         // which the survey passes on; a refusal of the input is invalid input.
-        use solidcraft_kernel::services::Error;
-        let refused = || Error::Refused { operation: "surface::mid_joint::joint_lines", reason: "too many sheets or meetings" };
-        for e in [Error::Cancelled, Error::OutOfFuel { op: "mid_joint::joint_lines", spent: 10, limit: 10 }, Error::Reentered] {
+        let refused = || MidRefused::refusal("surface::mid_joint::joint_lines refused: too many sheets or meetings");
+        for e in [MidRefused::stop("cancelled"), MidRefused::stop("mid_joint::joint_lines ran out of fuel"), MidRefused::stop("reentered")] {
             assert!(stopped(&ops_error("x", e)));
         }
         assert!(!stopped(&ops_error("x", refused())));
@@ -6342,7 +6337,7 @@ mod tests {
         let listed = lines_unread(&part, &a.pairs, refused()).unwrap();
         assert!(!listed.is_empty(), "{listed:?}");
         assert!(listed.iter().all(|j| matches!(&j.kind, FlatJointKind::Unread(why) if why.contains("too many sheets or meetings"))), "{listed:?}");
-        assert!(matches!(lines_unread(&part, &a.pairs, Error::Cancelled), Err(DocError::Kernel(_))));
+        assert!(matches!(lines_unread(&part, &a.pairs, MidRefused::stop("cancelled")), Err(DocError::Kernel(_))));
     }
 
     #[test]

@@ -61,16 +61,20 @@ pub struct Runtime {
     pub coarse_missing: Option<(f64, u64)>,
 }
 
-/// `saved` as a file: [`check`]ed, then written as it serializes.
+/// `saved` as a file: [`check_built`], then written as it serializes. The record is the body
+/// the kernel holds, so the caps that bound a record from outside the kernel do not refuse it
+/// here: a file past [`MAX_ITEMS`](crate::brep::MAX_ITEMS) items is read back when its bytes
+/// pay for them ([`decode`]).
 pub fn encode(saved: &Saved) -> Result<Vec<u8>> {
-    check(saved)?;
+    check_built(saved)?;
     let mut out = MAGIC.to_vec();
     binary::write_serialized(saved, &mut out)?;
     Ok(out)
 }
 
 /// A file's body, from bounded untrusted bytes: its size, header, values and structure checked
-/// ([`check_value`], [`check`]) before anything walks it.
+/// ([`check_value`], [`check_file`]: the item cap raised as far as the file's bytes pay for)
+/// before anything walks it.
 pub fn decode(bytes: &[u8]) -> Result<Saved> {
     if bytes.len() > MAX_BYTES || bytes.get(..8) != Some(MAGIC.as_slice()) {
         return Err(invalid("version or size"));
@@ -83,7 +87,7 @@ pub fn decode(bytes: &[u8]) -> Result<Saved> {
     }
     check_value(&value)?;
     let saved: Saved = serde_json::from_value(value).map_err(invalid)?;
-    check(&saved)?;
+    check_file(&saved, bytes.len() as u64)?;
     Ok(saved)
 }
 
@@ -103,6 +107,26 @@ pub fn write_value(value: &Value, out: &mut Vec<u8>) -> Result<()> {
 /// runtime values, including a nonnegative runtime size.
 pub fn check(saved: &Saved) -> Result<()> {
     saved.solid.validate().map_err(invalid)?;
+    check_metadata(saved)
+}
+
+/// [`check`] of a body the kernel built ([`Brep::validate_built`]: every check but the caps
+/// that bound a record from outside the kernel).
+pub fn check_built(saved: &Saved) -> Result<()> {
+    saved.solid.validate_built().map_err(invalid)?;
+    check_metadata(saved)
+}
+
+/// [`check`] of a body read from a file of `file_bytes` ([`Brep::validate_file`]: the item cap
+/// raised as far as the file's bytes pay for, up to
+/// [`ITEM_LIMIT_CEILING`](crate::brep::ITEM_LIMIT_CEILING)).
+pub fn check_file(saved: &Saved, file_bytes: u64) -> Result<()> {
+    saved.solid.validate_file(file_bytes).map_err(invalid)?;
+    check_metadata(saved)
+}
+
+/// The metadata's agreement with the record and its finite values, and the runtime values.
+fn check_metadata(saved: &Saved) -> Result<()> {
     let (faces, edges) = (saved.solid.faces.len(), saved.solid.edges.len());
     let size = saved.runtime.size;
     let coarse_missing = saved.runtime.coarse_missing;

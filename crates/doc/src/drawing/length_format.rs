@@ -53,11 +53,7 @@ impl LengthFormat {
 /// [`DENOMINATORS`] and for a length that is not finite or is beyond [`MAX_INCHES`], so a caller can
 /// keep the decimal.
 pub fn fractional_inches(inches: f64, denominator: u8) -> Option<String> {
-    if !DENOMINATORS.contains(&denominator) || !inches.is_finite() || inches.abs() > MAX_INCHES {
-        return None;
-    }
-    // At most 1e9 * 64 = 6.4e10 units of 1/denominator: exact in an f64 and in a u64.
-    let units = (inches.abs() * f64::from(denominator)).round() as u64;
+    let units = fraction_units(inches, denominator)?;
     let denominator = u64::from(denominator);
     let (whole, part) = (units / denominator, units % denominator);
     let sign = if units > 0 && inches < 0.0 { "-" } else { "" };
@@ -69,13 +65,34 @@ pub fn fractional_inches(inches: f64, denominator: u8) -> Option<String> {
     Some(if whole == 0 { format!("{sign}{fraction}") } else { format!("{sign}{whole} {fraction}") })
 }
 
+/// The length [`fractional_inches`] writes for `inches`, in inches: `3.9375` for `3 15/16`, signed,
+/// `0.0` for one that rounds to nothing. `None` where it writes none, so a caller keeps the decimal.
+/// A tolerance check measures from this value, as the reader of the drawing does (#27833).
+pub fn rounded_to_fraction(inches: f64, denominator: u8) -> Option<f64> {
+    let units = fraction_units(inches, denominator)?;
+    // Exact: at most 6.4e10 units, well inside an f64's integers.
+    let rounded = units as f64 / f64::from(denominator);
+    Some(if units > 0 && inches < 0.0 { -rounded } else { rounded })
+}
+
+/// `inches`' magnitude in whole units of 1/`denominator`, rounded to the nearest with a tie away
+/// from zero; `None` for a denominator not in [`DENOMINATORS`] and a length not finite or beyond
+/// [`MAX_INCHES`]. The one rounding [`fractional_inches`] and [`rounded_to_fraction`] share.
+fn fraction_units(inches: f64, denominator: u8) -> Option<u64> {
+    if !DENOMINATORS.contains(&denominator) || !inches.is_finite() || inches.abs() > MAX_INCHES {
+        return None;
+    }
+    // At most 1e9 * 64 = 6.4e10 units of 1/denominator: exact in an f64 and in a u64.
+    Some((inches.abs() * f64::from(denominator)).round() as u64)
+}
+
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DENOMINATORS, LengthFormat, fractional_inches};
+    use super::{DENOMINATORS, LengthFormat, fractional_inches, rounded_to_fraction};
 
     #[test]
     fn lengths_read_as_whole_numbers_and_reduced_fractions() {
@@ -142,6 +159,30 @@ mod tests {
                 assert!(top == 0 || bottom % 2 == 0, "{numerator}/{denominator} read {text}: not reduced");
             }
         }
+    }
+
+    /// The value a tolerance is checked from is the fraction the drawing writes (#27833): 3.937 in
+    /// is 3 15/16 = 3.9375 at sixteenths and 4 at halves, a tie goes away from zero as the text
+    /// does, a length that rounds to nothing is 0, and what has no fraction has no value.
+    #[test]
+    fn a_fraction_reads_back_as_the_length_it_writes() {
+        for (inches, denominator, expected) in
+            [(3.937, 16, 3.9375), (3.937, 2, 4.0), (1.0 / 32.0, 16, 0.0625), (-1.375, 16, -1.375), (-0.001, 16, 0.0), (1.01, 16, 1.0)]
+        {
+            assert_eq!(rounded_to_fraction(inches, denominator), Some(expected), "{inches} in to 1/{denominator}");
+        }
+        for denominator in DENOMINATORS {
+            for step in 0..=200 {
+                let inches = -5.0 + f64::from(step) * 0.0517;
+                let text = fractional_inches(inches, denominator).unwrap_or_default();
+                let value = rounded_to_fraction(inches, denominator).unwrap_or(f64::NAN);
+                assert_eq!(fractional_inches(value, denominator).as_deref(), Some(text.as_str()), "{inches} in to 1/{denominator}");
+                assert!((value * f64::from(denominator)).fract() == 0.0, "{inches} in to 1/{denominator} is {value}");
+            }
+        }
+        assert_eq!(rounded_to_fraction(f64::NAN, 16), None);
+        assert_eq!(rounded_to_fraction(2e9, 16), None);
+        assert_eq!(rounded_to_fraction(1.5, 12), None);
     }
 
     #[test]
