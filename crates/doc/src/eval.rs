@@ -2687,7 +2687,56 @@ impl EvalCache {
 /// and the run computed it all again, on the window thread. A result made from a partial one
 /// ([`EvalKey::reads`]) is kept whole too.
 #[derive(Debug, Default)]
-pub struct KeptResults(std::sync::Mutex<Kept>);
+pub struct KeptResults(std::sync::Mutex<Kept>, std::sync::OnceLock<Arc<KeptResults>>, Arc<KeptBudget>);
+
+/// The byte budget a [`KeptResults`] shares with every store rebuilt from it
+/// ([`KeptResults::rebuilt`]), and the bytes they hold together.
+#[derive(Debug)]
+struct KeptBudget {
+    held: std::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+
+impl Default for KeptBudget {
+    fn default() -> Self {
+        KeptBudget::new(kept_bytes())
+    }
+}
+
+impl KeptBudget {
+    fn new(limit: usize) -> Self {
+        KeptBudget { held: std::sync::atomic::AtomicUsize::new(0), limit }
+    }
+
+    /// Charge `bytes` if they fit, in one step so that two stores charging at once cannot both
+    /// pass the limit. While nothing is held, anything fits: the first result is always kept, as
+    /// the cache always keeps one.
+    fn charge(&self, bytes: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.held
+            .try_update(Relaxed, Relaxed, |held| {
+                let after = held.saturating_add(bytes);
+                (held == 0 || after <= self.limit).then_some(after)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, bytes: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _ = self.held.try_update(Relaxed, Relaxed, |held| Some(held.saturating_sub(bytes)));
+    }
+}
+
+impl Drop for KeptResults {
+    /// What this store held no longer counts against the budget it shares.
+    fn drop(&mut self) {
+        let bytes = match self.0.get_mut() {
+            Ok(m) => m.bytes,
+            Err(poisoned) => poisoned.into_inner().bytes,
+        };
+        self.2.release(bytes);
+    }
+}
 
 /// The results [`KeptResults`] holds, and the bytes they add up to.
 #[derive(Debug, Default)]
@@ -2707,6 +2756,18 @@ impl std::fmt::Debug for AttachedCaches {
 }
 
 impl KeptResults {
+    /// A store whose results, with those of every store rebuilt from it ([`KeptResults::rebuilt`]),
+    /// hold at most `bytes` (by default 2 GiB, or `SOLIDCRAFT_KEPT_RESULTS_MB`).
+    pub fn with_budget(bytes: usize) -> Self {
+        KeptResults(Default::default(), Default::default(), Arc::new(KeptBudget::new(bytes)))
+    }
+
+    /// The bytes held together by this store and the stores it shares its budget with: the one it
+    /// was rebuilt from, if any, and those rebuilt from them ([`KeptResults::rebuilt`]).
+    pub fn held_bytes(&self) -> usize {
+        self.2.held.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Results kept.
     pub fn len(&self) -> usize {
         self.0.lock().map_or(0, |m| m.map.len())
@@ -2733,8 +2794,22 @@ impl KeptResults {
         m.attached.0.last_mut()?.downcast_mut::<T>().map(f)
     }
 
+    /// Where a model built again from nothing in place of one that keeps its results here keeps
+    /// its own (`timeline.compute_all`): apart from these, so the rebuild takes none of the results
+    /// kept before it, on the copy that evaluates it ahead as on the run that follows, which finds
+    /// there what the copy built. A rebuild after that one keeps its results apart again (its own
+    /// `rebuilt`). Every rebuilt store is charged against this one's byte budget: however many
+    /// rebuilds a batch holds, what they keep together stays within that one budget, and past it
+    /// the run builds the rest again, as for any result not kept.
+    pub fn rebuilt(&self) -> Arc<KeptResults> {
+        Arc::clone(self.1.get_or_init(|| Arc::new(KeptResults(Default::default(), Default::default(), Arc::clone(&self.2)))))
+    }
+
     /// Forget the results a rename of feature `id`, called `name`, leaves wrong
-    /// ([`Model::rename_feature`]).
+    /// ([`Model::rename_feature`]), and give the bytes they held back to the budget this store
+    /// shares with the stores rebuilt from it. Those stores are left as they are: only a
+    /// `timeline.compute_all` that comes after the rename in the batch fills them, so what they
+    /// keep was built under the new name.
     fn forget_renamed(&self, id: u64, name: &str) {
         if let Ok(mut m) = self.0.lock() {
             let mut freed = 0usize;
@@ -2746,6 +2821,7 @@ impl KeptResults {
                 keep
             });
             m.bytes = m.bytes.saturating_sub(freed);
+            self.2.release(freed);
         }
     }
 
@@ -2754,22 +2830,29 @@ impl KeptResults {
     }
 
     /// Keep `e`, which adds `bytes` to the model before it, while there is room: past
-    /// [`CACHE_ENTRIES`] results or [`kept_bytes`] bytes nothing more is kept (the run then
-    /// finds the rest in the cache, or computes it), so one long evaluation ahead of a large
-    /// design cannot hold every state it went through.
+    /// [`CACHE_ENTRIES`] results here or the byte budget this store shares with the stores
+    /// rebuilt from it ([`kept_bytes`]), nothing more is kept (the run then finds the rest in the
+    /// cache, or computes it), so one long evaluation ahead of a large design cannot hold every
+    /// state it went through. A result kept again is charged anew; if it now holds more than the
+    /// budget has left, the one kept before stays.
     fn put(&self, key: u64, e: &CachedEval<Arc<ModelState>>, bytes: usize) {
-        if let Ok(mut m) = self.0.lock() {
-            if let Some((old, old_bytes)) = m.map.get_mut(&key) {
-                *old = e.clone();
-                let was = std::mem::replace(old_bytes, bytes);
-                m.bytes = m.bytes.saturating_sub(was).saturating_add(bytes);
+        let Ok(mut m) = self.0.lock() else {
+            return;
+        };
+        if let Some((old, old_bytes)) = m.map.get_mut(&key) {
+            let was = *old_bytes;
+            if bytes > was && !self.2.charge(bytes - was) {
                 return;
             }
-            // The first result is always kept, as the cache always keeps one.
-            if m.map.len() < CACHE_ENTRIES && (m.map.is_empty() || m.bytes.saturating_add(bytes) <= kept_bytes()) {
-                m.map.insert(key, (e.clone(), bytes));
-                m.bytes = m.bytes.saturating_add(bytes);
-            }
+            self.2.release(was.saturating_sub(bytes));
+            *old = e.clone();
+            *old_bytes = bytes;
+            m.bytes = m.bytes.saturating_sub(was).saturating_add(bytes);
+            return;
+        }
+        if m.map.len() < CACHE_ENTRIES && self.2.charge(bytes) {
+            m.map.insert(key, (e.clone(), bytes));
+            m.bytes = m.bytes.saturating_add(bytes);
         }
     }
 }
@@ -4120,6 +4203,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Which bodies those are is the model's to say, not the document's, so every hole is
         // rebuilt; a pattern or mirror of one follows it in the chain.
         "hole-run-on-cut-31891".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Scale { .. }) && doc.features.iter().any(|x| matches!(x.kind, FeatureKind::SheetPerforate { .. })) {
+        // Saved scales predating a perforated sheet keeping the scale for its holes rebuild once:
+        // the cached sheet lacks it, and its holes would be measured unscaled.
+        "sheet-perforation-scale-32359".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
@@ -13347,6 +13435,8 @@ fn absorb_sheet_cuts(
                 continue;
             }
         };
+        // Read back, the sheet and its holes are the body's again.
+        sk.scaled = None;
         // The sheet remembers where the cut's letters went.
         if let Some(flat) = letters.as_ref().and_then(|(plane, regions)| sk.flat_of(plane, regions)) {
             sk.labels.extend(flat);
@@ -15986,6 +16076,42 @@ pub fn edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Ve
                 *slot = n;
             }
         }
+    }
+    out
+}
+
+/// Where one pick of a fillet or chamfer landed ([`blend_picks`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlendPick {
+    /// The point picked.
+    pub pick: Vec3,
+    /// The body the edge is on.
+    pub body: String,
+    /// The edge's persistent name; empty when it has none.
+    pub edge: String,
+    /// The edge's index in its body's edge order.
+    pub index: usize,
+    /// The exact distance from the pick to the edge; `None` where the kernel measures none (a
+    /// seam of a periodic face, a pole).
+    pub distance: Option<f64>,
+    /// The body's size, to judge the distance against.
+    pub size: f64,
+}
+
+/// The edge each of `pts` takes on the state before a blend, as the blend takes it
+/// ([`edge_names_for`]), with how far the pick is from it (#31962): a pick written for an edge
+/// an earlier feature removed lands on a neighbour, and this says which and how far away. A
+/// pick whose body or edge is not found is left out.
+pub fn blend_picks(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<BlendPick> {
+    let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
+    let mut out = Vec::with_capacity(pts.len());
+    for (p, ti) in pts.iter().zip(&on) {
+        let Some(b) = st.bodies.get(*ti) else { continue };
+        let Ok(edges) = kernel::blend_edges(&b.body, std::slice::from_ref(p)) else { continue };
+        let Some(&index) = edges.first() else { continue };
+        let edge = crate::naming::edge_name_index(b).names.get(index).cloned().unwrap_or_default();
+        let distance = kernel::edge_distance(&b.body, index, *p).ok().flatten();
+        out.push(BlendPick { pick: *p, body: b.name.clone(), edge, index, distance, size: b.body.size() });
     }
     out
 }
@@ -22124,7 +22250,14 @@ fn feature_tools_with_constructor(
                 Some(body) => edge_path_segments(doc, st, f.component, body, path_edges, Vec3::new(f64::NAN, f64::NAN, f64::NAN), None)?,
                 None => {
                     let ps = require_sketch(doc, st, path_sketch.0, "sketch")?;
-                    let mapped = path_in_frame(doc, ps, f.component)?;
+                    // The path is read through the frame captured when the pipe was made, as a
+                    // sweep's is, so the body moves with the pipe's own component (#27764).
+                    // Without a captured frame this is `path_in_frame`.
+                    let owner = doc.feature(path_sketch.0).map(|g| g.component).unwrap_or(0);
+                    let frames = ReadFrames::of(doc, f, &[owner], true);
+                    let inverse = crate::mat_inverse(&doc.component_transform(f.component))
+                        .ok_or_else(|| DocError::Invalid("path consumer frame is not invertible".into()))?;
+                    let mapped = path_with_frame(ps, &frames.relative(doc, owner)?, &inverse)?;
                     let ps = mapped.as_ref();
                     if let Some(along) = path_points(&curves_in(ps, path), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
                         let pts = along.points();
@@ -23190,6 +23323,29 @@ fn copy_sheet(st: &mut ModelState, from: &str, to: &str, m: &crate::Mat) {
     let Some(sheet) = st.surface_sheets.iter().find(|s| s.body == from).and_then(|s| s.copied(to, m)) else { return };
     st.surface_sheets.retain(|s| s.body != to);
     st.surface_sheets.push(sheet);
+}
+
+/// A perforated sheet's holes are not in its body, so scaling the body does not scale them: each
+/// sheet among `bodies` keeps the scale for them (see [`crate::SurfaceSheet::scaled`]).
+fn scale_sheet_holes(st: &mut ModelState, bodies: &[crate::BodyName], m: &crate::Mat) {
+    if crate::is_identity(m) {
+        return;
+    }
+    for i in 0..st.surface_sheets.len() {
+        // A body named twice is scaled twice, and so are its holes.
+        let listed = |sk: &crate::SurfaceSheet| match sk.perforations.is_empty() {
+            true => 0,
+            false => bodies.iter().filter(|n| sk.body == **n).count(),
+        };
+        let times = st.surface_sheets.get(i).map_or(0, listed);
+        if times > 0
+            && let Some(sk) = st.surface_sheets.get_mut(i)
+        {
+            for _ in 0..times {
+                sk.scaled = Some(crate::mat_mul(m, &sk.scaled.unwrap_or(crate::IDENTITY)));
+            }
+        }
+    }
 }
 
 /// Whether scaling a body about `origin` by effective factors `eff` leaves `t` unmoved and
@@ -33615,6 +33771,7 @@ fn eval_feature_kind(
             if !*keeps_thread_records {
                 drop_scaled_threads(st, bodies, o, k, warning);
             }
+            scale_sheet_holes(st, bodies, &m);
             Ok(())
         }
         FeatureKind::OffsetFace { faces, distance, body } => {

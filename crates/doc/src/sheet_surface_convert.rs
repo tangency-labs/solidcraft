@@ -4245,6 +4245,11 @@ pub struct SurfaceSheet {
     /// feature builds the body from the sheet again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_by: Option<String>,
+    /// What Scale did to the body while the sheet could not follow it (see `altered_by`): a map
+    /// in the body's frame, column-major. The perforation holes, which are not in the body, are
+    /// scaled by it (see [`crate::sheet_surface_perforation`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scaled: Option<crate::Mat>,
     /// Each face of its body's sketch frame, where the sheet gives one: a panel's cap's is the flat
     /// pattern's, as it is read (see [`cap_frame`]). What a sketch on the face is drawn in.
     #[serde(skip)]
@@ -4761,6 +4766,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
             perforation_joints: Vec::new(),
@@ -4997,6 +5003,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
             perforation_joints: Vec::new(),

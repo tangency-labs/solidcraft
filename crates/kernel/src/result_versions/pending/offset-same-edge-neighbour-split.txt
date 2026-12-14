@@ -1,0 +1,1 @@
+offset: a run along an edge split at a point read on a neighbour edge merges before imprinting in put-back booleans (#29753)

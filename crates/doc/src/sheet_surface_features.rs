@@ -3115,6 +3115,11 @@ impl SurfaceSheet {
         out.body = body.to_string();
         out.places = self.places.iter().map(|p| p.map(place)).collect();
         out.flat = place(self.flat);
+        // Scaled before the copy moved it: the same scale about where the copy has it.
+        out.scaled = match &self.scaled {
+            None => None,
+            Some(s) => Some(crate::mat_mul(m, &crate::mat_mul(s, &crate::mat_inverse(m)?))),
+        };
         if mirror {
             out.turn_charts_over();
         }
