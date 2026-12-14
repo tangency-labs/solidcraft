@@ -442,9 +442,17 @@ fn write_order_key(here: &Here, id: u64, key: &mut String) {
 /// Whether feature `id` made bodies in `placement` ([`solidcraft_engine::Session::feature_bodies`])
 /// and whether any of them is shown. With the model, their names are worked out once for each row
 /// drawn rather than from every body of the design on every frame (#14850).
-fn made_bodies_shown(app: &mut SolveApp, id: u64, placement: Option<(u64, &[u64])>) -> (bool, bool) {
-    let hidden = &app.session.visibility.hidden_bodies;
-    let shown = |names: &[String]| (!names.is_empty(), names.iter().any(|name| !hidden.contains(name)));
+///
+/// Last, the hidden folder or group that still keeps all those shown out of the view, by its key.
+fn made_bodies_shown(app: &mut SolveApp, id: u64, placement: Option<(u64, &[u64])>) -> (bool, bool, Option<String>) {
+    let session = &app.session;
+    let hidden = &session.visibility.hidden_bodies;
+    let shown = |names: &[String]| {
+        let mut on = names.iter().filter(|name| !hidden.contains(name)).peekable();
+        let visible = on.peek().is_some();
+        let folders: Option<Vec<String>> = on.map(|name| session.body_hiding_folder(name)).collect();
+        (!names.is_empty(), visible, folders.and_then(|keys| keys.into_iter().next()))
+    };
     match app.tree.model.as_mut().filter(|model| model.matches(&app.session)) {
         Some(model) => shown(model.feature_bodies(id, placement)),
         None => shown(&app.session.feature_bodies(&[id], placement)),
@@ -766,14 +774,20 @@ fn feature_row(
     // its own visibility in the design Origin. A feature's eye shows and hides the bodies it made
     // (#5099); a component listed on its own stands for all of its placements.
     let placement = (component == 0 || !path.is_empty()).then_some((component, path));
-    let (has_bodies, visible) = if is_sketch {
-        (false, crate::browser::sketch_visible(app, id))
+    let item_folder = |folder: &str| {
+        let (component, path) = placement?;
+        app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path), component, folder, &id.to_string())
+    };
+    let (has_bodies, visible, hiding) = if is_sketch {
+        (false, crate::browser::sketch_visible(app, id), item_folder("sketches"))
     } else if is_construction {
-        (false, !app.session.visibility.hidden_origin.contains(&label))
+        (false, !app.session.visibility.hidden_origin.contains(&label), item_folder("construction"))
     } else {
         made_bodies_shown(app, id, placement)
     };
     let eye = (is_sketch || is_construction || has_bodies).then_some(visible);
+    // Its folder's eye is off: the row fades as the item's row in that folder does, and says why.
+    let eye_note = hiding.filter(|_| visible).map(|key| crate::browser::hidden_by_folder(app, &key));
     let status = match current_model(app) {
         Some(model) => model.status(app, id),
         None => crate::timeline::feature_status(app, id),
@@ -804,6 +818,7 @@ fn feature_row(
             depth,
             fold,
             eye,
+            eye_note: eye_note.as_deref(),
             icon,
             icon_ink: ink,
             tip: state_tip.as_deref(),
@@ -819,7 +834,7 @@ fn feature_row(
                 .filter(|h| h.feature_ids(path).is_some_and(|ids| ids.contains(&id)))
                 .and_then(|h| h.span(&label))
                 .map(|span| span.start + shift..span.end + shift),
-            dim: dim || (!is_sketch && eye == Some(false)),
+            dim: dim || eye_note.is_some() || (!is_sketch && eye == Some(false)),
             cut,
             action,
             mark,
