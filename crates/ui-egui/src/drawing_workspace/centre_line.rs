@@ -234,7 +234,7 @@ fn change_set(app: &mut SolveApp, draft: &mut Draft, (sheet, view): (u64, u64), 
             let revision = app.session.revision;
             draft.refused = None;
             let done = kind == SetOf::Edges && picked.len() == 2;
-            draft.picks = (!picked.is_empty() && !done).then(|| Picks { sheet, revision, view, kind, picked, removes });
+            draft.picks = (!picked.is_empty() && !done).then_some(Picks { sheet, revision, view, kind, picked, removes });
         }
         Err(why) => {
             app.set_status(why.clone(), true);

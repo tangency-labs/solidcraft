@@ -3207,7 +3207,7 @@ fn first_line_length(h: &mut Harness) -> f64 {
     let line = h.app.session.drawing("drawing.inspect").unwrap().centre_lines[0].id;
     let read = h.app.run("drawing.center_line.inspect", json!({"line": solidcraft_engine::doc::ids::encode(line)})).unwrap();
     let [a, b]: [[f64; 3]; 2] = serde_json::from_value(read["points"].clone()).unwrap();
-    a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt()
+    a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt()
 }
 
 /// Cam's rule (14 Dec), with real clicks on the flat plate: a hole in line with a centre line's
