@@ -841,11 +841,30 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
 /// # Errors
 /// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
 pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+    if let Some(made) = held_mutual_trim(a, b, keep_a, keep_b, extend) {
+        return made;
+    }
     match which(OpKind::Split) {
         Which::Solidcore => {
             crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim(a, b, keep_a, keep_b, extend))
         }
     }
+}
+
+/// [`mutual_trim`] made by the kernel the route asks for splits, when it holds both surfaces or
+/// imports the other, each result adopted over its own surface; `None` when no kernel is asked,
+/// or it does not take it (solidcore trims them then).
+fn held_mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Option<Result<(Body, Body)>> {
+    // Marked whoever makes it: a held kernel's trim is of the family too.
+    crate::result_versions::mark(OpKind::Split);
+    let what = OpKind::Split.name();
+    let operands = match crate::held_kernel::holds_all(&[a, b], what)? {
+        Ok(operands) => operands,
+        Err(e) => return Some(Err(e)),
+    };
+    let [oa, ob] = &operands[..] else { return None };
+    let made = crate::held_kernel::ask(what, |k| k.mutual_trim(oa.held(), ob.held(), keep_a, keep_b, extend))?;
+    Some(made.and_then(|(ta, tb)| Ok((adopt::made_from(ta, a)?, adopt::made_from(tb, b)?))))
 }
 
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
@@ -905,6 +924,8 @@ fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl, 
 /// As [`sweep`].
 pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepControl) -> Result<Body> {
     let op = OpKind::Sweep;
+    // Marked whoever makes it: a held kernel's sweep is of the family too.
+    crate::result_versions::mark(op);
     let (path, options) = (adopt::point_path(path), adopt::sweep_options(ctl));
     if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.sweep_points(plane, region, &path, &options)) {
         return made.and_then(adopt::made_from_nothing);
@@ -1895,6 +1916,8 @@ mod tests {
 
     /// A body a stub kernel holds: solidcore's body behind it is only the stub's way to answer,
     /// never reached by the router (it is not the loopback, so the body has no solidcore form).
+    /// It is drawn as solidcore draws the same body: what solidcore's own run on it asks (a trim
+    /// picks the side to keep on the body's triangles).
     #[derive(Debug)]
     struct Stubbed(&'static str, Body);
 
@@ -1907,6 +1930,29 @@ mod tests {
         }
         fn as_any(&self) -> &dyn std::any::Any {
             self
+        }
+        fn tessellate(
+            &self,
+            chord: f64,
+            angle: Option<f64>,
+        ) -> Option<std::result::Result<solidcraft_kernel_api::HeldMesh, solidcraft_kernel_api::BackendError>> {
+            let m = match self.1.mesh(&solidcraft_kernel_solidcore::MeshTolerance { chord, angle }) {
+                Ok(m) => m,
+                Err(e) => return Some(Err(solidcraft_kernel_api::BackendError::Invalid(e.to_string()))),
+            };
+            let p = |v: Vec3| [v.x, v.y, v.z];
+            Some(Ok(solidcraft_kernel_api::HeldMesh {
+                positions: m.positions.iter().copied().map(p).collect(),
+                normals: m.normals.iter().copied().map(p).collect(),
+                triangles: m.triangles.clone(),
+                tri_face: m.tri_face.iter().copied().map(u64::from).collect(),
+                edges: m.edges.iter().map(|e| e.iter().copied().map(p).collect()).collect(),
+                edge_faces: m.edge_faces.iter().map(|fs| fs.iter().copied().map(u64::from).collect()).collect(),
+                edge_ids: Vec::new(),
+                seams: m.seams.clone(),
+                smooth: m.smooth_edges.clone(),
+                sharp: m.sharp_edges.clone(),
+            }))
         }
     }
 
@@ -2008,6 +2054,69 @@ mod tests {
             assert_eq!(*kernel.asked.lock().unwrap(), 1, "takes: {takes}");
             assert_eq!(got.held_body().map(|h| h.backend()), takes.then_some(BackendId("sweeps")), "held by the kernel that swept it");
             assert_eq!(got.record(), want.record(), "takes: {takes}");
+        }
+    }
+
+    /// Two crossing sheets a kernel holds (a stub with no solidcore form, not the loopback) are
+    /// trimmed by each other by that kernel: each result is held by it, is solidcore's piece, and
+    /// no record of either sheet is made. A kernel that does not take it has solidcore trim them
+    /// from their records: the same pieces.
+    #[test]
+    fn a_registered_kernel_trims_the_surfaces_it_holds_by_each_other() {
+        use solidcraft_kernel_api::{BackendError, BackendId, HeldBody, HeldKernel};
+        use std::sync::{Arc, Mutex};
+        type Pair = (Arc<dyn HeldBody>, Arc<dyn HeldBody>);
+        #[derive(Debug)]
+        struct Trims {
+            takes: bool,
+            asked: Mutex<usize>,
+        }
+        impl HeldKernel for Trims {
+            fn backend(&self) -> BackendId {
+                BackendId("trims")
+            }
+            fn mutual_trim(
+                &self,
+                a: &dyn HeldBody,
+                b: &dyn HeldBody,
+                keep_a: TrimKeep<'_>,
+                keep_b: TrimKeep<'_>,
+                extend: bool,
+            ) -> Option<std::result::Result<Pair, BackendError>> {
+                *self.asked.lock().unwrap() += 1;
+                if !self.takes {
+                    return None;
+                }
+                let own = |h: &dyn HeldBody| h.as_any().downcast_ref::<Stubbed>().expect("its own sheet").1.clone();
+                let made = solidcraft_kernel_solidcore::mutual_trim(&own(a), &own(b), keep_a, keep_b, extend);
+                let held = |b: Body| Arc::new(Stubbed("trims", b)) as Arc<dyn HeldBody>;
+                Some(made.map(|(ta, tb)| (held(ta), held(tb))).map_err(|e| BackendError::Invalid(e.to_string())))
+            }
+        }
+        let rect = |plane: &Plane, [u0, v0, u1, v1]: [f64; 4]| {
+            let outer = Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]);
+            solidcraft_kernel_solidcore::patch_region(plane, &Region2 { outer, holes: vec![] }).unwrap()
+        };
+        let floor = rect(&Plane::XY, [-10.0, 0.0, 10.0, 10.0]);
+        let wall = rect(&Plane::YZ, [0.0, -10.0, 10.0, 10.0]);
+        let (keep_a, keep_b) = (TrimKeep::Side(Vec3::new(5.0, 5.0, 0.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 5.0)));
+        let (want_a, want_b) = mutual_trim(&floor, &wall, keep_a, keep_b, false).unwrap();
+        for takes in [true, false] {
+            let kernel = Arc::new(Trims { takes, asked: Mutex::new(0) });
+            let held = |b: &Body| Body::held(Arc::new(Stubbed("trims", b.clone())));
+            let (a, b) = (held(&floor), held(&wall));
+            let (ta, tb) = crate::held_kernel::with(kernel.clone(), || mutual_trim(&a, &b, keep_a, keep_b, false))
+                .unwrap_or_else(|e| panic!("takes {takes}: {e}"));
+            assert_eq!(*kernel.asked.lock().unwrap(), 1, "takes: {takes}");
+            let by = |x: &Body| x.held_body().map(|h| h.backend());
+            assert_eq!(
+                (by(&ta), by(&tb)),
+                (takes.then_some(BackendId("trims")), takes.then_some(BackendId("trims"))),
+                "held by the kernel that trimmed them"
+            );
+            assert_eq!((ta.record(), tb.record()), (want_a.record(), want_b.record()), "takes: {takes}");
+            let made = |p: &Body| p.held_record_reads().is_some_and(|(made, _)| made);
+            assert_eq!((made(&a), made(&b)), (!takes, !takes), "sheets' records made only when solidcore trims them");
         }
     }
 }

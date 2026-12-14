@@ -637,6 +637,18 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::trim_keep(Self::own(body)?, &Self::tool(tool)?, keep))
     }
 
+    fn mutual_trim(
+        &self,
+        a: &dyn HeldBody,
+        b: &dyn HeldBody,
+        keep_a: solidcraft_kernel_api::TrimKeep<'_>,
+        keep_b: solidcraft_kernel_api::TrimKeep<'_>,
+        extend: bool,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Arc<dyn HeldBody>), BackendError>> {
+        let made = crate::mutual_trim(Self::own(a)?, Self::own(b)?, keep_a, keep_b, extend);
+        Some(made.map(|(ta, tb)| (Self::hold_made(ta), Self::hold_made(tb))).map_err(BackendError::from))
+    }
+
     fn revolve_curves(
         &self,
         profile: &[solidcraft_kernel_api::ProfileCurve],

@@ -1477,6 +1477,22 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The surface bodies `a` and `b` (bodies this kernel holds) trimmed by each other, `a`
+    /// keeping what `keep_a` says and `b` what `keep_b` says, one that stops short of the other
+    /// extended to meet it first when `extend` is set. Each held by this kernel, with its history
+    /// over its own body (`[a]`, `[b]`: each kept face the face it is a piece of). `None`: the
+    /// router runs solidcore's.
+    fn mutual_trim(
+        &self,
+        _a: &dyn HeldBody,
+        _b: &dyn HeldBody,
+        _keep_a: crate::TrimKeep<'_>,
+        _keep_b: crate::TrimKeep<'_>,
+        _extend: bool,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, std::sync::Arc<dyn HeldBody>), BackendError>> {
+        None
+    }
+
     /// The closed `profile` (curves in space) turned `angle` (radians) about the line through
     /// `origin` along `axis`, `cap` closing the ends of a turn short of a whole one, then moved by
     /// `place` when given ([`crate::profiles::Profiles::revolve_curves`]). Held by this kernel,
