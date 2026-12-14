@@ -612,7 +612,7 @@ fn uv_drop_key(
     let mut d = Digest::new();
     d.tag(0x0D_0C_0A_7E);
     // the kernel inputs are plain numbers and flags; their derived form writes every one
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     d.f64(context_xsect_tol_3d(k, None, SmallTopoType::NormalSize));
     d.f64(approx_tol_3d(k, SmallTopoType::NormalSize));
@@ -650,7 +650,7 @@ fn fit_gap_edge_digest_of(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Opt
     let mut d = Digest::new();
     d.tag(0xF17_6A9);
     // the kernel inputs are plain numbers and flags; their derived form writes every one
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     d.f64(xsect_tol);
     interval.content(&mut d)?;

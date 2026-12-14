@@ -1270,15 +1270,26 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Faces: a point on each, on the named body or the nearest one, or a face's name (#22984).
     let mut faces: Vec<(String, cad_values::Vec3)> = Vec::new();
+    // The points given so far, to tell two picks at one point apart.
+    let mut points: Vec<cad_values::Vec3> = Vec::new();
     // Each body's pick reach, worked out once for the call when a point names no body.
     let mut reach: Option<Vec<Option<solidcraft_geom::Aabb3>>> = None;
     if let Some(list) = p.get("faces") {
         let wrong = || bad(cmd, "`faces` must list points [x, y, z] or face names");
         let list = list.as_array().filter(|a| a.len() <= 10_000).ok_or_else(wrong)?;
+        let body = str_(p, "body");
+        let named = std::cell::OnceCell::new();
         for v in list {
             if let Some(name) = v.as_str() {
                 crate::cmd::face_ref_form(v).map_err(|why| bad(cmd, why))?;
-                let body = str_(p, "body");
+                let picks = named.get_or_init(|| {
+                    let names: Vec<_> = list.iter().filter_map(|v| v.as_str().filter(|_| crate::cmd::face_ref_form(v).is_ok())).collect();
+                    solidcraft_doc::naming::named_face_picks(&st, body, &names)
+                });
+                if let Some(pick) = picks.get(name) {
+                    faces.push(pick.clone());
+                    continue;
+                }
                 let hit = solidcraft_doc::naming::locate_one(&st, body, name).map_err(|why| bad(cmd, why))?;
                 let on = st.bodies.get(hit.body).ok_or_else(wrong)?.name.clone();
                 let pt = solidcraft_doc::naming::named_face_point(&st, Some(&on), name).map_err(|why| bad(cmd, why))?;
@@ -1286,9 +1297,17 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let pt = crate::params::vec3(v).or_else(|| v.get("point").and_then(crate::params::vec3)).ok_or_else(wrong)?;
+            // Two picks on parts placed apart can be one point in their own frames: each takes
+            // the body under its own pick, not the first one's.
+            let nth = points.iter().filter(|q| **q == pt).count();
+            points.push(pt);
             let body = match v.get("body").and_then(Value::as_str).or_else(|| str_(p, "body")) {
                 Some(n) => st.body(n).filter(|b| face_at(b, pt)).map(|b| b.name.clone()),
-                None => body_at(&st.bodies, reach.get_or_insert_with(|| pick_reach(&st.bodies)), pt),
+                // A pick on the placed model names the body under it: read in that body's frame,
+                // the point can also lie on a body in another frame (#419).
+                None => super::features::picked_bodies_nth(s, pt, nth)
+                    .and_then(|under| under.into_iter().find(|n| st.body(n).is_some_and(|b| face_at(b, pt))))
+                    .or_else(|| body_at(&st.bodies, reach.get_or_insert_with(|| pick_reach(&st.bodies)), pt)),
             };
             // A clear at the point a look is stored at takes that look away, face or no face: a
             // rebuild can leave the point on none, and its look could not be removed (#29206).

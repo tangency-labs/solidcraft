@@ -349,9 +349,10 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub join_profile_curves: Option<bool>,
-    /// Turn until this face, vertex or point (To Object), or a plane through the axis or a
-    /// construction point, followed when it moves. Takes the place of `angle`, `angle2` and
-    /// `direction`.
+    /// Turn until this face, vertex or point (To Object), or a plane or a construction point,
+    /// followed when it moves. A plane that does not hold the axis, or a planar face
+    /// (`{face: [x, y, z]}`), ends the solid in its plane. Takes the place of `angle`, `angle2`
+    /// and `direction`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RevolveToPoint")]
     pub to: Option<RevolveToPoint>,
@@ -1524,13 +1525,15 @@ pub struct PatternCircularParams {
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
-    /// The components to place more of, by id or name. The reply then lists the new occurrences.
+    /// The components to place more of, by id or name, each from its first placement. The reply
+    /// then lists the new occurrences. Not with `occurrences`.
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each the first, root-level placement of a different component is a pattern of those
-    /// components (a timeline feature), unless the active component is placed moved or turned.
-    /// Otherwise they are all placed once, as free placements, and the reply warns.
+    /// each a root-level placement of a different component, none a copy a pattern places, is a
+    /// pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// unless the active component is placed moved or turned. Otherwise they are all placed once,
+    /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     /// The axis to turn about. The coordinates of `{origin, dir}`'s origin may also be length
@@ -1796,13 +1799,15 @@ pub struct PatternRectangularParams {
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
-    /// The components to place more of, by id or name. The reply then lists the new occurrences.
+    /// The components to place more of, by id or name, each from its first placement. The reply
+    /// then lists the new occurrences. Not with `occurrences`.
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each the first, root-level placement of a different component is a pattern of those
-    /// components (a timeline feature), unless the active component is placed moved or turned.
-    /// Otherwise they are all placed once, as free placements, and the reply warns.
+    /// each a root-level placement of a different component, none a copy a pattern places, is a
+    /// pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// unless the active component is placed moved or turned. Otherwise they are all placed once,
+    /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     // `dir1` is optional in the type and required in the schema: left out, the handler refuses
@@ -2036,6 +2041,17 @@ impl JsonSchema for PathOrientationParam {
     }
 }
 
+/// Pattern on Path's `spacing_measured`: along the path, or the straight distance between
+/// neighbours' starts on it, as a chain's links sit on their pins.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathSpacingMeasured {
+    /// Along the path (the default).
+    AlongPath,
+    /// In a straight line from each copy's start on the path to the next one's.
+    Straight,
+}
+
 fn path_required(schema: &mut Schema) {
     require(schema, "count");
 }
@@ -2059,13 +2075,15 @@ pub struct PatternPathParams {
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
-    /// The components to place more of, by id or name. The reply then lists the new occurrences.
+    /// The components to place more of, by id or name, each from its first placement. The reply
+    /// then lists the new occurrences. Not with `occurrences`.
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each the first, root-level placement of a different component is a pattern of those
-    /// components (a timeline feature), unless the active component is placed moved or turned.
-    /// Otherwise they are all placed once, as free placements, and the reply warns.
+    /// each a root-level placement of a different component, none a copy a pattern places, is a
+    /// pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// unless the active component is placed moved or turned. Otherwise they are all placed once,
+    /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     /// The sketch holding the path, by id or name, also given as `sketch`. Not needed when the
@@ -2112,6 +2130,9 @@ pub struct PatternPathParams {
     /// How each copy is turned. Default: identical.
     #[serde(default)]
     pub orientation: Option<PathOrientationParam>,
+    /// How the spacing is measured. Default: along_path.
+    #[serde(default)]
+    pub spacing_measured: Option<PathSpacingMeasured>,
     /// Run along the path from its other end. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
@@ -2736,6 +2757,26 @@ pub struct FeatureResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// A new fillet's or chamfer's edge picks, in the order given: the edge each one took and
+    /// how far the pick was from it. A pick farther off than a five-hundredth of its body's size
+    /// (at least 0.001 mm) is also named in `warning`. Left out by every other feature.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<PickedEdge>,
+}
+
+/// Where one edge pick of a fillet or chamfer landed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PickedEdge {
+    /// The point picked.
+    pub pick: [f64; 3],
+    /// The body the edge is on.
+    pub body: String,
+    /// The edge's name (as `model.faces` names its faces); empty when it has none.
+    pub edge: String,
+    /// The edge's index in its body's edge order (as `body_topology` lists them).
+    pub index: usize,
+    /// The distance from the pick to the edge, in mm; `null` where none is measured (a seam).
+    pub distance: Option<f64>,
 }
 
 #[cfg(test)]
