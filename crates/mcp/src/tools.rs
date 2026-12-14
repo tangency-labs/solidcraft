@@ -291,6 +291,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "code": string("The TypeScript script"),
                     "rollback": {"type": "boolean", "description": "Put the design back where it started when the script fails (default true)"},
                     "report": {"type": "boolean", "description": "Add `report`: what the script changed, as batch's `report` (default false)"},
+                    "allow_failing": {"type": "boolean", "description": "Keep a script that went through but left features failing (default false: it rolls back and names them)"},
                 }),
                 &["code"],
             ),

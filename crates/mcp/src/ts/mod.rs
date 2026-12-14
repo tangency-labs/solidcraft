@@ -123,7 +123,7 @@ fn on_worker<T: Send>(
 /// Commands that change the design; the reply lists only these (reads are counted).
 fn changes(id: &str) -> bool {
     !matches!(id.split('.').next(), Some("inspect" | "model"))
-        && !matches!(id, "sketch.inspect" | "document.inspect" | "timeline.export_script" | "parameters.list")
+        && !matches!(id, "sketch.inspect" | "document.inspect" | "timeline.export_script" | "parameters.list" | "expr.evaluate")
 }
 
 /// `run_script {code, rollback?, report?}`.
@@ -135,11 +135,27 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     let report = a.get("report").and_then(Value::as_bool).unwrap_or(false);
     let b = if let Some(active) = b.batch_backend() { active } else { b };
     let before = report.then(|| batch_report::Snapshot::take(b));
+    let failures = batch_report::Failures::read(b);
+    let allow_failing = a.get("allow_failing").and_then(Value::as_bool).unwrap_or(false);
     let start = if rollback { Undo::begin(b) } else { Undo::None };
     let code_owned = code.to_owned();
     let (result, ran) = on_worker(b, ctx, false, move |run, stop| runtime::run(&code_owned, run, stop));
     let edits: Vec<&String> = ran.iter().filter(|id| changes(id)).collect();
     let reads = ran.len() - edits.len();
+    // A script that went through but left features failing that did not fail before (a raw
+    // `feature({...})` whose sketch lost its dimensions, a parameter edit that breaks a hole) is a
+    // failed script: it rolls back and names them, unless `allow_failing`.
+    let result = match result {
+        Ok(outcome) if !allow_failing => {
+            let failing = failures.newly_failing(&batch_report::Failures::read(b));
+            if failing.is_empty() {
+                Ok(outcome)
+            } else {
+                Err(json!({"name": "FeatureFailed", "message": "the script left features failing that did not fail before it", "failing": failing}))
+            }
+        }
+        other => other,
+    };
     match result {
         Ok(outcome) => {
             start.finish(b);
@@ -193,9 +209,9 @@ Verbs (they emit native, associative features): `param(name, \"100 mm\" | 100)` 
 `Body.faceNamed(\"F1:+z\")`; `Body.measure()`; `Face.inset(d).corners().drillThrough({diameter, name?, sketch?})` -> Holes: one \
 through hole per corner of a rectangular face, a face sketch whose points are dimensioned to the face's edges, so the holes \
 follow the face; `Holes.count()`, `.allThrough()`, `.centers()`, `.list()`; `check(ok, what)` throws `check failed: what`; \
-`console.log` -> `output`. Lengths are mm numbers or expression strings (\"span - 10 mm\"). Reply: `value` (the last \
+`console.log` -> `output`. Model-as-code verbs (what `model_as_code` writes): `sketch(name, \"XY\"|plane, {points: {p1: [x,y]}, lines: [\"p1-p2\"], constraints: [\"length l:l1 = width\"]})`, `extrude(name, {distance, operation?, body?, profiles?})`, `feature(record, params?)` (a raw timeline record; throws if it fails), `expect({bodies, volume_mm3})`. Lengths are mm numbers or expression strings (\"span - 10 mm\"). Reply: `value` (the last \
 expression), `output`, `commands` (edits that ran), `reads`. Any error rolls the design back (`rolled_back`) and gives the \
-script's line, column and source line, the failing command and its message. No files, network, clock or Math.random. \
+script's line, column and source line, the failing command and its message; so does a script that leaves a feature failing that did not fail before (`failing`), unless `allow_failing: true`. No files, network, clock or Math.random. \
 Example: const span = param(\"span\", 100); const plate = box(\"Plate\", {length: span, width: 60, height: 8}); \
 const h = plate.face(\"+z\").inset(10).corners().drillThrough({diameter: 6}); check(h.count() === 4 && h.allThrough(), \"4 through\"); \
 h.centers(). `model_as_code` reads a design back in these verbs.";

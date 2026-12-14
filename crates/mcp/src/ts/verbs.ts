@@ -132,8 +132,94 @@
     return new Body(body);
   }
   function body(name: string): Body { return new Body(name); }
-  /** A feature exactly as the timeline stores it, for what the verbs don't cover yet. */
-  function feature(f: any): void { g.timeline.add({ feature: f }); }
+  /** A feature exactly as the timeline stores it (with its sketch's model parameters), for what the
+   *  verbs don't cover yet. It throws when the feature comes back failing, never silently. */
+  function feature(f: any, params?: any[]): void {
+    const r = g.timeline.add(params ? { feature: f, params } : { feature: f });
+    const id = r?.feature ?? r?.id;
+    const tl = g.document.inspect({ timeline: "summary" }).timeline;
+    const mine = tl.find((x: any) => x.id === id) ?? tl[tl.length - 1];
+    if (mine?.error) throw new Error(`feature ${f.name ?? f.type} (${f.type}) failed: ${mine.error}`);
+  }
+  // A sketch as data: the record the timeline keeps, written compactly. `points` {id: [x, y]};
+  // `lines` "p1-p2" ("~" construction, "@j1" a projection link) or a raw curve; `constraints`
+  // "type key:ref ... = expression" (refs are point or curve ids) or a raw constraint; `fixed`
+  // the point ids held fixed; `links`, `pointLinks` as stored. Dimensions get fresh model
+  // parameters holding their expressions, so they keep following the user's parameters.
+  const SKETCH_KEYS = ["points", "fixed", "pointLinks", "lines", "constraints", "links", "ids"];
+  const ORIGIN_PLANES: Record<string, boolean> = { XY: true, XZ: true, YZ: true };
+  function sketch(name: string, plane: any, d: any): string {
+    const pl = typeof plane === "string" && ORIGIN_PLANES[plane] ? { name: plane, type: "origin" } : plane;
+    const ids = Object.keys(d.points ?? {});
+    const fixed = new Set<string>(d.fixed ?? []);
+    const plinks = d.pointLinks ?? {};
+    const points: any[] = [{ fixed: true, id: "origin", pos: [0, 0] }];
+    for (const id of ids) { const p: any = { fixed: fixed.has(id), id, pos: d.points[id] }; if (plinks[id]) p.link = plinks[id]; points.push(p); }
+    const pIndex = (id: string) => { const i = points.findIndex((p) => p.id === id); if (i < 0) throw new Error(`sketch ${name}: no point ${id}`); return i; };
+    const curves: any[] = (d.lines ?? []).map((c: any, i: number) => {
+      if (typeof c !== "string") return c;
+      const m = /^(~?)([A-Za-z0-9]+)-([A-Za-z0-9]+)(?:@(\w+))?$/.exec(c);
+      if (!m) throw new Error(`sketch ${name}: bad line "${c}"`);
+      const o: any = { a: pIndex(m[2]), b: pIndex(m[3]), construction: m[1] === "~", id: `l${i + 1}`, type: "line" };
+      if (m[4]) o.link = m[4];
+      return o;
+    });
+    const cIndex = (id: string) => { const i = curves.findIndex((c) => c.id === id); if (i < 0) throw new Error(`sketch ${name}: no curve ${id}`); return i; };
+    const taken = new Set<string>(g.document.inspect({ timeline: "summary" }).params.map((p: any) => p.name));
+    let n = 1;
+    const given: string[] = [...(d.ids?.dims ?? [])];
+    const fresh = () => { const k = given.shift(); if (k) return k; while (taken.has(`d${n}`)) n++; taken.add(`d${n}`); return `d${n}`; };
+    const params: any[] = [];
+    const constraints = (d.constraints ?? []).map((c: any, i: number) => {
+      if (typeof c !== "string") return c;
+      const [head, expr] = c.split(/ = (.*)/s);
+      const [type, ...args] = head.trim().split(/\s+/);
+      const o: any = { id: `k${i + 1}`, type };
+      for (const a of args) {
+        const at = a.indexOf(":"), k = a.slice(0, at), v = a.slice(at + 1);
+        o[k] = /^(origin|p\d+)$/.test(v) ? pIndex(v) : /^l\d+$/.test(v) ? cIndex(v) : JSON.parse(v);
+      }
+      if (expr != null) {
+        const [e, unit] = expr.split(/ @(\w+)$/);
+        o.param = fresh();
+        params.push({ name: o.param, expression: e, unit: unit ?? "mm" });
+        const ev = g.expr.evaluate({ expression: e, unit: unit ?? "mm" });
+        o.value = typeof ev === "number" ? ev : ev?.value;
+      }
+      return o;
+    });
+    const counter = (list: any[], pre: string) => list.reduce((m, x) => { const k = typeof x.id === "string" && x.id.startsWith(pre) ? +x.id.slice(pre.length) : 0; return Math.max(m, k || 0); }, 0);
+    const rec: any = { name, plane: pl, type: "sketch", sketch: { points, curves, constraints, counters: { p: counter(points, "p"), l: counter(curves, "l"), k: counter(constraints, "k"), j: counter(d.links ?? [], "j") } } };
+    if (d.links) rec.sketch.links = d.links;
+    // Anything else the sketch record keeps (`offsets`, ...) goes through as written.
+    for (const k of Object.keys(d)) if (!SKETCH_KEYS.includes(k)) rec.sketch[k] = d[k];
+    if (d.ids?.plane) rec.param_names = d.ids.plane;
+    feature(rec, params.length ? params : undefined);
+    return name;
+  }
+  /** An extrude of the last sketch, as the timeline keeps it. */
+  function extrude(name: string, o: { sketch?: string; distance: Len; operation?: string; body?: string; profiles?: any; direction?: string; convention?: string; ids?: string[] }): string {
+    const rec: any = { name, type: "extrude", operation: o.operation ?? "new_body", profiles: o.profiles ?? { type: "all" },
+      extent: { convention: o.convention ?? "total_distance", direction: o.direction ?? "positive", distance: typeof o.distance === "number" ? String(o.distance) : String(o.distance) } };
+    if (o.body) { rec.body_names = [o.body]; rec.requested_body_names = [o.body]; }
+    if (o.ids) rec.param_names = o.ids;
+    if (o.sketch) {
+      const sk = g.document.inspect({ timeline: "summary" }).timeline.find((f: any) => f.name === o.sketch);
+      if (!sk) throw new Error(`extrude ${name}: no sketch ${o.sketch}`);
+      rec.sketch = sk.id;
+    }
+    feature(rec);
+    return name;
+  }
+
+  /** What the design measured when model_as_code read it: a replay that differs throws. */
+  function expect(o: { bodies?: number; volume_mm3?: number }): void {
+    const m = g.inspect.measure({});
+    if (o.bodies != null && m.bodies.length !== o.bodies) throw new Error(`expect: ${m.bodies.length} bodies, the model read had ${o.bodies}`);
+    const v = m.total?.volume_mm3;
+    if (o.volume_mm3 != null && !(Math.abs(v - o.volume_mm3) <= 1e-6 * Math.max(1, Math.abs(o.volume_mm3))))
+      throw new Error(`expect: volume ${v} mm3, the model read had ${o.volume_mm3} mm3`);
+  }
 
   // ------------------------------------------------------------------ model as code (READ)
 
@@ -146,8 +232,8 @@
     used.add(k);
     return k;
   };
-  const RESERVED = new Set(["box", "body", "param", "check", "feature", "face", "cmd", "asCode", "solid", "sketch", "model", "inspect",
-    "parameters", "timeline", "document", "edit", "file", "view", "new", "delete", "default", "function", "class", "const", "let", "var"]);
+  const RESERVED = new Set(["box", "body", "param", "check", "feature", "expect", "face", "cmd", "asCode", "solid", "sketch", "model", "inspect",
+    "extrude", "parameters", "timeline", "document", "edit", "file", "view", "new", "delete", "default", "function", "class", "const", "let", "var"]);
   const lit = (v: any): string => JSON.stringify(v);
   const dirName = (n: number[]) => Object.keys(DIRS).find((k) => dot(DIRS[k], n) > 0.999999);
 
@@ -170,7 +256,7 @@
         const v = ident(c.params.name, used);
         vars["$" + c.params.name] = v;
         out.push(`const ${v} = param(${lit(c.params.name)}, ${lit(c.params.expression)});`);
-      } else if (c.command === "timeline.add") feats.push(c.params.feature);
+      } else if (c.command === "timeline.add") feats.push(Object.assign({}, c.params.feature, { __params: c.params.params }));
       else out.push(`cmd(${lit(c.command)}, ${lit(c.params)});`);
     }
     const bodies: Record<string, string> = {};
@@ -178,9 +264,11 @@
       if (!bodies[name]) { bodies[name] = ident(name, used); out.push(`const ${bodies[name]} = body(${lit(name)});`); }
       return bodies[name];
     };
+    const names: Record<number, string> = {};
+    for (const f of feats) names[f.id] = f.name;
     for (let i = 0; i < feats.length; i++) {
       const f = feats[i];
-      if (f.suppressed) { out.push(`feature(${lit(f)});`); continue; }
+      if (f.suppressed) { out.push(raw(f)); continue; }
       if (f.type === "box" && f.operation === "new_body" && f.body_names?.length === 1) {
         const b = f.body_names[0], v = ident(b, used);
         bodies[b] = v;
@@ -200,9 +288,115 @@
         i++;
         continue;
       }
-      out.push(`feature(${lit(f)});`);
+      const code = f.type === "sketch" ? sketchCode(f, val) : f.type === "extrude" ? extrudeCode(f, val, names)
+        : f.type === "hole" ? holeCode(f, val, names) : f.type === "mirror" ? mirrorCode(f, names) : f.type === "fillet" ? filletCode(f, val) : null;
+      out.push(code ?? raw(f));
     }
+    const m = g.inspect.measure({});
+    out.push(`expect({ bodies: ${m.bodies.length}, volume_mm3: ${fmt(m.total?.volume_mm3 ?? 0)} }); // as read: a rebuild that differs throws`);
     return `// ${doc.name}: ${feats.length} features, ${Object.keys(vars).length} parameters (SolidCraft model as code; run_script rebuilds it)\n${out.join("\n")}\n`;
+  }
+
+  const only = (o: any, keys: string[]) => Object.keys(o).every((k) => keys.includes(k) || k === "__params");
+  const COMMON = ["id", "name", "type", "suppressed", "param_names"];
+
+  function sketchCode(f: any, val: (e: any) => string): string | null {
+    const sk = f.sketch;
+    if (!sk || !only(f, [...COMMON, "plane", "sketch"]) || sk.points[0]?.id !== "origin") return null;
+    const exprOf: Record<string, string> = {};
+    const unitOf: Record<string, string> = {};
+    for (const p of f.__params ?? []) { exprOf[p.name] = p.expression; unitOf[p.name] = p.unit; }
+    const pid = (i: number) => sk.points[i]?.id, cid = (i: number) => sk.curves[i]?.id;
+    const pts: string[] = [], fixed: string[] = [], plinks: Record<string, string> = {};
+    for (const p of sk.points.slice(1)) {
+      if (!only(p, ["fixed", "id", "pos", "link"])) return null;
+      pts.push(`${p.id}: ${lit(p.pos.map(fmt))}`);
+      if (p.fixed) fixed.push(p.id);
+      if (p.link) plinks[p.id] = p.link;
+    }
+    const lines = sk.curves.map((c: any, i: number) =>
+      c.type === "line" && c.id === `l${i + 1}` && only(c, ["a", "b", "construction", "id", "type", "link"])
+        ? lit(`${c.construction ? "~" : ""}${pid(c.a)}-${pid(c.b)}${c.link ? "@" + c.link : ""}`) : lit(c));
+    const LINE_PAIRS = ["parallel", "perpendicular", "equal", "collinear", "tangent", "angle"];
+    const cons = sk.constraints.map((k: any, i: number) => {
+      if (k.id !== `k${i + 1}` || (k.param && exprOf[k.param] == null)) return lit(k);
+      const args: string[] = [];
+      for (const key of Object.keys(k)) {
+        if (["id", "type", "param", "value"].includes(key)) continue;
+        const v = k[key];
+        if (typeof v === "number" && (key === "p" || key === "q")) args.push(`${key}:${pid(v)}`);
+        else if (typeof v === "number" && (key === "l" || ((key === "a" || key === "b") && LINE_PAIRS.includes(k.type)))) args.push(`${key}:${cid(v)}`);
+        else args.push(`${key}:${JSON.stringify(v)}`);
+      }
+      const e = k.param ? ` = ${exprOf[k.param]}${unitOf[k.param] && unitOf[k.param] !== "mm" ? " @" + unitOf[k.param] : ""}` : "";
+      return lit(`${k.type}${args.length ? " " + args.join(" ") : ""}${e}`);
+    });
+    const plane = f.plane?.type === "origin" && ORIGIN_PLANES[f.plane.name] && only(f.plane, ["name", "type"]) ? lit(f.plane.name) : lit(f.plane);
+    const parts = [`points: { ${pts.join(", ")} }`];
+    if (fixed.length) parts.push(`fixed: ${lit(fixed)}`);
+    if (Object.keys(plinks).length) parts.push(`pointLinks: ${lit(plinks)}`);
+    if (lines.length) parts.push(`lines: [${lines.join(", ")}]`);
+    if (cons.length) parts.push(`constraints: [\n    ${cons.join(",\n    ")},\n  ]`);
+    if (sk.links) parts.push(`links: ${lit(sk.links)}`);
+    for (const k of Object.keys(sk)) if (!["points", "curves", "constraints", "counters", "links"].includes(k)) parts.push(`${k}: ${lit(sk[k])}`);
+    // The model parameters' own names, so a replay names them as the design did.
+    const dims = sk.constraints.filter((k: any) => k.param).map((k: any) => k.param);
+    const ids: string[] = [];
+    if (dims.length) ids.push(`dims: ${lit(dims)}`);
+    if (f.param_names?.length) ids.push(`plane: ${lit(f.param_names)}`);
+    if (ids.length) parts.push(`ids: { ${ids.join(", ")} }`);
+    return `sketch(${lit(f.name)}, ${plane}, {\n  ${parts.join(",\n  ")},\n});`;
+  }
+
+  function extrudeCode(f: any, val: (e: any) => string, names: Record<number, string>): string | null {
+    const x = f.extent;
+    if (!x || !only(f, [...COMMON, "body_names", "requested_body_names", "extent", "operation", "profiles", "sketch"]) || !only(x, ["convention", "direction", "distance"])) return null;
+    if (f.sketch != null && !names[f.sketch]) return null;
+    const o = f.sketch != null ? [`sketch: ${lit(names[f.sketch])}`, `distance: ${val(x.distance)}`] : [`distance: ${val(x.distance)}`];
+    if (f.operation !== "new_body") o.push(`operation: ${lit(f.operation)}`);
+    if (f.requested_body_names?.length === 1) o.push(`body: ${lit(f.requested_body_names[0])}`);
+    else if (f.requested_body_names?.length) return null;
+    if (x.direction && x.direction !== "positive") o.push(`direction: ${lit(x.direction)}`);
+    if (x.convention && x.convention !== "total_distance") o.push(`convention: ${lit(x.convention)}`);
+    if (f.profiles && f.profiles.type !== "all") o.push(`profiles: ${lit(f.profiles)}`);
+    if (f.param_names?.length) o.push(`ids: ${lit(f.param_names)}`);
+    return `extrude(${lit(f.name)}, { ${o.join(", ")} });`;
+  }
+
+  function holeCode(f: any, val: (e: any) => string, names: Record<number, string>): string | null {
+    if (!only(f, [...COMMON, "clearance", "diameter", "direction", "hole", "points", "position", "participants", "depth"]) || !f.points?.sketch) return null;
+    const p: string[] = [`name: ${lit(f.name)}`, `sketch: ${lit(names[f.points.sketch])}`, `points: ${lit(f.points.ids)}`];
+    const h = f.hole ?? { type: "simple" };
+    if (f.clearance) {
+      if (!only(f.clearance, ["fit", "head", "size"])) return null;
+      p.push(`clearance: ${lit(f.clearance.size)}`);
+      if (f.clearance.head) p.push(`head: ${lit(f.clearance.head)}`);
+      if (f.clearance.fit && f.clearance.fit !== "normal") return null;
+      if (!only(h, f.clearance.head ? ["type", "cb_depth", "cb_diameter", "cs_diameter", "cs_angle"] : ["type"])) return null;
+    } else {
+      p.push(`diameter: ${val(f.diameter)}`);
+      if (!only(h, ["type", "cb_depth", "cb_diameter"])) return null;
+      if (h.cb_diameter) p.push(`cb_diameter: ${val(h.cb_diameter)}`, `cb_depth: ${val(h.cb_depth)}`);
+    }
+    if (h.type !== "simple") p.push(`type: ${lit(h.type)}`);
+    if (f.depth != null) p.push(`depth: ${val(f.depth)}`);
+    return `solid.hole({ ${p.join(", ")} });`;
+  }
+
+  function mirrorCode(f: any, names: Record<number, string>): string | null {
+    if (!only(f, [...COMMON, "features", "plane"]) || f.plane?.type !== "origin" || !ORIGIN_PLANES[f.plane.name]) return null;
+    if (!f.features.every((id: number) => names[id])) return null;
+    return `solid.mirror({ name: ${lit(f.name)}, features: ${lit(f.features.map((id: number) => names[id]))}, plane: ${lit(f.plane.name)} });`;
+  }
+
+  function filletCode(f: any, val: (e: any) => string): string | null {
+    if (!only(f, [...COMMON, "edge_names", "edge_refs", "edges", "overflow", "radius", "turn"]) || !Array.isArray(f.edges) || !f.edges.every((e: any) => Array.isArray(e))) return null;
+    return `solid.fillet({ name: ${lit(f.name)}, edges: ${lit(f.edges.map((e: number[]) => e.map(fmt)))}, radius: ${val(f.radius)} });`;
+  }
+
+  function raw(f: any): string {
+    const { __params, ...rest } = f;
+    return __params && __params.length ? `feature(${lit(rest)}, ${lit(__params)});` : `feature(${lit(rest)});`;
   }
 
   /** A face sketch whose free points are each dimensioned to two of the face's own projected edges by
@@ -240,7 +434,7 @@
   }
 
   // A verb whose name is also a command namespace (`body.*`, say) keeps that namespace's commands.
-  const verbs: Record<string, any> = { check, param, box, body, feature, asCode, Param, Body, Face, Holes };
+  const verbs: Record<string, any> = { check, param, box, body, feature, expect, sketch, extrude, asCode, Param, Body, Face, Holes };
   for (const k of Object.keys(verbs)) {
     const prev = g[k];
     if (prev != null && (typeof prev === "object" || typeof prev === "function")) for (const m of Object.keys(prev)) if (!(m in verbs[k])) verbs[k][m] = prev[m];

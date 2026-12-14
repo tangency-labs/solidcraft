@@ -149,6 +149,32 @@ text, _ = call("6d. Rebuilt design still follows span (run_script)", "run_script
 v = json.loads(text)["value"]
 check(centers_xy([h["c"] for h in v["holes"]]) == corners(90) and near(v["volume"], vol(90)), "rebuilt design follows span 90")
 
+# 7. The bracket (counterbored M6, offset-sketch rim, mirror, fillets), as a fresh agent wrote it with raw commands.
+BRACKET = 'const out: any = {};\n\nparam("width", 80); param("depth", 50); param("thick", 10); param("inset", 12); param("rim", 4);\ncmd("sketch.create", {plane: "XY", name: "BaseSketch"});\ncmd("sketch.draw.dimensioned", {command: "sketch.rectangle.center", params: {center: [0,0], corner: [40,25]}, dimensions: {width: "width", height: "depth"}});\nout.baseSolve = cmd("sketch.solve", {});\ncmd("sketch.finish", {});\ncmd("solid.extrude", {distance: "thick", name: "Base", body_name: "Bracket"});\ncmd("sketch.create", {plane: "XY", offset: "thick", name: "RimSketch"});\nconst r = cmd("sketch.draw.dimensioned", {command: "sketch.rectangle.center", params: {center: [0,0], corner: [40,25]}, dimensions: {width: "width", height: "depth"}});\nout.rimRect = r.created;\nconst off = cmd("sketch.offset", {curves: r.created.curves.slice(0,4), distance: "rim", side: [0,0]});\nout.offset = off.created;\nout.rimSolve = cmd("sketch.solve", {});\ncmd("sketch.finish", {});\nout.rim = cmd("solid.extrude", {distance: 3, operation: "join", profiles: [{point: [38, 0]}], name: "Rim"});\nout.vol1 = body("Bracket").measure().volume_mm3;\n\n\ncmd("sketch.create", {plane: "XY", offset: "thick", name: "HolePts"});\nconst a = cmd("sketch.point", {point: [28, 13]});\nconst b = cmd("sketch.point", {point: [28, -13]});\nconst p1 = a.created.points[0], p2 = b.created.points[0];\ncmd("sketch.dimension", {entities: ["origin", p1], type: "horizontal", value: "width/2 - inset"});\ncmd("sketch.dimension", {entities: ["origin", p1], type: "vertical", value: "depth/2 - inset"});\ncmd("sketch.dimension", {entities: ["origin", p2], type: "horizontal", value: "width/2 - inset"});\ncmd("sketch.dimension", {entities: ["origin", p2], type: "vertical", value: "depth/2 - inset"});\nout.solve = cmd("sketch.solve", {});\ncmd("sketch.finish", {});\nout.hole = cmd("solid.hole", {sketch: "HolePts", type: "counterbore", clearance: "M6", head: "ISO 4762", name: "CBHoles"});\nout.mirror = cmd("solid.mirror", {features: ["CBHoles"], plane: "YZ", name: "MirrorHoles"});\nout.vol2 = body("Bracket").measure().volume_mm3;\nout.faces2 = body("Bracket").measure().faces;\n\n\nout.f = cmd("solid.fillet", {edges: [[40,25,5],[-40,25,5],[40,-25,5],[-40,-25,5]], radius: 6, name: "CornerFillets"});\nconst m = body("Bracket").measure();\nout.vol = m.volume_mm3; out.faces = m.faces; out.bbox = m.bbox;\nout.expect13 = 39978.17016198534 - 4*36*(1-Math.PI/4)*13;\nout.expect10 = 39978.17016198534 - 4*36*(1-Math.PI/4)*10;\n\ninspect.measure({}).total.volume_mm3'
+BREAD = '({ v: inspect.measure({}).total.volume_mm3, holes: inspect.holes({}).holes.map((h: any) => h.center), failing: document.inspect({ timeline: "summary" }).timeline.filter((f: any) => f.error).length })'
+call("7. New design", "batch", {"commands": [{"command": "new_design", "params": {}}]}, show=False)
+text, err = call("7a. Build the bracket with raw commands (run_script)", "run_script", {"code": BRACKET}, show=False)
+v0 = json.loads(text)["value"]
+check(not err and near(v0, 39576.435524, 1e-9), f"bracket built, volume {v0:.6f}")
+bcode, err = call("7b. Read the bracket as code (model_as_code)", "model_as_code", {})
+check(not err and "feature(" not in bcode and "width/2 - inset" in bcode, "bracket reads as verbs and commands with its expressions, no raw records")
+call("7c. New design", "batch", {"commands": [{"command": "new_design", "params": {}}]}, show=False)
+text, err = call("7d. Rebuild the bracket from model_as_code (run_script)", "run_script", {"code": bcode + BREAD}, show=False)
+v = json.loads(text).get("value") or {}
+check(not err and near(v.get("v", 0), v0) and sorted(map(tuple, v["holes"])) == sorted([(x, y, 10.0) for x in (-28.0, 28.0) for y in (-13.0, 13.0)]) and v["failing"] == 0, f"rebuilt bracket: same volume and hole centres, no failing features")
+again, _ = call("7e. model_as_code of the rebuilt bracket", "model_as_code", {}, show=False)
+check(strip(again) == strip(bcode), "the rebuilt bracket reads back as the same code")
+text, err = call("7f. width 110 on the rebuilt bracket (run_script)", "run_script", {"code": 'parameters.change({ name: "width", expression: "110 mm" });\n' + BREAD}, show=False)
+v = json.loads(text)["value"]
+check(near(v["v"] - v0, 15720.0, 1e-9) and sorted(abs(h[0]) for h in v["holes"]) == [43.0] * 4, f"rebuilt bracket follows width: dV {v['v'] - v0:.6f} = 30*(50*10 + 2*4*3), holes at X +-43")
+
+# 8. A raw record that would fail (a sketch dimension whose model parameter is missing) fails loudly and rolls back.
+rec = next(l for l in bcode.splitlines() if l.startswith('sketch("HolePts"'))
+loud = 'feature({ name: "Broken", type: "sketch", plane: { name: "XY", type: "origin" }, sketch: { points: [{ fixed: true, id: "origin", pos: [0, 0] }, { fixed: false, id: "p1", pos: [5, 5] }], curves: [], constraints: [{ id: "k1", type: "distance_x", p: 0, q: 1, param: "d999", value: 5 }], counters: { p: 1, k: 1 } } });'
+text, err = call("8. A raw record that fails is an error, not a silent ok (run_script)", "run_script", {"code": loud})
+r = json.loads(text)
+check(err and r.get("rolled_back") is True, f"loud: {r.get('error', {}).get('message')}")
+
 wall = time.time() - t0
 p.stdin.close(); p.wait(timeout=30)
 
