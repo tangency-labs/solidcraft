@@ -8,6 +8,11 @@
 //! frame is in, into the crash journal (`crash::window_stuck`) and the app's log. A window closed
 //! because it stopped responding is then reported at the next start with what it was doing. A
 //! normal frame only stores its start time and the names of its steps.
+//!
+//! A frame written down goes on being placed (#32464): it is written down again when it has moved
+//! to another step or request, at most once every [`RETELL_MS`], and when it ends, its line lists
+//! the steps that took [`STEP_MS`] or more, with their times. The frame runs from the start of
+//! `SolveApp::logic` to the end of `SolveApp::ui`.
 
 use crate::SolveApp;
 
@@ -21,6 +26,13 @@ pub(crate) const STUCK_MS: u64 = 3000;
 /// How often the watcher looks at the frame in progress (ms).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const LOOK_MS: u64 = 500;
+/// A frame written down that has moved to another step or request since its last line is written
+/// down again, at most this often (ms).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const RETELL_MS: u64 = 10_000;
+/// The end of a frame written down lists the steps that took this long or more (ms).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const STEP_MS: f64 = 100.0;
 
 #[derive(Default)]
 pub(crate) struct Watch {
@@ -97,12 +109,12 @@ pub(crate) fn enters(app: &mut SolveApp, name: &'static str) {
     let _ = (app, name);
 }
 
-/// The frame's work is done.
+/// The frame's work is done: its last step is what ran after the last named one.
 pub(crate) fn end(app: &mut SolveApp) {
-    step(app, "the rest of the frame");
+    step(app, "after the UI");
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(watcher) = &app.frame_watch.watcher {
-        watcher.live.frame_ends();
+        watcher.live.frame_ends(&app.frame_watch.steps);
     }
     let Some(began) = app.frame_watch.began.take() else { return };
     let ms = crate::now_ms() - began;
@@ -122,7 +134,7 @@ pub(crate) fn end(app: &mut SolveApp) {
 pub(crate) fn logic_only_ends(app: &mut SolveApp) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(watcher) = &app.frame_watch.watcher {
-        watcher.live.frame_ends();
+        watcher.live.frame_ends(&app.frame_watch.steps);
     }
     #[cfg(target_arch = "wasm32")]
     let _ = app;
@@ -175,15 +187,10 @@ pub(crate) fn request_ends(app: &SolveApp, was: Running) {
 /// The app's own line: into the crash journal, and the app's log, which a clean exit keeps.
 #[cfg(not(target_arch = "wasm32"))]
 fn to_journal(line: Line) {
+    log::warn!("{}", line.text());
     match line {
-        Line::Stuck { what, ms } => {
-            log::warn!("the window has been in one frame for {ms} ms, {what}");
-            solidcraft_engine::crash::window_stuck(Some(&what), ms);
-        }
-        Line::Ended { ms } => {
-            log::warn!("that frame ended after {ms} ms");
-            solidcraft_engine::crash::window_stuck(None, ms);
-        }
+        Line::Stuck { what, ms } => solidcraft_engine::crash::window_stuck(Some(&what), ms),
+        Line::Ended { ms, .. } => solidcraft_engine::crash::window_stuck(None, ms),
     }
 }
 
@@ -196,6 +203,8 @@ mod stuck {
     use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
+    use super::{RETELL_MS, STEP_MS};
+
     /// Set in [`Live::began`] once the frame's line is written.
     const TOLD: u64 = 1 << 63;
 
@@ -204,8 +213,23 @@ mod stuck {
     pub(crate) enum Line {
         /// The frame in progress has run `ms` milliseconds, doing `what`.
         Stuck { what: String, ms: u64 },
-        /// That frame ended after `ms` milliseconds.
-        Ended { ms: u64 },
+        /// That frame ended after `ms` milliseconds; its steps of [`STEP_MS`] or more, in the
+        /// order they ran, with their milliseconds.
+        Ended { ms: u64, steps: Vec<(&'static str, u64)> },
+    }
+
+    impl Line {
+        /// The line as the app's log writes it.
+        pub(crate) fn text(&self) -> String {
+            match self {
+                Line::Stuck { what, ms } => format!("the window has been in one frame for {ms} ms, {what}"),
+                Line::Ended { ms, steps } if steps.is_empty() => format!("that frame ended after {ms} ms"),
+                Line::Ended { ms, steps } => {
+                    let steps: Vec<String> = steps.iter().map(|(name, ms)| format!("{name} {ms} ms")).collect();
+                    format!("that frame ended after {ms} ms: {}", steps.join(", "))
+                }
+            }
+        }
     }
 
     pub(crate) type Write = Box<dyn Fn(Line) + Send + Sync>;
@@ -220,6 +244,9 @@ mod stuck {
         pub(super) within: Option<&'static str>,
         /// The control request running on the window thread: its method and command.
         pub(super) request: Option<String>,
+        /// When this frame's last line was written (ms after the watch began), and the place it
+        /// named.
+        told: Option<(u64, String)>,
     }
 
     impl At {
@@ -283,6 +310,7 @@ mod stuck {
                 at.phase = phase;
                 at.after = None;
                 at.within = None;
+                at.told = None;
             }
             self.began.store(self.ms() + 1, Ordering::Release);
         }
@@ -293,29 +321,60 @@ mod stuck {
             }
         }
 
-        pub(crate) fn frame_ends(&self) {
+        /// The frame in progress ends, after `steps` (its named steps and their milliseconds):
+        /// a frame written down writes its end, with its steps of [`STEP_MS`] or more.
+        pub(crate) fn frame_ends(&self, steps: &[(&'static str, f64)]) {
             let b = self.began.swap(0, Ordering::AcqRel);
             if b & TOLD != 0 {
                 // The frame's line is written under `at`: taking it waits for that line.
                 let _at = self.at();
-                (self.write)(Line::Ended { ms: self.ms().saturating_sub((b & !TOLD) - 1) });
+                let steps = steps.iter().filter(|(_, ms)| *ms >= STEP_MS).map(|(name, ms)| (*name, ms.round() as u64)).collect();
+                (self.write)(Line::Ended { ms: self.ms().saturating_sub((b & !TOLD) - 1), steps });
             }
         }
 
         /// One look at `now` (ms after this watch began): the frame in progress is written down
         /// once it has run the watch's time, counted from when it began or from `awake` (when
-        /// the watcher last found the machine had slept), whichever is later. Whether it wrote.
+        /// the watcher last found the machine had slept), whichever is later; once written down,
+        /// again when it is somewhere else, [`RETELL_MS`] or more after its last line. Whether it
+        /// wrote.
         pub(crate) fn look(&self, now: u64, awake: u64) -> bool {
             let b = self.began.load(Ordering::Acquire);
-            if b == 0 || b & TOLD != 0 || now.saturating_sub((b - 1).max(awake)) < self.stuck_ms {
+            if b & TOLD != 0 {
+                return self.look_again(b, now);
+            }
+            if b == 0 || now.saturating_sub((b - 1).max(awake)) < self.stuck_ms {
                 return false;
             }
-            let at = self.at();
+            let mut at = self.at();
             // The frame may have ended since: then there is nothing to write.
             if self.began.compare_exchange(b, b | TOLD, Ordering::AcqRel, Ordering::Acquire).is_err() {
                 return false;
             }
-            (self.write)(Line::Stuck { what: at.describe(), ms: now.saturating_sub(b - 1) });
+            let what = at.describe();
+            (self.write)(Line::Stuck { what: what.clone(), ms: now.saturating_sub(b - 1) });
+            at.told = Some((now, what));
+            true
+        }
+
+        /// A look at a frame already written down (`b`, with [`TOLD`]): written down again if it
+        /// is somewhere else than its last line said, [`RETELL_MS`] or more after that line.
+        fn look_again(&self, b: u64, now: u64) -> bool {
+            let mut at = self.at();
+            // The frame may have ended since, and another begun: its own look comes first.
+            if self.began.load(Ordering::Acquire) != b {
+                return false;
+            }
+            let Some((when, said)) = &at.told else { return false };
+            if now.saturating_sub(*when) < RETELL_MS {
+                return false;
+            }
+            let what = at.describe();
+            if what == *said {
+                return false;
+            }
+            (self.write)(Line::Stuck { what: what.clone(), ms: now.saturating_sub((b & !TOLD) - 1) });
+            at.told = Some((now, what));
             true
         }
     }
