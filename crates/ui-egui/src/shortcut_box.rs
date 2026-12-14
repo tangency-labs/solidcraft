@@ -750,6 +750,7 @@ mod tests {
             }
         }
         assert!(hidden.len() > 50, "search leaves out the script-only commands ({} now)", hidden.len());
+        assert!(hidden.contains("file.stl_to_step"), "file.stl_to_step requires input/output paths and must stay out of command search (#32368)");
         // The window works the set out once per revision of the design.
         refresh_hidden(&mut app);
         assert_eq!(app.sbox.hidden.as_ref().map(|(revision, h)| (*revision, h.len())), Some((app.session.revision, hidden.len())));

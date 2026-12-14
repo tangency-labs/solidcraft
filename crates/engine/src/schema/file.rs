@@ -119,6 +119,46 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
     Ok(Some(writer))
 }
 
+/// Convert an STL file to a STEP file in a temporary design, leaving the open design unchanged (`file.stl_to_step`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct StlToStepParams {
+    /// Input STL (`.stl`) file path.
+    pub input: String,
+    /// Output STEP (`.step` or `.stp`) file path.
+    pub output: String,
+    /// Unit the STL coordinates are in (`mm`, `cm`, `m`, `in`, `ft`). Default: `mm`.
+    #[serde(default)]
+    pub units: Option<CloudUnits>,
+    /// Mesh-to-B-rep conversion tolerance as a length expression. Default: `"0.05 mm"`.
+    #[serde(default)]
+    pub tolerance: Option<String>,
+}
+
+/// What `file.stl_to_step` returns.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct StlToStepResult {
+    /// The input STL path that was converted.
+    pub input: String,
+    /// The output STEP file written.
+    pub path: String,
+    /// Its size in bytes.
+    pub bytes: usize,
+    /// The format written (`Step`).
+    pub format: String,
+    /// Names of the bodies converted from the STL.
+    pub converted_bodies: Vec<String>,
+    /// Bodies that could not be exported and were skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    /// Export warnings, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Export bodies as a STEP file. With no `bodies`, a design with components exports as a STEP
 /// assembly, otherwise its bodies as placed. The file is STEP whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]

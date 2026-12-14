@@ -261,6 +261,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .any_part()
         .icon("export")
         .noundo()
+        .contract(&STL_TO_STEP_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::file::StlToStepResult>)
         .params(concat!(
             "input: STL (.stl) file path; output: STEP (.step or .stp) file path; ",
             "units?: mm|cm|m|in|ft (default mm); ",
@@ -533,6 +535,7 @@ const SAVE_ALL_CONTRACT: TypedContract<SaveAllParams> = TypedContract::new();
 const VERIFY_CONTRACT: TypedContract<VerifyParams> = TypedContract::new();
 const GPG_KEYS_CONTRACT: TypedContract<GpgKeysParams> = TypedContract::new();
 const EXPORT_STEP_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportStepParams> = crate::schema::TypedContract::new();
+const STL_TO_STEP_CONTRACT: crate::schema::TypedContract<crate::schema::file::StlToStepParams> = crate::schema::TypedContract::new();
 const EXPORT_STL_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportStlParams> = crate::schema::TypedContract::new();
 const EXPORT_3MF_CONTRACT: crate::schema::TypedContract<crate::schema::file::Export3mfParams> = crate::schema::TypedContract::new();
 const EXPORT_OBJ_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportMeshParams> = crate::schema::TypedContract::new();
@@ -7292,6 +7295,15 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(s.doc.to_json(), before);
         assert_eq!(std::fs::read(&output).unwrap(), b"existing output");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stl_to_step_declares_required_input_and_output_contract() {
+        let mut s = Session::default();
+        let desc = s.execute("engine.describe", &json!({"command": "file.stl_to_step"})).unwrap();
+        let req: Vec<&str> = desc["input"]["required"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(req.contains(&"input") && req.contains(&"output"), "expected required input & output, got {desc}");
+        assert!(desc["output"]["properties"].get("converted_bodies").is_some(), "expected output schema, got {desc}");
     }
 
     /// Every placement of a part is its first placement's triangles, moved: a copy moved by a
