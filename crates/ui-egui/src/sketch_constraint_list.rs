@@ -278,9 +278,7 @@ pub(crate) fn section(ui: &mut egui::Ui, app: &SolveApp) -> Option<Action> {
     let world = crate::open_meshing::session_world(&app.session);
     let ss = world.sketch(sketch_id)?;
     let ctx = ui.ctx().clone();
-    // Sketch ids repeat across documents: the document is part of the key, so another tab's
-    // sketch never reads this one's filter.
-    let key = ui.make_persistent_id(("sketch_constraint_list", app.session.uid, sketch_id));
+    let key = ui.make_persistent_id(("sketch_constraint_list", sketch_id));
     let mut st: State = ctx.data_mut(|d| d.get_temp(key)).unwrap_or_default();
     st.filter = next_filter(&st.filter, &app.session.selection);
 

@@ -110,7 +110,9 @@ fn selected_only_keeps_its_filter_while_only_constraints_are_selected() {
 }
 
 /// The list remembers its choices per document: a sketch with the same id in another tab
-/// starts with the whole list, not the first tab's "selected only" filter on curves it lacks.
+/// starts with the whole list, not the first tab's "selected only" filter on curves it lacks. The
+/// panel host scopes the section's ids by its owning document (`panel-content` in the panel
+/// runtime), so the key needs no document of its own.
 #[test]
 fn another_documents_sketch_does_not_take_the_lists_filter() {
     let (mut h, side, _) = rectangle();
