@@ -387,7 +387,7 @@ impl DragMotions {
                         || self.doc.face_colors(body).iter().any(|(_, l)| l.opacity < 0.999)
                         || super::assemble_ghosted(app, body);
                     // A free drag's cosmetic threads are lines of the scene, drawn where they are.
-                    threads_move |= applied && app.preferences.cosmetic_threads && self.world.threads.iter().any(|t| t.body == body.name);
+                    threads_move |= applied && self.world.threads.iter().any(|t| t.body == body.name);
                     self.bodies.push(Moving { carrier, slot, bounds });
                 }
                 None => {
