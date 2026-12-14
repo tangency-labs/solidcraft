@@ -161,7 +161,7 @@ fn a_planar_polygon_is_its_plane_and_a_point_lifts_it() {
         let mut mixed = |k: usize, ts: &[f64]| {
             let mut rows = stations(k, ts)?;
             for (s, &t) in rows.iter_mut().zip(ts) {
-                s.across = s.across.filter(|_| k % 2 == 0).map(|a| Across { bend: Some(Vec3::ZERO), ..a });
+                s.across = s.across.filter(|_| k.is_multiple_of(2)).map(|a| Across { bend: Some(Vec3::ZERO), ..a });
                 let blend = (t.min(1.0 - t) / 0.2).clamp(0.0, 1.0);
                 s.strength = 1.0 + blend * blend * (3.0 - 2.0 * blend) * (strength - 1.0);
             }

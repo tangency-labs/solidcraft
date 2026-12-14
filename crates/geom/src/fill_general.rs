@@ -58,6 +58,7 @@ use crate::fill_solve::Band;
 use crate::prelude::*;
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
+use solidcore_nurbs::form_fill::patch_constraints::{curvature_jump, leaving_derivative, projected_direction};
 
 /// Most spans of the surface along the domain's longer side.
 pub const MAX_GENERAL_SPANS: usize = 64;
@@ -1008,14 +1009,9 @@ fn fit_coupled<'a>(grid: &'a Grid, data: &[([f64; 2], Vec3)], rows: &[Hermite], 
                 return invalid("the fit cannot be evaluated on the loop");
             };
             let derivative = su * r.nu[0] + sv * r.nu[1];
-            let ahead = derivative.dot(r.leave);
-            if ahead > 0.0 {
-                let tangent = derivative.dot(r.normal.cross(r.leave));
-                *target = r
-                    .jet
-                    .and_then(|jet| jet.targets(&[[tangent, ahead]]))
-                    .and_then(|values| values.first().copied())
-                    .unwrap_or(curvature * ahead * ahead);
+            if let Some(components @ [_, ahead]) = leaving_derivative(derivative, r.normal, r.leave) {
+                *target =
+                    r.jet.and_then(|jet| jet.targets(&[components])).and_then(|values| values.first().copied()).unwrap_or(curvature * ahead * ahead);
             }
         }
         net = Some(current);
@@ -1108,20 +1104,10 @@ fn measure(
         if let Some(bend) = across.bend.filter(|_| !near.corner(k)) {
             // Compare in the neighbour's transverse direction projected onto the fitted
             // tangent plane. A perpendicular in UV may be sheared in 3D.
-            let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
-            let det = e * g - f * f;
-            if !(det > 0.0) {
-                return Err(off("at a G2 station"));
-            }
-            let (x, y) = (across.leave.dot(su), across.leave.dot(sv));
-            let (u, v) = ((g * x - f * y) / det, (e * y - f * x) / det);
-            let first = su * u + sv * v;
-            let second = net.der(q, 2, 0).zip(net.der(q, 1, 1)).zip(net.der(q, 0, 2)).ok_or_else(|| off("on the loop"))?;
-            let ((uu, uv), vv) = second;
-            let second = uu * (u * u) + uv * (2.0 * u * v) + vv * (v * v);
-            let speed2 = first.dot(first);
-            if speed2 > 0.0 {
-                curvature = curvature.max((normal.dot(second) / speed2 - want.dot(bend)).abs());
+            let direction = projected_direction([su, sv], across.leave).ok_or_else(|| off("at a G2 station"))?;
+            let ((uu, uv), vv) = net.der(q, 2, 0).zip(net.der(q, 1, 1)).zip(net.der(q, 0, 2)).ok_or_else(|| off("on the loop"))?;
+            if let Some(jump) = curvature_jump([su, sv], [uu, uv, vv], direction, [normal, want], bend) {
+                curvature = curvature.max(jump);
                 if let Some(measured) = curvature_measured.get_mut(k / per_side) {
                     *measured = true;
                 }

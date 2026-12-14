@@ -19,7 +19,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
-use solidcraft_geom::bspline::{HPoint, SplineError};
+use solidcraft_geom::bspline::{HPoint, NurbsSurface, SplineError};
 use solidcraft_geom::fill_general::{Across, MAX_FILL_POINTS, Station};
 use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec};
 use solidcraft_geom::fill_matched::{MatchedFill, MatchedSpec};
@@ -128,6 +128,11 @@ fn checked_rechart(sheet: &Body) -> Result<()> {
 
 /// How far (degrees) a G1 … G4 patch's normal may turn from its neighbour's along the loop.
 pub const PATCH_ANGLE_TOL_DEG: f64 = 0.05;
+
+/// Check a spoke correction with the same surface validator used by sewing.
+fn valid_iso_surface(surface: &NurbsSurface) -> bool {
+    solidcore_ops::form_fill::regularity::valid_surface(&crate::surfaces::spline_surface(surface))
+}
 
 /// A spline error as the patch reports it.
 fn spline_error(e: SplineError) -> KernelError {
@@ -432,7 +437,7 @@ fn general_fill(
         None
     };
     let iso_spec = IsoSpec { tol: face_tolerance(body), angle_tol, crown: spec.crown, corner_turn, points: &spec.points, strengths: &scales };
-    let fill = match solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &iso_spec).map_err(spline_error) {
+    let fill = match solidcraft_geom::fill_iso::iso_fill_with_validation(&edges, &mut across, &iso_spec, &valid_iso_surface).map_err(spline_error) {
         Ok(fill) => fill,
         Err(error) if spec.single_face => {
             let reason = match trimmed {
@@ -596,6 +601,7 @@ fn trimmed_fit(
     spec: &PatchSpec,
     across: &mut dyn FnMut(usize, &[f64]) -> std::result::Result<Vec<Option<Across>>, String>,
 ) -> Result<(Body, PatchReport, f64)> {
+    use solidcore_ops::form_fill::patch_boundary;
     use solidcraft_geom::fill_general::{FillSpec, fill_general};
     let fail = |s: &str| KernelError::Invalid(format!("trimmed patch: {s}"));
     let mut rim = Vec::new();
@@ -604,26 +610,18 @@ fn trimmed_fit(
             rim.push(side.point(i as f64 / 8.0).ok_or_else(|| fail("could not sample the contour"))?);
         }
     }
-    let origin = rim.iter().copied().fold(Vec3::ZERO, |a, b| a + b) / rim.len() as f64;
-    let area = rim.iter().zip(rim.iter().cycle().skip(1)).fold(Vec3::ZERO, |a, (&p, &q)| a + (p - origin).cross(q - origin));
-    let up = area.normalized().ok_or_else(|| fail("the contour encloses no projected area"))?;
-    let size = 2.0 * rim.iter().map(|&p| p.dist(origin)).fold(solidcraft_geom::LINEAR_TOL, f64::max);
+    let (up, size) = patch_boundary::rim_frame(&rim, solidcraft_geom::LINEAR_TOL).ok_or_else(|| fail("the contour encloses no projected area"))?;
     let angle_tol = PATCH_ANGLE_TOL_DEG.to_radians();
-    let turn = CORNER_TURN_DEG.to_radians().cos();
+    let turn = CORNER_TURN_DEG.to_radians().det_cos();
     let n = sides.len();
     let mut corners = Vec::with_capacity(n);
     for k in 0..n {
         let prev = (k + n - 1) % n;
-        let corner = sides[prev].direction(1.0).zip(sides[k].direction(0.0)).is_none_or(|(a, b)| a.dot(b) < turn);
+        let directions = sides[prev].direction(1.0).zip(sides[k].direction(0.0));
         let arriving = across(prev, &[sides[prev].parameter(1.0)]).map_err(KernelError::Invalid)?;
         let leaving = across(k, &[sides[k].parameter(0.0)]).map_err(KernelError::Invalid)?;
-        let clash = arriving
-            .first()
-            .copied()
-            .flatten()
-            .zip(leaving.first().copied().flatten())
-            .is_some_and(|(a, b)| a.normal.dot(b.normal).abs() < angle_tol.cos());
-        corners.push((corner, clash));
+        let normals = arriving.first().copied().flatten().zip(leaving.first().copied().flatten()).map(|(a, b)| (a.normal, b.normal));
+        corners.push(patch_boundary::corner_conditions(directions, normals, turn, angle_tol.det_cos()));
     }
     let mut stations = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Station>, String> {
         let side = sides.get_mut(k).ok_or("no contour side")?;
@@ -635,7 +633,7 @@ fn trimmed_fit(
             .zip(conditions)
             .map(|(&t, across)| {
                 let p = side.point(t).ok_or("an edge has no point there")?;
-                let up = across.and_then(|c| side.direction(t).and_then(|d| d.cross(c.leave).normalized())).unwrap_or(up);
+                let up = across.and_then(|c| side.direction(t).and_then(|d| patch_boundary::station_up(d, c.leave))).unwrap_or(up);
                 let blend = (t.min(1.0 - t) / 0.2).clamp(0.0, 1.0);
                 let strength = 1.0 + blend * blend * (3.0 - 2.0 * blend) * (strength - 1.0);
                 Ok(Station { p, up, across, strength, corner: t == 0.0 && corner, clash: t == 0.0 && clash })
@@ -671,7 +669,7 @@ fn trimmed_fit(
         let mut fit = |curvature_tol| {
             solidcraft_geom::fill_matched::fill_matched_patch_through(n, &mut stations, &MatchedSpec { tol, angle_tol, curvature_tol }, &spec.points)
                 .map_err(spline_error)
-                .and_then(&project)
+                .and_then(project)
         };
         match fit(f64::MAX) {
             Ok((patch, report, target)) if !spec.single_face || report.jumps[2] <= target => return Ok((patch, report, target)),

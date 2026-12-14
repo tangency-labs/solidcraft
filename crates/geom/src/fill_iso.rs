@@ -118,6 +118,7 @@ use crate::prelude::*;
 use crate::spline_space::{Cond, Interpolant, Space};
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
+use solidcore_nurbs::form_fill::basis::TensorBasis;
 use solidcore_nurbs::ordered_solve::{MAX_COORDINATES, MAX_SPARSE_COORDINATES};
 
 /// Most spans of the fill's space.
@@ -575,7 +576,7 @@ fn on_side(side: &[SidePiece], g: f64) -> Option<(usize, f64)> {
 struct Patch {
     spaces: [Space; 2],
     net: Vec<Vec3>,
-    basis: solidcraft_kernel_services::form_fill::GuidedTensorBasis,
+    basis: TensorBasis,
     rational: bool,
     /// The patch collapses along `u = 0` (a three-sided patch).
     pole: bool,
@@ -612,11 +613,11 @@ impl Patch {
         self.basis.row([u, v], [du, dv], left).map_err(|e| SplineError::Invalid(e.to_string()))
     }
     fn eval(&self, u: f64, v: f64, du: usize, dv: usize) -> SplineResult<Vec3> {
-        self.basis.apply(&self.net, &self.row(u, v, du, dv)?).map_err(|e| SplineError::Invalid(e.to_string()))
+        self.basis.apply(&self.net, &self.row(u, v, du, dv)?, |p| [p.x, p.y, p.z]).map(Vec3::from).map_err(|e| SplineError::Invalid(e.to_string()))
     }
 
     fn normal(&self, u: f64, v: f64) -> Option<Vec3> {
-        self.basis.normal(&self.net, [u, v])
+        self.basis.normal(&self.net, [u, v], |p| [p.x, p.y, p.z]).map(Vec3::from)
     }
     fn surface(&self) -> SplineResult<NurbsSurface> {
         let [cu, cv] = self.counts();
@@ -711,9 +712,10 @@ impl Seam {
         let ((pa, sa), (pb, sb)) = (self.a, self.b);
         let (Some(a), Some(b)) = (quilt.patches.get(pa), quilt.patches.get(pb)) else { return Ok(None) };
         let (ua, ub) = self.at(t);
-        let a = a.basis.transverse_row(&a.net, ua, sa % 2 == 0, None).map_err(|e| SplineError::Invalid(e.to_string()))?;
+        let point = |p: &Vec3| [p.x, p.y, p.z];
+        let a = a.basis.transverse_row(&a.net, ua, sa % 2 == 0, None, point).map_err(|e| SplineError::Invalid(e.to_string()))?;
         let Some(a) = a else { return Ok(None) };
-        let b = b.basis.transverse_row(&b.net, ub, sb % 2 == 0, Some(a.normal)).map_err(|e| SplineError::Invalid(e.to_string()))?;
+        let b = b.basis.transverse_row(&b.net, ub, sb % 2 == 0, Some(a.normal), point).map_err(|e| SplineError::Invalid(e.to_string()))?;
         let Some(b) = b else { return Ok(None) };
         let mut terms = along(pa, &a.terms, a.normal);
         terms.extend(along(pb, &b.terms, -b.normal));
@@ -1137,12 +1139,8 @@ fn coons(spaces: [Space; 2], c0: &[HPoint], c1: &[HPoint], d0: &[HPoint], d1: &[
     let [c0, c1, d0, d1] = &sides;
     let net = solidcore_nurbs::form_fill::coons([spaces[0].degree(), spaces[1].degree()], [spaces[0].knots(), spaces[1].knots()], [c0, c1, d0, d1])
         .map_err(|e| SplineError::Unsupported(e.to_string()))?;
-    let basis = solidcraft_kernel_services::form_fill::GuidedTensorBasis::new(
-        [spaces[0].degree(), spaces[1].degree()],
-        [spaces[0].knots().to_vec(), spaces[1].knots().to_vec()],
-        net.weights,
-    )
-    .map_err(|e| SplineError::Invalid(e.to_string()))?;
+    let basis = TensorBasis::new([spaces[0].degree(), spaces[1].degree()], [spaces[0].knots().to_vec(), spaces[1].knots().to_vec()], net.weights)
+        .map_err(|e| SplineError::Invalid(e.to_string()))?;
     let points = net.points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect();
     Ok(Patch { spaces, net: points, basis, rational: net.rational, pole })
 }
@@ -1350,10 +1348,21 @@ pub fn corner_agreement(before: &Across, after: &Across, directions: [Vec3; 2], 
 /// corner agree to a lower order than asked ([`corner_orders`]), the stations within
 /// [`CLASH_SHARE`] of it ask no more than that (at least G1), and where their tangent planes
 /// disagree they are not held to the angle tolerance either: no surface can meet both better.
+/// Use [`iso_fill_with_validation`] when a modelling kernel must accept the corrected surfaces.
 pub fn iso_fill(
     edges: &[IsoEdge],
     across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
     spec: &IsoSpec,
+) -> SplineResult<IsoFill> {
+    iso_fill_with_validation(edges, across, spec, &|_| true)
+}
+
+/// Fit the loop, checking candidate spoke corrections with the caller's surface validator.
+pub fn iso_fill_with_validation(
+    edges: &[IsoEdge],
+    across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
+    spec: &IsoSpec,
+    validate_surface: &dyn Fn(&NurbsSurface) -> bool,
 ) -> SplineResult<IsoFill> {
     let n = edges.len();
     if !(3..=MAX_ISO_EDGES).contains(&n) {
@@ -1442,7 +1451,7 @@ pub fn iso_fill(
             halve(&mut extra, &mut spans, &spaces, cramped, shared);
             continue;
         }
-        let (quilt, report, along) = solve(quilt, &stations, spec)?;
+        let (quilt, report, along) = solve(quilt, &stations, spec, validate_surface)?;
         let folded = quilt.patches.iter().any(folds);
         let mut wanted = along.missing(order, size, spec.angle_tol);
         if folded || report.point_deviation > spec.tol {
@@ -1644,7 +1653,7 @@ fn stations(
                 clear,
                 speed,
                 slide,
-                hermite_weight: HERMITE_WEIGHT / (1.0 + 8.0 * strength.ln().abs()),
+                hermite_weight: HERMITE_WEIGHT / (1.0 + 8.0 * strength.det_ln().abs()),
             });
         }
     }
@@ -1652,7 +1661,12 @@ fn stations(
 }
 
 /// The fill's free control points by least squares (module docs), and what they achieve.
-fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult<(Quilt, Achieved, Along)> {
+fn solve(
+    mut quilt: Quilt,
+    stations: &[Station],
+    spec: &IsoSpec,
+    validate_surface: &dyn Fn(&NurbsSurface) -> bool,
+) -> SplineResult<(Quilt, Achieved, Along)> {
     if quilt.unknowns == 0 {
         let located = spec.points.iter().map(|point| nearest(&quilt, *point)).collect::<Vec<_>>();
         let count = quilt.patches.iter().map(|patch| station_count(&patch.spaces[0])).max().unwrap_or(0);
@@ -1751,7 +1765,7 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
             // smaller step improves the seams and preserves the exterior conditions.
             let Some(original) = solution.as_deref() else { break };
             let Ok(candidate) = solve_spoke_correction(&mut quilt, stations, original, &rows, &energy, regularization, origin) else { break };
-            let local = local_step.then(|| regular_spoke_step(&mut quilt, original, &candidate));
+            let local = local_step.then(|| regular_spoke_step(&mut quilt, original, &candidate, validate_surface));
             let uniform = CORRECTION_STEPS.into_iter().map(|step| original.iter().zip(&candidate).map(|(&a, &b)| a + (b - a) * step).collect());
             for blended in local.into_iter().chain(uniform) {
                 quilt.set(&blended);
@@ -1760,7 +1774,7 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
                 if next.normal_excess <= spec.angle_tol
                     && next.point_deviation <= spec.tol
                     && next.jumps.iter().zip(report.jumps).all(|(&next, was)| next <= was + 1e-12)
-                    && quilt.patches.iter().all(regular_spoke_patch)
+                    && quilt.patches.iter().all(|patch| regular_spoke_patch(patch, validate_surface))
                     && spoke_curvature_jumps(&quilt, spoke_count, margin).is_ok_and(|jumps| jumps.improves(previous, local_step))
                 {
                     solution = Some(blended);
@@ -1829,7 +1843,7 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
 
 /// Curvature corrections hold the shared controls. A narrow patch can therefore
 /// take a smaller step without limiting the displacement in the other patches.
-fn regular_spoke_step(quilt: &mut Quilt, original: &[Vec3], candidate: &[Vec3]) -> Vec<Vec3> {
+fn regular_spoke_step(quilt: &mut Quilt, original: &[Vec3], candidate: &[Vec3], validate_surface: &dyn Fn(&NurbsSurface) -> bool) -> Vec<Vec3> {
     let mut result = original.to_vec();
     for (patch, slots) in quilt.patches.iter_mut().zip(&quilt.slots) {
         for step in CORRECTION_STEPS {
@@ -1838,7 +1852,7 @@ fn regular_spoke_step(quilt: &mut Quilt, original: &[Vec3], candidate: &[Vec3]) 
                     *point = *a + (*b - *a) * step;
                 }
             }
-            if regular_spoke_patch(patch) {
+            if regular_spoke_patch(patch, validate_surface) {
                 for (point, slot) in patch.net.iter().zip(slots) {
                     if let Some(value) = slot.and_then(|id| result.get_mut(id)) {
                         *value = *point;
@@ -1853,8 +1867,8 @@ fn regular_spoke_step(quilt: &mut Quilt, original: &[Vec3], candidate: &[Vec3]) 
 
 /// Check the net and knot joins as well as sampled folds, so the result remains
 /// usable in sewing.
-fn regular_spoke_patch(patch: &Patch) -> bool {
-    !folds(patch) && patch.basis.valid_surface(&patch.net).unwrap_or(false)
+fn regular_spoke_patch(patch: &Patch, validate_surface: &dyn Fn(&NurbsSurface) -> bool) -> bool {
+    !folds(patch) && patch.surface().is_ok_and(|surface| validate_surface(&surface))
 }
 
 /// Keep the outer boundary jets and each spoke's first jet at the accepted fit.
@@ -2418,25 +2432,18 @@ fn folds(patch: &Patch) -> bool {
         for j in 0..=n {
             let Some(a) = get(i, j) else { continue };
             for (k, l) in [(i + 1, j), (i, j + 1)] {
-                if k <= n && l <= n && get(k, l).is_some_and(|b| normal_reversal(patch, (uv(i, j), a), (uv(k, l), b), FOLD_SUBDIVISIONS)) {
+                if k <= n
+                    && l <= n
+                    && get(k, l).is_some_and(|b| {
+                        patch.basis.normal_reversal(&patch.net, (uv(i, j), a), (uv(k, l), b), FOLD_SUBDIVISIONS, &|p| [p.x, p.y, p.z])
+                    })
+                {
                     return true;
                 }
             }
         }
     }
     false
-}
-
-fn normal_reversal(patch: &Patch, a: ([f64; 2], Vec3), b: ([f64; 2], Vec3), remaining: usize) -> bool {
-    if a.1.dot(b.1) > 0.0 {
-        return false;
-    }
-    if remaining == 0 {
-        return true;
-    }
-    let mid = [(a.0[0] + b.0[0]) * 0.5, (a.0[1] + b.0[1]) * 0.5];
-    let Some(normal) = patch.normal(mid[0], mid[1]) else { return true };
-    normal_reversal(patch, a, (mid, normal), remaining - 1) || normal_reversal(patch, (mid, normal), b, remaining - 1)
 }
 
 /// The fill with its middle filled out by `crown` times the loop's `size` along the normals (to

@@ -57,6 +57,7 @@ use crate::fill_solve::Normal;
 use crate::prelude::*;
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
+use solidcore_nurbs::form_fill::patch_constraints::{height_coordinates, in_plane_coordinates, leaves_support_plane, planar_side_extent};
 
 /// Most spans of the height field across the box's longer side.
 pub const MAX_MATCHED_SPANS: usize = 128;
@@ -358,8 +359,7 @@ fn rows(all: &[(Station, bool)], f: &LoopFrame, blend_corners: bool) -> SplineRe
     };
     let mut out = Vec::with_capacity(m);
     for (k, (st, fitted)) in all.iter().enumerate() {
-        let d = st.p - f.o;
-        let q = [d.dot(f.x), d.dot(f.y)];
+        let (q, h) = height_coordinates(st.p, f.o, [f.x, f.y, f.n]);
         let mut gradient = None;
         let mut curvature = None;
         if let Some(a) = st.across {
@@ -380,11 +380,11 @@ fn rows(all: &[(Station, bool)], f: &LoopFrame, blend_corners: bool) -> SplineRe
         let to_clash = share(&clashes, at(k));
         out.push(Row {
             q,
-            h: d.dot(f.n),
+            h,
             fitted: *fitted,
             gradient,
             curvature,
-            continuation: st.across.map(|a| ([a.leave.dot(f.x), a.leave.dot(f.y)], st.strength)),
+            continuation: st.across.map(|a| (in_plane_coordinates(a.leave, [f.x, f.y]), st.strength)),
             to_corner: share(&corners, at(k)),
             to_clash,
             to_tangent_fade: to_clash.min(mixed_corner_share(at(k))),
@@ -412,21 +412,17 @@ fn planar_transition(all: &[(Station, bool)], rows: &[Row], per_side: usize, ang
     let start = side * per_side;
     let end = start + segment.len();
     let p = |i: usize| all[i % all.len()].0.p;
-    let origin = p(start);
-    let extent = origin.dist(p(end));
-    if extent <= 0.0
-        || (start..=end).any(|i| (p(i) - origin).dot(normal).abs() > 1e-10 * extent)
-        || segment.iter().any(|r| {
-            r.gradient.is_none_or(|(g, _)| (g[0] - gradient[0]).abs().max((g[1] - gradient[1]).abs()) > 1e-10)
-                || r.curvature.is_none_or(|(_, _, k)| k.abs() * extent > 1e-10)
-        })
-    {
+    let extent = planar_side_extent(p(start), p(end), normal, (start..=end).map(p))?;
+    if segment.iter().any(|r| {
+        r.gradient.is_none_or(|(g, _)| (g[0] - gradient[0]).abs().max((g[1] - gradient[1]).abs()) > 1e-10)
+            || r.curvature.is_none_or(|(_, _, k)| k.abs() * extent > 1e-10)
+    }) {
         return None;
     }
     if measured_curvature {
         return Some(rows.to_vec());
     }
-    let incompatible = |i: usize, next: usize| (p(i) - p(next)).normalized().is_some_and(|d| d.dot(normal).abs() > angle_tol.sin());
+    let incompatible = |i: usize, next: usize| leaves_support_plane(p(i), p(next), normal, angle_tol.det_sin());
     let fade_start = segment.first()?.corner && incompatible(start, start + all.len() - 1);
     let fade_end = rows.get(end % rows.len())?.corner && incompatible(end, end + 1);
     if !fade_start && !fade_end {
@@ -706,12 +702,11 @@ fn fit_round(
     let interior = points
         .iter()
         .map(|&p| {
-            let d = p - frame.o;
-            let q = [d.dot(frame.x), d.dot(frame.y)];
+            let (q, h) = height_coordinates(p, frame.o, [frame.x, frame.y, frame.n]);
             if !inside_loop(q, &uv) {
                 return invalid("a point projects outside the patch contour");
             }
-            Ok((q, d.dot(frame.n)))
+            Ok((q, h))
         })
         .collect::<SplineResult<Vec<_>>>()?;
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);

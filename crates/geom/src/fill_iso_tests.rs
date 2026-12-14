@@ -303,9 +303,7 @@ fn a_spoke_compares_normal_curvature_with_different_parameter_speeds() {
                 })
             })
             .collect();
-        let basis =
-            solidcraft_kernel_services::form_fill::GuidedTensorBasis::new([2, 2], [space.knots().to_vec(), space.knots().to_vec()], vec![1.0; 9])
-                .unwrap();
+        let basis = TensorBasis::new([2, 2], [space.knots().to_vec(), space.knots().to_vec()], vec![1.0; 9]).unwrap();
         Patch { spaces: [space.clone(), space], net, basis, rational: false, pole: false }
     };
     let seam = Seam { a: (0, 0), b: (1, 0), alpha: [0.0; 2], beta: [1.0; 2], ends: [SpokeEnd::Inner(0), SpokeEnd::Inner(1)] };
@@ -340,8 +338,7 @@ fn a_spoke_compares_normal_curvature_with_different_parameter_speeds() {
 #[test]
 fn a_fast_normal_turn_is_distinguished_from_a_fold() {
     let space = Space::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
-    let basis = solidcraft_kernel_services::form_fill::GuidedTensorBasis::new([2, 2], [space.knots().to_vec(), space.knots().to_vec()], vec![1.0; 9])
-        .unwrap();
+    let basis = TensorBasis::new([2, 2], [space.knots().to_vec(), space.knots().to_vec()], vec![1.0; 9]).unwrap();
     // The turn is halfway between two grid samples. In the first surface x = u keeps
     // the Jacobian nonzero everywhere. With x constant it vanishes at the turn.
     let turn = 11.5 / FOLD_SAMPLES as f64;
@@ -359,8 +356,7 @@ fn a_fast_normal_turn_is_distinguished_from_a_fold() {
 #[test]
 fn a_narrow_sector_does_not_limit_the_other_sectors_step() {
     let space = Space::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
-    let basis = solidcraft_kernel_services::form_fill::GuidedTensorBasis::new([2, 2], [space.knots().to_vec(), space.knots().to_vec()], vec![1.0; 9])
-        .unwrap();
+    let basis = TensorBasis::new([2, 2], [space.knots().to_vec(), space.knots().to_vec()], vec![1.0; 9]).unwrap();
     let plane = Patch {
         spaces: [space.clone(), space],
         net: (0..9).map(|id| Vec3::new((id % 3) as f64 * 0.5, (id / 3) as f64 * 0.5, 0.0)).collect(),
@@ -384,24 +380,31 @@ fn a_narrow_sector_does_not_limit_the_other_sectors_step() {
     quilt.set(&candidate);
     assert!(folds(&quilt.patches[0]));
     assert!(!folds(&quilt.patches[1]));
-    let accepted = regular_spoke_step(&mut quilt, &original, &candidate);
+    let accepted = regular_spoke_step(&mut quilt, &original, &candidate, &valid_iso_candidate);
     assert!(accepted[4].x > candidate[4].x && accepted[4].x < original[4].x);
     assert_eq!(accepted[13], candidate[13]);
     quilt.set(&accepted);
     assert!(!quilt.patches.iter().any(folds));
 }
 
+fn record_surface(surface: &NurbsSurface) -> Surface {
+    Surface::RationalSpline {
+        u_knots: surface.knots()[0].clone(),
+        v_knots: surface.knots()[1].clone(),
+        homogeneous: (0..surface.count()[0])
+            .map(|i| (0..surface.count()[1]).map(|j| surface.point(i, j)).map(|h| [h.x, h.y, h.z, h.w]).collect())
+            .collect(),
+    }
+}
+
+fn valid_iso_candidate(surface: &NurbsSurface) -> bool {
+    solidcraft_kernel_services::form_fill::regularity::valid_surface(&record_surface(surface))
+}
+
 /// Whether any patch of the fill folds (its normal reverses between neighbouring samples).
 fn any_fold(fill: &IsoFill) -> bool {
     fill.patches.iter().any(|p| {
-        let s = ExactSurface::new(&Surface::RationalSpline {
-            u_knots: p.surface.knots()[0].clone(),
-            v_knots: p.surface.knots()[1].clone(),
-            homogeneous: (0..p.surface.count()[0])
-                .map(|i| (0..p.surface.count()[1]).map(|j| p.surface.point(i, j)).map(|h| [h.x, h.y, h.z, h.w]).collect())
-                .collect(),
-        })
-        .unwrap();
+        let s = ExactSurface::new(&record_surface(&p.surface)).unwrap();
         let n = 48;
         let normal = |i: usize, j: usize| {
             let (_, su, sv) = s.derivs(i as f64 / n as f64, j as f64 / n as f64).unwrap();
@@ -454,7 +457,7 @@ fn a_round_fill_with_mixed_boundary_orders_keeps_the_exact_rim() {
                     return Ok(None);
                 }
                 let p = eval_edge_h(&edges[k], t).unwrap().project().unwrap();
-                let uv = [p.y.atan2(p.x), (p.z / R).asin()];
+                let uv = [p.y.det_atan2(p.x), (p.z / R).det_asin()];
                 let (_, su, sv) = sphere.derivs(uv[0], uv[1]).unwrap();
                 let normal = su.cross(sv).normalized().unwrap();
                 let leave = sv.normalized().unwrap();
@@ -620,7 +623,7 @@ fn a_zero_unknown_g0_patch_measures_guides_before_accepting_the_initial_surface(
     let quilt = Quilt::new(&edges, &sides, false, &[Vec::new(), Vec::new()], 1).unwrap();
     assert_eq!(quilt.unknowns, 0);
     let points = [Vec3::new(5.0, 5.0, 3.0)];
-    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }).unwrap();
+    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }, &valid_iso_candidate).unwrap();
     assert!((report.point_deviation - 1.0).abs() < 1e-10, "an unsolved guide cannot be reported as zero error");
     assert!((quilt.patches[0].eval(0.5, 0.5, 0, 0).unwrap().z - 2.0).abs() < 1e-10);
     let fill = iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &points, ..spec() }).unwrap();
