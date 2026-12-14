@@ -7552,7 +7552,7 @@ fn automatic_marks_on_an_exploded_view_are_refused_held_and_inspected() {
     run(&mut s, "edit.undo", json!({}));
     let mut d = (**s.drawing("test").unwrap()).clone();
     let record = d.views.iter_mut().find(|view| view.id == top).unwrap();
-    let rule = solidcraft_doc::drawing::view::AutoMarks { exclude: vec![serde_json::from_value(reference.clone()).unwrap()] };
+    let rule = solidcraft_doc::drawing::view::AutoMarks { exclude: vec![serde_json::from_value(reference.clone()).unwrap()], kinds: None };
     Arc::make_mut(record).centre_marks = Some(rule);
     s.doc_mut().put_drawing(Arc::new(d));
 
@@ -12242,4 +12242,300 @@ mod dropped_view_jobs {
         let (new, old) = (median(&mut times[0]), median(&mut times[1]));
         println!("| 41 bodies, front and top | {old} | {new} | {} | {} |", prepared[1], prepared[0]);
     }
+}
+
+/// A view's own kinds and limits pick its automatic marks (#32487): four Ø6 holes on a ring and a
+/// Ø16 hole in its middle draw five crosses and a bolt circle. Bolt circles off leaves the crosses;
+/// a smallest radius of 5 keeps the Ø16 only; a largest of 3 keeps the ring, a limit holding its own
+/// radius. Kinds left out of a call keep what the view had. Inherit drops them, back to the
+/// drawing's. Each call is one undo step, inspect says what the view draws now, and the provider's
+/// sheet stays the one-shot build's.
+#[test]
+fn automatic_marks_keep_to_their_kinds_and_radius_limits() {
+    let (mut s, sheet, front) = bolted_sized(&[[75.0, 50.0, 3.0], [50.0, 75.0, 3.0], [25.0, 50.0, 3.0], [50.0, 25.0, 3.0], [50.0, 50.0, 8.0]]);
+    let view = ids::encode(front);
+    let set = |s: &mut Session, kinds: Value| run(s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true, "kinds": kinds}));
+    let counts = |s: &mut Session| {
+        let scene = settled(s, sheet).scene;
+        assert_eq!(bytes(&scene), bytes(&built(s, sheet).scene));
+        let (crosses, circles) = crosses_and_circles(&scene, front);
+        (crosses.len(), circles.len())
+    };
+    assert_eq!(counts(&mut s), (5, 1), "every kind, as before");
+    let reply = set(&mut s, json!({"bolt_circles": false}));
+    assert_eq!(
+        (reply["changed"].clone(), reply["own_kinds"].clone(), reply["kinds"]["bolt_circles"].clone()),
+        (json!(true), json!(true), json!(false))
+    );
+    assert!(reply["bolt_circles"].as_array().is_none_or(Vec::is_empty), "no bolt circles listed while they aren't drawn: {reply}");
+    assert_eq!(counts(&mut s), (5, 0));
+    set(&mut s, json!({"min_radius_mm": 5}));
+    assert_eq!(counts(&mut s), (1, 0), "the Ø16 only; bolt circles stay off");
+    set(&mut s, json!({"min_radius_mm": 0, "max_radius_mm": 3, "bolt_circles": true}));
+    assert_eq!(counts(&mut s), (4, 1), "the ring, its radius at the limit");
+    assert_eq!(set(&mut s, json!({"max_radius_mm": 3}))["changed"], false, "nothing new: no undo step");
+    let reply = run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true, "inherit": true}));
+    assert_eq!((reply["changed"].clone(), reply.get("own_kinds").cloned()), (json!(true), None));
+    assert_eq!(counts(&mut s), (5, 1));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(counts(&mut s), (4, 1), "undo brings its own kinds back");
+    let saved: Value = serde_json::from_str(&s.drawing("test").unwrap().to_json().unwrap()).unwrap();
+    let marks = saved["views"].as_array().unwrap().iter().find(|v| v["id"] == json!(view)).unwrap()["centre_marks"].clone();
+    assert_eq!(marks["kinds"]["max_radius_mm"], json!(3.0), "{marks}");
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for bad in [
+        json!({"view": view, "enabled": true, "kinds": {"min_arc_deg": 400}}),
+        json!({"view": view, "enabled": true, "kinds": {"min_radius_mm": 5, "max_radius_mm": 4}}),
+        json!({"view": view, "enabled": true, "kinds": {"slots": true}}),
+        json!({"view": view, "enabled": true, "kinds": {}, "inherit": true}),
+        json!({"view": view, "enabled": false, "kinds": {"holes": false}}),
+    ] {
+        assert!(s.execute("drawing.auto_center_mark.set", &bad).is_err(), "{bad}");
+        assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "{bad}");
+    }
+}
+
+/// The drawing's kinds reach each view that sets none of its own, and only those (#32487); its
+/// change alone redraws the sheet. The command changes only what it names, in one undo step, and
+/// back at the default the drawing saves no rule. A limit out of range, or a key the rule doesn't
+/// have, is refused with the drawing unchanged.
+#[test]
+fn automatic_mark_defaults_change_only_what_they_name_in_one_undo_step() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    let defaults = "drawing.auto_center_mark.defaults";
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let counts = |s: &mut Session| {
+        let scene = settled(s, sheet).scene;
+        assert_eq!(bytes(&scene), bytes(&built(s, sheet).scene));
+        let (crosses, circles) = crosses_and_circles(&scene, front);
+        (crosses.len(), circles.len())
+    };
+    assert_eq!(counts(&mut s), (4, 1));
+    let reply = run(&mut s, defaults, json!({"kinds": {"bolt_circles": false}}));
+    assert_eq!((reply["changed"].clone(), reply["own"].clone(), reply["new_views"].clone()), (json!(["bolt_circles"]), json!(true), json!(false)));
+    assert_eq!(counts(&mut s), (4, 0), "the view follows the drawing's");
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true, "kinds": {"bolt_circles": true}}));
+    assert_eq!(counts(&mut s), (4, 1));
+    run(&mut s, defaults, json!({"kinds": {"holes": false}}));
+    assert_eq!(counts(&mut s), (4, 1), "a view with kinds of its own keeps them");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.drawing("test").unwrap().auto_centres().kinds.holes, "one undo step");
+    let unchanged = s.drawing("test").unwrap().to_json().unwrap();
+    for bad in [json!({"kinds": {"min_arc_deg": -1}}), json!({"kinds": {"max_radius_mm": 2e6}}), json!({"slots": true})] {
+        assert!(s.execute(defaults, &bad).is_err(), "{bad}");
+        assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), unchanged, "{bad}");
+    }
+    let reply = run(&mut s, defaults, json!({"kinds": {"bolt_circles": true}}));
+    assert_eq!((reply["changed"].clone(), reply["own"].clone()), (json!(["bolt_circles"]), json!(false)));
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true, "inherit": true}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "back at the default: saved as before");
+}
+
+/// A fillet's quarter arc seen face on gets a mark at its centre only when the view's least arc
+/// angle takes it (#32487): none at 360 (whole circles only, as before) or 91 degrees, one at 90, on
+/// the arc's centre, none with round edges off. An arc's rim can be excluded like a whole one's,
+/// and stays hidden while the limit changes.
+#[test]
+fn fillet_arcs_get_marks_from_the_arc_limit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 25, 20]], "radius": 5, "body": "Block"}));
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let view = ids::encode(front);
+    let set = |s: &mut Session, kinds: Value| run(s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true, "kinds": kinds}));
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true}));
+    let crosses = |s: &mut Session| {
+        let scene = settled(s, sheet).scene;
+        assert_eq!(bytes(&scene), bytes(&built(s, sheet).scene));
+        crosses_and_circles(&scene, front).0
+    };
+    assert!(crosses(&mut s).is_empty(), "whole circles only, as before");
+    set(&mut s, json!({"min_arc_deg": 91}));
+    assert!(crosses(&mut s).is_empty(), "a quarter arc is short of 91 degrees");
+    set(&mut s, json!({"min_arc_deg": 90}));
+    let found = crosses(&mut s);
+    let centre = paper_of(&s, sheet, front, Vec3::new(95.0, 0.0, 15.0));
+    assert!(found.len() == 1 && found[0].dist(centre) < 1e-6, "{found:?} {centre:?}");
+    set(&mut s, json!({"rounds": false}));
+    assert!(crosses(&mut s).is_empty(), "arcs are round edges");
+    set(&mut s, json!({"rounds": true}));
+    let on_arc = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "drawing.auto_center_mark.exclude", json!({"view": view, "edge": [95.0 + on_arc, 0.0, 15.0 + on_arc]}));
+    assert!(crosses(&mut s).is_empty(), "its rim excluded");
+    set(&mut s, json!({"min_arc_deg": 45}));
+    assert!(crosses(&mut s).is_empty(), "still hidden at another limit");
+}
+
+/// New views start with automatic marks only when the drawing's rule says so (#32487): without it
+/// every new view starts without them, as before; with it a base view starts with them on, a
+/// projected view as its parent has them, in the same undo step as the view. A view copied alone to
+/// another sheet keeps the kinds its parent gave it, as its own.
+#[test]
+fn new_and_dependent_views_take_the_automatic_rule() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 52, "base": [50, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"]}));
+    let drawing = run(&mut s, "drawing.create", json!({}));
+    let sheet = drawing["sheets"][0]["id"].clone();
+    let base = |s: &mut Session| run(s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1"}))["view"].clone();
+    let on = |s: &mut Session, view: &Value| run(s, "drawing.auto_center_mark.inspect", json!({"view": view}))["enabled"] == json!(true);
+    let plain = base(&mut s);
+    assert!(!on(&mut s, &plain), "no rule: a new view starts without them");
+    run(&mut s, "drawing.auto_center_mark.defaults", json!({"new_views": true}));
+    let front = base(&mut s);
+    assert!(on(&mut s, &front));
+    let right = run(&mut s, "drawing.view.projected", json!({"parent": front, "side": "right"}))["view"].clone();
+    assert!(on(&mut s, &right), "as its parent has them");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.drawing("test").unwrap().view(ids::decode(right.as_str().unwrap()).unwrap()).is_none(), "one undo step with the view");
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": front, "enabled": true, "kinds": {"axes": false}}));
+    let right = run(&mut s, "drawing.view.projected", json!({"parent": front, "side": "right"}))["view"].clone();
+    let inspected = run(&mut s, "drawing.auto_center_mark.inspect", json!({"view": right}));
+    assert_eq!((inspected["kinds"]["axes"].clone(), inspected.get("own_kinds").cloned()), (json!(false), None), "it follows its parent's, live");
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": plain, "enabled": false}));
+    let off = run(&mut s, "drawing.view.projected", json!({"parent": plain, "side": "right"}))["view"].clone();
+    assert!(!on(&mut s, &off), "a parent without them: its child starts without them");
+    let other = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": right, "sheet": other}))["view"].clone();
+    let copied = run(&mut s, "drawing.auto_center_mark.inspect", json!({"view": copy}));
+    assert_eq!((copied["kinds"]["axes"].clone(), copied["own_kinds"].clone()), (json!(false), json!(true)), "{copied}");
+}
+
+/// A click on an automatic mark's arm hides that mark (#32487): `drawing.auto_center_mark.hide`
+/// excludes its first rim, in one undo step, and the mark stays hidden while the view's kinds
+/// change. The bolt circle stays while any of its holes' marks isn't hidden. A point on no mark,
+/// a band out of range, or a view without automatic marks is refused with the drawing unchanged.
+#[test]
+fn reapplying_the_rule_keeps_marks_hidden_by_a_click_hidden() {
+    let (mut s, sheet, front) = bolted(&[[75.0, 50.0], [50.0, 75.0], [25.0, 50.0], [50.0, 25.0]]);
+    let view = ids::encode(front);
+    let counts = |s: &mut Session| {
+        let (crosses, circles) = crosses_and_circles(&settled(s, sheet).scene, front);
+        (crosses.len(), circles.len())
+    };
+    assert_eq!(counts(&mut s), (4, 1));
+    // The hole at (75, 50) is 1.5 mm across on paper at 1:2; its arm runs 2 mm past that.
+    let centre = paper_of(&s, sheet, front, Vec3::new(75.0, 0.0, 50.0));
+    let arm = centre + Vec2::new(2.5, 0.0);
+    let found = automatic_mark_at(&mut s, front, arm, 0.5).unwrap().unwrap();
+    assert_eq!(found.view, front);
+    assert!(!found.sources.is_empty() && !found.strokes.is_empty());
+    assert!(
+        found
+            .strokes
+            .iter()
+            .any(|item| matches!(item, Item::Stroke { path, .. } if path.iter().any(|seg| seg.point_at(seg.closest_param(arm)).dist(arm) < 1e-6)))
+    );
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for bad in [json!({"view": view, "at": [5.0, 5.0]}), json!({"view": view, "at": [arm.x, arm.y], "band_mm": 60})] {
+        assert!(s.execute("drawing.auto_center_mark.hide", &bad).is_err(), "{bad}");
+        assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "{bad}");
+    }
+    let reply = run(&mut s, "drawing.auto_center_mark.hide", json!({"view": view, "at": [arm.x, arm.y]}));
+    assert_eq!((reply["changed"].clone(), reply["exclusions"].as_array().map(Vec::len)), (json!(true), Some(1)), "{reply}");
+    assert_eq!(counts(&mut s), (3, 1), "that mark only; the bolt circle stays");
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true, "kinds": {"min_radius_mm": 1, "bolt_circles": true}}));
+    assert_eq!(counts(&mut s), (3, 1), "still hidden once the kinds change");
+    run(&mut s, "drawing.auto_center_mark.defaults", json!({"kinds": {"axes": false}}));
+    assert_eq!(counts(&mut s), (3, 1), "and once the drawing's do");
+    for _ in 0..3 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(counts(&mut s), (4, 1), "one undo step brings it back");
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": false}));
+    assert!(s.execute("drawing.auto_center_mark.hide", &json!({"view": view, "at": [arm.x, arm.y]})).is_err(), "marks off");
+}
+
+/// A hole edited past the view's largest radius loses its mark, and one edited back gets it again
+/// (#32487): the limit is read from the model each time the sheet is drawn.
+#[test]
+fn a_hole_edited_past_the_radius_limit_loses_its_mark() {
+    let (mut s, sheet, front) = bolted(&[[50.0, 50.0]]);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(front), "enabled": true, "kinds": {"max_radius_mm": 4}}));
+    let crosses = |s: &mut Session| crosses_and_circles(&settled(s, sheet).scene, front).0.len();
+    assert_eq!(crosses(&mut s), 1);
+    in_the_model(&mut s, "timeline.edit", json!({"feature": "Bolt0", "set": {"radius": 5}}));
+    assert_eq!(crosses(&mut s), 0, "Ø10 is past a largest radius of 4");
+    in_the_model(&mut s, "timeline.edit", json!({"feature": "Bolt0", "set": {"radius": 4}}));
+    assert_eq!(crosses(&mut s), 1, "at the limit again");
+}
+
+/// Holes laid out as a full rectangular grid get a chain-dashed centre line through each row and
+/// each column once the view's kinds take hole patterns. The kind is off by default, so the same
+/// view drew only its six crosses before. A 3 x 2 grid at x = 20, 50, 80 and z = 30, 70: two rows
+/// and three columns, each from its first hole to its last and on past each end by the hole's
+/// radius at 1:2 and the style's 2 mm extension (3 * 0.5 + 2 = 3.5), as the hole's own cross
+/// reaches. A line stays while any of its holes' marks isn't hidden, and the kind goes off again in
+/// one undo step.
+#[test]
+fn hole_grids_draw_centre_lines_through_their_rows_and_columns() {
+    let grid: Vec<[f64; 2]> = [30.0, 70.0].iter().flat_map(|z| [20.0, 50.0, 80.0].map(|x| [x, *z])).collect();
+    let (mut s, sheet, front) = bolted(&grid);
+    let view = ids::encode(front);
+    let before = settled(&mut s, sheet).scene;
+    assert!(automatic_lines(&before, front).is_empty(), "no grid lines by default");
+    assert_eq!(automatic_scene_groups(&before, front).len(), 6, "six crosses");
+
+    let reply = run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true, "kinds": {"patterns": true}}));
+    assert_eq!(reply["kinds"]["patterns"], true, "{reply}");
+    let listed = reply["grid_lines"].as_array().cloned().unwrap_or_default();
+    let mut marks: Vec<u64> = listed.iter().filter_map(|line| line["marks"].as_u64()).collect();
+    marks.sort_unstable();
+    assert_eq!(marks, vec![2, 2, 2, 3, 3], "inspect lists the lines: {reply}");
+    let scene = settled(&mut s, sheet).scene;
+    assert_eq!(bytes(&scene), bytes(&built(&s, sheet).scene));
+    assert_eq!(automatic_scene_groups(&scene, front).len(), 11, "six crosses and five lines");
+    let lines = automatic_lines(&scene, front);
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    let at = |x: f64, z: f64| paper_of(&s, sheet, front, Vec3::new(x, 0.0, z));
+    let runs = [
+        [(20.0, 30.0), (80.0, 30.0)],
+        [(20.0, 70.0), (80.0, 70.0)],
+        [(20.0, 30.0), (20.0, 70.0)],
+        [(50.0, 30.0), (50.0, 70.0)],
+        [(80.0, 30.0), (80.0, 70.0)],
+    ];
+    for [(xa, za), (xb, zb)] in runs {
+        let (a, b) = (at(xa, za), at(xb, zb));
+        let way = (b - a) * (1.0 / a.dist(b));
+        let (a, b) = (a - way * 3.5, b + way * 3.5);
+        let found = lines.iter().any(|[p, q]| (p.dist(a) < 1e-6 && q.dist(b) < 1e-6) || (p.dist(b) < 1e-6 && q.dist(a) < 1e-6));
+        assert!(found, "a line from ({xa}, {za}) to ({xb}, {zb}): {lines:?}");
+    }
+
+    // Every mark of the lower row hidden: its line goes, and each column keeps its upper hole.
+    for x in [20.0, 50.0, 80.0] {
+        run(&mut s, "drawing.auto_center_mark.exclude", json!({"view": view, "edge": [x + 3.0, 0.0, 30.0]}));
+    }
+    assert_eq!(automatic_lines(&settled(&mut s, sheet).scene, front).len(), 4);
+
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true, "kinds": {"patterns": false}}));
+    assert!(automatic_lines(&settled(&mut s, sheet).scene, front).is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(automatic_lines(&settled(&mut s, sheet).scene, front).len(), 4);
+}
+
+/// Hole grid lines follow the drawing's defaults, and only full grids get them: a square of four
+/// holes on one circle is left to its bolt circle (its four lines drawn once bolt circles are off),
+/// a row of three evenly spaced is one line, and an uneven row, a stagger and a grid with a place
+/// missing get none. Each hole keeps its cross whatever the lines do.
+#[test]
+fn hole_grid_lines_follow_the_drawing_and_leave_a_square_to_its_bolt_circle() {
+    let drawn = |centres: &[[f64; 2]], kinds: Value| -> (usize, usize, usize) {
+        let (mut s, sheet, front) = bolted(centres);
+        let reply = run(&mut s, "drawing.auto_center_mark.defaults", json!({"kinds": kinds}));
+        assert!(reply["changed"].as_array().is_some_and(|changed| changed.contains(&json!("patterns"))), "{reply}");
+        let scene = settled(&mut s, sheet).scene;
+        let lines = automatic_lines(&scene, front).len();
+        let (crosses, circles) = crosses_and_circles(&scene, front);
+        (crosses.len() - lines, lines, circles.len())
+    };
+    let on = || json!({"patterns": true});
+    let square = [[30.0, 30.0], [70.0, 30.0], [30.0, 70.0], [70.0, 70.0]];
+    assert_eq!(drawn(&square, on()), (4, 0, 1), "a square of four is its bolt circle");
+    assert_eq!(drawn(&square, json!({"patterns": true, "bolt_circles": false})), (4, 4, 0));
+    assert_eq!(drawn(&[[20.0, 50.0], [50.0, 50.0], [80.0, 50.0]], on()), (3, 1, 0), "a row");
+    assert_eq!(drawn(&[[20.0, 50.0], [50.0, 50.0], [90.0, 50.0]], on()), (3, 0, 0), "an uneven row");
+    assert_eq!(drawn(&[[20.0, 30.0], [50.0, 30.0], [80.0, 30.0], [35.0, 70.0], [65.0, 70.0]], on()), (5, 0, 0), "a stagger");
+    assert_eq!(drawn(&[[20.0, 30.0], [50.0, 30.0], [80.0, 30.0], [20.0, 70.0], [50.0, 70.0]], on()), (5, 0, 0), "a place missing");
 }

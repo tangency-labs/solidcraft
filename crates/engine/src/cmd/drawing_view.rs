@@ -1622,6 +1622,10 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                         overlays: Some(resolved.overlays.value.clone()).filter(|overlays| !overlays.is_empty()),
                         configuration: Some(resolved.configuration.value).filter(|row| *row != ViewConfiguration::Active),
                     };
+                    // Its automatic marks keep the kinds its parents gave them, as their own.
+                    if let Some(rule) = view.centre_marks.as_mut().filter(|rule| rule.kinds.is_none()) {
+                        rule.kinds = d.inherited_kinds(*old);
+                    }
                 }
                 ViewKind::Projected { parent, side } => view.kind = ViewKind::Projected { parent: copy_of(*parent).unwrap_or(*parent), side: *side },
                 ViewKind::Section { parent, line } => {
@@ -1865,6 +1869,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit_drawing(BASE, |d| {
         d.add_views([Arc::new(view)]);
+        super::drawing_auto_mark::start_new_views(d, &[id]);
         Ok(())
     })?;
     created(s, BASE, id, fitted)
@@ -1913,6 +1918,7 @@ fn projected(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit_drawing(PROJECTED, |d| {
         d.add_views([Arc::new(view)]);
+        super::drawing_auto_mark::start_new_views(d, &[id]);
         d.give_letter(id).map_err(|e| bad(PROJECTED, e.to_string()))
     })?;
     created(s, PROJECTED, id, false)
@@ -1983,6 +1989,7 @@ fn auxiliary(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit_drawing(AUXILIARY, |d| {
         d.add_views([Arc::new(view)]);
+        super::drawing_auto_mark::start_new_views(d, &[id]);
         d.give_letter(id).map_err(|e| bad(AUXILIARY, e.to_string()))
     })?;
     created(s, AUXILIARY, id, false)
@@ -2060,6 +2067,7 @@ fn along_reference(
     }
     s.edit_drawing(AUXILIARY, |d| {
         d.add_views([Arc::new(view)]);
+        super::drawing_auto_mark::start_new_views(d, &[id]);
         d.give_letter(id).map_err(|e| bad(AUXILIARY, e.to_string()))
     })?;
     created(s, AUXILIARY, id, false)
@@ -2354,6 +2362,9 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         outside: outside_results(outside),
         param_warnings: Vec::new(),
     };
+    // The main view first, so its children start as it does.
+    let mut chosen = chosen;
+    super::drawing_auto_mark::start_new_views(&mut chosen, made);
     Ok((chosen, reply))
 }
 
@@ -2867,6 +2878,7 @@ fn detail(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.edit_drawing(DETAIL, |d| {
         d.add_views([Arc::new(view)]);
+        super::drawing_auto_mark::start_new_views(d, &[id]);
         d.give_letter(id).map_err(|e| bad(DETAIL, e.to_string()))?;
         d.name_detail(id);
         Ok(())
@@ -2919,6 +2931,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit_drawing(SECTION, |d| {
         d.add_views([Arc::new(view)]);
+        super::drawing_auto_mark::start_new_views(d, &[id]);
         d.give_letter(id).map_err(|e| bad(SECTION, e.to_string()))
     })?;
     created(s, SECTION, id, false)
