@@ -449,6 +449,67 @@ fn cut_into_shelled_spline_extrusion_void() {
     assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
 }
 
+/// Refs #2178: removing the top after a negative-taper extrusion used to lose the face pick.
+/// The comment's reduced recipe keeps the reported 12 mm wall and off-centre top pick.
+#[test]
+fn shell_after_negative_taper_keeps_the_top_face_pick() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sketch1"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [90, 0], [90, 110], [0, 110]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 50, "taper": "-20 deg"}));
+    run(
+        &mut s,
+        "solid.shell",
+        json!({"faces": [[44.98294169942642, 56.071878467707336, 49.99999999999997]], "tangent_chain": true, "thickness": "12 mm"}),
+    );
+    sound(&s);
+
+    // At height z, the outside rectangle is (90 - 2kz) × (110 - 2kz), k = tan(20°).
+    // An inward normal offset t moves each sloping wall horizontally by t/cos(20°).
+    // The cavity begins at z = t and reaches the open top at z = 50. Integrate the
+    // two quadratic cross-sections, then subtract the cavity from the outside.
+    let angle = 20.0_f64.to_radians();
+    let k = cad_geom::det::tan(angle);
+    let inset = 12.0 / cad_geom::det::cos(angle);
+    let integral = |a: f64, b: f64, z: f64| a * b * z - k * (a + b) * z * z + 4.0 * k * k * (z * z * z) / 3.0;
+    let cavity = integral(90.0 - 2.0 * inset, 110.0 - 2.0 * inset, 50.0) - integral(90.0 - 2.0 * inset, 110.0 - 2.0 * inset, 12.0);
+    let want = integral(90.0, 110.0, 50.0) - cavity;
+    let got = volume(&s);
+    assert!((got - want).abs() < 1e-6 * want, "shell volume {got}, want {want}");
+}
+
+/// Refs #18574: the step between touching pads must survive a closed shell.
+#[test]
+fn closed_shell_keeps_touching_pads_of_different_heights_solid() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 4.8, "width": 4.8, "height": 4.8, "corner": [-2.4, -2.4, 25], "operation": "join", "targets": ["Part"]}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 4.8, "width": 4.8, "height": 5.8, "corner": [-2.4, 2.4, 25], "operation": "join", "targets": ["Part"]}),
+    );
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 3, "body": "Part"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    // A closed shell has the outer boundary and a separate inner cavity boundary.
+    assert_eq!(body.shell_count(), 2);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    // Both pads are narrower than twice the wall, so they remain solid. Only
+    // the block contributes a cavity: (60-6) × (40-6) × (25-6).
+    let want = 60.0 * 40.0 * 25.0 + 4.8 * 4.8 * (4.8 + 5.8) - 54.0 * 34.0 * 19.0;
+    let got = volume(&s);
+    assert!((got - want).abs() < 1e-6, "volume {got}, expected {want}");
+}
+
 /// Refs #5412: deleting a thin shell must allow a thicker shell on the same prism.
 #[test]
 fn triangle_shell_can_be_deleted_and_reapplied_thicker() {
