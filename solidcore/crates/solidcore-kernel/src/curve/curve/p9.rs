@@ -1709,6 +1709,66 @@ impl Curve {
 
     // ---- tight boxes ----------------------------------------------------------------
 
+    /// The knots of a B-spline curve strictly inside `interval` where its tangent breaks
+    /// (continuity C1 or less), in knot order; none for any other curve. Its ends are no
+    /// such knot: they are points the box takes anyway, and a knot outside `interval` is a
+    /// point the curve never reaches over it (WR-474, #1054).
+    ///
+    /// # Errors
+    ///
+    /// Those of the knot and continuity queries.
+    fn tangent_break_knots(&self, k: &Kernel, interval: &Extent1d) -> Result<Vec<f64>> {
+        if !self.is_kind_of(BSPLINE_CURVE_TYPE) {
+            return Ok(Vec::new());
+        }
+        let (knots, _) = self.knots(k, None)?;
+        let (_, continuities) = self.calculate_continuities(k, 2.0)?;
+        Ok(knots
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|&(i, &knot)| {
+                let low = continuities
+                    .get(i)
+                    .is_some_and(|&c| ord(c) <= ord(ContinuityType::C1));
+                low && knot > interval.min() && knot < interval.max()
+            })
+            .map(|(_, &knot)| knot)
+            .collect())
+    }
+
+    /// Every point of this curve over `interval` that can be its highest (greatest z): its
+    /// ends, the knots where its tangent breaks ([`Self::tangent_break_knots`]), the points
+    /// where its tangent is level (perpendicular to z) and where a coordinate stops changing
+    /// (`curve::curve::turning`). These are the points [`Self::calculate_tight_bounding_box`]
+    /// takes its top from, so the greatest z among them is the top of the curve's tight box;
+    /// a line's are its ends. For [`crate::query::extreme`], which turns a body so the
+    /// direction it asks along is z.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::calculate_tight_bounding_box`]'s queries.
+    pub(crate) fn top_candidates(&self, k: &Kernel, interval: &Extent1d) -> Result<Vec<Point3>> {
+        let mut found = Vec::new();
+        let mut pt = Vec3::UNDEF;
+        eval_keep(k, self, interval.min(), &mut pt)?;
+        found.push(pt);
+        eval_keep(k, self, interval.max(), &mut pt)?;
+        found.push(pt);
+        if matches!(self.kind(), CurveKind::Line(_)) {
+            return Ok(found);
+        }
+        for knot in self.tangent_break_knots(k, interval)? {
+            eval_keep(k, self, knot, &mut pt)?;
+            found.push(pt);
+        }
+        self.add_perpendicular_points(k, interval, Vec3::new(0.0, 0.0, 1.0), &mut pt, &mut |p| {
+            found.push(p);
+        })?;
+        self.add_turning_points(k, interval, &mut pt, &mut |p| found.push(p))?;
+        Ok(found)
+    }
+
     /// The points of this curve over `interval` where its tangent is perpendicular
     /// to `dir` (`GlobalPropertyAnalysis(SM_CP_PERPENDICULAR_TO_VECTOR)` with
     /// tolerance `SM_EFF_ZERO_SQRT`), added to `add` (each evaluation's status
@@ -1784,23 +1844,9 @@ impl Curve {
         tight_box.add_point(pt);
 
         // Now add all tangent discontinuous points
-        if self.is_kind_of(BSPLINE_CURVE_TYPE) {
-            let (knots, _) = self.knots(k, None)?;
-            let (_, continuities) = self.calculate_continuities(k, 2.0)?;
-
-            for (i, &knot) in knots.iter().enumerate().skip(1) {
-                let low = continuities
-                    .get(i)
-                    .is_some_and(|&c| ord(c) <= ord(ContinuityType::C1));
-                // WR-474 (#1054): only the tangent discontinuous knots strictly inside the
-                // interval; its ends are in the box already, and a knot outside it is a
-                // point the curve never reaches over `interval`.
-                let add = low && knot > interval.min() && knot < interval.max();
-                if add {
-                    eval_keep(k, self, knot, &mut pt)?;
-                    tight_box.add_point(pt);
-                }
-            }
+        for knot in self.tangent_break_knots(k, interval)? {
+            eval_keep(k, self, knot, &mut pt)?;
+            tight_box.add_point(pt);
         }
 
         // Not upstream (#25037): if a certified loose box of the curve over `interval`
