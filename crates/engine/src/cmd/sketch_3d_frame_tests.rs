@@ -2999,14 +2999,44 @@ fn tangent_3d_to_2d_curves_model_edges_and_planar_faces() {
     run(&mut s, "sketch.constraint.tangent", json!({"a": w_arc, "b": l2}));
     let arc_start = fit(&s, &w_arc, 0);
     assert!((arc_start.y - 25.0).abs() < 1e-6 && arc_start.z.abs() < 1e-6, "arc on 2D line: {arc_start:?}");
+    let arc_tan = arc_end_tangent(&s, &w_arc, false);
+    assert!(arc_tan.cross(Vec3::X).len() < 1e-6, "arc tangent parallel to l2: {arc_tan:?}");
 
-    // 3. 3D line tangent to circular model edge (auto-included at Z=10) + rollback on straight face edge refusal.
+    // 2b. 3D arc tangent to 2D circle.
+    let w_arc_c2 = run(&mut s, "sketch.arc3d", json!({"start": [39, 0.5, 2], "through": [43, 0.5, 7], "end": [48, 0.5, 2]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": w_arc_c2, "b": c2}));
+    let arc_c2_start = fit(&s, &w_arc_c2, 0);
+    let c2_center = Vec3::new(30.0, 0.0, 0.0);
+    assert!(arc_c2_start.z.abs() < 1e-6 && ((arc_c2_start - c2_center).len() - 8.0).abs() < 1e-5, "arc on 2D circle: {arc_c2_start:?}");
+    let arc_c2_tan = arc_end_tangent(&s, &w_arc_c2, false);
+    let c2_tan = Vec3::Z.cross(arc_c2_start - c2_center).normalized().unwrap();
+    assert!(arc_c2_tan.cross(c2_tan).len() < 1e-6, "arc tangent parallel to c2: {arc_c2_tan:?} {c2_tan:?}");
+
+    // 3. 3D line and 3D arc tangent to circular model edge (auto-included at Z=10).
     let w_cyl = run(&mut s, "sketch.line3d", json!({"points": [[10, -5, 10], [10, 12, 14]]}))["curves"][0].as_str().unwrap().to_string();
     run(&mut s, "sketch.constraint.tangent", json!({"a": w_cyl, "b": {"body": "Body1", "edge": [10, 0, 10]}}));
     let (cs, ce) = (fit(&s, &w_cyl, 0), fit(&s, &w_cyl, 1));
     assert!((cs.z - 10.0).abs() < 1e-6 && (ce.z - 10.0).abs() < 1e-6, "tangent line on top rim Z=10: {cs:?} {ce:?}");
     let cdir = (ce - cs).normalized().unwrap();
     assert!(((cs - Vec3::new(0.0, 0.0, 10.0)).cross(cdir).len() - 10.0).abs() < 1e-5, "{cs:?} {ce:?}");
+
+    let w_arc_cyl = run(&mut s, "sketch.arc3d", json!({"start": [11, 0.5, 12], "through": [15, 0.5, 17], "end": [20, 0.5, 12]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": w_arc_cyl, "b": {"body": "Body1", "edge": [10, 0, 10]}}));
+    let arc_cyl_start = fit(&s, &w_arc_cyl, 0);
+    let cyl_center = Vec3::new(0.0, 0.0, 10.0);
+    assert!(
+        (arc_cyl_start.z - 10.0).abs() < 1e-6 && ((arc_cyl_start - cyl_center).len() - 10.0).abs() < 1e-5,
+        "arc on model rim Z=10: {arc_cyl_start:?}"
+    );
+    let arc_cyl_tan = arc_end_tangent(&s, &w_arc_cyl, false);
+    let cyl_tan = Vec3::Z.cross(arc_cyl_start - cyl_center).normalized().unwrap();
+    assert!(arc_cyl_tan.cross(cyl_tan).len() < 1e-6, "arc tangent parallel to rim: {arc_cyl_tan:?} {cyl_tan:?}");
 
     // 4. 3D control-point spline tangent to 2D line, and 3D arc tangent to top planar face.
     let sp = run(&mut s, "sketch.spline3d.control_point", json!({"points": [[2, 23, 2], [8, 28, 4], [14, 34, 8], [20, 40, 12]]}))["curves"][0]
@@ -3016,6 +3046,8 @@ fn tangent_3d_to_2d_curves_model_edges_and_planar_faces() {
     run(&mut s, "sketch.constraint.tangent", json!({"a": format!("{sp}.start"), "b": l2}));
     let (sp0, sp1) = (fit(&s, &sp, 0), fit(&s, &sp, 1));
     assert!((sp0.y - 25.0).abs() < 1e-6 && sp0.z.abs() < 1e-6 && (sp1.y - 25.0).abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
+    let sp_tan = (sp1 - sp0).normalized().unwrap();
+    assert!(sp_tan.cross(Vec3::X).len() < 1e-6, "spline start leg parallel to l2: {sp_tan:?}");
 
     let face_arc = run(&mut s, "sketch.arc3d", json!({"start": [-5, -5, 12], "through": [0, -5, 17], "end": [5, -5, 12]}))["curves"][0]
         .as_str()
@@ -3023,6 +3055,7 @@ fn tangent_3d_to_2d_curves_model_edges_and_planar_faces() {
         .to_string();
     run(&mut s, "sketch.constraint.tangent", json!({"a": face_arc, "b": {"body": "Body1", "face": [0, 0, 10]}}));
     assert!((fit(&s, &face_arc, 0).z - 10.0).abs() < 1e-6);
+    assert!(arc_end_tangent(&s, &face_arc, false).z.abs() < 1e-6, "face arc tangent in face plane");
 
     // Changing cylinder diameter updates the tangent line on reopen.
     run(&mut s, "sketch.finish", json!({}));
@@ -3108,4 +3141,12 @@ fn tangent_in_reopened_mixed_space_component_sketch_picks_local_closer_end() {
     );
     let (sp0, sp1) = (fit(&reopened, &sp, 0), fit(&reopened, &sp, 1));
     assert!(sp0.y.abs() < 1e-6 && sp0.z.abs() < 1e-6 && sp1.y.abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
+}
+
+fn arc_end_tangent(s: &Session, id: &str, at_end: bool) -> Vec3 {
+    let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+    let w = sk.wires.iter().find(|w| w.id == id).unwrap();
+    let arc = w.arc.as_ref().unwrap();
+    let pt = if at_end { arc.end } else { arc.start };
+    arc.normal.cross(pt - arc.center).normalized().unwrap()
 }

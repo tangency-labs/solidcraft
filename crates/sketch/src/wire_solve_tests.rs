@@ -1529,6 +1529,8 @@ fn perpendicular_to_plane_lifts_even_from_in_plane_start_and_tangent_plane_works
     assert!(rep.ok, "{rep:?}");
     let s = at(&sk, &format!("{arc}.start"));
     assert!(s.z.abs() < 1e-6, "arc end on XY: {s:?}");
+    let arc_tan = arc_end_tangent(&sk, &arc, false);
+    assert!(arc_tan.z.abs() < 1e-6, "arc tangent in XY: {arc_tan:?}");
 
     // Drawn 3D control-point spline tangent to XY at its start.
     let sp = sk.add_drawn_control_in(&[v(0.0, 0.0, 2.0), v(4.0, 0.0, 6.0), v(8.0, 2.0, 9.0), v(12.0, 4.0, 12.0)], 3, WireSpace::Component).unwrap();
@@ -1536,7 +1538,10 @@ fn perpendicular_to_plane_lifts_even_from_in_plane_start_and_tangent_plane_works
     sk.add_wire_constraint(k).unwrap();
     let rep = sk.solve_wires(None);
     assert!(rep.ok, "{rep:?}");
-    assert!(at(&sk, &format!("{sp}.0")).z.abs() < 1e-6 && at(&sk, &format!("{sp}.1")).z.abs() < 1e-6);
+    let (sp0, sp1) = (at(&sk, &format!("{sp}.0")), at(&sk, &format!("{sp}.1")));
+    assert!(sp0.z.abs() < 1e-6 && sp1.z.abs() < 1e-6);
+    let sp_tan = (sp1 - sp0).normalized().unwrap();
+    assert!(sp_tan.z.abs() < 1e-6, "spline start leg in XY: {sp_tan:?}");
 
     // JSON round-trip and validation without frame resolved.
     let json = serde_json::to_string(&sk.wire_constraints).unwrap();
@@ -1582,10 +1587,22 @@ fn tangent_curve_solves_3d_lines_arcs_and_control_splines_to_2d_curves() {
     // 3D arc start lies on 2D circle and shares tangent there.
     let a_s = at(&sk, &format!("{a3}.start"));
     assert!(a_s.z.abs() < 1e-6 && ((a_s.x * a_s.x + a_s.y * a_s.y).sqrt() - 10.0).abs() < 1e-5, "a3 on circle: {a_s:?}");
+    let a_tan = arc_end_tangent(&sk, &a3, false);
+    let c_tan = Vec3::Z.cross(a_s).normalized().unwrap();
+    assert!(a_tan.cross(c_tan).len() < 1e-6, "a3 tangent parallel to circle: a_tan={a_tan:?} c_tan={c_tan:?}");
 
-    // Control spline's first two control points lie on l2 (y = 0, z = 0).
+    // Control spline's first two control points lie on l2 (y = 0, z = 0) and first leg is parallel to l2.
     let (sp0, sp1) = (at(&sk, &format!("{sp}.0")), at(&sk, &format!("{sp}.1")));
     assert!(sp0.y.abs() < 1e-6 && sp0.z.abs() < 1e-6 && sp1.y.abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
+    let sp_tan = (sp1 - sp0).normalized().unwrap();
+    assert!(sp_tan.cross(Vec3::X).len() < 1e-6, "sp tangent parallel to l2: {sp_tan:?}");
+}
+
+fn arc_end_tangent(sk: &Sketch, id: &str, at_end: bool) -> Vec3 {
+    let w = sk.wires.iter().find(|w| w.id == id).unwrap();
+    let arc = w.arc.as_ref().unwrap();
+    let pt = if at_end { arc.end } else { arc.start };
+    arc.normal.cross(pt - arc.center).normalized().unwrap()
 }
 
 #[test]
