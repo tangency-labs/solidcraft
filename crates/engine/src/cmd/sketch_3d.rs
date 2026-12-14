@@ -1764,11 +1764,9 @@ fn insert_entities_3d(
                 }
                 Geom3::Arc([from, through, to]) => {
                     let (from, through, to) = (place(*from), place(*through), place(*to));
-                    match sk.add_drawn_arc_in(&[from, through, to], WireSpace::Component) {
-                        Ok(id) => ids.push(id),
-                        // Three points on one line (an arc of huge radius): its chord is the same curve.
-                        Err(_) => ids.push(sk.add_drawn_wire_in(&[from, to], WireSpace::Component)?),
-                    }
+                    // The reader hands over only three points that make an arc, so a failure here
+                    // (such as the sketch's size budget) is the import's, not a reason for a chord.
+                    ids.push(sk.add_drawn_arc_in(&[from, through, to], WireSpace::Component)?);
                 }
             }
         }

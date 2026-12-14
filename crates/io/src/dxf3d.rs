@@ -94,11 +94,15 @@ pub fn read_dxf_3d_counting(text: &str) -> Result<(Vec<Entity3>, Vec<(String, us
                 if finite(c) && r.is_finite() && r > 1e-12 {
                     if name == "ARC" {
                         let arc = cad_geom::placement3::arc_three_points(c, r, num(body, 50), num(body, 51), extrusion);
-                        push(&mut out, on(Geom3::Arc(arc)))?;
+                        if let Some(g) = arc_entity(arc) {
+                            push(&mut out, on(g))?;
+                        }
                     } else {
                         // A full circle is two half arcs: one arc cannot start and end at a point.
                         for (from, to) in [(0.0, 180.0), (180.0, 360.0)] {
-                            push(&mut out, on(Geom3::Arc(cad_geom::placement3::arc_three_points(c, r, from, to, extrusion))))?;
+                            if let Some(g) = arc_entity(cad_geom::placement3::arc_three_points(c, r, from, to, extrusion)) {
+                                push(&mut out, on(g))?;
+                            }
                         }
                     }
                 }
@@ -153,7 +157,8 @@ pub fn read_dxf_3d_counting(text: &str) -> Result<(Vec<Entity3>, Vec<(String, us
                         if vflags & (16 | 128) == 0 {
                             let p = Vec3::new(num(v, 10), num(v, 20), num(v, 30));
                             if finite(p) {
-                                verts.push((p, num(v, 42)));
+                                // A 3D polyline (8) has no bulge: group 42 does not apply to it.
+                                verts.push((p, if flags & 8 == 0 { num(v, 42) } else { 0.0 }));
                             }
                         }
                     }
@@ -205,7 +210,8 @@ fn polyline_pieces(
     }
     let mut run: Vec<Vec3> = Vec::new();
     let flush = |out: &mut Vec<Entity3>, run: &mut Vec<Vec3>| -> Result<()> {
-        let pts = std::mem::take(run);
+        let mut pts = std::mem::take(run);
+        pts.dedup_by(|a, b| cad_geom::loop_flatten::within(*a, *b, 1e-12));
         if pts.len() >= 2 { push(out, Geom3::Polyline(pts)) } else { Ok(()) }
     };
     let segments = if closed { verts.len() } else { verts.len().saturating_sub(1) };
@@ -217,8 +223,9 @@ fn polyline_pieces(
                 flush(out, &mut run)?;
                 if let Some(m) = cad_geom::placement3::bulge_midpoint(*from, *to, *b0, extrusion)
                     && !cad_geom::loop_flatten::within(a, b, 1e-12)
+                    && let Some(g) = arc_entity([a, m, b])
                 {
-                    push(out, Geom3::Arc([a, m, b]))?;
+                    push(out, g)?;
                 }
             }
             _ => {
@@ -230,6 +237,19 @@ fn polyline_pieces(
         }
     }
     flush(out, &mut run)
+}
+
+/// An arc through three points; its chord when they are collinear (an arc of huge radius, which the
+/// 3D sketch cannot hold as an arc); nothing when its ends coincide.
+fn arc_entity(arc: [Vec3; 3]) -> Option<Geom3> {
+    let [from, through, to] = arc;
+    if cad_geom::placement3::is_arc(from, through, to) {
+        Some(Geom3::Arc(arc))
+    } else if !cad_geom::loop_flatten::within(from, to, 1e-12) {
+        Some(Geom3::Polyline(vec![from, to]))
+    } else {
+        None
+    }
 }
 
 fn finish_polyline(out: &mut Vec<Entity3>, mut pts: Vec<Vec3>, closed: bool, push: &dyn Fn(&mut Vec<Entity3>, Geom3) -> Result<()>) -> Result<()> {
@@ -274,11 +294,16 @@ fn points_mut(geom: &mut [Entity3]) -> impl Iterator<Item = &mut Vec3> {
 
 /// The XY box of every point, as `(min, max)`; `None` when there are none.
 pub fn xy_bounds_3d(geom: &[Entity3]) -> Option<([f64; 2], [f64; 2])> {
-    cad_geom::placement3::xy_bounds(geom.iter().flat_map(|e| match &e.geom {
-        Geom3::Point(p) => std::slice::from_ref(p).iter(),
-        Geom3::Polyline(v) => v.iter(),
-        Geom3::Arc(a) => a.iter(),
-    }))
+    // An arc counts by its extent, not by the three points that define it.
+    let mut pts: Vec<Vec3> = Vec::new();
+    for e in geom {
+        match &e.geom {
+            Geom3::Point(p) => pts.push(*p),
+            Geom3::Polyline(v) => pts.extend(v.iter().copied()),
+            Geom3::Arc([a, m, b]) => pts.extend(cad_geom::placement3::arc_extremes(*a, *m, *b)),
+        }
+    }
+    cad_geom::placement3::xy_bounds(&pts)
 }
 
 /// Place the drawing: move `pivot` to the origin, turn by `angle` (radians, about Z), scale by `k`,
@@ -323,10 +348,14 @@ pub fn spans_z(geom: &[Entity3], tol: f64) -> bool {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
     for g in geom {
+        let arc_pts;
         let pts: &[Vec3] = match &g.geom {
             Geom3::Point(p) => std::slice::from_ref(p),
             Geom3::Polyline(v) => v,
-            Geom3::Arc(a) => a,
+            Geom3::Arc([a, m, b]) => {
+                arc_pts = cad_geom::placement3::arc_extremes(*a, *m, *b);
+                &arc_pts
+            }
         };
         for p in pts {
             lo = lo.min(p.z);
@@ -387,6 +416,37 @@ mod tests {
         let (read, skipped) = read_dxf_3d_counting(&dxf(e)).unwrap();
         assert_eq!(read.len(), 1);
         assert_eq!(skipped, vec![("INSERT".to_string(), 1), ("SPLINE".to_string(), 1), ("TEXT".to_string(), 2)]);
+    }
+
+    #[test]
+    fn a_3d_polyline_ignores_a_bulge_and_a_repeated_corner_does_not_break_a_run() {
+        // POLYLINE flag 8 (3D): group 42 does not apply, so the segment stays straight.
+        let e = "0\nPOLYLINE\n70\n8\n0\nVERTEX\n10\n0\n20\n0\n30\n0\n42\n1\n0\nVERTEX\n10\n2\n20\n0\n30\n0\n0\nSEQEND\n";
+        let read = read_dxf_3d(&dxf(e)).unwrap();
+        assert_eq!(read.len(), 1);
+        assert!(matches!(read[0].geom, Geom3::Polyline(_)), "{:?}", read[0].geom);
+        // A 2D polyline with a bulge and a repeated corner after it: the straight run has no repeat.
+        let e = "0\nLWPOLYLINE\n90\n4\n70\n0\n10\n0\n20\n0\n42\n1\n10\n2\n20\n0\n10\n2\n20\n0\n10\n3\n20\n0\n";
+        let read = read_dxf_3d(&dxf(e)).unwrap();
+        assert!(read.iter().any(|g| matches!(g.geom, Geom3::Arc(_))));
+        for g in &read {
+            if let Geom3::Polyline(v) = &g.geom {
+                assert!(v.windows(2).all(|w| w[0] != w[1]), "{v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bulge_too_small_to_curve_comes_in_as_a_line_and_arcs_are_sized_by_their_extent() {
+        let e = "0\nLWPOLYLINE\n90\n2\n70\n0\n10\n0\n20\n0\n42\n1e-15\n10\n2\n20\n0\n";
+        let read = read_dxf_3d(&dxf(e)).unwrap();
+        assert!(read.iter().all(|g| !matches!(g.geom, Geom3::Arc(_))), "{read:?}");
+        assert_eq!(read.len(), 1);
+        // A 270 degree arc of radius 10 is 20 wide and 20 tall, not the width of its three points.
+        let arc = "0\nARC\n10\n0\n20\n0\n40\n10\n50\n0\n51\n270\n";
+        let read = read_dxf_3d(&dxf(arc)).unwrap();
+        let (lo, hi) = xy_bounds_3d(&read).unwrap();
+        assert!((hi[0] - lo[0] - 20.0).abs() < 1e-9 && (hi[1] - lo[1] - 20.0).abs() < 1e-9, "{lo:?} {hi:?}");
     }
 
     #[test]

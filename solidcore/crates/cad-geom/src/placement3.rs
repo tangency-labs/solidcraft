@@ -96,6 +96,90 @@ pub fn bulge_midpoint(from: Vec3, to: Vec3, bulge: f64, extrusion: Vec3) -> Opti
     Some(ocs_to_world(mid, extrusion))
 }
 
+fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// The circle through three points: its centre, its unit normal (the arc runs counter-clockwise
+/// about it from the first point through the second to the third) and its radius. `None` when the
+/// points coincide or are collinear, by the rule the 3D sketch applies to the points of an arc.
+fn circle_of(start: Vec3, through: Vec3, end: Vec3) -> Option<(Vec3, Vec3, f64)> {
+    let (b, c) = (sub(through, start), sub(end, start));
+    let (bb, cc) = (dot(b, b), dot(c, c));
+    if bb < 1e-18 || cc < 1e-18 {
+        return None;
+    }
+    let n = cross(b, c);
+    let nn = dot(n, n);
+    if nn < 1e-18 * bb * cc || !nn.is_finite() {
+        return None;
+    }
+    let (nb, cn) = (cross(n, b), cross(c, n));
+    let k = 0.5 / nn;
+    let center = Vec3::new(
+        start.x + (nb.x * cc + cn.x * bb) * k,
+        start.y + (nb.y * cc + cn.y * bb) * k,
+        start.z + (nb.z * cc + cn.z * bb) * k,
+    );
+    let len = nn.sqrt();
+    let normal = Vec3::new(n.x / len, n.y / len, n.z / len);
+    let r = dot(sub(start, center), sub(start, center)).sqrt();
+    (center.x.is_finite() && center.y.is_finite() && center.z.is_finite() && r.is_finite())
+        .then_some((center, normal, r))
+}
+
+/// Whether three points define an arc: they differ and are not collinear.
+#[must_use]
+pub fn is_arc(start: Vec3, through: Vec3, end: Vec3) -> bool {
+    circle_of(start, through, end).is_some()
+}
+
+/// Points that bound the arc through three points: its two ends and the point of the arc where each
+/// of X, Y and Z is largest or smallest, when that point lies on the arc. The three given points
+/// alone do not enclose it: a 270 degree arc reaches farther than they do.
+#[must_use]
+pub fn arc_extremes(start: Vec3, through: Vec3, end: Vec3) -> Vec<Vec3> {
+    let mut out = vec![start, end];
+    let Some((c, n, _)) = circle_of(start, through, end) else {
+        out.push(through);
+        return out;
+    };
+    let u = sub(start, c);
+    let v = cross(n, u);
+    let w = sub(end, c);
+    let tau = std::f64::consts::TAU;
+    let sweep = {
+        let a = dot(cross(u, w), n).det_atan2(dot(u, w));
+        if a <= 0.0 { a + tau } else { a }
+    };
+    // A coordinate along the arc is `c + u cos t + v sin t`, so it turns where tan t = v / u.
+    for (ux, vx) in [(u.x, v.x), (u.y, v.y), (u.z, v.z)] {
+        let t0 = vx.det_atan2(ux);
+        for half in [0.0, std::f64::consts::PI] {
+            let mut t = t0 + half;
+            while t < 0.0 {
+                t += tau;
+            }
+            while t >= tau {
+                t -= tau;
+            }
+            if t < sweep {
+                let (sin, cos) = t.det_sin_cos();
+                out.push(Vec3::new(
+                    c.x + u.x * cos + v.x * sin,
+                    c.y + u.y * cos + v.y * sin,
+                    c.z + u.z * cos + v.z * sin,
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// Scale every point about the origin by `k`.
 pub fn scale_points<'a>(points: impl IntoIterator<Item = &'a mut Vec3>, k: f64) {
     for p in points {
@@ -138,6 +222,32 @@ pub fn place_points<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_arc_is_bounded_by_its_extent_not_by_its_three_points() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let [a, m, b] = arc_three_points(Vec3::new(0.0, 0.0, 5.0), 10.0, 0.0, 270.0, up);
+        assert!(is_arc(a, m, b));
+        let (lo, hi) = xy_bounds(&arc_extremes(a, m, b)).unwrap_or_default();
+        for (got, want) in [(lo[0], -10.0), (lo[1], -10.0), (hi[0], 10.0), (hi[1], 10.0)] {
+            assert!((got - want).abs() < 1e-9, "{lo:?} {hi:?}");
+        }
+        // The three points alone give a narrower box.
+        let (plo, phi) = xy_bounds(&[a, m, b]).unwrap_or_default();
+        assert!(phi[0] - plo[0] < 19.0);
+        // A quarter arc has no extreme inside it beyond its ends.
+        let [a, m, b] = arc_three_points(Vec3::new(0.0, 0.0, 0.0), 10.0, 10.0, 80.0, up);
+        let (lo, hi) = xy_bounds(&arc_extremes(a, m, b)).unwrap_or_default();
+        assert!(hi[1] < 10.0 && lo[0] > 0.0, "{lo:?} {hi:?}");
+    }
+
+    #[test]
+    fn three_collinear_or_equal_points_are_not_an_arc() {
+        let (a, b) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0));
+        assert!(!is_arc(a, Vec3::new(1.0, 0.0, 0.0), b));
+        assert!(!is_arc(a, a, b));
+        assert!(is_arc(a, Vec3::new(1.0, 1.0, 0.0), b));
+    }
 
     #[test]
     fn the_default_extrusion_leaves_a_point_and_a_flipped_one_mirrors_it() {
