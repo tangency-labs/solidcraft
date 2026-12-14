@@ -49,6 +49,41 @@ patterns, faces) catches that kind; such cases go to solidcore's corpus.
 
 # Design loading
 
+## STEP import: the trim-curve check of a body's repair reads each spline once (2026-12-14)
+
+A body's tolerance repair checks each trim curve it cleans against the original
+(`clean_degenerate_trims`). The check is a certified distance bound between the two curves
+(`heal::stitch::bounds::centred`), once per knot span of the trim. It splits the pair into up to
+4,096 cells. Each cell enclosed both curves four times and their rates twice, and each of those
+validated the whole spline: every knot and every control point. The rates copied the spline too.
+A cell only needs the control points of the spans it meets. So the work grew with the cells times
+the spans times the control points. On the public Sherpa Mini extruder STEP, one solid (the rear
+housing, `housing_rear_nema14`) spent 39 minutes there on one thread.
+
+Now a spline is validated and its data built once per bound. Each cell checks only that its range
+lies in the spline's interval: once the spline's storage is accepted, that is all the validation
+still decides. The spans a range meets and a knot's multiplicity are found by bisection in the
+nondecreasing knot vector, not by reading every knot. For a pair of 400-point splines the bound
+read a whole spline 32,514 times before and reads it at most 6 times now
+(`the_centred_bound_reads_each_whole_spline_a_fixed_number_of_times`).
+`a_spline_checked_once_encloses_each_cell_as_checking_it_per_cell_does` compares every box, rate
+and refusal of both paths, bit for bit, over more than 3,000 ranges.
+
+Cold imports with `solidcraft-cli bench-open` and `SOLIDCRAFT_NO_MODEL_CACHE=1`, main and the
+change alternating, on Linux, Intel Core i7-12800H, 20 threads, `profiling` build. The V0 files are
+one user's FreeCAD designs of a Voron V0 printer:
+
+| File | Bodies | Runs | Before | After | Repair of the slowest solid |
+|---|---:|---:|---:|---:|---:|
+| Sherpa Mini extruder STEP ([Annex Engineering](https://github.com/Annex-Engineering/Sherpa_Mini-Extruder/blob/e95e98dcb83f523c33f022acfd5be4893082ae3c/CAD/sherpa_mini_release_2_rev1.STEP)) | 51 | 1 | 38:58 | 3:21 | 2,327 s → 190 s |
+| V0 core assembly (FreeCAD, 61 MB) | 1,116 | 1 | 42:44 | 6:33 | the same housing part |
+| V0 Tri/Hex assembly (FreeCAD, 22 MB) | 2,986 | 2 | 2:57.1–2:57.3 | 2:40.5–2:41.3 | |
+| CATALYST board (FreeCAD, 26 MB) | 1,918 | 2 | 1:10.2–1:10.6 | 1:08.4–1:08.6 | |
+| V0-2 printer (FreeCAD, 5 MB) | 201 | 3 | 24.1 s (23.6–24.5) | 23.3 s (21.6–23.4) | |
+
+Every file imports the same bodies and triangles, and the measurements of the saved designs
+(each body's volume, area, bounds and mass) are identical, each read by the build that saved it.
+
 ## STEP import: a solid with voids decides its shells' sides on the volume estimate first (2026-12-12)
 
 A solid with voids certified every shell's volume sign with the kernel's enclosure
