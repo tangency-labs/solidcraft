@@ -83,6 +83,10 @@ fn export_one(s: &mut Session, design: &str, path: &str, format: &str, writer: O
     if target.is_dir() {
         return Err("a folder has that name".into());
     }
+    if solidcraft_io::safe_write::name_too_long(target) {
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        return Err(format!("the file name {name} is longer than a file system allows"));
+    }
     let staging = Staging::new(target).map_err(|e| e.to_string())?;
     let staged = staging.dir.join(target.file_name().unwrap_or_default());
     let staged = staged.to_string_lossy().into_owned();
@@ -105,9 +109,9 @@ struct Staging {
 
 impl Staging {
     fn new(target: &std::path::Path) -> std::io::Result<Self> {
-        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into());
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        let dir = target.with_file_name(format!(".{name}.{}.{nanos}.export", std::process::id()));
+        // The design's name may fill a file name: the folder's then repeats only its start.
+        let dir = solidcraft_io::safe_write::name_beside(target, ".", &format!(".{}.{nanos}.export", std::process::id()));
         // A new folder only, never one already there.
         std::fs::create_dir(&dir)?;
         Ok(Self { dir })

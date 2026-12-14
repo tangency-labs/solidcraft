@@ -35,9 +35,14 @@ pub(crate) fn short_name(name: &str, bytes: usize) -> String {
     format!("{}~{hash:08x}", name.get(..cut).unwrap_or_default())
 }
 
+/// Whether the name of the file at `path` is longer than a file system takes.
+pub fn name_too_long(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name_len(name) > NAME_LIMIT)
+}
+
 /// `<prefix><name><suffix>` beside `path`, with the name cut ([`short_name`]) where the whole of
 /// it would be longer than a file system takes.
-pub(crate) fn name_beside(path: &Path, prefix: &str, suffix: &str) -> PathBuf {
+pub fn name_beside(path: &Path, prefix: &str, suffix: &str) -> PathBuf {
     let name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("file"));
     let around = prefix.len() + suffix.len();
     let mut full = std::ffi::OsString::from(prefix);

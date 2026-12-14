@@ -71,6 +71,27 @@ fn a_save_also_writes_each_format_asked_for_beside_the_design() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A design whose name nearly fills a file name still gets its exports: the folder each is
+/// written in shortens the name. An export whose own name would be too long says so.
+#[test]
+fn a_design_with_a_very_long_name_is_exported_beside_it() {
+    let dir = folder("long-name");
+    let mut s = plate();
+    let design = dir.join(format!("{}.sc", "x".repeat(231)));
+    let reply = save(&mut s, "file.save_as", json!({"path": design.to_string_lossy(), "also_export": ["step"]}));
+    let step = design.with_extension("step");
+    assert_eq!(reply["also_exported"], json!([{"format": "step", "path": step.to_string_lossy()}]), "{reply}");
+    assert!(step.is_file(), "{reply}");
+    // `<name>.sc` fits, `<name>.step` does not.
+    let design = dir.join(format!("{}.sc", "y".repeat(252)));
+    let reply = save(&mut s, "file.save_as", json!({"path": design.to_string_lossy(), "also_export": ["step"]}));
+    let error = reply["also_exported"][0]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("y.step is longer than a file system allows"), "{reply}");
+    assert!(design.is_file());
+    assert!(names(&dir).iter().all(|n| !n.ends_with(".export")), "no staging folder is left");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An export that can't be written is listed with why, the others are written, and the save
 /// itself succeeds with the design file written.
 #[test]
