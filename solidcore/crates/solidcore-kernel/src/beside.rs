@@ -14,9 +14,6 @@
 
 use crate::kernel::{Counted, Kernel};
 
-/// The most threads that work out one call's items: the caller and the pool's workers.
-const MOST_WORKERS: usize = 8;
-
 /// A kept worker's stack, as `solidcore_par`'s threads take.
 #[cfg(not(target_arch = "wasm32"))]
 const WORKER_STACK: usize = 16 << 20;
@@ -27,7 +24,10 @@ std::thread_local! {
 }
 
 /// The threads a call may share its items over ([`solidcore_par::threads`]: the cores on the
-/// desktop, the worker pool's in the browser build with threads, else 1).
+/// desktop, the worker pool's in the browser build with threads, else 1): the caller and the
+/// pool's workers. Every core, not a fixed few: a call's answers are taken in item order
+/// whatever the threads, so how many work them out changes only how soon they are ready (a
+/// G^n section certificate's spans worked out ahead, a body's trim pieces' integrals).
 fn cores() -> usize {
     solidcore_par::threads()
 }
@@ -46,7 +46,7 @@ pub(crate) fn declines(k: &Kernel) -> bool {
             .is_some_and(crate::kernel::CancelToken::counts_polls)
 }
 
-/// The kept workers ([`MOST_WORKERS`] less the caller, fewer on fewer cores), started on
+/// The kept workers (one fewer than the [`cores`], the caller being the other), started on
 /// the first call that shares items out; `None` when they cannot start (the items are then
 /// worked out one after another). Their threads are marked as [`work_beside`]'s workers, so
 /// an item that asks for items of its own works them out itself and never waits on the pool.
@@ -55,7 +55,7 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(cores().min(MOST_WORKERS).saturating_sub(1).max(1))
+            .num_threads(cores().saturating_sub(1).max(1))
             .thread_name(|i| format!("solidcore-beside-{i}"))
             .stack_size(WORKER_STACK)
             .start_handler(|_| A_WORKER.with(|w| w.set(true)))
@@ -122,7 +122,7 @@ fn take_items<T>(
 
 /// `work(kernel, i)` for every `i` in `0..n`, on threads beside each other: each item's
 /// answer with the work it counted, in item order. The caller and up to
-/// `MOST_WORKERS - 1` of the kept workers ([`pool`]) each take the next item not yet taken
+/// `cores() - 1` of the kept workers ([`pool`]) each take the next item not yet taken
 /// until none is left, each on a kernel of its own made from `k` ([`Kernel::metadata_view`])
 /// whose counts start empty for each item. Called on a thread of another Rayon pool (the
 /// mesher's), the items go to threads started for this call as before, so that thread never
@@ -142,7 +142,7 @@ pub(crate) fn work_beside<T: Send>(
     if declines(k) {
         return None;
     }
-    let workers = cores().min(MOST_WORKERS).min(n);
+    let workers = cores().min(n);
     if workers < 2 {
         return None;
     }
@@ -323,6 +323,16 @@ mod tests {
             let elsewhere = slot.lock().unwrap().as_ref().map(|(away, _)| *away);
             assert_eq!(elsewhere, Some(true));
         }
+    }
+
+    /// The kept workers and the caller are every core: none left idle by a fixed cap.
+    #[test]
+    fn the_pool_keeps_a_worker_for_every_core_but_the_callers() {
+        if cores() < 2 {
+            return;
+        }
+        let threads = pool().map(rayon::ThreadPool::current_num_threads);
+        assert_eq!(threads, Some(cores() - 1));
     }
 
     #[test]
