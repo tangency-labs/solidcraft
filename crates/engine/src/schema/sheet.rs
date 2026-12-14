@@ -559,7 +559,8 @@ pub struct FlangeParams {
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
     /// Base and contour: the sheet metal rule, by name. Default: the active rule. Ignored by an
-    /// edge flange, which takes its sheet's.
+    /// edge flange, which takes its sheet's (`k_factor` or `bend_allowance` gives its bends
+    /// another K-factor).
     #[serde(default)]
     pub rule: Option<String>,
     /// Base: the thickness goes to the other side of the sketch plane. Contour: the material goes
@@ -627,6 +628,18 @@ pub struct FlangeParams {
     /// Edge: how far each flange's flat runs on past its bend's end. Default: 0.
     #[serde(default)]
     pub end_extension: Option<LengthExpr>,
+    /// Edge: the K-factor these flanges' bends unfold by, 0 to 1, in place of the rule's; the
+    /// folded part is the same, the flat differs. Not with `bend_allowance`. Refused on a base or
+    /// contour flange. Default: the rule's.
+    #[serde(default)]
+    pub k_factor: Option<super::types::NumberExpr>,
+    /// Edge: the bend allowance of each of these flanges' bends, the flat length of its bend
+    /// zone at the bend's own angle, more than 0, in place of the rule's K-factor: the bend
+    /// unfolds by the K-factor (allowance / angle in radians − radius) / thickness, which may lie
+    /// outside 0 to 1 as a measured allowance does. Not with `k_factor`. Refused on a base or
+    /// contour flange. Default: none.
+    #[serde(default)]
+    pub bend_allowance: Option<LengthExpr>,
     /// Edge: the sheet metal body. Default: the sheet with an edge nearest the first point.
     #[serde(default)]
     pub body: Option<String>,
@@ -1945,6 +1958,8 @@ pub struct FlatPerforation {
 /// A hole drilled along a panel into its rim, drilled after cutting and not in the outline.
 #[derive(Debug, serde::Serialize, JsonSchema)]
 pub struct FlatBore {
+    /// The panel it is drilled into, by number from 0.
+    pub panel: usize,
     /// Where it starts, in flat coordinates with z up from the bottom face, in mm.
     pub start: [f64; 3],
     /// Its direction, a unit vector.
@@ -1952,6 +1967,45 @@ pub struct FlatBore {
     /// Its diameter and length, in mm.
     pub diameter: f64,
     pub length: f64,
+}
+
+/// Which of a roll's lines a [`FlatRollLine`] is.
+#[derive(Debug, serde::Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FlatRollEdge {
+    /// Where the roll starts.
+    Start,
+    /// Where it ends.
+    End,
+    /// Its middle.
+    Middle,
+}
+
+/// A line across a roll in the flat, along its rulings, as a bend has its centre line.
+#[derive(Debug, serde::Serialize, JsonSchema)]
+pub struct FlatRollLine {
+    /// The roll's panel, by number from 0.
+    pub panel: usize,
+    pub line: FlatRollEdge,
+    /// The line, from `start` to `end`.
+    pub start: FlatPoint,
+    pub end: FlatPoint,
+}
+
+/// A roll of the flat (a rolled panel: part of a cylinder or a cone), as a bend has its row.
+#[derive(Debug, serde::Serialize, JsonSchema)]
+pub struct FlatRoll {
+    /// The roll's number, from 1.
+    pub roll: usize,
+    /// Its panel, by number from 0.
+    pub panel: usize,
+    /// The inside radius, in mm; `null` for a cone, whose radius runs along it.
+    pub radius: Option<f64>,
+    /// How far it turns, in degrees.
+    pub angle_deg: f64,
+    /// Its length along its rulings, and how wide it lies in the flat, in mm.
+    pub length: f64,
+    pub width: f64,
 }
 
 /// Which side a formed bead stands out of: up out of the sheet's surface, the side the flat is
@@ -2038,6 +2092,12 @@ pub struct FlatPatternResult {
     pub cutout_shapes: Vec<FlatShape>,
     pub pockets: Vec<FlatPocket>,
     pub bends: Vec<FlatBend>,
+    /// The lines across each roll: where it starts, where it ends and its middle.
+    pub roll_lines: Vec<FlatRollLine>,
+    /// Each roll's row.
+    pub roll_table: Vec<FlatRoll>,
+    /// How many of the sheet's panels are rolls.
+    pub rolls: usize,
     /// Whether the sheet is unfolded now.
     pub unfolded: bool,
     pub perforations: Vec<FlatPerforation>,

@@ -1,4 +1,5 @@
 [
+  {"call": "ui.prefs", "params": {"escape_twice_finishes_sketch": true}},
   {"call": "engine.execute", "params": {"command": "sketch.create", "params": {"plane": "XY"}}},
   {"start": "sketch.brush_3d"},
   {"expect": {"sketching": true, "tool": "sketch.brush_3d"}},

@@ -513,7 +513,7 @@ impl ProductionState {
             panels: Product::all_map(|product| PanelSnapshot {
                 product,
                 available: product.available(app),
-                fills: product == Product::Browser && crate::browser::holds_compact_history(app),
+                fills: panel_fills(app, product),
                 presentation: product.presentation(app),
                 extent: None,
             }),
@@ -663,10 +663,17 @@ pub(crate) fn refresh_production(app: &crate::SolveApp) -> PanelResult<()> {
     }
     for panel in &mut snapshot.panels {
         panel.available = panel.product.available(app);
-        panel.fills = panel.product == Product::Browser && crate::browser::holds_compact_history(app);
+        panel.fills = panel_fills(app, panel.product);
         panel.presentation = panel.product.presentation(app);
     }
     Ok(())
+}
+
+pub(super) fn document_stale(app: &crate::SolveApp) -> bool {
+    app.panel_runtime
+        .as_ref()
+        .and_then(|integration| integration.production.as_ref())
+        .is_some_and(|state| state.0.try_borrow().is_ok_and(|snapshot| snapshot.document.0 != app.session.document_id))
 }
 
 pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult<()> {
@@ -1609,6 +1616,14 @@ impl PanelController for ProductionController {
         let document = snapshot.document.clone();
         snapshot.actions.push_back(QueuedAction { document, product: self.product, action: action.clone() });
         Ok(())
+    }
+}
+
+/// Whether a product's panel fills its side column: the Browser while it holds compact history.
+fn panel_fills(app: &crate::SolveApp, product: Product) -> bool {
+    match product {
+        Product::Browser => crate::browser::holds_compact_history(app),
+        _ => false,
     }
 }
 

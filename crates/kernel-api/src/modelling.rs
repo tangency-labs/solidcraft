@@ -41,6 +41,19 @@ pub enum FilletTurn {
     MitreFirst,
 }
 
+/// What a lone constant-radius round bigger than a face beside its edge does at that face's far
+/// edge (#30466).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilletOverflow {
+    /// The round keeps the far edge: the ball stays tangent to the other face and passes
+    /// through the edge, so the edge and the face beyond it stay where they are.
+    #[default]
+    KeepEdges,
+    /// The round rolls past the far edge on the face continued and is trimmed where it meets
+    /// the face beyond, swallowing the edge (how fillets were built before #30466).
+    RollPast,
+}
+
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the
 /// chamfer makes with the first face.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -202,6 +215,15 @@ pub enum DraftCorner {
 impl DraftCorner {
     /// The three rules, in the order a dialog offers them.
     pub const ALL: [DraftCorner; 3] = [DraftCorner::PreserveCurvature, DraftCorner::Tangent, DraftCorner::Round];
+}
+
+/// The inner loops (holes) Untrim takes away from a face.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UntrimHoles<'a> {
+    /// Every inner loop of the face.
+    All,
+    /// The inner loops nearest these points (on or near their edges); none keeps every hole.
+    At(&'a [Vec3]),
 }
 
 /// A tapered extrusion of one region: from `from` to `to` along `dir_sign` × the plane's normal,

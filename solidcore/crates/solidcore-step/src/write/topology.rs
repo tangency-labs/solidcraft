@@ -36,8 +36,8 @@ use solidcore_record::brep::{Brep, Curve as BCurve, Curve2, Edge, Face, Frame, L
 
 use super::{GeomWriter, boolean, list, r, s};
 use crate::geom::{
-    Associated, Axis1, BSplineCurve, BSplineSurface, Curve, CurveForm, KnotSpec, Logical, P3, Pcurve, Placement, PreferredRep, Surface,
-    SurfaceCurveKind, SurfaceForm, cross, dot, norm, scale, sub,
+    Axis1, BSplineCurve, BSplineSurface, Curve, CurveForm, KnotSpec, Logical, P3, Placement, PreferredRep, Surface, SurfaceCurveKind, SurfaceForm,
+    cross, dot, norm, scale, sub,
 };
 use crate::p21::Param;
 use crate::read::R;
@@ -547,6 +547,7 @@ fn named_brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurfa
         g,
         b,
         surfaces: vec![None; b.faces.len()],
+        surface_ids: vec![None; b.faces.len()],
         vertices: vec![None; b.vertices.len()],
         edges: vec![None; b.edges.len()],
         faces: vec![None; b.faces.len()],
@@ -610,6 +611,8 @@ struct BrepWriter<'g, 'w, 'b> {
     b: &'b Brep,
     /// Each face's STEP surface and parameter map, once worked out.
     surfaces: Vec<Option<(Arc<Surface>, Map)>>,
+    /// Each face's STEP surface in the file, once written.
+    surface_ids: Vec<Option<u64>>,
     vertices: Vec<Option<u64>>,
     edges: Vec<Option<u64>>,
     /// Each face's ADVANCED_FACE and the side it was written with (true: the natural normal).
@@ -655,6 +658,20 @@ impl BrepWriter<'_, '_, '_> {
         Ok(s)
     }
 
+    /// Face `f`'s STEP surface in the file: written once, for the face and for the curve of every
+    /// edge on it.
+    fn surface_id(&mut self, f: u32) -> R<u64> {
+        if let Some(Some(id)) = self.surface_ids.get(f as usize) {
+            return Ok(*id);
+        }
+        let (surface, _) = self.surface(f)?;
+        let id = self.g.surface(&surface);
+        if let Some(slot) = self.surface_ids.get_mut(f as usize) {
+            *slot = Some(id);
+        }
+        Ok(id)
+    }
+
     fn vertex(&mut self, v: u32) -> R<u64> {
         if let Some(Some(id)) = self.vertices.get(v as usize) {
             return Ok(*id);
@@ -690,7 +707,7 @@ impl BrepWriter<'_, '_, '_> {
             return Ok(self.g.curve(&curve_3d));
         }
         let b = self.b;
-        let mut associated = Vec::with_capacity(edge.uses.len());
+        let mut pcurves = Vec::with_capacity(edge.uses.len());
         for u in &edge.uses {
             let face = face_of(b, u.face)?;
             if face.nurbs.is_some() && !as_form(face, b.tolerance) {
@@ -700,15 +717,21 @@ impl BrepWriter<'_, '_, '_> {
                 return Err(format!("face {}: loop {} is no edge loop", u.face, u.r#loop));
             };
             let used = edges.get(u.position as usize).ok_or_else(|| format!("face {}: no use at {}", u.face, u.position))?;
-            let (surface, map) = self.surface(u.face)?;
-            associated.push(Associated::Pcurve(Pcurve { surface, curve: Arc::new(pcurve(&used.pcurve, map)?) }));
+            let (_, map) = self.surface(u.face)?;
+            pcurves.push((u.face, pcurve(&used.pcurve, map)?));
         }
-        if associated.is_empty() {
+        if pcurves.is_empty() {
             return Ok(self.g.curve(&curve_3d));
         }
-        let seam = associated.len() == 2 && matches!(edge.uses.as_slice(), [a, b] if a.face == b.face);
+        let seam = pcurves.len() == 2 && matches!(edge.uses.as_slice(), [a, b] if a.face == b.face);
         let kind = if seam { SurfaceCurveKind::Seam } else { SurfaceCurveKind::Surface };
-        Ok(self.g.curve(&Curve::SurfaceCurve { kind, curve_3d: Arc::new(curve_3d), associated, master: PreferredRep::Curve3d }))
+        let curve_3d = self.g.curve(&curve_3d);
+        let mut associated = Vec::new();
+        for (f, in_uv) in &pcurves {
+            let surface = self.surface_id(*f)?;
+            associated.push(r(self.g.pcurve(surface, in_uv)));
+        }
+        Ok(self.g.surface_curve(kind, curve_3d, associated, PreferredRep::Curve3d))
     }
 
     /// The face as a shell uses it, `side` true where its normal there is its surface's natural
@@ -718,8 +741,8 @@ impl BrepWriter<'_, '_, '_> {
             return Ok(if written == side { id } else { self.g.w.add_distinct("ORIENTED_FACE", &[s(), Param::Derived, r(id), boolean(false)]) });
         }
         let face = face_of(self.b, f)?;
-        let (surface, map) = self.surface(f)?;
-        let geometry = self.g.surface(&surface);
+        let (_, map) = self.surface(f)?;
+        let geometry = self.surface_id(f)?;
         let outer = outer_loop(self.b, face);
         let mut bounds = Vec::with_capacity(face.loops.len());
         for (li, l) in face.loops.iter().enumerate() {

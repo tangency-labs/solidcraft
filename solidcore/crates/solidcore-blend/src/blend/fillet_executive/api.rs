@@ -209,6 +209,59 @@ pub fn fillet_edges(
     continuity: u32,
     thumbweight: f64,
 ) -> Result<()> {
+    fillet_edges_with(
+        k,
+        brep,
+        edges,
+        radius,
+        xsect_type,
+        continuity,
+        thumbweight,
+        true,
+    )
+}
+
+/// [`fillet_edges`], with a lone round bigger than a face beside its edge rolling past that
+/// face's far edge on the face continued and swallowing it, as fillets were built before
+/// tangency-labs/solidcraft#30466 ([`FilletSession::set_keep_edges`] off), where
+/// [`fillet_edges`] keeps the edge.
+///
+/// # Errors
+/// As [`fillet_edges`].
+pub fn fillet_edges_rolling_past(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    edges: &[EdgeId],
+    radius: f64,
+    xsect_type: u32,
+    continuity: u32,
+    thumbweight: f64,
+) -> Result<()> {
+    fillet_edges_with(
+        k,
+        brep,
+        edges,
+        radius,
+        xsect_type,
+        continuity,
+        thumbweight,
+        false,
+    )
+}
+
+/// [`fillet_edges`], its lone rounds keeping the far edges of faces they are bigger than as
+/// `keep_edges` says.
+#[allow(clippy::too_many_arguments)]
+fn fillet_edges_with(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    edges: &[EdgeId],
+    radius: f64,
+    xsect_type: u32,
+    continuity: u32,
+    thumbweight: f64,
+    keep_edges: bool,
+) -> Result<()> {
     if edges.is_empty() {
         return Err(no_edges());
     }
@@ -216,6 +269,7 @@ pub fn fillet_edges(
     keeping_a_solid_closed(k, brep, |k, brep| {
         let status = {
             let mut session = FilletSession::new(k, brep)?;
+            session.set_keep_edges(keep_edges);
             session
                 .prepare_constant_radius_edges(
                     k,

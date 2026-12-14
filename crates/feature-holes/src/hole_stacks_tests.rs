@@ -82,6 +82,136 @@ fn circular_rims_give_depth_in_either_face_parameter_order() {
     }
 }
 
+/// A wall whose form puts the angle in `v` and whose top rim is not one whole circle (two half
+/// circles, as a cut across the rim leaves it) is as high as its edges reach, 2 mm: its `v`
+/// domain then spans its circumference (2π × 2.5), not its height.
+#[test]
+fn a_wall_with_its_angle_in_v_and_a_split_rim_measures_its_height() {
+    let mut record = round_hole();
+    record.edges[2] = arc_edge([0.0, 0.0, 2.0], 2.5, [0.0, std::f64::consts::PI]);
+    record.edges.push(arc_edge([0.0, 0.0, 2.0], 2.5, [std::f64::consts::PI, std::f64::consts::TAU]));
+    record.faces[0].loops =
+        vec![Loop::Edges { edges: vec![use_of(1, 0.0, 0.0), use_of(0, 0.0, 2.0), use_of(2, 2.0, 2.0), use_of(3, 2.0, 2.0), use_of(0, 0.0, 2.0)] }];
+    for swapped in [false, true] {
+        let holes = bores(&record).unwrap();
+        assert_eq!(holes.len(), 1, "swapped={swapped}: {holes:?}");
+        let [lo, hi] = holes[0].t;
+        assert!(lo.abs() < 1e-9 && (hi - 2.0).abs() < 1e-9, "swapped={swapped}: {holes:?}");
+        let f = &mut record.faces[0];
+        f.domain.swap(0, 1);
+        for lp in &mut f.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            for edge in edges {
+                if let Curve2::Spline { points, .. } = &mut edge.pcurve {
+                    for point in points {
+                        point.swap(0, 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A radius-100 cylinder wall with angle in `v`, bottom z = 0 and an elliptical top rim
+/// `p(t) = (100 cos t, 100 sin t, 200 - 20 sin t)` reaches z = 220 at `t = 3π/2`. Tested with
+/// a 3-arc rational NURBS rim (so `z = 220` is strictly inside the third arc, neither an endpoint
+/// nor its midpoint) and with a `Curve::Ellipse` rim.
+#[test]
+fn a_wall_with_its_angle_in_v_and_an_elliptical_rim_reaches_its_peak() {
+    let swapped_use = |edge: u32, u0: f64, u1: f64| OrientedEdge {
+        edge,
+        forward: true,
+        pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[u0, 0.0], [u1, 0.0]] },
+    };
+    let seam = line_edge([100.0, 0.0, 0.0], [100.0, 0.0, 200.0]);
+    let bottom = arc_edge([0.0, 0.0, 0.0], 100.0, [0.0, std::f64::consts::TAU]);
+    // Exact 3-arc (120 deg each) rational quadratic NURBS of (100 cos t, 100 sin t, 200 - 20 sin t).
+    const SQRT3: f64 = 1.732_050_807_568_877_2;
+    let pt = |x: f64, y: f64, w: f64| [x * w, y * w, (200.0 - 0.2 * y) * w, w];
+    let nurbs_top = edge_of(
+        Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0],
+            homogeneous: vec![
+                pt(100.0, 0.0, 1.0),
+                pt(100.0, 100.0 * SQRT3, 0.5),
+                pt(-50.0, 50.0 * SQRT3, 1.0),
+                pt(-200.0, 0.0, 0.5),
+                pt(-50.0, -50.0 * SQRT3, 1.0),
+                pt(100.0, -100.0 * SQRT3, 0.5),
+                pt(100.0, 0.0, 1.0),
+            ],
+        },
+        [0.0, 3.0],
+    );
+    let face = Face {
+        nurbs: None,
+        surface: Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 100.0 },
+        domain: [[0.0, 220.0], [0.0, std::f64::consts::TAU * 100.0]],
+        loops: vec![Loop::Edges {
+            edges: vec![swapped_use(1, 0.0, 0.0), swapped_use(0, 0.0, 200.0), swapped_use(2, 200.0, 220.0), swapped_use(0, 0.0, 200.0)],
+        }],
+    };
+    let record = shelled(vec![seam.clone(), bottom.clone(), nurbs_top], vec![face.clone()]);
+    let holes = bores(&record).unwrap();
+    assert_eq!(holes.len(), 1, "{holes:?}");
+    let [lo, hi] = holes[0].t;
+    assert!(lo.abs() < 1e-9 && (hi - 220.0).abs() <= 1e-5, "{holes:?}");
+
+    // Same rim as a Curve::Ellipse over [0, 2π] (unit y_axis with radii [100, sqrt(10400)]).
+    const RY: f64 = 101.980_390_271_855_7;
+    let ellipse_top = edge_of(
+        Curve::Ellipse {
+            frame: Frame { origin: [0.0, 0.0, 200.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 100.0 / RY, -20.0 / RY] },
+            radii: [100.0, RY],
+        },
+        [0.0, std::f64::consts::TAU],
+    );
+    let record_ellipse = shelled(vec![seam, bottom, ellipse_top], vec![face]);
+    let holes = bores(&record_ellipse).unwrap();
+    assert_eq!(holes.len(), 1, "{holes:?}");
+    let [lo, hi] = holes[0].t;
+    assert!(lo.abs() < 1e-9 && (hi - 220.0).abs() < 1e-9, "{holes:?}");
+}
+
+/// When the kernel's cylinder axial-extent query hits its subdivision budget before meeting `SAG`
+/// (`within_tolerance == false`), `wall` does not treat the capped extent as exact.
+#[test]
+fn a_wall_with_a_capped_boundary_extent_is_not_accepted_as_exact() {
+    let swapped_use = |edge: u32, u0: f64, u1: f64| OrientedEdge {
+        edge,
+        forward: true,
+        pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[u0, 0.0], [u1, 0.0]] },
+    };
+    let seam = line_edge([10.0, 0.0, 0.0], [10.0, 0.0, 10.0]);
+    let bottom = arc_edge([0.0, 0.0, 0.0], 10.0, [0.0, std::f64::consts::TAU]);
+    // 4000 asymmetric quadratic Bézier arches exceeding the kernel's halving budget at 1e-5 mm.
+    let spans = 4000usize;
+    let mut knots = vec![0.0, 0.0, 0.0];
+    for i in 1..spans {
+        knots.push(i as f64);
+        knots.push(i as f64);
+    }
+    knots.extend([spans as f64, spans as f64, spans as f64]);
+    let mut points = vec![[10.0, 0.0, 10.0]];
+    for i in 0..spans {
+        let end_z = if i % 2 == 0 { 10.5 } else { 10.0 };
+        points.push([10.0, 0.0, 12.0]);
+        points.push([10.0, 0.0, end_z]);
+    }
+    let capped_top = edge_of(Curve::Spline { knots, points }, [0.0, spans as f64]);
+    let face = Face {
+        nurbs: None,
+        surface: Surface::Cylinder { frame: frame([0.0, 0.0, 0.0]), radius: 10.0 },
+        domain: [[0.0, 12.0], [0.0, std::f64::consts::TAU * 10.0]],
+        loops: vec![Loop::Edges {
+            edges: vec![swapped_use(1, 0.0, 0.0), swapped_use(0, 0.0, 10.0), swapped_use(2, 10.0, 12.0), swapped_use(0, 0.0, 10.0)],
+        }],
+    };
+    let record = shelled(vec![seam, bottom, capped_top], vec![face]);
+    let holes = bores(&record).unwrap();
+    assert!(holes.is_empty(), "capped boundary extent must not be taken as exact: {holes:?}");
+}
+
 /// A record of one obround slot: two half-cylinder ends, Ø6 and 3 mm thick, their centres 6 mm
 /// apart along +y, so the slot is 12 mm long overall. The end at the origin bulges −y, the end
 /// at (0, 6, 0) bulges +y.
@@ -210,6 +340,33 @@ fn a_round_hole_is_one_bore_with_its_extent() {
     assert_eq!(b[0].d, 5.0);
     assert_eq!(b[0].t, [0.0, 2.0]);
     assert_eq!(b[0].slot, None);
+}
+
+/// A round hole whose wall is held on a NURBS form, as a body mirror leaves it: the form's `v` is
+/// the height above z = 0 (0 to 2), but its label runs the other way, down −z from z = 10, and its
+/// top rim is no whole circle, so the extent comes from the form, not from the rims' centres. The
+/// wall reaches from 8 to 10 down the label's axis (the plate's z = 2 to 0), not from 0 to 2.
+#[test]
+fn a_wall_whose_form_runs_against_its_label_is_measured_along_the_label() {
+    let mut record = round_hole();
+    let (r, s) = (2.5, std::f64::consts::FRAC_1_SQRT_2);
+    // A rational quadratic circle of radius r about z, counter-clockwise, in u; z = v.
+    let ring = [(r, 0.0, 1.0), (r, r, s), (0.0, r, 1.0), (-r, r, s), (-r, 0.0, 1.0), (-r, -r, s), (0.0, -r, 1.0), (r, -r, s), (r, 0.0, 1.0)];
+    let homogeneous = ring.iter().map(|&(x, y, w)| [0.0, 2.0].map(|z| [x * w, y * w, z * w, w]).to_vec()).collect();
+    let face = &mut record.faces[0];
+    face.nurbs = Some(Surface::RationalSpline {
+        u_knots: vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 2.0, 2.0],
+        homogeneous,
+    });
+    face.surface = Surface::Cylinder { frame: Frame { origin: [0.0, 0.0, 10.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, -1.0, 0.0] }, radius: 2.5 };
+    face.domain = [[0.0, 1.0], [0.0, 2.0]];
+    record.edges[2] = line_edge([2.5, 0.0, 2.0], [-2.5, 0.0, 2.0]);
+    let b = bores(&record).unwrap();
+    assert_eq!(b.len(), 1, "{b:?}");
+    assert_eq!(b[0].point, Vec3::new(0.0, 0.0, 10.0), "{b:?}");
+    let [lo, hi] = b[0].t;
+    assert!((lo - 8.0).abs() < 1e-9 && (hi - 10.0).abs() < 1e-9, "{b:?}");
 }
 
 #[test]

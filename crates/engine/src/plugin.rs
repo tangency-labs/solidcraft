@@ -99,6 +99,9 @@ pub struct AppState {
     pub listener_failures: BTreeMap<String, String>,
     /// Diagnostics by package and listener entry. A different entry's success cannot clear them.
     pub listener_entry_failures: BTreeMap<String, BTreeMap<String, String>>,
+    /// Each plugin's last failed run, until its next successful one: shown in its panels and read
+    /// by the plugin (`plugin.last_failure`). Application state, never design data.
+    pub run_failures: run_failures::RunFailures,
     /// Last successful listener result; the future panel adapter may consume this data.
     pub listener_data: std::sync::Arc<BTreeMap<String, Value>>,
     /// Latest linked-file observations, outside saved designs and undo snapshots.
@@ -537,8 +540,9 @@ fn resolve_grant_paths(params: &Value, grants: &[(&str, &Path)]) -> std::io::Res
 
 /// The sensitive group of a command, or `None` when it acts on the open design alone.
 pub fn command_group(id: &str) -> Option<&'static str> {
-    // Whether the run is a preview: it reads nothing past the run itself.
-    if id == "plugin.preview" {
+    // Whether the run is a preview, and the plugin's own last failure: they read nothing past
+    // the plugin itself.
+    if id == "plugin.preview" || id == "plugin.last_failure" {
         return None;
     }
     // Closing a design blanks the host session and drops its path, like `doc.new`.
@@ -547,6 +551,8 @@ pub fn command_group(id: &str) -> Option<&'static str> {
     }
     let family = id.split_once('.').map_or(id, |(family, _)| family);
     match family {
+        // The library places are app settings, so a plugin never adds a folder it was granted.
+        _ if id.starts_with("library.places.") => Some("app"),
         "plugin" => Some("plugin"),
         "doc" => Some("doc"),
         // Markups are a file beside the design, with their pictures.
@@ -745,7 +751,7 @@ fn update_dialog_with_schema(
         return dialog::apply(schema, &baseline, protected, None, complete).map_err(Into::into);
     }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let result = {
+    let (messages, result) = {
         // The hook reads the plugin's own data the way its entry does: `storage.get {}` is its own
         // (#22038). It runs as a read entry, so a write is still refused.
         let mut scratch = session.scratch();
@@ -768,7 +774,7 @@ fn update_dialog_with_schema(
             usage: None,
             user_data: None,
         };
-        let (_, result) = craft_plugin_wasm::dialog_fields(
+        let (host, result) = craft_plugin_wasm::dialog_fields(
             host,
             &package.manifest,
             &package.component,
@@ -776,13 +782,14 @@ fn update_dialog_with_schema(
             &baseline,
             host_limits_for(session, &package.manifest.id, &package.approval),
         );
-        result
+        (host.messages, result)
     };
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    let result: craft_plugin::Result<String> = Err(HostError::Trap { reason: "plugin execution requires a native build with plugins".into() });
+    let (messages, result): (Vec<_>, craft_plugin::Result<String>) =
+        (Vec::new(), Err(HostError::Trap { reason: "plugin execution requires a native build with plugins".into() }));
     match result {
         Ok(reply) => dialog::apply(schema, &baseline, protected, Some(&reply), complete).map_err(Into::into),
-        Err(error) if complete => Err(error.into()),
+        Err(error) if complete => Err(messages::with_log(error, messages)),
         Err(error) => {
             let mut update = dialog::apply(schema, &baseline, protected, None, false)?;
             update.warning = Some(error.to_string());
@@ -1029,7 +1036,11 @@ fn run_package(
             Some(event) => craft_plugin_wasm::run_ui_event(host, &package.manifest, &package.component, entry, params, &event),
             None => craft_plugin_wasm::run(host, &package.manifest, &package.component, entry, params),
         };
-        let value = result?;
+        // Keep what the plugin logged before it failed: after a panic it is all its author gets.
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => return Err(messages::with_log(error, host.messages)),
+        };
         session.plugin_state.user.pending_user_settings = host.session.plugin_state.user.pending_user_settings.clone();
         accept_plugin_session(session, host.session)?;
         Ok(crate::schema::plugin::RunResult {
@@ -1070,6 +1081,7 @@ pub mod messages;
 mod package;
 mod panels;
 pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
+pub mod run_failures;
 pub mod storage;
 pub mod user_storage;
 #[cfg(not(target_arch = "wasm32"))]

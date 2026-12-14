@@ -272,7 +272,7 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
   "Position (G0)", "Tangent (G1)", "Curvature (G2)", "Curvature change (G3)", "Smooth curvature
   change (G4)", with a hover line per level and the command word `g0` … `g4`. A feature passes the
   run of levels it builds exactly (`continuity::Levels`); the others are hidden, never greyed. The
-  table and its portable form fields live in `solidcraft_panel_layout::continuity` (re-exported
+  table and its portable form fields live in `solidcraft_ui_intent::continuity` (re-exported
   as `ui_kit::continuity`), so a tool body builds the field without desktop widgets:
   `continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]))`, with
   the hover text from `Levels::help` (`ui_kit::continuity::help` translates it), and

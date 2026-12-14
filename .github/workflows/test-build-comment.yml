@@ -1,0 +1,157 @@
+# Comments on a pull request with the result of its test build (test-build.yml), then removes the
+# build: label so it can be added again.
+#
+# Why a separate workflow: test-build.yml builds a PR on `pull_request`, so a fork's run has a
+# read-only token and cannot comment (see its threat model). This runs on workflow_run, from main's
+# copy of this file, with write access, and so it must never check out or run PR code. It reads
+# nothing the PR's run wrote: no artifacts' contents, no outputs, no logs. Only GitHub's own records:
+# the run's event, head repository, branch and SHA, its jobs' conclusions and its artifacts' names
+# and ids. The PR is the open one whose head is exactly the run's head SHA, so a run can only ever
+# comment on the PR it built.
+#
+# A `pull_request` run uses the PR's own copy of its workflow file, and fork PRs from past
+# contributors run without approval, so a fork can make a run named "Test build" (its own edited
+# test-build.yml, or another file with that name) with no label from us. So this comments only when
+# all of these hold, and otherwise exits without a word:
+#   - the run's workflow file is .github/workflows/test-build.yml, and the PR does not change it
+#     (so what ran is main's copy, and the binary was built by main's steps from the PR's source);
+#   - the PR carries the build: label that run answered, and the last time it was added, it was
+#     added before the run started by someone with write access to this repository;
+#   - the PR is open and its head is exactly the run's head SHA.
+# Nothing from the PR goes into the comment unchecked: the version must match a strict pattern
+# (else 0.0.0), the SHA is hex, artifact ids are digits, and platform names are this file's own.
+# The comment it edits must be github-actions[bot]'s own, and its body is rebuilt from scratch from
+# this run's results; no old text is carried forward.
+name: Test build comment
+
+on:
+  workflow_run:
+    workflows: ["Test build"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  comment:
+    name: Comment on the PR
+    # Cancelled: a newer request for the same label replaced this run, and that run comments.
+    if: >-
+      github.repository_owner == 'tangency-labs' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Edit the PR's test-build comment, then remove the label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_PATH: ${{ github.event.workflow_run.path }}
+          RUN_CREATED: ${{ github.event.workflow_run.created_at }}
+        run: |
+          set -euo pipefail
+          case "$SHA" in *[!0-9a-f]* | "") echo "::error::Bad head SHA"; exit 1 ;; esac
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::Bad run id"; exit 1; }
+          RUN_URL="https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          # Main's test-build.yml only: not another workflow that is also named "Test build".
+          if [ "$RUN_PATH" != .github/workflows/test-build.yml ]; then echo "Not test-build.yml ($RUN_PATH); ignored."; exit 0; fi
+          jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" --paginate --jq '.jobs[] | [.name, (.conclusion // "")] | @tsv')"
+          result() { awk -F'\t' -v n="$1" '$1 == n { print $2; exit }' <<<"$jobs"; }
+          # A label that is not build:* runs nothing past Plan; nothing to say.
+          if [ "$(result Plan)" != success ]; then echo "Plan did not run: not a build: label."; exit 0; fi
+          r_windows="$(result 'Windows portable')"
+          r_linux="$(result 'Linux AppImage')"
+          r_macos="$(result 'macOS dmg (Apple Silicon)')"
+
+          # The PR: open, and its head is exactly this run's commit.
+          head="$(jq -rn --arg h "$HEAD_OWNER:$HEAD_BRANCH" '$h|@uri')"
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100&head=$head" --jq "[.[] | select(.head.sha == \"$SHA\" and .head.repo.full_name == \"$HEAD_REPO\") | .number] | first // empty")"
+          if [ -z "$pr" ]; then echo "No open PR has head $SHA (pushed again since?); nothing to comment on."; exit 0; fi
+
+          # A PR that edits test-build.yml ran its own copy: never vouch for that build.
+          if gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)' |
+            grep -qx '.github/workflows/test-build.yml'; then
+            echo "PR $pr changes test-build.yml; ignored."; exit 0
+          fi
+
+          # The label this run answered, from which build jobs ran.
+          ran=0; label=""
+          for p in windows:"$r_windows" linux:"$r_linux" macos:"$r_macos"; do
+            case "${p#*:}" in success | failure) ran=$((ran + 1)); label="build:${p%%:*}" ;; esac
+          done
+          [ "$ran" -gt 1 ] && label="build:all"
+          if [ -z "$label" ]; then echo "No build job ran; nothing to say."; exit 0; fi
+
+          # A maintainer asked for it: the PR carries that label, and its last `labeled` event came
+          # before this run, from someone with write access (labels need it; checked anyway).
+          if ! gh api "repos/$GITHUB_REPOSITORY/issues/$pr/labels" --paginate --jq '.[].name' | grep -qxF "$label"; then
+            echo "PR $pr does not carry $label; ignored."; exit 0
+          fi
+          ev="$(gh api "repos/$GITHUB_REPOSITORY/issues/$pr/events" --paginate \
+            --jq ".[] | select(.event == \"labeled\" and .label.name == \"$label\") | [.actor.login, .created_at] | @tsv" | tail -n1)"
+          actor="${ev%%$'\t'*}"; labelled_at="${ev#*$'\t'}"
+          if [ -z "$ev" ] || [[ ! "$actor" =~ ^[A-Za-z0-9-]+$ ]]; then echo "No labeled event for $label on PR $pr; ignored."; exit 0; fi
+          if [[ "$labelled_at" > "$RUN_CREATED" ]]; then echo "$label was added after this run started; ignored."; exit 0; fi
+          perm="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$actor/permission" --jq .permission 2>/dev/null || true)"
+          case "$perm" in admin | maintain | write) ;; *) echo "$label on PR $pr was added by $actor ($perm), not a maintainer; ignored."; exit 0 ;; esac
+
+          base="$(gh api "repos/$HEAD_REPO/contents/Cargo.toml?ref=$SHA" -H 'Accept: application/vnd.github.raw' |
+            awk '/^\[/ { p = ($0 == "[workspace.package]"); next } p && $1 == "version" { gsub(/[" ]/, "", $3); print $3; exit }')"
+          # Strict: the version goes into the comment, and the PR's Cargo.toml is untrusted.
+          [[ "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || base="0.0.0"
+          short="${SHA:0:7}"
+          version="${base%%-*}-test+$short"
+
+          # Artifact links from the run's artifact list (name -> id); the names are test-build.yml's own.
+          url() { # platform
+            local id
+            id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" --paginate \
+              --jq ".artifacts[] | select(.name == \"solidcraft-$short-$1\") | .id" | head -n1)"
+            [[ "$id" =~ ^[0-9]+$ ]] && echo "https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts/$id"
+          }
+
+          marker='<!-- solidcraft-test-build -->'
+          declare -A line
+          # Our own comment only: written by github-actions[bot], which nobody else can edit. Its old text is
+          # never carried forward; the body is rebuilt from this run's results alone.
+          id="$(gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" --paginate \
+            --jq ".[] | select(.user.type == \"Bot\" and .user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n1)"
+          [[ -z "$id" || "$id" =~ ^[0-9]+$ ]] || id=""
+          expires="$(date -u -d '+7 days' '+%Y-%m-%d')"
+          add() { # platform result
+            local u
+            case "$2" in
+              success)
+                u="$(url "$1" || true)"
+                if [ -n "$u" ]; then
+                  line[$1]="- **$1** at \`$short\` (\`$version\`): [download the artifact]($u), kept until $expires"
+                else
+                  line[$1]="- **$1** at \`$short\` (\`$version\`): built, see the [run]($RUN_URL)"
+                fi ;;
+              failure) line[$1]="- **$1** at \`$short\`: the build failed, see the [run]($RUN_URL)" ;;
+              *) ;; # skipped (not asked for) or cancelled
+            esac
+          }
+          add windows-portable "$r_windows"
+          add linux-appimage "$r_linux"
+          add macos-dmg "$r_macos"
+          body="$marker"$'\n'"Test builds of this PR from its last build request (unsigned; not releases)."$'\n\n'
+          for k in $(printf '%s\n' "${!line[@]}" | sort); do body+="${line[$k]}"$'\n'; done
+          body+=$'\n'"Add the \`build:windows\`, \`build:linux\`, \`build:macos\` or \`build:all\` label to build again."
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$pr/comments" -f body="$body" >/dev/null
+          fi
+
+          # Off again, so it can be added again. Already gone (a newer run took it): fine.
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$pr/labels/$(jq -rn --arg l "$label" '$l|@uri')" >/dev/null || true
