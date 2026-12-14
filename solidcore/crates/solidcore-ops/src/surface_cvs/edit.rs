@@ -3,7 +3,10 @@
 //!
 //! Each picked face is refitted on its own parameter box by the kernel
 //! ([`solidcore::nurbs::srf_rebuild::refit`]), so the kernel's certified bound
-//! ([`certified_distance`]) compares the two surfaces as they are, at every parameter. Each edge
+//! ([`certified_distance_in`]) compares the two surfaces as they are, at every parameter. Both
+//! the fit and the bound are sized before either runs (samples, and the bound's Bézier patches:
+//! [`refit_certificate`]) and refused past their budgets, and both poll the session's cancel
+//! token. Each edge
 //! of a picked face is then one of five kinds ([`EdgeKind`]), decided from its uses and the
 //! geometry, never from a face's type:
 //! - **free** (one use): it moves with its face;
@@ -24,7 +27,9 @@
 //! a client's indices and names stay valid. With [`EditLimits::keep`], an edge measured G1 or G2
 //! before ([`crate::continuity`], up to G2) that measures less after is refused
 //! ([`EditRefusal::ContinuityLost`]); a closed face's own seam is measured between the halves of
-//! its surface ([`closed_seam_report`]).
+//! its surface ([`closed_seam_report`]). A body that was a closed solid facing out must be one
+//! after ([`Body::check_solid`]): a refit within its tolerance can still pass through another
+//! face of a thin solid, and that is refused, not returned.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,8 +37,8 @@ use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::crv_basic::Boundary;
 use solidcore::nurbs::math::CPoint;
 use solidcore::nurbs::srf_basic::{Direction, Surface as NurbSurface};
-use solidcore::nurbs::srf_deviation::certified_distance;
-use solidcore::nurbs::srf_rebuild::{held_row, refit, refit_budget};
+use solidcore::nurbs::srf_deviation::certified_distance_in;
+use solidcore::nurbs::srf_rebuild::{held_row, refit, refit_budget, refit_certificate};
 use solidcore::SolidError;
 use solidcore_record::brep::{Brep, Curve2, Loop, MAX_SPLINE_DEGREE};
 
@@ -47,7 +52,8 @@ use crate::surface::{record, sheet_starting};
 use crate::Error;
 
 /// The most sample points one [`edit_faces`] call fits, its faces together (each face at most
-/// [`REBUILD_MAX_SAMPLES`]).
+/// [`REBUILD_MAX_SAMPLES`]); the same budgets bound the Bézier patch points its certified bounds
+/// cut each surface into ([`refit_certificate`]).
 pub const EDIT_MAX_SAMPLES: usize = 1 << 22;
 
 /// The stations along each edge the continuity guard measures.
@@ -206,7 +212,8 @@ pub enum EditRefusal {
         /// The largest normal angle after, degrees.
         angle_after_deg: f64,
     },
-    /// More sample points than a face, or the call, takes.
+    /// More sample points, or certificate patch points ([`refit_certificate`]), than a face, or
+    /// the call, takes.
     TooManySamples {
         /// The samples asked.
         samples: usize,
@@ -251,9 +258,10 @@ enum Meets {
 /// # Errors
 /// [`EditRefusal`]: arguments (no faces, a face twice, a degree of 0 or past the record's most,
 /// no spans, past 4096 control points, a tolerance not finite or negative) and sample budgets
-/// before anything is read; then each face's net (all of them before any fit), each edge's kind
-/// (a held or followed edge decided before any bound, since no tolerance makes it so), each
-/// bound and the continuity kept, in that order.
+/// before anything is read; then each face's net (all of them before any fit) and the
+/// certificates' budgets, before any fit; each edge's kind (a held or followed edge decided
+/// before any bound, since no tolerance makes it so), each bound, a solid that is no longer one
+/// ([`Error::NotSolidBecause`]) and the continuity kept, in that order; a cancellation.
 pub fn edit_faces(
     body: &Brep,
     edits: &[FaceRebuild],
@@ -265,11 +273,12 @@ pub fn edit_faces(
     for asked in edits {
         picked.insert(asked.face, read(body, asked.face)?);
     }
+    certificates(edits, &picked)?;
     for asked in edits {
         let p = picked.get_mut(&asked.face).ok_or(Error::Argument)?;
         let original = &p.original;
-        p.fit = run(CALL, |_| {
-            refit(original, asked.degree, asked.spans, REBUILD_MAX_SAMPLES).map(Ok::<_, Error>)
+        p.fit = run(CALL, |k| {
+            refit(k, original, asked.degree, asked.spans, REBUILD_MAX_SAMPLES).map(Ok::<_, Error>)
         })??;
     }
     // each edge's kind, and the rows it sets
@@ -416,8 +425,8 @@ pub fn edit_faces(
     // each face certified as it now is
     for (&f, p) in &mut picked {
         let (original, fit) = (&p.original, &p.fit);
-        let bound = run(CALL, |_| {
-            certified_distance(original, fit).map(Ok::<f64, Error>)
+        let bound = run(CALL, |k| {
+            certified_distance_in(k, original, fit).map(Ok::<f64, Error>)
         })??;
         if bound.is_nan() || bound > limits.tolerance {
             return Err(EditRefusal::PastTolerance { face: f, bound });
@@ -450,6 +459,7 @@ pub fn edit_faces(
         });
     }
     let out = splice(body, &list)?;
+    stays_solid(body, &out)?;
     // the continuity after
     if let (Some(t), Some((edges_before, seams_before))) = (limits.keep, before) {
         let edges_after = edge_orders(&out, &two_faced, t)?;
@@ -494,16 +504,13 @@ pub fn edit_faces(
         let moved_at_most = if kind == EdgeKind::Held {
             0.0
         } else {
-            body.edges
-                .get(edge)
-                .map(|x| {
-                    x.uses
-                        .iter()
-                        .filter_map(|u| usize::try_from(u.face).ok())
-                        .filter_map(|f| picked.get(&f))
-                        .fold(0.0, |m: f64, p| m.max(p.bound))
-                })
-                .unwrap_or(0.0)
+            body.edges.get(edge).map_or(0.0, |x| {
+                x.uses
+                    .iter()
+                    .filter_map(|u| usize::try_from(u.face).ok())
+                    .filter_map(|f| picked.get(&f))
+                    .fold(0.0, |m: f64, p| m.max(p.bound))
+            })
         };
         report.edges.push(EdgeEdited {
             edge,
@@ -554,6 +561,56 @@ fn check(edits: &[FaceRebuild], limits: &EditLimits) -> Result<(), EditRefusal> 
             max: EDIT_MAX_SAMPLES,
         });
     }
+    Ok(())
+}
+
+/// The certificates' budgets: the Bézier patch points each face's bound cuts each surface into
+/// ([`refit_certificate`]), at most [`REBUILD_MAX_SAMPLES`] a face and [`EDIT_MAX_SAMPLES`] in
+/// all, counted from the knots before any fit (the patches are made all at once, so their count
+/// is the memory the bound takes).
+fn certificates(
+    edits: &[FaceRebuild],
+    picked: &BTreeMap<usize, Picked>,
+) -> Result<(), EditRefusal> {
+    let mut total: usize = 0;
+    for asked in edits {
+        let p = picked.get(&asked.face).ok_or(Error::Argument)?;
+        let points = refit_certificate(&p.original, asked.degree, asked.spans)
+            .map_err(status)?
+            .unwrap_or(usize::MAX);
+        if points > REBUILD_MAX_SAMPLES {
+            return Err(EditRefusal::TooManySamples {
+                samples: points,
+                max: REBUILD_MAX_SAMPLES,
+            });
+        }
+        total = total.saturating_add(points);
+    }
+    if total > EDIT_MAX_SAMPLES {
+        return Err(EditRefusal::TooManySamples {
+            samples: total,
+            max: EDIT_MAX_SAMPLES,
+        });
+    }
+    Ok(())
+}
+
+/// Refuses `out` where `body` was a closed solid facing out and `out` is not one
+/// ([`Body::check_solid`], naming the test it fails): an edit's result contract, as an
+/// operation's ([`crate::body::finish`]) is. A body that was not one (a sheet, or a solid that
+/// already failed the test) is not judged.
+fn stays_solid(body: &Brep, out: &Brep) -> Result<(), EditRefusal> {
+    let (before, _) = Body::from_record(body, true)?;
+    if !before.is_manifold_solid()? {
+        return Ok(());
+    }
+    match before.check_solid() {
+        Ok(()) => {}
+        Err(e) if e.not_solid_test().is_some() => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let (after, _) = Body::from_record(out, true)?;
+    after.check_solid()?;
     Ok(())
 }
 

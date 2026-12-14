@@ -68,11 +68,12 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
     let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     // The faces at the picks (each moved onto its named face before the feature is evaluated),
-    // each once, in the order they were picked.
+    // each once, in the order they were picked: a pick names one face exactly, never by the
+    // display mesh's order.
     let mut picked: Vec<usize> = Vec::new();
     for p in faces {
-        let fi = crate::appearance::face_index_at(&mb, p.0)
-            .ok_or_else(|| DocError::Invalid(format!("Rebuild Surface: no face of `{body}` at {}", p.0)))?;
+        let fi = crate::appearance::one_face_at(&mb, p.0)
+            .map_err(|held| DocError::Invalid(format!("Rebuild Surface: {}", crate::appearance::one_face_problem(body, p.0, &held))))?;
         if !picked.contains(&fi) {
             picked.push(fi);
         }
@@ -95,5 +96,20 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
     if let Some(slot) = st.bodies.get_mut(i) {
         *slot = remade;
     }
+    st.net_edits.insert(f.id, report);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::FeatureKind;
+
+    /// solidcraft#32569's review: a rebuild's picks are named, and moved back on replay, on its
+    /// own body only, so a face of another body touching the pick never takes its name.
+    #[test]
+    fn a_rebuild_s_picks_are_scoped_to_its_body() {
+        let kind: FeatureKind = serde_json::from_value(serde_json::json!({"type": "surface_rebuild", "body": "Panel", "faces": [[1.0, 2.0, 3.0]], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4}, "tolerance": "0.01"}))
+            .expect("a rebuild");
+        assert_eq!(kind.face_body(), Some("Panel"));
+    }
 }

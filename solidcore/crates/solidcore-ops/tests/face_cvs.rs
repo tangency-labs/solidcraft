@@ -622,14 +622,14 @@ fn a_falloff_edit_by_a_seam_keeps_it_shut_and_stops_there() {
 
 /// The continuity a rebuild keeps in these tests: 0.001 mm, 1° (in radians, as a literal: ops
 /// computes no trigonometry), and loose higher orders.
-fn keep() -> Option<ContinuityTolerances> {
-    Some(ContinuityTolerances {
+fn keep() -> ContinuityTolerances {
+    ContinuityTolerances {
         gap_mm: 1e-3,
         angle_rad: 0.017_453_292_519_943_295,
         curvature_per_mm: 1e-2,
         curvature_change_per_mm2: 1e-1,
         curvature_change_rate_per_mm3: 1.0,
-    })
+    }
 }
 
 /// A rebuild of face `face` of `r` to the degrees and spans `with` gives from the face's own net.
@@ -678,7 +678,7 @@ fn a_lone_panel_rebuilt_into_its_own_space_is_itself() {
     let asked = rebuild_as(&a, 0, own);
     let limits = EditLimits {
         tolerance: 1e-9,
-        keep: keep(),
+        keep: Some(keep()),
     };
     let (after, report) = edit_faces(&a, &[asked], &limits).unwrap();
     assert_eq!(report.faces.len(), 1);
@@ -829,7 +829,7 @@ fn sewn_panels_rebuilt_together_share_their_seam() {
     let (r, open, seam) = sewn_panels(seam_curve());
     let limits = EditLimits {
         tolerance: 1e-9,
-        keep: keep(),
+        keep: Some(keep()),
     };
     let both = [rebuild_as(&r, 0, own), rebuild_as(&r, 1, own)];
     let (after, report) = edit_faces(&r, &both, &limits).unwrap();
@@ -922,14 +922,14 @@ fn a_panel_rebuilt_alone_holds_its_seam_or_names_it() {
     );
 }
 
-/// A wavy wall: a cubic in z = 0 closed by a line, extruded 2 up and capped.
+/// A wavy wall: a cubic arch in z = 0 closed by a line, extruded 2 up and capped.
 fn wavy_wall() -> Brep {
     let wave = Curve3::Nurbs {
         degree: 3,
         points: vec![
             [0.0, 0.0, 0.0, 1.0],
             [1.0, 2.0, 0.0, 1.0],
-            [3.0, -2.0, 0.0, 1.0],
+            [3.0, 2.0, 0.0, 1.0],
             [4.0, 0.0, 0.0, 1.0],
         ],
         knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
@@ -977,7 +977,7 @@ fn a_wall_rebuilt_as_a_quadratic_keeps_its_caps_by_following() {
     });
     let limits = EditLimits {
         tolerance: 0.1,
-        keep: keep(),
+        keep: Some(keep()),
     };
     let (after, report) = edit_faces(&r, &[asked], &limits).unwrap();
     let bound = report.faces[0].bound;
@@ -1011,11 +1011,10 @@ fn a_wall_rebuilt_as_a_quadratic_keeps_its_caps_by_following() {
     assert!((v1 - v0).abs() <= bound * 20.0, "{v0} {v1} {bound}");
 }
 
-/// A dense lofted sheet (sections of 201 and 151 control points, as a hull panel's) rebuilt to
-/// 147 cubic spans along its sections and one straight span across: within 0.001 mm by the
-/// certified bound, its net 150 by 2; 20 spans are refused with the bound they reach.
-#[test]
-fn a_dense_sheet_rebuilds_within_its_tolerance() {
+/// A lofted wave sheet: two cubic sections of `along` control points at y = 0 and y = 20, each
+/// point at its Greville abscissa (x runs evenly with the parameter, ends included, so a section
+/// is the wave parametrised by length along x), ruled across.
+fn wave_sheet(along: [usize; 2]) -> Brep {
     // an even wave without trigonometry: 3 T8(s), the Chebyshev polynomial, over x in [0, 100]
     let wave = |x: f64| {
         let s = x / 50.0 - 1.0;
@@ -1030,25 +1029,38 @@ fn a_dense_sheet_rebuilds_within_its_tolerance() {
         let mut knots = vec![0.0; 4];
         knots.extend((1..inner).map(|i| i as f64 / inner as f64));
         knots.extend([1.0; 4]);
+        let points = (0..n)
+            .map(|i| {
+                let x = 100.0 * (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+                [x, y, wave(x), 1.0]
+            })
+            .collect();
         Curve3::Nurbs {
             degree: 3,
-            points: (0..n)
-                .map(|i| {
-                    let x = 100.0 * i as f64 / (n - 1) as f64;
-                    [x, y, wave(x), 1.0]
-                })
-                .collect(),
+            points,
             knots,
         }
     };
-    let sheet = record(
+    record(
         &loft(
-            &[vec![section(201, 0.0)], vec![section(151, 20.0)]],
+            &[vec![section(along[0], 0.0)], vec![section(along[1], 20.0)]],
             1,
             false,
         )
         .unwrap(),
-    );
+    )
+}
+
+/// A dense lofted sheet (sections of 201 and 151 control points, as a hull panel's: 288 spans
+/// along once the loft has made them compatible) rebuilt to fewer cubic spans along its sections
+/// and one straight span across. The certified bound falls as the spans grow, and each rebuild is
+/// kept or refused by it: 147 spans are refused at 0.001 mm with the bound they reach (measured
+/// 3.8e-3 mm: the source's knots are not among the target's, and the bound counts the parametric
+/// slip that leaves) and kept at 0.01 mm, their net 150 by 2; 20 spans are refused at 0.01 mm
+/// with the larger bound they reach.
+#[test]
+fn a_dense_sheet_rebuilds_within_its_tolerance() {
+    let sheet = wave_sheet([201, 151]);
     let net = face_net(&sheet, 0).unwrap();
     let k = usize::from(net.degree[0] != 3);
     let asked = |spans_along: usize| {
@@ -1062,28 +1074,157 @@ fn a_dense_sheet_rebuilds_within_its_tolerance() {
             spans,
         }
     };
-    let limits = EditLimits {
-        tolerance: 1e-3,
+    let at = |tolerance: f64| EditLimits {
+        tolerance,
         keep: None,
     };
+    let fine = edit_faces(&sheet, &[asked(147)], &at(1e-3));
+    assert!(
+        matches!(fine, Err(EditRefusal::PastTolerance { bound, .. }) if bound > 1e-3 && bound < 1e-2),
+        "{fine:?}"
+    );
     let started = std::time::Instant::now();
-    let (_, report) = edit_faces(&sheet, &[asked(147)], &limits).unwrap();
+    let (_, report) = edit_faces(&sheet, &[asked(147)], &at(1e-2)).unwrap();
     let took = started.elapsed();
     let f = report.faces[0];
     eprintln!(
         "dense rebuild: {:?} -> {:?} in {took:?}, bound {:.3e} mm",
         f.before.count, f.after.count, f.bound
     );
-    assert!(f.bound <= 1e-3, "{f:?}");
     let mut count = [2, 2];
     count[k] = 150;
     assert_eq!(f.after.count, count);
-    assert!(f.before.count[k] > 300, "a dense net: {f:?}");
-    let coarse = edit_faces(&sheet, &[asked(20)], &limits);
+    assert!(f.before.count[k] > 280, "a dense net: {f:?}");
+    let coarse = edit_faces(&sheet, &[asked(20)], &at(1e-2));
     assert!(
-        matches!(coarse, Err(EditRefusal::PastTolerance { bound, .. }) if bound > 1e-3),
+        matches!(coarse, Err(EditRefusal::PastTolerance { bound, .. }) if bound > 1e-2),
         "{coarse:?}"
     );
+}
+
+/// solidcraft#32569's review: the certified bound cuts both surfaces into Bézier patches over
+/// the union of their breakpoints, all at once, so a crossed request (a sheet of many spans
+/// along refitted to many spans across) is sized from the knots and refused before any fit:
+/// 1000 cubic spans along by 500 cubic spans across is 8,000,000 patch points, though the fit
+/// itself would take 18,117 samples.
+#[test]
+fn a_rebuild_whose_certificate_is_past_its_budget_is_refused_before_it_fits() {
+    let sheet = wave_sheet([1003, 1003]);
+    let net = face_net(&sheet, 0).unwrap();
+    let k = usize::from(net.degree[0] != 3);
+    assert_eq!([net.rows, net.cols][k], 1003, "{:?}", (net.rows, net.cols));
+    let mut degree = [1, 1];
+    degree[1 - k] = 3;
+    let mut spans = [1, 1];
+    spans[1 - k] = 500;
+    let crossed = FaceRebuild {
+        face: 0,
+        degree,
+        spans,
+    };
+    let limits = EditLimits {
+        tolerance: 100.0,
+        keep: None,
+    };
+    let refused = edit_faces(&sheet, &[crossed], &limits);
+    assert!(
+        matches!(
+            refused,
+            Err(EditRefusal::TooManySamples {
+                samples: 8_000_000,
+                max: 1_048_576
+            })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// A crescent: a cubic arch over (0, 0) to (4, 0) rising 1.5 and a lower one back rising 0.75,
+/// extruded 2 up and capped; with its outer wall's record index.
+fn crescent() -> (Brep, usize) {
+    let arch = |from: f64, to: f64, rise: f64| Curve3::Nurbs {
+        degree: 3,
+        points: vec![
+            [from, 0.0, 0.0, 1.0],
+            [from + (to - from) / 4.0, rise, 0.0, 1.0],
+            [to - (to - from) / 4.0, rise, 0.0, 1.0],
+            [to, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let r = record(
+        &extrude(
+            &[arch(0.0, 4.0, 2.0), arch(4.0, 0.0, 1.0)],
+            [0.0, 0.0, 1.0],
+            2.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap(),
+    );
+    let highest = |f: usize| {
+        face_net(&r, f).map_or(f64::NEG_INFINITY, |n| {
+            n.points
+                .iter()
+                .map(|p| p[1])
+                .fold(f64::NEG_INFINITY, f64::max)
+        })
+    };
+    let outer = (0..r.faces.len())
+        .filter(|&f| matches!(r.faces[f].surface, Surface::Spline { .. }))
+        .max_by(|&a, &b| highest(a).total_cmp(&highest(b)))
+        .expect("a spline wall");
+    (r, outer)
+}
+
+/// solidcraft#32569's review: a solid must stay one. The crescent's outer wall rebuilt straight
+/// across (one linear span) is its chord, within a tolerance of 3 mm of it (the wall rises 1.5;
+/// the certified bound of the hull reads 2.03), but the chord runs
+/// beyond the inner wall: every edge still closes (the caps follow the chord in their planes),
+/// and the result is refused naming the solid test it fails, not returned. Rebuilt as a
+/// quadratic it stays a solid and is kept.
+#[test]
+fn a_rebuild_that_turns_a_solid_inside_out_is_refused() {
+    let (r, outer) = crescent();
+    assert!(Body::from_record(&r, false)
+        .unwrap()
+        .0
+        .check_solid()
+        .is_ok());
+    let along = |n: &Net| usize::from(n.degree[0] != 3);
+    let flat = rebuild_as(&r, outer, |n| {
+        let k = along(n);
+        let mut degree = n.degree;
+        degree[k] = 1;
+        (degree, [1, 1])
+    });
+    let limits = EditLimits {
+        tolerance: 3.0,
+        keep: None,
+    };
+    let refused = edit_faces(&r, &[flat], &limits);
+    assert!(
+        matches!(
+            &refused,
+            Err(EditRefusal::Failed(e)) if e.not_solid_test().is_some()
+        ),
+        "{refused:?}"
+    );
+    let quadratic = rebuild_as(&r, outer, |n| {
+        let k = along(n);
+        let mut degree = n.degree;
+        degree[k] = 2;
+        let mut spans = [1, 1];
+        spans[k] = 4;
+        (degree, spans)
+    });
+    let (after, _) = edit_faces(&r, &[quadratic], &limits).unwrap();
+    assert!(Body::from_record(&after, false)
+        .unwrap()
+        .0
+        .check_solid()
+        .is_ok());
 }
 
 /// A quadratic panel and a straight one sewn along their seam, the straight one going on along
@@ -1169,9 +1310,11 @@ fn a_rebuild_that_breaks_a_tangent_seam_is_refused_under_keep() {
         degree[across] = 1;
         (degree, [1, 1])
     });
+    // the straight refit leaves the quadratic panel by up to half its middle row's offset from
+    // the chord (0.85 mm), the certified hull bound up to twice that: 2.5 mm takes it
     let kept = EditLimits {
-        tolerance: 1.0,
-        keep: keep(),
+        tolerance: 2.5,
+        keep: Some(keep()),
     };
     let refused = edit_faces(&r, &[asked], &kept);
     assert!(
@@ -1183,7 +1326,7 @@ fn a_rebuild_that_breaks_a_tangent_seam_is_refused_under_keep() {
         "{refused:?}"
     );
     let g0 = EditLimits {
-        tolerance: 1.0,
+        tolerance: 2.5,
         keep: None,
     };
     let (after, report) = edit_faces(&r, &[asked], &g0).unwrap();

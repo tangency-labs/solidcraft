@@ -104,7 +104,7 @@ fn wave(n: usize) -> Value {
     let points: Vec<Value> = (0..=n)
         .map(|i| {
             let x = 100.0 * i as f64 / n as f64;
-            json!([x, 3.0 * (2.0 * std::f64::consts::PI * x / 19.0).sin()])
+            json!([x, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * x / 19.0)])
         })
         .collect();
     Value::Array(points)
@@ -113,23 +113,28 @@ fn wave(n: usize) -> Value {
 /// Two dense waves, 201 points at z = 0 and 151 at z = 20, lofted into one sheet: ruled (degree 1)
 /// across, a cubic of many spans along.
 fn dense_loft(s: &mut Session) {
-    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Top"}));
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Upper"}));
     let a = spline(s, json!("XY"), "Low", wave(200), false);
-    let b = spline(s, json!("Top"), "High", wave(150), false);
+    let b = spline(s, json!("Upper"), "High", wave(150), false);
     run(s, "surface.loft", json!({"sections": [{"sketch": "Low", "curves": [a]}, {"sketch": "High", "curves": [b]}], "body_name": "Wave"}));
 }
 
-/// T3: the dense loft rebuilt to 147 cubic spans along (150 control points) and its one ruled span
-/// across, within 0.001 mm, moves by a bound above 0 and within it; at 20 spans the wave (five
-/// periods) cannot be held to 0.001 and the rebuild is refused, past the tolerance.
+/// T3: the dense loft (129 control points along once its sections are made compatible) rebuilt to
+/// 100 cubic spans along (103 control points) and its one ruled span across, within 0.001 mm.
+/// A cubic spline of span h misses y = 3 sin(2πx/19) by about (5/384) h⁴ max|y⁗|, with
+/// max|y⁗| = 3 (2π/19)⁴ = 0.0359 mm⁻³: 4.7e-4 mm at h = 1 mm, half the tolerance, so the rebuild
+/// is kept with a bound above 0 and within it. At 20 spans (h = 5 mm) the same estimate is
+/// 0.29 mm, and the rebuild is refused, past the tolerance.
 #[test]
 fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
     let mut s = Session::default();
     dense_loft(&mut s);
-    let on = [50.0, 3.0 * (2.0 * std::f64::consts::PI * 50.0 / 19.0).sin(), 0.0];
-    let r = run(&mut s, "surface.rebuild", json!({"faces": [on], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 147}, "tolerance": 0.001}));
-    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 2, "v": 150}), "{r}");
+    let on = [50.0, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 50.0 / 19.0), 0.0];
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [on], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 100}, "tolerance": 0.001}));
+    assert_eq!(r["faces"][0]["before"]["count"], json!({"u": 2, "v": 129}), "{r}");
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 2, "v": 103}), "{r}");
     let bound = r["faces"][0]["bound_mm"].as_f64().unwrap();
+    eprintln!("T3: bound at 100 spans {bound:e} mm in {} ms", r["ms"]);
     assert!(bound > 0.0 && bound <= 0.001, "{r}");
     run(&mut s, "edit.undo", json!({}));
     let why = refused(&mut s, json!({"faces": [on], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 20}, "tolerance": 0.001}));
@@ -147,7 +152,7 @@ fn a_wave_wall_rebuilt_in_a_solid_takes_its_caps_with_it() {
     let top: Vec<Value> = (0..=20)
         .map(|i| {
             let x = 5.0 * i as f64;
-            json!([x, 10.0 + 3.0 * (2.0 * std::f64::consts::PI * x / 19.0).sin()])
+            json!([x, 10.0 + 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * x / 19.0)])
         })
         .collect();
     let (first, last) = (top[0].clone(), top[20].clone());
@@ -161,7 +166,7 @@ fn a_wave_wall_rebuilt_in_a_solid_takes_its_caps_with_it() {
         (b.face_count(), b.edges(b.size() * 1e-2).unwrap().len())
     };
     let v0 = volume(&s, "Block");
-    let wall = [50.0, 10.0 + 3.0 * (2.0 * std::f64::consts::PI * 50.0 / 19.0).sin(), 10.0];
+    let wall = [50.0, 10.0 + 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 50.0 / 19.0), 10.0];
     let r = run(&mut s, "surface.rebuild", json!({"faces": [wall], "degree": {"u": 3, "v": 1}, "spans": {"u": 40, "v": 1}, "tolerance": 0.05}));
     let face = &r["faces"][0];
     let bound = face["bound_mm"].as_f64().unwrap();
@@ -180,7 +185,7 @@ fn two_lofts(s: &mut Session) {
     let points: Vec<Value> = (0..=8)
         .map(|i| {
             let x = 5.0 * i as f64;
-            json!([x, 3.0 * (2.0 * std::f64::consts::PI * x / 19.0).sin()])
+            json!([x, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * x / 19.0)])
         })
         .collect();
     run(s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Mid"}));
@@ -194,15 +199,17 @@ fn two_lofts(s: &mut Session) {
 }
 
 /// T5: the stitched sheet's shared edge. Rebuilding one face to four spans along the wave moves
-/// its boundary off the other face, which is not rebuilt: refused (held_edge). Both rebuilt with
-/// the same net, the edge is one curve of both (inner).
+/// its boundary off the other face, which is not rebuilt: refused (held_edge, decided before any
+/// bound). Both rebuilt with the same net, the edge is one curve of both (inner). Four cubic spans
+/// over x = 0…40 (h = 10 mm) miss the wave by about (5/384) h⁴ · 3 (2π/19)⁴ = 4.7 mm, so the
+/// tolerance is 5 mm: the bound is not what this test is about.
 #[test]
 fn a_shared_edge_is_held_by_both_faces_or_refused() {
     let mut s = Session::default();
     two_lofts(&mut s);
-    let low = [20.0, 3.0 * (2.0 * std::f64::consts::PI * 20.0 / 19.0).sin(), 10.0];
+    let low = [20.0, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 20.0 / 19.0), 10.0];
     let high = [20.0, low[1], 30.0];
-    let net = json!({"degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4}, "tolerance": 2.0});
+    let net = json!({"degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4}, "tolerance": 5.0});
     let mut one = net.clone();
     one["faces"] = json!([low]);
     let why = refused(&mut s, one);
@@ -230,10 +237,12 @@ fn a_trimmed_face_is_refused() {
     let mut s = Session::default();
     lens(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Hole"}));
-    run(&mut s, "sketch.circle.center", json!({"center": [70, 10], "radius": 3}));
+    // the XZ plane's second sketch axis is -Z: the hole's centre is at z = 10
+    run(&mut s, "sketch.circle.center", json!({"center": [70, -10], "radius": 3}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": 40, "symmetric": true, "operation": "cut"}));
-    let why = refused(&mut s, json!({"faces": [[60, 0, 10]], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}));
+    let cut = run(&mut s, "solid.extrude", json!({"sketch": "Hole", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+    assert_eq!(cut["changed_bodies"], json!(["Lens"]), "{cut}");
+    let why = refused(&mut s, json!({"faces": [[70, 8, 15]], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}));
     assert!(why.contains("trimmed"), "{why}");
 }
 

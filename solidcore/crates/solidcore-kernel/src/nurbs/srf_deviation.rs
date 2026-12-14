@@ -5,6 +5,8 @@
 //! | Rust                   | Upstream |
 //! |------------------------|----------|
 //! | [`certified_distance`] | none     |
+//! | [`certified_distance_in`] | none  |
+//! | [`patch_points`]       | none     |
 //!
 //! The surface form of [`crate::nurbs::crv_deviation::certified_distance`]. Both surfaces are
 //! moved into their own frame (minus the first's corner control point), cut into Bézier
@@ -23,11 +25,17 @@
 //! of `M`; the move into the frame `γ_2` of `M`; each difference's length a scaled norm
 //! rounded up by `γ_8`; a coordinate error `e` moves a point by at most `2 e`.
 //!
+//! The patches are made all at once, so their size is known from the knots before any is made
+//! ([`patch_points`]): a caller that takes surfaces it did not make bounds it first. Under a
+//! kernel ([`certified_distance_in`]) the work polls the kernel's cancel token at each row of
+//! patches.
+//!
 //! Deviations: none (no upstream counterpart). Non-rational 3D surfaces only, of degrees 1 to
 //! [`MAX_DEGREE`], their knot vectors clamped on one domain.
 
 use crate::error::query::QueryFailure;
 use crate::error::{Result, SolidError};
+use crate::kernel::Kernel;
 use crate::nurbs::crv_deviation::norm_up;
 use crate::nurbs::knots::MAX_DEGREE;
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
@@ -49,6 +57,45 @@ const OP: &str = "nurbs::srf_deviation::certified_distance";
 /// different domains; [`QueryFailure::BoundOverflows`] when the bound overflows the floating
 /// range; those of the refinement, the extraction and the elevation.
 pub fn certified_distance(a: &Surface, b: &Surface) -> Result<f64> {
+    distance(a, b, &|| Ok(()))
+}
+
+/// [`certified_distance`] under `k`: the same bound, the work polling `k`'s cancel token at each
+/// row of patches.
+///
+/// # Errors
+/// As [`certified_distance`]; `Cancelled` when `k` is cancelled.
+pub fn certified_distance_in(k: &Kernel, a: &Surface, b: &Surface) -> Result<f64> {
+    distance(a, b, &|| k.check_cancelled(OP))
+}
+
+/// The control points of the Bézier patches [`certified_distance`] cuts one surface into, for
+/// two surfaces whose knot vectors are `u` and `v` (each the pair's, on one domain) at the
+/// higher of their degrees `(q_u, q_v)`: the patches over the union of the pair's breakpoints,
+/// `(q_u + 1) (q_v + 1)` points each. Both surfaces are cut, so the bound holds twice that, and
+/// as many again while raising. `None` past `usize`.
+#[must_use]
+pub fn patch_points(u: [&[f64]; 2], v: [&[f64]; 2], (qu, qv): (usize, usize)) -> Option<usize> {
+    let patches = |[a, b]: [&[f64]; 2]| -> Option<usize> {
+        let (&lo, &hi) = (a.first()?, a.last()?);
+        let mut inner: Vec<f64> = a
+            .iter()
+            .chain(b)
+            .copied()
+            .filter(|&x| x > lo && x < hi)
+            .collect();
+        inner.sort_by(f64::total_cmp);
+        inner.dedup();
+        inner.len().checked_add(1)
+    };
+    patches(u)?
+        .checked_mul(qu.checked_add(1)?)?
+        .checked_mul(patches(v)?)?
+        .checked_mul(qv.checked_add(1)?)
+}
+
+/// [`certified_distance`], `poll` run at each row of patches.
+fn distance(a: &Surface, b: &Surface, poll: &dyn Fn() -> Result<()>) -> Result<f64> {
     check(a)?;
     check(b)?;
     let ends = |k: &[f64]| (k.first().copied(), k.last().copied());
@@ -82,8 +129,8 @@ pub fn certified_distance(a: &Surface, b: &Surface) -> Result<f64> {
     let degrees = (a.p().max(b.p()), a.q().max(b.q()));
     let size = largest_coordinate(a).max(largest_coordinate(b));
     let moved = gamma(2) * size;
-    let (pa, ea) = patches(a, b, degrees, size)?;
-    let (pb, eb) = patches(b, a, degrees, size)?;
+    let (pa, ea) = patches(a, b, degrees, size, poll)?;
+    let (pb, eb) = patches(b, a, degrees, size, poll)?;
     let mismatch = || {
         SolidError::query(OP, QueryFailure::Defect { why: "both surfaces are cut into Bézier patches at the union of their knots and raised to the same degrees, so their patches pair up span by span with nets of one size" })
     };
@@ -92,6 +139,7 @@ pub fn certified_distance(a: &Surface, b: &Surface) -> Result<f64> {
     }
     let mut largest = 0.0_f64;
     for (ra, rb) in pa.iter().zip(&pb) {
+        poll()?;
         if ra.len() != rb.len() {
             return Err(mismatch());
         }
@@ -187,12 +235,13 @@ fn missing(knots: &[f64], other: &[f64]) -> Vec<f64> {
 
 /// The Bézier patches of `s` over the union of its breakpoints and `other`'s, each raised to
 /// `degrees`, and the error each of their coordinates may carry (module docs), `size` the
-/// largest coordinate of both nets.
+/// largest coordinate of both nets; `poll` run at each row raised.
 fn patches(
     s: &Surface,
     other: &Surface,
     (qu, qv): (usize, usize),
     size: f64,
+    poll: &dyn Fn() -> Result<()>,
 ) -> Result<(Vec<Vec<Surface>>, f64)> {
     let mut refined = s.clone();
     let in_u = missing(s.u_knots(), other.u_knots());
@@ -225,6 +274,7 @@ fn patches(
     err += gamma(qu.saturating_add(qv).saturating_mul(8)) * (size + err);
     let mut raised = Vec::new();
     for row in &pieces {
+        poll()?;
         let mut out = Vec::new();
         for patch in row {
             let mut x = patch.clone();
@@ -349,5 +399,45 @@ mod tests {
             certified_distance(&s, &nan),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    /// solidcraft#32569's review: the patches' size is known before any is made, and it is
+    /// the size the bound makes.
+    #[test]
+    fn the_patch_points_are_those_the_bound_cuts_a_surface_into() {
+        let s = hill();
+        let more = insert_knots(&s, &[0.3, 0.5, 0.5, 0.7], Direction::U).unwrap();
+        let higher = elevate_degree(&more, 1, Direction::V).unwrap();
+        let degrees = (3, 4);
+        let (cut, _) = patches(&s, &higher, degrees, 1.0, &|| Ok(())).unwrap();
+        let made: usize = cut
+            .iter()
+            .flatten()
+            .map(|p| p.rows().map(<[CPoint]>::len).sum::<usize>())
+            .sum();
+        let counted = patch_points(
+            [s.u_knots(), higher.u_knots()],
+            [s.v_knots(), higher.v_knots()],
+            degrees,
+        );
+        // u: the breakpoints 0.3, 0.5, 0.7 and the hill's 0.5 once, four patches of 4 points;
+        // v: one patch of 5
+        assert_eq!(counted, Some(4 * 4 * 5));
+        assert_eq!(counted, Some(made));
+    }
+
+    /// solidcraft#32569's review: under a kernel the bound polls its cancel token.
+    #[test]
+    fn the_bound_under_a_cancelled_kernel_is_cancelled() {
+        let mut k = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let s = hill();
+        assert!(matches!(
+            certified_distance_in(&k, &s, &s),
+            Err(SolidError::Cancelled { .. })
+        ));
+        assert!(certified_distance_in(&Kernel::default(), &s, &s).is_ok());
     }
 }

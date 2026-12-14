@@ -1692,6 +1692,12 @@ impl ModelState {
         self.member_ends.get(&feature).map_or(&[], Vec::as_slice)
     }
 
+    /// What Rebuild Surface `feature` did in this evaluation: each face's nets and certified
+    /// bound, each edge's kind.
+    pub fn net_edit_report(&self, feature: u64) -> Option<&kernel::nets::NetEdited> {
+        self.net_edits.get(&feature)
+    }
+
     /// What dogbone `feature` relieved and skipped in this evaluation.
     pub fn dogbone_report(&self, feature: u64) -> Option<&crate::dogbone::DogboneReport> {
         self.dogbones.get(&feature)
@@ -1886,6 +1892,9 @@ pub struct ModelState {
     grown_pick: BTreeMap<u64, GrownFaces>,
     /// What each dogbone feature relieved and skipped (by feature id), for its result.
     pub(crate) dogbones: BTreeMap<u64, crate::dogbone::DogboneReport>,
+    /// What each Rebuild Surface did (by feature id): each face's nets and certified bound, each
+    /// edge's kind, for its result.
+    pub(crate) net_edits: BTreeMap<u64, kernel::nets::NetEdited>,
     /// What each Tab and Slot did (by feature id), for its result.
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
     /// What each Endplate Connector with a Mating Surface found (by feature id), for its result.
@@ -2096,6 +2105,7 @@ impl ModelState {
             cut_splits,
             slow_cuts,
             dogbones,
+            net_edits,
             tab_slots,
             mating,
             grown,
@@ -2134,6 +2144,7 @@ impl ModelState {
             cut_splits: cut_splits.clone(),
             slow_cuts: slow_cuts.clone(),
             dogbones: dogbones.clone(),
+            net_edits: net_edits.clone(),
             tab_slots: tab_slots.clone(),
             mating: mating.clone(),
             grown: grown.clone(),

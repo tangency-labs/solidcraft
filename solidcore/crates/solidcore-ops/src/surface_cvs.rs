@@ -19,10 +19,10 @@ pub use solidcore::nurbs::srf_basic::Direction;
 use solidcore::nurbs::srf_basic::{
     falloff_weight as kernel_falloff, FalloffShape, Surface as NurbSurface,
 };
-use solidcore::nurbs::srf_deviation::certified_distance;
+use solidcore::nurbs::srf_deviation::{certified_distance, certified_distance_in};
 use solidcore::nurbs::srf_match::{match_boundary, match_plane as kernel_match_plane};
 pub use solidcore::nurbs::srf_match::{MatchOrder, MatchRows, SeamBounds};
-use solidcore::nurbs::srf_rebuild::{refit, refit_budget};
+use solidcore::nurbs::srf_rebuild::{refit, refit_budget, refit_certificate};
 pub use solidcore::nurbs::srf_seam::SeamMismatch;
 use solidcore::nurbs::srf_seam::{seam_twins, Seam};
 use solidcore::nurbs::srf_tool::p3::remove_all_knots;
@@ -1603,8 +1603,9 @@ pub fn move_net(
 /// # Errors
 /// As [`control_net`]; [`Error::Unsupported`] for a rational surface; [`Error::Argument`] for
 /// a surface on knots not clamped (a periodic one), a degree of 0 or past the record's most, no
-/// spans, fewer than two or more than 4096 control points either way, more samples
-/// than [`REBUILD_MAX_SAMPLES`], or a `tol` not finite or negative; [`Error::PastTolerance`]
+/// spans, fewer than two or more than 4096 control points either way, more samples (or
+/// certificate patch points, [`refit_certificate`]) than [`REBUILD_MAX_SAMPLES`], or a `tol`
+/// not finite or negative; [`Error::PastTolerance`]
 /// with the bound when it is past `tol`; the kernel's status otherwise.
 pub fn rebuild(
     sheet: &Brep,
@@ -1637,7 +1638,7 @@ pub fn rebuild(
     if !(clamped(u, original.p()) && clamped(v, original.q())) {
         return Err(Error::Argument);
     }
-    let fitted = run("surface_cvs::rebuild", |_| {
+    let fitted = run("surface_cvs::rebuild", |k| {
         let mut unit = original.clone();
         let square = Rectangle {
             ul: 0.0,
@@ -1647,8 +1648,12 @@ pub fn rebuild(
         };
         unit.reparam_to_interval(square, Direction::U)?;
         unit.reparam_to_interval(square, Direction::V)?;
-        let fit = refit(&unit, degree, spans, REBUILD_MAX_SAMPLES)?;
-        let bound = certified_distance(&unit, &fit)?;
+        // the bound's patches are made all at once: sized from the knots first
+        if refit_certificate(&unit, degree, spans)?.is_none_or(|n| n > REBUILD_MAX_SAMPLES) {
+            return Ok(Err(Error::Argument));
+        }
+        let fit = refit(k, &unit, degree, spans, REBUILD_MAX_SAMPLES)?;
+        let bound = certified_distance_in(k, &unit, &fit)?;
         Ok(Ok((fit, bound)))
     })??;
     let (fit, bound) = fitted;

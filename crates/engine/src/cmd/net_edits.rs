@@ -13,7 +13,7 @@ use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
 use super::features::{add_feature, built_length, in_design_units};
-use crate::kernel::nets::{Continuity, EditLimits, FaceEdit, NetEdit, NetShape};
+use crate::kernel::nets::NetShape;
 use crate::params::{bad, expr, expr_problem};
 use crate::schema::control_net::{Uv, body_name};
 use crate::schema::net_edits::{
@@ -132,32 +132,21 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let model = s.model.state();
     let mb = model.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
-    let mut indices: Vec<usize> = Vec::with_capacity(local.len());
+    // every pick on a face of the body, named in the command's own words before the feature runs
     for pick in local {
-        let index = solidcraft_doc::appearance::face_index_at(&mb, pick.0)
-            .ok_or_else(|| bad(cmd, format!("no face of `{model_name}` at [{}, {}, {}]", pick.0.x, pick.0.y, pick.0.z)))?;
-        if !indices.contains(&index) {
-            indices.push(index);
-        }
+        solidcraft_doc::appearance::one_face_at(&mb, pick.0)
+            .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, pick.0, &held)))?;
     }
-    let edits: Vec<FaceEdit> = indices
-        .iter()
-        .map(|&face| FaceEdit {
-            face,
-            edit: NetEdit::Rebuild { degree: [degree.u as usize, degree.v as usize], spans: [spans.u as usize, spans.v as usize] },
-        })
-        .collect();
-    let limits = EditLimits {
-        tolerance: tolerance_mm,
-        continuity: match continuity {
-            RebuildContinuity::Keep => Continuity::Keep,
-            RebuildContinuity::G0 => Continuity::G0,
-        },
-    };
-    let (rebuilt, report) = crate::kernel::nets::edit_nets(&mb.body, &edits, &limits).map_err(|why| bad(cmd, format!("{why} ({})", why.code())))?;
+    // The feature's own evaluation is the one edit: its report is read back from the evaluated
+    // state, and a refusal is the feature's error.
     let mut out = add_feature(s, p, kind)?;
+    let id = out.get("feature").and_then(Value::as_u64);
+    let report = id
+        .and_then(|id| s.model.result(id).and_then(|res| res.state.net_edit_report(id)).cloned())
+        .ok_or_else(|| bad(cmd, "the rebuild made no report"))?;
     let after = s.model.state();
-    let names = after.body(&model_name).map(solidcraft_doc::naming::face_names).unwrap_or_default();
+    let rebuilt = after.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}` after the rebuild")))?;
+    let names = solidcraft_doc::naming::face_names(rebuilt);
     let faces = report
         .faces
         .iter()
@@ -168,7 +157,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
             after: net(e.after),
             bound_mm: e.bound,
             area_mm2_before: super::measure_exact::face_area(&mb.body, e.face),
-            area_mm2_after: super::measure_exact::face_area(&rebuilt, e.face),
+            area_mm2_after: super::measure_exact::face_area(&rebuilt.body, e.face),
         })
         .collect::<Vec<_>>();
     let edges = report

@@ -24,12 +24,14 @@
 //! Deviations: none (no upstream counterpart).
 
 use crate::error::{Result, SolidError};
+use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::crv_basic::Boundary;
 use crate::nurbs::crv_fit::p1::approx_knots;
 use crate::nurbs::knots::{clamped_uniform, KnotVector, Side, MAX_DEGREE};
 use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::{Direction, Surface};
+use crate::nurbs::srf_deviation::patch_points;
 use crate::nurbs::srf_tool::p1::insert_knots;
 use crate::nurbs::srf_tool::p2::elevate_degree;
 
@@ -75,7 +77,8 @@ pub fn refit_budget(degree: [usize; 2], spans: [usize; 2]) -> Option<usize> {
 ///
 /// # Errors
 /// `InvalidInput` for ends not finite or not rising, the unit vector's refusals, and knots that
-/// do not rise once placed (a domain too narrow for the count).
+/// do not rise once placed where the unit vector's rise (a domain too narrow for the count: two
+/// inner knots, or an inner knot and an end, one number).
 pub fn uniform_on(count: usize, degree: usize, [a, b]: [f64; 2]) -> Result<Vec<f64>> {
     if !(a.is_finite() && b.is_finite() && a < b) {
         return Err(SolidError::invalid_input(
@@ -103,7 +106,17 @@ pub fn uniform_on(count: usize, degree: usize, [a, b]: [f64; 2]) -> Result<Vec<f
             }
         })
         .collect();
-    if !placed.windows(2).all(|w| matches!(w, [x, y] if x <= y)) {
+    // each knot as far above the one before as the unit vector's is: equal where they repeat
+    // (the clamped ends), strictly above where they rise
+    let rises = unit
+        .windows(2)
+        .zip(placed.windows(2))
+        .all(|pair| match pair {
+            ([t, s], [x, y]) if t == s => x == y,
+            ([_, _], [x, y]) => x < y,
+            _ => false,
+        });
+    if !rises {
         return Err(SolidError::invalid_input(
             OP,
             "a domain too narrow for its knots",
@@ -131,16 +144,47 @@ fn ends(knots: &[f64]) -> Result<[f64; 2]> {
     }
 }
 
+/// The control points of the Bézier patches the certified bound of `s` against its refit to
+/// `degree` with `spans` cuts each surface into ([`patch_points`]), from the knots alone, before
+/// any fit: a caller bounds the certificate by it as it bounds the fit by [`refit_budget`].
+/// `None` where [`refit_count`] refuses, or past `usize`.
+///
+/// # Errors
+/// `InvalidInput` for knots not clamped; those of [`uniform_on`].
+pub fn refit_certificate(
+    s: &Surface,
+    degree: [usize; 2],
+    spans: [usize; 2],
+) -> Result<Option<usize>> {
+    if !(clamped(s.u_knots(), s.p()) && clamped(s.v_knots(), s.q())) {
+        return Err(SolidError::invalid_input(OP, "knots not clamped"));
+    }
+    let [du, dv] = degree;
+    let [su, sv] = spans;
+    let (Some(nu), Some(nv)) = (refit_count(du, su), refit_count(dv, sv)) else {
+        return Ok(None);
+    };
+    let uk = uniform_on(nu, du, ends(s.u_knots())?)?;
+    let vk = uniform_on(nv, dv, ends(s.v_knots())?)?;
+    Ok(patch_points(
+        [s.u_knots(), &uk],
+        [s.v_knots(), &vk],
+        (s.p().max(du), s.q().max(dv)),
+    ))
+}
+
 /// `s` refitted to `degree` (u, v) with `spans` (u, v) spans of one length each way over its own
 /// domain ([`uniform_on`]): the least-squares fit through its boundary rows of its samples at
 /// even steps of each parameter, four per control point each way and one more (module docs).
-/// The result is on the very same domain as `s`, its knots' ends the same numbers.
+/// The result is on the very same domain as `s`, its knots' ends the same numbers. The work
+/// polls `k`'s cancel token at each column and row it fits.
 ///
 /// # Errors
 /// `InvalidInput` for a rational surface, knots not clamped, a degree or span count
-/// [`refit_count`] refuses, more samples than `max_samples` (rows times columns); those of the
-/// evaluation and the fits.
+/// [`refit_count`] refuses, more samples than `max_samples` (rows times columns); `Cancelled`
+/// when `k` is cancelled; those of the evaluation and the fits.
 pub fn refit(
+    k: &Kernel,
     s: &Surface,
     degree: [usize; 2],
     spans: [usize; 2],
@@ -181,6 +225,7 @@ pub fn refit(
     // the samples, row a at u = pu[a], column b at v = pv[b]
     let mut grid: Vec<Vec<Vec3>> = Vec::new();
     for &a in &pu {
+        k.check_cancelled(OP)?;
         grid.push(
             pv.iter()
                 .map(|&b| s.eval(a, b, Side::Left, Side::Left))
@@ -191,6 +236,7 @@ pub fn refit(
     let knots_u = KnotVector::from_slice(&uk)?;
     let mut along_u: Vec<Vec<Vec3>> = (0..nu).map(|_| Vec::new()).collect();
     for b in 0..mv {
+        k.check_cancelled(OP)?;
         let column: Vec<Vec3> = grid.iter().filter_map(|row| row.get(b).copied()).collect();
         let fit = approx_knots(&column, &pu, &knots_u, nu.saturating_sub(1), du)?;
         for (row, p) in along_u.iter_mut().zip(fit.cpts()) {
@@ -201,6 +247,7 @@ pub fn refit(
     let knots_v = KnotVector::from_slice(&vk)?;
     let mut net: Vec<Vec<CPoint>> = Vec::new();
     for row in &along_u {
+        k.check_cancelled(OP)?;
         let fit = approx_knots(row, &pv, &knots_v, nv.saturating_sub(1), dv)?;
         net.push(fit.cpts().to_vec());
     }
@@ -219,8 +266,8 @@ pub fn refit(
             continue;
         };
         let along = if at_u { m } else { n };
-        for k in 0..=along {
-            let (i, j) = if at_u { (index, k) } else { (k, index) };
+        for c in 0..=along {
+            let (i, j) = if at_u { (index, c) } else { (c, index) };
             *out.cpt_mut(i, j)? = CPoint::from_point(p);
         }
     }
@@ -397,6 +444,41 @@ mod tests {
         );
         assert!(uniform_on(7, 3, [1.0, 1.0]).is_err());
         assert!(uniform_on(7, 3, [f64::NAN, 1.0]).is_err());
+        // solidcraft#32569's review: a domain one step wide places the inner knots on the end,
+        // which repeat where the unit vector's rise
+        let narrow = [1.0, 1.0_f64.next_up()];
+        assert!(uniform_on(3, 1, narrow).is_err());
+        assert!(
+            uniform_on(2, 1, narrow).is_ok(),
+            "no inner knot to collapse"
+        );
+    }
+
+    /// solidcraft#32569's review: the certificate's size is counted from the knots before any
+    /// fit: the union of the surface's breakpoints and the refit's, at the higher degrees.
+    #[test]
+    fn a_refit_s_certificate_is_counted_before_the_fit() {
+        let s = bent();
+        // u on [0, 2]: the refit's 0.5, 1, 1.5, four patches; v on [1, 4]: 2.5, two patches;
+        // degrees 3 and 4
+        assert_eq!(
+            refit_certificate(&s, [2, 4], [4, 2]).unwrap(),
+            Some(4 * 4 * 2 * 5)
+        );
+        assert_eq!(refit_certificate(&s, [3, 3], [0, 1]).unwrap(), None);
+    }
+
+    /// solidcraft#32569's review: the refit polls its kernel's cancel token.
+    #[test]
+    fn a_refit_under_a_cancelled_kernel_is_cancelled() {
+        let mut k = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        assert!(matches!(
+            refit(&k, &bent(), [3, 3], [1, 1], 1 << 20),
+            Err(SolidError::Cancelled { .. })
+        ));
     }
 
     /// A surface refitted into a space that holds it comes back itself, on its own domain: the
@@ -404,7 +486,7 @@ mod tests {
     #[test]
     fn a_patch_refitted_into_its_own_space_is_itself_on_its_domain() {
         let s = bent();
-        let r = refit(&s, [3, 3], [1, 1], 1 << 20).unwrap();
+        let r = refit(&Kernel::default(), &s, [3, 3], [1, 1], 1 << 20).unwrap();
         assert_eq!(
             (r.u_knots().first(), r.u_knots().last()),
             (Some(&0.0), Some(&2.0))
@@ -416,7 +498,7 @@ mod tests {
         let bound = certified_distance(&s, &r).unwrap();
         assert!(bound < 1e-12, "{bound}");
         // a finer space holds it too
-        let finer = refit(&s, [3, 4], [3, 2], 1 << 20).unwrap();
+        let finer = refit(&Kernel::default(), &s, [3, 4], [3, 2], 1 << 20).unwrap();
         assert!(certified_distance(&s, &finer).unwrap() < 1e-12);
     }
 
@@ -425,7 +507,7 @@ mod tests {
     #[test]
     fn a_coarser_refit_keeps_the_corners_and_minds_the_budget() {
         let s = bent();
-        let r = refit(&s, [1, 1], [1, 1], 1 << 20).unwrap();
+        let r = refit(&Kernel::default(), &s, [1, 1], [1, 1], 1 << 20).unwrap();
         assert_eq!((r.n(), r.m()), (1, 1));
         for (i, j, ri, rj) in [(0, 0, 0, 0), (3, 0, 1, 0), (0, 3, 0, 1), (3, 3, 1, 1)] {
             let (p, q) = (s.cpt(i, j).unwrap(), r.cpt(ri, rj).unwrap());
@@ -438,7 +520,7 @@ mod tests {
             certified_distance(&s, &r).unwrap() > 0.01,
             "the bend is not bilinear"
         );
-        assert!(refit(&s, [3, 3], [100, 100], 1000).is_err());
+        assert!(refit(&Kernel::default(), &s, [3, 3], [100, 100], 1000).is_err());
     }
 
     /// A pole (a side whose row is one point) stays one point, exactly, in a refit that moves the
@@ -450,7 +532,7 @@ mod tests {
         for j in 0..=s.m() {
             *s.cpt_mut(0, j).unwrap() = apex;
         }
-        let r = refit(&s, [2, 3], [3, 2], 1 << 20).unwrap();
+        let r = refit(&Kernel::default(), &s, [2, 3], [3, 2], 1 << 20).unwrap();
         for j in 0..=r.m() {
             assert_eq!(r.cpt(0, j).unwrap(), apex, "point {j} of the pole row");
         }

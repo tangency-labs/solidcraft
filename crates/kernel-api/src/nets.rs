@@ -333,7 +333,12 @@ pub enum Continuity {
     /// that would lose that order is refused ([`NetEditRefused::ContinuityLost`]).
     #[default]
     Keep,
-    /// Position only: the faces still meet, and any loss of tangency is reported, not refused.
+    /// Position only. Every edge stays shut: a held edge is exactly where it was; a free, seam
+    /// or inner edge is one curve of its uses; a followed edge moves by at most its face's
+    /// certified bound (the bound holds at every parameter of the face's box, its boundary
+    /// included) and stays on the unpicked neighbour's surface within the body's tolerance.
+    /// Tangency and curvature are neither kept nor measured (each edge reports how far it
+    /// moved, [`EdgeEdited`]).
     G0,
 }
 
@@ -447,8 +452,9 @@ pub enum NetEditRefused {
     /// also where not even G0 was met at a station).
     #[error("edge {edge} would go from G{before} to G{after} (normals {angle_before_deg:.3}° apart before, {angle_after_deg:.3}° after)")]
     ContinuityLost { edge: usize, before: u8, after: u8, angle_before_deg: f64, angle_after_deg: f64 },
-    /// The fit would sample more points than the kernel takes, for one face or for the whole edit.
-    #[error("the fit would sample {samples} points, more than the {max} it takes")]
+    /// The fit would sample more points, or its certified bound cut the surfaces into more patch
+    /// points, than the kernel takes, for one face or for the whole edit.
+    #[error("the fit or its certificate would take {samples} points, more than the {max} it takes")]
     TooManySamples { samples: usize, max: usize },
     /// An argument the kernel refuses: a degree, span count or tolerance out of range, no face, a
     /// face named twice.

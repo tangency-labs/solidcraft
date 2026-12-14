@@ -1090,7 +1090,7 @@ mod tests {
                 ]
             })
             .collect();
-        let knots: Vec<f64> = (0..around + degree + 1).map(|k| k as f64).collect();
+        let knots: Vec<f64> = (0..=around + degree).map(|k| k as f64).collect();
         let mut s = NurbSurface::new(rows, degree, 1, knots, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
         crate::nurbs::iges::clamp_surface(&mut s, [degree as f64, (4 + degree) as f64], [0.0, 1.0])
             .unwrap();
