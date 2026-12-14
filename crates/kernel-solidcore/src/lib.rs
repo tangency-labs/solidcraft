@@ -73,6 +73,8 @@ pub use surfaces::{loft_sheet_end_frames, loft_shown};
 pub use swept_volume::swept_volume;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
+#[cfg(test)]
+mod closing_groups_tests;
 mod continuity;
 mod continuity_order;
 #[cfg(test)]
@@ -130,6 +132,14 @@ mod issue_1510_tests;
 #[cfg(test)]
 mod issue_2005_tests;
 #[cfg(test)]
+mod issue_29693_tests;
+#[cfg(test)]
+mod issue_29710_tests;
+#[cfg(test)]
+mod issue_29879_tests;
+#[cfg(test)]
+mod issue_29948_tests;
+#[cfg(test)]
 mod issue_616_tests;
 #[cfg(test)]
 mod issue_674_tests;
@@ -174,6 +184,7 @@ pub mod ops;
 #[cfg(test)]
 mod outline_tests;
 mod par;
+mod pull_side;
 #[cfg(test)]
 mod split_cone_tests;
 #[cfg(test)]
@@ -187,6 +198,7 @@ pub use par::map_with_local_pools;
 #[cfg(test)]
 mod display_plan_tests;
 mod foot_blend;
+mod kernel_case;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
@@ -222,6 +234,7 @@ mod sphere_area_tests;
 mod sphere_lens_tests;
 pub mod splitface;
 mod step;
+mod step_crossing;
 mod step_in;
 mod step_out;
 mod stitch_split;
@@ -292,6 +305,7 @@ pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
+pub use blend::{FilletOverflow, fillet_overflow_scope};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
@@ -305,6 +319,7 @@ pub use blend_variable::taper;
 pub use body::Body;
 pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
+pub use body::ContactMeshes;
 pub use body::DISPLAY_ANGLE;
 pub use body::DisplayShare;
 pub use body::EdgeCurve;
@@ -318,8 +333,8 @@ pub use body::MeshSpec;
 pub use body::MeshTolerance;
 pub use body::OUTLINE_TRIM_SAMPLES;
 pub use body::Paint;
+pub use body::PhysicalMaterial;
 pub use body::PlanStats;
-pub use body::PlanarFaces;
 pub use body::PointClass;
 pub use body::RayPick;
 pub use body::Refusal;
@@ -337,6 +352,7 @@ pub use body::placed_mesh;
 pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
 pub use body::transformed_plan;
+pub use body::{CurvedFaces, FaceModes, PlanarFaces};
 pub use body::{KernelFormMask, KernelForms, LetGoForm, WeakBodyIdentity};
 pub use boundary::Boundary;
 pub use boundary::boundary_patch;
@@ -403,12 +419,14 @@ pub use curvature_comb::edge_comb;
 pub use curvature_comb::edge_distance;
 pub use curvature_comb::edge_middle;
 pub use curvature_comb::edge_middle_offset;
+pub use curvature_comb::face_min_radius;
 pub use curvature_comb::iso_comb;
 pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown};
 pub use distance::BodyDistance;
 pub use distance::DistanceShape;
 pub use distance::Members;
 pub use distance::body_distance;
+pub use distance::body_distance_from_mesh;
 pub use distance::edges_closest;
 pub use distance::faces_closest;
 pub use distance::interiors_disjoint;
@@ -522,10 +540,13 @@ pub use offset::with_same_surface;
 pub use offset_curve::FaceOffset;
 pub use offset_curve::OffsetFrom;
 pub use offset_curve::offset_on_face;
+pub use offset_curve::offset_on_face_to;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::behind_planes;
+pub use ops::behind_planes_with;
 pub use ops::half_space;
+pub use ops::half_space_with;
 pub use ops::intersect_prism;
 pub use ops::join_apart;
 pub use ops::overlapping_piece_pairs;
@@ -610,6 +631,8 @@ pub use solidcraft_kernel_api::EdgeExact;
 pub use solidcraft_kernel_api::FaceExact;
 pub use solidcraft_kernel_api::body_values::EdgeCurveKind;
 pub use solidcraft_kernel_api::body_values::MaterialSides;
+/// What [`fillet_overflow_scope`] holds.
+pub use solidcraft_smlib::OverflowScope as OverflowScopeHandle;
 pub use solidcraft_smlib::hold_a_kernel;
 pub use solidcraft_smlib::start;
 pub use solidcraft_smlib::stop::Stop;
@@ -623,6 +646,7 @@ pub use solidcraft_smlib::trace as smlib_trace;
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::write_kernel_profiles;
 
+pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
@@ -636,9 +660,12 @@ pub use splitface::{FieldKind, PieceSides, split_piece_sides};
 pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;
+pub use step_crossing::SolidcoreStepCrossing;
+pub use step_in::FileMaterial;
 pub use step_in::HealedBody;
 pub use step_in::ImportCheckProgress;
 pub use step_in::ImportCheckStage;
+pub use step_in::ImportCheckWait;
 pub use step_in::ImportChecks;
 pub use step_in::ImportHeals;
 pub use step_in::ImportIssue;
@@ -657,6 +684,7 @@ pub use step_in::StepImport;
 pub use step_in::StepMetadata;
 pub use step_in::StepNode;
 pub use step_in::StepReading;
+pub use step_in::finish_kept_imports;
 pub use step_in::forget_recent_step_imports;
 /// The memory a STEP file may need, checked before it is opened to warn about it (#15588).
 pub use step_in::p21::check_memory as step_check_memory;
@@ -672,6 +700,7 @@ pub use step_in::records::RecordMesh;
 pub use step_in::records::RecordsDigest;
 pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::records_digest;
 pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;
@@ -721,6 +750,7 @@ pub use surface_extend::ExtendMode;
 pub use surface_extend::ExtendOptions;
 pub use surface_extend::LAW_ANGLE_LIMIT;
 pub use surface_extend::extend_surface;
+pub use surface_extend::extend_surface_growing_target;
 pub use surface_kind::AxialPiece;
 pub use surface_kind::AxisSpread;
 pub use surface_kind::CommonAxis;
@@ -728,8 +758,10 @@ pub use surface_kind::EdgeCircle;
 pub use surface_kind::FaceLabel;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
+pub use surface_kind::RimCircle;
 pub use surface_kind::RoundFeature;
 pub use surface_kind::axial_face_section;
+pub use surface_kind::circle_edge_at;
 pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
@@ -744,12 +776,14 @@ pub use surface_kind::meeting_levels;
 pub use surface_kind::meeting_levels_on_axis;
 pub use surface_kind::points_round_axis;
 pub use surface_kind::revolved_face_section;
+pub use surface_kind::rim_circle;
 pub use surface_kind::same_exact_surface;
 pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
+pub use surface_kind::weld_section_ends;
 pub use surface_offset::offset_surface;
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
@@ -806,7 +840,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, rounded_parts};
+pub use surfaces::{check_round_picks, rounded_parts, sewn_along_whole_edges};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;
@@ -843,8 +877,10 @@ pub use tspline::nurbs_region_sheet_with_planar_support;
 pub use tspline::nurbs_sheet;
 pub use tspline::tspline_sheet;
 pub use validation::CheckFailure;
+pub use validation::Checked;
 pub use validation::FailedTest;
 pub use validation::KeptCheck;
+pub use validation::NotChecked;
 pub use validation::Recorded;
 pub use validation::Validation;
 pub use validation::check_kept;

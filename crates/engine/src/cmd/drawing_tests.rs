@@ -23,6 +23,63 @@ fn design() -> Session {
     s
 }
 
+#[test]
+fn drawing_short_reply_counts_views_on_each_sheet() {
+    let mut s = design();
+    let made = run(&mut s, "drawing.create", json!({"name": "Plate drawing", "standard_views": true, "reply": "short"}));
+    let inspected = run(&mut s, "drawing.inspect", json!({}));
+    let first = inspected["sheets"][0]["id"].clone();
+    assert_eq!(made, json!({"id": inspected["id"], "name": "Plate drawing", "sheets": [{"id": first, "name": "Sheet 1", "views": 4}]}));
+    let other = run(&mut s, "drawing.sheet.add", json!({"name": "Other"}))["sheet"].clone();
+    run(&mut s, "drawing.view.base", json!({"sheet": other, "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let empty = run(&mut s, "drawing.sheet.add", json!({"name": "Empty"}))["sheet"].clone();
+    run(&mut s, "drawing.close", json!({}));
+    let opened = run(&mut s, "drawing.open", json!({"drawing": made["id"], "reply": "short"}));
+    assert_eq!(
+        opened,
+        json!({"id": made["id"], "name": "Plate drawing", "sheets": [
+            {"id": first, "name": "Sheet 1", "views": 4},
+            {"id": other, "name": "Other", "views": 1},
+            {"id": empty, "name": "Empty", "views": 0}
+        ]})
+    );
+}
+
+#[test]
+fn drawing_short_reply_keeps_full_replies_by_default() {
+    let mut s = design();
+    for params in [json!({}), json!({"reply": "full"})] {
+        let made = run(&mut s, "drawing.create", params);
+        assert_eq!(made, run(&mut s, "drawing.inspect", json!({})));
+        assert!(made["sheets"][0]["title_block_cells"].as_array().is_some_and(|cells| !cells.is_empty()));
+        for reply in [None, Some("full")] {
+            run(&mut s, "drawing.close", json!({}));
+            let mut params = json!({"drawing": made["id"]});
+            if let Some(reply) = reply {
+                params["reply"] = json!(reply);
+            }
+            assert_eq!(run(&mut s, "drawing.open", params), made);
+        }
+    }
+}
+
+#[test]
+fn drawing_short_reply_refuses_invalid_options_before_changes() {
+    let mut s = design();
+    let first = run(&mut s, "drawing.create", json!({"name": "First", "reply": "short"}));
+    run(&mut s, "drawing.create", json!({"name": "Second", "reply": "short"}));
+    let (before, open, undo) = (s.doc.clone(), s.open_drawing, s.undo.len());
+    for reply in [json!("brief"), json!(null), json!(true), json!(1), json!([]), json!({})] {
+        for (command, params) in [("drawing.create", json!({"reply": reply})), ("drawing.open", json!({"drawing": first["id"], "reply": reply}))] {
+            let error = refused(&mut s, command, params);
+            assert!(error.contains("reply"), "{error}");
+            assert!(Arc::ptr_eq(&s.doc, &before));
+            assert_eq!(s.open_drawing, open);
+            assert_eq!(s.undo.len(), undo);
+        }
+    }
+}
+
 /// A through-hole gives the front view one automatic centre mark beside the manual centre line.
 #[test]
 fn centre_annotations_use_the_iso_chain_on_iso_sheets() {
@@ -1391,6 +1448,7 @@ fn inspect_lists_each_sheets_views_in_order() {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     // Inspect only lists it, so the part it numbers needn't be in the design.
     let edge = ModelEdge { body: "Block".into(), origin_feature: s.doc.features[0].id, name: "edge".into(), path: vec![1] };
@@ -1534,6 +1592,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     for _ in 1..MAX_VIEW_DEPTH {
         let id = d.allocate_id(&mut source).unwrap();
@@ -1550,6 +1609,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         })]);
         made.push(id);
     }
@@ -1572,6 +1632,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     };
     let more: Vec<Arc<View>> = (d.views.len()..MAX_VIEWS).map(|_| Arc::new(base(d.allocate_id(&mut source).unwrap()))).collect();
     let mut many = d.clone();
@@ -2168,6 +2229,32 @@ fn deleting_drawing_objects_finishes_sheet_mode_but_erasing_sketch_geometry_pres
     assert_eq!((event.sketch, event.view), (entry.sketch, Some(2)));
     assert!(s.active_sheet_sketch.is_none());
     assert!(s.doc.drawing(entry.drawing).unwrap().sheet_sketch(entry.sketch).is_none());
+}
+
+/// #31717 on a sheet: a box round the first two of three joined lines of a sheet sketch takes
+/// them and all their ends. Delete takes the two lines and their own ends; the third line and the
+/// end it shares stay, as in a model sketch.
+#[test]
+fn a_box_round_two_of_three_joined_sheet_sketch_lines_deletes_only_those_two() {
+    let (mut s, _) = hosted_sheet_editor(true);
+    let entry = s.active_sheet_sketch.clone().unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[20,0],[30,10]]}));
+    let sketch = |s: &Session| s.doc.drawing(entry.drawing).unwrap().sheet_sketch(entry.sketch).unwrap().sketch.clone();
+    let k = sketch(&s);
+    assert_eq!(k.curves.len(), 3, "three joined lines");
+    let ends: Vec<Vec<String>> = k.curves.iter().map(|c| c.kind.point_ids().iter().map(|&q| k.points[q].id.clone()).collect()).collect();
+    let lines: Vec<String> = k.curves.iter().map(|c| c.id.clone()).collect();
+    let shared = ends[1].iter().find(|q| ends[2].contains(q)).cloned().unwrap();
+    let mut items: Vec<Value> = lines[..2].iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+    let mut points: Vec<String> = ends[0].iter().chain(&ends[1]).cloned().collect();
+    points.sort();
+    points.dedup();
+    items.extend(points.iter().map(|id| json!({"type": "sketch_point", "id": id})));
+    run(&mut s, "selection.delete", json!({ "items": items }));
+    let k = sketch(&s);
+    assert_eq!(k.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), vec![lines[2].clone()], "only the third line stays");
+    assert!(k.point_index(&shared).is_some(), "the end it shares stays with it");
+    assert!(points.iter().filter(|q| **q != shared).all(|q| k.point_index(q).is_none()), "the two lines' own ends go");
 }
 
 /// A 40 by 20 paper-mm rectangle with an optional 10 by 10 hole.
@@ -5501,6 +5588,45 @@ fn a_drawing_file_opens_on_the_design_it_draws_and_saves_back_to_its_file() {
     // Opened again on the same design, the drawing is the one already there.
     let again = run(&mut opened, "drawing.open_file", json!({"path": file}));
     assert_eq!((opened.doc.drawings.len(), &again["drawing"]), (1, &made["id"]));
+}
+
+/// A design recovered after a crash still keeps its drawing in the drawing file: saving writes it
+/// there and leaves it out of the design's file.
+#[test]
+fn a_recovered_design_keeps_its_drawing_in_the_drawing_file() {
+    let folder = Folder::new("drawing-file-recovery");
+    let (part, file, recovery) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("recovery"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "parameters.add", json!({"name": "unsaved", "expression": "1 mm"}));
+    let mut autosave = crate::recovery::Autosaver::new(std::path::Path::new(&recovery), std::time::Duration::ZERO).unwrap();
+    assert!(autosave.save(&s).unwrap());
+    // The drawing moves to its own file after that copy: the next one records it.
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    autosave.save(&s).unwrap();
+    let id = autosave.id.clone();
+    drop(autosave);
+    // A list as long as many long paths make it, past an entry's 1 MiB, is still read.
+    let list = std::path::Path::new(&recovery).join(format!("{id}.drawings"));
+    let mut kept: std::collections::BTreeMap<u64, String> = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+    kept.extend((1..600).map(|i| (u64::MAX - i, format!("{}.scdwg", "x".repeat(2000)))));
+    std::fs::write(&list, serde_json::to_vec(&kept).unwrap()).unwrap();
+
+    let mut recovered = Session::default();
+    run(&mut recovered, "doc.recover", json!({"dir": recovery, "id": id}));
+    let drawing = recovered.doc.drawings[0].id;
+    run(&mut recovered, "drawing.open", json!({"drawing": solidcraft_doc::ids::encode(drawing)}));
+    run(&mut recovered, "drawing.set", json!({"name": "Renamed"}));
+    run(&mut recovered, "file.save", json!({}));
+    assert!(solidcraft_io::read_design(&std::fs::read(&part).unwrap()).unwrap().drawings.is_empty(), "the part's file leaves it out");
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Renamed");
+    run(&mut recovered, "doc.recovery_discard", json!({"dir": recovery, "id": id}));
+    assert_eq!(
+        std::fs::read_dir(&recovery).unwrap().filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_none_or(|x| x != "lock"))).count(),
+        0
+    );
 }
 
 /// A drawing file opens only on the design it draws, and only a saved design keeps one.

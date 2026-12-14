@@ -38,8 +38,9 @@ pub(crate) enum Operand {
     Made(Vec<Vec<String>>),
     /// A moved copy of a body another feature (`feature`) builds, instance `instance` of a
     /// pattern or mirror of that feature: its faces named by their roles in that feature
-    /// (`F<feature>:<role>@F<pattern>.<instance>`).
-    CopiedTool { roles: Vec<Vec<String>>, feature: u64, instance: usize },
+    /// (`F<feature>:<role>@F<pattern>.<instance>`). `source` names the specific output body
+    /// copied when `feature` builds multiple bodies.
+    CopiedTool { roles: Vec<Vec<String>>, feature: u64, instance: usize, source: Option<String> },
     /// A body another feature (`feature`) builds, built again by this one in its place (a frame
     /// member with its ends trimmed): its faces keep that feature's names (`F<feature>:<role>`).
     Rebuilt { roles: Vec<Vec<String>>, feature: u64 },
@@ -168,14 +169,22 @@ impl Lineage {
     /// This lineage for a moved copy of what feature `feature` built (instance `instance` of a
     /// pattern or mirror of it): the faces it built are named as that feature's, copied.
     pub(crate) fn copied(&self, feature: u64, instance: usize) -> Lineage {
+        self.copied_from(feature, instance, None)
+    }
+
+    /// [`Lineage::copied`] recording which output body `source` of `feature` was copied.
+    pub(crate) fn copied_from(&self, feature: u64, instance: usize, source: Option<&str>) -> Lineage {
+        let source = source.map(str::to_owned);
         let operands = self
             .operands
             .iter()
             .map(|op| match op.as_ref() {
-                Operand::Made(roles) => Arc::new(Operand::CopiedTool { roles: roles.clone(), feature, instance }),
+                Operand::Made(roles) => Arc::new(Operand::CopiedTool { roles: roles.clone(), feature, instance, source: source.clone() }),
                 // A sheet's faces are named by what made them in the sheet: no copy has them.
                 Operand::Grown { faces, .. } => Arc::new(Operand::Made(vec![Vec::new(); faces.len()])),
-                Operand::Rebuilt { roles, feature: built } => Arc::new(Operand::CopiedTool { roles: roles.clone(), feature: *built, instance }),
+                Operand::Rebuilt { roles, feature: built } => {
+                    Arc::new(Operand::CopiedTool { roles: roles.clone(), feature: *built, instance, source: source.clone() })
+                }
                 _ => op.clone(),
             })
             .collect();
@@ -357,8 +366,8 @@ impl Traced {
                 let renamed = match operand.as_ref() {
                     Operand::Made(roles) if was_numbered(feature) => Operand::Made(numbered(roles)),
                     // A copy's faces were numbered as its source's, after the copy (`@F<pattern>.<k>`).
-                    Operand::CopiedTool { roles, feature, instance } if was_numbered(*feature) => {
-                        Operand::CopiedTool { roles: numbered(roles), feature: *feature, instance: *instance }
+                    Operand::CopiedTool { roles, feature, instance, source } if was_numbered(*feature) => {
+                        Operand::CopiedTool { roles: numbered(roles), feature: *feature, instance: *instance, source: source.clone() }
                     }
                     _ => continue,
                 };
@@ -369,10 +378,27 @@ impl Traced {
     }
 
     /// `copy`, this tool moved: instance `instance` of a pattern or mirror of feature `feature`,
-    /// which built it.
-    pub fn copied(&self, copy: Body, feature: u64, instance: usize) -> Traced {
-        let lineage = self.lineage.as_ref().and_then(|l| Lineage::step(&copy, &[&l.copied(feature, instance)]));
+    /// which built it, recording which output body `source` of `feature` was copied.
+    pub fn copied_from(&self, copy: Body, feature: u64, instance: usize, source: Option<&str>) -> Traced {
+        let lineage = self.lineage.as_ref().and_then(|l| Lineage::step(&copy, &[&l.copied_from(feature, instance, source)]));
         Traced { body: copy, lineage, recipe: None }
+    }
+
+    /// This copy with the faces it copies from another feature's body left unnamed (as
+    /// [`Lineage::copied`] leaves a sheet's): a part of it that a feature cuts into other bodies
+    /// must not make them count as copies of that body ([`Operand::CopiedTool`]) (#30184).
+    pub fn uncopied(mut self) -> Traced {
+        if let Some(lineage) = &mut self.lineage {
+            lineage.operands = lineage
+                .operands
+                .iter()
+                .map(|op| match op.as_ref() {
+                    Operand::CopiedTool { roles, .. } => Arc::new(Operand::Made(vec![Vec::new(); roles.len()])),
+                    _ => op.clone(),
+                })
+                .collect();
+        }
+        self
     }
 
     /// This tool, built by `recipe`.

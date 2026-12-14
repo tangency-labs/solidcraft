@@ -125,82 +125,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Align { bodies, from, to, from_normal, to_normal, flip, from_plane, to_plane, axes, from_frame, to_frame, angle } => {
-            // A plane on either side is worked out now, so the bodies follow it when it moves.
-            let (mut from, mut from_normal) = (from.0, from_normal.and_then(|n| n.normalized()));
-            if let Some(p) = from_plane {
-                let pl = doc.resolve_plane_in(vals, p, 0, f.component, Some(&*st))?;
-                (from, from_normal) = (pl.origin, Some(pl.normal()));
-            }
-            // So is a frame (#6257): its origin and z, found again from the geometry.
-            if let Some(fr) = from_frame {
-                let (o, z) = fr.resolve(doc, st)?;
-                (from, from_normal) = (o, Some(z));
-            }
-            let target = match to_frame {
-                Some(_) => None,
-                None => to_plane.as_ref().map(|p| doc.resolve_plane_in(vals, p, 0, f.component, Some(&*st))).transpose()?,
-            };
-            let (to, to_normal) = match (to_frame, &target) {
-                (Some(fr), _) => fr.resolve(doc, st).map(|(o, z)| (o, Some(z)))?,
-                (None, Some(pl)) => (pl.origin, Some(pl.normal())),
-                (None, None) => (to.0, to_normal.and_then(|n| n.normalized())),
-            };
-            let mut m = translation(Vec3::ZERO);
-            if let (Some(a), Some(b)) = (from_normal, to_normal) {
-                // Turn `a` onto −b (faces meet) or b (flipped), about the `from` point.
-                let want = if *flip { b } else { b * -1.0 };
-                let axis = a.cross(want);
-                let ang = axis.len().det_atan2(a.dot(want));
-                let axis = axis.normalized().unwrap_or_else(|| a.any_perp());
-                if ang.abs() > 1e-12 {
-                    m = rotation(from, axis, ang);
-                }
-            }
-            // Onto a plane the point goes straight along the plane's normal (nothing slides
-            // across it); onto a point it lands on it.
-            let d = match (&target, to_normal) {
-                (Some(_), Some(n)) => n * (to - from).dot(n),
-                _ => to - from,
-            };
-            // Point-to-point alignment can keep only the chosen world X/Y/Z directions,
-            // stored in the bodies' frame. A missing list means all three (the full offset).
-            let d = match axes {
-                None => d,
-                Some(dirs) if dirs.is_empty() => {
-                    return Err(DocError::Invalid("the align axes enable none of X, Y and Z".into()));
-                }
-                Some(dirs) => {
-                    let mut kept = Vec3::ZERO;
-                    let mut used = false;
-                    for a in dirs {
-                        if let Some(a) = a.0.normalized() {
-                            kept += a * d.dot(a);
-                            used = true;
-                        }
-                    }
-                    if !used {
-                        return Err(DocError::Invalid("the align axes have no direction".into()));
-                    }
-                    kept
-                }
-            };
-            m[3][0] += d.x;
-            m[3][1] += d.y;
-            m[3][2] += d.z;
-            // Then the turn about the target's direction, through where `from` landed.
-            if let Some(e) = angle {
-                let a = val(vals, e, Kind::Angle)?;
-                if !a.is_finite() {
-                    return Err(DocError::Invalid("the Align angle is not a finite number".into()));
-                }
-                let n = to_normal.ok_or_else(|| {
-                    DocError::Invalid("an Align angle turns about the target's direction: move onto a frame, a face or a plane".into())
-                })?;
-                if a.abs() > 1e-12 {
-                    m = crate::mat_mul(&rotation(apply_point(&m, from), n, a), &m);
-                }
-            }
+        FeatureKind::Align { bodies, .. } => {
+            let m = align_motion(doc, vals, &f.kind, f.component, st)?;
             if bodies.is_empty() {
                 return Err(DocError::Invalid("no bodies to align".into()));
             }
@@ -230,6 +156,125 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         }
         _ => Err(DocError::Invalid(format!("{} is not evaluated here", f.name))),
     }
+}
+
+/// The move an Align (`kind`, a feature of `component`) makes of its bodies in the model `st`,
+/// in that component's frame, as its evaluation does: the turn that makes the sides meet about
+/// `from`, the offset (along a target plane's normal only), then `angle` about the target's way.
+/// Its preview shows the bodies moving along it. `Invalid` for another kind.
+pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &FeatureKind, component: u64, st: &ModelState) -> Result<crate::Mat> {
+    let FeatureKind::Align {
+        from,
+        to,
+        from_normal,
+        to_normal,
+        flip,
+        flip_moves_only,
+        from_plane,
+        to_plane,
+        axes,
+        from_frame,
+        to_frame,
+        angle,
+        coaxial,
+        ..
+    } = kind
+    else {
+        return Err(DocError::Invalid("not an Align".into()));
+    };
+    use solidcraft_kernel::affine;
+    let unit = |v: Vec3| affine::directed_unit(v.into()).map(Vec3::from);
+    // A plane on either side is worked out now, so the bodies follow it when it moves.
+    let (mut from, mut from_normal) = (from.0, from_normal.and_then(|n| unit(n.0)));
+    if let Some(p) = from_plane {
+        let pl = doc.resolve_plane_in(vals, p, 0, component, Some(st))?;
+        (from, from_normal) = (pl.origin, Some(pl.normal()));
+    }
+    // So is a frame (#6257): its origin and z, found again from the geometry.
+    if let Some(fr) = from_frame {
+        let (o, z) = fr.resolve(doc, st)?;
+        (from, from_normal) = (o, Some(z));
+    }
+    let target = match to_frame {
+        Some(_) => None,
+        None => to_plane.as_ref().map(|p| doc.resolve_plane_in(vals, p, 0, component, Some(st))).transpose()?,
+    };
+    let (to, to_normal) = match (to_frame, &target) {
+        (Some(fr), _) => fr.resolve(doc, st).map(|(o, z)| (o, Some(z)))?,
+        (None, Some(pl)) => (pl.origin, Some(pl.normal())),
+        (None, None) => (to.0, to_normal.and_then(|n| unit(n.0))),
+    };
+    // Flipped, a side that faces no way faces against a plane or frame on the other side.
+    let derive = *flip && !*flip_moves_only;
+    let from_held = from_plane.is_some() || from_frame.is_some();
+    let to_held = to_frame.is_some() || target.is_some();
+    let ways = match (from_normal, to_normal) {
+        (Some(a), Some(b)) => Some((a, b)),
+        (None, Some(b)) if derive && to_held => Some((b * -1.0, b)),
+        (Some(a), None) if derive && from_held => Some((a, a * -1.0)),
+        _ => None,
+    };
+    // Coaxial: onto the target's axis, never a plane (a re-pick may have made the target one).
+    let coaxial = ways.map(|(_, b)| b).filter(|_| *coaxial && target.is_none());
+    let mut m = translation(Vec3::ZERO);
+    if let Some((a, b)) = ways {
+        // Turn `a` onto −b (faces meet) or b (flipped), about the `from` point. Coaxial, the
+        // bodies turn the least way onto the axis, and `flip` turns them over from there.
+        let meet = coaxial.and_then(|_| affine::same_sense(b.into(), a.into())).map_or(b * -1.0, Vec3::from);
+        let want = if *flip { meet * -1.0 } else { meet };
+        if let Some((axis, ang)) = affine::turn_between(a.into(), want.into())
+            && ang.abs() > 1e-12
+        {
+            m = rotation(from, axis.into(), ang);
+        }
+    }
+    // Onto a plane the point goes straight along the plane's normal (nothing slides
+    // across it); onto a point it lands on it.
+    let along = |n: Vec3| affine::distance_along(from.into(), n.into(), to.into());
+    let d = match (&target, to_normal, coaxial) {
+        (Some(_), Some(n), _) => n * along(n),
+        // Across the target's axis only: the bodies keep their place along it.
+        (None, _, Some(n)) => (to - from) - n * along(n),
+        _ => to - from,
+    };
+    // Point-to-point alignment can keep only the chosen world X/Y/Z directions,
+    // stored in the bodies' frame. A missing list means all three (the full offset).
+    let d = match axes {
+        None => d,
+        Some(dirs) if dirs.is_empty() => {
+            return Err(DocError::Invalid("the align axes enable none of X, Y and Z".into()));
+        }
+        Some(dirs) => {
+            let mut kept = Vec3::ZERO;
+            let mut used = false;
+            for a in dirs {
+                if let Some(a) = unit(a.0) {
+                    kept += a * affine::distance_along([0.0; 3], a.into(), d.into());
+                    used = true;
+                }
+            }
+            if !used {
+                return Err(DocError::Invalid("the align axes have no direction".into()));
+            }
+            kept
+        }
+    };
+    m[3][0] += d.x;
+    m[3][1] += d.y;
+    m[3][2] += d.z;
+    // Then the turn about the target's direction, through where `from` landed.
+    if let Some(e) = angle {
+        let a = val(vals, e, Kind::Angle)?;
+        if !a.is_finite() {
+            return Err(DocError::Invalid("the Align angle is not a finite number".into()));
+        }
+        let n = to_normal
+            .ok_or_else(|| DocError::Invalid("an Align angle turns about the target's direction: move onto a frame, a face or a plane".into()))?;
+        if a.abs() > 1e-12 {
+            m = crate::mat_mul(&rotation(apply_point(&m, from), n, a), &m);
+        }
+    }
+    Ok(m)
 }
 
 /// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
@@ -578,6 +623,46 @@ fn rib_tool(
         Ok(wall)
     };
     let wall = run_side(n);
+    // The wall's end is straight across the plane, square to the curve. Where the curve ends on a
+    // wall of the part that is not square to it, that leaves a wedge of air between the rib and
+    // the wall (#31260): from the end's edge, `tip` to `tip + n * h`, the points where a run on
+    // in `dir` meets the body, so the outline follows the wall down to the floor. Only where the
+    // end touches the body; none when the end edge is in the open.
+    let end_fill = |tip: Vec2, h: f64, dir: Vec2| -> Vec<Vec2> {
+        // A curve often ends exactly on the wall's top edge, where a ray can slip past, so ask a
+        // hair down the end's edge. The rays meet the body's mesh, whose chords stand a little off a
+        // curved wall: reach past that.
+        let beside = tip + n * nudge.max(tol);
+        let touches = inside(beside, 0.0) || entry(beside - dir * nudge, dir, nudge + 0.25 * overlap, 0.0).is_some();
+        if !touches || h <= tol {
+            return Vec::new();
+        }
+        const PARTS: usize = 16;
+        let mut out = Vec::new();
+        for i in 0..PARTS {
+            let p = if i == 0 { beside } else { tip + n * (h * i as f64 / PARTS as f64) };
+            // As in `across`: a wall curving across the thickness stands further off at the rib's
+            // faces than at its middle (#18261), so reach the furthest of them, and go on into it.
+            // No body within the edge's own length twice adds no point.
+            let centre = entry(p, dir, 2.0 * h, 0.0);
+            let hits: Vec<(f64, f64)> = [-0.5, -0.25, 0.25, 0.5].iter().filter_map(|k| entry(p, dir, 2.0 * h, k * t)).chain(centre).collect();
+            let Some(nearest) = centre.or_else(|| hits.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0))) else { continue };
+            let far = hits.iter().map(|(d, _)| *d).fold(f64::NEG_INFINITY, f64::max);
+            let leaves = hits.iter().map(|(_, o)| *o).fold(f64::INFINITY, f64::min);
+            // A point already in the body across the whole thickness adds none.
+            if far <= tol {
+                continue;
+            }
+            let d = if far < leaves { far + overlap.min(0.5 * (leaves - far)) } else { nearest.0 + overlap.min(0.5 * (nearest.1 - nearest.0)) };
+            out.push(p + dir * d);
+        }
+        out
+    };
+    let ends = |wall: &[(Vec2, f64)]| -> (Vec<Vec2>, Vec<Vec2>) {
+        let (Some(&(q0, h0)), Some(&(q1, h1))) = (wall.first(), wall.last()) else { return (Vec::new(), Vec::new()) };
+        let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
+        (end_fill(q0, h0, dir0), end_fill(q1, h1, dir1))
+    };
     if symmetric {
         // Both sides, each to its own next face: one band about the curves, its ends square. A
         // side that faces no body stays on the curves, so the wall grows to the other alone.
@@ -606,7 +691,8 @@ fn rib_tool(
     let mut along: Vec<Vec2> = wall.iter().map(|(q, _)| *q).collect();
     along.dedup_by(|b, a| b.dist(*a) <= tol);
     let far: Vec<Vec2> = wall.iter().map(|(q, h)| *q + n * *h).collect();
-    if whole_curves && let Some(exact) = exact_rib_outline(ss, ids, drawn, &pts, &wall, n, tol) {
+    let fills = ends(&wall);
+    if whole_curves && let Some(exact) = exact_rib_outline(ss, ids, drawn, &pts, &wall, n, tol, &fills) {
         let (region, owners) = exact;
         // Spans of one free-form curve are one wall; lines and arcs join as Extrude's do.
         let one_curve = |s: &Seg2, t: &Seg2| {
@@ -620,7 +706,9 @@ fn rib_tool(
         return Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)).tool(body, None));
     }
     let mut poly = along.clone();
+    poly.extend(fills.1.iter().copied());
     poly.extend(far.into_iter().rev());
+    poly.extend(fills.0.iter().rev().copied());
     let mut lp = Loop2::polygon(&poly);
     if lp.signed_area() < 0.0 {
         lp = lp.reversed();
@@ -650,6 +738,7 @@ fn exact_rib_outline(
     wall: &[(Vec2, f64)],
     n: Vec2,
     tol: f64,
+    fills: &(Vec<Vec2>, Vec<Vec2>),
 ) -> Option<(Region2, Vec<(Seg2, usize)>)> {
     let (start, end) = drawn?;
     let (tip0, tip1) = (*pts.first()?, *pts.last()?);
@@ -713,7 +802,9 @@ fn exact_rib_outline(
     let (near0, near1) = (tip0, tip1);
     let (far0, far1) = (near0 + n * h0, near1 + n * h1);
     let spare = lines + 2;
-    outline.push((Seg2::Line { a: near1, b: far1 }, spare));
+    // The end's edge, bent along the wall it meets where that is not square to the curve (#31260).
+    let edge1: Vec<Vec2> = std::iter::once(near1).chain(fills.1.iter().copied()).chain(std::iter::once(far1)).collect();
+    outline.extend(edge1.windows(2).map(|w| (Seg2::Line { a: w[0], b: w[1] }, spare)));
     if wall.iter().all(|(_, h)| (h - h0).abs() <= tol) {
         // The far side: the curves moved across by the one distance, run back. Its pieces of one
         // curve are one wall too; they keep apart from the near side's (indices past `spare`).
@@ -724,7 +815,8 @@ fn exact_rib_outline(
         back.dedup_by(|b, a| b.dist(*a) <= tol);
         outline.extend(back.windows(2).map(|w| (Seg2::Line { a: w[0], b: w[1] }, spare)));
     }
-    outline.push((Seg2::Line { a: far0, b: near0 }, spare));
+    let edge0: Vec<Vec2> = std::iter::once(far0).chain(fills.0.iter().rev().copied()).chain(std::iter::once(near0)).collect();
+    outline.extend(edge0.windows(2).map(|w| (Seg2::Line { a: w[0], b: w[1] }, spare)));
     outline.retain(|(seg, _)| seg.start().dist(seg.end()) > tol || !matches!(seg, Seg2::Line { .. }));
     let mut lp = Loop2 { segs: outline.iter().map(|(seg, _)| *seg).collect() };
     if lp.signed_area() < 0.0 {
@@ -1711,9 +1803,7 @@ fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
     let b = st.bodies.iter_mut().find(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
     let lineage = crate::lineage::SheetBefore::of(b, &prev).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &solid));
     replace_traced_sheet_body(b, solid, lineage, &sk.frames);
-    if let Some(slot) = st.surface_sheets.get_mut(i) {
-        *slot = sk;
-    }
+    st.surface_sheets.set(i, sk);
     Ok(())
 }
 
@@ -1858,7 +1948,9 @@ pub(super) fn sheet_eval(
             let mut next = before.clone();
             let built = st.body(&before.body).ok_or_else(|| DocError::reselect(&before.body))?;
             corner.apply(&mut next, |source| before.bend_joint_for_edge_name(source, built), |expr| val(vals, expr, Kind::Length))?;
-            *st.surface_sheets.get_mut(i).ok_or_else(|| DocError::Invalid("sheet".into()))? = next;
+            if !st.surface_sheets.set(i, next) {
+                return Err(DocError::Invalid("sheet".into()));
+            }
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetFlange {
@@ -2168,9 +2260,7 @@ pub(super) fn sheet_eval(
                 }
                 sk.parts = prev;
             }
-            if let Some(slot) = st.surface_sheets.get_mut(i) {
-                *slot = sk;
-            }
+            st.surface_sheets.set(i, sk);
             rebuild_surface_sheet(st, i)?;
             for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
                 append_warning(warning, note);
@@ -2305,9 +2395,7 @@ pub(super) fn sheet_eval(
                 sk.add_hem_on(edge, corners, l, g, *flip)?;
             }
             tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], 0.0));
-            if let Some(slot) = st.surface_sheets.get_mut(i) {
-                *slot = sk;
-            }
+            st.surface_sheets.set(i, sk);
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(st, body, edges.first().map(|p| p.0))),
@@ -2431,9 +2519,7 @@ pub(super) fn sheet_eval(
             }
             match <[(usize, crate::SurfaceSheet); 1]>::try_from(took) {
                 Ok([(i, sk)]) => {
-                    if let Some(slot) = st.surface_sheets.get_mut(i) {
-                        *slot = sk;
-                    }
+                    st.surface_sheets.set(i, sk);
                     rebuild_surface_sheet(st, i)
                 }
                 Err(took) if !took.is_empty() => Err(DocError::Invalid(sheet::TAB_SEVERAL.into())),
@@ -2557,9 +2643,7 @@ pub(super) fn sheet_eval(
             if !notes.is_empty() {
                 append_warning(warning, notes.join("; "));
             }
-            if let Some(slot) = st.surface_sheets.get_mut(i) {
-                *slot = sk;
-            }
+            st.surface_sheets.set(i, sk);
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetUnfold { body, refold, fixed } => {
@@ -2919,9 +3003,7 @@ pub(super) fn surface_prism_cut(
             sk.labels.extend(flat);
         }
         handled.push(sk.body.clone());
-        if let Some(slot) = st.surface_sheets.get_mut(i) {
-            *slot = sk;
-        }
+        st.surface_sheets.set(i, sk);
         rebuild_surface_sheet(st, i)?;
     }
     Ok(handled)
@@ -3145,9 +3227,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
     let mut handled = Vec::with_capacity(plans.len());
     for (i, sk) in plans {
         handled.push(sk.body.clone());
-        if let Some(slot) = st.surface_sheets.get_mut(i) {
-            *slot = sk;
-        }
+        st.surface_sheets.set(i, sk);
         rebuild_surface_sheet(st, i)?;
     }
     Ok(handled)
@@ -3267,9 +3347,7 @@ pub(super) fn surface_sheet_join(
             return Ok(Vec::new());
         }
         let body = out.body.clone();
-        if let Some(slot) = st.surface_sheets.get_mut(i) {
-            *slot = out;
-        }
+        st.surface_sheets.set(i, out);
         rebuild_surface_sheet(st, i)?;
         return Ok(vec![body]);
     }
@@ -3757,8 +3835,12 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                 Some(e) => val(vals, e, Kind::Angle)?,
                 None => rule(&target)?.map_or(0.0, |r| r.draft),
             };
+            // A root fillet of 0 is none; any other is a size like the boss's others.
             let rf = match fillet {
-                Some(e) => len(e)?.max(0.0),
+                Some(e) => {
+                    let r = len(e)?;
+                    if r == 0.0 { 0.0 } else { plastic_size("boss", "fillet", r)? }
+                }
                 None => 0.0,
             };
             let r_top = r0 - h * dr.det_tan();
