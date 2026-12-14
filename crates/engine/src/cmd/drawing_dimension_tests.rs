@@ -4360,6 +4360,29 @@ fn a_text_dragged_to_a_sheet_point_is_centred_there() {
     assert!(corners[3].dist(corners[0]) > 5.0 && box_centre(&read).dist(p) < 1e-9, "{read}");
 }
 
+/// Notes above and below a dimension's value are lines of its text (#32090), and beside a stacked
+/// tolerance they stay lines of their own: a note above and one below a length with +0.2/-0.1 make
+/// its box two lines and their gaps taller than the length's alone, and the box is still centred
+/// where its text is dragged.
+#[test]
+fn notes_beside_a_stacked_tolerance_make_its_text_lines_taller() {
+    let (mut s, view) = front_view();
+    let height = |read: &Value| layout_boxes(read)[0][3].dist(layout_boxes(read)[0][0]);
+    let mut heights = Vec::new();
+    for text in ["{value}", "SEE NOTE 2\n{value}\nTYP"] {
+        let added = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
+        edit(&mut s, &added["dimension"], json!({"override_text": text, "tolerance": {"plus": 0.2, "minus": 0.1}}));
+        let p = Vec2::new(170.0, 120.0);
+        let (_, read) = drag_to(&mut s, &added, json!({"text_to_mm": [p.x, p.y]}));
+        let shown = read["text"].as_str().unwrap_or_default();
+        assert!(shown.lines().count() == text.lines().count() && shown.contains("80.00 "), "{read}");
+        assert!(box_centre(&read).dist(p) < 1e-9, "{read}");
+        heights.push(height(&read));
+    }
+    let cap = s.drawing("test").unwrap().text_height;
+    assert!(heights[1] > heights[0] + 2.0 * cap, "two lines more: {heights:?}");
+}
+
 /// A dragged text's place is kept from its view's centre, so it moves with its view: the view moved from
 /// (200, 150) to (212, 143) moves the text's centre by (12, -7).
 #[test]

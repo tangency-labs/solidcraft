@@ -1315,6 +1315,35 @@ fn iso_129_1_stacked_deviations_and_limits_lay_out_in_smaller_stacked_runs() {
     scene.validate().unwrap();
 }
 
+/// A text's lines above and below its value's line (#32090) stay lines of their own beside stacked
+/// deviations or limits: only the value's line stacks, its nominal between the upper and the lower
+/// deviation, the note above all of it and the note below under it, each line starting where the
+/// nominal does; and the text's box holds every line.
+#[test]
+fn notes_above_and_below_stand_outside_a_stacked_tolerance() {
+    use solidcraft_doc::drawing::dimension::ResolvedTolerance;
+
+    let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    let points = [[0.0, 0.0], [40.0, 0.0]];
+    let stacked = |before: &str, after: &str| Resolved {
+        tolerance: Some(ResolvedTolerance::Stacked { before: before.into(), upper: "+0.20".into(), lower: "−0.10".into(), after: after.into() }),
+        ..read(&points, &format!("{before} +0.20/−0.10{after}"))
+    };
+    let alone = laid(&d, &stacked("40.00", ""), &view_at("1:1")).unwrap();
+    let noted = laid(&d, &stacked("NOTE A\n40.00", "TYP\nNOTE B"), &view_at("1:1")).unwrap();
+    let texts = runs(&noted.group);
+    let at = |text: &str| texts.iter().find(|run| run.text == text).map(|run| run.origin).unwrap_or_else(|| panic!("no {text}: {texts:?}"));
+    let (above, nominal, upper, lower, typ, below) = (at("NOTE A"), at("40.00"), at("+0.20"), at("−0.10"), at("TYP"), at("NOTE B"));
+    assert!(above.y > upper.y && upper.y > nominal.y && nominal.y > lower.y && lower.y > below.y, "{texts:?}");
+    assert!(close(typ.y, nominal.y) && typ.x > upper.x, "the words after the value stay on its line: {texts:?}");
+    assert!(close(above.x, nominal.x) && close(below.x, nominal.x), "{texts:?}");
+    let height = |on: &OnPaper| on.layout.text_boxes[0][3].dist(on.layout.text_boxes[0][0]);
+    assert!(height(&noted) > height(&alone) + 2.0 * TEXT_MM, "two lines more: {} and {}", height(&noted), height(&alone));
+    let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![noted.group]);
+    scene.add_fonts(noted.fonts);
+    scene.validate().unwrap();
+}
+
 /// A drag keeps the first side, positive then negative, whose offset is on it ([`side_of`]: -0.0 is on
 /// the positive side), and is refused when neither is.
 #[test]
