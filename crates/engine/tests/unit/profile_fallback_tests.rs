@@ -1201,3 +1201,54 @@ fn a_side_of_five_short_lines_turned_over_builds_the_older_choice_with_its_warni
         }
     }
 }
+
+/// A half disc picked by its point, a line drawn under it, and then a cut across its own half: the
+/// pick stays the half it was (half of the disc, 10 mm thick), as the rules that read the saved
+/// sides give it, and never the half the older choice takes.
+#[test]
+fn a_half_disc_whose_other_half_and_then_its_own_half_are_cut_stays_the_half() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, 0], [12, 0]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, -5], [12, -5]], "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"point": [0, 5]}], "name": "E1"}));
+    let half = std::f64::consts::PI * 100.0 / 2.0 * 10.0;
+    assert!((volume(&s) - half).abs() < 0.5, "{}", volume(&s));
+    edit(&mut s, &[new_line([[0., 0.], [0., 5.]]), new_line([[0., 5.], [4., 13.]])]);
+    assert_eq!(result(&s, "E1").0, None, "{:?}", result(&s, "E1"));
+    assert!((volume(&s) - half).abs() < 0.5, "built {}", volume(&s));
+}
+
+/// A rectangle cut by a line and then turned over by a negative angle: no region keeps the saved
+/// sides, so the pick builds the pieces the older choice built (the whole rectangle), and says so.
+#[test]
+fn a_rectangle_cut_by_a_line_and_turned_over_builds_the_older_choice_with_its_warning() {
+    for cut in [5.0, 10.0] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "H", "expression": "90 deg"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        for l in [[[0, 0], [20, 0]], [[20, 0], [20, 10]], [[20, 10], [0, 10]], [[0, 0], [0, 10]]] {
+            run(&mut s, "sketch.line", json!({"points": l, "connect": false}));
+        }
+        for (a, b) in [("l1.end", "l2.start"), ("l2.end", "l3.start"), ("l3.end", "l4.end"), ("l1.start", "l4.start"), ("origin", "l1.start")] {
+            run(&mut s, "sketch.constraint.coincident", json!({"a": a, "b": b}));
+        }
+        for l in ["l1", "l3"] {
+            run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": l, "mode": "horizontal"}));
+        }
+        for (l, v) in [("l1", "20 mm"), ("l3", "20 mm"), ("l4", "10 mm")] {
+            run(&mut s, "sketch.dimension", json!({"entities": [l], "type": "distance", "value": v}));
+        }
+        run(&mut s, "sketch.dimension", json!({"entities": ["l4", "l1"], "type": "angle", "value": "H"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": "5 mm", "profiles": [{"point": [10, 5]}], "name": "E1"}));
+        edit(&mut s, &[new_line([[cut, -20.], [cut, 20.]])]);
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": "-90 deg"}));
+        let (error, warning) = result(&s, "E1");
+        assert_eq!(error, None, "cut at {cut}: refused");
+        assert!(warning.is_some_and(|w| w.contains("is cut by another curve now")), "cut at {cut}: built without the warning");
+        assert!((volume(&s) - 1000.0).abs() < 0.5, "cut at {cut}: {}", volume(&s));
+    }
+}

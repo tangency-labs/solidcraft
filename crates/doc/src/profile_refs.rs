@@ -383,52 +383,39 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], want: Option<&std::collec
             mirrored && lacking_deleted && !rival && end_to_end
         })
         .collect();
-    let select = |eligible: &[bool]| -> Option<(Vec<usize>, String)> {
-        let live = || ss.profiles.iter().zip(eligible).filter(|(_, ok)| **ok).map(|(profile, _)| profile);
-        let best = live().map(|profile| count(profile, true)).max()?;
-        if best == 0 || best.saturating_mul(2) < stored.len() {
-            return None;
-        }
-        let fewest = live().filter(|profile| count(profile, true) == best).map(|profile| count(profile, false)).min()?;
-        let mut chosen = ss
-            .profiles
-            .iter()
-            .enumerate()
-            .filter(|(index, profile)| eligible.get(*index) == Some(&true) && count(profile, true) == best && count(profile, false) == fewest);
-        let (index, profile) = chosen.next()?;
-        if chosen.next().is_some() {
-            return None;
-        }
-        let now: BTreeSet<&str> = profile.outer_curves.iter().map(String::as_str).collect();
-        let gone: Vec<String> = curves.iter().filter(|id| !now.contains(id.as_str())).cloned().collect();
-        let new: Vec<String> =
-            solidcraft_sketch::distinct_curves(&profile.outer_curves).into_iter().filter(|id| !stored.contains(id.as_str())).collect();
-        let mut changes = Vec::new();
-        if !gone.is_empty() {
-            changes.push(format!("{} no longer on it", quoted(&gone)));
-        }
-        if !new.is_empty() {
-            changes.push(format!("{} new", quoted(&new)));
-        }
-        let note = format!(
-            "no profile of {} is bounded by exactly {} any more ({}); using the profile that shares {best} of its {} curves",
-            ss.name,
-            quoted(curves),
-            changes.join(", "),
-            curves.len()
-        );
-        Some((vec![index], note))
-    };
-    // Where the rules above find no region, the choice the program made before them stands: the
-    // same count over every region, with the same warning. A design that built with a warning is
-    // never refused by the rules above.
-    if let Some(found) = select(&eligible) {
-        return Some(found);
-    }
-    if eligible.iter().all(|ok| *ok) {
+    let live = || ss.profiles.iter().zip(&eligible).filter(|(_, ok)| **ok).map(|(profile, _)| profile);
+    let best = live().map(|profile| count(profile, true)).max()?;
+    if best == 0 || best.saturating_mul(2) < stored.len() {
         return None;
     }
-    select(&vec![true; eligible.len()])
+    let fewest = live().filter(|profile| count(profile, true) == best).map(|profile| count(profile, false)).min()?;
+    let mut chosen = ss
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(index, profile)| eligible.get(*index) == Some(&true) && count(profile, true) == best && count(profile, false) == fewest);
+    let (index, profile) = chosen.next()?;
+    if chosen.next().is_some() {
+        return None;
+    }
+    let now: BTreeSet<&str> = profile.outer_curves.iter().map(String::as_str).collect();
+    let gone: Vec<String> = curves.iter().filter(|id| !now.contains(id.as_str())).cloned().collect();
+    let new: Vec<String> = solidcraft_sketch::distinct_curves(&profile.outer_curves).into_iter().filter(|id| !stored.contains(id.as_str())).collect();
+    let mut changes = Vec::new();
+    if !gone.is_empty() {
+        changes.push(format!("{} no longer on it", quoted(&gone)));
+    }
+    if !new.is_empty() {
+        changes.push(format!("{} new", quoted(&new)));
+    }
+    let note = format!(
+        "no profile of {} is bounded by exactly {} any more ({}); using the profile that shares {best} of its {} curves",
+        ss.name,
+        quoted(curves),
+        changes.join(", "),
+        curves.len()
+    );
+    Some((vec![index], note))
 }
 
 /// The curves of a loop as runs: consecutive pieces of one curve counted once, read round the
@@ -637,7 +624,12 @@ fn selection_indices_in(
                             let fallback = match (&error, notes.as_deref_mut()) {
                                 (solidcraft_sketch::CurvePick::Missing, Some(notes)) => {
                                     let want = saved.map(|sided| sided.iter().map(|s| (s.curve.as_str(), s.side)).collect());
-                                    fallback_loop(ss, curves, want.as_ref()).or_else(pieces).map(|found| (found, notes))
+                                    // The rules that read the saved sides come first, then the pieces on them; only
+                                    // where both find nothing does the choice made before them stand, with its warning.
+                                    fallback_loop(ss, curves, want.as_ref())
+                                        .or_else(pieces)
+                                        .or_else(|| fallback_loop(ss, curves, None))
+                                        .map(|found| (found, notes))
                                 }
                                 (solidcraft_sketch::CurvePick::Ambiguous(_), Some(notes)) => pieces().map(|found| (found, notes)),
                                 _ => None,
@@ -1974,5 +1966,35 @@ mod tests {
         let changed = model.state();
         assert!(profile_selection_indices(changed.sketch(feature).unwrap(), &selection).is_err());
         assert!(model.results.last().unwrap().error.is_some());
+    }
+    fn square_with_a_side_off(by: f64) -> (Sketch, solidcraft_sketch::Profile) {
+        let mut sketch = Sketch::new();
+        let corners = [Vec2::new(0., 0.), Vec2::new(20., 0.), Vec2::new(20., 10.), Vec2::new(0., 10.)];
+        let points: Vec<_> =
+            corners.iter().enumerate().map(|(index, corner)| sketch.add_point(*corner, Some(&format!("p{index}"))).unwrap()).collect();
+        for index in 0..4 {
+            sketch.add_line_pts(points[index], points[(index + 1) % 4], Some(&format!("e{index}"))).unwrap();
+        }
+        let profile = find_profiles(&sketch).into_iter().next().unwrap();
+        // The curve `e1` (the right side) is carried `by` mm off the piece the region builder cut from it.
+        for point in &mut sketch.points {
+            if point.id == "p1" || point.id == "p2" {
+                point.pos = Vec2::new(20. + by, point.pos.y);
+            }
+        }
+        (sketch, profile)
+    }
+
+    /// A curve whose piece lies on no curve to the tolerance gets no side, and is not on the other
+    /// side either: the curves the region builder named for the other pieces keep theirs.
+    #[test]
+    fn a_curve_with_a_piece_that_cannot_be_told_is_left_out_whole() {
+        let (sketch, profile) = square_with_a_side_off(0.1);
+        let sides = piece_sides(&sketch, &profile).unwrap();
+        assert!(!sides.contains_key("e1"), "{sides:?}");
+        assert_eq!(sides.len(), 3, "{sides:?}");
+        // A straight piece that is only a hair off is told, on its own side.
+        let (sketch, profile) = square_with_a_side_off(2e-4);
+        assert!(piece_sides(&sketch, &profile).unwrap().contains_key("e1"));
     }
 }
