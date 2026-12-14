@@ -1780,7 +1780,10 @@ struct MateAhead<'a> {
 /// not made yet is made on the worker for its mate only ([`super::p1::extension_of`]), and
 /// the faces' surfaces are only read. Pairs of one face, faces whose extension is their
 /// own surface (whose mate solves on the face's own cache), faces met again and a
-/// thread's offsets are left to their mates. `offset_key_of` names
+/// thread's offsets are left to their mates. A kept edge's pair is not worked out at all
+/// ([`OffsetExecutive::keeps_edgeuse`]): its mate keeps the faces' own curves and
+/// intersects nothing (#27064: a hole wall moved in a body of earlier threads mated 2 of
+/// up to 174 pairs, and the other 168 intersections were made for nothing). `offset_key_of` names
 /// the offset faces as the mates' executive does.
 ///
 /// # Errors
@@ -1809,6 +1812,11 @@ pub(super) fn work_out_mates_ahead(
         let mut seen = BTreeSet::new();
         let mut mates = Vec::new();
         for &(edgeuse, radial) in pairs {
+            // (a kept edge's mate returns before it intersects: `EdgeuseOffset` in
+            // offset_geometry_creation.rs; every use of a kept edge is kept)
+            if exec.keeps_edgeuse(edgeuse) {
+                continue;
+            }
             let (Some(off1), Some(off2)) =
                 (exec.offset_edgeuse(edgeuse), exec.offset_edgeuse(radial))
             else {
@@ -1850,6 +1858,7 @@ pub(super) fn work_out_mates_ahead(
         if mates.len() < 2 {
             return Ok(());
         }
+        kernel.work_counters.add_mates_worked_ahead(mates.len());
         let Some(made) = solidcore_kernel::work_out_beside(kernel, mates.len(), |wk, i| {
             let mate = mates.get(i)?;
             // the extensions as the mate holds them: copies of the executive's, each with
