@@ -311,12 +311,20 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
     }
     // a point where the surfaces are tangent is solved to ten times the tolerance
     // (`refine_point`), and so is its distance to the side read
-    let tol = match next_tsp.point_type {
+    let tangent_there = matches!(
+        next_tsp.point_type,
         IntersectionPointType::Singularity
-        | IntersectionPointType::TangentPoint
-        | IntersectionPointType::TangentCurve => 10.0 * tol,
-        _ => tol,
-    };
+            | IntersectionPointType::TangentPoint
+            | IntersectionPointType::TangentCurve
+    );
+    let tol = if tangent_there { 10.0 * tol } else { tol };
+    // outward directions of a domain's sides, in the order `sides_of` gives them
+    let outward = [
+        Vec2::new(-1.0, 0.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(0.0, -1.0),
+        Vec2::new(0.0, 1.0),
+    ];
     for (s, o) in [
         (SrfIndex::First, SrfIndex::Second),
         (SrfIndex::Second, SrfIndex::First),
@@ -339,10 +347,24 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         let near = |uv: Point2, at: Point3| -> Result<Option<Point3>> {
             Ok(ignored(surface.evaluate_point(k, uv))?.filter(|on| on.distance(at) <= tol))
         };
-        for (side, prev_side) in sides(next_tsp.uv_pos(s))
+        // the trace's direction in this domain: its own at `next`, or the previous point's
+        // where the surfaces are tangent and `next`'s gives no reliable one
+        let heading = if tangent_there {
+            prev_tsp.uv_deriv(s)
+        } else {
+            next_tsp.uv_deriv(s)
+        };
+        let heading_len = heading.length();
+        for ((side, prev_side), out) in sides(next_tsp.uv_pos(s))
             .into_iter()
             .zip(sides(prev_tsp.uv_pos(s)))
+            .zip(outward)
         {
+            // heading out through the side: a curve that only grazes it and turns back
+            // (along the side at `next`) runs on, and is no end
+            if !(heading_len > EFF_ZERO && heading.dot(out) > EFF_ZERO_SQRT * heading_len) {
+                continue;
+            }
             let Some(on_side) = near(side, next_tsp.crv_pos())? else {
                 continue;
             };
@@ -3088,6 +3110,12 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         if let Some(p1) = prev1 {
             if let Some(end) = shared_boundary_end(v, k, p1, next, tol)? {
                 update_tsect_point_with(v, k, p1, next, end)?;
+                // `update_tsect_point_with` works the tangent out again from the surfaces,
+                // which at the junction name no branch: keep the trace's
+                let tangent = v.intersector().point(end)?.crv_deriv();
+                let stored = v.intersector_mut().point_mut(next)?;
+                *stored.crv_deriv_mut() = tangent;
+                super::p2::drop_crv_deriv(stored)?;
                 return Ok(Some(true));
             }
         }
