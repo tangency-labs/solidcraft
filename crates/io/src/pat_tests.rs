@@ -599,3 +599,34 @@ fn imported_decimal_spacing_reaches_generation_after_one_unit_conversion() {
         assert_eq!(region, saved_region);
     }
 }
+
+#[test]
+fn the_built_in_section_hatches_read_whole() {
+    // The engine offers these by name for a material's section hatch (#30410): every pattern must
+    // read, within the family limit, or the engine would offer none.
+    let source = include_str!("../../../assets/hatches/section-hatches.pat");
+    let patterns = read_pat(source.as_bytes(), PatImportOptions::default()).unwrap();
+    let names: Vec<&str> = patterns.iter().map(|p| p.name.as_str()).collect();
+    for name in ["WOOD_LONG_GRAIN", "WOOD_PLYWOOD", "WOOD_MDF", "WOOD_PARTICLEBOARD", "METAL_STEEL", "GLASS", "DIN_HOLZ_LAENGS"] {
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
+    assert!(patterns.iter().all(|p| p.validate().is_ok()));
+}
+
+#[test]
+fn every_built_in_section_hatch_marks_a_cut_face() {
+    // A section hatches a cut face with these (#30410): each must give marks over a plain 60 x 12 mm
+    // face on paper, and over a long thin one, instead of a refusal that leaves plain lines, even
+    // with the face's edges exactly on the pattern's lines at the paper's origin.
+    let source = include_str!("../../../assets/hatches/section-hatches.pat");
+    let mut failed = Vec::new();
+    for pattern in read_pat(source.as_bytes(), PatImportOptions::default()).unwrap() {
+        for (width, height) in [(60.0, 12.0), (400.0, 6.0)] {
+            match pattern.marks_clear(&paper_rectangle(width, height)) {
+                Ok(marks) if !marks.is_empty() => {}
+                other => failed.push(format!("{} over {width} x {height}: {:?}", pattern.name, other.map(|m| m.len()))),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
