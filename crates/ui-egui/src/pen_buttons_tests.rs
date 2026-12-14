@@ -188,6 +188,18 @@ fn pencil_mode_is_offered_once_a_pen_is_seen() {
     assert!(crate::scenario::rect_of("prefs:pencil_mode").is_some());
 }
 
+/// The desktop and web hook hands a barrel press to its job: the platform's middle press becomes
+/// the right press of Right-click.
+#[test]
+fn a_barrel_press_reaches_its_job_through_the_hook() {
+    let mut h = with_job(PenButton::Barrel, PenJob::RightClick);
+    let ctx = h.ctx.clone();
+    let mut raw = RawInput { events: vec![button(PointerButton::Middle, true)], ..Default::default() };
+    h.app.raw_input_hook_with_input(&ctx, &mut raw, stream(vec![pen(Phase::Down, AT, 2)]));
+    assert!(presses(&raw.events, PointerButton::Middle).is_empty(), "{:?}", raw.events);
+    assert_eq!(presses(&raw.events, PointerButton::Secondary), [true]);
+}
+
 /// Clearing the last job while its button holds the synthetic right button lets go of it.
 #[test]
 fn clearing_the_jobs_releases_a_held_right_click() {

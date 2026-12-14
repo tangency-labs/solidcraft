@@ -55,8 +55,9 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                             }
                         }
                     } else {
-                        // Only the web app reads pens yet (docs/input-sources.md): elsewhere the prompt could never complete.
-                        let status = if cfg!(target_arch = "wasm32") { tr!(app, "ui.pen_none") } else { tr!(app, "ui.pen_not_read_here") };
+                        // The desktop reads a pen where the platform reports one (docs/input-sources.md); where
+                        // it reports a pen as a finger, the pen never shows up here, so the line says so.
+                        let status = if cfg!(target_arch = "wasm32") { tr!(app, "ui.pen_none") } else { tr!(app, "ui.pen_none_native") };
                         let response = ui_kit::text(ui, status, ui_kit::Text::Report("pen_status", false));
                         crate::scenario::publish_target("prefs:pen_status", response.rect);
                     }
@@ -71,8 +72,9 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui_kit::text(ui, tr!(app, "ui.pen_discovery_hint"), ui_kit::Text::Hint("pen_discovery_hint"));
         }
         // On the desktop, once the platform has reported a pen: where a pen still arrives as a
-        // finger (Windows), Pencil mode would take it for one (docs/input-sources.md).
-        if cfg!(target_arch = "wasm32") || caps.pen {
+        // finger (Windows), Pencil mode would take it for one (docs/input-sources.md). Once it is
+        // on, it stays offered, so it can always be turned off.
+        if cfg!(target_arch = "wasm32") || caps.pen || app.preferences.pencil_mode {
             super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_navigation_tip"), &mut app.preferences.pencil_mode);
         }
         right_click(app, ui);
