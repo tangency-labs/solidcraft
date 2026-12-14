@@ -109,6 +109,33 @@ fn selected_only_keeps_its_filter_while_only_constraints_are_selected() {
     rows_drawn(&mut h, all).unwrap();
 }
 
+/// The list remembers its choices per document: a sketch with the same id in another tab
+/// starts with the whole list, not the first tab's "selected only" filter on curves it lacks.
+#[test]
+fn another_documents_sketch_does_not_take_the_lists_filter() {
+    let (mut h, side, _) = rectangle();
+    let first = (h.app.session.uid, h.app.session.active_sketch);
+    select_only(&mut h);
+    h.app.session.selection = vec![curve(&side)];
+    h.frames(3);
+    crate::documents::new_tab(&mut h.app);
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    let circle = sketch(&h).curves[0].id.clone();
+    h.app.run("sketch.dimension", json!({"entities": [circle], "value": 5})).unwrap();
+    assert_ne!(h.app.session.uid, first.0);
+    assert_eq!(h.app.session.active_sketch, first.1, "the same sketch id in both documents");
+    assert!(sketch(&h).curve_index(&side).is_none(), "{side} is the first document's");
+    let dimension = sketch(&h).constraints.iter().find(|c| c.kind.is_dimension()).map(|c| c.id.clone()).unwrap();
+    h.app.session.selection = vec![constraint(&dimension)];
+    h.frames(3);
+    if count("sketch_constraint_list:rows").is_none() {
+        h.run(&json!([{"click": {"handle": "dialog:section:Constraints"}}, {"frames": 3}])).unwrap();
+    }
+    let total = sketch(&h).constraints.len();
+    rows_drawn(&mut h, total).unwrap();
+}
+
 /// A click on a row selects its constraint, the shared selection the canvas uses.
 #[test]
 fn clicking_a_row_selects_the_constraint() {
@@ -173,4 +200,15 @@ fn a_rows_value_follows_the_design_units_and_decimals() {
     assert_eq!(value_text(&row(40.0, false), "in", 2, 1).as_deref(), Some("1.5748 in = d1"));
     assert_eq!(value_text(&row(40.0, false), "mm", 1, 1).as_deref(), Some("40.0 mm = d1"));
     assert_eq!(value_text(&row(30.0, true), "in", 3, 2).as_deref(), Some("30.00° = d1"));
+}
+
+/// Each refusal reads as its own reason: the German offset refusal once said a pattern
+/// constraint belongs to its pattern, the pattern refusal's words.
+#[test]
+fn the_offset_refusal_names_an_offset_in_german() {
+    crate::i18n::install();
+    let de = solidcraft_ui_text::Locale::for_language("de");
+    let offset = de.text("sketch.constraint_list.refused_offset");
+    assert!(offset.contains("Versatz") && !offset.contains("Muster"), "{offset}");
+    assert_ne!(offset, de.text("sketch.constraint_list.refused_pattern"));
 }

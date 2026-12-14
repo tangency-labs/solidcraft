@@ -565,7 +565,8 @@ pub struct ConstraintRow {
     /// `mm` or `deg` for a dimension; left out for another constraint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
-    /// The parameter a driving dimension takes its value from.
+    /// The parameter a driving dimension takes its value from, or the read-only parameter a named
+    /// driven dimension exposes its measured value as.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub param: Option<String>,
     /// Whether it is a driven (reference) dimension.
