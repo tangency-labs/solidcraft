@@ -3835,6 +3835,9 @@ pub enum FeatureKind {
     /// `carry_holes`: holes through both faces stay holes, those no wider than
     /// `suppress_holes_below` filled; `stitch`: one surface body sewn where sheets meet, else one
     /// per sheet (and per piece of a sheet a joint cut in pieces); `remove_original` takes the solid away.
+    /// `tolerance`: how far a freeform wall's sheet may lie from its true mid-surface (#24360);
+    /// `None`, each wall's default (1% of its thickness, at most 0.05 mm). Flat and round walls'
+    /// sheets are exact and do not read it.
     SurfaceMidsurface {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
@@ -3855,6 +3858,9 @@ pub enum FeatureKind {
         stitch: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         remove_original: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Tolerance")]
+        tolerance: Option<Expr>,
     },
     /// A strip of ruled surface `distance` wide hanging off the chain of `body`'s edges through
     /// `edges`, as a new surface body: along `mode` (`angle` from `direction`, or from the
