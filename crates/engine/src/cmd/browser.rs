@@ -3820,6 +3820,7 @@ mod tests {
         assert!(err.contains("no body `KB (K:9)`"), "{err}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// #17689: a STEP part SMLib takes but whose check fails. The import says so, naming it; a
     /// join on it is refused saying the part already failed the check; and Repair runs the same
     /// check, saying what fails rather than that there is nothing to repair. The block's edge
@@ -3867,6 +3868,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// A script's or an agent's insert of a STEP part SMLib's check fails says so in its own
     /// reply, with the failed tests: before, the reply had only the reader's notes, and the fault
     /// showed first where the saved design was linked into an assembly. A copy of the session (a
@@ -3901,6 +3903,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// Cancelling while `file.insert_step` waits for SMLib's check returns the import with a
     /// warning that waiting was stopped and the check is still running, without cancelling a
     /// check shared with another session.
@@ -4104,6 +4107,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// In a window, a feature's result shows before SMLib's check of it ends
     /// ([`Session::set_background_checks`]). The join on the block (refused by the check, as in
     /// the test above) can show at once; a command that reads the model next reads it checked: the

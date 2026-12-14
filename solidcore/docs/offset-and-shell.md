@@ -300,7 +300,14 @@ isoparameter lines across the certified trim box on a copy. A split can leave a 
 a plane with a much larger UV domain. Line intervals can also reach the narrow arms of a cap.
 The first ball of the climb can also be halved down to the room test's resolution. A plate
 can be too thin for the usual ball across its thickness and still have room along its length.
-Every witness still has to pass the same clearance certificate.
+In a curved wall, such as a cut across an annulus, the inward normal can lead out through
+the bore. The climb uses the closest boundary point and direction away from it to estimate
+where a straight move would meet the boundary. If the estimate falls short of the target,
+the climb can follow the bisector of the inward normal and the direction away from that
+point. In exact arithmetic, the bisector has a positive component along both directions
+when their angle is below 180°. Rounding can erase the depth gain near 180°.
+The search estimates clearance for its trial steps. Certification checks the segments
+between ball centres and the requested inward depth at the last centre.
 
 ## 5. The construction
 

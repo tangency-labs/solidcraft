@@ -1,0 +1,1 @@
+blend: a crossing shorter than the tolerance whose ends are two points is kept, so a plane on a faceted body's facet with a vertex a hair below it cuts instead of leaving the loop open (tangency-labs/solidcore#3700)
