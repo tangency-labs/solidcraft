@@ -1580,20 +1580,44 @@ fn attempted(
     }
 }
 
+/// A cylinder's placement and radius: an analytic cylinder, or a cone of semi-angle 0.
+fn cylinder_axis(s: &Surface) -> Option<(Axis2Placement, f64)> {
+    match AnalyticSupport::of(s)? {
+        AnalyticSupport::Cylinder { placement, radius } => Some((placement, radius)),
+        AnalyticSupport::Cone {
+            placement,
+            base_radius,
+            semi_angle_deg,
+        } if semi_angle_deg == 0.0 => Some((placement, base_radius)),
+        _ => None,
+    }
+}
+
 /// Whether a cylinder's normal at `uv` points away from its axis (the placement's z
 /// axis through its origin). On a cylinder this is the same at every point: the
 /// normal is radial, so its product with the radial offset is about the radius.
+/// `None` where that product is not at least half the radius (rounding far along the
+/// axis, a non-finite point) or the point does not evaluate, for the caller's other
+/// rule; unported and cancelled evaluations stay errors.
 fn away_from_axis(
     k: &Kernel,
     s: &Surface,
-    placement: &Axis2Placement,
+    (placement, radius): &(Axis2Placement, f64),
     uv: crate::geom::vector2d::Point2,
-) -> Result<bool> {
-    let p = s.evaluate_point(k, uv)?;
-    let n = s.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+) -> Result<Option<bool>> {
+    let evaluated = s.evaluate_point(k, uv).and_then(|p| {
+        let n = s.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+        Ok((p, n))
+    });
+    let (p, n) = match evaluated {
+        Ok(pn) => pn,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
     let z = placement.z_axis();
     let w = p - placement.origin();
-    Ok(n.dot(w - z * w.dot(z)) > 0.0)
+    let side = n.dot(w - z * w.dot(z));
+    Ok((side.abs() > 0.5 * radius.abs() * n.length()).then_some(side > 0.0))
 }
 
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
@@ -1676,19 +1700,20 @@ fn local_operation_on(
             let domain = new.natural_uv_domain_if_built();
             let old = own;
             let old_uv = b.face(face)?.uv_domain.evaluate(0.5, 0.5);
-            // (not upstream, #32076) two analytic cylinders compare sides without a
-            // shared point: whether each normal points away from its own axis. Once a
-            // bore moves more than its radius toward the old face's middle, that middle
-            // lies across the new axis, and the normal at the nearest point opposes the
+            // (not upstream, #32076) two cylinders compare sides without a shared
+            // point: whether each normal points away from its own axis. Once a bore
+            // moves more than its radius toward the old face's middle, that middle can
+            // lie across the new axis, and the normal at the nearest point opposes the
             // old one though both cylinders face their axes the same way.
-            let opposed = match (AnalyticSupport::of(old), AnalyticSupport::of(&new)) {
-                (
-                    Some(AnalyticSupport::Cylinder { placement: po, .. }),
-                    Some(AnalyticSupport::Cylinder { placement: pn, .. }),
-                ) => {
-                    away_from_axis(k, old, &po, old_uv)?
-                        != away_from_axis(k, &new, &pn, domain.evaluate(0.5, 0.5))?
-                }
+            let sides = match (cylinder_axis(old), cylinder_axis(&new)) {
+                (Some(o), Some(n)) => (
+                    away_from_axis(k, old, &o, old_uv)?,
+                    away_from_axis(k, &new, &n, domain.evaluate(0.5, 0.5))?,
+                ),
+                _ => (None, None),
+            };
+            let opposed = match sides {
+                (Some(o), Some(n)) => o != n,
                 _ => {
                     // (not upstream, which takes the middle of the new surface's domain)
                     // the new normal where the new surface passes nearest the old face's
