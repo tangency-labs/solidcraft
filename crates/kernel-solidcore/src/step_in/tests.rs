@@ -4443,9 +4443,16 @@ fn knot_multiplicities_are_checked_before_they_are_expanded() {
         solidcore_step::read::Reader::new(&ex, Default::default()).curve(3).map(|_| ())
     };
     // These diagnostics come from the checks before expansion; wall-clock time depends on CI load.
-    let error = read(&curve(1_000_000, 64)).unwrap_err();
+    // Test change (#32001): 1,000,000 entries on 2 points of degree 1 are longer than
+    // 2 + 1 + 1 = 4, so both reads stop before any multiplicity is converted.
+    for mult in [64, 2] {
+        let error = read(&curve(1_000_000, mult)).unwrap_err();
+        assert!(error.contains("too many knots for the control points"), "{error}");
+    }
+    // Lists short enough to reach the multiplicity and sum checks (2 + 2 + 2 is 6, not 4).
+    let error = read(&curve(2, 64)).unwrap_err();
     assert!(error.contains("bad knot multiplicity"), "{error}");
-    let error = read(&curve(1_000_000, 2)).unwrap_err();
+    let error = read(&curve(3, 2)).unwrap_err();
     assert!(error.contains("knot multiplicities do not match"), "{error}");
     // A degree-1 curve with two control points needs exactly four knot values.
     assert!(read(&curve(2, 2)).is_ok());

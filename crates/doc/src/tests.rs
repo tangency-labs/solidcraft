@@ -3880,8 +3880,8 @@ fn a_midplane_parallel_to_a_world_plane_takes_that_world_planes_frame() {
         .add_feature(
             FeatureKind::ConstructionPlane {
                 plane: PlaneRef::Midplane {
-                    a: Box::new(crate::construct::GeoRef::Face { at: face_at(20.), name: None }),
-                    b: Box::new(crate::construct::GeoRef::Face { at: face_at(0.), name: None }),
+                    a: Box::new(crate::construct::GeoRef::Face { at: face_at(20.), name: None, body: None }),
+                    b: Box::new(crate::construct::GeoRef::Face { at: face_at(0.), name: None, body: None }),
                     old_frame: false,
                 },
             },
@@ -6778,7 +6778,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
         .add_feature(
             FeatureKind::ConstructionAxis {
                 def: crate::construct::AxisDef::ThroughFace {
-                    face: crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name.clone()) },
+                    face: crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name.clone()), body: None },
                 },
             },
             Some("AxNamed"),
@@ -6805,7 +6805,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
             FeatureKind::ConstructionPoint {
                 def: crate::construct::PointDef::At {
                     point: crate::construct::GeoRef::Snap {
-                        of: Box::new(crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name.clone()) }),
+                        of: Box::new(crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name.clone()), body: None }),
                         kind: crate::construct::SnapAt::Centre,
                         at: Vec3::new(10.0, 0.0, 10.0),
                         end: Some(1),
@@ -6835,7 +6835,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
                 bodies: vec!["BodyB".into()],
                 translate: ["0".into(), "0".into(), "0".into()],
                 rotate_axis: Some(Dir(Vec3::Z)),
-                rotate_about: Some(crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name) }),
+                rotate_about: Some(crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name), body: None }),
                 origin: Some(crate::point_expr(Vec3::new(10.0, 0.0, 0.0))),
                 angle: Some("90 deg".into()),
                 copy: false,
@@ -9579,4 +9579,139 @@ fn a_moved_points_marked_number_stays_in_millimetres() {
     let mut p: PointExpr = ["=4".into(), "2,5".into(), "0".into()];
     map_point_expr(&m, &mut p);
     assert_eq!(d.eval_point(&p).unwrap(), Vec3::new(14.0, 2.5, 0.0), "{p:?}");
+}
+
+/// The model a feature is built from keeps each component's bodies in that component's own frame.
+/// A hole drilled into a plate of one component, while another component placed 500 mm away holds
+/// a block that, in its own frame, crosses the hole's column above the plate: the hole's run-on
+/// looks only at the plate, the body it cuts, and never intersects the block. In an assembly, an
+/// imported part found there was cut out of the tool and carried its loose tolerances into it, and
+/// SMLib's check refused the plate's cut ("the second operand already fails it").
+#[test]
+fn a_holes_run_on_reads_no_part_of_another_component() {
+    let mut doc = Document::new("hole beside another component's part");
+    let housing = doc.add_component(Some("Housing"), 0).unwrap();
+    let block = serde_json::json!({"type": "box", "corner": [47.0, 30.0, -20.0], "length": "40", "width": "40", "height": "60"});
+    add_in(&mut doc, housing, "Block", block);
+    let block = doc.find_feature("Block").unwrap().id;
+    doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
+    doc.occurrences.iter_mut().find(|o| o.component == housing).unwrap().transform = translation(Vec3::new(0.0, 0.0, 500.0));
+    // An 80 x 80 x 20 plate from the origin, its top face at z = 0, in another component.
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let plate = serde_json::json!({"type": "box", "corner": [0.0, 0.0, -20.0], "length": "80", "width": "80", "height": "20"});
+    add_in(&mut doc, part, "Plate", plate);
+    let plate = doc.find_feature("Plate").unwrap().id;
+    doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    let at = [47.7297, 47.7297, 0.0];
+    let hole = serde_json::json!({"type": "hole", "position": at, "direction": [0.0, 0.0, -1.0], "diameter": "4.2", "depth": "15"});
+    add_in(&mut doc, part, "Hole", hole);
+    let hole = doc.find_feature("Hole").unwrap().id;
+    let work = crate::eval::cost_tests::counted(|| m.evaluate(&doc));
+    assert_eq!(m.result(hole).and_then(|r| r.error.clone()), None);
+    assert_eq!(work.run_on_intersects, 0, "the block is no body the hole cuts: {work:?}");
+    let st = m.state();
+    let volume = |name: &str| measure(&st.body(name).unwrap().body).unwrap().volume;
+    let want = 80.0 * 80.0 * 20.0 - std::f64::consts::PI * 2.1 * 2.1 * 15.0;
+    assert!((volume("Plate") - want).abs() < 1e-6 * want, "plate {}, want {want}", volume("Plate"));
+    assert!((volume("Block") - 96_000.0).abs() < 1e-6, "block {}", volume("Block"));
+}
+
+/// A 40 x 40 block of `component` from `x` along x, its top at z = 2.05, with a slot 0.05 mm
+/// high under a 2 mm roof, open from its x = `x` side to 5 mm short of the other: a hole into
+/// the slot's floor at z = 0 meets the roof 0.05 mm over its entry, inside its run-on. Its
+/// volume, before any hole.
+fn roofed_block(doc: &mut Document, component: u64, x: f64, name: &str) -> f64 {
+    add_in(doc, component, name, serde_json::json!({"type": "box", "corner": [x, 0.0, -60.0], "length": "40", "width": "40", "height": "62.05"}));
+    let block = doc.find_feature(name).unwrap().id;
+    doc.feature_mut(block).unwrap().body_names = vec![name.into()];
+    let slot = format!("{name} slot");
+    add_in(
+        doc,
+        component,
+        &slot,
+        serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "35", "width": "40", "height": "0.05", "operation": "cut"}),
+    );
+    let slot = doc.find_feature(&slot).unwrap().id;
+    doc.feature_mut(slot).unwrap().participants = vec![name.into()];
+    40.0 * 40.0 * 62.05 - 35.0 * 40.0 * 0.05
+}
+
+/// A Ø4.2 x 10 hole at `at` on a slot's floor ([`roofed_block`]), cutting `targets`.
+fn hole_into_a_slot(doc: &mut Document, component: u64, at: [f64; 3], targets: &[&str]) -> u64 {
+    let hole = serde_json::json!({"type": "hole", "position": at, "direction": [0.0, 0.0, -1.0], "diameter": "4.2", "depth": "10"});
+    add_in(doc, component, "Hole", hole);
+    let hole = doc.find_feature("Hole").unwrap().id;
+    doc.feature_mut(hole).unwrap().participants = targets.iter().map(|t| t.to_string()).collect();
+    hole
+}
+
+/// The volume of body `name` once `doc` is built, every feature without an error.
+fn built_volume(doc: &Document, name: &str) -> f64 {
+    let mut m = Model::new();
+    m.evaluate(doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+    measure(&m.state().body(name).unwrap().body).unwrap().volume
+}
+
+/// A hole of one component, patterned onto a body of another by a pattern that names that body:
+/// the copy cuts the body, so its run-on keeps clear of the body's roof 0.05 mm over the copy's
+/// entry, as it did when the run-on read every body. Read from the source hole's bodies (the
+/// plate) instead, it cut a disc out of the roof.
+#[test]
+fn a_patterned_holes_run_on_keeps_clear_of_the_body_the_pattern_cuts() {
+    let mut doc = Document::new("patterned hole under a roof");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    add_in(&mut doc, part, "Plate", serde_json::json!({"type": "box", "corner": [0.0, 0.0, -20.0], "length": "40", "width": "40", "height": "20"}));
+    let plate = doc.find_feature("Plate").unwrap().id;
+    doc.feature_mut(plate).unwrap().body_names = vec!["Plate".into()];
+    let block = roofed_block(&mut doc, 0, 60.0, "Block");
+    let hole = hole_into_a_slot(&mut doc, part, [20.0, 20.0, 0.0], &[]);
+    let pattern = serde_json::json!({"type": "pattern", "features": [hole], "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": "2", "spacing1": "60"}});
+    add_in(&mut doc, part, "Holes", pattern);
+    let holes = doc.find_feature("Holes").unwrap().id;
+    doc.feature_mut(holes).unwrap().participants = vec!["Block".into()];
+    let bore = std::f64::consts::PI * 2.1 * 2.1 * 10.0;
+    let plate = built_volume(&doc, "Plate");
+    assert!((plate - (32_000.0 - bore)).abs() < 1e-6 * 32_000.0, "plate {plate}");
+    let got = built_volume(&doc, "Block");
+    assert!((got - (block - bore)).abs() < 1e-6 * block, "block {got}, want {}: its roof is kept", block - bore);
+}
+
+/// A hole naming a body an earlier Combine joined into another (`Tab` into `Block`) cuts that
+/// other body, as the boolean reads its targets: its run-on keeps clear of `Block`'s roof 0.05 mm
+/// over the entry. Read from the bodies it names that are still there (`Other` alone), it cut a
+/// disc out of the roof.
+#[test]
+fn a_holes_run_on_keeps_clear_of_a_named_body_joined_into_another() {
+    let mut doc = Document::new("hole into a joined body");
+    let block = roofed_block(&mut doc, 0, 0.0, "Block");
+    for (name, corner) in [("Tab", [40.0, 0.0, -60.0]), ("Other", [200.0, 0.0, -60.0])] {
+        add_in(&mut doc, 0, name, serde_json::json!({"type": "box", "corner": corner, "length": "10", "width": "40", "height": "10"}));
+        let id = doc.find_feature(name).unwrap().id;
+        doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+    }
+    add_in(&mut doc, 0, "Joined", serde_json::json!({"type": "combine", "target": "Block", "tools": ["Tab"], "operation": "join"}));
+    hole_into_a_slot(&mut doc, 0, [20.0, 20.0, 0.0], &["Tab", "Other"]);
+    let bore = std::f64::consts::PI * 2.1 * 2.1 * 10.0;
+    let want = block + 4000.0 - bore;
+    let got = built_volume(&doc, "Block");
+    assert!((got - want).abs() < 1e-6 * want, "block {got}, want {want}: its roof is kept");
+}
+
+/// A hole that cuts every body (`["*"]`), patterned: the copy's run-on keeps clear of the roof
+/// 0.05 mm over its entry, as the hole's own does. Matched as a body name, `*` named none, and
+/// the copy cut a disc out of the roof.
+#[test]
+fn a_patterned_hole_that_cuts_every_body_keeps_its_run_on_clear() {
+    let mut doc = Document::new("patterned hole into every body");
+    let block = roofed_block(&mut doc, 0, 0.0, "Block");
+    let hole = hole_into_a_slot(&mut doc, 0, [10.0, 20.0, 0.0], &["*"]);
+    let pattern = serde_json::json!({"type": "pattern", "features": [hole], "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": "2", "spacing1": "15"}});
+    add_in(&mut doc, 0, "Holes", pattern);
+    let want = block - 2.0 * std::f64::consts::PI * 2.1 * 2.1 * 10.0;
+    let got = built_volume(&doc, "Block");
+    assert!((got - want).abs() < 1e-6 * want, "block {got}, want {want}: its roof is kept");
 }

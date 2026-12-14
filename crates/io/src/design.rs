@@ -4367,6 +4367,37 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_body_past_the_file_item_budget_reopens_from_the_saved_model() -> Result<()> {
+        // A body the kernel built with more items than the fixed cap on a record from outside it,
+        // as Convert Mesh makes of 200 000 triangles: the box with five of its edges polylines
+        // that together hold more points than that cap, each within the file's list budget (as
+        // the converted part's many faces and edges are). The saved model keeps it (its file pays
+        // for its items), so the design opens with it instead of evaluating its history again.
+        use cad_values::Vec3;
+        use solidcraft_kernel::api::record::brep::{Curve, MAX_ITEMS};
+
+        let per_edge = MAX_ITEMS / 5 + 1;
+        let mut record = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0))?.record().clone();
+        for edge in &mut record.edges[..5] {
+            edge.curve = Curve::Polyline { points: (0..per_edge).map(|i| [i as f64 * 1e-6, 0., 0.]).collect() };
+        }
+        assert!(record.validate().is_err(), "the record must be past the fixed item cap");
+        let body = solidcraft_kernel::Body::from_record(record)?;
+
+        let model = saved_model(vec![body]);
+        let bytes = write_design_container_with_cache(&document(), DesignCompression::Fast, None, Some(&model))?;
+        assert_eq!(native_cache::take_last_cache_refusal(), None);
+        let reopened = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("the saved model was dropped"))?;
+        assert_eq!(reopened.bodies.len(), 1);
+        let back = reopened.bodies[0].record();
+        assert_eq!(back.faces.len(), 6);
+        for edge in &back.edges[..5] {
+            assert!(matches!(&edge.curve, Curve::Polyline { points } if points.len() == per_edge));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_cache_prededup_encodes_unique_bodies_once_and_preserves_metadata() -> Result<()> {
         use cad_values::Vec3;
         use solidcraft_kernel::{DisplayShare, FacePaint, Paint};
