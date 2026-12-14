@@ -2143,7 +2143,7 @@ fn half_ellipse(a: f64, b: f64) -> f64 {
     let (n, pi) = (100_000, std::f64::consts::PI);
     let step = |k: i32| {
         let t = pi * (f64::from(k) + 0.5) / f64::from(n);
-        (a * a * t.sin().powi(2) + b * b * t.cos().powi(2)).sqrt() * pi / f64::from(n)
+        (a * a * t.det_sin().det_powi(2) + b * b * t.det_cos().det_powi(2)).sqrt() * pi / f64::from(n)
     };
     (0..n).map(step).sum()
 }

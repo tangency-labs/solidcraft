@@ -700,7 +700,6 @@ impl Calls<'_> {
         }
     }
 
-
     /// Per shown body of the scene `shown_at` that `keep` keeps and that has tangent edges the view
     /// leaves out, the ends of its silhouettes in `found` that no other meets ([`open_ends`]).
     fn open(&self, found: &hlr::Drawing, shown_at: &[usize], keep: &[bool]) -> BTreeMap<usize, Vec<End>> {
@@ -723,7 +722,6 @@ impl Calls<'_> {
         }
         open
     }
-
 
     /// The tangent edges the view leaves out that `carry`'s open silhouette ends go on along
     /// ([`carried`]), added to the lines of their bodies, seen. `hlr` draws `carry`'s scene again
@@ -992,8 +990,7 @@ fn walk(rims: &[Rim], touches: &[Touch], from: &Touch, ends: &[End], chord: f64)
         let stop = touches.iter().filter(ahead).min_by(nearest).copied();
         let mut run = Vec::new();
         let mut k = at.k;
-        loop {
-            let Some(stretch) = rim.stretches.get(k) else { break };
+        while let Some(stretch) = rim.stretches.get(k) {
             let stops_here = stop.filter(|t| t.at.k == k);
             let (lo, hi) = if forward {
                 (if k == at.k { at.s } else { 0.0 }, stops_here.map_or(1.0, |t| t.at.s))
@@ -1007,6 +1004,10 @@ fn walk(rims: &[Rim], touches: &[Touch], from: &Touch, ends: &[End], chord: f64)
                 if stretch.seen {
                     run.push(Stretch { seg: part, ..*stretch });
                     started = true;
+                } else if stops_here.is_some() && part.length() <= chord + end.off + deviation(stretch.accuracy) {
+                    // A sliver of a hidden stretch just before the end it meets: where the rim's
+                    // visibility turns at that end, as a sliver at the start is, not a hidden
+                    // stretch in the way. The walk meets that end.
                 } else if started || part.end().dist(end.at) > chord + end.off + deviation(stretch.accuracy) {
                     if !run.is_empty() {
                         runs.push((r, run));
