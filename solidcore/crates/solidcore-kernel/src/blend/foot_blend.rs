@@ -83,7 +83,7 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::surface::procedural_blend::bead::{
     half_bound, half_sagitta_bound, overhang_bound, planar_half_bound, sagitta_bound, BeadFace,
-    HALF_WEIGHT_ROUNDING, MIN_HALF_WEIGHT,
+    BeadFaceExt, HALF_WEIGHT_ROUNDING, MIN_HALF_WEIGHT,
 };
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;

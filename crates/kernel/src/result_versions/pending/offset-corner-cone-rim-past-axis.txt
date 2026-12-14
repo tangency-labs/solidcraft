@@ -1,0 +1,1 @@
+offset: a shell of a tray whose bottom chamfer nearly reaches its corner radius builds at walls where a corner cone's small rim, moved along the cone's normal, passes the cone's axis (#31521)
