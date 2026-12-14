@@ -3089,7 +3089,8 @@ pub(crate) fn grip(ui: &egui::Ui, band: Rect) -> (egui::Vec2, bool) {
 
 fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
     if !ctx.input(|i| i.pointer.any_down() || i.pointer.primary_clicked() || i.pointer.primary_released()) {
-        CONSUMED_OUTSIDE_PRESS.set(None);
+        // only this window's press: another window's idle frame leaves it (#29997 review)
+        clear_consumed_outside_press(ctx.viewport_id());
     }
     let menu_was_over = MENU_OVER_PLACEMENT.replace(crate::context_menu::open_while_placing_radial(app));
     name_prompt::show_alone(app, ctx);
@@ -3860,6 +3861,20 @@ mod tests {
         assert!(drag_start(&h.app, (first, canvas), Pos2::new(100.0, 100.0), Vec2::ZERO, false));
         assert_eq!(dragged(), Some(Dragged::Sketch("c1".into())), "the pressed window's value");
         drag_end();
+    }
+
+    /// #29997 review: the press that accepted the value editor in one window is that window's
+    /// until its own button is up: an idle frame of another window leaves it, and one of its own
+    /// window clears it. Before, any window's idle frame cleared it, so the press went on to the
+    /// view underneath.
+    #[test]
+    fn an_accepting_press_is_cleared_only_by_its_own_windows_idle_frame() {
+        let (first, second) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("second window"));
+        CONSUMED_OUTSIDE_PRESS.set(Some(first));
+        clear_consumed_outside_press(second);
+        assert!(consumed_outside_press(), "another window's idle frame leaves it");
+        clear_consumed_outside_press(first);
+        assert!(!consumed_outside_press(), "its own window's idle frame clears it");
     }
 
     /// #29997 review: a press in a view whose canvas just moved, before the new canvas is drawn,

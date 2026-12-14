@@ -5766,6 +5766,13 @@ fn primary_release_ends_press(ui: &egui::Ui) -> bool {
     .unwrap_or(false)
 }
 
+/// Where the agent's chip was drawn last frame in window `viewport`, for the batched press gate,
+/// which runs before the chip is drawn. Kept per window: the windows share one egui context, and a
+/// chip drawn in one window must not take the presses of another (#29997 review).
+fn agent_chip_rect_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("sc_agent_chip_rect", viewport))
+}
+
 /// Whether this frame's last Primary press began on the canvas `resp` when Primary is up again
 /// by the frame's end (the press and its release batched in one frame): inside its rect, with
 /// its layer the top one there and no workspace panel, card or dialog covering it
@@ -5811,7 +5818,7 @@ fn batched_press_on(app: &SolveApp, ui: &egui::Ui, resp: &egui::Response) -> boo
             // And the agent's chip with its Stop button, where it was drawn last frame (#29997
             // review).
             && !(app.agent_computing().is_some()
-                && ui.ctx().data(|d| d.get_temp::<Rect>(egui::Id::unique("sc_agent_chip_rect"))).is_some_and(|r| r.contains(p)))
+                && ui.ctx().data(|d| d.get_temp::<Rect>(agent_chip_rect_id(ui.ctx().viewport_id()))).is_some_and(|r| r.contains(p)))
     })
 }
 
@@ -13827,7 +13834,7 @@ fn agent_chip(app: &mut SolveApp, ui: &egui::Ui, view: Rect, taken: &[Rect]) -> 
         let pos = r.min;
         crate::scenario::publish_rect("agent:chip", r);
         // For the batched press gate, which runs before the chip is drawn.
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sc_agent_chip_rect"), r));
+        ui.ctx().data_mut(|d| d.insert_temp(agent_chip_rect_id(ui.ctx().viewport_id()), r));
         painter.rect_filled(r, t.radius_sm, t.overlay);
         painter.rect_stroke(r, t.radius_sm, Stroke::new(1.0, solidcraft_look::pointer::agent()), egui::StrokeKind::Inside);
         egui::Spinner::new()
