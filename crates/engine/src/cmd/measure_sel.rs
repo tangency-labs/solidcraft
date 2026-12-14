@@ -728,20 +728,20 @@ fn body_gap_to_plane(body: &solidcraft_kernel::Body, point: Vec3, normal: Vec3) 
         }
     }
     let (d, side, lump) = nearest?;
-    let mesh = lump.mesh(&solidcraft_kernel::MeshTolerance::chord(0.05)).ok()?;
-    let (_, _, start) = cad_geom::plane_geom::mesh_gap_to_plane(point, normal, &mesh)?;
     let faces: Vec<usize> = (0..lump.face_count()).collect();
     let closest = |p: Vec3| {
         let found = solidcraft_kernel::point_closest(p, &lump, solidcraft_kernel::Members::Faces(&faces));
         found.ok().flatten().map(|c| c.to)
     };
+    let bounds = lump.exact_bounds().ok()?;
+    let bounds = (bounds.min, bounds.max);
     if side == 0.0 {
         // The levels are exact, so the body meets the plane; the point is where its surface does.
-        let x = cad_geom::plane_geom::point_on_both(point, normal, start, closest).unwrap_or(start);
+        let x = cad_geom::plane_geom::point_on_both_in_box(point, normal, bounds, closest)?;
         return Some((0.0, x, x));
     }
     let toward = normal * side;
-    let x = cad_geom::plane_geom::lowest_point(point, toward, start, d, closest);
+    let x = cad_geom::plane_geom::lowest_point_in_box(point, toward, bounds, d, closest)?;
     let (height, on_plane, on_body) = cad_geom::plane_geom::gap_to_plane(point, toward, [[x, x, x]])?;
     ((height - d).abs() <= 1e-6).then_some((d, on_plane, on_body))
 }

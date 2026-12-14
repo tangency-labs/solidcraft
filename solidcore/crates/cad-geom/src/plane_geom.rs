@@ -1,7 +1,6 @@
 //! The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
 //! from it.
 
-use cad_mesh::Mesh;
 use cad_values::{Plane, Vec2, Vec3};
 
 use crate::aabb2::Aabb2;
@@ -244,15 +243,6 @@ pub fn gap_to_plane(
     Some((h.abs(), v - normal * h, v))
 }
 
-/// [`gap_to_plane`] of a mesh's triangles.
-pub fn mesh_gap_to_plane(point: Vec3, normal: Vec3, mesh: &Mesh) -> Option<(f64, Vec3, Vec3)> {
-    gap_to_plane(
-        point,
-        normal,
-        mesh.triangles.iter().filter_map(|t| mesh.tri(t)),
-    )
-}
-
 /// The gap to a plane of a connected shape that reaches from level `low` to level `high` along
 /// the plane's normal, and the side it stands on (1 above, -1 below). `(0, 0)` where the reach
 /// spans the plane.
@@ -278,9 +268,6 @@ pub fn lowest_point(
     level: f64,
     closest: impl Fn(Vec3) -> Option<Vec3>,
 ) -> Vec3 {
-    /// How far behind the plane the surface is asked from (mm): far enough that the step across
-    /// it is small beside the step down.
-    const BEHIND: f64 = 1e4;
     let height = |v: Vec3| (v - point).dot(normal);
     let mut x = start;
     for _ in 0..32 {
@@ -293,6 +280,56 @@ pub fn lowest_point(
         }
     }
     x
+}
+
+/// Far enough behind a plane (mm) that the step across a surface is small beside the step down.
+const BEHIND: f64 = 1e4;
+
+/// Points to search a surface from: the middle and the corners of the box `min`..`max` round it.
+fn seeds(min: Vec3, max: Vec3) -> [Vec3; 9] {
+    let corner = |x: Vec3, y: Vec3, z: Vec3| Vec3::new(x.x, y.y, z.z);
+    [
+        (min + max) * 0.5,
+        min,
+        max,
+        corner(max, min, min),
+        corner(min, max, min),
+        corner(min, min, max),
+        corner(max, max, min),
+        corner(max, min, max),
+        corner(min, max, max),
+    ]
+}
+
+/// [`lowest_point`] of a surface inside the box `min`..`max`, started from below the box's middle
+/// and then its corners until one search comes down to `level`. `None` where none does.
+pub fn lowest_point_in_box(
+    point: Vec3,
+    normal: Vec3,
+    (min, max): (Vec3, Vec3),
+    level: f64,
+    closest: impl Fn(Vec3) -> Option<Vec3>,
+) -> Option<Vec3> {
+    let height = |v: Vec3| (v - point).dot(normal);
+    seeds(min, max).into_iter().find_map(|seed| {
+        let start = closest(seed - normal * (height(seed) + BEHIND))?;
+        let x = lowest_point(point, normal, start, level, &closest);
+        ((height(x) - level).abs() <= 1e-6).then_some(x)
+    })
+}
+
+/// [`point_on_both`] for a surface inside the box `min`..`max`, started under the box's middle and
+/// then its corners until one search meets. `None` where none does.
+pub fn point_on_both_in_box(
+    point: Vec3,
+    normal: Vec3,
+    (min, max): (Vec3, Vec3),
+    closest: impl Fn(Vec3) -> Option<Vec3>,
+) -> Option<Vec3> {
+    let height = |v: Vec3| (v - point).dot(normal);
+    seeds(min, max)
+        .into_iter()
+        .find_map(|seed| point_on_both(point, normal, seed - normal * height(seed), &closest))
 }
 
 /// A point of a surface that lies on a plane, near `start`: the surface's nearest point
@@ -529,5 +566,19 @@ mod gap_to_plane_tests {
             "{x:?}"
         );
         assert!(point_on_both(Vec3::ZERO, Vec3::Z, Vec3::ZERO, ball(30.0)).is_none());
+    }
+
+    #[test]
+    fn a_surface_is_searched_from_its_box() {
+        let around = |z: f64| (Vec3::new(2.0, -5.0, z - 5.0), Vec3::new(12.0, 5.0, z + 5.0));
+        let x = lowest_point_in_box(Vec3::ZERO, Vec3::Z, around(20.0), 15.0, ball(20.0));
+        assert!(
+            x.is_some_and(|x| x.dist(Vec3::new(7.0, 0.0, 15.0)) < 1e-3),
+            "{x:?}"
+        );
+        // A level the surface never comes down to.
+        assert!(lowest_point_in_box(Vec3::ZERO, Vec3::Z, around(20.0), 1.0, ball(20.0)).is_none());
+        let x = point_on_both_in_box(Vec3::ZERO, Vec3::Z, around(3.0), ball(3.0));
+        assert!(x.is_some_and(|x| x.z.abs() <= 1e-7), "{x:?}");
     }
 }
