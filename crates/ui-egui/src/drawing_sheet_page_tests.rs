@@ -3537,6 +3537,187 @@ fn a_placed_drag_moves_nothing_until_release_then_moves_once() {
     }
 }
 
+/// The plate sheet with its dimension selected: the harness, the dimension, and where on screen its
+/// text's middle is.
+fn plate_dimension_selected() -> (Harness, u64, egui::Pos2) {
+    let (mut h, _) = plate_sheet();
+    let d = h.app.session.drawing("drawing.inspect").unwrap();
+    let (drawing, id) = (d.id, d.dimensions[0].id);
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: id }];
+    let (text, _) = text_of(&mut h, id);
+    let [x, y] = on_screen(text.x, text.y);
+    (h, id, pos2(x, y))
+}
+
+/// A dimension's text drags as a table does: the sheet shows the dimension laid out where it goes,
+/// and nothing runs until the pointer lets go: no command, and the sheet isn't put together again.
+/// Then one `drawing.object.move` by the whole way, the same drawing as that one command gives, one
+/// undo step. A move every frame laid the sheet out again every frame.
+#[test]
+fn a_dimension_drag_moves_nothing_until_release_then_moves_once() {
+    let (mut h, id, from) = plate_dimension_selected();
+    let (text, _) = text_of(&mut h, id);
+    let (original, undo, revision) = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision);
+    let generation = inspect_now(&h)["generation"].clone();
+    let by = egui::vec2(60.0, -40.0);
+    drag_in_frames(&mut h, from, by, 120);
+    assert!(crate::dim_view::preview().is_some(), "the drag shows where it goes");
+    assert_eq!(h.app.session.doc.to_json(), original, "nothing has moved before the pointer lets go");
+    assert_eq!((h.app.session.undo.len(), h.app.session.revision), (undo, revision), "no command has run");
+    assert_eq!(inspect_now(&h)["generation"], generation, "the sheet wasn't put together again");
+    release(&mut h, from + by);
+    assert!(crate::dim_view::dragged().is_none(), "the drag ended");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one command, one undo step");
+    let moved = h.app.session.doc.to_json();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), original, "one undo puts it back");
+    let at = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap());
+    let way = at.paper(from + by) - at.paper(from);
+    h.app.run("drawing.object.move", json!({"objects": [solidcraft_engine::doc::ids::encode(id)], "by_mm": [way.x, way.y]})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), moved, "the drag gives what one move by its way gives");
+    let (to, _) = text_of(&mut h, id);
+    assert!((to - (text + way)).len() < 1.0, "the text went where the pointer went: {text:?} -> {to:?}, by {way:?}");
+}
+
+/// How many points of `shapes` painted in `colour` lie inside `area`.
+fn painted_inside(shapes: &[egui::epaint::ClippedShape], colour: Color32, area: Rect) -> usize {
+    fn walk(shape: &egui::Shape, colour: Color32, area: Rect) -> usize {
+        let inside = |points: &[Pos2]| points.iter().filter(|p| area.contains(**p)).count();
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().map(|s| walk(s, colour, area)).sum(),
+            egui::Shape::Path(p) if p.fill == colour || matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if c == colour) => {
+                inside(&p.points)
+            }
+            egui::Shape::LineSegment { points, stroke } if stroke.color == colour => inside(points),
+            egui::Shape::Mesh(mesh) => mesh.vertices.iter().filter(|v| v.color == colour && area.contains(v.pos)).count(),
+            _ => 0,
+        }
+    }
+    shapes.iter().map(|s| walk(&s.shape, colour, area)).sum()
+}
+
+/// While a dimension drags, the frame shows it laid out where it goes, in the accent: its marks are
+/// the ones `DimensionDrag::scene` lays out there, at the sheet's own tolerance, and the release
+/// draws that very group. Nothing shows where it was: the sheet's kept ink leaves it out, nothing
+/// in the accent lies in its text's old box (it isn't lit there), and it isn't moved as a picture.
+#[test]
+fn a_dragged_dimension_is_drawn_where_it_goes_and_not_where_it_was() {
+    let (mut h, id, from) = plate_dimension_selected();
+    let (_, read) = text_of(&mut h, id);
+    let corners: Vec<[f64; 2]> = serde_json::from_value(read["layout"]["text_boxes"][0].clone()).unwrap();
+    let old_box = corners.iter().fold(Rect::NOTHING, |r, [x, y]| {
+        let [x, y] = on_screen(*x, *y);
+        r.union(Rect::from_min_max(pos2(x, y), pos2(x, y)))
+    });
+    let by = egui::vec2(60.0, -40.0);
+    drag_in_frames(&mut h, from, by, 20);
+    let accent = solidcraft_theme::Tokens::get().accent;
+    assert_eq!(painted_inside(&h.shapes, accent, old_box), 0, "nothing in the accent where its text was: {old_box:?}");
+    assert!(painted_inside(&h.shapes, accent, old_box.translate(by)) > 0, "its text in the accent where it goes");
+    let scene = {
+        let at = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap());
+        let way = at.paper(from + by) - at.paper(from);
+        let (shown, live) = h.app.drawing_workspace.page.view_tools.live_shown(id).expect("the dimension is laid out where it goes");
+        assert!((shown - way).len() * at.scale < 1e-3, "laid out for where the pointer is: {shown:?}, {way:?}");
+        let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+        let scene = solidcraft_engine::cmd::DimensionDrag::new(&h.app.session, id).unwrap().scene(shown).unwrap();
+        let laid = Marks::of(&scene, 0, marks.tolerance);
+        assert!(live.expect("a place it can go").iter().eq(laid.iter()), "the frame shows the dimension laid out there");
+        let of_it = |g: usize| marks.groups.get(g).is_some_and(|group| group.owner == id);
+        let ink = marks.ink.lock().unwrap();
+        let runs = &ink.as_ref().expect("the sheet's ink is kept").runs;
+        assert!(runs.iter().flat_map(|run| &run.marks).all(|&(g, _)| !of_it(g)), "the sheet's ink leaves it out");
+        let dragged = marks.dragged.lock().unwrap();
+        let owners = dragged.as_ref().and_then(|ink| ink.key.only.clone()).map(|(owners, _)| owners).unwrap_or_default();
+        assert!(!owners.contains(&id), "it isn't moved as a picture of where it was: {owners:?}");
+        scene
+    };
+    release(&mut h, from + by);
+    let [placed] = &scene.groups[..] else { panic!("one group: {}", scene.groups.len()) };
+    assert_eq!(drawn_items(placed), drawn_items(&drawn_group(&mut h, id)), "the release draws what the drag showed");
+}
+
+/// A dragged dimension is laid out again only when the pointer has gone a point past where it was
+/// last laid out for: about once a frame for a pointer going 3 points a frame, never on the frame it
+/// is picked up, never while the pointer is held still, and never for a move of half a point. The
+/// first frames held let the drag rest, which moves the dimension and makes it ready again.
+#[test]
+fn a_dimension_drag_lays_out_only_when_the_pointer_moves() {
+    use super::view_tools::live_layouts;
+    let (mut h, _, from) = plate_dimension_selected();
+    let by = egui::vec2(60.0, -40.0);
+    live_layouts::take();
+    drag_in_frames(&mut h, from, by, 20);
+    let moving = live_layouts::take();
+    assert!((15..=20).contains(&moving), "a layout a frame the pointer went 3 points: {moving}");
+    h.frames(5);
+    live_layouts::take();
+    h.frames(30);
+    assert_eq!(live_layouts::take(), 0, "none while the pointer is held still");
+    let nudged = from + by + egui::vec2(0.4, 0.3);
+    h.frame_with(vec![egui::Event::PointerMoved(nudged)]);
+    assert_eq!(live_layouts::take(), 0, "none for a move of half a point");
+    release(&mut h, nudged);
+}
+
+/// With the Dimension tool in hand a placed dimension drags by its text, and the drag asks nothing:
+/// its text's box is kept while nothing changes, so no `drawing.dimension.inspect` runs as the
+/// pointer moves. A move every frame changed the drawing every frame, and each change looked the
+/// box up again.
+#[test]
+fn a_dimension_drag_with_the_dimension_tool_in_hand_runs_no_inspect() {
+    use super::view_tools::inspects;
+    let (mut h, _, from) = plate_dimension_selected();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    h.frame_with(vec![egui::Event::PointerMoved(from)]);
+    h.frames(2);
+    inspects::take();
+    let undo = h.app.session.undo.len();
+    let by = egui::vec2(40.0, -30.0);
+    drag_in_frames(&mut h, from, by, 20);
+    assert!(crate::dim_view::preview().is_some(), "the dimension drags");
+    assert_eq!(inspects::take(), 0, "no inspect while the pointer moves");
+    release(&mut h, from + by);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert!(crate::drawing_workspace::placing_dimension(&h.app), "the tool is still in hand");
+}
+
+/// A view dragged with its own dimension takes the dimension along as it is: the dimension isn't
+/// laid out alone, it moves with the view as one picture, and the release is one move of both.
+#[test]
+fn a_selection_of_a_view_and_its_dimension_drags_the_dimension_with_the_view() {
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let d = h.app.session.drawing("drawing.inspect").unwrap();
+    let (drawing, id) = (d.id, d.dimensions[0].id);
+    h.app.session.selection = [front, id].map(|object| Sel::Drawing { drawing, object }).to_vec();
+    let (text, _) = text_of(&mut h, id);
+    let [x, y] = on_screen(text.x, text.y);
+    let from = pos2(x, y);
+    let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let by = egui::vec2(40.0, 30.0);
+    drag_in_frames(&mut h, from, by, 20);
+    assert!(crate::dim_view::preview().is_some(), "the selection drags");
+    assert!(h.app.drawing_workspace.page.view_tools.live_shown(id).is_none(), "the dimension isn't laid out alone");
+    {
+        let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+        let dragged = marks.dragged.lock().unwrap();
+        let owners = dragged.as_ref().and_then(|ink| ink.key.only.clone()).map(|(owners, _)| owners).unwrap_or_default();
+        assert!(owners.contains(&id) && owners.contains(&front), "the view and its dimension move as one picture: {owners:?}");
+    }
+    assert_eq!(h.app.session.doc.to_json(), original, "nothing has moved before the pointer lets go");
+    release(&mut h, from + by);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one command, one undo step");
+    let moved = h.app.session.doc.to_json();
+    h.app.run("edit.undo", json!({})).unwrap();
+    let at = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap());
+    let way = at.paper(from + by) - at.paper(from);
+    let objects = [front, id].map(solidcraft_engine::doc::ids::encode);
+    h.app.run("drawing.object.move", json!({"objects": objects, "by_mm": [way.x, way.y]})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), moved, "the drag gives what one move of both by its way gives");
+}
+
 /// Every kind of table drags the one way (#30731): shown where it goes, its marks tessellated once
 /// and moved, and one move on release. Nothing in the drag asks a table's kind, so a new kind gets
 /// the same drag with no code of its own; `added_as` names each kind, and a kind it doesn't name

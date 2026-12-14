@@ -827,12 +827,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     painter.rect_filled(sheet_rect, PAPER_CORNER, paper);
     painter.rect_stroke(sheet_rect, PAPER_CORNER, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     let visible = at.visible(canvas);
+    // A dimension a sheet drag lays out where it goes isn't drawn where it was, nor lit there.
+    let live = crate::dim_view::preview().map(|(items, _)| view_tools::live_dimensions(&drawing, &items)).unwrap_or_default();
     let page = &app.drawing_workspace.page;
     let ideal = page.line_width == LineWidthDisplay::Ideal;
     let pen_scale = line_width_scale(page.line_width_scale);
     set_ideal_pen(ideal.then(|| true_size_now(app, ui.ctx()) * pen_scale));
     if let Some(marks) = &page.marks {
-        marks.paint(&painter, &at, visible, colours, ppp as f32, &page.pictures);
+        marks.paint_except(&painter, &at, visible, colours, ppp as f32, &page.pictures, &live);
     }
     crate::scenario::publish_rect("sheet:paper", sheet_rect);
     if app.drawing_workspace.page_view != 0 {
@@ -1051,6 +1053,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         lit.push(balloon_id);
     }
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
+    lit.retain(|object| !live.contains(object));
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks
     {
@@ -1438,6 +1441,8 @@ const LIT_INKS: usize = 4;
 #[derive(Clone, PartialEq)]
 struct InkKey {
     only: Option<(Vec<u64>, Vec<u64>)>,
+    /// The objects whose marks are left out ([`Marks::paint_except`]).
+    except: Vec<u64>,
     scale: u64,
     colours: [Color32; 5],
     ppp: u32,
@@ -1459,11 +1464,12 @@ struct InkKey {
 const PHASE_STEPS: f32 = 1024.0;
 
 impl InkKey {
-    /// The key of the marks `only` picks, painted by `painter` at `at`'s scale in `colours`, kept
-    /// as `kept_as` says.
-    fn new(painter: &egui::Painter, at: &OnScreen, colours: [Color32; 5], ppp: f32, only: Option<Only<'_>>, kept_as: KeptAs) -> Self {
+    /// The key of the marks `only` picks less those of `except`, painted by `painter` at `at`'s scale
+    /// in `colours`, kept as `kept_as` says.
+    fn new(painter: &egui::Painter, at: &OnScreen, colours: [Color32; 5], ppp: f32, only: Option<Only<'_>>, except: &[u64], kept_as: KeptAs) -> Self {
         InkKey {
             only: only.map(|only| (only.owners.to_vec(), only.labels.to_vec())),
+            except: except.to_vec(),
             scale: at.scale.to_bits(),
             colours,
             ppp: ppp.to_bits(),
@@ -1475,9 +1481,9 @@ impl InkKey {
     }
 
     /// Whether `other` is ink of the same size and colours, whichever marks it holds. Every field
-    /// is named, so a new one has to be placed here or in [`InkKey::only`].
+    /// is named, so a new one has to be placed here or with [`InkKey::only`].
     fn looks_like(&self, other: &InkKey) -> bool {
-        let InkKey { only: _, scale, colours, ppp, options, tessellated, phase, pen } = self;
+        let InkKey { only: _, except: _, scale, colours, ppp, options, tessellated, phase, pen } = self;
         (*scale, *colours, *ppp, *options, *tessellated, *phase, *pen)
             == (other.scale, other.colours, other.ppp, other.options, other.tessellated, other.phase, other.pen)
     }
@@ -1771,11 +1777,35 @@ impl Marks {
     /// tessellated once for where the sheet is on screen, then the same meshes each frame until it
     /// moves, zooms or changes ([`Marks::ink`]).
     fn paint(&self, painter: &egui::Painter, at: &OnScreen, visible: Aabb2, colours: [Color32; 5], ppp: f32, pictures: &PictureTextures) {
+        self.paint_except(painter, at, visible, colours, ppp, pictures, &[]);
+    }
+
+    /// [`Marks::paint`] without the marks of the objects in `except`: the dimensions a sheet drag lays
+    /// out where they go ([`view_tools::live_dimensions`]).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_except(
+        &self,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        colours: [Color32; 5],
+        ppp: f32,
+        pictures: &PictureTextures,
+        except: &[u64],
+    ) {
         let Some(mut kept) = (!self.pictured(None)).then(|| self.ink.lock().ok()).flatten() else {
-            self.paint_some(painter, at, visible, colours, ppp, pictures, &[], None, false);
+            if except.is_empty() {
+                self.paint_some(painter, at, visible, colours, ppp, pictures, &[], None, false);
+            } else {
+                // Every other object's marks; no objects, so no view gets a box it has without them.
+                let mut owners: Vec<u64> = self.groups.iter().map(|group| group.owner).filter(|owner| !except.contains(owner)).collect();
+                owners.sort_unstable();
+                owners.dedup();
+                self.paint_some(painter, at, visible, colours, ppp, pictures, &[], Some(Only { owners: &owners, labels: &[] }), false);
+            }
             return;
         };
-        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, false, KeptAs::Meshes);
+        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, except, false, KeptAs::Meshes);
     }
 
     /// Whether any group `only` picks (any group without it) holds a picture. Pictures are painted
@@ -1784,9 +1814,10 @@ impl Marks {
         self.picked(only, false).flat_map(|(_, group)| &group.marks).any(|mark| matches!(mark, Mark::Picture { .. }))
     }
 
-    /// Paints the marks `only` picks (every mark without it) from `kept`, made anew when it was kept
-    /// for other marks, another scale, colours, pixels a point or tessellation options: the runs that
-    /// meet `visible`, each made the first time it shows, moved as far as the sheet has moved since.
+    /// Paints the marks `only` picks (every mark without it), less those of `except`, from `kept`,
+    /// made anew when it was kept for other marks, another scale, colours, pixels a point or
+    /// tessellation options: the runs that meet `visible`, each made the first time it shows, moved
+    /// as far as the sheet has moved since.
     /// Every run's lines go before every run's fills, the order [`Marks::paint_some`] paints them in.
     /// `kept_as` says whether the runs are kept tessellated, and painted as one picture ([`KeptAs`]).
     #[allow(clippy::too_many_arguments)]
@@ -1799,13 +1830,15 @@ impl Marks {
         colours: [Color32; 5],
         ppp: f32,
         only: Option<Only<'_>>,
+        except: &[u64],
         skip_callouts: bool,
         kept_as: KeptAs,
     ) {
-        let key = InkKey::new(painter, at, colours, ppp, only, kept_as);
+        let key = InkKey::new(painter, at, colours, ppp, only, except, kept_as);
         let options = key.options;
         if kept.as_ref().is_none_or(|ink| ink.key != key) {
-            *kept = Some(KeptInk { runs: self.ink_runs(at, ppp, only, skip_callouts), key, made_at: *at, meshes: Vec::new(), picture: None });
+            let runs = self.ink_runs(at, ppp, only, except, skip_callouts);
+            *kept = Some(KeptInk { runs, key, made_at: *at, meshes: Vec::new(), picture: None });
         }
         let Some(ink) = kept.as_mut() else { return };
         compact(ink);
@@ -1919,14 +1952,14 @@ impl Marks {
         true
     }
 
-    /// The marks `only` picks (every mark without it), pictures left out, in runs for [`KeptInk`]:
-    /// marks next to each other in the sheet's order, a run ending at [`RUN_MARKS`] marks or before
-    /// it would reach past [`RUN_POINTS`] across the screen at `at`.
-    fn ink_runs(&self, at: &OnScreen, ppp: f32, only: Option<Only<'_>>, skip_callouts: bool) -> Vec<InkRun> {
+    /// The marks `only` picks (every mark without it), less those of `except`, pictures left out, in
+    /// runs for [`KeptInk`]: marks next to each other in the sheet's order, a run ending at
+    /// [`RUN_MARKS`] marks or before it would reach past [`RUN_POINTS`] across the screen at `at`.
+    fn ink_runs(&self, at: &OnScreen, ppp: f32, only: Option<Only<'_>>, except: &[u64], skip_callouts: bool) -> Vec<InkRun> {
         // A line is drawn at least a pixel wide, and its edge feathered a pixel further.
         let edge = 2.0 / ppp.max(0.1);
         let mut runs: Vec<InkRun> = Vec::new();
-        for (g, group) in self.picked(only, skip_callouts) {
+        for (g, group) in self.picked(only, skip_callouts).filter(|(_, group)| !except.contains(&group.owner)) {
             for (index, mark) in group.marks.iter().enumerate() {
                 let reach = match mark {
                     Mark::Line { width_mm, bounds, .. } | Mark::Dashed { width_mm, bounds, .. } => bounds.inflated(*width_mm),
@@ -2027,9 +2060,9 @@ impl Marks {
         };
         // A hover that came and went shows the highlight kept before it again.
         if let Ok(mut before) = self.lit_before.lock() {
-            reuse_kept(&mut kept, &mut before, &InkKey::new(painter, at, [accent; 5], ppp, Some(only), KeptAs::Shapes));
+            reuse_kept(&mut kept, &mut before, &InkKey::new(painter, at, [accent; 5], ppp, Some(only), &[], KeptAs::Shapes));
         }
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), false, KeptAs::Shapes);
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), &[], false, KeptAs::Shapes);
         drop(kept);
         self.paint_boxes(painter, at, objects, only, accent);
     }
@@ -2072,7 +2105,7 @@ impl Marks {
             self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), true);
             return;
         };
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true, KeptAs::Picture);
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), &[], true, KeptAs::Picture);
     }
 
     /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`
