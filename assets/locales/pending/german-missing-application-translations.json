@@ -3,7 +3,7 @@
     "ASSEMBLY & JOINTS": "BAUGRUPPE & GELENKE",
     "Assembly": "Baugruppe",
     "Assembly & Joints": "Baugruppe & Gelenke",
-    "Couple motion links": "Bewegungsverknüpfungen exportieren",
+    "Couple motion links": "Bewegungsverknüpfungen koppeln",
     "ui.timeline_2d_joints_badge": "{count} Gelenke",
     "Collision Shape": "Kollisionsgeometrie",
     "cmd.body_collision": "Kollisionsgeometrie",
