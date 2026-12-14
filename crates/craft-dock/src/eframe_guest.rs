@@ -1,0 +1,331 @@
+//! Run a real `eframe::App` as a guest: the app a window would run, drawn into the host's panel.
+//!
+//! The app is made by the same creator function its window uses, from an `eframe::CreationContext`
+//! whose `wgpu_render_state` is the guest's device and this crate's renderer, and each pass calls
+//! `raw_input_hook`, then `logic` and `ui` inside one egui pass, as eframe and SolidCraft's own
+//! runner do. The pass is drawn with the window's renderer options (MSAA sample count, depth
+//! format), so the app's paint callbacks (a 3D view) find the render pass they were built for.
+//!
+//! Child viewports (pop-out windows) are drawn inside the panel (`Context::set_embed_viewports`):
+//! a guest has no windows of its own.
+
+use std::time::{Duration, Instant};
+
+use crate::guest::{DeviceDescriptor, Guest, GuestEvent};
+use crate::protocol::ToolSet;
+use crate::ui::OffscreenUi;
+use crate::{Error, Result};
+
+/// How the guest draws: what the app's window would be given.
+#[derive(Clone, Default)]
+pub struct Options {
+    /// The window's renderer options: MSAA sample count, depth and stencil format, dithering.
+    pub renderer: egui_wgpu::RendererOptions,
+    /// The window's device description (`WgpuSetupCreateNew::device_descriptor`), when the app
+    /// needs GPU features or limits beyond wgpu's defaults.
+    pub device: Option<DeviceDescriptor>,
+    /// The app saves when the user saves in the host (feature `document`): it takes the requests
+    /// with [`crate::document::take_save_request`] and answers each.
+    pub document: bool,
+    /// The parts of its interface the app can draw on their own for the host to place (feature
+    /// `surfaces`), each drawn with [`crate::surfaces::show`].
+    pub parts: Vec<crate::protocol::Part>,
+    /// The app runs the host's commands (feature `commands`): it takes the requests with
+    /// [`crate::commands::take_runs`] and answers each.
+    pub commands: bool,
+    /// The app takes the host's design as its geometry (feature `design`): it takes the messages
+    /// with [`crate::design::take_requests`] and answers each.
+    pub design: bool,
+    /// The app's viewport shows the host's view and reports the user's changes (feature `view`),
+    /// with [`crate::view::take`] and [`crate::view::report`].
+    pub view: bool,
+    /// The app takes the host's look as its own (feature `look`): it takes it with
+    /// [`crate::look::take`] and answers with [`crate::look::answer`].
+    pub look: bool,
+}
+
+/// The app a window would run, made from the creation context.
+pub type Creator<'a> =
+    Box<dyn FnOnce(&eframe::CreationContext<'_>) -> std::result::Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> + 'a>;
+
+/// Connect to the host that started this process and run the app in its panel until the host
+/// closes it or the app closes itself.
+pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: Creator<'_>) -> Result<()> {
+    let mut features = Vec::new();
+    if options.document {
+        features.push(crate::protocol::DOCUMENT);
+    }
+    if !options.parts.is_empty() {
+        features.push(crate::protocol::SURFACES);
+        features.push(crate::protocol::POPUPS);
+    }
+    if options.commands {
+        features.push(crate::protocol::COMMANDS);
+    }
+    if options.design {
+        features.push(crate::protocol::DESIGN);
+    }
+    if options.view {
+        features.push(crate::protocol::VIEW);
+    }
+    if options.look {
+        features.push(crate::protocol::LOOK);
+    }
+    if options.parts.iter().any(|part| part.role == crate::protocol::Role::Layer3d) {
+        features.push(crate::protocol::LAYER3D);
+    }
+    let default_device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor { label: Some("craft-dock guest"), ..Default::default() };
+    let parts = options.parts.clone();
+    let mut guest = match &options.device {
+        Some(device) => Guest::connect_with(app_name, tool_sets, &features, parts, device.as_ref())?,
+        None => Guest::connect_with(app_name, tool_sets, &features, parts, &default_device)?,
+    };
+    let mut offscreen = OffscreenUi::with_options(&guest, options.renderer);
+    offscreen.ctx.set_embed_viewports(true);
+    let render_state = offscreen.render_state(&guest);
+
+    let mut creation = eframe::CreationContext::_new_kittest(offscreen.ctx.clone());
+    creation.wgpu_render_state = Some(render_state.clone());
+    let mut app = creator(&creation).map_err(|e| Error(format!("the app could not start: {e}")))?;
+    let mut frame = eframe::Frame::_new_kittest();
+    frame.wgpu_render_state = Some(render_state);
+    // The host's first choice of tool sets, from its `Welcome`.
+    crate::tool_sets::give(&offscreen.ctx, guest.requested_tool_sets.clone());
+
+    let result = pace(&mut guest, &mut offscreen, |guest, offscreen, index, step| {
+        let close = step.closing;
+        crate::document::give(&offscreen.ctx, step.saves);
+        crate::commands::give(&offscreen.ctx, step.runs);
+        crate::design::give(&offscreen.ctx, step.designs);
+        if let Some(enabled) = step.tool_sets {
+            crate::tool_sets::give(&offscreen.ctx, enabled);
+        }
+        let clear = app.clear_color(&offscreen.ctx.global_style().visuals);
+        // The placed parts are drawn in every pass but the closing one, also while the host hides
+        // the panel (no `index`): a 3D layer over the host's own view.
+        let output = offscreen.frame_with_parts(guest, index, !close, clear, |ctx, mut input| {
+            if close {
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            }
+            app.raw_input_hook(ctx, &mut input);
+            ctx.run_ui(input, |ui| {
+                app.logic(ui.ctx(), &mut frame);
+                app.ui(ui, &mut frame);
+            })
+        })?;
+        for (serial, outcome) in crate::document::answers(&offscreen.ctx) {
+            guest.saved(serial, outcome)?;
+        }
+        for (serial, result) in crate::commands::answers(&offscreen.ctx) {
+            guest.ran(serial, result)?;
+        }
+        for (serial, result) in crate::design::answers(&offscreen.ctx) {
+            guest.design_answer(serial, result)?;
+        }
+        if let Some(view) = crate::view::reported(&offscreen.ctx) {
+            guest.view_changed(view)?;
+        }
+        for (serial, result) in crate::look::answers(&offscreen.ctx) {
+            guest.look_taken(serial, result)?;
+        }
+        if let Some(text) = &output.copied {
+            log::debug!("the app copied {} bytes (not passed to the host yet)", text.len());
+        }
+        Ok(Pass { repaint_delay: output.repaint_delay, close: output.commands.contains(&egui::ViewportCommand::Close) })
+    });
+    app.on_exit();
+    result
+}
+
+/// What the host asked for since the last frame, handed to the frame that answers it.
+pub(crate) struct Step {
+    /// The host asked the app to close: this is its last pass, in which it sees a close request.
+    pub closing: bool,
+    /// The host's new choice of tool sets, when it changed.
+    pub tool_sets: Option<Vec<String>>,
+    /// The saves the host asked for (feature `document`), by serial.
+    pub saves: Vec<u32>,
+    /// The commands the host asked the app to run (feature `commands`).
+    pub runs: Vec<crate::commands::RunRequest>,
+    /// What the host said about its design (feature `design`).
+    pub designs: Vec<crate::design::DesignRequest>,
+}
+
+/// What one drawn frame asked for.
+pub(crate) struct Pass {
+    pub repaint_delay: Duration,
+    /// The app closed itself.
+    pub close: bool,
+}
+
+/// How long to wait for a texture to come back when the host holds all of them.
+const TEXTURE_WAIT: Duration = Duration::from_millis(4);
+/// The longest the guest sleeps with nothing to do, so a missed wake-up cannot stall it.
+const IDLE: Duration = Duration::from_millis(250);
+
+/// The guest's frame loop, paced by the host: when something changed, the guest asks for a frame
+/// (`RequestFrame`) and draws when the host answers (`DrawNext`), once per host frame. Only the
+/// first frame is drawn unasked, so the panel has something to show.
+///
+/// `draw` draws frame `index` with what the host asked for since the last one ([`Step`]). When the
+/// host closes (or is gone), `draw` runs once more with no texture and `Step::closing`: the app
+/// sees the close request and can keep its work, and nothing is drawn, so no texture is needed.
+pub(crate) fn pace(
+    guest: &mut Guest,
+    offscreen: &mut OffscreenUi,
+    mut draw: impl FnMut(&mut Guest, &mut OffscreenUi, Option<usize>, Step) -> Result<Pass>,
+) -> Result<()> {
+    let mut tool_sets = None;
+    let mut saves = Vec::new();
+    let mut runs = Vec::new();
+    let mut designs = Vec::new();
+    let mut changed = true;
+    let mut may_draw = true;
+    let mut requested = false;
+    let mut closing = false;
+    let mut repaint_at: Option<Instant> = None;
+    let mut frame_rate = crate::stats::FrameRate::new("guest: frames drawn");
+    // A frame can be drawn when the panel has a free texture, or when the host hides the panel and
+    // only the placed parts are drawn.
+    let drawable = |guest: &Guest| !guest.panel_shown() || guest.acquire().is_some();
+    loop {
+        // Ask before waiting: the answer is what ends the wait.
+        if changed && !may_draw && !requested {
+            guest.request_frame()?;
+            requested = true;
+        }
+        let ready = changed && may_draw;
+        // The earliest of a repaint egui asked for and the textures' trim.
+        let wake = [repaint_at, guest.trim_due()].into_iter().flatten().min();
+        let timeout = match (ready, wake) {
+            (true, _) if drawable(guest) => Duration::ZERO,
+            // Every texture is with the host: wait for a release rather than spin.
+            (true, _) => TEXTURE_WAIT,
+            (false, Some(at)) => at.saturating_duration_since(Instant::now()).min(IDLE),
+            (false, None) => IDLE,
+        };
+        for event in guest.wait(timeout) {
+            match event {
+                GuestEvent::Close => closing = true,
+                GuestEvent::Resized { clear } => {
+                    crate::surfaces::give_clear(&offscreen.ctx, clear);
+                    changed = true;
+                }
+                GuestEvent::Input { events, focused, surface } => {
+                    offscreen.push_input_on(surface, events, focused);
+                    changed = true;
+                }
+                // A part now drawn on its own, or back inside the panel: both need a new frame.
+                GuestEvent::PartPlaced(_) | GuestEvent::PartRemoved(_) => changed = true,
+                GuestEvent::ToolSets(enabled) => {
+                    tool_sets = Some(enabled);
+                    changed = true;
+                }
+                GuestEvent::DrawNext => {
+                    may_draw = true;
+                    requested = false;
+                }
+                GuestEvent::Save { serial } => {
+                    saves.push(serial);
+                    changed = true;
+                }
+                GuestEvent::Run { serial, command, params } => {
+                    runs.push(crate::commands::RunRequest { serial, command, params });
+                    changed = true;
+                }
+                GuestEvent::Design(request) => {
+                    designs.push(request);
+                    changed = true;
+                }
+                // A new camera grants a frame, as `DrawNext` does: the layer for it is drawn at once.
+                GuestEvent::Camera(camera) => {
+                    crate::surfaces::give_camera(&offscreen.ctx, camera);
+                    changed = true;
+                    may_draw = true;
+                    requested = false;
+                }
+                GuestEvent::Shown(_) => changed = true,
+                GuestEvent::View(view) => {
+                    crate::view::give(&offscreen.ctx, view);
+                    changed = true;
+                }
+                GuestEvent::Look { serial, look } => {
+                    crate::look::give(&offscreen.ctx, serial, look);
+                    changed = true;
+                }
+            }
+        }
+        if closing {
+            let step = Step {
+                closing: true,
+                tool_sets: tool_sets.take(),
+                saves: std::mem::take(&mut saves),
+                runs: std::mem::take(&mut runs),
+                designs: std::mem::take(&mut designs),
+            };
+            draw(guest, offscreen, None, step)?;
+            if !guest.host_gone() {
+                guest.goodbye();
+            }
+            return Ok(());
+        }
+        // A save or a command is due even while the panel is hidden, when no `DrawNext` comes: a
+        // pass that draws nothing hands it to the app. (A save that needs a file chosen in the
+        // panel waits until the panel shows.)
+        if (!saves.is_empty() || !runs.is_empty() || !designs.is_empty()) && !(changed && may_draw && drawable(guest)) {
+            let step = Step {
+                closing: false,
+                tool_sets: tool_sets.take(),
+                saves: std::mem::take(&mut saves),
+                runs: std::mem::take(&mut runs),
+                designs: std::mem::take(&mut designs),
+            };
+            let pass = draw(guest, offscreen, None, step)?;
+            if pass.close {
+                guest.goodbye();
+                return Ok(());
+            }
+        }
+        if repaint_at.is_some_and(|at| Instant::now() >= at) {
+            repaint_at = None;
+            changed = true;
+        }
+        // Exact-size textures once the panel has settled: their first frame is drawn for the host.
+        if guest.trim_textures()? {
+            changed = true;
+        }
+        if changed && !may_draw && !requested {
+            guest.request_frame()?;
+            requested = true;
+        }
+        if !(changed && may_draw) {
+            continue;
+        }
+        // A hidden panel is not drawn: only the placed parts are.
+        let index = match (guest.panel_shown(), guest.acquire()) {
+            (false, _) => None,
+            (true, Some(index)) => Some(index),
+            (true, None) => continue,
+        };
+
+        let started = Instant::now();
+        let step = Step {
+            closing: false,
+            tool_sets: tool_sets.take(),
+            saves: std::mem::take(&mut saves),
+            runs: std::mem::take(&mut runs),
+            designs: std::mem::take(&mut designs),
+        };
+        let pass = draw(guest, offscreen, index, step)?;
+        frame_rate.frame(&[("frame", started.elapsed()), ("on the GPU, from submission", guest.last_gpu_time())]);
+        if pass.close {
+            guest.goodbye();
+            return Ok(());
+        }
+        may_draw = false;
+        // egui asks for its next pass now (an animation) or after a delay (a blinking cursor, a
+        // tooltip); either way the frame is asked of the host when it is due.
+        changed = pass.repaint_delay.is_zero();
+        repaint_at = (!changed && pass.repaint_delay < Duration::from_secs(3600)).then(|| started + pass.repaint_delay);
+    }
+}

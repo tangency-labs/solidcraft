@@ -1435,7 +1435,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-embed"
+name = "craft-dock"
 version = "0.63.0"
 dependencies = [
  "ash",
@@ -6702,7 +6702,7 @@ name = "solidcraft"
 version = "0.67.1"
 dependencies = [
  "block2 0.6.2",
- "craft-embed",
+ "craft-dock",
  "eframe",
  "egui",
  "embed-resource",
@@ -7575,7 +7575,7 @@ dependencies = [
  "arboard",
  "cad-geom",
  "cad-values",
- "craft-embed",
+ "craft-dock",
  "craft-plugin",
  "craft-plugin-wasm",
  "dhat",

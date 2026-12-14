@@ -126,6 +126,7 @@ pub mod dim_view;
 mod dimension_create_ui_tests;
 #[cfg(test)]
 mod dock_dialog_ui_tests;
+pub mod dock_workspace;
 pub mod documents;
 #[cfg(test)]
 mod documents_close_tests;
@@ -135,7 +136,6 @@ pub mod drag_snap;
 pub mod easyprint_ui;
 pub mod edit_clipboard;
 pub mod edit_in_place;
-pub mod embed_workspace;
 pub mod end_plate_canvas;
 mod end_plate_geom;
 mod environment;
@@ -1066,7 +1066,7 @@ pub struct SolveApp {
     pub(crate) insert_remeasure: Option<dialogs_insert_drawing::Remeasure>,
     pub viewport: viewport::ViewportState,
     pub render_workspace: render_workspace::State,
-    pub embed_workspace: embed_workspace::State,
+    pub dock_workspace: dock_workspace::State,
     pub drawing_workspace: drawing_workspace::State,
     pub tool: Option<tools::Tool>,
     pub(crate) ink_color: Option<[u8; 3]>,
@@ -1627,7 +1627,7 @@ impl SolveApp {
             insert_remeasure: None,
             viewport: viewport::ViewportState::default(),
             render_workspace,
-            embed_workspace: Default::default(),
+            dock_workspace: Default::default(),
             drawing_workspace: Default::default(),
             tool: None,
             ink_color: None,
@@ -1975,7 +1975,7 @@ impl SolveApp {
         if built.msaa_fallback {
             self.msaa_compatibility = true;
         }
-        embed_workspace::adopt(self, rs);
+        dock_workspace::adopt(self, rs);
         let (installed, stats, tess_ready) = solidcraft_viewport_egui::adopt(rs, built.built);
         self.viewport.gpu = Some(installed);
         self.viewport.gpu_preparing = false;
@@ -2616,7 +2616,7 @@ impl SolveApp {
             Some(layout) if layout.starts_with("tab.layout.") => r.and_then(|v| view_setups::command(self, layout, v)),
             Some("view.set_compass") => r.and_then(|v| documents::set_compass(self, v)),
             Some(view) if view.starts_with("tab.view.") => r.and_then(|v| documents::view_command(self, view, v)),
-            Some(embed) if embed.starts_with("app.embed.") => r.and_then(|v| embed_workspace::command(self, embed, v)),
+            Some(id) if id.starts_with("app.dock.") => r.and_then(|v| dock_workspace::command(self, id, v)),
             Some(window) if window.starts_with("tab.window.") || window == "window.options.use_as_default" => {
                 r.and_then(|v| view_windows::command(self, window, v))
             }
@@ -6523,7 +6523,7 @@ impl SolveApp {
             self.home.open = false;
         }
         self.ui.layout.publish(ui.ctx());
-        embed_workspace::frame(self, ui.ctx());
+        dock_workspace::frame(self, ui.ctx());
         self.preferences.dialog_buttons.publish(ui.ctx());
         self.preferences.toast_place.publish(ui.ctx());
         scenario::clear_handles();
@@ -6658,7 +6658,7 @@ impl SolveApp {
         // against those footprints; the render domain stays unchanged.
         self.viewport.host_windows = ui_kit::Container::host_window_regions(ui.ctx());
         // The FieldCraft workspace draws FieldCraft's own view controls, not these.
-        if let Some(rect) = self.viewport.rect.filter(|rect| rect.is_positive() && rect.is_finite() && !embed_workspace::active(self)) {
+        if let Some(rect) = self.viewport.rect.filter(|rect| rect.is_positive() && rect.is_finite() && !dock_workspace::active(self)) {
             if view_tiles::shown(self) {
                 view_tiles::card_controls(self, ui);
             }
@@ -6685,10 +6685,10 @@ impl SolveApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
-        if embed_workspace::active(self) {
+        if dock_workspace::active(self) {
             // The FieldCraft workspace: FieldCraft in the viewport, below the ribbon.
             dim_view::set_model_drawn(Vec::new());
-            embed_workspace::show(self, ui);
+            dock_workspace::show(self, ui);
         } else if view_tiles::shown(self) && (self.preferences.workspace_follows_view || !drawing_workspace::active(self)) {
             view_tiles::show(self, ui);
         } else if self.docs.views.active().kind == solidcraft_views::ViewKind::Sheet && !dialogs_sheet::flat_active(self) {
@@ -6718,7 +6718,7 @@ impl SolveApp {
         } else {
             viewport::show(self, ui);
             // FieldCraft's results on the design, while it runs inside.
-            embed_workspace::layer(self, ui);
+            dock_workspace::layer(self, ui);
         }
         view_window_drag::paint_hover_outline(self, ui);
     }

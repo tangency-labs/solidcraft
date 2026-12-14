@@ -27689,8 +27689,8 @@ mod nav_mode_tests;
 #[cfg(test)]
 mod grid_plane_tests {
     use super::*;
-    use solidcraft_engine::view::grid_centre;
     use cad_geom::det::DetMath;
+    use solidcraft_engine::view::grid_centre;
     use solidcraft_viewport::{StandardView, UpAxis};
 
     fn plane(view: StandardView, up: UpAxis) -> (Vec3, Vec3) {

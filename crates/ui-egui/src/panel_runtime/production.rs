@@ -183,7 +183,7 @@ impl Product {
             return false;
         }
         // FieldCraft brings its own browser and history; the Assistant stays.
-        if crate::embed_workspace::active(app) && self != Self::Assistant {
+        if crate::dock_workspace::active(app) && self != Self::Assistant {
             return false;
         }
         let render = crate::render_workspace::active(app);

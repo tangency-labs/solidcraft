@@ -1677,7 +1677,7 @@ fn ui_workspace(app: &mut SolveApp, q: params::WorkspaceParams) -> Outcome {
 fn current_workspace(app: &SolveApp) -> String {
     if let Some(id) = crate::plugin_workspaces::active_id(app) {
         id.to_owned()
-    } else if let Some(id) = crate::embed_workspace::current_id(app) {
+    } else if let Some(id) = crate::dock_workspace::current_id(app) {
         id
     } else if crate::drawing_workspace::active(app) {
         "drawing".to_owned()
