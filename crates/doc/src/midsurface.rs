@@ -27,7 +27,6 @@
 //! solidcore's (through `solidcraft_kernel::midsurface`); this module chooses and
 //! sequences.
 
-use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
@@ -1508,74 +1507,13 @@ fn open_edge_points(sheet: &Body) -> Option<Vec<Vec<Vec3>>> {
     Some(out)
 }
 
-/// The analytic surface halfway through the wall whose face `face` has the surface `s`, through
-/// `m`, a point halfway across: the concentric sphere, the coaxial cone of the same half-angle
-/// (its apex moved along the axis), or the torus of the same ring. `None` for any other surface.
-fn analytic_mid(s: FaceSurface, m: Vec3) -> Option<FaceSurface> {
-    match s {
-        FaceSurface::Sphere { center, .. } => Some(FaceSurface::Sphere { center, radius: (m - center).len() }),
-        FaceSurface::Cone { apex, axis, half_angle } => {
-            let a: Vec3 = *axis;
-            let d = m - apex;
-            let along = d.dot(a);
-            let tan = half_angle.det_tan();
-            (tan > 0.0).then(|| FaceSurface::Cone { apex: apex + a * (along - (d - a * along).len() / tan), axis, half_angle })
-        }
-        FaceSurface::Torus { center, axis, major, .. } => {
-            let a: Vec3 = *axis;
-            let d = m - center;
-            let h = d.dot(a);
-            let from_ring = (d - a * h).len() - major;
-            Some(FaceSurface::Torus { center, axis, major, minor: (from_ring * from_ring + h * h).sqrt() })
-        }
-        _ => None,
-    }
-}
-
-/// `b`, made about the z axis through the origin, moved so that axis runs along `axis` from `at`.
-fn upright(b: &Body, at: Vec3, axis: Vec3) -> std::result::Result<Body, KernelError> {
-    let turn = Vec3::Z.cross(axis);
-    let angle = Vec3::Z.dot(axis).clamp(-1.0, 1.0).det_acos();
-    let turn = if turn.len() > 1e-12 { turn } else { Vec3::X };
-    solidcraft_kernel::transform(b, at, Vec3::ZERO, turn, angle)
-}
-
-/// The whole of the analytic surface `mid` as a surface body: the whole sphere or torus, or the
-/// cone between the distances `span` from its apex along its axis (from the apex itself where
-/// the span starts at it).
-fn whole_surface(mid: &FaceSurface, span: [f64; 2], tol: f64) -> std::result::Result<Body, KernelError> {
-    let solid = match *mid {
-        FaceSurface::Sphere { center, radius } => solidcraft_kernel::sphere(center, radius)?,
-        FaceSurface::Torus { center, axis, major, minor } => upright(&solidcraft_kernel::torus(Vec3::ZERO, major, minor)?, center, *axis)?,
-        FaceSurface::Cone { apex, axis, half_angle } => {
-            let tan = half_angle.det_tan();
-            let [s0, s1] = span;
-            let section = if s0 > 1e-9 {
-                vec![Vec2::new(0.0, s0), Vec2::new(s0 * tan, s0), Vec2::new(s1 * tan, s1), Vec2::new(0.0, s1)]
-            } else {
-                vec![Vec2::ZERO, Vec2::new(s1 * tan, s1), Vec2::new(0.0, s1)]
-            };
-            let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
-            let region = Region2 { outer: Loop2::polygon(&section), holes: Vec::new() };
-            let mut made = solidcraft_kernel::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?;
-            let cone = made.pop().filter(|_| made.is_empty()).ok_or_else(|| KernelError::Failed("the cone was not one body".into()))?;
-            upright(&cone, apex, *axis)?
-        }
-        _ => return Err(KernelError::Invalid("not a sphere, cone or torus".into())),
-    };
-    let kind = std::mem::discriminant(mid);
-    let face = (0..solid.face_count())
-        .find(|f| face_surface(&solid, *f).is_some_and(|s| std::mem::discriminant(&s) == kind))
-        .ok_or_else(|| KernelError::Failed("the surface has no face of its kind".into()))?;
-    offset_surface(&solid, &[face], 0.0, tol)
-}
-
 /// The sheet of the analytic wall whose first face is `face` (`thickness` thick, `inside` a
-/// point of that face): the whole surface halfway through it ([`analytic_mid`], exact) cut by
-/// copies of its rims `rims`, and the piece that holds the point halfway across from `inside`
-/// kept. It ends where the true mid-surface meets the rims, at a slant or not, holes included:
-/// one construction for a cone, a sphere and a torus. Every open edge of the piece must then
-/// lie on a rim at the points read along it. `Ok(Err(why))` where it cannot be made or fails
+/// point of that face): the whole surface halfway through it, as the kernel makes it
+/// ([`Body::offset_mid_surface`]: the concentric sphere, the coaxial cone, the torus of the same
+/// ring), cut by copies of its rims `rims`, and the piece that holds the point halfway across from
+/// `inside` kept. It ends where the true mid-surface meets the rims, at a slant or not, holes
+/// included: one construction for a cone, a sphere and a torus. Every open edge of the piece must
+/// then lie on a rim at the points read along it. `Ok(Err(why))` where it cannot be made or fails
 /// that check: the wall's "ends" note, never a sheet that ends off the mid-line; `Err` is work
 /// that was stopped.
 fn analytic_sheet(
@@ -1592,31 +1530,9 @@ fn analytic_sheet(
         e @ KernelError::Stopped(_) => Err(DocError::Kernel(e)),
         e => Ok(Err(format!("ends: {what} ({e}); it is not built"))),
     };
-    let at = vec3(inside);
-    let Some((s, n)) = face_surface(body, face).zip(q.face_uv(face, at, tol).and_then(|uv| q.face_normal(face, uv))) else {
-        return not(format!("face {face}'s surface could not be read"));
-    };
-    let m = at - n * (0.5 * thickness);
-    let Some(mid) = analytic_mid(s, m) else { return not(format!("face {face} is not a sphere, cone or torus")) };
-    // A cone's span: past the wall's faces and rims by a thickness each way, not past its apex.
-    let span = match mid {
-        FaceSurface::Cone { apex, axis, .. } => {
-            let a: Vec3 = *axis;
-            let mut along: Vec<f64> = Vec::new();
-            for f in [face].iter().chain(rims) {
-                let Some(points) = edge_points(q, *f) else { return not(format!("the edges of face {f} could not be read")) };
-                along.extend(points.into_iter().map(|p| (vec3(p) - apex).dot(a)));
-            }
-            let (lo, hi) = along.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
-            if !(lo.is_finite() && hi.is_finite()) {
-                return not("the cone's extent could not be read".into());
-            }
-            [(lo - thickness).max(0.0), hi + thickness]
-        }
-        _ => [0.0, 0.0],
-    };
-    let whole = match whole_surface(&mid, span, tol) {
-        Ok(w) => w,
+    let (whole, mid) = match body.offset_mid_surface(face, rims, inside, thickness) {
+        Ok(Some(made)) => made,
+        Ok(None) => return not(format!("face {face} is not a sphere, cone or torus the kernel reads")),
         Err(e) => return kernel(e, "the whole surface halfway through the wall could not be made"),
     };
     let cutter = match offset_surface(body, rims, 0.0, tol) {
@@ -1629,7 +1545,7 @@ fn analytic_sheet(
         Err(e) => return kernel(e, &format!("the surface halfway through the wall could not be cut at rim faces {rims:?}")),
     };
     let accept = tol.max(1e-6);
-    let mut holding = parts.into_iter().filter(|part| !Query::of(part).faces_at(m, accept * 100.0).is_empty());
+    let mut holding = parts.into_iter().filter(|part| !Query::of(part).faces_at(vec3(mid), accept * 100.0).is_empty());
     let (Some(sheet), None) = (holding.next(), holding.next()) else {
         return not(format!("rim faces {rims:?} do not cut one piece of the surface halfway through the wall"));
     };

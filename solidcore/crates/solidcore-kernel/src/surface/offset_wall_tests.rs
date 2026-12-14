@@ -664,3 +664,155 @@ fn a_net_running_its_parameters_another_way_is_aligned_before_the_proof() {
     let e = certify_nurbs_within_tolerance(&g, &turned, 1e-6, true).unwrap();
     assert!(e <= 1e-9, "{e}");
 }
+
+/// The points of a profile, at fractions of it: the ends of a line, or eight points of an arc.
+fn profile_points(p: &Profile) -> Vec<Point3> {
+    match *p {
+        Profile::Line { start, end } => (0..=8)
+            .map(|i| start + (end - start) * (f64::from(i) / 8.0))
+            .collect(),
+        Profile::Arc {
+            centre,
+            normal,
+            reference,
+            radius,
+            start,
+            end,
+        } => {
+            let side = normal.cross(reference);
+            (0..=8)
+                .map(|i| {
+                    let a = start + (end - start) * f64::from(i) / 8.0;
+                    centre + (reference * det::cos(a) + side * det::sin(a)) * radius
+                })
+                .collect()
+        }
+    }
+}
+
+#[test]
+fn a_sphere_walls_mid_surface_is_the_concentric_sphere_through_the_mid_point() {
+    // a wall of spheres about (1, 2, 3); the mid point 19 from the centre
+    let centre = Point3::new(1.0, 2.0, 3.0);
+    let s = Implicit::Sphere {
+        centre,
+        radius: 20.0,
+    };
+    let mid = centre + Vec3::new(0.0, 0.6, 0.8) * 19.0;
+    let r = mid_revolution(&s, mid, [0.0, 0.0]).unwrap();
+    assert_eq!((r.origin, r.axis), (centre, Vec3::Z));
+    let Profile::Arc {
+        centre: c,
+        radius,
+        start,
+        end,
+        ..
+    } = r.profile
+    else {
+        panic!("{r:?}")
+    };
+    assert_eq!(c, centre);
+    assert!((radius - 19.0).abs() < 1e-12, "{radius}");
+    assert!((end - start - PI).abs() < 1e-15);
+    // pole to pole: the arc runs from the top of the sphere to its bottom, all at 19
+    let pts = profile_points(&r.profile);
+    for p in &pts {
+        assert!(((*p - centre).length() - 19.0).abs() < 1e-12, "{p:?}");
+    }
+    assert!(
+        (pts[0] - (centre + Vec3::Z * 19.0)).length() < 1e-12,
+        "{:?}",
+        pts[0]
+    );
+    assert!(
+        (pts[8] - (centre - Vec3::Z * 19.0)).length() < 1e-12,
+        "{:?}",
+        pts[8]
+    );
+    // a mid point on the centre has no sphere
+    assert!(mid_revolution(&s, centre, [0.0, 0.0]).is_none());
+}
+
+#[test]
+fn a_cone_walls_mid_surface_is_the_coaxial_cone_of_its_half_angle_with_the_apex_moved() {
+    // the frustum's outer cone: radius 20 at z = 0, 10 at z = 30 (tan = -1/3), wall 1 thick
+    let (tan, t) = (-1.0 / 3.0, 1.0);
+    let cos = 3.0 / 10f64.sqrt();
+    let s = Implicit::Cone {
+        origin: Point3::ZERO,
+        axis: Vec3::Z,
+        radius: 20.0,
+        tan_angle: tan,
+    };
+    // the mid point (t / 2) / cos in from the outer cone at z = 15 (radius 15), along x
+    let inset = 0.5 * t / cos;
+    let mid = Point3::new(15.0 - inset, 0.0, 15.0);
+    let r = mid_revolution(&s, mid, [-1.0, 31.0]).unwrap();
+    assert_eq!((r.origin, r.axis), (Point3::ZERO, Vec3::Z));
+    let Profile::Line { start, end } = r.profile else {
+        panic!("{r:?}")
+    };
+    // the same half-angle, every radius `inset` less: 20 - inset - z / 3
+    for (p, z) in [(start, -1.0), (end, 31.0)] {
+        assert!((p.z - z).abs() < 1e-12 && p.y.abs() < 1e-12, "{p:?}");
+        assert!((p.x - (20.0 - inset - z / 3.0)).abs() < 1e-12, "{p:?}");
+    }
+    // a span past the apex (at z = 3 (20 - inset)) stops there
+    let apex = 3.0 * (20.0 - inset);
+    let Profile::Line { end, .. } = mid_revolution(&s, mid, [0.0, 100.0]).unwrap().profile else {
+        panic!()
+    };
+    assert!((end.z - apex).abs() < 1e-9 && end.x.abs() < 1e-9, "{end:?}");
+    // a span all past the apex, and a mid point on the axis, have none
+    assert!(mid_revolution(&s, mid, [apex + 1.0, apex + 2.0]).is_none());
+    assert!(mid_revolution(&s, Point3::new(0.0, 0.0, 5.0), [0.0, 30.0]).is_none());
+}
+
+#[test]
+fn a_torus_walls_mid_surface_is_the_torus_of_its_ring_through_the_mid_point() {
+    // a ring of radius 30 about z through (0, 0, -2); the mid point 7 from the ring, off its
+    // plane: rho = 30 + sqrt(40), h = 3
+    let centre = Point3::new(0.0, 0.0, -2.0);
+    let s = Implicit::Torus {
+        centre,
+        axis: Vec3::Z,
+        major: 30.0,
+        minor: 8.0,
+    };
+    let rho = 30.0 + 40f64.sqrt();
+    let mid = centre + Vec3::new(0.0, rho, 3.0);
+    let r = mid_revolution(&s, mid, [0.0, 0.0]).unwrap();
+    assert_eq!((r.origin, r.axis), (centre, Vec3::Z));
+    let Profile::Arc {
+        centre: c,
+        radius,
+        start,
+        end,
+        ..
+    } = r.profile
+    else {
+        panic!("{r:?}")
+    };
+    assert!((c - (centre + Vec3::Y * 30.0)).length() < 1e-12, "{c:?}");
+    assert!((radius - 7.0).abs() < 1e-12, "{radius}");
+    assert!((end - start - 2.0 * PI).abs() < 1e-15);
+    // the whole tube circle, in the half-plane through the axis and the mid point
+    for p in profile_points(&r.profile) {
+        assert!(p.x.abs() < 1e-12, "{p:?}");
+        assert!(((p - c).length() - 7.0).abs() < 1e-12, "{p:?}");
+    }
+    // the mid point itself lies on it
+    assert!(((mid - c).length() - 7.0).abs() < 1e-12);
+    // a tube as wide as the ring, and a mid point on the axis, have none
+    assert!(mid_revolution(&s, centre + Vec3::new(0.0, 60.0, 0.0), [0.0, 0.0]).is_none());
+    assert!(mid_revolution(&s, centre + Vec3::Z, [0.0, 0.0]).is_none());
+}
+
+#[test]
+fn a_planes_wall_has_no_revolution() {
+    let s = Implicit::Plane {
+        origin: Point3::ZERO,
+        normal: Vec3::Z,
+    };
+    assert!(mid_revolution(&s, Point3::new(1.0, 2.0, 3.0), [0.0, 1.0]).is_none());
+}

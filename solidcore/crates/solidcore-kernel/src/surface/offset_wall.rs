@@ -356,6 +356,140 @@ fn analytic_wall(k: &Kernel, a: &Surface, b: &Surface) -> Option<(f64, [f64; 2])
     (t.is_finite() && t > zone).then_some((t, terms))
 }
 
+/// A curve in a half-plane of an axis: turned once about the axis, it makes a surface of
+/// revolution ([`Revolution`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Profile {
+    /// The segment from `start` to `end`.
+    Line {
+        /// Its start.
+        start: Point3,
+        /// Its end.
+        end: Point3,
+    },
+    /// The arc about `centre` of `radius`, counter-clockwise about the unit `normal` from the
+    /// angle `start` to `end` (radians), angle 0 along the unit `reference` (square to `normal`).
+    Arc {
+        /// Its centre.
+        centre: Point3,
+        /// The unit normal of its plane.
+        normal: Vec3,
+        /// The direction of angle 0.
+        reference: Vec3,
+        /// Its radius.
+        radius: f64,
+        /// The start angle.
+        start: f64,
+        /// The end angle.
+        end: f64,
+    },
+}
+
+/// A surface of revolution: `profile` turned once about the unit `axis` through `origin`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Revolution {
+    /// A point of the axis.
+    pub origin: Point3,
+    /// The unit axis.
+    pub axis: Vec3,
+    /// The curve turned about it.
+    pub profile: Profile,
+}
+
+/// The whole surface halfway through a wall one of whose faces lies on the analytic `surface`,
+/// through `mid`, a point halfway across the wall, as the profile that turned about its axis
+/// makes it. The wall is one of concentric spheres, coaxial cones of one half-angle or tori of
+/// one ring ([`analytic_thickness`]), so its mid-surface is one of the same family:
+/// - about a sphere's centre `c`: the sphere of radius `|mid - c|`, the half circle from pole to
+///   pole about the axis through `c` along z (any axis through the centre makes it; z, as the
+///   kernel's sphere is made);
+/// - about a cone's axis (through `o` along `a`, radius `r(x) = r0 + x tan` at `o + x a`): the
+///   cone of the same half-angle through `mid`, its radius at `o` the distance `rho` of `mid`
+///   from the axis less `tan s`, `s = (mid - o) . a`: the apex moves along the axis. Its
+///   generator runs over `along` (distances from `o` along `a`), held on the open side of the
+///   apex;
+/// - about a torus's ring (centre `c`, axis `a`, major radius `R`): the torus of the same ring
+///   through `mid`, its minor radius the distance of `mid` from the ring,
+///   `sqrt((rho - R)^2 + h^2)`, `h = (mid - c) . a`: its whole tube circle.
+///
+/// `None` for a plane, a point `mid` on the axis or the centre (no direction from it), or a cone
+/// whose span is empty on the open side of its apex.
+#[must_use]
+pub fn mid_revolution(surface: &Implicit, mid: Point3, along: [f64; 2]) -> Option<Revolution> {
+    use std::f64::consts::{PI, TAU};
+    match *surface {
+        Implicit::Sphere { centre, .. } => {
+            let radius = (mid - centre).length();
+            (radius > 0.0 && radius.is_finite()).then_some(Revolution {
+                origin: centre,
+                axis: Vec3::Z,
+                profile: Profile::Arc {
+                    centre,
+                    normal: Vec3::X,
+                    reference: Vec3::Z,
+                    radius,
+                    start: 0.0,
+                    end: PI,
+                },
+            })
+        }
+        Implicit::Cone {
+            origin,
+            axis,
+            tan_angle,
+            ..
+        } => {
+            let d = mid - origin;
+            let s = d.dot(axis);
+            let (rho, out) = (d - axis * s).length_and_unit()?;
+            let r0 = rho - tan_angle * s;
+            let [mut x0, mut x1] = along;
+            // the apex, where the radius is 0: the generator stays on the side it opens to
+            if tan_angle > 0.0 {
+                x0 = x0.max(-r0 / tan_angle);
+            } else if tan_angle < 0.0 {
+                x1 = x1.min(-r0 / tan_angle);
+            }
+            if !(x0.is_finite() && x1.is_finite() && x1 > x0) {
+                return None;
+            }
+            let at = |x: f64| origin + axis * x + out * (r0 + tan_angle * x).max(0.0);
+            Some(Revolution {
+                origin,
+                axis,
+                profile: Profile::Line {
+                    start: at(x0),
+                    end: at(x1),
+                },
+            })
+        }
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            ..
+        } => {
+            let d = mid - centre;
+            let h = d.dot(axis);
+            let (rho, out) = (d - axis * h).length_and_unit()?;
+            let minor = det::hypot(rho - major, h);
+            (minor > 0.0 && minor < major).then_some(Revolution {
+                origin: centre,
+                axis,
+                profile: Profile::Arc {
+                    centre: centre + out * major,
+                    normal: out.cross(axis),
+                    reference: out,
+                    radius: minor,
+                    start: 0.0,
+                    end: TAU,
+                },
+            })
+        }
+        Implicit::Plane { .. } => None,
+    }
+}
+
 /// The diagonal of the box that holds both sides' surfaces over their parameter boxes (certified
 /// boxes): a span no two points of the wall lie farther apart than. `None` where a box is refused.
 fn span(k: &Kernel, a: &Side<'_>, b: &Side<'_>) -> Option<f64> {

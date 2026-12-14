@@ -5069,6 +5069,27 @@ impl Body {
             .map_err(|e| ops_failure(what, e))
     }
 
+    /// The whole surface halfway through the analytic wall `thickness` thick whose record face
+    /// `face` holds (near) `inside`, as a new surface body, and the point halfway across from
+    /// `inside` ([`solidcore_ops::offset_wall::mid_surface`]): the concentric sphere, the coaxial
+    /// cone of the same half-angle (over the faces `span`, a thickness past them each way), or the
+    /// torus of the same ring. `None` for a face that is not a sphere, cone or torus.
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body, an index past the faces, a thickness or point the
+    /// kernel refuses, and the kernel's failure; [`KernelError::Stopped`] for work that was
+    /// stopped.
+    pub fn offset_mid_surface(&self, face: usize, span: &[usize], inside: [f64; 3], thickness: f64) -> Result<Option<(Body, [f64; 3])>> {
+        let what = "the surface halfway through a wall";
+        let form = self.exact_form(what)?;
+        let (body, order) = &*form;
+        let made = crate::watch::under_stop(|| solidcore_ops::offset_wall::mid_surface(body, order, face, span, inside, thickness))
+            .map_err(|e| ops_failure(what, e))?;
+        let Some((sheet, mid)) = made else { return Ok(None) };
+        let (record, _) = sheet.to_record().map_err(|e| ops_failure(what, e))?;
+        Ok(Some((Body::from_record(record)?, mid)))
+    }
+
     /// Whether every one of `points` lies in the wall `thickness` thick between record faces
     /// `faces`, within `slack`: its distances to the two faces' surfaces add up to no more than
     /// `thickness + slack` ([`solidcore_ops::offset_wall::offset_wall_holds`]).
@@ -6506,10 +6527,11 @@ pub fn open_stretches_among(others: &[&Body], run: [[f64; 3]; 2], gap: [f64; 2],
     solidcore_ops::edge_contacts::open_stretches_among(&bodies, run, gap, air, tol).map_err(|e| ops_failure(WHAT, e))
 }
 
-/// Whether solidcore's error `e` is work that stopped (cancelled, out of fuel, or a call made
-/// inside another) rather than an answer about the input.
+/// Whether solidcore's error `e` is work that was stopped (cancelled, or out of fuel) rather than
+/// an answer about the input. A call made inside another ([`solidcore_ops::Error::Reentered`]) is
+/// no stop of the user's: it stays a failure, which callers may fall back from.
 pub(crate) fn ops_stopped(e: &solidcore_ops::Error) -> bool {
-    matches!(e, solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. } | solidcore_ops::Error::Reentered)
+    matches!(e, solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })
 }
 
 /// solidcore's error `e`, met at `what`, as the application's: a refused argument is
@@ -6557,19 +6579,18 @@ mod section_tests {
         assert!(matches!(section_failure(what, solidcore_ops::Error::Internal("x".into())), KernelError::Internal(_)));
     }
 
-    /// Cancelled, out-of-fuel and re-entered work reaches the caller as `Stopped`, in the words a
-    /// failure had: a caller tells it from a refusal and passes it on. The rest keep their kinds.
+    /// Cancelled and out-of-fuel work reaches the caller as `Stopped`, in the words a failure had:
+    /// a caller tells it from a refusal and passes it on. A re-entered call stays `Failed`, as
+    /// before, so the callers that fall back from a failure still do. The rest keep their kinds.
     #[test]
     fn stopped_work_survives_the_adapter_as_stopped() {
         let what = "walls between faces";
-        for e in [
-            solidcore_ops::Error::Cancelled,
-            solidcore_ops::Error::OutOfFuel { op: "offset_walls", spent: 10, limit: 5 },
-            solidcore_ops::Error::Reentered,
-        ] {
+        for e in [solidcore_ops::Error::Cancelled, solidcore_ops::Error::OutOfFuel { op: "offset_walls", spent: 10, limit: 5 }] {
             let words = format!("{what}: {e}");
             assert_eq!(ops_failure(what, e), KernelError::Stopped(words));
         }
+        let e = solidcore_ops::Error::Reentered;
+        assert_eq!(ops_failure(what, e.clone()), KernelError::Failed(format!("{what}: {e}")));
         assert_eq!(ops_failure(what, solidcore_ops::Error::Cancelled).to_string(), "the operation failed: walls between faces: cancelled");
         assert!(matches!(ops_failure(what, solidcore_ops::Error::Degenerate), KernelError::Failed(_)));
         assert!(matches!(ops_failure(what, solidcore_ops::Error::Argument), KernelError::Invalid(_)));

@@ -819,6 +819,14 @@ impl Body {
         refused("a sheet's distance from its offset")
     }
 
+    /// The whole surface halfway through an analytic wall.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no surface.
+    pub fn offset_mid_surface(&self, _face: usize, _span: &[usize], _inside: [f64; 3], _thickness: f64) -> Result<Option<(Body, [f64; 3])>> {
+        refused("the surface halfway through a wall")
+    }
+
     /// Whether points lie in the wall between two record faces.
     ///
     /// # Errors

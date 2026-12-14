@@ -986,8 +986,9 @@ impl<T: Cause + ?Sized> Cause for &T {
     }
 }
 
-/// Whether the wrapper's error `e` is work that stopped (cancelled, out of fuel, or a call made
-/// inside another) rather than an answer about the input.
+/// Whether the wrapper's error `e` is work that was stopped (cancelled, or out of fuel) rather
+/// than an answer about the input; a call made inside another stays a failure
+/// ([`crate::body::ops_stopped`]).
 pub(crate) fn smlib_stopped(e: &solidcraft_smlib::Error) -> bool {
     match e {
         solidcraft_smlib::Error::Cancelled(_) => true,

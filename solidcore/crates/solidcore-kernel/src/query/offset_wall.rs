@@ -55,8 +55,10 @@ use crate::query::face::p1::point_on_face;
 use crate::query::face_surface_feet;
 use crate::surface::face_evaluation as fe;
 use crate::surface::face_surface::FaceSurface;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_wall::{
-    medial_ball, offset_bound, offset_relation, prove_kept_bound, Ball, Relation, Side,
+    medial_ball, mid_revolution, offset_bound, offset_relation, prove_kept_bound, Ball, Relation,
+    Revolution, Side,
 };
 use crate::topology::brep::p1 as bp1;
 use crate::topology::face::p2::{loops, outer_faceuse};
@@ -312,6 +314,76 @@ pub fn sheet_offset_bound(
         depth,
         budget,
     )
+}
+
+/// The whole surface halfway through the analytic wall `thickness` thick whose face `f` holds
+/// (near) `inside`, as the profile to turn about its axis ([`mid_revolution`]), and the point
+/// halfway across from `inside`: `inside`'s foot on the face's surface taken `thickness / 2` into
+/// the material along the outward normal there. A cone's generator spans the boxes of `f` and of
+/// the faces `span` (its rims), and one thickness past them each way, so that every rim crosses
+/// it. `None` for a face that is not a sphere, cone or torus, or a surface or normal that cannot
+/// be read there.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a `thickness` that is not finite and positive or an `inside`
+/// that is not finite; the kernel's cancellation, and its refusal of the faces.
+pub fn wall_mid_revolution(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    span: &[FaceId],
+    inside: Point3,
+    thickness: f64,
+) -> Result<Option<(Revolution, Point3)>> {
+    if !(thickness.is_finite()
+        && thickness > 0.0
+        && inside.to_array().iter().all(|x| x.is_finite()))
+    {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a thickness or point that is not finite",
+        ));
+    }
+    let Some((face, outward)) = wall_face(k, b, f)? else {
+        return Ok(None);
+    };
+    let Some(implicit) = AnalyticSupport::of(&face.surface).map(|s| s.implicit()) else {
+        return Ok(None);
+    };
+    let foot = match surface_closest_point(k, &face.surface, inside) {
+        Ok(found) => found.uvs.first().map(|w| [w.x, w.y]),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => None,
+    };
+    let Some(uv) = foot else {
+        return Ok(None);
+    };
+    let (p, n) = match (fe::point(k, &face, uv), fe::normal(k, &face, uv)) {
+        (Ok(p), Ok(n)) => (p, n * outward),
+        (Err(e), _) | (_, Err(e)) if e.is_cancelled() => return Err(e),
+        _ => return Ok(None),
+    };
+    let mid = p - n * (0.5 * thickness);
+    let along = match implicit {
+        Implicit::Cone { origin, axis, .. } => {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for g in std::iter::once(f).chain(span.iter().copied()) {
+                let e = face_bounding_box(k, b, g, false)?;
+                for x in [e.min.x, e.max.x] {
+                    for y in [e.min.y, e.max.y] {
+                        for z in [e.min.z, e.max.z] {
+                            let at = (Point3::new(x, y, z) - origin).dot(axis);
+                            lo = lo.min(at);
+                            hi = hi.max(at);
+                        }
+                    }
+                }
+            }
+            [lo - thickness, hi + thickness]
+        }
+        _ => [0.0, 0.0],
+    };
+    Ok(mid_revolution(&implicit, mid, along).map(|r| (r, mid)))
 }
 
 /// Face `f`'s surface over its parameter box, and which way its outward normal runs against the
