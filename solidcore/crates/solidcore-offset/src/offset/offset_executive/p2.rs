@@ -2621,6 +2621,7 @@ impl OffsetExecutive {
             // it out. A collapsed face that could not be bridged leaves the offset open:
             // refuse it rather than build a body with holes.
             if !self.collapsed_faces.is_empty() {
+                let strip_ends = self.strip_ends_to_merge(kernel, original, &mapped)?;
                 for &edgeuse in &mapped {
                     kernel.check_cancelled(OP_EXTENDED)?;
                     let Some(radial) = eu::radial(original, edgeuse)? else {
@@ -2632,7 +2633,9 @@ impl OffsetExecutive {
                     let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
                         continue;
                     };
-                    if self.is_collapsed_rail(kernel, original, radial)? {
+                    if strip_ends.contains(&edgeuse)
+                        || self.is_collapsed_rail(kernel, original, radial)?
+                    {
                         continue;
                     }
                     if !self.squeeze_collapsed_end_edge(kernel, edgeuse, notifications)? {
