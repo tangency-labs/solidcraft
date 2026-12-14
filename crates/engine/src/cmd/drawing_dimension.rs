@@ -249,7 +249,8 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         tolerance,
         choose_diameter,
         fit_sheet,
-        clear_of_others: true,
+        // A drag sets its offset itself.
+        clear_of_others: drag.is_none(),
     };
     let (mut dimension, _) = placed(s, &mut record, ADD, new)?.map_err(Refused::error)?;
     let id = dimension.id;
@@ -506,8 +507,8 @@ const CLEAR_STEPS: u32 = 16;
 /// baseline, cylinder, silhouettes or faces one. It steps out a set's line spacing at its text height
 /// ([`crate::drawing_dimension_paper::stack_mm_for`]) at a time, as a baseline set's lines stand,
 /// until no text of it shares area with another's text and no line of it lies along another's
-/// ([`clash`]). One that keeps to its sheet's room (`fit_sheet`) and fits there must still fit, and
-/// tries the other side when its own has no clear place that fits.
+/// ([`clash`]). One that fits in its sheet's room must still fit there; one that keeps to it by
+/// default (`fit_sheet`) tries the other side when its own has no clear place that fits.
 fn clear_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Resolved, fit_sheet: bool, cmd: &str) -> Option<f64> {
     if !matches!(
         dimension.kind,
@@ -549,23 +550,24 @@ fn clear_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Reso
     if clear(dimension)? {
         return None;
     }
-    // Kept to its sheet's room only when it fits there now: one that can't fit anywhere has been
-    // left where it is, and only moves clear of the others.
-    let keep_in_room = fit_sheet && on_view.fits(dimension, resolved)?;
+    // Kept to its sheet's room when it fits there now: a step never takes it out. One that doesn't
+    // fit now only moves clear of the others. A place that can't be laid out isn't clear.
+    let keep_in_room = on_view.fits(dimension, resolved) == Some(true);
     let mut candidate = dimension.clone();
     let mut clear_at = |offset: f64| {
         candidate.offset_mm = offset;
-        Some(clear(&candidate)? && (!keep_in_room || on_view.fits(&candidate, resolved)?))
+        clear(&candidate) == Some(true) && (!keep_in_room || on_view.fits(&candidate, resolved) == Some(true))
     };
     let offset = dimension.offset_mm;
     let step = crate::drawing_dimension_paper::stack_mm_for(crate::drawing_dimension_paper::text_height_mm(d, dimension));
     let side = if offset < 0.0 { -1.0 } else { 1.0 };
-    let sides: &[f64] = if keep_in_room { &[1.0, -1.0] } else { &[1.0] };
+    // Only one that keeps to its sheet's room by default turns to the other side, as [`fitting_offset`] does.
+    let sides: &[f64] = if fit_sheet && keep_in_room { &[1.0, -1.0] } else { &[1.0] };
     for turn in sides {
         let first = if *turn > 0.0 { 1 } else { 0 };
         for k in first..=CLEAR_STEPS {
             let at = side * turn * (offset.abs() + step * f64::from(k));
-            if clear_at(at)? {
+            if clear_at(at) {
                 return Some(at);
             }
         }
@@ -599,14 +601,16 @@ fn clash(a: &Layout, b: &Layout) -> bool {
     texts_meet || a_lines.iter().any(|l| b_lines.iter().any(|o| along(*l, *o)))
 }
 
-/// Whether convex outlines `a` and `b` (two texts' boxes) reach more than
-/// [`CLASH_MM`] into each other on every axis square to one of their sides.
-fn reach_into(a: &[Vec2], b: &[Vec2]) -> bool {
+/// Whether convex outlines `a` and `b` (two texts' boxes) reach more than [`CLASH_MM`] into each
+/// other on every axis square to one of their sides; two points never do.
+pub(crate) fn reach_into(a: &[Vec2], b: &[Vec2]) -> bool {
     let sides = |p: &[Vec2]| -> Vec<Vec2> {
         (0..p.len()).filter_map(|i| Some(*p.get((i + 1) % p.len())? - *p.get(i)?)).filter(|side| side.len() > SAME_MM).collect()
     };
     let span = |p: &[Vec2], axis: Vec2| p.iter().map(|q| q.dot(axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
-    sides(a).into_iter().chain(sides(b)).all(|side| {
+    let axes: Vec<Vec2> = sides(a).into_iter().chain(sides(b)).collect();
+    !axes.is_empty()
+        && axes.into_iter().all(|side| {
         let axis = Vec2::new(-side.y, side.x) * (1.0 / side.len());
         let ((a_lo, a_hi), (b_lo, b_hi)) = (span(a, axis), span(b, axis));
         (a_hi - b_lo).min(b_hi - a_lo) > CLASH_MM

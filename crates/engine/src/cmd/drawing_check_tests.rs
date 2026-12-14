@@ -476,6 +476,26 @@ fn dimension_texts_drawn_over_each_other_in_one_view_are_listed() {
     assert!(reply["counts"].as_array().unwrap().contains(&json!({"kind": "overlapping_annotations", "count": 2})), "{reply}");
 }
 
+/// Texts on a slant are compared along their baselines: two dimensions of a 45° chamfer's edge,
+/// the second stood a set's spacing past the first by add, aren't drawn over each other, though the
+/// upright boxes round their texts would share area.
+#[test]
+fn stacked_dimensions_on_a_slant_are_not_listed_as_overlapping() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 30, "body_name": "Block"}));
+    run(&mut s, "solid.chamfer", json!({"body": "Block", "edges": [[50, 20, 30]], "distance": 10}));
+    let (_, view) = drawn(&mut s);
+    let first = length(&mut s, view, [45.0, 0.0, 25.0]);
+    let second = length(&mut s, view, [45.0, 0.0, 25.0]);
+    let offset = |dimension: &Value| {
+        let id = ids::decode(dimension.as_str().unwrap()).unwrap();
+        s.drawing("test").unwrap().dimension(id).unwrap().offset_mm
+    };
+    assert_eq!((offset(&first).abs(), offset(&second).abs()), (10.0, 17.0), "the second stands past the first");
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "overlapping_annotations").is_empty(), "{reply}");
+}
+
 /// A held drawing still shows the separated views until Update draws the larger plate.
 #[test]
 fn overlapping_views_are_checked_as_the_deferred_sheet_shows_them() {

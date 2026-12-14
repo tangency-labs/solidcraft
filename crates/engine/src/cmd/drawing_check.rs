@@ -19,8 +19,9 @@ use solidcraft_doc::drawing::coverage;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::fields::Values;
 use solidcraft_doc::{ModelState, ids};
-use solidcraft_geom::paper::text::Font;
+use solidcraft_geom::paper::text::{Font, TextRun, font_in};
 use solidcraft_geom::paper::{Group, Item, MAX_RECORDS, ObjectKind, Scene};
+use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
 
 use super::CommandSpec;
@@ -197,11 +198,11 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
 }
 
 /// The dimensions on `scene` whose texts share paper area with another dimension's: each once,
-/// naming the others in numeric id order. Texts are compared by the box round each run's ink, as
-/// a dimension over a view is; edge and corner contact share no area. `own` holds the dimensions
-/// the sheet draws, by id.
+/// naming the others in numeric id order. Texts are compared by the box round each run's ink,
+/// turned with its baseline ([`run_box`]), as a new dimension is placed clear of them; edge and
+/// corner contact share no area. `own` holds the dimensions the sheet draws, by id.
 fn texts_over_texts(sheet: u64, scene: &Scene, own: &BTreeMap<u64, u64>) -> Vec<Finding> {
-    let mut texts: Vec<(u64, Vec<Aabb2>)> = scene
+    let mut texts: Vec<(u64, Vec<[Vec2; 4]>)> = scene
         .groups
         .iter()
         .filter(|group| group.kind == ObjectKind::Dimension && own.contains_key(&group.object))
@@ -209,9 +210,10 @@ fn texts_over_texts(sheet: u64, scene: &Scene, own: &BTreeMap<u64, u64>) -> Vec<
             let boxes = group
                 .items
                 .iter()
-                .filter(|item| matches!(item, Item::Text(_)))
-                .map(|item| crate::drawing_scene::item_bounds(item, &scene.fonts))
-                .filter(|bounds| !bounds.is_empty())
+                .filter_map(|item| match item {
+                    Item::Text(run) => run_box(run, &scene.fonts),
+                    _ => None,
+                })
                 .collect();
             (group.object, boxes)
         })
@@ -221,7 +223,7 @@ fn texts_over_texts(sheet: u64, scene: &Scene, own: &BTreeMap<u64, u64>) -> Vec<
     for (dimension, boxes) in &texts {
         let over: Vec<_> = texts
             .iter()
-            .filter(|(other, others)| other != dimension && boxes.iter().any(|b| others.iter().any(|o| b.overlaps(o))))
+            .filter(|(other, others)| other != dimension && boxes.iter().any(|b| others.iter().any(|o| super::drawing_dimension::reach_into(b, o))))
             .map(|(other, _)| ids::encode(*other))
             .collect();
         if !over.is_empty() {
@@ -230,6 +232,31 @@ fn texts_over_texts(sheet: u64, scene: &Scene, own: &BTreeMap<u64, u64>) -> Vec<
         }
     }
     out
+}
+
+/// The box round `run`'s ink, turned with its baseline, as its four corners on the sheet: a slanted
+/// text's box is no bigger than its text. None when its font isn't on the scene or it has no ink.
+fn run_box(run: &TextRun, fonts: &[Font]) -> Option<[Vec2; 4]> {
+    let font = font_in(fonts, &run.font)?;
+    let (sin, cos) = cad_geom::det::sin_cos(run.angle);
+    let along = |p: Vec2| {
+        let q = p - run.origin;
+        Vec2::new(q.x * cos + q.y * sin, q.y * cos - q.x * sin)
+    };
+    let back = |q: Vec2| run.origin + Vec2::new(q.x * cos - q.y * sin, q.x * sin + q.y * cos);
+    let mut ink = Aabb2::EMPTY;
+    for ring in run.outlines(font) {
+        for seg in &ring.segs {
+            let b = seg.bounds();
+            for corner in [b.min, Vec2::new(b.max.x, b.min.y), b.max, Vec2::new(b.min.x, b.max.y)] {
+                ink.add(along(corner));
+            }
+        }
+    }
+    if ink.is_empty() {
+        return None;
+    }
+    Some([ink.min, Vec2::new(ink.max.x, ink.min.y), ink.max, Vec2::new(ink.min.x, ink.max.y)].map(back))
 }
 
 /// Whether `item` of a dimension lies over `area`: a straight piece of its lines passes inside it, or
