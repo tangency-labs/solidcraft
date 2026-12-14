@@ -4223,6 +4223,35 @@ mod tests {
     }
 
     /// Two 5 mm boxes, `A` and `B`, as the #9737 repro script makes them.
+    /// A body's hide and see-through go with it when it is deleted: the next body, which takes
+    /// its name, starts shown and opaque. Undo brings them back with the body.
+    #[test]
+    fn a_new_body_does_not_take_a_deleted_bodys_hide_or_opacity() {
+        for command in ["timeline.delete", "component.delete"] {
+            let mut s = Session::default();
+            let component = (command == "component.delete").then(|| run(&mut s, "component.create", json!({"name": "K"}))["component"].clone());
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "name": "Old"}));
+            let shown = names(&s);
+            let body = s.world_state().unwrap().bodies[0].name.clone();
+            run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": [body]}));
+            run(&mut s, "browser.visibility", json!({"items": [body], "visible": false}));
+            let before = s.visibility.clone();
+            match &component {
+                Some(id) => run(&mut s, command, json!({"component": id})),
+                None => run(&mut s, command, json!({"feature": "Old"})),
+            };
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [20, 0, 0]}));
+            assert_eq!(names(&s), shown, "{command}: the new body takes the freed name");
+            assert!(s.body_visible(&body), "{command}: {:?}", s.visibility.hidden_bodies);
+            assert!(s.visibility.opacity.bodies().is_empty(), "{command}: {:?}", s.visibility.opacity);
+            while s.doc.features.iter().all(|f| f.name != "Old") {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            assert_eq!(s.visibility, before, "{command}: undo gives the deleted body its hide back");
+        }
+    }
+
     fn two_boxes(s: &mut Session) {
         run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"}));
         run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10, 0, 0], "body_name": "B"}));

@@ -911,6 +911,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // design loaded in memory without `Session::opened_at` keeps disambiguated names stable.
     s.pin_body_names();
     let imported = imported_bodies_within(s, id);
+    let made = s.made_bodies();
     let body_owners: Vec<(String, u64, u64)> =
         s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
     let prev_links: Vec<(u64, Vec<String>)> =
@@ -973,6 +974,11 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     super::component_link::prune_unused_linked_materials(d, &prune_candidates);
     remove_emptied_folders(d, &held);
     let gone = removed.components;
+    let dead = made.into_iter().filter(|(feature, _)| removed.features.contains(feature)).map(|(_, name)| name);
+    let dead = dead.chain(body_owners.iter().filter(|(_, feature, _)| removed.features.contains(feature)).map(|(name, ..)| name.clone())).collect();
+    // The names no body holds any more are looked for in the model as it is now.
+    s.refresh();
+    s.forget_deleted_bodies(dead);
     if gone.contains(&s.active_component) {
         s.active_component = 0;
     }
