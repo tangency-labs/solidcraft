@@ -17,8 +17,8 @@ use crate::envelope::{Class, Envelope, Failure, Progress};
 use crate::protocol::{
     ALL, AdapterId, AnyGuestNote, AnyGuestRequest, COMMANDS, Camera, Clipboard, DESIGN, DESKTOP_PRESENTATION, DOCUMENT, DesignChange, DesignOpen,
     Display, FrameNext, FrameReady, GuestNote, HelloFields, HostNote, HostRequest, LAYER3D, LOOK, Look, LookSet, POPUPS, Part, PartPlaced,
-    PartRemoved, Resize, Role, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, VIEW, ViewSet,
-    ViewState, WelcomeFields, fields_of, read_fields,
+    PartRemoved, Resize, Role, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, UndockOut,
+    UndockWanted, VIEW, ViewSet, ViewState, WelcomeFields, fields_of, read_fields,
 };
 use crate::session::{self, AppInfo, Empty, Features, Hello, Inbound, Peer, Welcome};
 use crate::surface::{self, ImportSource, SharedTexture};
@@ -104,6 +104,27 @@ pub enum HostEvent {
     },
     /// The guest no longer wants the answer to run `req`: stop it, and answer it once.
     RunCancelled(u64),
+    /// The user asks, from inside the guest, for it to be `docked` in the host or to have a window
+    /// of its own (feature `undock`): the host answers with [`Host::dock`] or [`Host::undock`], or
+    /// does nothing.
+    UndockWanted {
+        docked: bool,
+    },
+    /// The user closed the guest's own window: it goes back into the host, which calls
+    /// [`Host::dock`].
+    UndockClosed,
+    /// The guest's answer to [`Host::undock`] request `req`: `Ok` once its window shows. On a
+    /// failure the guest stays docked.
+    Undocked {
+        req: u64,
+        result: std::result::Result<(), Failure>,
+    },
+    /// The guest's answer to [`Host::dock`] request `req`: `Ok` once its first frame for the host's
+    /// surfaces is ready.
+    Docked {
+        req: u64,
+        result: std::result::Result<(), Failure>,
+    },
 }
 
 /// The frame currently on show.
@@ -169,6 +190,8 @@ enum Asked {
     Look,
     Close,
     List,
+    UndockOut,
+    UndockIn,
 }
 
 pub use crate::session::CLOSE_GRACE;
@@ -235,6 +258,8 @@ pub struct Host {
     /// The host's side of feature `commands`: the commands it lets the guest run, and the guest's
     /// runs of them still open.
     commands: commands::Side,
+    /// The guest is in a window of its own (feature `undock`), from `undock.out` until `undock.in`.
+    undocked: bool,
 }
 
 impl Host {
@@ -299,6 +324,7 @@ impl Host {
             focus_sent: false,
             modifiers: egui::Modifiers::NONE,
             commands: commands::Side::default(),
+            undocked: false,
         })
     }
 
@@ -327,6 +353,10 @@ impl Host {
                 // its caller cancelled is answered to the caller.
                 if cancelled && kind == Asked::Design && outcome.as_ref().is_err_and(|failure| failure.class == Class::Cancelled) {
                     return;
+                }
+                // A guest that could not open its window stays in the host's surfaces.
+                if matches!(kind, Asked::UndockOut) && outcome.is_err() {
+                    self.undocked = false;
                 }
                 match answered(req, kind, outcome) {
                     Ok(event) => events.extend(event),
@@ -448,6 +478,8 @@ impl Host {
             }
             GuestNote::Modified(modified) => events.push(HostEvent::Modified(modified.modified)),
             GuestNote::Copied(Clipboard { text }) => events.push(HostEvent::Copied(text)),
+            GuestNote::UndockWanted(UndockWanted { docked }) => events.push(HostEvent::UndockWanted { docked }),
+            GuestNote::UndockClosed(Empty {}) => events.push(HostEvent::UndockClosed),
         }
     }
 
@@ -731,7 +763,8 @@ impl Host {
     /// now. A guest whose panel is hidden draws only its placed parts, or nothing, in that pass, so
     /// it keeps up with what the host sends it (a design, a view) without drawing its panel.
     pub fn begin_frame(&mut self) {
-        if self.frame_requested && self.peer.is_running() {
+        // Undocked, the guest's window paces it.
+        if self.frame_requested && self.peer.is_running() && !self.undocked {
             self.frame_requested = false;
             let time_ms = u32::try_from(self.started.elapsed().as_millis()).unwrap_or(u32::MAX);
             self.note_quietly(HostNote::FrameNext(FrameNext { time_ms }));
@@ -926,6 +959,32 @@ impl Host {
         }
     }
 
+    /// Move the guest into a top-level window of its own (feature `undock`), at `rect` in screen
+    /// points (`[x, y, width, height]`, where its panel was) or where the window system puts it.
+    /// From now until [`Host::dock`] the host shows none of the guest's surfaces and sends nothing
+    /// for them: the caller stops showing the panel and its parts. Returns the request's id, which
+    /// its [`HostEvent::Undocked`] answer carries. Refused when the session did not agree
+    /// [`crate::protocol::UNDOCK`].
+    pub fn undock(&mut self, rect: Option<[f32; 4]>) -> Result<u64> {
+        let req = self.peer.request(Asked::UndockOut, &HostRequest::UndockOut(UndockOut { rect }), None)?;
+        self.undocked = true;
+        Ok(req)
+    }
+
+    /// Take the guest back into the host's surfaces (feature `undock`), which the caller shows
+    /// again. Returns the request's id, which its [`HostEvent::Docked`] answer carries.
+    pub fn dock(&mut self) -> Result<u64> {
+        let req = self.peer.request(Asked::UndockIn, &HostRequest::UndockIn(Empty {}), None)?;
+        self.undocked = false;
+        Ok(req)
+    }
+
+    /// Whether the guest is in a window of its own: from [`Host::undock`] until [`Host::dock`], or
+    /// until the guest refused to move.
+    pub fn is_undocked(&self) -> bool {
+        self.undocked
+    }
+
     /// Ask the guest to close (`session.close`). It answers and exits, which `poll` reports as
     /// `Exited`.
     pub fn close(&mut self) {
@@ -960,6 +1019,8 @@ fn answered(req: u64, kind: Asked, outcome: std::result::Result<Value, Failure>)
             }
             None
         }
+        Asked::UndockOut => Some(HostEvent::Undocked { req, result: read::<Empty>(kind, outcome)?.map(|_| ()) }),
+        Asked::UndockIn => Some(HostEvent::Docked { req, result: read::<Empty>(kind, outcome)?.map(|_| ()) }),
     })
 }
 

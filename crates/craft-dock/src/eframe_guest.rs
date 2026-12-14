@@ -12,8 +12,9 @@
 
 use std::time::{Duration, Instant};
 
+use crate::envelope::Failure;
 use crate::guest::{DeviceDescriptor, Guest, GuestEvent};
-use crate::protocol::{Surface, ToolSet};
+use crate::protocol::{Surface, ToolSet, codes};
 use crate::session::{AppInfo, Reason};
 use crate::ui::{OffscreenUi, Target};
 use crate::{Error, Result};
@@ -46,6 +47,10 @@ pub struct Options {
     /// The app takes the host's look as its own (feature `look`): it takes it with
     /// [`crate::look::take`] and answers with [`crate::look::answer`].
     pub look: bool,
+    /// The host can move the app into a window of its own and back (feature `undock`): undocked
+    /// ([`crate::undock::undocked`]) it shows its own title, menu and status bar, and a way back
+    /// into the host that asks with [`crate::undock::ask`].
+    pub undock: bool,
 }
 
 /// The app a window would run, made from the creation context.
@@ -74,6 +79,9 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
     }
     if options.look {
         features.push(crate::protocol::LOOK);
+    }
+    if options.undock {
+        features.push(crate::protocol::UNDOCK);
     }
     if options.parts.iter().any(|part| part.role == crate::protocol::Role::Layer3d) {
         features.push(crate::protocol::LAYER3D);
@@ -215,9 +223,11 @@ pub(crate) fn pace(
     let mut requested = false;
     let mut closing = false;
     let mut repaint_at: Option<Instant> = None;
-    // The user closed the undocked window.
+    // The user closed the undocked window, or it failed: the host is told, and decides.
     let mut window_closed = false;
     let mut undocked = offscreen.undocked();
+    // The host's `undock.out` and `undock.in`, answered once a frame is drawn in the new place.
+    let mut moves: Vec<u64> = Vec::new();
     let mut frame_rate = crate::stats::FrameRate::new("guest: frames drawn");
     // A frame can be drawn into the window, or when the panel has a free texture, or when the host
     // hides the panel and only the placed parts are drawn.
@@ -226,19 +236,19 @@ pub(crate) fn pace(
     // starts, its catalogue among it, which the host's first requests are then checked against.
     let mut first = true;
     loop {
-        // Until the session carries `undock.*`, the guest grants its own asks, standing in for the
-        // host's decision (rule 6): a closed window goes back into the host, and the app's ask.
-        if std::mem::take(&mut window_closed) {
-            move_to(guest, offscreen, true);
-        } else if let Some(docked) = crate::undock::take_ask(&offscreen.ctx) {
-            move_to(guest, offscreen, docked);
-        }
-        // After a move (or a window that failed and docked), the first frame in the new place is
-        // drawn unasked.
+        // A window that failed docked the guest by itself: the host hears it as a closed window.
         if offscreen.undocked() != undocked {
             undocked = !undocked;
+            window_closed |= !undocked;
             changed = true;
             may_draw = true;
+        }
+        // The user's asks go to the host, which decides (rule 6).
+        if std::mem::take(&mut window_closed) {
+            guest.undock_closed()?;
+        }
+        if let Some(docked) = crate::undock::take_ask(&offscreen.ctx) {
+            guest.undock_wanted(docked)?;
         }
         // Undocked, the host grants no frames: the window takes one whenever it is due.
         let may_draw_now = may_draw || undocked;
@@ -335,6 +345,28 @@ pub(crate) fn pace(
                     }
                     changed = true;
                 }
+                GuestEvent::UndockOut { req, rect } => {
+                    let rect = rect.map(|[x, y, width, height]| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height)));
+                    match offscreen.undock(guest, rect) {
+                        Ok(()) => {
+                            log::info!("undocked: drawing into a window of its own on the same device ({})", guest.adapter.get_info().name);
+                            moves.push(req);
+                        }
+                        Err(e) => guest.undock_answer(req, Err(Failure::refused(codes::UNDOCK_REFUSED, e.to_string())))?,
+                    }
+                    // The first frame in the new place is drawn unasked.
+                    undocked = offscreen.undocked();
+                    changed = true;
+                    may_draw = true;
+                }
+                GuestEvent::UndockIn { req } => {
+                    offscreen.dock();
+                    log::info!("docked: drawing into the host's panel again");
+                    moves.push(req);
+                    undocked = false;
+                    changed = true;
+                    may_draw = true;
+                }
                 // Withdrawn before the app took it: answered here. One the app has is its to answer.
                 GuestEvent::Cancel(req) => {
                     let before = saves.len() + designs.len();
@@ -410,6 +442,9 @@ pub(crate) fn pace(
             designs: std::mem::take(&mut designs),
         };
         let pass = draw(guest, offscreen, target, step)?;
+        for req in moves.drain(..) {
+            guest.undock_answer(req, Ok(()))?;
+        }
         frame_rate.frame(&[("frame", started.elapsed()), ("on the GPU, from submission", guest.last_gpu_time())]);
         if pass.close {
             guest.goodbye(Reason::Closed);
@@ -420,19 +455,5 @@ pub(crate) fn pace(
         // tooltip); either way the frame is asked of the host when it is due.
         changed = pass.repaint_delay.is_zero();
         repaint_at = (!changed && pass.repaint_delay < Duration::from_secs(3600)).then(|| started + pass.repaint_delay);
-    }
-}
-
-/// Undock into the guest's own window, or dock back into the host's panel. Failing to open the
-/// window leaves the guest docked.
-fn move_to(guest: &Guest, offscreen: &mut OffscreenUi, docked: bool) {
-    if docked {
-        offscreen.dock();
-        log::info!("docked: drawing into the host's panel again");
-    } else {
-        match offscreen.undock(guest, None) {
-            Ok(()) => log::info!("undocked: drawing into a window of its own on the same device ({})", guest.adapter.get_info().name),
-            Err(e) => log::warn!("could not undock: {e}"),
-        }
     }
 }

@@ -17,7 +17,8 @@ use crate::input::Translator;
 use crate::protocol::{
     AdapterId, AnyHostNote, AnyHostRequest, CLIPBOARD, Clipboard, DesignChange, DesignOpen, FRAMES, Format, FrameNext, FrameReady, GuestNote,
     HelloFields, HostNote, HostRequest, LookSet, Modified, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, SURFACES, SaveOutcome,
-    Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, codes, fields_of, read_fields,
+    Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, UndockOut, UndockWanted, ViewSet, WelcomeFields, codes, fields_of,
+    read_fields,
 };
 use crate::session::{self, AppInfo, CORE, Empty, Features, Hello, Inbound, NoteSender, Peer, Reason, Welcome};
 use crate::surface::{self, POOL_SIZE, SharedTexture};
@@ -81,6 +82,17 @@ pub enum GuestEvent {
     Cancel(u64),
     /// The same for a run of the app's commands, which the app stops when it has it already.
     CancelRun(u64),
+    /// The host moves the guest into a window of its own at `rect` (screen points), request `req`
+    /// (feature `undock`); answer with [`Guest::undock_answer`] once the window shows.
+    UndockOut {
+        req: u64,
+        rect: Option<[f32; 4]>,
+    },
+    /// The host takes the guest back into its surfaces, request `req`; answer with
+    /// [`Guest::undock_answer`] once the first frame for them is ready.
+    UndockIn {
+        req: u64,
+    },
 }
 
 /// What device to ask the GPU for, given the adapter: the same function eframe's
@@ -401,6 +413,8 @@ impl Guest {
                     GuestEvent::Design(crate::design::DesignRequest::Changed { req, path, bodies })
                 }
                 HostRequest::LookSet(LookSet { look }) => GuestEvent::Look { req, look },
+                HostRequest::UndockOut(UndockOut { rect }) => GuestEvent::UndockOut { req, rect },
+                HostRequest::UndockIn(Empty {}) => GuestEvent::UndockIn { req },
             }),
             Inbound::Note(AnyHostNote::Base(note), _) => self.take_note(events, note),
             // The guest runs none of the host's commands: a change of the host's catalogue is not
@@ -777,6 +791,24 @@ impl Guest {
     /// view taken, so a host that sent a newer one since drops it.
     pub fn view_changed(&mut self, view: crate::protocol::ViewState) -> Result<()> {
         self.peer.note(&GuestNote::ViewChanged(ViewSet { serial: self.view, view }), Vec::new()).map(|_| ())
+    }
+
+    /// The user asks for the guest to be `docked` in the host, or to have a window of its own
+    /// (feature `undock`); the host decides.
+    pub fn undock_wanted(&mut self, docked: bool) -> Result<()> {
+        self.peer.note(&GuestNote::UndockWanted(UndockWanted { docked }), Vec::new()).map(|_| ())
+    }
+
+    /// The user closed the guest's own window (feature `undock`): it goes back into the host, which
+    /// sends `undock.in`.
+    pub fn undock_closed(&mut self) -> Result<()> {
+        self.peer.note(&GuestNote::UndockClosed(Empty {}), Vec::new()).map(|_| ())
+    }
+
+    /// Answer the host's [`GuestEvent::UndockOut`] or [`GuestEvent::UndockIn`] request `req`: `Ok`
+    /// once the move is done, or why the guest could not move.
+    pub fn undock_answer(&mut self, req: u64, result: std::result::Result<(), Failure>) -> Result<()> {
+        self.answer(req, result.map(|()| serde_json::json!({})))
     }
 
     /// Tell the host whether the app has work its file does not hold (feature `document`).

@@ -132,6 +132,9 @@ impl OwnWindow {
         };
 
         let surface = gpu.instance.create_surface(window.clone()).map_err(|e| Error(format!("the window has no surface: {e}")))?;
+        if !gpu.adapter.is_surface_supported(&surface) {
+            return Err(Error(format!("{} cannot present to a window on this display", gpu.adapter.get_info().name)));
+        }
         if !surface.get_capabilities(gpu.adapter).formats.contains(&format) {
             return Err(Error(format!("the window cannot show {format:?}, the format the app draws in")));
         }
