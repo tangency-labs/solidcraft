@@ -5,16 +5,24 @@
 //! positions in a body's face order and edge order. Operand numbers are positions in the
 //! operation's own operand list, which each operation documents. An operation returns its
 //! history beside the B-rep; a backend that cannot report it returns none and never guesses.
-//! These are the runtime types; the saved form is [`super::envelope`], kept separate so that a
-//! change here cannot redefine saved fields. `solidcraft_kernel::history` re-exports them and
-//! adds what needs a kernel body.
+//! These are the runtime types; the saved form is the record's (`solidcore_record::brep::envelope`),
+//! kept separate so that a change here cannot redefine saved fields. The record re-exports them as
+//! `solidcore_record::brep::history`; `solidcraft_kernel::history` re-exports them and adds what
+//! needs a kernel body. Plain data with no kernel in it: they move between kernels with a body.
 
 use std::collections::{BTreeSet, HashMap};
 
 /// Why a history could not be composed or checked.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("history: {0}")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failed(pub &'static str);
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "history: {}", self.0)
+    }
+}
+
+impl std::error::Error for Failed {}
 
 type Result<T> = std::result::Result<T, Failed>;
 
