@@ -896,9 +896,41 @@ pub(super) fn band(
 
 #[cfg(test)]
 mod tests {
-    use super::{crossing_radius, rail_from, ridge_outside, wedge_closes_in_box, Plane};
+    use super::{
+        crossing_radius, linear_spline_ends, plane_value, position_box, rail_from, ridge_outside,
+        wedge_closes_in_box, within_plane, Plane,
+    };
+    use crate::geom::extent1d::Extent1d;
     use crate::geom::extent3d::Extent3d;
     use crate::math::{Point3, Vec3};
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::math::CPoint;
+
+    #[test]
+    fn a_straight_chamfer_trim_lies_on_an_oblique_rail_even_when_its_box_crosses_it() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let rail = Plane {
+            origin: Point3::ZERO,
+            normal: Vec3::new(s, s, 0.0),
+        };
+        let z = 1e9;
+        let controls = [
+            CPoint::new(-2.0, 2.0, z, 1.0),
+            CPoint::new(2.0, -2.0, z, 1.0),
+        ];
+        let trim = BSplineCurve::from_data(3, 1, 3, 1, &controls, &[0.0, 1.0, 3.0, 4.0]).unwrap();
+        let interval = Extent1d::from_min_max(1.5, 2.5);
+        let ends = linear_spline_ends(&trim, interval).unwrap().unwrap();
+
+        // The active span is [1, 3]. The trimmed endpoints are (-1, 1, z) and
+        // (1, -1, z), both on x + y = 0. The box adds a corner at (-1, -1, z).
+        for (bounds, x) in ends.into_iter().zip([-1.0, 1.0]) {
+            assert!(bounds[0].lo <= x && x <= bounds[0].hi);
+            assert!(within_plane(plane_value(rail, bounds), 1e-12));
+        }
+        let bounds = Extent3d::from_points(Point3::new(-1.0, -1.0, z), Point3::new(1.0, 1.0, z));
+        assert!(plane_value(rail, position_box(bounds)).lo < -1.0);
+    }
 
     /// With the walls inset to x = y = 2, the strip's signed plane value on their
     /// ridge is `(1.17156 - 4 + 4e-15 z) / sqrt(2) + 2` to rounding. It is below
