@@ -5092,6 +5092,21 @@ impl Body {
         classes.into_iter().map(|c| c.map(point_class).map_err(|e| crate::smlib_error("SMLib point classification", e))).collect()
     }
 
+    /// Points strictly inside the body's material, at most one under each face, from at most
+    /// `max` faces spread over its face list ([`solidcore_ops::Body::material_points`]): exact,
+    /// no mesh. Unlike points from its box, they lie in the walls of a hollow body (a tube, a
+    /// shell) too. Empty where no face gives one.
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body, a record the kernel refuses and the kernel's
+    /// failure.
+    pub fn material_points(&self, max: usize) -> Result<Vec<Vec3>> {
+        let form = self.exact_form("material points")?;
+        let (body, _) = &*form;
+        let points = body.material_points(max).map_err(|e| ops_failure("material points", e))?;
+        Ok(points.into_iter().map(Vec3::from).collect())
+    }
+
     /// Whether [`Body::ray_box`] answers without working anything out: the exact box or the
     /// loose one is already kept, so a pick needs no warm-up for this body.
     pub(crate) fn has_ray_box(&self) -> bool {

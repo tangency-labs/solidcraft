@@ -2134,6 +2134,30 @@ mod tests {
         assert_eq!(faces(&cold, "Swept"), 1);
     }
 
+    /// #32051: the side of an extruded closed spline, whose smallest radius of curvature is 4.8 mm
+    /// on its inside, offset inwards. Under the radius it builds; at it and past it the refusal
+    /// says why and names the limit, not a bare kernel status. Outwards it builds at any distance.
+    #[test]
+    fn an_offset_past_a_spline_faces_radius_says_so_and_names_the_limit() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "nC"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8]], "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "nC", "curves": ["s1"], "distance": 20, "body_name": "Sx", "name": "Sx"}));
+        let offset = |s: &mut Session, distance: f64, name: &str| {
+            s.execute("surface.offset", &json!({"faces": [[70, -8, 10]], "body": "Sx", "distance": distance, "body_name": name, "name": name}))
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        offset(&mut s, 4.79, "In").unwrap();
+        offset(&mut s, -6.0, "Out").unwrap();
+        for (distance, why) in [(6.0, "fold over itself"), (4.9, "fold over itself"), (4.8, "collapses to a line")] {
+            let e = offset(&mut s, distance, "Past").unwrap_err();
+            assert!(e.contains(why) && e.contains("below 4.8 mm"), "{distance}: {e}");
+            assert!(!e.contains("status") && !e.contains("SMLib"), "{distance}: {e}");
+        }
+    }
+
     /// As Surface Extrude's: a feature after a Surface Sweep's joined wall that picked its face (an
     /// offset of it) still finds that face when the spline changes shape. The path runs from the
     /// spline's plane to z = -20 (an XZ sketch's y is world -Z), so the wall holds (10, 5, -10).

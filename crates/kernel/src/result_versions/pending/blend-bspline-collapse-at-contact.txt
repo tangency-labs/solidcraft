@@ -1,1 +1,0 @@
-blend: a round on a B-spline face judges the collapsed offset where the ball touches the face, not at the edge, so a face bending tighter than the ball only on the strip the round removes is rounded (#23594)

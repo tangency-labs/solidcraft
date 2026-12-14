@@ -1,1 +1,0 @@
-blend: short circular or elliptic arcs on a round or chamfer convert polar angles to exact NURB parameters without cancellation, avoiding false Ellipse Test #1 refusals (#31839)
