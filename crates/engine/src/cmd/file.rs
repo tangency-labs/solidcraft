@@ -3275,7 +3275,8 @@ fn write(
             moved.join(", ")
         )));
     }
-    if s.path.as_deref() == Some(path) {
+    // The design's own file however it is spelt (`dir/./part.sc`, `PART.sc` where case is ignored).
+    if s.path.as_deref().is_some_and(|own| solidcraft_io::vfs::same_file(own, path)) {
         if s.read_only {
             return Err(EngineError::Other(format!("{path}: the design was opened read-only; save it to another file with file.save_as")));
         }
@@ -8772,6 +8773,46 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(!ro.read_only);
         ro.execute("file.save", &json!({})).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The design's own file under another spelling (`dir/./part.sc`, and `PART.sc` where the file
+    /// system ignores case) is still its own file: neither a read-only open nor a change made on
+    /// disk is passed by.
+    #[test]
+    fn another_spelling_of_the_designs_own_file_is_refused_like_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("part.sc");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("file.save_as", &json!({"path": own})).unwrap();
+        let mut spellings = vec![dir.path().join(".").join("part.sc")];
+        let upper = dir.path().join("PART.sc");
+        if upper.exists() {
+            spellings.push(upper);
+        }
+
+        let mut ro = Session::default();
+        ro.execute("doc.open", &json!({"path": own, "read_only": true})).unwrap();
+        ro.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
+        let mut changed = Session::default();
+        changed.execute("doc.open", &json!({"path": own})).unwrap();
+        changed.execute("solid.sphere", &json!({"diameter": 6})).unwrap();
+        s.execute("solid.sphere", &json!({"diameter": 8})).unwrap();
+        s.execute("file.save", &json!({})).unwrap();
+        assert!(changed.disk_changed());
+        let bytes = std::fs::read(&own).unwrap();
+
+        for other in &spellings {
+            for command in ["file.save", "file.save_as"] {
+                let e = ro.execute(command, &json!({"path": other})).unwrap_err().to_string();
+                assert!(e.contains("read-only"), "{command} {}: {e}", other.display());
+                let e = changed.execute(command, &json!({"path": other})).unwrap_err().to_string();
+                assert!(e.contains("changed by another program or computer"), "{command} {}: {e}", other.display());
+                assert_eq!(std::fs::read(&own).unwrap(), bytes, "{command} {}", other.display());
+            }
+        }
+        changed.execute("file.save_as", &json!({"path": spellings[0], "overwrite": true})).unwrap();
+        assert!(!changed.disk_changed());
     }
 
     /// A sync service can change the timestamp alone. Only different bytes should need an overwrite.
