@@ -3369,15 +3369,39 @@ fn a_closed_shell_keeps_a_cavity_two_zone_tolerances_thick() {
     let cavity = 35.00002 * 15.00002 * 0.00002;
     for (angle, label) in [(0.0, "axis-aligned"), (0.37, "rotated")] {
         let b = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], angle).unwrap();
         if angle != 0.0 {
-            let turn = crate::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], angle).unwrap();
             b.transform(&turn).unwrap();
         }
+        let position_bound = 0.25 * b.tolerance().unwrap();
         shelled_closed(&b, wall, 60_000.0, cavity, label);
         let (record, _) = b.to_record().unwrap();
         assert_eq!(record.faces.len(), 12, "{label}");
         assert_eq!(record.edges.len(), 24, "{label}");
         assert_eq!(record.vertices.len(), 16, "{label}");
+        assert!(record
+            .faces
+            .iter()
+            .all(|face| matches!(face.surface, solidcore_record::brep::Surface::Plane { .. })));
+        // The inset corners must lie one wall thickness from each of their three outer planes.
+        // A quarter tolerance keeps the position tests of the two thin ends disjoint.
+        for x in [wall, 60.0 - wall] {
+            for y in [wall, 40.0 - wall] {
+                for z in [wall, 25.0 - wall] {
+                    let corner = crate::affine::apply_point(&turn, [x, y, z]);
+                    assert!(
+                        record.vertices.iter().any(|vertex| {
+                            vertex
+                                .point
+                                .into_iter()
+                                .zip(corner)
+                                .all(|(actual, want)| (actual - want).abs() <= position_bound)
+                        }),
+                        "{label}: no inset vertex at {corner:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
