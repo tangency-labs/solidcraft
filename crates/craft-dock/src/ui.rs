@@ -385,10 +385,10 @@ fn on_pixels(rect: egui::Rect, pixels_per_point: f32) -> egui::Rect {
 #[derive(Default)]
 pub struct GuestPanel {
     surface: Surface,
-    /// egui texture ids for the guest textures we have shown, for one pool generation.
-    registered: HashMap<(u32, u32), egui::TextureId>,
+    /// egui texture ids for the guest textures we have shown, by their key ([`crate::host::Frame::key`]).
+    registered: HashMap<u64, egui::TextureId>,
     /// The same for the part's popups (feature `popups`), which have textures of their own.
-    popups: HashMap<(u32, u32), egui::TextureId>,
+    popups: HashMap<u64, egui::TextureId>,
     focused: bool,
     hovered_last_frame: bool,
 }
@@ -422,7 +422,7 @@ impl GuestPanel {
     pub fn paint_layer(&mut self, ui: &egui::Ui, host: &Host, render_state: &egui_wgpu::RenderState, rect: egui::Rect) {
         let pixels_per_point = ui.ctx().pixels_per_point();
         let Some(frame) = host.frame_of(self.surface) else { return };
-        let id = registered(&mut self.registered, render_state, frame.key, &frame.view);
+        let id = registered(&mut self.registered, render_state, host, frame);
         let shown = egui::Rect::from_min_size(rect.min, egui::vec2(frame.width as f32, frame.height as f32) / pixels_per_point);
         ui.painter_at(rect).image(id, shown, filled(frame), egui::Color32::WHITE);
     }
@@ -454,7 +454,7 @@ impl GuestPanel {
 
         match host.frame_of(self.surface) {
             Some(frame) => {
-                let id = registered(&mut self.registered, render_state, frame.key, &frame.view);
+                let id = registered(&mut self.registered, render_state, host, frame);
                 // Only the part of the texture the frame fills, at one texture pixel per screen
                 // pixel: never stretched. Until the guest has drawn at a new panel size, the
                 // last frame shows at its own size and the background fills the rest.
@@ -520,7 +520,7 @@ impl GuestPanel {
     ) -> Option<egui::Response> {
         let ([x, y, w, h], frame) = host.popups_of(role)?;
         let at = egui::Rect::from_min_size(rect.min + egui::vec2(x, y), egui::vec2(w, h));
-        let id = registered(&mut self.popups, render_state, frame.key, &frame.view);
+        let id = registered(&mut self.popups, render_state, host, frame);
         let shown = egui::Rect::from_min_size(at.min, egui::vec2(frame.width as f32, frame.height as f32) / ctx.pixels_per_point());
         let uv = filled(frame);
         let area = egui::Area::new(egui::Id::unique("craft_dock::popups").with(role))
@@ -575,7 +575,9 @@ impl GuestPanel {
         }
         self.hovered_last_frame = over;
 
-        if !events.is_empty() {
+        if events.is_empty() {
+            host.set_focused(self.surface, focused);
+        } else {
             host.send_input_to(self.surface, events, focused);
         }
     }
@@ -598,24 +600,26 @@ fn filled(frame: &crate::host::Frame) -> egui::Rect {
     )
 }
 
-/// The egui texture for a guest texture, registered with the host's renderer on first use; a new
-/// pool generation frees the old one's from `known`.
+/// The egui texture for `frame`'s guest texture, registered with the host's renderer on first use;
+/// then the registrations of textures the guest has removed are freed from `known`.
 fn registered(
-    known: &mut HashMap<(u32, u32), egui::TextureId>,
+    known: &mut HashMap<u64, egui::TextureId>,
     render_state: &egui_wgpu::RenderState,
-    key: (u32, u32),
-    view: &wgpu::TextureView,
+    host: &Host,
+    frame: &crate::host::Frame,
 ) -> egui::TextureId {
-    if let Some(id) = known.get(&key) {
+    if let Some(id) = known.get(&frame.key) {
         return *id;
     }
     let mut renderer = render_state.renderer.write();
-    if known.keys().any(|(generation, _)| *generation != key.0) {
-        for (_, id) in known.drain() {
-            renderer.free_texture(&id);
+    known.retain(|key, id| {
+        let alive = host.holds_texture(*key);
+        if !alive {
+            renderer.free_texture(id);
         }
-    }
-    let id = renderer.register_native_texture(&render_state.device, view, wgpu::FilterMode::Linear);
-    known.insert(key, id);
+        alive
+    });
+    let id = renderer.register_native_texture(&render_state.device, &frame.view, wgpu::FilterMode::Linear);
+    known.insert(frame.key, id);
     id
 }

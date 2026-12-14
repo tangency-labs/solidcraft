@@ -18,7 +18,7 @@ use wgpu::hal;
 use wgpu::hal::api::Vulkan;
 
 use super::{ExportedPool, FORMAT, HAL_USES, ImportSource, SharedTexture, SurfaceError, descriptor, err, extent};
-use crate::protocol::SurfaceHandle;
+use crate::protocol::TextureHandle;
 
 /// Nothing extra to keep alive on this platform.
 pub struct Keep;
@@ -111,7 +111,7 @@ unsafe fn export_one(
     hal_device: &hal::vulkan::Device,
     width: u32,
     height: u32,
-) -> Result<(hal::vulkan::Texture, SurfaceHandle, OwnedFd), SurfaceError> {
+) -> Result<(hal::vulkan::Texture, TextureHandle, OwnedFd), SurfaceError> {
     let raw = hal_device.raw_device();
     let instance = hal_device.shared_instance().raw_instance();
 
@@ -168,7 +168,7 @@ unsafe fn export_one(
 
     // wgpu-hal takes ownership of both the image and its memory (no drop callback, `Dedicated`).
     let texture = unsafe { hal_device.texture_from_raw(image, &hal_descriptor(width, height), None, hal::vulkan::TextureMemory::Dedicated(memory)) };
-    let handle = SurfaceHandle::VulkanOpaqueFd { allocation_size: requirements.size, memory_type_index };
+    let handle = TextureHandle::VulkanMemory { allocation_size: requirements.size, memory_type_index };
     Ok((texture, handle, fd))
 }
 
@@ -176,7 +176,7 @@ pub fn import_pool(
     device: &wgpu::Device,
     width: u32,
     height: u32,
-    handles: &[SurfaceHandle],
+    handles: &[TextureHandle],
     fds: Vec<OwnedFd>,
     _source: &ImportSource<'_>,
 ) -> Result<Vec<SharedTexture>, SurfaceError> {
@@ -185,7 +185,7 @@ pub fn import_pool(
     }
     let mut textures = Vec::with_capacity(handles.len());
     for (handle, fd) in handles.iter().zip(fds) {
-        let SurfaceHandle::VulkanOpaqueFd { allocation_size, memory_type_index } = *handle else {
+        let TextureHandle::VulkanMemory { allocation_size, memory_type_index } = *handle else {
             return err("the guest sent a texture handle of another platform");
         };
         let hal_texture = {

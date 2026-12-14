@@ -7,17 +7,19 @@ pixels are copied. Every app links this crate and can be host or guest, so Solid
 FieldCraft and FieldCraft can open SolidCraft.
 
 The protocol's design, version 2, is [docs/docking-protocol.md](../../docs/docking-protocol.md)
-(issue [#30799](https://github.com/tangency-labs/solidcraft/issues/30799)). This crate is the
-prototype it grows from: version 1, with version 2's frame pacing (`RequestFrame` / `DrawNext`),
-textures larger than the panel, feature lists in `Hello` and feature `document` (the host's
-File › Save saves the guest's work) already in.
+(issue [#30799](https://github.com/tangency-labs/solidcraft/issues/30799)). This crate speaks its
+transport, envelope and session on the desktop, with the prototype's features (version 1) moved
+onto version 2's methods and notes.
 
 ## Layers
 
 | Module | What it does |
 |---|---|
-| `channel` | the private channel: a Unix socket pair the guest inherits (Windows: its stdin and stdout) |
-| `protocol` | the messages |
+| `transport` | whole messages between the apps; `transport::desktop`: a Unix socket pair the guest inherits (Windows: its stdin and stdout) |
+| `envelope` | requests and their answers, notes, `core.cancel`, `core.progress`, failures |
+| `session` | `session.hello` and the agreed features, `session.close`, `session.goodbye`, `session.error`, `session.ping` |
+| `protocol` | the methods and notes of the presentation and the features |
+| `input` | the host's egui input as `input.*` notes (W3C key names), and back |
 | `surface` | shared textures: Metal over IOSurface (macOS), Vulkan external memory (Linux), Direct3D 12 shared resources (Windows) |
 | `guest`, `host` | the two roles |
 | `eframe_guest` | a real `eframe::App` as the guest, made by its own creator and drawn with its window's MSAA and depth format |
@@ -42,7 +44,8 @@ cargo run -p craft-dock --example mock-cad -- --open
 
 ## Status
 
-Tested (`tests/paths.rs`, fifteen two-process tests, no window): the handshake, texture sharing, 240
+Tested (`tests/paths.rs`, two-process tests, no window): the handshake, the envelope (a ping, an
+unknown method, an unknown note), texture sharing, 240
 frames through the texture pool, egui drawn offscreen, resize inside and past the textures,
 textures trimmed to the panel once it settles, input, tool sets both ways, the host's panel in a
 host egui pass, frame pacing (one guest frame per host frame, none while hidden or covered), an

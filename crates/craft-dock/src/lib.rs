@@ -7,31 +7,38 @@
 //!
 //! Layers, bottom up:
 //!
-//! - [`channel`]: the inherited, private byte channel and how a guest is started.
-//! - [`protocol`]: the messages.
+//! - [`transport`]: whole messages between the two apps; [`transport::desktop`] is the inherited,
+//!   private channel and how a guest is started.
+//! - [`envelope`]: requests, their answers and notes; cancel, progress and failures.
+//! - [`session`]: the handshake that agrees the features, and how a session ends.
+//! - [`protocol`]: the methods and notes of the presentation and the features.
 //! - [`surface`]: shared GPU textures (Vulkan on Linux, Direct3D 12 on Windows, Metal on macOS).
 //! - [`locate`]: finding another Craft app's program on this computer.
 //! - [`guest`] / [`host`]: the two roles, independent of any UI toolkit beyond `egui::Event`.
+//! - [`input`]: the host's egui input as the protocol's pointer and key notes, and back.
 //! - [`eframe_guest`]: a real `eframe::App` run as a guest, with its window's MSAA and depth.
 //! - [`ui`]: egui glue: draw an egui interface offscreen (guest), show a guest in a panel (host).
 //! - [`stats`]: frame-rate counters in the log.
 //! - [`app`]: a ready-made shell so one `ui` function runs standalone, hosts, or is hosted.
 
 pub mod app;
-pub mod channel;
 pub mod commands;
 pub mod design;
 pub mod document;
 pub mod eframe_guest;
+pub mod envelope;
 pub mod guest;
 pub mod host;
+pub mod input;
 pub mod locate;
 pub mod look;
 pub mod protocol;
+pub mod session;
 pub mod stats;
 pub mod surface;
 pub mod surfaces;
 pub mod tool_sets;
+pub mod transport;
 pub mod ui;
 pub mod view;
 
@@ -63,7 +70,8 @@ impl From<surface::SurfaceError> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub use channel::is_docked;
 pub use guest::{Guest, GuestEvent};
 pub use host::{Host, HostConfig, HostEvent};
 pub use protocol::ToolSet;
+pub use session::AppInfo;
+pub use transport::desktop::is_docked;

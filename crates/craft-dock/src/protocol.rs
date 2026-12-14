@@ -1,28 +1,59 @@
-//! The messages on the control channel. Each is one length-prefixed JSON value (see `channel`).
+//! The methods and notes of the presentation and feature layers (docs/docking-protocol.md,
+//! Presentation and Features), each by its name, and the types they carry. They travel inside the
+//! [envelope](crate::envelope); the [session](crate::session) agrees which features a session has.
 //!
-//! The channel carries lifecycle, frame handoff, input and tool sets. It never carries pixels or
-//! design data: pixels cross as shared GPU textures, design data stays in the apps' own files.
+//! The channel never carries pixels or design data: pixels cross as shared GPU textures, design
+//! data stays in the apps' own files.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-/// Bumped on any incompatible change. Host and guest must agree exactly in this prototype.
-pub const PROTOCOL_VERSION: u32 = 1;
+use crate::envelope::{Cancel, Envelope, Note, Progress, Request};
+use crate::session::{CORE, Empty, Goodbye, Hello, SessionError, Welcome};
 
-/// Feature `document`, version 1: the host's File › Save reaches the guest (`Save` / `Saved`).
-/// A guest lists the features it speaks in `Hello`; the host sends nothing of a feature the guest
-/// did not list (docs/docking-protocol.md, Features).
-pub const DOCUMENT: (&str, u32) = ("document", 1);
+/// Feature `frames`: the desktop's shared textures, frames, size, visibility and input. A desktop
+/// host requires it.
+pub const FRAMES: (&str, u32) = ("frames", 1);
 
-/// Feature `surfaces`, version 1: the guest offers parts of its interface it can draw on their own
-/// (`parts` in `Hello`), and the host places the ones it wants (`PartPlaced`, `PartRemoved`). Each
-/// placed part has its own textures, frames and pointer input, named by [`Surface::Part`].
+/// Feature `tool_sets`: the guest's tool sets (`tool_sets` in `session.hello`), the host's choice
+/// (`tool_sets.set`) and the user's from inside the guest (`tool_sets.changed`).
+pub const TOOL_SETS: (&str, u32) = ("tool_sets", 1);
+
+/// Feature `document`: the host's File › Save reaches the guest (`document.save`), and the guest
+/// says whether it has unsaved changes (`document.modified`).
+pub const DOCUMENT: (&str, u32) = ("document", 2);
+
+/// Feature `surfaces`: the guest offers parts of its interface it can draw on their own (`parts`
+/// in `session.hello`), and the host places the ones it wants (`part.placed`, `part.removed`).
+/// Each placed part has its own textures, frames and pointer input, named by [`Surface::Part`].
 pub const SURFACES: (&str, u32) = ("surfaces", 1);
 
-/// Feature `popups`, version 1: a placed part's menus and tooltips reach past the part. The host
-/// gives each part its `room` (`PartPlaced`), the guest lays the part's popups out inside it and
-/// draws them to [`Surface::Popups`], and says where (`PopupsShown`); the host shows them over
-/// everything else and sends the pointer over them to the part.
+/// Feature `popups`: a placed part's menus and tooltips reach past the part. The host gives each
+/// part its `room` (`part.placed`), the guest lays the part's popups out inside it and draws them
+/// to [`Surface::Popups`], and says where (`popups.shown`).
 pub const POPUPS: (&str, u32) = ("popups", 1);
+
+/// Feature `layer3d`: the host's camera (`layer3d.camera`) and the guest's scene drawn from it into
+/// the `Layer3d` part, which the host composites over its own view. No depth texture yet: the host
+/// lays the layer in front.
+pub const LAYER3D: (&str, u32) = ("layer3d", 1);
+
+/// Feature `commands`, version 1: the host runs one of the guest's own commands by name
+/// (`commands.run`). The catalogue (`commands.list`) is version 2.
+pub const COMMANDS: (&str, u32) = ("commands", 1);
+
+/// Feature `design`: the host names its open design's file as the guest's geometry (`design.open`,
+/// `design.change`, `design.close`). The file is named, never sent.
+pub const DESIGN: (&str, u32) = ("design", 2);
+
+/// Feature `view`: one view of the design in both apps (`view.set`, `view.changed`).
+pub const VIEW: (&str, u32) = ("view", 1);
+
+/// Feature `look`: the host's look as it resolved it, which the guest takes as its own (`look.set`).
+pub const LOOK: (&str, u32) = ("look", 1);
+
+/// Every feature this crate speaks, at the version it speaks: what a host lists.
+pub const ALL: &[(&str, u32)] = &[CORE, FRAMES, TOOL_SETS, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK];
 
 /// What a part of the guest's interface is, which says where a host puts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,29 +64,6 @@ pub enum Role {
     /// The guest's 3D scene only, from the host's camera, on a transparent background (feature
     /// `layer3d`). A host lays it over its own 3D view.
     Layer3d,
-}
-
-/// Feature `layer3d`, version 1: the host's camera (`Camera`) and the guest's scene drawn from it
-/// into the `Layer3d` part, which the host composites over its own view. This prototype's layer
-/// has no depth texture yet: the host lays it in front.
-pub const LAYER3D: (&str, u32) = ("layer3d", 1);
-
-/// The host's camera, for the `Layer3d` part: column-major 4 × 4 matrices. `view` maps the
-/// design's coordinates in millimetres to eye space, `projection` eye space to clip space as the
-/// host draws (wgpu's 0 to 1 depth); `reversed_z`: the near plane is at depth 1.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Camera {
-    /// One more than the last camera's: the layer frames drawn from it name it.
-    #[serde(default)]
-    pub serial: u32,
-    pub view: [[f32; 4]; 4],
-    pub projection: [[f32; 4]; 4],
-    pub reversed_z: bool,
-    /// The part of the layer the host's own controls leave uncovered, `[x, y, width, height]` in
-    /// the layer's points: where the guest puts what it draws besides its scene (a legend). The
-    /// whole layer when absent.
-    #[serde(default)]
-    pub clear: Option<[f32; 4]>,
 }
 
 /// A part the guest can draw on its own.
@@ -77,24 +85,32 @@ pub enum Surface {
     Popups(Role),
 }
 
-/// Feature `commands`, version 1: the host runs one of the guest's own commands (`Run`), the way
-/// the guest's control channel would, and gets its reply (`Ran`): one control layer for both apps.
-pub const COMMANDS: (&str, u32) = ("commands", 1);
+/// A size in physical pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+}
 
-/// Feature `design`, version 1: the host names its open design's file as the guest's geometry
-/// (`DesignOpened`, `DesignChanged`, `DesignClosed`), and the guest answers (`DesignTaken`,
-/// `DesignRefused`). The file is named, never sent.
-pub const DESIGN: (&str, u32) = ("design", 1);
-
-/// Feature `view`, version 1: one view of the design in both apps. The host sends its view
-/// (`View`) when the guest's viewport takes over and when the host changes it there; the guest sends
-/// the user's changes back (`ViewChanged`), so going back to the host's design keeps the view.
-pub const VIEW: (&str, u32) = ("view", 1);
-
-/// Feature `look`, version 1: the host's look as it resolved it (its theme, the user's accent and
-/// colour vision mode applied), which the guest takes as its own, so the two apps look one
-/// (`Look`, `LookTaken`).
-pub const LOOK: (&str, u32) = ("look", 1);
+/// The host's camera, for the `Layer3d` part: column-major 4 × 4 matrices. `view` maps the
+/// design's coordinates in millimetres to eye space, `projection` eye space to clip space as the
+/// host draws (wgpu's 0 to 1 depth); `reversed_z`: the near plane is at depth 1. On the wire each
+/// matrix is 16 numbers, column by column, and `clear` a `Rect`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Camera {
+    /// One more than the last camera's: the layer frames drawn from it name it.
+    pub serial: u32,
+    #[serde(with = "wire::matrix")]
+    pub view: [[f32; 4]; 4],
+    #[serde(with = "wire::matrix")]
+    pub projection: [[f32; 4]; 4],
+    pub reversed_z: bool,
+    /// The part of the layer the host's own controls leave uncovered, `[x, y, width, height]` in
+    /// the layer's points: where the guest puts what it draws besides its scene (a legend). The
+    /// whole layer when absent.
+    #[serde(default, with = "wire::rect", skip_serializing_if = "Option::is_none")]
+    pub clear: Option<[f32; 4]>,
+}
 
 /// The host's look: dark or light, and every colour of the shared kit's tokens by the name a theme
 /// file gives it (`solidcraft_ui_kit::theme_files::keys`), each as `#rrggbbaa` (a list for the
@@ -176,15 +192,13 @@ pub struct ViewState {
     pub unit: f64,
 }
 
-/// How the guest answered `Save`.
+/// How a save the host asked for ended, when it did not fail.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SaveOutcome {
     /// Its work is on disk, at `path`.
     Saved { path: String },
     /// Its work had no file yet and the user cancelled choosing one.
     Cancelled,
-    /// It could not save, for `reason`.
-    Failed { reason: String },
 }
 
 /// Identifies the GPU the host renders on. The guest must open the same one: a texture can only
@@ -214,253 +228,496 @@ pub struct ToolSet {
     pub description: String,
 }
 
+/// A shared texture's pixel format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Format {
+    /// Colour, alpha premultiplied ([`crate::surface::FORMAT`]).
+    Bgra8Unorm,
+}
+
 /// How one shared texture reaches the other process.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum SurfaceHandle {
-    /// Linux: Vulkan memory exported as an opaque file descriptor. The descriptor itself travels
-    /// beside the message (SCM_RIGHTS), in the same order as the handles.
-    VulkanOpaqueFd { allocation_size: u64, memory_type_index: u32 },
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextureHandle {
+    /// Linux: Vulkan memory exported as an opaque file descriptor, which travels beside the
+    /// message (SCM_RIGHTS).
+    VulkanMemory { allocation_size: u64, memory_type_index: u32 },
     /// Windows: a Direct3D 12 shared NT handle, as its value in the guest's handle table. The
     /// host duplicates it out of the guest process, which it started and so holds a handle to.
-    Dx12SharedHandle { handle: u64 },
+    Dx12Resource { handle: u64 },
     /// macOS: the id of a global IOSurface.
-    IoSurface { id: u32 },
+    IoSurfaceGlobal { id: u32 },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum GuestToHost {
-    /// First message. The guest says who it is and what it offers.
-    Hello {
-        protocol: u32,
-        app: String,
-        tool_sets: Vec<ToolSet>,
-        /// The features beyond the core messages the guest speaks, with their versions. Absent
-        /// from guests older than the field, which speak none.
-        #[serde(default)]
-        features: Vec<(String, u32)>,
-        /// The parts it can draw on their own (feature `surfaces`).
-        #[serde(default)]
-        parts: Vec<Part>,
-    },
-    /// The pool of shared textures the guest will draw into. Sent after `Welcome` and after every
-    /// `Resize`. `generation` goes up by one each time; frames name the generation they belong to.
-    SurfaceSet {
-        /// The surface the pool belongs to; the panel for guests older than the field.
-        #[serde(default)]
-        surface: Surface,
-        generation: u32,
-        width: u32,
-        height: u32,
-        textures: Vec<SurfaceHandle>,
-    },
-    /// Texture `index` of `generation` holds a finished frame in its top-left `width` × `height`
-    /// pixels (textures are made larger than the panel so a resize rarely needs new ones). The
-    /// guest has waited for its GPU work to end and will not touch that texture again until the
-    /// host releases it.
-    FrameReady {
-        #[serde(default)]
-        surface: Surface,
-        /// The serial of the camera a `Layer3d` frame was drawn from (feature `layer3d`); 0 for
-        /// every other surface.
-        #[serde(default)]
-        camera: u32,
-        generation: u32,
-        index: u32,
-        width: u32,
-        height: u32,
-    },
-    /// The user changed the tool sets from inside the guest.
-    ToolSetsChanged {
-        enabled: Vec<String>,
-    },
-    Goodbye,
-    /// The guest has something new to draw (an animation, input, a change) and asks for one
-    /// `DrawNext`. It draws on the host's frames, not on a timer of its own.
-    RequestFrame,
-    /// The answer to `Save { serial }` (feature `document`).
-    Saved {
-        serial: u32,
-        outcome: SaveOutcome,
-    },
-    /// The guest opened the design of `DesignOpened` or `DesignChanged` number `serial` (feature
-    /// `design`).
-    DesignTaken {
-        serial: u32,
-    },
-    /// The guest could not open that design, for `reason` (feature `design`).
-    DesignRefused {
-        serial: u32,
-        reason: String,
-    },
-    /// The answer to `Run { serial }` (feature `commands`): the command's reply, or its error.
-    Ran {
-        serial: u32,
-        result: Result<serde_json::Value, String>,
-    },
-    /// Part `role`'s open menus and tooltips cover `rect`, `[x, y, width, height]` in the part's
-    /// points inside its room, and are drawn to `Surface::Popups(role)` (feature `popups`); `None`:
-    /// none is open. Sent when it changes, before the frame that draws the popups there.
-    PopupsShown {
-        role: Role,
-        rect: Option<[f32; 4]>,
-    },
-    /// The guest took the host's `Look` number `serial` as its own, or could not, for `reason`
-    /// (feature `look`).
-    LookTaken {
-        serial: u32,
-        result: Result<(), String>,
-    },
-    /// The user changed the view in the guest's viewport (feature `view`). `serial` is the last
-    /// `View` the guest had taken: a host that has sent a newer one since drops it.
-    ViewChanged {
-        serial: u32,
-        view: ViewState,
-    },
+/// A pointer button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Button {
+    Primary,
+    Secondary,
+    Middle,
+    Back,
+    Forward,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum HostToGuest {
-    /// Reply to `Hello`: everything the guest needs before its first frame.
-    Welcome {
-        protocol: u32,
-        adapter: AdapterId,
-        width: u32,
-        height: u32,
-        pixels_per_point: f32,
-        dark_mode: bool,
-        /// Tool sets to show. Empty means "the guest's own docked default".
-        tool_sets: Vec<String>,
-    },
-    Resize {
-        width: u32,
-        height: u32,
-        pixels_per_point: f32,
-        /// The part of the panel the host's own controls leave uncovered, `[x, y, width, height]`
-        /// in the panel's points: the host lays its controls over the panel (a floating ribbon), so
-        /// the guest's view fills the whole panel, as the host's own view fills its area, and the
-        /// guest keeps what it draws over its view (cards, bars, a legend) inside this part. The
-        /// whole panel when absent. A host sends `Resize` again when only this changes.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        clear: Option<[f32; 4]>,
-    },
-    /// The host no longer shows this texture; the guest may draw into it again.
-    FrameRelease {
-        #[serde(default)]
-        surface: Surface,
-        generation: u32,
-        index: u32,
-    },
-    /// Input for one of the guest's surfaces, already in that surface's coordinates (points).
-    Input {
-        events: Vec<egui::Event>,
-        focused: bool,
-        #[serde(default)]
-        surface: Surface,
-    },
-    ToolSetsSet {
-        enabled: Vec<String>,
-    },
-    Close,
-    /// The answer to `RequestFrame`, sent at the start of a host frame that shows the guest, so
-    /// the guest draws once per host frame and in step with it. `time_ms` is the host's clock
-    /// since it started the guest, for animation.
-    DrawNext {
-        time_ms: u32,
-    },
-    /// The user saved in the host: the guest saves its own work too, and answers `Saved` with the
-    /// same `serial` (feature `document`). A guest with no file yet asks for one in its panel.
-    Save {
-        serial: u32,
-    },
-    /// The host shows part `role` on its own, at this size (physical pixels) and scale; sent again
-    /// when that changes (feature `surfaces`). The guest draws it into its own textures from its next
-    /// frame on, and no longer inside the panel.
-    PartPlaced {
-        role: Role,
-        width: u32,
-        height: u32,
-        pixels_per_point: f32,
-        /// Where the part's popups may go (feature `popups`): `[x, y, width, height]` in the part's
-        /// points, from its top-left corner, around the part (the host's window). The part alone
-        /// when absent.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        room: Option<[f32; 4]>,
-    },
-    /// The host no longer shows part `role` on its own: the guest draws it inside the panel again.
-    PartRemoved {
-        role: Role,
-    },
-    /// The host's design file is the guest's geometry from now on (feature `design`): the saved
-    /// file, or a copy the host wrote. `bodies`: the bodies the user works on (empty: all).
-    DesignOpened {
-        serial: u32,
-        path: String,
-        name: String,
-        bodies: Vec<String>,
-    },
-    /// The design changed: take it again from `path` (feature `design`).
-    DesignChanged {
-        serial: u32,
-        path: String,
-        bodies: Vec<String>,
-    },
-    /// The host's design is gone; the guest keeps its model (feature `design`).
-    DesignClosed,
-    /// The host's camera for the `Layer3d` part, sent when it moves (feature `layer3d`). It also
-    /// grants a frame, as `DrawNext` does: the guest draws from it at once.
-    Camera(Camera),
-    /// Whether the host shows the panel. A guest whose panel is hidden draws only its placed
-    /// parts (a `Layer3d` over the host's view), and nothing into the panel.
-    Shown {
-        shown: bool,
-    },
-    /// Run the guest's command `command` (a method of its control channel, such as FieldCraft's
-    /// `engine.execute`) with `params`, and answer `Ran` with the same serial (feature `commands`).
-    Run {
-        serial: u32,
-        command: String,
-        params: serde_json::Value,
-    },
-    /// The host's view, for the guest's viewport and the style of its layer (feature `view`).
-    View {
-        serial: u32,
-        view: ViewState,
-    },
-    /// The host's look, which the guest takes as its own and answers with `LookTaken` (feature
-    /// `look`). Sent when it changes: a theme, an accent or a colour vision mode chosen.
-    Look {
-        serial: u32,
-        look: Look,
-    },
+/// What a scroll's `delta` counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScrollUnit {
+    Points,
+    Lines,
+    Pages,
+}
+
+/// What the pointer did, at positions in points of the surface.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PointerEvent {
+    Enter { pos: [f32; 2] },
+    Leave,
+    Move { pos: [f32; 2] },
+    Button { pos: [f32; 2], button: Button, pressed: bool },
+    Scroll { delta: [f32; 2], unit: ScrollUnit },
+    Pinch { factor: f32 },
+}
+
+/// The modifier keys held. The guest maps them to its own command key (meta on macOS, ctrl
+/// elsewhere).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Params
+// ---------------------------------------------------------------------------------------------
+
+/// `surface.resize`: the panel's new size, numbered so the frame drawn for it can name it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Resize {
+    pub serial: u32,
+    pub size: Size,
+    pub scale: f32,
+    /// The part of the panel the host's own controls leave uncovered, `[x, y, width, height]` in
+    /// the panel's points; the whole panel when absent.
+    #[serde(default, with = "wire::rect", skip_serializing_if = "Option::is_none")]
+    pub clear: Option<[f32; 4]>,
+}
+
+/// `surface.shown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    pub shown: bool,
+}
+
+/// `texture.added`: a texture the guest made, by an id of its choosing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextureAdded {
+    pub id: u32,
+    pub size: Size,
+    pub format: Format,
+    pub handle: TextureHandle,
+}
+
+/// `texture.removed` and `texture.released`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextureId {
+    pub id: u32,
+}
+
+/// `frame.ready`: from the host's next frame on, `surface` shows texture `texture`, whose top-left
+/// `size` the frame fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameReady {
+    pub surface: Surface,
+    pub texture: u32,
+    pub size: Size,
+    /// The serial of the last `surface.resize` (or `part.placed`) the guest drew for, 0 before any.
+    pub size_for: u32,
+    /// The camera a `Layer3d` frame was drawn from; 0 on every other surface.
+    #[serde(default)]
+    pub camera: u32,
+}
+
+/// `frame.next`: the host's frame time, in milliseconds of an arbitrary start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameNext {
+    pub time_ms: u32,
+}
+
+/// `part.placed`: the host shows part `role` on its own, at `size` and `scale`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PartPlaced {
+    pub role: Role,
+    pub serial: u32,
+    pub size: Size,
+    pub scale: f32,
+    /// Where the part's popups may go (feature `popups`): `[x, y, width, height]` in the part's
+    /// points, from its top-left corner, around the part. The part alone when absent.
+    #[serde(default, with = "wire::rect", skip_serializing_if = "Option::is_none")]
+    pub room: Option<[f32; 4]>,
+}
+
+/// `part.removed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartRemoved {
+    pub role: Role,
+}
+
+/// `popups.shown`: part `role`'s open menus and tooltips cover `rect`, in the part's points; none
+/// is open when absent.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PopupsShown {
+    pub role: Role,
+    #[serde(default, with = "wire::rect", skip_serializing_if = "Option::is_none")]
+    pub rect: Option<[f32; 4]>,
+}
+
+/// `view.set` and `view.changed`. In `view.changed`, `serial` is the last `view.set` the guest took.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewSet {
+    pub serial: u32,
+    pub view: ViewState,
+}
+
+/// `tool_sets.set` and `tool_sets.changed`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSets {
+    pub enabled: Vec<String>,
+}
+
+/// `document.modified`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Modified {
+    pub modified: bool,
+}
+
+/// `design.open`: the design file the guest's geometry comes from now, its name, and the bodies
+/// the user works on (empty: all).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignOpen {
+    pub path: String,
+    pub name: String,
+    pub bodies: Vec<String>,
+}
+
+/// `design.change`: the same design changed; take it again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignChange {
+    pub path: String,
+    pub bodies: Vec<String>,
+}
+
+/// `commands.run`: run the side's command `name` with `params`, as its own control channel would.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    pub name: String,
+    pub params: Value,
+}
+
+/// `look.set`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookSet {
+    pub look: Look,
+}
+
+/// `input.pointer`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PointerInput {
+    pub surface: Surface,
+    pub event: PointerEvent,
+    pub modifiers: Modifiers,
+}
+
+/// `input.key`: `code` the physical key and `key` the logical key, as the W3C UI Events
+/// `KeyboardEvent.code` and `KeyboardEvent.key` values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyInput {
+    pub code: String,
+    pub key: String,
+    pub pressed: bool,
+    pub repeat: bool,
+    pub modifiers: Modifiers,
+}
+
+/// `input.text`: typed text outside an input method's composition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextInput {
+    pub text: String,
+}
+
+/// `input.focus`: whether the guest has the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Focus {
+    pub focused: bool,
+}
+
+// ---------------------------------------------------------------------------------------------
+// The messages each side sends
+// ---------------------------------------------------------------------------------------------
+
+/// Why a received method or note could not be read.
+#[derive(Debug, PartialEq)]
+pub enum Decode {
+    /// No method or note of that name.
+    Unknown,
+    /// Its params are not what the method or note takes.
+    BadParams(String),
+}
+
+fn params_of<T: Serialize>(params: &T) -> crate::Result<Value> {
+    serde_json::to_value(params).map_err(|e| crate::Error(format!("a message did not write: {e}")))
+}
+
+/// The notes one side sends: each variant's name, its feature, and its params.
+macro_rules! notes {
+    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$vmeta:meta])* $wire:literal ($feature:expr) => $variant:ident($params:ty),)* }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum $name {
+            $($(#[$vmeta])* $variant($params),)*
+        }
+
+        impl $name {
+            /// The note's name on the wire.
+            pub fn name(&self) -> &'static str {
+                match self { $(Self::$variant(_) => $wire,)* }
+            }
+
+            /// The feature the note belongs to.
+            pub fn feature(&self) -> &'static str {
+                match self { $(Self::$variant(_) => $feature.0,)* }
+            }
+
+            /// Read note `name` with its params.
+            pub fn decode(name: &str, params: Value) -> Result<Self, Decode> {
+                match name {
+                    $($wire => serde_json::from_value(params).map(Self::$variant).map_err(|e| Decode::BadParams(e.to_string())),)*
+                    _ => Err(Decode::Unknown),
+                }
+            }
+
+            /// The note as it travels.
+            pub fn envelope(&self) -> crate::Result<Envelope> {
+                let params = match self { $(Self::$variant(params) => params_of(params)?,)* };
+                Ok(Envelope::Note(Note { note: self.name().to_owned(), params }))
+            }
+        }
+    };
+}
+
+/// The requests one side sends: each variant's name, its feature, its params and its result.
+macro_rules! requests {
+    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$vmeta:meta])* $wire:literal ($feature:expr) => $variant:ident($params:ty) -> $result:ty,)* }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum $name {
+            $($(#[$vmeta])* $variant($params),)*
+        }
+
+        impl $name {
+            /// The method's name on the wire.
+            pub fn method(&self) -> &'static str {
+                match self { $(Self::$variant(_) => $wire,)* }
+            }
+
+            /// The feature the method belongs to.
+            pub fn feature(&self) -> &'static str {
+                match self { $(Self::$variant(_) => $feature.0,)* }
+            }
+
+            /// Read request `method` with its params.
+            pub fn decode(method: &str, params: Value) -> Result<Self, Decode> {
+                match method {
+                    $($wire => serde_json::from_value(params).map(Self::$variant).map_err(|e| Decode::BadParams(e.to_string())),)*
+                    _ => Err(Decode::Unknown),
+                }
+            }
+
+            /// The params as they travel.
+            pub fn params(&self) -> crate::Result<Value> {
+                match self { $(Self::$variant(params) => params_of(params),)* }
+            }
+
+            /// The request as it travels, numbered `req`.
+            pub fn envelope(&self, req: u64, timeout_ms: Option<u32>) -> crate::Result<Envelope> {
+                Ok(Envelope::Request(Request { req, method: self.method().to_owned(), params: self.params()?, timeout_ms }))
+            }
+
+            /// The result of `method` read as its type and written again: what a side that answers
+            /// it sends. `None` for no such method.
+            pub fn result_again(method: &str, result: Value) -> Option<Result<Value, String>> {
+                match method {
+                    $($wire => Some(
+                        serde_json::from_value::<$result>(result)
+                            .map_err(|e| e.to_string())
+                            .and_then(|typed| serde_json::to_value(typed).map_err(|e| e.to_string())),
+                    ),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+notes! {
+    /// The notes a host sends.
+    pub enum HostNote {
+        "tool_sets.set" (TOOL_SETS) => ToolSetsSet(ToolSets),
+        "surface.resize" (FRAMES) => Resize(Resize),
+        "surface.shown" (FRAMES) => Shown(Shown),
+        "texture.released" (FRAMES) => TextureReleased(TextureId),
+        "frame.next" (FRAMES) => FrameNext(FrameNext),
+        "input.pointer" (FRAMES) => Pointer(PointerInput),
+        "input.key" (FRAMES) => Key(KeyInput),
+        "input.text" (FRAMES) => Text(TextInput),
+        "input.focus" (FRAMES) => Focus(Focus),
+        "part.placed" (SURFACES) => PartPlaced(PartPlaced),
+        "part.removed" (SURFACES) => PartRemoved(PartRemoved),
+        "layer3d.camera" (LAYER3D) => Camera(Camera),
+        "view.set" (VIEW) => ViewSet(ViewSet),
+        "design.close" (DESIGN) => DesignClose(Empty),
+        "core.cancel" (CORE) => Cancel(Cancel),
+        "core.progress" (CORE) => Progress(Progress),
+        "session.error" (CORE) => Error(SessionError),
+    }
+}
+
+notes! {
+    /// The notes a guest sends.
+    pub enum GuestNote {
+        "tool_sets.changed" (TOOL_SETS) => ToolSetsChanged(ToolSets),
+        "texture.added" (FRAMES) => TextureAdded(TextureAdded),
+        "texture.removed" (FRAMES) => TextureRemoved(TextureId),
+        "frame.ready" (FRAMES) => FrameReady(FrameReady),
+        "frame.request" (FRAMES) => FrameRequest(Empty),
+        "popups.shown" (POPUPS) => PopupsShown(PopupsShown),
+        "view.changed" (VIEW) => ViewChanged(ViewSet),
+        "document.modified" (DOCUMENT) => Modified(Modified),
+        "core.cancel" (CORE) => Cancel(Cancel),
+        "core.progress" (CORE) => Progress(Progress),
+        "session.goodbye" (CORE) => Goodbye(Goodbye),
+        "session.error" (CORE) => Error(SessionError),
+    }
+}
+
+requests! {
+    /// The requests a host sends.
+    pub enum HostRequest {
+        "session.close" (CORE) => Close(Empty) -> Empty,
+        "session.ping" (CORE) => Ping(Empty) -> Empty,
+        "document.save" (DOCUMENT) => Save(Empty) -> SaveOutcome,
+        "design.open" (DESIGN) => DesignOpen(DesignOpen) -> Empty,
+        "design.change" (DESIGN) => DesignChange(DesignChange) -> Empty,
+        "commands.run" (COMMANDS) => Run(Run) -> Value,
+        "look.set" (LOOK) => LookSet(LookSet) -> Empty,
+    }
+}
+
+requests! {
+    /// The requests a guest sends.
+    pub enum GuestRequest {
+        "session.hello" (CORE) => Hello(Hello) -> Welcome,
+        "session.ping" (CORE) => Ping(Empty) -> Empty,
+    }
+}
+
+/// How the wire writes what the crate keeps in plain arrays.
+mod wire {
+    /// A column-major 4 × 4 matrix as its 16 numbers, column by column.
+    pub mod matrix {
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        pub fn serialize<S: Serializer>(matrix: &[[f32; 4]; 4], serializer: S) -> Result<S::Ok, S::Error> {
+            matrix.as_flattened().serialize(serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[[f32; 4]; 4], D::Error> {
+            let flat = <[f32; 16]>::deserialize(deserializer)?;
+            Ok(std::array::from_fn(|column| std::array::from_fn(|row| flat[column * 4 + row])))
+        }
+    }
+
+    /// `[x, y, width, height]` as a `Rect`, `{ x, y, width, height }`.
+    pub mod rect {
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        #[derive(Serialize, Deserialize)]
+        struct Rect {
+            x: f32,
+            y: f32,
+            width: f32,
+            height: f32,
+        }
+
+        pub fn serialize<S: Serializer>(rect: &Option<[f32; 4]>, serializer: S) -> Result<S::Ok, S::Error> {
+            rect.map(|[x, y, width, height]| Rect { x, y, width, height }).serialize(serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<[f32; 4]>, D::Error> {
+            Ok(Option::<Rect>::deserialize(deserializer)?.map(|Rect { x, y, width, height }| [x, y, width, height]))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{GuestToHost, HostToGuest};
+    use std::collections::HashMap;
+
+    use super::{GuestNote, GuestRequest, HostNote, HostRequest};
+    use crate::envelope::{Envelope, Response};
 
     /// The protocol's document, whose wire examples follow the `wire-examples` marker.
     const DOCUMENT: &str = include_str!("../../../docs/docking-protocol.md");
 
-    /// Every line of the document's session on the wire is a message its sender sends, exactly as
-    /// it sends it: read and written again, it comes out the same.
+    /// Every line of the document's version 2 session is a message its sender sends, exactly as it
+    /// sends it: read as the method or note it names (a response as the result of the request it
+    /// answers) and written again, it comes out the same.
     #[test]
     fn the_examples_in_the_document_are_messages() {
         let after = DOCUMENT.split_once("<!-- wire-examples -->").expect("the document's wire examples").1;
         let block = after.split_once("```\n").and_then(|(_, rest)| rest.split_once("```")).expect("the block after the marker").0;
+        // The open requests of each side, by id: a response is read as its method's result.
+        let mut open: HashMap<(&str, u64), String> = HashMap::new();
         let mut count = 0;
         for line in block.lines() {
             let (sender, json) = line.split_once(' ').expect("a sender and a message");
             let json = json.trim_start();
             let written: serde_json::Value = serde_json::from_str(json).unwrap_or_else(|e| panic!("{line}: {e}"));
-            let again = match sender {
-                "guest" => serde_json::to_value(serde_json::from_str::<GuestToHost>(json).unwrap_or_else(|e| panic!("{line}: {e}"))),
-                "host" => serde_json::to_value(serde_json::from_str::<HostToGuest>(json).unwrap_or_else(|e| panic!("{line}: {e}"))),
-                other => panic!("{line}: `{other}` sends nothing"),
+            let envelope: Envelope = serde_json::from_str(json).unwrap_or_else(|e| panic!("{line}: {e}"));
+            let again = match (sender, envelope) {
+                ("guest", Envelope::Request(request)) => {
+                    let typed = GuestRequest::decode(&request.method, request.params).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+                    open.insert(("guest", request.req), request.method);
+                    typed.envelope(request.req, request.timeout_ms)
+                }
+                ("host", Envelope::Request(request)) => {
+                    let typed = HostRequest::decode(&request.method, request.params).unwrap_or_else(|e| panic!("{line}: {e:?}"));
+                    open.insert(("host", request.req), request.method);
+                    typed.envelope(request.req, request.timeout_ms)
+                }
+                ("guest", Envelope::Note(note)) => GuestNote::decode(&note.note, note.params).unwrap_or_else(|e| panic!("{line}: {e:?}")).envelope(),
+                ("host", Envelope::Note(note)) => HostNote::decode(&note.note, note.params).unwrap_or_else(|e| panic!("{line}: {e:?}")).envelope(),
+                (answering, Envelope::Response(Response { res, outcome })) => {
+                    let asker = if answering == "guest" { "host" } else { "guest" };
+                    let method = open.remove(&(asker, res)).unwrap_or_else(|| panic!("{line}: answers no open request"));
+                    let outcome = match outcome {
+                        Ok(result) => Ok(match asker {
+                            "host" => HostRequest::result_again(&method, result),
+                            _ => GuestRequest::result_again(&method, result),
+                        }
+                        .expect("a known method")
+                        .unwrap_or_else(|e| panic!("{line}: {e}"))),
+                        Err(failure) => Err(failure),
+                    };
+                    Ok(Envelope::response(res, outcome))
+                }
+                (other, _) => panic!("{line}: `{other}` sends nothing"),
             }
             .expect("a message writes");
-            assert_eq!(again, written, "{line}");
+            assert_eq!(serde_json::to_value(again).expect("an envelope writes"), written, "{line}");
             count += 1;
         }
+        assert!(open.is_empty(), "requests left unanswered: {open:?}");
         assert!(count > 10, "the session has {count} messages");
     }
 }

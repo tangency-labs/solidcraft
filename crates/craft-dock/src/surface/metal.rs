@@ -27,8 +27,8 @@ use wgpu::hal;
 use wgpu::hal::api::Metal;
 
 use super::{ExportedPool, FORMAT, ImportSource, SharedTexture, SurfaceError, descriptor, err};
-use crate::channel::Fd;
-use crate::protocol::SurfaceHandle;
+use crate::protocol::TextureHandle;
+use crate::transport::desktop::Fd;
 
 /// Nothing extra to keep alive: each Metal texture retains its IOSurface.
 pub struct Keep;
@@ -163,7 +163,7 @@ pub fn export_pool(device: &wgpu::Device, width: u32, height: u32, count: usize)
         // SAFETY: `surface.0` is a live IOSurface.
         let id = unsafe { IOSurfaceGetID(surface.0) };
         textures.push(wrap(device, &surface, width, height)?);
-        handles.push(SurfaceHandle::IoSurface { id });
+        handles.push(TextureHandle::IoSurfaceGlobal { id });
     }
     Ok(ExportedPool { textures, handles, fds: Vec::new(), _keep: Keep })
 }
@@ -172,13 +172,13 @@ pub fn import_pool(
     device: &wgpu::Device,
     width: u32,
     height: u32,
-    handles: &[SurfaceHandle],
+    handles: &[TextureHandle],
     _fds: Vec<Fd>,
     _source: &ImportSource<'_>,
 ) -> Result<Vec<SharedTexture>, SurfaceError> {
     let mut textures = Vec::with_capacity(handles.len());
     for handle in handles {
-        let SurfaceHandle::IoSurface { id } = *handle else {
+        let TextureHandle::IoSurfaceGlobal { id } = *handle else {
             return err("the guest sent a texture handle of another platform");
         };
         // SAFETY: IOSurfaceLookup returns a new reference, or null when no such surface exists.

@@ -9,7 +9,8 @@
 /// One command the host asked the app to run. Answer it with [`answer`] and its `serial`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunRequest {
-    pub serial: u32,
+    /// The host's request, which the answer names.
+    pub serial: u64,
     /// A method of the app's control channel (FieldCraft: `engine.execute`, `job.wait`).
     pub command: String,
     pub params: serde_json::Value,
@@ -19,7 +20,7 @@ pub struct RunRequest {
 struct Requests(Vec<RunRequest>);
 
 #[derive(Clone, Default)]
-struct Answers(Vec<(u32, Result<serde_json::Value, String>)>);
+struct Answers(Vec<(u64, Result<serde_json::Value, String>)>);
 
 fn requests_id() -> egui::Id {
     egui::Id::unique("craft_dock::commands::requests")
@@ -35,7 +36,7 @@ pub fn take_runs(ctx: &egui::Context) -> Vec<RunRequest> {
 }
 
 /// The reply of command `serial`, or its error.
-pub fn answer(ctx: &egui::Context, serial: u32, result: Result<serde_json::Value, String>) {
+pub fn answer(ctx: &egui::Context, serial: u64, result: Result<serde_json::Value, String>) {
     ctx.data_mut(|data| data.get_temp_mut_or_default::<Answers>(answers_id()).0.push((serial, result)));
 }
 
@@ -48,7 +49,7 @@ pub(crate) fn give(ctx: &egui::Context, runs: Vec<RunRequest>) {
 }
 
 /// The runner: the app's answers given since the last call.
-pub(crate) fn answers(ctx: &egui::Context) -> Vec<(u32, Result<serde_json::Value, String>)> {
+pub(crate) fn answers(ctx: &egui::Context) -> Vec<(u64, Result<serde_json::Value, String>)> {
     ctx.data_mut(|data| std::mem::take(&mut data.get_temp_mut_or_default::<Answers>(answers_id()).0))
 }
 

@@ -1,7 +1,7 @@
 //! Tool sets for an app run by [`crate::eframe_guest::run`]: the host's choice of which of the app's
-//! tool sets to show (its `Welcome`, then each `ToolSetsSet`), handed to the app through its egui
-//! context. The app takes it with [`take_requested`] and shows those tools; an empty choice means
-//! the app's own default for running inside another app.
+//! tool sets to show (each `tool_sets.set`, the first right after the handshake), handed to the app
+//! through its egui context. The app takes it with [`take_requested`] and shows those tools; an
+//! empty choice means the app's own default for running inside another app.
 
 #[derive(Clone, Default)]
 struct Requested(Option<Vec<String>>);

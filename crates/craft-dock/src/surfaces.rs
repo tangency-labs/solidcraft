@@ -45,9 +45,9 @@ fn clear_id() -> egui::Id {
     egui::Id::unique("craft_dock::surfaces::clear")
 }
 
-/// The part of the panel the host's own controls leave uncovered, in the panel's points (`Resize`'s
-/// `clear`): the app's view fills the whole panel and what it draws over the view keeps inside
-/// this. `None` while the host covers none of it.
+/// The part of the panel the host's own controls leave uncovered, in the panel's points
+/// (`surface.resize`'s `clear`): the app's view fills the whole panel and what it draws over the
+/// view keeps inside this. `None` while the host covers none of it.
 pub fn clear(ctx: &egui::Context) -> Option<egui::Rect> {
     ctx.data(|data| data.get_temp::<PanelClear>(clear_id())).and_then(|clear| clear.0)
 }

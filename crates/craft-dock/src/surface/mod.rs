@@ -10,12 +10,13 @@
 //! | Windows | Direct3D 12 committed resource on a shared heap | an NT handle value |
 //! | macOS | Metal texture backed by an IOSurface | the IOSurface id |
 //!
-//! Both sides must be on the same GPU, with the same backend. `Welcome` tells the guest which.
+//! Both sides must be on the same GPU, with the same backend. The answer to `session.hello` tells
+//! the guest which.
 
 use std::fmt;
 
-use crate::channel::Fd;
-use crate::protocol::SurfaceHandle;
+use crate::protocol::TextureHandle;
+use crate::transport::desktop::Fd;
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
 mod vulkan;
@@ -101,8 +102,8 @@ impl SharedTexture {
 /// What the guest gets from [`export_pool`]: its textures, and what to send the host.
 pub struct ExportedPool {
     pub textures: Vec<SharedTexture>,
-    pub handles: Vec<SurfaceHandle>,
-    /// Descriptors to attach to the `SurfaceSet` message (Linux only; empty elsewhere). They are
+    pub handles: Vec<TextureHandle>,
+    /// Descriptors to attach to the `texture.added` notes, one each (Linux only; empty elsewhere). They are
     /// closed here once sent: the host's copies keep the memory alive on its side.
     pub fds: Vec<Fd>,
     /// Keeps platform resources that must outlive the textures (Windows share handles).
@@ -122,12 +123,12 @@ pub struct ImportSource<'a> {
     pub guest: &'a std::process::Child,
 }
 
-/// Host side: open the textures a guest announced in `SurfaceSet`.
+/// Host side: open the textures a guest announced in `texture.added`.
 pub fn import_pool(
     device: &wgpu::Device,
     width: u32,
     height: u32,
-    handles: &[SurfaceHandle],
+    handles: &[TextureHandle],
     fds: Vec<Fd>,
     source: &ImportSource<'_>,
 ) -> Result<Vec<SharedTexture>, SurfaceError> {

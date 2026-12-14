@@ -1,8 +1,8 @@
-//! The private channel between a host and the guest it started.
+//! The desktop transport: the private channel between a host and the guest it started.
 //!
 //! The host creates the channel and the child inherits its end at launch, so there is no port,
 //! no name to discover and no token: only that child holds the other end. Either side closing
-//! (including by crashing) shows up on the other as end-of-stream, which is the death signal.
+//! (including by crashing) shows up on the other as end of stream, which is the death signal.
 //!
 //! - Unix: a socket pair. The child's end is inherited as a file descriptor whose number is in
 //!   [`ENV_CHANNEL`]. A socket (rather than a pipe) because Linux passes texture file descriptors
@@ -10,17 +10,19 @@
 //! - Windows: the child's stdin and stdout. A docked guest must therefore never print to
 //!   stdout; logs go to stderr.
 //!
-//! Framing is a 4-byte little-endian length followed by that many bytes of JSON.
+//! Framing is a 4-byte little-endian length followed by that many bytes of UTF-8 JSON.
 
 use std::io::{self, Read, Write};
 use std::process::{Child, Command};
 
 use serde::{Serialize, de::DeserializeOwned};
 
+use super::{MessageReceiver, MessageSender, Received};
+
 /// Set in a guest's environment. Its presence is what makes an app run docked.
 pub const ENV_CHANNEL: &str = "CRAFT_DOCK_CHANNEL";
 
-/// Messages larger than this are refused: the channel never carries bulk data.
+/// Messages larger than this are a protocol error: the channel never carries bulk data.
 const MAX_MESSAGE_BYTES: usize = 4 << 20;
 
 /// A file descriptor travelling beside a message. Only Unix has them.
@@ -38,7 +40,7 @@ pub struct Sender {
     stream: Box<dyn Write + Send>,
 }
 
-/// The receiving half. Blocks in [`Receiver::recv`]; give it its own thread.
+/// The receiving half; [`MessageReceiver::listen`] gives it a thread of its own.
 pub struct Receiver {
     #[cfg(unix)]
     stream: std::os::unix::net::UnixStream,
@@ -52,7 +54,7 @@ pub fn is_docked() -> bool {
 }
 
 fn too_large(len: usize) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("message of {len} bytes exceeds the channel limit"))
+    io::Error::new(io::ErrorKind::InvalidData, format!("a message of {len} bytes exceeds the channel's {MAX_MESSAGE_BYTES}"))
 }
 
 fn encode<T: Serialize>(message: &T) -> io::Result<Vec<u8>> {
@@ -63,8 +65,46 @@ fn encode<T: Serialize>(message: &T) -> io::Result<Vec<u8>> {
     Ok(body)
 }
 
-fn decode<T: DeserializeOwned>(body: &[u8]) -> io::Result<T> {
-    serde_json::from_slice(body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+/// One frame read whole: its body and the descriptors that came with it. `InvalidData` is a frame
+/// that breaks the framing rules; any other error is the channel failing.
+type Frame = (Vec<u8>, Vec<Fd>);
+
+impl MessageSender for Sender {
+    type Handle = Fd;
+
+    fn send<M: Serialize>(&mut self, message: &M, handles: Vec<Fd>) -> io::Result<()> {
+        self.send_frame(&encode(message)?, &handles)
+    }
+}
+
+impl MessageReceiver for Receiver {
+    type Handle = Fd;
+
+    fn listen<M, F>(mut self, mut deliver: F) -> io::Result<()>
+    where
+        M: DeserializeOwned,
+        F: FnMut(Received<M, Fd>) + Send + 'static,
+    {
+        std::thread::Builder::new().name("craft-dock reader".into()).spawn(move || {
+            loop {
+                let received = match self.recv_frame() {
+                    Ok((body, fds)) => match serde_json::from_slice(&body) {
+                        Ok(message) => Received::Message(message, fds),
+                        Err(e) => Received::Malformed(format!("a message that is not an envelope: {e}")),
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => Received::Malformed(e.to_string()),
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Received::Closed("end of stream".into()),
+                    Err(e) => Received::Closed(e.to_string()),
+                };
+                let last = !matches!(received, Received::Message(..));
+                deliver(received);
+                if last {
+                    break;
+                }
+            }
+        })?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -127,23 +167,22 @@ mod imp {
     }
 
     impl Sender {
-        /// Send one message, with `fds` attached to it (Linux texture handles).
-        pub fn send_with_fds<T: Serialize>(&mut self, message: &T, fds: &[OwnedFd]) -> io::Result<()> {
+        /// Send one framed body, with `fds` attached to it (Linux texture handles).
+        pub(super) fn send_frame(&mut self, body: &[u8], fds: &[OwnedFd]) -> io::Result<()> {
             if fds.len() > MAX_FDS {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many descriptors for one message"));
             }
-            let body = encode(message)?;
             let header = (body.len() as u32).to_le_bytes();
             // The descriptors ride on the first byte of the header; the rest is an ordinary write.
             let sent = send_header(self.stream.as_raw_fd(), &header, fds)?;
             self.stream.write_all(&header[sent..])?;
-            self.stream.write_all(&body)
+            self.stream.write_all(body)
         }
     }
 
     impl Receiver {
-        /// Block for the next message and the descriptors that came with it.
-        pub fn recv_with_fds<T: DeserializeOwned>(&mut self) -> io::Result<(T, Vec<OwnedFd>)> {
+        /// Block for the next frame and the descriptors that came with it.
+        pub(super) fn recv_frame(&mut self) -> io::Result<Frame> {
             let mut header = [0u8; 4];
             let mut fds = Vec::new();
             let mut got = 0;
@@ -160,7 +199,7 @@ mod imp {
             }
             let mut body = vec![0u8; len];
             self.stream.read_exact(&mut body)?;
-            Ok((decode(&body)?, fds))
+            Ok((body, fds))
         }
     }
 
@@ -308,18 +347,17 @@ mod imp {
     }
 
     impl Sender {
-        /// Send one message. No descriptors exist on this platform, so `fds` is always empty.
-        pub fn send_with_fds<T: Serialize>(&mut self, message: &T, _fds: &[Fd]) -> io::Result<()> {
-            let body = encode(message)?;
+        /// Send one framed body. No descriptors exist on this platform, so `fds` is always empty.
+        pub(super) fn send_frame(&mut self, body: &[u8], _fds: &[Fd]) -> io::Result<()> {
             self.stream.write_all(&(body.len() as u32).to_le_bytes())?;
-            self.stream.write_all(&body)?;
+            self.stream.write_all(body)?;
             self.stream.flush()
         }
     }
 
     impl Receiver {
-        /// Block for the next message. The descriptor list is always empty on this platform.
-        pub fn recv_with_fds<T: DeserializeOwned>(&mut self) -> io::Result<(T, Vec<Fd>)> {
+        /// Block for the next frame. The descriptor list is always empty on this platform.
+        pub(super) fn recv_frame(&mut self) -> io::Result<Frame> {
             let mut header = [0u8; 4];
             self.stream.read_exact(&mut header)?;
             let len = u32::from_le_bytes(header) as usize;
@@ -328,16 +366,9 @@ mod imp {
             }
             let mut body = vec![0u8; len];
             self.stream.read_exact(&mut body)?;
-            Ok((decode(&body)?, Vec::new()))
+            Ok((body, Vec::new()))
         }
     }
 }
 
 pub use imp::{connect_to_host, spawn};
-
-impl Sender {
-    /// Send one message with nothing attached.
-    pub fn send<T: Serialize>(&mut self, message: &T) -> io::Result<()> {
-        self.send_with_fds(message, &[])
-    }
-}

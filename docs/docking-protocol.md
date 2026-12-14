@@ -1,9 +1,10 @@
 # Docking protocol
 
 **Status:** draft, open for review. This document is version 2 of the protocol of `craft-dock`,
-the crate that docks one Craft app inside another app's window: the design. The code speaks
-version 1, the prototype ([Version 1](#version-1-the-prototype) says which parts of version 2 it
-already has). Version 2 replaces version 1 once it is built.
+the crate that docks one Craft app inside another app's window: the design. The code speaks version
+2's transport, envelope and session on the desktop, with what version 1, the prototype, did moved
+onto them ([Version 1](#version-1-the-prototype) says what that was); the rest of version 2 is not
+built yet.
 
 ## Revisions
 
@@ -11,6 +12,7 @@ The document's own changes, newest first; each commit is on SolidCraft's `dock` 
 
 | Date | Commit | Change |
 |---|---|---|
+| 2026-12-14 | | Version 2's transport, envelope and session built on the desktop; version 1's messages moved onto their version 2 methods and notes (`commands` at version 1: `commands.run` without the catalogue); the version 2 session is the one the test reads |
 | 2026-12-14 | | Version 2 in layers: transport (desktop IPC, web iframe), envelope (requests, notes, cancel, progress, failures), session (handshake, web token, liveness, undocking), presentation (desktop textures, web iframe), features; command catalogue, long commands, commands both ways, agents (`mcp`, tools `fieldcraft_*`) |
 | 2026-12-14 | `7ca9c9a13f` | Embedding is called docking: `craft-dock`, `CRAFT_DOCK_CHANNEL`, `app.dock.*` |
 | 2026-12-13 | `4eae65ceff` | Look: the host's colours by name and `LookTaken`, as built |
@@ -1125,7 +1127,7 @@ one leaves out on purpose:
 
 ## Examples
 
-Version 1's code as SolidCraft and FieldCraft use it, shortened to the calls the protocol needs.
+The code as SolidCraft and FieldCraft use it, shortened to the calls the protocol needs.
 
 ### The host: SolidCraft
 
@@ -1134,6 +1136,7 @@ panel's size; the panel tells it the real size on the first frame it shows.
 
 ```rust
 let config = HostConfig {
+    app: AppInfo::new("SolidCraft", env!("CARGO_PKG_VERSION")),
     width: 800,
     height: 600,
     pixels_per_point: ctx.pixels_per_point(),
@@ -1185,7 +1188,8 @@ let options = craft_dock::eframe_guest::Options {
     view: true,                                  // one view of the design
     ..
 };
-craft_dock::eframe_guest::run("FieldCraft", fieldcraft_ui_egui::docked::tool_sets(), options, app)
+let me = craft_dock::AppInfo::new("FieldCraft", env!("CARGO_PKG_VERSION"));
+craft_dock::eframe_guest::run(&me, fieldcraft_ui_egui::docked::tool_sets(), options, app)
 ```
 
 The app draws each part where it would draw it in its window; while the host shows the part on its
@@ -1202,26 +1206,41 @@ if shown {
 
 ### A version 2 session
 
-The same session in version 2's envelope, abridged (`guest` and `host` say who sends it):
+A session as the code speaks it (`guest` and `host` say who sends it). A test reads every line as
+the method or note it names, a response as the result of the request it answers, and writes it
+again unchanged (`crates/craft-dock/src/protocol.rs`, `the_examples_in_the_document_are_messages`).
+The agents' and undocking messages join it when they are built.
 
+<!-- wire-examples -->
 ```
-guest {"req":1,"method":"session.hello","params":{"protocol":2,"app":{"id":"fieldcraft","name":"FieldCraft","version":"0.10.1"},"features":{"core":2,"frames":1,"surfaces":1,"layer3d":1,"document":2,"design":2,"commands":2,"mcp":1,"view":1,"look":1,"undock":1},"tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"}],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown"}]}}
-host  {"res":1,"result":{"app":{"id":"solidcraft","name":"SolidCraft","version":"0.64.0"},"features":{"core":2,"frames":1,"surfaces":1,"layer3d":1,"document":2,"design":2,"commands":2,"mcp":1,"view":1,"look":1,"undock":1},"display":{"size":{"width":3200,"height":1840},"scale":2.0,"dark":true,"shown":true,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"}}}}
+guest {"req":1,"method":"session.hello","params":{"protocol":2,"app":{"id":"fieldcraft","name":"FieldCraft","version":"0.10.1"},"features":{"core":2,"frames":1,"tool_sets":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":1,"view":1,"look":1},"tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
+host  {"res":1,"result":{"app":{"id":"solidcraft","name":"SolidCraft","version":"0.64.0"},"features":{"core":2,"frames":1,"tool_sets":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":1,"view":1,"look":1},"display":{"size":{"width":3200,"height":1840},"scale":2.0,"dark":true,"shown":true,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"}}}}
 host  {"note":"tool_sets.set","params":{"enabled":["mesh","model","results"]}}
+host  {"note":"part.placed","params":{"role":"Ribbon","serial":1,"size":{"width":2780,"height":176},"scale":2.0,"room":{"x":-52.0,"y":-30.0,"width":1600.0,"height":1000.0}}}
+host  {"note":"surface.resize","params":{"serial":1,"size":{"width":3200,"height":1840},"scale":2.0,"clear":{"x":0.0,"y":96.0,"width":1600.0,"height":824.0}}}
+guest {"note":"texture.added","params":{"id":1,"size":{"width":4096,"height":2304},"format":"Bgra8Unorm","handle":{"VulkanMemory":{"allocation_size":37748736,"memory_type_index":1}}}}
 host  {"req":1,"method":"design.open","params":{"path":"/home/me/bracket.solidcraft","name":"bracket","bodies":[]}}
 guest {"res":1,"result":{}}
-host  {"req":2,"method":"mcp.tools","params":{}}
-guest {"res":2,"result":{"tools":[{"name":"execute","description":"Run one FieldCraft engine command.","inputSchema":{"type":"object"}}]}}
-host  {"req":3,"method":"mcp.call","params":{"name":"execute","arguments":{"command":"solve.run","params":{}}}}
-guest {"note":"core.progress","params":{"req":3,"done":120,"total":400,"message":"Iteration 120"}}
-guest {"res":3,"result":{"content":[{"type":"text","text":"solved: 400 iterations"}],"isError":false}}
-guest {"note":"undock.wanted","params":{"docked":false}}
-host  {"req":4,"method":"undock.out","params":{"rect":{"x":120.0,"y":80.0,"width":1600.0,"height":920.0}}}
-guest {"res":4,"result":{}}
-host  {"req":5,"method":"document.save","params":{}}
-guest {"res":5,"result":{"Saved":{"path":"/home/me/bracket.fieldcraft"}}}
-host  {"req":6,"method":"session.close","params":{}}
-guest {"res":6,"result":{}}
+host  {"note":"view.set","params":{"serial":1,"view":{"target":[60.0,15.0,5.0],"yaw":0.75,"pitch":0.5,"roll":0.0,"distance":230.0,"fov":0.5,"up":"Z","style":"ShadedWithEdges","grid":{"shown":true,"plane":"Ground","follows_view":false,"bounds":[[0.0,0.0,0.0],[120.0,30.0,10.0]]},"unit":0.001}}}
+guest {"note":"frame.request","params":{}}
+host  {"note":"frame.next","params":{"time_ms":5120}}
+guest {"note":"frame.ready","params":{"surface":"Panel","texture":1,"size":{"width":3200,"height":1840},"size_for":1,"camera":0}}
+host  {"note":"input.pointer","params":{"surface":{"Part":"Ribbon"},"event":{"Button":{"pos":[212.0,40.0],"button":"Primary","pressed":true}},"modifiers":{"shift":false,"ctrl":false,"alt":false,"meta":false}}}
+guest {"note":"popups.shown","params":{"role":"Ribbon","rect":{"x":212.0,"y":84.0,"width":236.0,"height":180.0}}}
+host  {"note":"texture.released","params":{"id":1}}
+host  {"req":2,"method":"commands.run","params":{"name":"engine.execute","params":{"command":"mesh.tet.generate","params":{"body":"Bracket","size":3}}}}
+guest {"note":"core.progress","params":{"req":2,"done":120.0,"total":400.0,"message":"Meshing"}}
+guest {"res":2,"result":{"elements":20154,"nodes":4630}}
+guest {"note":"view.changed","params":{"serial":1,"view":{"target":[60.0,15.0,5.0],"yaw":0.0,"pitch":0.0,"roll":0.0,"distance":154.25,"fov":0.5,"up":"Z","style":"ShadedWithEdges","grid":{"shown":true,"plane":"Ground","follows_view":false,"bounds":[[0.0,0.0,0.0],[120.0,30.0,10.0]]},"unit":0.001}}}
+guest {"note":"document.modified","params":{"modified":true}}
+host  {"note":"surface.shown","params":{"shown":false}}
+host  {"note":"layer3d.camera","params":{"serial":1,"view":[1.0,0.0,0.0,0.0,0.0,0.0,-1.0,0.0,0.0,1.0,0.0,0.0,-60.0,-5.0,-154.25,1.0],"projection":[2.25,0.0,0.0,0.0,0.0,4.0,0.0,0.0,0.0,0.0,-1.0,-1.0,0.0,0.0,-0.125,0.0],"reversed_z":false,"clear":{"x":8.0,"y":104.0,"width":1584.0,"height":808.0}}}
+host  {"req":3,"method":"look.set","params":{"look":{"dark":true,"colors":{"accent":["#3d7eeaff"],"panel":["#1e1f22ff"]}}}}
+guest {"res":3,"error":{"class":"Refused","code":"look.refused","message":"the colour `panel` does not read"}}
+host  {"req":4,"method":"document.save","params":{}}
+guest {"res":4,"result":{"Saved":{"path":"/home/me/bracket.fieldcraft"}}}
+host  {"req":5,"method":"session.close","params":{}}
+guest {"res":5,"result":{}}
 ```
 
 ## Version 1, the prototype
@@ -1259,10 +1278,8 @@ compiled yet.
 | one `PROTOCOL_VERSION`, exact match | features with versions | an older and a newer release can still work together |
 | `egui::Event` input | W3C key names, its own pointer events | both apps needed the same egui build |
 
-Version 1's session on the wire, as the code sends it. A test parses every line of this block
-(`crates/craft-dock/src/protocol.rs`, `the_examples_in_the_document_are_messages`).
+Version 1's session on the wire, as the prototype sent it.
 
-<!-- wire-examples -->
 ```
 guest {"Hello":{"protocol":1,"app":"FieldCraft","tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"features":[["document",1],["surfaces",1],["layer3d",1],["commands",1],["design",1],["view",1]],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
 host  {"Welcome":{"protocol":1,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"},"width":800,"height":600,"pixels_per_point":2.0,"dark_mode":true,"tool_sets":[]}}
