@@ -40,8 +40,8 @@
 //! A torus stays a torus (not upstream, #26246). `CopyAndAddAnalytics` has no torus, so
 //! upstream's reflected torus face comes back as a surface of revolution or a bare B-spline,
 //! where a reflected plane, cylinder, cone or sphere keeps its kind. For a face whose surface
-//! is a torus the mirrored torus is built from the source's numbers (the mirrored origin and
-//! axis in a right-handed frame, the same radii) on the reflected NURB
+//! is a torus the mirrored torus is built from the source's numbers (the mirror images of the
+//! origin and of the x and y axes, the same radii) on the reflected NURB
 //! ([`AnalyticSupport::build`], which proves the two agree); where it does not prove, the
 //! face takes upstream's copy. Recognition is not changed: no other surface becomes a torus.
 //!
@@ -266,8 +266,9 @@ fn mirror_in(
 }
 
 /// Not upstream (#26246): the mirror image of the torus `source` on `mirrored`, its NURB
-/// reflected: the torus about the mirrored origin and axis, in a right-handed frame, with the
-/// source's radii. `None` where `source` is no torus, or the torus does not prove on the
+/// reflected: the torus at the mirrored origin, in the frame of the mirrored x and y axes (its
+/// axis is then against the image of the old one, so the sweep still runs positively about
+/// it), with the source's radii. `None` where `source` is no torus, or the torus does not prove on the
 /// reflected NURB ([`AnalyticSupport::build`]).
 ///
 /// # Errors
@@ -290,13 +291,13 @@ fn mirrored_torus(
     else {
         return Ok(None);
     };
-    // the reflection turns the frame left-handed: the y axis is turned back, so the z axis
-    // is the mirrored axis
+    // the z axis is x cross y of the images: the reflection turns the sweep round, and the
+    // frame's axis with it
     let support = AnalyticSupport::Torus {
         placement: Axis2Placement::new(
             mirror_plane.mirror_point(placement.origin()),
             mirror_plane.mirror_vector(placement.x_axis()),
-            -mirror_plane.mirror_vector(placement.y_axis()),
+            mirror_plane.mirror_vector(placement.y_axis()),
         ),
         major_radius,
         minor_radius,
@@ -988,10 +989,12 @@ mod tests {
         domain: crate::geom::extent2d::Extent2d,
         inside_out: bool,
     ) -> Brep {
+        use crate::geom::attribute::AttributeStore;
         use crate::surface::torus::{Torus, TorusOptions};
-        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p2::NotifyEnv;
         use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
-        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::loopuse;
+        use crate::topology::topology::NotifyRecords;
         use crate::topology::topology_traverser::Marks;
 
         let frame = Axis2Placement::new(Vec3::new(10.0, 2.0, 4.0), Vec3::Y, Vec3::Z);
@@ -1007,10 +1010,16 @@ mod tests {
         let uv = surface.natural_uv_domain_with_nurb(k).unwrap();
         let tol = crate::geom::tol::USE_DEFAULT;
         let mut b = crate::topology::brep::p3::new_brep(k, tol, tol).unwrap();
-        let mut state = ArenaNotifyState::new(&b);
-        let mut env = state.env(None);
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &loopuse::notify_ref,
+        };
         let mut marks = Marks::default();
-        let key = |f| arena_identity(CacheObject::Face(f));
+        let key = |f| loopuse::notify_ref(EntityRef::Face(f));
         let mut fenv = FaceBuildEnv {
             env: &mut env,
             marks: &mut marks,
@@ -1056,7 +1065,8 @@ mod tests {
         );
         let position = torus.base().position();
         assert!((position.origin() - Vec3::new(-10.0, 2.0, 4.0)).length() < 1e-12);
-        assert!((position.z_axis() + Vec3::X).length() < 1e-12);
+        // the axis is against the image of the source's (+x, whose image is -x)
+        assert!((position.z_axis() - Vec3::X).length() < 1e-12);
         assert_eq!(b.face(face).unwrap().uv_domain, domain);
         for (got, p) in at(k, &b).iter().zip(&before) {
             let want = Vec3::new(-p.x, p.y, p.z);
