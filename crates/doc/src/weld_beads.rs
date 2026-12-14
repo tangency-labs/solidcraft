@@ -16,6 +16,11 @@
 //!   them without building the weld again (#24180 W19).
 //! - A weld is built again only when its settings or one of the parts its picks name change; a
 //!   weld with a pick that names no part (a fixed point) is built again when any part changes.
+//! - A bead that runs into a part its weld does not join gets a notice naming that part
+//!   ([`WeldNotice::Clash`], #24180 W60): their boxes first, then the exact shared material,
+//!   counted where it is thicker than the zone tolerance every way. Each bead and part pair is
+//!   checked again only when one of them changes. A weld whose picks name no part reads every
+//!   part, so it has no third part to check.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -38,6 +43,16 @@ pub(crate) struct Beads {
     laid: Option<Laid>,
     /// Each weld's beads by its id, with what they were built from.
     built: BTreeMap<u64, Built>,
+    /// Each bead and third part checked for a clash, by their solid ids: the material they share.
+    clashes: BTreeMap<(usize, usize), Option<Shared>>,
+}
+
+/// The material a bead shares with a part: its volume and its box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shared {
+    volume: f64,
+    from: [f64; 3],
+    to: [f64; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +71,8 @@ struct Built {
     beads: Arc<[Body]>,
     /// What the weld's builder said of it; none when it does not build.
     notices: Option<Arc<[WeldNotice]>>,
+    /// The builder's notices and the clashes of its beads with the model's other parts.
+    told: Option<Arc<[WeldNotice]>>,
 }
 
 impl Beads {
@@ -63,7 +80,7 @@ impl Beads {
     /// The notices of weld `id` as last built, when its beads are laid on `base` and it built.
     pub(crate) fn notices_on(&self, base: &Arc<ModelState>, id: u64) -> Option<&[WeldNotice]> {
         self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base))?;
-        self.built.get(&id).and_then(|b| b.notices.as_deref())
+        self.built.get(&id).and_then(|b| b.told.as_deref())
     }
 
     pub(crate) fn shown_on(&self, base: &Arc<ModelState>) -> Option<Arc<ModelState>> {
@@ -86,6 +103,7 @@ impl Beads {
         let mut taken: BTreeSet<String> = base.bodies.iter().map(|b| b.name.clone()).chain(base.reserved_body_names.iter().cloned()).collect();
         let mut bodies = base.bodies.clone();
         let mut built = BTreeMap::new();
+        let mut checked = BTreeMap::new();
         for record in &doc.welds {
             let read = parts_read(record, base);
             // a notice naming a part the weld found itself (a spot's upper sheet) is kept only
@@ -107,10 +125,16 @@ impl Beads {
                 taken.insert(name.clone());
                 bodies.push(ModelBody::new(name, bead.clone(), record.id));
             }
-            built.insert(record.id, Built { settings: record.settings.clone(), parts: read, beads, notices });
+            let told = notices.as_ref().map(|n| {
+                let mut all = n.to_vec();
+                all.extend(clashes(&beads, &read, base, &mut self.clashes, &mut checked));
+                Arc::from(all)
+            });
+            built.insert(record.id, Built { settings: record.settings.clone(), parts: read, beads, notices, told });
         }
         let shown = Arc::new(base.with_bodies(bodies));
         self.built = built;
+        self.clashes = checked;
         self.laid = Some(Laid { base: base.clone(), welds: doc.welds.clone(), shown });
     }
 }
@@ -123,6 +147,72 @@ fn build(record: &WeldRecord, parts: &[&ModelBody]) -> (Arc<[Body]>, Option<Arc<
         (WeldStatus::Built, Some(built)) => (built.bodies.into_iter().map(|b| b.with_color(Some(BEAD_COLOR))).collect(), Some(built.notices.into())),
         _ => (Arc::from([]), None),
     }
+}
+
+/// The clashes of `beads` with the parts of `base` other than `own` (#24180 W60), one notice per
+/// part, its shared material summed over the beads. Each pair is taken from `old` when checked
+/// before, else checked now; every pair used goes into `checked`.
+fn clashes(
+    beads: &[Body],
+    own: &[Body],
+    base: &ModelState,
+    old: &mut BTreeMap<(usize, usize), Option<Shared>>,
+    checked: &mut BTreeMap<(usize, usize), Option<Shared>>,
+) -> Vec<WeldNotice> {
+    // a weld reading every part (a pick naming none) has no third part
+    if beads.is_empty() || own.len() >= base.bodies.len() {
+        return Vec::new();
+    }
+    let Ok(zone) = solidcraft_kernel::profiles::zone_tolerance() else {
+        return Vec::new();
+    };
+    let mut notices = Vec::new();
+    for part in &base.bodies {
+        if own.iter().any(|o| o.solid_id() == part.body.solid_id()) {
+            continue;
+        }
+        let mut sum: Option<Shared> = None;
+        for bead in beads {
+            let key = (bead.solid_id(), part.body.solid_id());
+            let shared = match old.remove(&key).or_else(|| checked.get(&key).copied()) {
+                Some(known) => known,
+                None => shared(bead, &part.body, zone),
+            };
+            checked.insert(key, shared);
+            if let Some(s) = shared {
+                sum = Some(match sum {
+                    None => s,
+                    Some(t) => Shared {
+                        volume: t.volume + s.volume,
+                        from: std::array::from_fn(|i| t.from[i].min(s.from[i])),
+                        to: std::array::from_fn(|i| t.to[i].max(s.to[i])),
+                    },
+                });
+            }
+        }
+        if let Some(s) = sum {
+            notices.push(WeldNotice::Clash { part: part.name.clone(), volume: s.volume, from: s.from, to: s.to });
+        }
+    }
+    notices
+}
+
+/// The material `bead` shares with `part`: none where their boxes are apart, where they only touch
+/// (thinner than `zone` some way), or where the exact intersection cannot be taken (a mesh part).
+fn shared(bead: &Body, part: &Body, zone: f64) -> Option<Shared> {
+    let (a, b) = (bead.exact_bounds().ok()?, part.exact_bounds().ok()?);
+    let apart = |lo: f64, hi: f64, lo2: f64, hi2: f64| hi.min(hi2) - lo.max(lo2) <= zone;
+    if apart(a.min.x, a.max.x, b.min.x, b.max.x) || apart(a.min.y, a.max.y, b.min.y, b.max.y) || apart(a.min.z, a.max.z, b.min.z, b.max.z) {
+        return None;
+    }
+    let piece = solidcraft_kernel::boolean(bead, part, solidcraft_kernel::BoolOp::Intersect).ok()??;
+    let bounds = piece.exact_bounds().ok()?;
+    let (lo, hi) = (bounds.min, bounds.max);
+    if hi.x - lo.x <= zone || hi.y - lo.y <= zone || hi.z - lo.z <= zone {
+        return None;
+    }
+    let volume = piece.volume_at(1e-9)?;
+    (volume > 0.0).then_some(Shared { volume, from: [bounds.min.x, bounds.min.y, bounds.min.z], to: [bounds.max.x, bounds.max.y, bounds.max.z] })
 }
 
 /// The parts of `base` the weld `record` reads: those its picks name, or every part when a pick

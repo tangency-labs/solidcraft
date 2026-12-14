@@ -148,7 +148,10 @@ pub(crate) fn statuses_of(s: &Session, mut doc: solidcraft_doc::Document, cmd: &
             };
             match w.status {
                 WeldStatus::Built => {
-                    let notices = w.built.map(|b| b.notices).unwrap_or_default();
+                    let mut notices = w.built.map(|b| b.notices).unwrap_or_default();
+                    // the clashes of its beads with other parts, as laid on the model (#24180 W60)
+                    let clash = |n: &&solidcraft_doc::weld_build::WeldNotice| matches!(n, solidcraft_doc::weld_build::WeldNotice::Clash { .. });
+                    notices.extend(s.model.weld_notices(w.id).unwrap_or_default().iter().filter(clash).cloned());
                     entry.notes = notices
                         .iter()
                         .filter_map(solidcraft_doc::weld_build::WeldNotice::told)

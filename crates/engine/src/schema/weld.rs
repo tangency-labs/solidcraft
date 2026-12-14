@@ -401,6 +401,43 @@ mod tests {
         assert_eq!(note["words"]["part"], "Base", "{reply}");
         assert_eq!(note["values"]["joint"].as_f64(), Some(1.0), "{reply}");
     }
+    /// #24180 W60: a fillet with legs of 4 on the web's right side (its bead x from 4 to 8, z from
+    /// 8 to 12) runs into a rib standing on the base at x from 6 to 10, y from -2 to 2: they share
+    /// 4 × 2 = 8 mm³ around x 7, y 0, z 9, and the note names the rib. The rib suppressed, nothing
+    /// is told.
+    #[test]
+    fn weld_status_names_a_part_the_bead_runs_into() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":60,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[6,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
+        let rib = s.doc.features.last().unwrap().id;
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side = web.face_hits_by_ray([20.0, 15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([20.0, 15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldStatuses>()).unwrap();
+        let reply = s.execute("weld.status", &json!({"id":id})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        let entry = &reply["welds"][0];
+        assert_eq!(entry["status"], "built", "{reply}");
+        let notes = entry["notes"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        let [note] = notes.as_slice() else { panic!("{reply}") };
+        assert_eq!(note["code"], "clash", "{reply}");
+        assert_eq!(note["words"]["part"], "Rib", "{reply}");
+        let near = |key: &str, want: f64| note["values"][key].as_f64().is_some_and(|v| (v - want).abs() < 1e-3);
+        assert!(near("volume", 8.0) && near("x", 7.0) && near("y", 0.0) && near("z", 9.0), "{reply}");
+
+        s.execute("timeline.suppress", &json!({"feature":rib,"suppressed":true})).unwrap();
+        let reply = s.execute("weld.status", &json!({"id":id})).unwrap();
+        assert_eq!(reply["welds"][0]["status"], "built", "{reply}");
+        assert!(reply["welds"][0].get("notes").is_none(), "the rib suppressed: {reply}");
+    }
     /// #24180 W21: a concave fillet given by its legs (4.5, concave 0.5) builds the throat 2.68,
     /// under the legs' own 3.18: weld.status tells it, with the band's source, and builds it.
     #[test]
@@ -902,7 +939,9 @@ pub struct WeldStatusEntry {
     /// a hole, cope or notch, and is built in `stretches` stretches, `length` mm in all;
     /// hole_under_toe: a hole lies under a toe of joint `joint`'s bead in the part `part`, and the
     /// bead is built over it; concavity_past_standard: the concave face takes joint `joint`'s
-    /// throat to `throat` mm, under `size` mm, the throat of its legs, outside `source`).
+    /// throat to `throat` mm, under `size` mm, the throat of its legs, outside `source`; clash: a
+    /// bead runs into the part `part`, which the weld does not join, sharing `volume` mm³ of
+    /// material around `x`, `y`, `z`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WeldStatusNote>,
 }
@@ -911,7 +950,8 @@ pub struct WeldStatusEntry {
 pub struct WeldStatusNote {
     pub code: String,
     pub values: std::collections::BTreeMap<String, f64>,
-    /// Words the note names (hole_under_toe: `part`, the part the hole is in;
+    /// Words the note names (hole_under_toe: `part`, the part the hole is in; clash: `part`, the
+    /// part the bead runs into;
     /// concavity_past_standard: `source`, the standard's rows).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub words: std::collections::BTreeMap<String, String>,
