@@ -92,6 +92,23 @@ fn weld_start_and_last_end_are_saved_apart_and_edit_brings_them_back() {
     }
 }
 
+/// pg2 group 5b: Edit Weld brings the Multiple passes section back as saved (the layout, the pass
+/// height, the layers side by side), and OK saves them again unchanged.
+#[test]
+fn edit_weld_brings_the_passes_back() {
+    let mut app = app();
+    let saved = json!({"weld_type":"butt","size":{"h":"8 mm"},"passes_shown":true,"passes":[1, 2, 3],"pass_height":"2.5","passes_vertical":true});
+    app.run("weld.create", saved).unwrap();
+    let id = app.session.doc.welds[0].id;
+    edit(&mut app, id);
+    let d = app.dialog.as_ref().expect("Edit Weld opens the Weld panel");
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    let p = &state.panel;
+    assert_eq!((p.passes_shown, p.passes_layout.as_str(), p.pass_height.as_str(), p.passes_vertical), (true, "1, 2, 3", "2.5", 1));
+    let again = request(d).unwrap();
+    assert_eq!((&again["passes"], &again["pass_height"], &again["passes_vertical"]), (&json!([1, 2, 3]), &json!("2.5"), &json!(true)), "{again}");
+}
+
 #[test]
 fn weld_picks_go_to_the_group_the_builder_reads_them_from() {
     use crate::weld_panel::WeldType;

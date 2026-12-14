@@ -18,8 +18,12 @@
 //! stand proud of the weld's face as real crowns do.
 //!
 //! Given no `parts`, each pass is kept to the weld itself, its cap passes flush with the weld's
-//! face: what a built weld shows, and far fewer kernel calls than clipping to the room round the
-//! parts (pg2 group 5, task 3).
+//! face: what a built weld shows.
+//!
+//! The passes are laid out in the weld's section, a plane square to the weld, with planar
+//! booleans, and each pass's section is made a body once: extruded along a straight weld, turned
+//! a whole turn for a ring round a tube or a stud ([`Section`]). Laid out as 3D bodies cut with
+//! 3D booleans, six passes took 2.9 s in a test build (pg2 group 5b, task 1).
 //!
 //! # Passes by themselves
 //!
@@ -31,15 +35,18 @@
 //!
 //! # Not covered
 //!
-//! Welds along a straight joint only: the weld is taken as running straight along the frame's
-//! normal over its whole length. Passes round a curved joint come later.
+//! Welds along a straight joint and rings only: a weld along any other curved joint, or one
+//! whose section changes along it (tapered ends, corners wrapped all around a foot), is drawn
+//! whole. Passes along such a path come later.
 
 use std::f64::consts::{SQRT_2, TAU};
 
-use cad_values::{Plane, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::PlaneGeom;
-use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{Body, BoolOp, KernelError, affine, box_solid, transform_matrix};
+use solidcraft_kernel::profiles;
+use solidcraft_kernel::{
+    Body, BoolOp, KernelError, affine, extrude_planar_regions, planar_regions_boolean, plane_section_regions, revolve, transform_matrix,
+};
 
 /// The most layers a layout may have, and the most passes in one layer.
 pub const MAX_LAYERS: usize = 20;
@@ -207,29 +214,248 @@ pub fn auto_layout(
 }
 
 /// The weld `weld`'s section as read in `frame`: its height (along the frame's y), its width
-/// (along its x) and its area, the weld's volume over its length along the frame's normal (for a
-/// straight weld its section exactly, cap included: a single V's g·h + h²·tan β plus the crown,
-/// "Weld Bead Geometry" pp. 5 and 35).
+/// (along its x) and its area (cap included: a single V's g·h + h²·tan β plus the crown, "Weld
+/// Bead Geometry" pp. 5 and 35), for a weld running straight along the frame's normal.
 ///
 /// # Errors
-/// [`PassRefusal::Placement`] for a frame the kernel cannot place; [`PassRefusal::Invalid`] for a
-/// weld whose volume cannot be measured; the kernel's errors otherwise.
+/// As [`Section::straight`]'s.
 pub fn section_size(weld: &Body, frame: &Plane) -> Result<(f64, f64, f64)> {
-    let (w, _) = in_frame(weld, frame)?;
-    let bb = w.exact_bounds()?;
-    let length = bb.max.z - bb.min.z;
-    let volume = w.volume_at(1e-9).ok_or(PassRefusal::Invalid("a weld whose volume the kernel cannot measure"))?;
-    let area = if length > 0.0 { volume / length } else { 0.0 };
-    Ok((bb.max.y - bb.min.y, bb.max.x - bb.min.x, area))
+    Section::straight(weld, frame)?.size()
 }
 
-/// `weld` in `frame`'s own coordinates, and the map back into the model.
-fn in_frame(weld: &Body, frame: &Plane) -> Result<(Body, [[f64; 4]; 4])> {
+/// The planar booleans' tolerance: how far apart a loop's segments may end and still close it (mm).
+const TOL: f64 = 1e-7;
+
+/// How a weld's section runs along the weld, so each pass's section is made a body once.
+#[derive(Debug, Clone, Copy)]
+enum Run {
+    /// Straight along the plane's normal, from `from` to `to` off the plane.
+    Straight { from: f64, to: f64 },
+    /// A whole turn about the line through `origin` along `axis` (plane coordinates).
+    Ring { origin: Vec2, axis: Vec2 },
+}
+
+/// A weld's section in the plane its passes are laid out in (x across the joint, y up out of it,
+/// as the module's notes read the frame), and how it runs.
+#[derive(Debug, Clone)]
+pub struct Section {
+    plane: Plane,
+    regions: Vec<Region2>,
+    run: Run,
+}
+
+impl Section {
+    /// The section of `weld`, a weld running straight along `frame`'s normal, half way along it.
+    ///
+    /// # Errors
+    /// [`PassRefusal::Placement`] for a frame the kernel cannot place; [`PassRefusal::Invalid`]
+    /// for a weld with no extent, or one whose section is not the same all along (its volume is
+    /// not the section's area times its length: it does not run straight along the frame); the
+    /// kernel's errors otherwise.
+    pub fn straight(weld: &Body, frame: &Plane) -> Result<Self> {
+        let w = in_frame(weld, frame)?;
+        let bb = w.exact_bounds()?;
+        let (z0, z1) = (bb.min.z, bb.max.z);
+        if !(z1 > z0 && z0.is_finite()) {
+            return bad("a weld with no extent in its frame");
+        }
+        let (n, mid) = (frame.normal(), (z0 + z1) / 2.0);
+        let o = frame.origin;
+        let plane = Plane { origin: Vec3::new(o.x + n.x * mid, o.y + n.y * mid, o.z + n.z * mid), x: frame.x, y: frame.y };
+        let section = Self { regions: plane_section_regions(weld, &plane, 1e-6)?, plane, run: Run::Straight { from: z0 - mid, to: z1 - mid } };
+        let volume = w.volume_at(1e-9).ok_or(PassRefusal::Invalid("a weld whose volume the kernel cannot measure"))?;
+        let (_, _, area) = section.size()?;
+        // (a bead the kernel fits is held to the weld's fit tolerance: 2e-5 of it measured on a
+        // ring round a stud; tapered or rounded ends take a far larger share)
+        if (area * (z1 - z0) - volume).abs() > 1e-4 * volume.abs().max(1e-9) {
+            return bad("a weld that does not run straight along its frame");
+        }
+        Ok(section)
+    }
+
+    /// The section of `weld`, a ring round the axis through `origin` along `axis` (coordinates
+    /// in `plane`, which holds the axis), on the side of the axis `out` (a direction in `plane`)
+    /// points to.
+    ///
+    /// # Errors
+    /// [`PassRefusal::Invalid`] for an axis or a side of no length, or no section on that side;
+    /// the kernel's errors otherwise.
+    pub fn ring(weld: &Body, plane: &Plane, origin: Vec2, axis: Vec2, out: Vec2) -> Result<Self> {
+        let unit = |v: Vec2| {
+            let len = (v.x * v.x + v.y * v.y).sqrt();
+            (len > 1e-9).then(|| Vec2::new(v.x / len, v.y / len))
+        };
+        let (Some(axis), Some(out)) = (unit(axis), unit(out)) else { return bad("a ring with an axis or a side of no length") };
+        let from = origin.x * out.x + origin.y * out.y;
+        let regions: Vec<Region2> = plane_section_regions(weld, plane, 1e-6)?
+            .into_iter()
+            .filter(|r| affine::region_extent_along(r, out, 1e-9).is_some_and(|(lo, _)| lo >= from - 1e-6))
+            .collect();
+        if regions.is_empty() {
+            return bad("a ring with no section on its side of the axis");
+        }
+        Ok(Self { plane: *plane, regions, run: Run::Ring { origin, axis } })
+    }
+
+    /// Whether the point `at` (in the model; along a straight weld, anywhere along it) lies
+    /// within `margin` of the section's box in its plane: the bead lies at that joint.
+    #[must_use]
+    pub fn near(&self, at: Vec3, margin: f64) -> bool {
+        let (o, x, y) = (self.plane.origin, self.plane.x, self.plane.y);
+        let d = [at.x - o.x, at.y - o.y, at.z - o.z];
+        let (u, v) = (d[0] * x.x + d[1] * x.y + d[2] * x.z, d[0] * y.x + d[1] * y.y + d[2] * y.z);
+        match (extent(&self.regions, Vec2::new(1.0, 0.0)), extent(&self.regions, Vec2::new(0.0, 1.0))) {
+            (Ok([x0, x1]), Ok([y0, y1])) => u >= x0 - margin && u <= x1 + margin && v >= y0 - margin && v <= y1 + margin,
+            _ => false,
+        }
+    }
+
+    /// The section's height (along y), its width (along x) and its area.
+    ///
+    /// # Errors
+    /// [`PassRefusal::Invalid`] for a section of no regions or one the kernel cannot measure.
+    pub fn size(&self) -> Result<(f64, f64, f64)> {
+        let ([x0, x1], [y0, y1]) = (extent(&self.regions, Vec2::new(1.0, 0.0))?, extent(&self.regions, Vec2::new(0.0, 1.0))?);
+        let mut area = 0.0;
+        for r in &self.regions {
+            for (k, lp) in std::iter::once(&r.outer).chain(&r.holes).enumerate() {
+                let a = affine::loop_signed_area(lp)?.value.abs();
+                area += if k == 0 { a } else { -a };
+            }
+        }
+        Ok((y1 - y0, x1 - x0, area))
+    }
+
+    /// The passes of this section laid out as `layout` (passes per layer, root first), kept
+    /// outside `parts`; with no `parts`, kept to the weld itself ([`weld_passes`]).
+    ///
+    /// # Errors
+    /// As [`weld_passes`]'s.
+    pub fn passes(&self, parts: &[&Body], layout: &[u32]) -> Result<Vec<Pass>> {
+        let _span = solidcraft_profile::span("weld", "passes");
+        check_layout(layout)?;
+        let ([x0, x1], [y0, y1]) = (extent(&self.regions, Vec2::new(1.0, 0.0))?, extent(&self.regions, Vec2::new(0.0, 1.0))?);
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        if !(dx > 0.0 && dy > 0.0) {
+            return bad("a weld with no extent in its frame");
+        }
+        // the room round the weld: a rectangle well past it, less the parts' sections; with
+        // none, the weld's section itself
+        let room = if parts.is_empty() {
+            self.regions.clone()
+        } else {
+            let mut room = vec![rectangle([x0 - dx, y0 - dy], [x1 + dx, y1 + dy])];
+            for part in parts {
+                let cut = plane_section_regions(part, &self.plane, 1e-6)?;
+                if !cut.is_empty() {
+                    room = planar_regions_boolean(&room, &cut, BoolOp::Cut, TOL)?;
+                }
+            }
+            if room.is_empty() {
+                return bad("parts that leave no room round the weld");
+            }
+            room
+        };
+        let height = dy / layout.len() as f64;
+        // each bead's layer, section and its ellipse's box (x from, x to, y from, y to)
+        let mut beads: Vec<(usize, Vec<Region2>, [f64; 4])> = Vec::new();
+        for (j, &m) in layout.iter().enumerate() {
+            let (ya, yb) = (y0 + j as f64 * height, y0 + (j + 1) as f64 * height);
+            let slab = rectangle([x0 - 1.0, ya], [x1 + 1.0, yb]);
+            let layer = planar_regions_boolean(&self.regions, &[slab], BoolOp::Intersect, TOL)?;
+            if layer.is_empty() {
+                return bad("a layer the weld does not reach");
+            }
+            let [lx0, lx1] = extent(&layer, Vec2::new(1.0, 0.0))?;
+            let width = (lx1 - lx0) / f64::from(m);
+            for i in 0..m {
+                let (hx, hy) = (SQRT_2 * width / 2.0, SQRT_2 * height / 2.0);
+                let (cx, cy) = (lx0 + (f64::from(i) + 0.5) * width, (ya + yb) / 2.0);
+                let bead = planar_regions_boolean(&room, &[ellipse([cx, cy], [hx, hy])], BoolOp::Intersect, TOL)?;
+                if bead.is_empty() {
+                    return Err(PassRefusal::Covered { number: beads.len() + 1 });
+                }
+                beads.push((j, bead, [cx - hx, cx + hx, cy - hy, cy + hy]));
+            }
+        }
+        // Each bead less the beads laid after it, so no material is counted twice (the passes add
+        // up to the weld). Only beads whose ellipses can meet are cut: in its own layer its
+        // neighbour, in the next layer the ones over it.
+        let apart = |a: &[f64; 4], b: &[f64; 4]| a[1] <= b[0] || b[1] <= a[0] || a[3] <= b[2] || b[3] <= a[2];
+        let mut passes = Vec::with_capacity(beads.len());
+        for (k, (layer, bead, reach)) in beads.iter().enumerate() {
+            let mut section = bead.clone();
+            for (later_layer, later, later_reach) in beads.iter().skip(k + 1) {
+                if *later_layer > layer + 1 {
+                    break;
+                }
+                if apart(reach, later_reach) {
+                    continue;
+                }
+                section = planar_regions_boolean(&section, later, BoolOp::Cut, TOL)?;
+                if section.is_empty() {
+                    return Err(PassRefusal::Covered { number: k + 1 });
+                }
+            }
+            passes.push(Pass { layer: *layer, number: k + 1, body: self.body_of(&section)? });
+        }
+        Ok(passes)
+    }
+
+    /// The body a pass's section `regions` makes, run as the weld runs.
+    fn body_of(&self, regions: &[Region2]) -> Result<Body> {
+        match self.run {
+            Run::Straight { from, to } => Ok(extrude_planar_regions(&self.plane, regions, from, to)?),
+            Run::Ring { origin, axis } => {
+                let mut made = revolve(&self.plane, regions, origin, axis, TAU)?.into_iter();
+                let first = made.next().ok_or(PassRefusal::Invalid("a ring pass the kernel did not turn"))?;
+                made.try_fold(first, |all, b| {
+                    solidcraft_kernel::boolean(&all, &b, BoolOp::Union)?.ok_or(PassRefusal::Invalid("a ring pass of no material"))
+                })
+            }
+        }
+    }
+}
+
+/// How far `regions` reach along the unit `d`, from and to.
+fn extent(regions: &[Region2], d: Vec2) -> Result<[f64; 2]> {
+    let mut reach = [f64::INFINITY, f64::NEG_INFINITY];
+    for r in regions {
+        let (lo, hi) = affine::region_extent_along(r, d, 1e-9).ok_or(PassRefusal::Invalid("a section the kernel cannot measure"))?;
+        reach = [reach[0].min(lo), reach[1].max(hi)];
+    }
+    if reach[0] > reach[1] {
+        return bad("a weld with no section in its frame");
+    }
+    Ok(reach)
+}
+
+/// The rectangle from corner `lo` to corner `hi`.
+fn rectangle(lo: [f64; 2], hi: [f64; 2]) -> Region2 {
+    let p = [[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]].map(|[x, y]| Vec2::new(x, y));
+    Region2 { outer: Loop2::polygon(&p), holes: Vec::new() }
+}
+
+/// The ellipse about `c` of semi-axes `r` (along x, along y), exact: four conic quarters.
+fn ellipse(c: [f64; 2], r: [f64; 2]) -> Region2 {
+    let at = |k: usize| [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][k % 4];
+    let segs = (0..4)
+        .map(|k| {
+            let ((ca, sa), (cb, sb)) = (at(k), at(k + 1));
+            let p = |cos: f64, sin: f64| Vec2::new(c[0] + r[0] * cos, c[1] + r[1] * sin);
+            // a quarter's control point is where the tangents at its ends meet
+            Seg2::Conic { a: p(ca, sa), apex: p(ca + cb, sa + sb), b: p(cb, sb), w: std::f64::consts::FRAC_1_SQRT_2 }
+        })
+        .collect();
+    Region2 { outer: Loop2 { segs }, holes: Vec::new() }
+}
+
+/// `weld` in `frame`'s own coordinates.
+fn in_frame(weld: &Body, frame: &Plane) -> Result<Body> {
     let n = frame.normal();
     let row = |v: Vec3| [v.x, v.y, v.z, 0.0];
     let to_model = [row(frame.x), row(frame.y), row(n), [frame.origin.x, frame.origin.y, frame.origin.z, 1.0]];
-    let to_frame = affine::inverse(&to_model)?;
-    Ok((transform_matrix(weld, to_frame)?, to_model))
+    Ok(transform_matrix(weld, affine::inverse(&to_model)?)?)
 }
 
 /// The passes of the weld `weld` laid out as `layout` (passes per layer, root first), the weld
@@ -239,73 +465,12 @@ fn in_frame(weld: &Body, frame: &Plane) -> Result<(Body, [[f64; 4]; 4])> {
 /// # Errors
 ///
 /// [`PassRefusal::Invalid`] for a layout out of range ([`check_layout`]), a frame the kernel
-/// cannot place, a weld with no extent, a layer the weld does not reach, or parts that leave no
-/// room round the weld; [`PassRefusal::Covered`]; the errors of the kernel calls otherwise.
+/// cannot place, a weld with no extent or not running straight along the frame, a layer the weld
+/// does not reach, or parts that leave no room round the weld; [`PassRefusal::Covered`]; the
+/// errors of the kernel calls otherwise.
 pub fn weld_passes(weld: &Body, frame: &Plane, parts: &[&Body], layout: &[u32]) -> Result<Vec<Pass>> {
-    let _span = solidcraft_profile::span("weld", "passes");
     check_layout(layout)?;
-    // the weld in the frame's own coordinates, and the map back into the model
-    let (w, to_model) = in_frame(weld, frame)?;
-    let to_frame = affine::inverse(&to_model)?;
-    let bb = w.exact_bounds()?;
-    let ([x0, y0, z0], [x1, y1, z1]) = ([bb.min.x, bb.min.y, bb.min.z], [bb.max.x, bb.max.y, bb.max.z]);
-    let (dx, dy) = (x1 - x0, y1 - y0);
-    if !(dx > 0.0 && dy > 0.0 && z1 > z0) {
-        return bad("a weld with no extent in its frame");
-    }
-    // the room round the weld: a box well past it, less the parts; with none, the weld itself
-    let room = if parts.is_empty() {
-        w.clone()
-    } else {
-        let mut room = box_solid(Vec3::new(x0 - dx, y0 - dy, z0 - 1.0), Vec3::new(x1 + dx, y1 + dy, z1 + 1.0))?;
-        for part in parts {
-            let part = transform_matrix(part, to_frame)?;
-            room = solidcraft_kernel::boolean(&room, &part, BoolOp::Cut)?.ok_or(PassRefusal::Invalid("parts that leave no room round the weld"))?;
-        }
-        room
-    };
-    // one round bar along the weld, of radius 1, scaled into each pass's ellipse
-    let circle = [Curve::Arc { center: [0.0, 0.0, z0], axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius: 1.0, start: 0.0, end: TAU }];
-    let bar = profiles::extrude_curves(&circle, [0.0, 0.0, 1.0], z1 - z0, true)?;
-    let height = dy / layout.len() as f64;
-    // each bead's layer, body and its ellipse's box in the section (x from, x to, y from, y to)
-    let mut beads: Vec<(usize, Body, [f64; 4])> = Vec::new();
-    for (j, &m) in layout.iter().enumerate() {
-        let (ya, yb) = (y0 + j as f64 * height, y0 + (j + 1) as f64 * height);
-        let slab = box_solid(Vec3::new(x0 - 1.0, ya, z0 - 1.0), Vec3::new(x1 + 1.0, yb, z1 + 1.0))?;
-        let layer = solidcraft_kernel::boolean(&w, &slab, BoolOp::Intersect)?.ok_or(PassRefusal::Invalid("a layer the weld does not reach"))?;
-        let lb = layer.exact_bounds()?;
-        let width = (lb.max.x - lb.min.x) / f64::from(m);
-        for i in 0..m {
-            let (hx, hy) = (width / 2.0, height / 2.0);
-            let (cx, cy) = (lb.min.x + (f64::from(i) + 0.5) * width, (ya + yb) / 2.0);
-            let ellipse = [[SQRT_2 * hx, 0.0, 0.0, 0.0], [0.0, SQRT_2 * hy, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [cx, cy, 0.0, 1.0]];
-            let bead = solidcraft_kernel::boolean(&transform_matrix(&bar, ellipse)?, &room, BoolOp::Intersect)?;
-            let number = beads.len() + 1;
-            let reach = [cx - SQRT_2 * hx, cx + SQRT_2 * hx, cy - SQRT_2 * hy, cy + SQRT_2 * hy];
-            beads.push((j, bead.ok_or(PassRefusal::Covered { number })?, reach));
-        }
-    }
-    // Each bead less the beads laid after it, so no material is counted twice (the passes add up
-    // to the weld). Only beads whose ellipses can meet are cut: in its own layer its neighbour,
-    // in the next layer the ones over it; the rest would be kernel calls that remove nothing.
-    let apart = |a: &[f64; 4], b: &[f64; 4]| a[1] <= b[0] || b[1] <= a[0] || a[3] <= b[2] || b[3] <= a[2];
-    let mut passes = Vec::with_capacity(beads.len());
-    for (k, (layer, bead, reach)) in beads.iter().enumerate() {
-        let mut body = bead.clone();
-        // a bead reaches only into its own layer's later cells and the next layer's
-        for (later_layer, later, later_reach) in beads.iter().skip(k + 1) {
-            if *later_layer > layer + 1 {
-                break;
-            }
-            if apart(reach, later_reach) {
-                continue;
-            }
-            body = solidcraft_kernel::boolean(&body, later, BoolOp::Cut)?.ok_or(PassRefusal::Covered { number: k + 1 })?;
-        }
-        passes.push(Pass { layer: *layer, number: k + 1, body: transform_matrix(&body, to_model)? });
-    }
-    Ok(passes)
+    Section::straight(weld, frame)?.passes(parts, layout)
 }
 
 #[cfg(test)]

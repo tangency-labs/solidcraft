@@ -9,8 +9,9 @@
 //! 4063 process picks among the welds a spot or a seam can be: none or 2x a resistance weld, 23 a
 //! projection weld, 1x (arc), 51 (electron beam) and 52 (laser) a fusion weld, tapered for the
 //! beams and straight for arc (Q132–Q134); a fusion seam on a skin over a web is a stake weld.
-//! Passes are shown on straight grooves and on fillets along one straight joint between two flat
-//! faces; on other welds the weld builds with [`WeldNotice::PassesNotShown`]. A weld taller than
+//! Passes are shown on straight grooves, on fillet beads along straight joints (in lengths, on
+//! both sides, the far side all around) and on fillet rings round a tube or a stud; on other
+//! welds the weld builds with [`WeldNotice::PassesNotShown`]. A weld taller than
 //! one pass lays is laid in passes by itself ([`WeldNotice::PassesByThemselves`]).
 //!
 //! How each type reads its picks (an edge or face pick names its part, the part's record index
@@ -48,7 +49,7 @@ use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroo
 use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
 use crate::weld_groove_revolved::{RevolvedRefusal, revolved_groove_weld};
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, cut, find_joints};
-use crate::weld_passes::{PassRefusal, auto_layout, pass_limits, section_size, weld_passes};
+use crate::weld_passes::{PassRefusal, Section, auto_layout, check_layout, pass_limits};
 use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, gap_below, plug_weld};
 use crate::weld_projection::{Projection, ProjectionRefusal, ProjectionShape, projection_weld_as_found};
 use crate::weld_seam::{NUGGET_DEPTH, SeamNotice, SeamPiece, SeamRefusal, SeamShows, seam_site_as_found, seam_weld_fitted};
@@ -110,7 +111,8 @@ pub enum WeldNotice {
         joint: usize,
         part: String,
     },
-    /// The weld asks for its passes, which are shown on straight grooves only for now.
+    /// The weld asks for its passes, which are shown on straight grooves, straight fillets and
+    /// fillet rings only for now.
     PassesNotShown,
     /// The weld is taller than one pass lays, so it is laid in `passes` passes without being
     /// asked: past `limit` mm (a groove's root bead, a fillet's leg) as `table` gives it (12 Dec).
@@ -118,6 +120,11 @@ pub enum WeldNotice {
         passes: u32,
         limit: f64,
         table: &'static str,
+    },
+    /// The weld is drawn as its passes, `layout` (passes per layer, root first): the one saved or
+    /// the one laid by itself. For the weld list (`weld.export`), so it has no text of its own.
+    PassLayout {
+        layout: Vec<u32>,
     },
     /// A resistance spot's, seam's or projection's sheets as found (#24180 W24): part `part` (its
     /// name among the weld's parts) lies apart from or is pressed into the sheet before it along
@@ -216,7 +223,9 @@ impl WeldNotice {
             Self::FaceHeightReduced { asked, height } => Some(format!(
                 "A convex face {asked:.2} mm high does not fit on this narrow fillet: it is drawn {height:.2} mm high, the most that fits."
             )),
-            Self::PassesNotShown => Some("Passes are shown on straight grooves and straight fillets only for now.".to_owned()),
+            Self::PassesNotShown => {
+                Some("Passes are shown on straight grooves, straight fillets and fillet rings only for now: this weld is drawn whole.".to_owned())
+            }
             Self::PassesByThemselves { passes, limit, table } => Some(format!(
                 "One pass lays at most {limit:.0} mm here ({table}): the weld is laid in {passes} passes. Set the passes under Multiple passes."
             )),
@@ -381,14 +390,7 @@ fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld,
         "fillet" => {
             let (mut built, chosen) = fillet(s, parts, level)?;
             start = chosen;
-            if let (Some((frame, leg)), [bead]) = (fillet_frame(s, parts), built.bodies.as_slice()) {
-                let mut notices = Vec::new();
-                if let Some(passes) = passes_of(s, bead, &frame, Some(leg), &mut notices)?.filter(|p| !p.is_empty()) {
-                    built.bodies = passes;
-                }
-                passes_done = true;
-                built.notices.extend(notices);
-            }
+            passes_done = fillet_passes(s, parts, &mut built)?;
             built
         }
         "butt" => {
@@ -416,7 +418,7 @@ fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld,
     if s.extent.is_some() && !matches!(s.weld_type.as_str(), "fillet" | "seam" | "edge") {
         built.notices.push(WeldNotice::ExtentNotShown);
     }
-    if wants_passes(s) && !passes_done {
+    if wants_passes(s) && !passes_done && !built.notices.contains(&WeldNotice::PassesNotShown) {
         built.notices.push(WeldNotice::PassesNotShown);
     }
     if s.spans.is_some() && !matches!(s.weld_type.as_str(), "fillet" | "seam" | "edge") {
@@ -652,12 +654,25 @@ fn wants_passes(s: &WeldSettings) -> bool {
     s.passes_shown
 }
 
-/// The passes weld `s`'s bead `body`, read in `frame` ([`crate::weld_passes`]), is shown as, kept
-/// to the bead; none where it is one pass. The layout saved with "passes shown" on; else laid out
-/// by itself ([`auto_layout`]) from its pass height, or from the standard's single-pass limits
-/// where the bead is taller than one pass lays (12 Dec), which `notices` is told. `leg`: a
-/// fillet's larger leg; none for a groove.
-fn passes_of(s: &WeldSettings, body: &Body, frame: &Plane, leg: Option<f64>, notices: &mut Vec<WeldNotice>) -> Result<Option<Vec<Body>>> {
+/// The passes weld `s`'s bead is shown as, its section read in `frame` by `section`
+/// ([`crate::weld_passes`]), kept to the bead; none where it is one pass. The layout saved with
+/// "passes shown" on; else laid out by itself ([`auto_layout`]) from its pass height, or from the
+/// standard's single-pass limits where the bead is taller than one pass lays (12 Dec), which
+/// `notices` is told (once, for a weld of several beads). `leg`: a fillet's larger leg; none for
+/// a groove. A bead whose section cannot be read (it does not run as its frame says) is drawn
+/// whole, with the notice.
+fn passes_of(
+    s: &WeldSettings,
+    frame: &Plane,
+    section: &dyn Fn(&Plane) -> std::result::Result<Section, PassRefusal>,
+    leg: Option<f64>,
+    notices: &mut Vec<WeldNotice>,
+) -> Result<Option<Vec<Body>>> {
+    let mut tell = |notice: WeldNotice| {
+        if !notices.contains(&notice) {
+            notices.push(notice);
+        }
+    };
     // layers side by side: the frame turned a quarter about its normal (the normal kept)
     let frame = if s.passes_vertical {
         let x = frame.x;
@@ -666,67 +681,164 @@ fn passes_of(s: &WeldSettings, body: &Body, frame: &Plane, leg: Option<f64>, not
         *frame
     };
     let asked = s.passes_shown && !s.passes.is_empty();
+    let section = match section(&frame) {
+        Ok(section) => section,
+        Err(_) if asked || s.pass_height.is_some() || pass_limits(s.process.as_deref(), s.position.as_deref(), leg.is_some()).is_some() => {
+            tell(WeldNotice::PassesNotShown);
+            return Ok(None);
+        }
+        Err(_) => return Ok(None),
+    };
     let layout = if asked {
         s.passes.clone()
     } else {
         let limits = pass_limits(s.process.as_deref(), s.position.as_deref(), leg.is_some());
-        let (height, width, area) = section_size(body, &frame)?;
+        let (height, width, area) = section.size()?;
         let Some(layout) = auto_layout(leg.is_some(), height, width, area, leg.unwrap_or(0.0), limits.as_ref(), s.pass_height) else {
             return Ok(None);
         };
         if let (None, Some(l)) = (s.pass_height, limits) {
             let passes = layout.iter().sum::<u32>();
-            notices.push(WeldNotice::PassesByThemselves { passes, limit: if leg.is_some() { l.fillet } else { l.root }, table: l.table });
+            tell(WeldNotice::PassesByThemselves { passes, limit: if leg.is_some() { l.fillet } else { l.root }, table: l.table });
         }
         layout
     };
     if layout.iter().sum::<u32>() <= 1 {
         return Ok(None);
     }
-    match weld_passes(body, &frame, &[], &layout) {
-        Ok(passes) => Ok(Some(passes.into_iter().map(|p| p.body).collect())),
+    match check_layout(&layout).and_then(|()| section.passes(&[], &layout)) {
+        Ok(passes) => {
+            tell(WeldNotice::PassLayout { layout });
+            Ok(Some(passes.into_iter().map(|p| p.body).collect()))
+        }
         // a layout the user saved is refused in its own words; passes laid by themselves never
         // stop the weld: it is drawn whole, with the notice
         Err(e) if asked => Err(e.into()),
         Err(_) => {
-            notices.push(WeldNotice::PassesNotShown);
+            tell(WeldNotice::PassesNotShown);
             Ok(None)
         }
     }
 }
 
-/// The frame a fillet's passes are read in ([`crate::weld_passes`]), and its larger leg: for a
-/// fillet on one side along one joint, picked as one edge or two faces, both faces flat. The
-/// frame's y halves the angle between the faces' outward normals (out of the corner, the way the
-/// passes are built up), its normal runs along the joint. None for any other fillet.
-fn fillet_frame(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Plane, f64)> {
-    if s.both_sides || s.all_around || s.side != "arrow" || s.spans.is_some() {
-        return None;
-    }
-    let line = picked(s, "line", parts).ok()?;
-    let face_pick = |p: &Picked| !p.edge && p.at.is_some();
-    let faces = match line.as_slice() {
-        [a, b] if face_pick(a) && face_pick(b) => [(a.part, a.index), (b.part, b.index)],
-        [e] if !face_pick(e) => {
-            let list = parts[e.part].1.edge_faces_and_points();
-            let (on, _) = list.get(e.index)?;
-            let &[f, g] = on.as_slice() else { return None };
-            [(e.part, f as usize), (e.part, g as usize)]
+/// A joint a fillet's beads lie along, as its passes are read ([`crate::weld_passes`]): the
+/// frame (y halving the angle between the faces' outward normals, out of the corner, the way the
+/// passes are built up; x across the joint) and a point at the joint's root. A straight joint
+/// runs along the frame's normal; a ring turns about `axis` through the frame's origin.
+struct PassJoint {
+    frame: Plane,
+    root: [f64; 3],
+    /// A ring's axis and the direction out to the joint from it, square to each other.
+    ring: Option<([f64; 3], [f64; 3])>,
+}
+
+impl PassJoint {
+    /// The joint named by `pair` (its two points, each on the part, face and normal `on`).
+    fn of(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> Option<Self> {
+        if let Some(ring) = ring_joint(pair, on, parts) {
+            // in the plane through the axis and the joint: the flat face's normal is the axis, the
+            // round face's normal the way out from it (in to it on a hole's wall)
+            let out = vscale(ring.y, ring.out);
+            let frame = Plane::new(Vec3::from(ring.centre), Vec3::from(vsub(ring.n, out)), Vec3::from(vadd(ring.n, out)))?;
+            return Some(Self { frame, root: vadd(ring.centre, vscale(ring.y, ring.radius)), ring: Some((ring.n, ring.y)) });
         }
-        _ => return None,
-    };
-    let normal = |(part, face): (usize, usize)| parts.get(part)?.1.face_plane_normal(face).ok().flatten().map(|n| n.value);
-    let (n1, n2) = (normal(faces[0])?, normal(faces[1])?);
-    // n1 − n2 and n1 + n2 are square to each other (unit normals), and their cross product runs
-    // along the joint
-    let x = Vec3::new(n1[0] - n2[0], n1[1] - n2[1], n1[2] - n2[2]);
-    let y = Vec3::new(n1[0] + n2[0], n1[1] + n2[1], n1[2] + n2[2]);
-    let frame = Plane::new(Vec3::new(0.0, 0.0, 0.0), x, y)?;
-    let leg = match fillet_size(s).ok()? {
+        let (n1, n2) = (on[0].2, on[1].2);
+        // the root: from the first point along its face, square to the joint, onto the second
+        // face's plane (as `quick_fillet` finds it; the picks may lie anywhere on the faces)
+        let t1 = vunit(vsub(n2, vscale(n1, dot(n1, n2))))?;
+        let slope = dot(t1, n2);
+        if slope.abs() < 1e-6 {
+            return None;
+        }
+        let root = vadd(pair[0], vscale(t1, dot(vsub(pair[1], pair[0]), n2) / slope));
+        // n1 − n2 and n1 + n2 are square to each other (unit normals), and their cross product
+        // runs along the joint
+        let frame = Plane::new(Vec3::new(0.0, 0.0, 0.0), Vec3::from(vsub(n1, n2)), Vec3::from(vadd(n1, n2)))?;
+        Some(Self { frame, root, ring: None })
+    }
+
+    /// Bead `bead`'s section read in `frame` (this joint's, or it turned), as this joint runs.
+    fn section(&self, bead: &Body, frame: &Plane) -> std::result::Result<Section, PassRefusal> {
+        match self.ring {
+            None => Section::straight(bead, frame),
+            Some((axis, out)) => {
+                let at = |v: [f64; 3]| Vec2::new(dot(v, [frame.x.x, frame.x.y, frame.x.z]), dot(v, [frame.y.x, frame.y.y, frame.y.z]));
+                Section::ring(bead, frame, Vec2::new(0.0, 0.0), at(axis), at(out))
+            }
+        }
+    }
+}
+
+/// The joints a fillet's beads lie along ([`PassJoint`]): each joint its picks name and, for a
+/// weld on the other side, on both sides or all around, each one's far side as well.
+fn pass_joints(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<PassJoint> {
+    let Ok(line) = picked(s, "line", parts) else { return Vec::new() };
+    let far = s.both_sides || s.all_around || s.side == "other";
+    let mut joints = Vec::new();
+    for pick in fillet_joints(&line, parts).0 {
+        let picks = [Some(pick), if far { far_pick(&pick, parts) } else { None }];
+        for pick in picks.iter().flatten() {
+            if let Some(joint) = joint_faces(pick, parts).and_then(|(pair, on)| PassJoint::of(pair, on, parts)) {
+                joints.push(joint);
+            }
+        }
+    }
+    joints
+}
+
+/// A fillet's beads laid in their passes ([`passes_of`]), each read along the joint it lies on
+/// ([`pass_joints`]): one bead or several (intermittent lengths, both sides, the far side all
+/// around), straight or a ring. True when every bead lies on one of the joints; a bead that lies
+/// on none (corners wrapped all around a foot, a bar's ends, a curved run) is drawn whole.
+fn fillet_passes(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) -> Result<bool> {
+    // no layout saved, no pass height and no standard's limit: one pass, nothing to read
+    let asked = s.passes_shown && !s.passes.is_empty();
+    if !asked && s.pass_height.is_none() && pass_limits(s.process.as_deref(), s.position.as_deref(), true).is_none() {
+        return Ok(true);
+    }
+    let joints = pass_joints(s, parts);
+    let Ok(size) = fillet_size(s) else { return Ok(false) };
+    if joints.is_empty() {
+        return Ok(false);
+    }
+    let leg = match size {
         FilletSize::Throat(a) => a * std::f64::consts::SQRT_2,
         FilletSize::Legs([z1, z2]) => z1.max(z2),
     };
-    Some((frame, leg))
+    let (mut bodies, mut every) = (Vec::new(), true);
+    for body in std::mem::take(&mut built.bodies) {
+        // each piece on its own: intermittent lengths come as one body of several pieces; a body
+        // none of whose pieces is laid in passes stays as it was
+        let pieces = match body.lumps() {
+            Ok(pieces) if pieces.len() > 1 => pieces,
+            _ => vec![body.clone()],
+        };
+        let mut laid = Vec::new();
+        let mut any = false;
+        for bead in pieces {
+            // the joint whose root lies on this piece's section
+            let on = joints.iter().find(|j| j.section(&bead, &j.frame).is_ok_and(|sec| sec.near(Vec3::from(j.root), OFF_JOINT + 0.1)));
+            let Some(joint) = on else {
+                every = false;
+                laid.push(bead);
+                continue;
+            };
+            match passes_of(s, &joint.frame, &|frame| joint.section(&bead, frame), Some(leg), &mut built.notices)? {
+                Some(passes) if !passes.is_empty() => {
+                    any = true;
+                    laid.extend(passes);
+                }
+                _ => laid.push(bead),
+            }
+        }
+        if any {
+            bodies.extend(laid);
+        } else {
+            bodies.push(body);
+        }
+    }
+    built.bodies = bodies;
+    Ok(every)
 }
 
 /// A fillet weld's size `key` (z, a, z1 or z2) taken up to `target` (T355, the "Up to" button under
@@ -2939,7 +3051,7 @@ fn butt_bead(
     // one pass: the bead itself (one pass drawn as a single round bar through the whole section's
     // corners bulges far out of the groove); each pass kept to the bead: no bulge under the root,
     // over the plates or past the ends
-    match passes_of(s, &g.body, &g.frame, None, &mut notices)? {
+    match passes_of(s, &g.frame, &|frame| Section::straight(&g.body, frame), None, &mut notices)? {
         Some(bodies) if !bodies.is_empty() => Ok(BuiltWeld { bodies, notices }),
         _ => Ok(BuiltWeld { bodies: vec![g.body], notices }),
     }

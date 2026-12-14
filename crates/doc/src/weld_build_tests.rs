@@ -561,10 +561,73 @@ fn a_straight_fillet_past_the_single_pass_size_is_laid_in_passes() {
     let auto = build(Some("135"));
     assert_eq!(auto.bodies.len(), 3, "{:?}", auto.notices);
     assert!(auto.notices.contains(&WeldNotice::PassesByThemselves { passes: 3, limit: 10.0, table: "AWS D1.1:2025 Table 5.3" }));
+    // the layout laid by itself, for the weld list
+    assert!(auto.notices.contains(&WeldNotice::PassLayout { layout: vec![1, 2] }), "{:?}", auto.notices);
     assert!((volume(&auto.bodies) - volume(&whole.bodies)).abs() <= 1e-6 * volume(&whole.bodies));
     // the root pass sits in the corner (x -4, z 8): it reaches neither toe (x -16, z 20)
     let root = auto.bodies[0].exact_bounds().unwrap();
     assert!(root.max.z < 18.0 && root.min.x > -14.0 && (root.min.z - 8.0).abs() < 1e-6 && (root.max.x + 4.0).abs() < 1e-6, "{root:?}");
+}
+
+/// pg2 group 5b: passes on the fillets past one straight bead: intermittent lengths (each length
+/// laid in its own passes), both sides (the far side's passes in its own corner) and a ring round
+/// a rod standing on a plate (each pass turned round the rod). Legs 12 pass GMAW's single-pass
+/// fillet of 10 in PB (AWS D1.1:2025 Table 5.3): each bead laid 1, 2; the passes add up to it.
+#[test]
+fn fillets_in_lengths_on_both_sides_or_round_a_rod_are_laid_in_passes() {
+    let volume = |b: &[Body]| b.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    // (intermittent lengths come as one body of several pieces)
+    let pieces = |b: &[Body]| b.iter().map(|b| b.lumps().unwrap().len()).sum::<usize>();
+    let check = |what: &str, build: &dyn Fn(Option<&str>) -> super::BuiltWeld, beads: usize| -> Vec<Body> {
+        let whole = build(None);
+        assert_eq!(pieces(&whole.bodies), beads, "{what}");
+        let laid = build(Some("135"));
+        assert_eq!(laid.bodies.len(), 3 * beads, "{what}: {:?}", laid.notices);
+        assert!(laid.notices.contains(&WeldNotice::PassLayout { layout: vec![1, 2] }), "{what}: {:?}", laid.notices);
+        assert!(!laid.notices.contains(&WeldNotice::PassesNotShown), "{what}");
+        // (to the weld's fit tolerance: a bead the kernel fits is held to 2e-5 of it)
+        let (got, want) = (volume(&laid.bodies), volume(&whole.bodies));
+        assert!((got - want).abs() <= 1e-4 * want, "{what}: passes {got}, bead {want}");
+        laid.bodies
+    };
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let base = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    let (w, b) = ([-4.0, -15.0, 20.0], [-20.0, -15.0, 8.0]);
+    let line = vec![face("web", face_at(&web, [-1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+    let along = |edit: fn(&mut WeldSettings)| {
+        let line = line.clone();
+        let (web, base) = (web.clone(), base.clone());
+        move |process: Option<&str>| {
+            let s = saved("fillet", &[("z", 12.0)], vec![("line", line.clone())], |s| {
+                (s.face, s.size_by_leg, s.process) = ("flat".into(), true, process.map(Into::into));
+                edit(s);
+            });
+            build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"))
+        }
+    };
+    check("lengths", &along(|s| s.spans = Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 20.0 })), 2);
+    let both = check("both sides", &along(|s| s.both_sides = true), 2);
+    // three passes in the far corner (x from 4), the root among them at the corner
+    let far: Vec<_> = both.iter().map(|p| p.exact_bounds().unwrap()).filter(|bb| bb.min.x >= 4.0 - 1e-6).collect();
+    assert_eq!(far.len(), 3, "{far:?}");
+    assert!(far.iter().any(|bb| (bb.min.x - 4.0).abs() < 1e-6 && (bb.min.z - 8.0).abs() < 1e-6 && bb.max.z < 18.0), "{far:?}");
+
+    let rod = solidcraft_kernel::cylinder([0.0, 0.0, 8.0].into(), UP.into(), 10.0, 30.0).unwrap();
+    let plate = block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]);
+    let side = rod.face_hits_by_ray([30.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+    let top = [20.0, 0.0, 8.0];
+    let ring_line = vec![face("rod", side.face, side.point), face("plate", face_at(&plate, UP, top), top)];
+    let ring = |process: Option<&str>| {
+        let s = saved("fillet", &[("z", 12.0)], vec![("line", ring_line.clone())], |s| {
+            (s.face, s.size_by_leg, s.process) = ("flat".into(), true, process.map(Into::into));
+        });
+        build_weld(&s, &[("rod", &rod), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"))
+    };
+    // each pass runs all the way round the rod
+    for pass in check("round a rod", &ring, 1) {
+        let bb = pass.exact_bounds().unwrap();
+        assert!(bb.min.x < -10.0 && bb.max.x > 10.0 && bb.min.y < -10.0 && bb.max.y > 10.0, "{bb:?}");
+    }
 }
 
 #[test]
