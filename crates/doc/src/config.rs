@@ -70,6 +70,21 @@ pub struct ConfigTable {
     pub rules: Vec<ConfigRule>,
 }
 
+/// The configuration of features about to be built again ([`Document::hold_feature_configuration`]):
+/// each suppression column naming one, with its place and each row's cell by row id, each rule
+/// naming one, and the timeline folder holding each (a folder's suppression column suppresses what
+/// the folder holds).
+#[derive(Clone, Debug, Default)]
+pub struct HeldFeatureConfiguration {
+    columns: Vec<(usize, u64, BTreeMap<u64, String>)>,
+    rules: Vec<ConfigRule>,
+    /// (folder id, feature id) for each feature a timeline folder holds.
+    folders: Vec<(u64, u64)>,
+    /// The table's columns and rule ids as they were, for the order of what comes back.
+    column_order: Vec<Column>,
+    rule_order: Vec<String>,
+}
+
 /// The seed of a new row's creation identity: FNV-1a over the row's id and the name it is made
 /// with. The same design built again by the same steps gives its rows the same identities, so a
 /// link to one of them still finds it (#24267), while a row made under another name on a reused
@@ -538,6 +553,18 @@ impl Document {
         next.configs.active = Some(row.to_string());
         let trace = next.evaluate_configuration_rules()?;
         next.restore_active_configuration_body_names(None);
+        // A pattern's, mirror's or moved copy's body follows its seed's new appearance, as when
+        // the seed is given one by hand; a copy with an appearance of its own keeps it.
+        let seeds: Vec<(&str, Option<crate::appearance::Look>)> = self
+            .configs
+            .columns
+            .iter()
+            .filter_map(|column| match column {
+                Column::Appearance(body) => Some((body.as_str(), self.appearances.bodies.get(body).cloned())),
+                _ => None,
+            })
+            .collect();
+        next.propagate_copy_appearances(&seeds);
         *self = next;
         Ok(trace)
     }
@@ -641,6 +668,108 @@ impl Document {
                     feature.body_names = names;
                 }
             }
+        }
+    }
+
+    /// The suppression columns and rules naming features `ids`, held before a command deletes those
+    /// features to build them again (a standard part's new size, a gear's new values), so that
+    /// [`Document::restore_feature_configuration`] can give them to the features made in their place.
+    pub fn hold_feature_configuration(&self, ids: &[u64]) -> HeldFeatureConfiguration {
+        let columns = self
+            .configs
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| match column {
+                Column::Suppress(id) if ids.contains(id) => {
+                    Some((index, *id, self.configs.rows.iter().map(|row| (row.id, row.cells.get(index).cloned().unwrap_or_default())).collect()))
+                }
+                _ => None,
+            })
+            .collect();
+        let rules = self.configs.rules.iter().filter(|rule| rule.references_features(ids)).cloned().collect();
+        let folders =
+            self.timeline_groups.iter().flat_map(|group| group.features.iter().filter(|id| ids.contains(id)).map(|id| (group.id, *id))).collect();
+        HeldFeatureConfiguration {
+            columns,
+            rules,
+            folders,
+            column_order: self.configs.columns.clone(),
+            rule_order: self.configs.rules.iter().map(|rule| rule.id.clone()).collect(),
+        }
+    }
+
+    /// Put back what [`Document::hold_feature_configuration`] held, on the features `map` gives
+    /// in place of the deleted ones: each column with each row's cell, and each rule, in the order
+    /// the table had, and each feature in its old feature's folder. A column or rule naming a feature that is gone with no replacement in `map`,
+    /// or a parameter that is gone, stays deleted.
+    pub fn restore_feature_configuration(&mut self, held: HeldFeatureConfiguration, map: &BTreeMap<u64, u64>) {
+        let HeldFeatureConfiguration { columns, rules, folders, column_order, rule_order } = held;
+        // Each new feature goes into the folder its old feature was in, unless it is in one already.
+        for (folder, old) in folders {
+            let Some(&id) = map.get(&old) else { continue };
+            if self.feature(id).is_none() || self.timeline_groups.iter().any(|group| group.features.contains(&id)) {
+                continue;
+            }
+            if let Some(group) = self.timeline_groups.iter_mut().find(|group| group.id == folder) {
+                group.features.push(id);
+            }
+        }
+        let present = |id: &u64| self.feature(*id).is_some();
+        let parameters: BTreeSet<String> =
+            self.all_param_exprs().into_iter().map(|(name, _, _)| name).chain(self.text_params.iter().map(|p| p.name.clone())).collect();
+        let columns: Vec<_> = columns
+            .into_iter()
+            .filter_map(|(index, old, cells)| map.get(&old).copied().filter(|id| present(id)).map(|id| (index, id, cells)))
+            .collect();
+        let rules: Vec<_> = rules
+            .into_iter()
+            .filter_map(|mut rule| {
+                rule.map_features(map);
+                let whole = rule.feature_references().iter().all(present) && rule.parameter_references().iter().all(|name| parameters.contains(name));
+                whole.then_some(rule)
+            })
+            .collect();
+        let table = &mut self.configs;
+        // Each column's place in the table as it was: a restored column takes its old column's.
+        let mut place: Vec<(Column, usize)> = Vec::new();
+        for (index, id, cells) in columns {
+            let column = Column::Suppress(id);
+            if table.columns.contains(&column) || table.columns.len() >= MAX_COLUMNS {
+                continue;
+            }
+            table.columns.push(column.clone());
+            place.push((column, index));
+            for row in &mut table.rows {
+                let cell = cells.get(&row.id).cloned().unwrap_or_else(|| false.to_string());
+                std::sync::Arc::make_mut(row).cells.push(cell);
+            }
+        }
+        if !place.is_empty() {
+            let rank = |column: &Column| {
+                place
+                    .iter()
+                    .find(|(c, _)| c == column)
+                    .map(|(_, index)| *index)
+                    .or_else(|| column_order.iter().position(|c| c == column))
+                    .unwrap_or(usize::MAX)
+            };
+            let mut order: Vec<usize> = (0..table.columns.len()).collect();
+            order.sort_by_key(|&i| table.columns.get(i).map_or(usize::MAX, rank));
+            table.columns = order.iter().filter_map(|&i| table.columns.get(i).cloned()).collect();
+            for row in &mut table.rows {
+                let row = std::sync::Arc::make_mut(row);
+                row.cells = order.iter().filter_map(|&i| row.cells.get(i).cloned()).collect();
+            }
+        }
+        let restored = !rules.is_empty();
+        for rule in rules {
+            if table.rules.len() < MAX_RULES && !table.rules.iter().any(|kept| kept.id == rule.id) {
+                table.rules.push(rule);
+            }
+        }
+        if restored {
+            table.rules.sort_by_key(|rule| rule_order.iter().position(|id| *id == rule.id).unwrap_or(usize::MAX));
         }
     }
 

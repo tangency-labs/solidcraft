@@ -18,10 +18,10 @@ use super::config::NameList;
 use super::motion::require;
 use super::types::{
     AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, DraftCornerParam, EdgeRefs, ExtentKeyword,
-    ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject,
-    GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon,
-    PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject,
-    ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
+    ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletOverflowParam, FilletTurnParam, FilletTypeParam,
+    FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis,
+    PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint,
+    ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -316,14 +316,16 @@ pub struct ExtrudeParams {
 pub struct RevolveParams {
     /// The axis to turn about.
     pub axis: RevolveAxis,
-    /// How far to turn: more than 0 and at most 360 degrees. With `angle2`, the angle on the
-    /// first side, the two adding up to the turn; with `direction: symmetric`, the whole turn,
-    /// split either side. Default: 360 deg. Not used when `to` is given, though it must still
-    /// evaluate.
+    /// How far to turn: its size is more than 0 and at most 360 degrees, and a negative angle
+    /// turns the other way. With `angle2`, the angle on the first side, the two adding up to the
+    /// turn; with `direction: symmetric`, the whole turn, split either side. Default: 360 deg.
+    /// Not used when `to` is given, though it must still evaluate.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
-    /// Two Sides: the angle on the other side, turned back from the profile. Not used when `to`
-    /// is given; used instead of `direction: symmetric` when both are given.
+    /// Two Sides: the angle on the other side, turned back from the profile. With `angle`, it
+    /// adds up to the turn, whose size is more than 0 and at most 360 degrees; a negative turn
+    /// goes the other way. Not used when `to` is given; used instead of `direction: symmetric`
+    /// when both are given.
     #[serde(default)]
     pub angle2: Option<AngleExpr>,
     /// `symmetric` splits the angle evenly either side of the profile, whichever way the axis
@@ -1338,6 +1340,8 @@ pub struct FilletParams {
     pub setbacks: Option<Vec<SetbackParam>>,
     #[serde(default)]
     pub turn: Option<FilletTurnParam>,
+    #[serde(default)]
+    pub overflow: Option<FilletOverflowParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1520,13 +1524,15 @@ pub struct PatternCircularParams {
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
-    /// The components to place more of, by id or name. The reply then lists the new occurrences.
+    /// The components to place more of, by id or name, each from its first placement. The reply
+    /// then lists the new occurrences. Not with `occurrences`.
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
     /// each the first, root-level placement of a different component is a pattern of those
     /// components (a timeline feature), unless the active component is placed moved or turned.
-    /// Otherwise they are all placed once, as free placements, and the reply warns.
+    /// Otherwise they are all placed once, as free placements, and the reply warns. Not with
+    /// `components`.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     /// The axis to turn about. The coordinates of `{origin, dir}`'s origin may also be length
@@ -1792,13 +1798,15 @@ pub struct PatternRectangularParams {
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
-    /// The components to place more of, by id or name. The reply then lists the new occurrences.
+    /// The components to place more of, by id or name, each from its first placement. The reply
+    /// then lists the new occurrences. Not with `occurrences`.
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
     /// each the first, root-level placement of a different component is a pattern of those
     /// components (a timeline feature), unless the active component is placed moved or turned.
-    /// Otherwise they are all placed once, as free placements, and the reply warns.
+    /// Otherwise they are all placed once, as free placements, and the reply warns. Not with
+    /// `components`.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     // `dir1` is optional in the type and required in the schema: left out, the handler refuses
@@ -2032,6 +2040,17 @@ impl JsonSchema for PathOrientationParam {
     }
 }
 
+/// Pattern on Path's `spacing_measured`: along the path, or the straight distance between
+/// neighbours' starts on it, as a chain's links sit on their pins.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathSpacingMeasured {
+    /// Along the path (the default).
+    AlongPath,
+    /// In a straight line from each copy's start on the path to the next one's.
+    Straight,
+}
+
 fn path_required(schema: &mut Schema) {
     require(schema, "count");
 }
@@ -2055,13 +2074,15 @@ pub struct PatternPathParams {
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
-    /// The components to place more of, by id or name. The reply then lists the new occurrences.
+    /// The components to place more of, by id or name, each from its first placement. The reply
+    /// then lists the new occurrences. Not with `occurrences`.
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
     /// each the first, root-level placement of a different component is a pattern of those
     /// components (a timeline feature), unless the active component is placed moved or turned.
-    /// Otherwise they are all placed once, as free placements, and the reply warns.
+    /// Otherwise they are all placed once, as free placements, and the reply warns. Not with
+    /// `components`.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     /// The sketch holding the path, by id or name, also given as `sketch`. Not needed when the
@@ -2108,6 +2129,9 @@ pub struct PatternPathParams {
     /// How each copy is turned. Default: identical.
     #[serde(default)]
     pub orientation: Option<PathOrientationParam>,
+    /// How the spacing is measured. Default: along_path.
+    #[serde(default)]
+    pub spacing_measured: Option<PathSpacingMeasured>,
     /// Run along the path from its other end. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
@@ -2626,6 +2650,11 @@ pub struct ThreadParams {
     /// as it is. Default: false.
     #[serde(default)]
     pub modeled: Option<bool>,
+    /// A modelled thread's clearance, radial, in mm: its whole profile moved that far away from
+    /// the material, so a printed bolt and nut fit. 0 or more, less than the thread's depth; not on
+    /// a taper pipe thread. Default: 0, the thread's own size.
+    #[serde(default)]
+    pub clearance: Option<LengthExpr>,
     /// False keeps the older construction: half-turn faces, and the groove cut before the chamfer.
     /// Default: true.
     #[serde(default, deserialize_with = "continuous_flanks", skip_serializing_if = "Option::is_none")]

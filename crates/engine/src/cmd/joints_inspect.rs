@@ -93,6 +93,8 @@ impl<'a> Lookup<'a> {
     fn origin_world(&self, o: &JointOrigin) -> solidcraft_doc::Result<Mat> {
         let on_part = self.origins.resolve(o)?;
         let worlds = self.worlds.get_or_init(|| {
+            #[cfg(test)]
+            super::solve_counts::worlds_computed();
             let mut at = HashMap::new();
             for (x, world) in self.doc.occurrences.iter().zip(joints::occurrence_worlds(self.doc)) {
                 at.entry(x.id).or_insert(world);

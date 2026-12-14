@@ -48,7 +48,7 @@ fn op(h: &mut Harness) -> usize {
 /// Select the operation through its bound field, including reselecting the displayed option.
 fn pick(h: &mut Harness, to: usize) {
     use crate::dialogs::tool_body::{Picks, ToolBody};
-    use solidcraft_panel_layout::form::{Element, Field};
+    use solidcraft_ui_intent::form::{Element, Field};
 
     struct Select(usize);
     impl ToolBody for Select {

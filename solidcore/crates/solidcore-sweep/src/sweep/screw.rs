@@ -93,6 +93,7 @@ use crate::nurbs::b_spline_surface::{
 };
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::cone::Cone;
+use crate::surface::procedural_sweep::ScrewAxialLift;
 use crate::surface::procedural_sweep::{ProceduralSweep, RadialLaw, ScrewMotion};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p8::{self, FaceBuildEnv};
@@ -632,6 +633,27 @@ pub fn offset_screw_support(
     distance: f64,
     tolerance: f64,
 ) -> Result<Surface> {
+    offset_screw_support_with_lift(
+        k,
+        definition,
+        distance,
+        tolerance,
+        ScrewAxialLift::Quadratic,
+    )
+}
+
+/// Make a normal screw support with a selected axial lift representation.
+///
+/// # Errors
+///
+/// Those of [`offset_screw_support`].
+pub fn offset_screw_support_with_lift(
+    k: &Kernel,
+    definition: &ProceduralSweep,
+    distance: f64,
+    tolerance: f64,
+    lift: ScrewAxialLift,
+) -> Result<Surface> {
     if !(distance.is_finite() && tolerance.is_finite() && tolerance > 0.0) {
         return Err(bad(
             "a screw offset needs a finite distance and positive tolerance",
@@ -662,7 +684,14 @@ pub fn offset_screw_support(
         definition.half_angles(),
         source,
     )?;
-    refined_screw_wall(k, &mut offset, definition.definition_map(), tolerance, None)
+    refined_screw_wall(
+        k,
+        &mut offset,
+        definition.definition_map(),
+        tolerance,
+        None,
+        lift,
+    )
 }
 
 /// Try a normal support on a retained wall. Labels read from a file can supply
@@ -705,10 +734,15 @@ pub fn verified_screw_definition<'a>(
                 return Ok(None);
             };
             let canonical = net.canonical()?;
-            let angular = if definition.definition_map().2 {
-                &canonical.u_knots
+            let (angular, degree) = if definition.definition_map().2 {
+                (&canonical.u_knots, canonical.u_degree)
             } else {
-                &canonical.v_knots
+                (&canonical.v_knots, canonical.v_degree)
+            };
+            let lift = match degree {
+                2 => ScrewAxialLift::Quadratic,
+                3 => ScrewAxialLift::Cubic,
+                _ => return Ok(None),
             };
             let originals = definition.half_angles().len();
             let turns = angular.len().saturating_sub(1);
@@ -725,6 +759,7 @@ pub fn verified_screw_definition<'a>(
                 definition.definition_map(),
                 f64::MAX,
                 Some(divisions),
+                lift,
             )?
         } else {
             screw_wall_on_chart(k, definition, definition.definition_map())?
@@ -752,6 +787,29 @@ pub fn continue_screw_support(
     reach: f64,
     extra_turn: f64,
     tolerance: f64,
+) -> Result<Surface> {
+    continue_screw_support_with_lift(
+        k,
+        definition,
+        reach,
+        extra_turn,
+        tolerance,
+        ScrewAxialLift::Quadratic,
+    )
+}
+
+/// Continue a normal screw support using the chart of the original surface.
+///
+/// # Errors
+///
+/// Those of [`continue_screw_support`].
+pub fn continue_screw_support_with_lift(
+    k: &Kernel,
+    definition: &ProceduralSweep,
+    reach: f64,
+    extra_turn: f64,
+    tolerance: f64,
+    lift: ScrewAxialLift,
 ) -> Result<Surface> {
     if !(reach.is_finite()
         && reach > 0.0
@@ -825,7 +883,28 @@ pub fn continue_screw_support(
         definition.definition_map(),
         tolerance,
         None,
+        lift,
     )
+}
+
+/// The axial lift degree of an existing retained normal support.
+#[must_use]
+pub fn retained_screw_lift(surface: &Surface, definition: &ProceduralSweep) -> ScrewAxialLift {
+    let cubic = match surface.kind() {
+        SurfaceKind::BSpline(net) => net.gw_nurb().is_some_and(|net| {
+            (if definition.definition_map().2 {
+                net.p()
+            } else {
+                net.q()
+            }) == 3
+        }),
+        _ => false,
+    };
+    if cubic {
+        ScrewAxialLift::Cubic
+    } else {
+        ScrewAxialLift::Quadratic
+    }
 }
 
 fn refined_screw_wall(
@@ -834,17 +913,19 @@ fn refined_screw_wall(
     chart: ([f64; 2], [f64; 2], bool),
     tolerance: f64,
     divisions: Option<usize>,
+    lift: ScrewAxialLift,
 ) -> Result<Surface> {
     let (a, b, _) = chart;
     if a != [0.0, 0.0] || b != [1.0, 1.0] {
         return Err(bad("refined screw support needs the original chart"));
     }
-    let net = definition.refined_normal_support(
+    let net = definition.refined_normal_support_with_lift(
         k,
         divisions,
         tolerance,
         MAX_STATIONS as usize,
         MAX_NET_POINTS,
+        lift,
     )?;
     let mut surface = Surface::from(net);
     surface.set_sweep_definition(definition.clone());
@@ -2063,6 +2144,157 @@ fn solid(brep: Brep) -> Result<Brep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screw_section_follows_the_cylinder_extension_in_both_orders() {
+        use crate::math::Point2;
+        use crate::surface::cone::Cone;
+        use crate::surface::extend::Continuity;
+        use crate::surface::side::BoxSide;
+
+        let k = Kernel::default();
+        let tolerance = 2.5e-6;
+        let points = [Vec3::new(4.0, 0.0, -0.5), Vec3::new(6.0, 0.0, 0.5)];
+        let profile = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 2],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
+        let definition = ProceduralSweep::create(&profile, motion, &[0.0, 0.25], &[0.125]).unwrap();
+        let wall = offset_screw_support(&k, &definition, -0.2, tolerance).unwrap();
+        let wall_domain = wall.natural_uv_domain_with_nurb(&k).unwrap();
+
+        let cylinder = |radius| {
+            Surface::from(Cone::new_cylinder_bounded(
+                Vec3::new(0.0, 0.0, -0.1),
+                -Vec3::X,
+                -Vec3::Y,
+                radius,
+                0.0,
+                360.0,
+                2.0,
+                false,
+                false,
+                false,
+            ))
+        };
+        let source = cylinder(5.0);
+        let extension = source
+            .extended_sides_keeping_parameters(&k, &BoxSide::ALL, Continuity::Natural, 0.5)
+            .unwrap()
+            .surface;
+        assert!(matches!(extension.kind(), SurfaceKind::BSpline(_)));
+        let cylinder_domain = extension.natural_uv_domain_with_nurb(&k).unwrap();
+
+        for wall_first in [true, false] {
+            let section = wall
+                .offset_screw_cylinder_section(
+                    &k,
+                    &wall_domain,
+                    &source,
+                    &extension,
+                    &cylinder_domain,
+                    tolerance,
+                    wall_first,
+                )
+                .unwrap()
+                .unwrap();
+            let [curve] = section.curves_3d.as_slice() else {
+                panic!("expected one section inside the cylinder's seam and ends");
+            };
+            let [deviation] = section.deviations.as_slice() else {
+                panic!("expected a deviation bound for the section");
+            };
+            assert!(*deviation <= tolerance);
+            let (surfaces, trims) = if wall_first {
+                (
+                    [&wall, &extension],
+                    [section.surface1_uv_curves, section.surface2_uv_curves],
+                )
+            } else {
+                (
+                    [&extension, &wall],
+                    [section.surface1_uv_curves, section.surface2_uv_curves],
+                )
+            };
+            let interval = curve.natural_interval();
+            for (surface, trims) in surfaces.into_iter().zip(trims) {
+                let [Some(trim)] = trims.as_slice() else {
+                    panic!("expected a trim on each surface");
+                };
+                assert_eq!(trim.natural_interval(), interval);
+                for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let t = interval.evaluate(fraction);
+                    let p = curve.evaluate_point(&k, t).unwrap();
+                    let uv = trim.evaluate_point(&k, t).unwrap();
+                    let q = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+                    assert!(p.distance(q) <= *deviation + 1e-12);
+                    assert!((det::hypot(p.x, p.y) - 5.0).abs() <= tolerance);
+                }
+            }
+        }
+
+        assert!(wall
+            .offset_screw_cylinder_section(
+                &k,
+                &wall_domain,
+                &cylinder(5.1),
+                &extension,
+                &cylinder_domain,
+                tolerance,
+                true,
+            )
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn stored_screw_offset_rebuilds_both_axial_lift_degrees() {
+        use crate::surface::procedural_sweep::record::{face_sweep, sweep_of};
+
+        let kernel = Kernel::default();
+        let points = [Vec3::new(4.0, 0.0, -0.5), Vec3::new(6.0, 0.0, 0.5)];
+        let profile = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 2],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
+        let definition =
+            ProceduralSweep::create(&profile, motion, &[0.0, 0.25, 0.5], &[0.125, 0.125]).unwrap();
+        let tolerance = 2.5e-6;
+        for lift in [ScrewAxialLift::Quadratic, ScrewAxialLift::Cubic] {
+            let wall = offset_screw_support_with_lift(&kernel, &definition, -0.2, tolerance, lift)
+                .unwrap();
+            let record = face_sweep(&kernel, &wall).unwrap().unwrap();
+            assert!(record.bound <= tolerance);
+            let mut reopened = wall.clone_for_evaluation().unwrap();
+            reopened.set_sweep_definition(sweep_of(&record).unwrap());
+            let checked = verified_screw_definition(&kernel, &reopened)
+                .unwrap()
+                .unwrap();
+            assert!(checked.is_label());
+            assert_eq!(retained_screw_lift(&reopened, checked), lift);
+            // The read-back label conservatively widens the original bound.
+            // Matching every stored control against the rebuilt chart is the check above.
+            assert!(checked.bound() >= record.bound);
+        }
+    }
 
     #[test]
     fn neighboring_offset_flanks_keep_their_shared_physical_meridian() {

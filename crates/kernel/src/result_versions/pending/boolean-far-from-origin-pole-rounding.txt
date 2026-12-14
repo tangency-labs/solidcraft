@@ -1,1 +1,0 @@
-boolean: account for rational pole coordinate rounding in Surface::find_singularities so intersections and imprints on rational poles far from the origin see exact poles (#29999)
