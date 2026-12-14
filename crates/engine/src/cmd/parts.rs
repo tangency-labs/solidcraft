@@ -3009,6 +3009,13 @@ fn curved_mouth(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(Ho
         let radials = cad_geom::cylinder::quarter_radials(axis.into(), radius).map(Vec3::from);
         let [u, ..] = radials;
         let middle = origin + axis * ((start + end) / 2.0);
+        // A straight edge shared with another face: the wall is opened along its length.
+        let opened = solidcraft_kernel::face_edge_indices(&body.body, face)
+            .into_iter()
+            .any(|edge| query.edge_is_line(edge) && query.edge_faces(edge).into_iter().any(|other| other != face));
+        if opened {
+            return None;
+        }
         // A slot's end or a rounded corner goes only part of the way round, and a hole has air
         // inside its wall and material behind it (a boss the other way about).
         if radials.into_iter().any(|r| body.body.point_lies_on_face(face, middle + r, tol).ok().flatten().is_none()) {
@@ -3024,7 +3031,14 @@ fn curved_mouth(body: &solidcraft_doc::ModelBody, pick: &BorePick) -> Option<(Ho
         let along = cad_geom::cylinder::station(pick.point.0.into(), origin.into(), axis.into());
         let (end_at, outward) = [(start, axis * -1.0), (end, axis)]
             .into_iter()
-            .filter(|(end_at, _)| matches!(body.body.classify_point(origin + axis * *end_at), Ok(solidcraft_kernel::PointClass::Outside)))
+            // A mouth has air beyond it. A drill point also leaves the centre of its rim in air,
+            // with material a little further on.
+            .filter(|(end_at, outward)| {
+                [0.0, 0.75, 1.1, 1.5].into_iter().all(|radii| {
+                    let beyond = origin + axis * *end_at + *outward * (radius * radii);
+                    matches!(body.body.classify_point(beyond), Ok(solidcraft_kernel::PointClass::Outside))
+                })
+            })
             .min_by(|a, b| (a.0 - along).abs().total_cmp(&(b.0 - along).abs()))?;
         let seat = origin + axis * end_at;
         let ends = Some([origin + axis * start, origin + axis * end]);

@@ -46,7 +46,8 @@ pub fn station(p: [f64; 3], axis_point: [f64; 3], axis: [f64; 3]) -> f64 {
 /// Four vectors of length `radius` square across from the unit `axis`, a quarter turn apart.
 #[must_use]
 pub fn quarter_radials(axis: [f64; 3], radius: f64) -> [[f64; 3]; 4] {
-    let other = if axis[0].abs() < 0.9 {
+    let [x, ..] = axis;
+    let other = if x.abs() < 0.9 {
         [1.0, 0.0, 0.0]
     } else {
         [0.0, 1.0, 0.0]
