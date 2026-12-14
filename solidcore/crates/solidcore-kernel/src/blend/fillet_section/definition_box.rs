@@ -1218,3 +1218,41 @@ fn centred_on_with(
     });
     Ok((out, extra))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cancel or the work budget spent is found in a failure's chain of causes and comes out
+    /// as it was raised, so [`reseeded`] passes it through rather than reading it as "not
+    /// proved"; any other failure has none.
+    #[test]
+    fn a_stop_is_found_in_a_failures_causes_and_nothing_else_is() {
+        let cancel = SolidError::cancelled("blend::station");
+        let spent = SolidError::OutOfFuel {
+            operation: "blend::station",
+            spent: 10,
+            limit: 10,
+        };
+        let failed = |cause: Option<SolidError>| {
+            let f = Failure::new(
+                "blend::fillet_section::definition_box",
+                BlendFailure::Defect {
+                    why: "the station did not solve",
+                },
+            );
+            match cause {
+                Some(c) => f.caused_by(c).into_error(),
+                None => f.into_error(),
+            }
+        };
+        for stop in [cancel, spent] {
+            assert_eq!(stop_in(&stop), Some(stop.clone()));
+            assert_eq!(stop_in(&failed(Some(stop.clone()))), Some(stop.clone()));
+            let deeper = failed(Some(failed(Some(stop.clone()))));
+            assert_eq!(stop_in(&deeper), Some(stop));
+        }
+        assert_eq!(stop_in(&failed(None)), None);
+        assert_eq!(stop_in(&failed(Some(failed(None)))), None);
+    }
+}

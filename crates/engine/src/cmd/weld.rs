@@ -4,8 +4,8 @@ use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
     WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams,
-    WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusParams, WeldStatuses, WeldSuppressParams, WeldSuppressed,
-    WeldSymbolPlaceParams, WeldSymbolPlaced,
+    WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSuppressParams,
+    WeldSuppressed, WeldSymbolPlaceParams, WeldSymbolPlaced,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -148,9 +148,21 @@ pub(crate) fn statuses_of(s: &Session, mut doc: solidcraft_doc::Document, cmd: &
                 fits_mm: None,
                 part: None,
                 faces: Vec::new(),
+                notes: Vec::new(),
             };
             match w.status {
-                WeldStatus::Built => {}
+                WeldStatus::Built => {
+                    let notices = w.built.map(|b| b.notices).unwrap_or_default();
+                    entry.notes = notices
+                        .iter()
+                        .filter_map(solidcraft_doc::weld_build::WeldNotice::told)
+                        .map(|t| WeldStatusNote {
+                            code: t.code.to_owned(),
+                            values: t.values.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                            words: t.words.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                        })
+                        .collect();
+                }
                 WeldStatus::NoLongerFits { why, size, fits } => {
                     (entry.status, entry.why, entry.size, entry.fits_mm) =
                         (WeldStatusKind::NoLongerFits, Some(why), Some(size.to_owned()), Some(fits));

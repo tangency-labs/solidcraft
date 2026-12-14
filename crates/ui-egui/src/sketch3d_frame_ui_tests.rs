@@ -826,6 +826,38 @@ fn move_copy_triad_sits_where_the_turned_point_lands() {
     assert!((c.x + 5.0).abs() < 1e-6 && (c.y - 10.0).abs() < 1e-6, "{c:?}");
 }
 
+/// A click or a drag on the triad's Y arrow gives the canvas box the keyboard for Y: a number
+/// typed straight after moves along Y, not along X, the field that had it before (#31989).
+#[test]
+fn move_copy_triad_arrow_gives_the_box_the_keyboard_for_its_distance() {
+    // A click, a drag, and a press and release in a frame of their own with no frame of the
+    // pointer over the arrow first (input queued while the window is busy).
+    for how in ["click", "drag", "queued click"] {
+        let mut h = flat_move("mm");
+        match how {
+            "drag" => h.step(&json!({"drag":[{"gizmo":"y"},{"gizmo":"y","by":[0,8,0]}]})).unwrap(),
+            "click" => h.step(&json!({"click":{"gizmo":"y"}})).unwrap(),
+            _ => {
+                let [x, y] = h.at(&json!({"gizmo":"y"})).unwrap();
+                let pos = egui::pos2(x as f32, y as f32);
+                let button =
+                    |pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                h.frame_with(vec![egui::Event::PointerMoved(pos), button(true), button(false)]);
+            }
+        }
+        h.frames(4);
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the box has the keyboard after a {how}");
+        h.step(&json!({"text":"15 mm"})).unwrap();
+        h.frames(4);
+        let Some(crate::dialogs::Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+            panic!("the sketch move")
+        };
+        let length = |text: &str| crate::length_input::eval(&h.app.session.doc, text, solidcraft_engine::doc::expr::Kind::Length).ok();
+        assert_eq!(y, "15 mm", "typed after a {how} on the Y arrow");
+        assert!(length(x).is_some_and(|v| v.abs() < 1e-9), "X stays 0 after a {how} on the Y arrow: {x}");
+    }
+}
+
 /// Click `points` in turn, each a world point the 3D tools must take as given, within `tol` (a
 /// snapped vertex is exact; a point on the sketch plane is as exact as the pixel under it).
 fn click_world(h: &mut crate::scenario::Harness, points: &[[f64; 3]], tol: f64) {
@@ -1210,10 +1242,10 @@ fn parallel_takes_one_preselected_3d_line_then_a_planar_line() {
 fn a_tool_that_refuses_a_3d_line_does_not_keep_it_preselected() {
     // The pick is put straight into the running tool, so the per-frame stale-pick filter
     // (`drop_gone_picks`) is what decides, not the seed: tools that refuse a 3D line drop it,
-    // Parallel and Perpendicular keep it.
+    // Parallel and Perpendicular keep it, and Coincident, which holds a 3D point on one (#30208).
     for (cmd, kept) in [
         ("sketch.constraint.tangent", false),
-        ("sketch.constraint.coincident", false),
+        ("sketch.constraint.coincident", true),
         ("sketch.constraint.parallel", true),
         ("sketch.constraint.perpendicular", true),
     ] {
