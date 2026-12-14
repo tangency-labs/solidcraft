@@ -157,8 +157,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // the views of a design as plain data: kinds, the set a design keeps open, the saved form (no UI toolkit)
     ("views", Class::Shared),
     // one Craft app live inside another's window, as its own process: shared GPU textures and a
-    // private channel (docs/embedding-protocol.md); FieldCraft takes it from a SolidCraft tag (#30799)
-    ("craft-embed", Class::Shared),
+    // private channel (docs/docking-protocol.md); FieldCraft takes it from a SolidCraft tag (#30799)
+    ("craft-dock", Class::Shared),
     // apps and tooling
     ("solidcraft", Class::Exempt),
     ("cli", Class::Exempt),

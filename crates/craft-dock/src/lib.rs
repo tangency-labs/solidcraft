@@ -1,0 +1,69 @@
+//! craft-dock: run one egui/wgpu app inside another, as a separate process.
+//!
+//! The guest draws its whole interface with its own code into GPU textures that both processes
+//! can see; the host shows the latest one in a panel and forwards input. A small private channel
+//! carries lifecycle, frame handoff, input and tool sets. Every app links this one crate and can
+//! play either role, so A can open B and B can open A.
+//!
+//! Layers, bottom up:
+//!
+//! - [`channel`]: the inherited, private byte channel and how a guest is started.
+//! - [`protocol`]: the messages.
+//! - [`surface`]: shared GPU textures (Vulkan on Linux, Direct3D 12 on Windows, Metal on macOS).
+//! - [`locate`]: finding another Craft app's program on this computer.
+//! - [`guest`] / [`host`]: the two roles, independent of any UI toolkit beyond `egui::Event`.
+//! - [`eframe_guest`]: a real `eframe::App` run as a guest, with its window's MSAA and depth.
+//! - [`ui`]: egui glue: draw an egui interface offscreen (guest), show a guest in a panel (host).
+//! - [`stats`]: frame-rate counters in the log.
+//! - [`app`]: a ready-made shell so one `ui` function runs standalone, hosts, or is hosted.
+
+pub mod app;
+pub mod channel;
+pub mod commands;
+pub mod design;
+pub mod document;
+pub mod eframe_guest;
+pub mod guest;
+pub mod host;
+pub mod locate;
+pub mod look;
+pub mod protocol;
+pub mod stats;
+pub mod surface;
+pub mod surfaces;
+pub mod tool_sets;
+pub mod ui;
+pub mod view;
+
+use std::fmt;
+
+/// Anything that can go wrong setting up or running a docking.
+#[derive(Debug)]
+pub struct Error(pub String);
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error(format!("channel: {e}"))
+    }
+}
+
+impl From<surface::SurfaceError> for Error {
+    fn from(e: surface::SurfaceError) -> Self {
+        Error(format!("shared texture: {e}"))
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub use channel::is_docked;
+pub use guest::{Guest, GuestEvent};
+pub use host::{Host, HostConfig, HostEvent};
+pub use protocol::ToolSet;
