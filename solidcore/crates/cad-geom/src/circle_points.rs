@@ -1,7 +1,8 @@
 //! Points on one circle in the plane, and lines straight out from a circle's centre: the
 //! plain-number steps a drawing's pitch circle (a centre line circle through hole centres, with a
 //! radial centre line through each hole) is built from. The circle through three points is the
-//! kernel's (`three_point_circle`); these choose the three and check the rest against it.
+//! kernel's (`three_point_circle`); these choose the three and check the rest against it, or find
+//! the ends of points that lie on one line instead (a centre line through hole centres).
 
 use crate::prelude::*;
 use cad_values::Vec2;
@@ -32,6 +33,24 @@ pub fn spread_three(points: &[Vec2], tol: f64) -> Option<[usize; 3]> {
     let c = farthest(&|p| off_line(a, along, p).abs())?;
     // A NaN `tol` never says "on one line": the points then fail the circle check instead.
     (!(off_line(a, along, *points.get(c)?).abs() <= tol)).then_some([0, b, c])
+}
+
+/// The ends of `points` that lie on one line, as indices: the point farthest from the first, then
+/// the point farthest from that one (of points as far, the last listed). On one line the point
+/// farthest from any of them is an end, and the point farthest from an end is the other end.
+/// `None` when there are no points.
+#[must_use]
+pub fn line_ends(points: &[Vec2]) -> Option<[usize; 2]> {
+    let farthest_from = |from: Vec2| {
+        points
+            .iter()
+            .enumerate()
+            .max_by(|(_, p), (_, q)| p.dist(from).total_cmp(&q.dist(from)))
+            .map(|(i, _)| i)
+    };
+    let a = farthest_from(*points.first()?)?;
+    let b = farthest_from(*points.get(a)?)?;
+    Some([a, b])
 }
 
 /// The first of `points` farther than `tol` off the circle of `radius` about `centre`, and how far
@@ -129,6 +148,26 @@ mod tests {
             Some([0, 3, 2]),
             "just past the tolerance"
         );
+    }
+
+    /// The ends of points on one line are found whatever order they come in, a middle point
+    /// first included; one point is both ends, and no points have none.
+    #[test]
+    fn the_ends_of_points_on_one_line_are_found() {
+        let line = [
+            Vec2::new(20.0, 10.0),
+            Vec2::new(40.0, 20.0),
+            Vec2::new(0.0, 0.0),
+            Vec2::new(30.0, 15.0),
+        ];
+        assert_eq!(
+            line_ends(&line),
+            Some([2, 1]),
+            "a middle point listed first"
+        );
+        assert_eq!(line_ends(&line[1..]), Some([1, 0]));
+        assert_eq!(line_ends(&[Vec2::new(3.0, 4.0)]), Some([0, 0]));
+        assert_eq!(line_ends(&[]), None);
     }
 
     /// Each point is checked; the first one off is named with how far off it is, and the boundary

@@ -570,11 +570,11 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
 }
 
 /// Finish, from a placing tool's card or a right-click on the sheet (D08): the tool in hand keeps
-/// what it made and is put away. Center Line first adds what its picks make, and stays in hand,
-/// saying why, when the engine refuses them. Only Cancel (Escape, the card's close button) drops
-/// picks. Whether a panel closed.
+/// what it made and is put away. Center Line with a line or circle started keeps it and stays in
+/// hand for the next one ([`centre_line::finish_set`]). Only Cancel (Escape, the card's close
+/// button) drops picks. Whether a panel closed.
 pub(crate) fn finish_tool(app: &mut SolveApp) -> bool {
-    if placing_centre_line(app) && !centre_line::finish(app) {
+    if placing_centre_line(app) && centre_line::finish_set(app) {
         return false;
     }
     close_panel(app)
