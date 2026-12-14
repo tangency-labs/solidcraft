@@ -484,3 +484,23 @@ fn a_nested_mirror_in_a_turned_component_is_the_image_of_where_the_copy_is() {
     let (x, y) = (centre[0].as_f64().unwrap_or(f64::NAN), centre[1].as_f64().unwrap_or(f64::NAN));
     assert!(x.abs() < 1e-6 && (y - 10.0).abs() < 1e-6, "{x}, {y}: {measured}");
 }
+
+/// #32379 review: a feature that names no bodies is carried by the Moves of its own component's
+/// bodies; an earlier body in another component that stays put does not stop the carry. The hole
+/// drawn at x = 20, the plate moved by -50: mirrored over YZ, the holes are at x = -30 and +30.
+/// Before, the other component's box counted as one of the hole's bodies, the Move did not move
+/// it, and the copy was the image of the drawn hole (x = -20).
+#[test]
+fn a_body_in_another_component_that_stays_leaves_the_mirrored_copy_carried() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [300, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
+    let plate = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    let hole = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": [plate], "translate": [-50, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": [hole], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [30.0, 20.0]]);
+}

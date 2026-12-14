@@ -27519,10 +27519,15 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
     } else {
         effective_participants(st, src).into_owned()
     };
-    // Every body there now, for a feature that names none, is every body made before it: one
-    // made later is none of its bodies, and its Moves or transfers do not carry the feature.
+    // Every body there now, for a feature that names none, is every body of its default scope
+    // (its component's, as a boolean takes them) made before it: one made later, or in another
+    // component, is none of its bodies, and its Moves or transfers do not carry the feature.
     let names: Vec<&str> = if scope.is_empty() || scope.iter().any(|b| b == "*") {
-        st.bodies.iter().filter(|b| !b.envelope && doc.feature_index(b.feature).is_none_or(|i| i <= from)).map(|b| b.name.as_str()).collect()
+        st.bodies
+            .iter()
+            .filter(|b| b.in_default_scope(src) && doc.feature_index(b.feature).is_none_or(|i| i <= from))
+            .map(|b| b.name.as_str())
+            .collect()
     } else {
         scope.iter().map(String::as_str).collect()
     };
