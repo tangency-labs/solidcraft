@@ -309,9 +309,22 @@ fn wipe(b: &mut dyn Backend) -> Result<(), String> {
     let pl = exec(b, "parameters.list", json!({}))?;
     let users: Vec<String> =
         pl["parameters"].as_array().into_iter().flatten().filter(|p| p["source"] == "user").filter_map(|p| p["name"].as_str().map(String::from)).collect();
-    // Later parameters may use earlier ones: delete from the end.
-    for n in users.iter().rev() {
-        exec(b, "parameters.delete", json!({"name": n}))?;
+    // A parameter another one uses can't go first, whatever order they were made in (an edit
+    // outside the code may have made an earlier one use a later one): retry until none is left.
+    let mut left: Vec<String> = users.into_iter().rev().collect();
+    while !left.is_empty() {
+        let mut next = Vec::new();
+        let mut last = String::new();
+        for n in &left {
+            if let Err(e) = exec(b, "parameters.delete", json!({"name": n})) {
+                last = e;
+                next.push(n.clone());
+            }
+        }
+        if next.len() == left.len() {
+            return Err(last);
+        }
+        left = next;
     }
     Ok(())
 }
@@ -325,6 +338,9 @@ fn provenance(calls: &[CallRec]) -> Value {
     for c in calls {
         if let Some((k, id)) = &c.made {
             ids.insert(k.clone(), json!(id));
+            if let Some(n) = c.result["name"].as_str() {
+                ids.insert(format!("name:{n}"), json!(id));
+            }
         }
         if c.sites.is_empty() {
             continue;
@@ -361,10 +377,25 @@ fn provenance(calls: &[CallRec]) -> Value {
 }
 
 /// The feature ids a stored code's last run gave each site key: its rerun's plan.
+/// A feature is matched by its site key first, then by its name (`name:X`), so restructuring
+/// the code (a loop rewritten, a block moved into a helper) keeps the ids of features whose
+/// names stay; the keys of earlier runs are kept too, so moving a line back gets its ids back.
 fn plan_of(st: Option<&Value>) -> BTreeMap<String, u64> {
     st.and_then(|s| s["prov"]["ids"].as_object())
         .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_u64()?))).collect())
         .unwrap_or_default()
+}
+
+/// A run's site keys and names, with the earlier runs' keys whose ids nothing took this time.
+fn merged_ids(mut prov: Value, earlier: &BTreeMap<String, u64>) -> Value {
+    let Some(ids) = prov["ids"].as_object_mut() else { return prov };
+    let taken: BTreeSet<u64> = ids.values().filter_map(Value::as_u64).collect();
+    for (k, v) in earlier {
+        if !ids.contains_key(k) && !taken.contains(v) && !k.starts_with("name:") {
+            ids.insert(k.clone(), json!(v));
+        }
+    }
+    prov
 }
 
 struct Ran {
@@ -377,6 +408,7 @@ struct Ran {
 /// Clear the design and run `source`. `keep`: the result stays (and the code is stored);
 /// else the design is put back as it was. Any error, or a feature left failing, rolls back.
 fn run_code(b: &mut dyn Backend, ctx: &CallContext, source: &str, keep: bool, plan: BTreeMap<String, u64>) -> Result<Ran, Value> {
+    let earlier = plan.clone();
     let start = Undo::begin(b);
     if let Err(e) = wipe(b) {
         start.rollback(b, 0);
@@ -408,7 +440,7 @@ fn run_code(b: &mut dyn Backend, ctx: &CallContext, source: &str, keep: bool, pl
         let e = json!({"name": "FeatureFailed", "message": "the code left features failing", "failing": snap["failing"]});
         return Err(fail(b, start, e));
     }
-    let prov = provenance(&out.calls);
+    let prov = merged_ids(provenance(&out.calls), &earlier);
     if keep {
         if let Err(e) = store(b, &json!({"lang": "ts", "source": source, "prov": prov, "baseline": baseline_of(&snap)})) {
             return Err(fail(b, start, json!({"name": "Internal", "message": e})));

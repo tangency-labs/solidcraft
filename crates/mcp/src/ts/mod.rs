@@ -271,11 +271,16 @@ pub(crate) fn set_design_code(b: &mut dyn Backend, a: &Map<String, Value>, opts:
 
 /// After a tool that may change the design: a code-backed design's code takes the change (or
 /// says why it can't). The reply gets one more text block, `code: {...}`.
-pub(crate) fn with_code(b: &mut dyn Backend, ctx: &CallContext, mut reply: Value) -> Value {
+pub(crate) fn with_code(b: &mut dyn Backend, ctx: &CallContext, mut reply: Value, dry_run: bool) -> Value {
     let b = if let Some(active) = b.batch_backend() { active } else { b };
     let c = code::reconcile(b, ctx);
     if c["status"] == "none" {
         return reply;
+    }
+    if dry_run && let Some(content) = reply.get_mut("content").and_then(Value::as_array_mut) {
+        content.push(json!({"type": "text", "text": "code: this design is code-backed, and a dry run shows the window's change alone. Made for real, \
+a parameter change reruns the code, so what the code computes from that parameter (`L.value`) follows it: to see that, change it with \
+set_design_code {edits} (rolled back on error) or make the change and undo it."}));
     }
     if let Some(content) = reply.get_mut("content").and_then(Value::as_array_mut) {
         content.push(json!({"type": "text", "text": format!("code: {}", c)}));

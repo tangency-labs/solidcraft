@@ -147,4 +147,19 @@ call("set_design_code", {"source": ENC}, quiet=True); ie = ids()
 b, err = call("set_design_code", {"edits": [{"old": "vents(5, 8);", "new": "vents(7, 8);"}]})
 ie2 = ids()
 check(not err and all(ie2.get(k) == v for k, v in ie.items()) and "Vent7" in ie2 and ie2["Vent7"] not in ie.values(), f"vents(7, 8): the 5 vents and the rest keep their ids, Vent6/Vent7 are new ({[(k, ie.get(k), ie2[k]) for k in ie2 if k.startswith('Vent')]})")
+
+# I. Restructuring the code (the corners forEach written as a for loop): site keys change, the names don't: ids kept by name.
+call("set_design_code", {"source": ENC}, quiet=True); ia = ids()
+b, err = call("set_design_code", {"edits": [{"old": "corners.forEach(([i, j], k) => standoff(`Standoff${k + 1}`, i * sx, j * sy));",
+                                            "new": "for (let k = 0; k < 4; k++) { const [i, j] = corners[k]; standoff(`Standoff${k + 1}`, i * sx, j * sy); }"}]})
+ib = ids()
+check(not err and ib == ia, f"a loop rewritten (forEach -> for): every feature keeps its id, by name ({sum(ia[k] == ib.get(k) for k in ia)}/{len(ia)})")
+# J. A parameter made in the window that an earlier one then uses: the rerun still clears the design (dependency order).
+cc("parameters.add", {"name": "top_z", "expression": "45 mm"})
+cc("parameters.change", {"name": "H", "expression": "top_z - 10 mm"})
+b, err = call("set_design_code", {"revert": True})
+check(not err and not failing(), f"revert with H = top_z - 10 (an earlier parameter using a later one): the design clears and reruns ({b[0][:160] if err else ''})")
+# K. A dry run of a parameter change on a code-backed design says the code would rerun.
+b, err = call("batch", {"commands": [{"command": "set_parameter", "params": {"name": "L", "expression": "140 mm"}}], "dry_run": True})
+check(any("dry run shows the window's change alone" in x for x in b), "dry run on a code-backed design: says a real change reruns the code")
 print("\nFAILED:" if fails else "\nALL PASS", fails)

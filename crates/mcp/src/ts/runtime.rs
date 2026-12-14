@@ -161,7 +161,8 @@ pub(crate) fn run_planned(code: &str, exec_cmd: RunCommand, stop: Arc<AtomicBool
             let path = sites.iter().map(|&i| keys.get(i).map_or("?", String::as_str)).collect::<Vec<_>>().join(" > ");
             sites.reverse();
             let key = (!path.is_empty() && may_make(&id)).then(|| format!("{path} #{}", made_at.lock().map(|m| m.get(&path).copied().unwrap_or(0)).unwrap_or(0) + 1));
-            if let Some(planned) = key.as_ref().and_then(|k| plan.get(k)) {
+            let by_name = || p.get("name").and_then(Value::as_str).and_then(|n| plan.get(&format!("name:{n}")));
+            if let Some(planned) = key.as_ref().and_then(|k| plan.get(k).or_else(by_name)) {
                 let _ = exec_cmd("__plan_id", json!({"id": planned}));
             }
             match exec_cmd(&id, p) {

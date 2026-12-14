@@ -1279,23 +1279,23 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "compare_picture" => return compare_picture(b, a, opts),
         "batch" => {
             let r = batch(b, a, opts, ctx);
-            return crate::ts::with_code(b, ctx, r);
+            return crate::ts::with_code(b, ctx, r, a.get("dry_run").and_then(serde_json::Value::as_bool) == Some(true));
         }
         "run_script" => {
             let r = crate::ts::run_script(b, a, opts, ctx);
-            return crate::ts::with_code(b, ctx, r);
+            return crate::ts::with_code(b, ctx, r, a.get("rollback").and_then(serde_json::Value::as_bool) == Some(true));
         }
         "model_as_code" => return crate::ts::model_as_code(b, a, opts, ctx),
         "set_design_code" => return crate::ts::set_design_code(b, a, opts, ctx),
         "check_parameters" => return check_parameters(b, a, opts),
         "execute" => {
             let r = execute(b, a, opts, ctx);
-            return crate::ts::with_code(b, ctx, r);
+            return crate::ts::with_code(b, ctx, r, false);
         }
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
         "call_command" => {
             let r = call_command(b, a, opts, ctx);
-            return crate::ts::with_code(b, ctx, r);
+            return crate::ts::with_code(b, ctx, r, false);
         }
         "inspect_design" if opts.compact => inspect_design_compact(b, a),
         _ => dispatch(b, name, a),

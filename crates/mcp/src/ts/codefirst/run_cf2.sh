@@ -5,7 +5,7 @@ ARM=$1; N=$2; R=/home/bherbruck/storytold/ts-spike-agent; O=$R/codefirst/runs2/$
 MAIN=/home/bherbruck/tlabs/ts-spike-main-bin/solidcraft-cli; CF=/home/bherbruck/tlabs/cf-bin3/solidcraft-cli; S=/home/bherbruck/tlabs/cf-start2
 case $ARM in
   MJ) BIN=$CF; START=$S/mount2.scprt; FILE=mount.scprt; BRIEF=$R/exp/brief_hard.txt;;
-  EJ) BIN=$CF; START=$S/enclosure.scprt; FILE=enclosure.scprt; BRIEF=$R/codefirst/brief_enc.txt;;
+  EJ|EK) BIN=$CF; START=$S/enclosure.scprt; FILE=enclosure.scprt; BRIEF=$R/codefirst/brief_enc.txt;;
   DJ) BIN=$CF; START=$S/dwg.scprt; FILE=mount.scprt; BRIEF=$R/codefirst/brief_dwg.txt;;
   DG) BIN=$MAIN; START=$S/dwg.scprt; FILE=mount.scprt; BRIEF=$R/codefirst/brief_dwg.txt;;
 esac
@@ -21,6 +21,6 @@ cd /home/bherbruck/ts-agent-cwd/cf2-$ARM$N && env -u CLAUDE_CODE_CHILD_SESSION -
 echo "$ARM$N exit $?"
 case $ARM in
   MJ) ssh -o BatchMode=yes ms-a2 "python3 ~/tlabs/ts-exp-grade-hard.py $MAIN $W /home/bherbruck/tlabs/oracle2.scprt; python3 ~/tlabs/cf-exp/cf_status.py $CF $W/mount_v2.scprt T '12 mm'" > $O/grade.json;;
-  EJ) ssh -o BatchMode=yes ms-a2 "python3 ~/tlabs/cf-grade-enc.py $MAIN $CF $W /home/bherbruck/tlabs/cf-start/enclosure_oracle.scprt; python3 ~/tlabs/cf-exp/cf_status.py $CF $W/enclosure_v2.scprt H '40 mm'" > $O/grade.json;;
+  E?) ssh -o BatchMode=yes ms-a2 "python3 ~/tlabs/cf-grade-enc.py $MAIN $CF $W /home/bherbruck/tlabs/cf-start/enclosure_oracle.scprt; python3 ~/tlabs/cf-exp/cf_status.py $CF $W/enclosure_v2.scprt H '40 mm'" > $O/grade.json;;
   D*) ssh -o BatchMode=yes ms-a2 "python3 ~/tlabs/cf-exp/grade_dwg.py $MAIN $CF $W $S/dwg_oracle.scprt; python3 ~/tlabs/cf-exp/cf_status.py $CF $W/mount_v2.scprt T '12 mm'" > $O/grade.json;;
 esac 2>> $O/stderr.txt
