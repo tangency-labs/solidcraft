@@ -74,6 +74,7 @@ impl TextFrame {
     }
 
     /// The smallest box on `axes`' axes that holds this one.
+    #[must_use]
     pub fn on_axes_of(&self, axes: &TextFrame) -> TextFrame {
         let mut frame = TextFrame {
             extent: [f64::MAX, f64::MIN, f64::MAX, f64::MIN],
@@ -98,9 +99,8 @@ impl TextFrame {
         let [left, top, right, bottom] =
             margins.map(|m| if m.is_finite() && m > 0.0 { m } else { 0.0 });
         let inset = |lo: f64, hi: f64, a: f64, b: f64| {
-            let (lo, hi) = (lo + a, hi - b);
-            if lo <= hi {
-                (lo, hi)
+            if lo + a <= hi - b {
+                (lo + a, hi - b)
             } else {
                 ((lo + hi) * 0.5, (lo + hi) * 0.5)
             }
@@ -152,6 +152,11 @@ pub struct TableLines {
 /// it unless that is the outline, so no line crosses a merged cell.
 pub fn table_lines(table: &TextFrame, cells: &[[f64; 4]], widths: TableLines) -> Vec<Line> {
     let [_, right, top, bottom] = table.extent;
+    // The header line is under the first row: the nearest bottom of a cell that starts at the top.
+    let first_row = cells
+        .iter()
+        .filter_map(|&[_, _, t0, t1]| ((t0 - top).abs() <= NEAR).then_some(t1))
+        .fold(f64::INFINITY, f64::min);
     let mut lines = Vec::new();
     if let Some(width) = widths.outline {
         lines.push(Line {
@@ -168,7 +173,7 @@ pub fn table_lines(table: &TextFrame, cells: &[[f64; 4]], widths: TableLines) ->
                 width,
             });
         }
-        let under = if (t0 - top).abs() <= NEAR {
+        let under = if (t0 - top).abs() <= NEAR && (t1 - first_row).abs() <= NEAR {
             widths.header.or(widths.rows)
         } else {
             widths.rows
@@ -339,7 +344,9 @@ pub fn dimension_lines(
         }
     }
     lines.retain(|l| {
-        l.windows(2).any(|w| sq(w[1] - w[0]) > 1e-18) && l.iter().all(|p| p.is_finite())
+        l.windows(2)
+            .any(|w| matches!(w, [a, b] if sq(*b - *a) > 1e-18))
+            && l.iter().all(|p| p.is_finite())
     });
     Some(lines)
 }
@@ -377,6 +384,9 @@ mod tests {
             close(at, Vec2::new(10.0, 5.0)) && width == 0.0,
             "{at:?} {width}"
         );
+        // One margin wider than the box: the text stays on the box's middle, not past its side.
+        let (at, _) = frame.anchor([30.0, 0.0, 0.0, 0.0], Align::Middle, Align::Start, false);
+        assert!(close(at, Vec2::new(10.0, 0.0)), "{at:?}");
     }
 
     #[test]
@@ -439,6 +449,33 @@ mod tests {
             header,
             [Line {
                 points: vec![Vec2::new(0.0, 5.0), Vec2::new(20.0, 5.0)],
+                closed: false,
+                width: 0.3
+            }]
+        );
+        // Three rows, the left cell spanning the first two: the header line is under the first
+        // row only, and not through the merged cell.
+        let mut tall = TextFrame::turned(0.0);
+        tall.include(Vec2::new(0.0, 0.0));
+        tall.include(Vec2::new(20.0, 15.0));
+        let cells = [
+            [0.0, 10.0, 0.0, 10.0],
+            [10.0, 20.0, 0.0, 5.0],
+            [10.0, 20.0, 5.0, 10.0],
+            [0.0, 20.0, 10.0, 15.0],
+        ];
+        let header = table_lines(
+            &tall,
+            &cells,
+            TableLines {
+                header: Some(0.3),
+                ..TableLines::default()
+            },
+        );
+        assert_eq!(
+            header,
+            [Line {
+                points: vec![Vec2::new(10.0, 5.0), Vec2::new(20.0, 5.0)],
                 closed: false,
                 width: 0.3
             }]

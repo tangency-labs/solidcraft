@@ -313,6 +313,9 @@ pub struct KicadText {
     /// A text box's width in millimetres: its text is wrapped between words to fit it when it is
     /// drawn (after its variables are expanded), and each line is set by the justification.
     pub wrap: Option<f64>,
+    /// A footprint's dimension text, which is kept with the board's (it is in board coordinates):
+    /// the index of its footprint in the board's, whose variables (`${REFERENCE}`) it reads.
+    pub footprint: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -592,6 +595,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                                 push_stroke_segments(stroke, &transform, &mut segments)?;
                             }
                         }
+                        let owner = board.footprints.len();
                         board.footprints.push(footprint);
                         for (text, lines) in dimensions {
                             if board.graphics.len().saturating_add(lines.len()) > MAX_GRAPHICS {
@@ -603,7 +607,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                                 if board.texts.len() >= MAX_TEXTS {
                                     board.warnings.push("additional board text was skipped".into());
                                 } else {
-                                    board.texts.push(text);
+                                    board.texts.push(KicadText { footprint: Some(owner), ..text });
                                 }
                             }
                         }
@@ -839,6 +843,7 @@ fn expand_text_variables(board: &mut KicadBoard, root: &Expr<'_>) {
             .iter()
             .filter_map(|text| {
                 let budget = Budget::new();
+                let footprint = footprint.or_else(|| text.footprint.and_then(|i| board.footprints.get(i)));
                 let resolve = |name: &str, depth: usize| vars.resolve(name, &text.layer, footprint, depth, &budget);
                 let expanded = expand_variables(&text.text, 0, &budget, &resolve);
                 if budget.spent() {
@@ -3581,7 +3586,8 @@ fn text_regions(text: &KicadText, origin: Vec2, angle: f64) -> Vec<Region2> {
     // `size` gives the height and the (possibly different) glyph width.
     let wider = (text.width / text.height).max(1e-9);
     // A text box's lines are wrapped to its width and each set by its justification.
-    let wrapped = text.wrap.map(|limit| {
+    // Text the sketch layer refuses as too long is not measured word by word first.
+    let wrapped = text.wrap.filter(|_| text.text.chars().nth(solidcraft_sketch::MAX_TEXT_CHARS).is_none()).map(|limit| {
         style.align = if text.left {
             solidcraft_sketch::TextAlign::Left
         } else if text.right {
@@ -4906,7 +4912,24 @@ fn parse_text(expr: &Expr<'_>, text_index: usize) -> Option<KicadText> {
             }
         }
     }
-    Some(KicadText { text, at: [x, y, angle], unlocked, layer, height, width, thickness, bold, italic, mirror, left, right, top, bottom, wrap: None })
+    Some(KicadText {
+        text,
+        at: [x, y, angle],
+        unlocked,
+        layer,
+        height,
+        width,
+        thickness,
+        bold,
+        italic,
+        mirror,
+        left,
+        right,
+        top,
+        bottom,
+        wrap: None,
+        footprint: None,
+    })
 }
 
 /// A text box (`gr_text_box`, `fp_text_box`): its text, anchored inside the box at the corner,
@@ -5115,20 +5138,27 @@ fn dimension_lines(expr: &Expr<'_>, text: Option<[f64; 2]>) -> Option<Vec<KicadS
     if [p0.x, p0.y, p1.x, p1.y].iter().any(|v| !v.is_finite() || v.abs() > MAX_NUMBER) {
         return None;
     }
+    // A size the file leaves out is 0; one it gives that cannot be read leaves the lines out.
+    let size = |e: Option<&Expr<'_>>, name: &str| -> Option<f64> {
+        match e.and_then(|e| field(e, name)) {
+            None => Some(0.0),
+            Some(_) => number(e, name),
+        }
+    };
     let style = field(expr, "style");
     let width = number(style, "thickness").filter(|w| *w > 0.0)?;
     let sizes = annotation::DimensionStyle {
-        arrow_length: number(style, "arrow_length").unwrap_or(0.0),
-        extension_offset: number(style, "extension_offset").unwrap_or(0.0),
-        extension_height: number(style, "extension_height").unwrap_or(0.0),
+        arrow_length: size(style, "arrow_length")?,
+        extension_offset: size(style, "extension_offset")?,
+        extension_height: size(style, "extension_height")?,
         inward: style.and_then(|e| field(e, "arrow_direction")).and_then(|e| children(e).get(1)).and_then(atom) == Some("inward"),
     };
-    let height = number(Some(expr), "height").unwrap_or(0.0);
+    let height = size(Some(expr), "height")?;
     let dimension = match kind {
         "aligned" => annotation::Dimension::Aligned { height },
-        "orthogonal" => annotation::Dimension::Orthogonal { height, level: number(Some(expr), "orientation").unwrap_or(0.0) == 0.0 },
+        "orthogonal" => annotation::Dimension::Orthogonal { height, level: size(Some(expr), "orientation")? == 0.0 },
         "leader" => annotation::Dimension::Leader,
-        "radial" => annotation::Dimension::Radial { leader_length: number(Some(expr), "leader_length").unwrap_or(0.0) },
+        "radial" => annotation::Dimension::Radial { leader_length: size(Some(expr), "leader_length")? },
         "center" => annotation::Dimension::Center,
         _ => return None,
     };

@@ -1304,12 +1304,31 @@ fn footprint_dimensions_and_older_dimensions() {
         r#"(footprint "R" (layer "F.Cu") (at 10 5 90) (dimension (type center) (layer "F.SilkS") (pts (xy 0 0) (xy 2 0)) (style (thickness 0.2))))"#,
     );
     assert!(same_bounds(placed, [-2.0, -2.0, 2.0, 2.0]), "{placed:?}");
+    // Its text is kept with the board's text but still reads its footprint's variables.
+    let (board, _) = texts_of(
+        r#"(footprint "Lib:Part" (layer "F.Cu") (at 10 5 90)
+          (property "Reference" "R7" (at 0 -3) (layer "F.Fab") (hide yes) (effects (font (size 1 1))))
+          (property "Value" "10k" (at 0 3) (layer "F.Fab") (hide yes) (effects (font (size 1 1))))
+          (dimension (type aligned) (layer "F.SilkS") (pts (xy 0 0) (xy 2 0)) (height 1) (style (thickness 0.2))
+            (gr_text "${REFERENCE} ${VALUE}" (at 1 -2) (layer "F.SilkS") (effects (font (size 1 1))))))"#,
+    );
+    assert_eq!(board, vec!["R7 10k"]);
     let source = format!(
         r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -20 -20) (end 20 20) (layer "Edge.Cuts"))
           (dimension 20 (width 0.15) (layer "F.SilkS") (gr_text "20 mm" (at 0 -6) (layer "F.SilkS") {FONT})
             (feature1 (pts (xy 10 0) (xy 10 -5))) (crossbar (pts (xy 10 -5) (xy -10 -5)))))"#
     );
     let board = parse_kicad_board(source.as_bytes(), "old.kicad_pcb").unwrap();
+    assert_eq!(board.texts.len(), 1);
+    assert_eq!(board.warnings, ["1 dimension is in a form the import cannot lay out, so only its text is drawn"]);
+    // A size given but unreadable is not taken as 0: the dimension brings its text only.
+    let source = format!(
+        r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -20 -20) (end 20 20) (layer "Edge.Cuts"))
+          (dimension (type aligned) (layer "F.SilkS") (pts (xy 0 0) (xy 2 0)) (height nan) (style (thickness 0.2))
+            (gr_text "2 mm" (at 1 -2) (layer "F.SilkS") {FONT})))"#
+    );
+    let board = parse_kicad_board(source.as_bytes(), "nan.kicad_pcb").unwrap();
+    assert!(board.graphics.iter().all(|g| g.layer == "Edge.Cuts"), "{:?}", board.graphics);
     assert_eq!(board.texts.len(), 1);
     assert_eq!(board.warnings, ["1 dimension is in a form the import cannot lay out, so only its text is drawn"]);
 }
