@@ -2499,7 +2499,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Not upstream: the combine radius of two vertex definitions in units of their summed
     /// tolerances: [`EXACT_TOL_FACTOR`] when both are exactly placed (each source object a
     /// vertex, an edge on a line or a face on a plane), upstream's `VD_TOL_FACTOR`
-    /// otherwise.
+    /// otherwise. A native vertex pair also fixes its event without an inexact solve:
+    /// keep a separate crossing definition outside its summed zones, even if that crossing
+    /// is solved on curved geometry. Deleting it at the wider solve radius can erase the
+    /// periodic boundary connection beside the native seam vertex (#19253).
     fn vertex_combine_factor(
         &self,
         brep: &impl ProtoBrep<O>,
@@ -2510,11 +2513,19 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let d = self.vd_ref(vd)?;
             Ok(exactly_placed(brep, d.src_topo(1)) && exactly_placed(brep, d.src_topo(2)))
         };
-        Ok(if exact(vd1)? && exact(vd2)? {
-            EXACT_TOL_FACTOR
-        } else {
-            VD_TOL_FACTOR
-        })
+        let native_pair = |vd: VertexDefId| -> Result<bool> {
+            let d = self.vd_ref(vd)?;
+            Ok([d.src_topo(1), d.src_topo(2)]
+                .into_iter()
+                .all(|o| o.is_some_and(|o| o.class_kind() == ClassObjectKind::Vertex)))
+        };
+        Ok(
+            if (exact(vd1)? && exact(vd2)?) || native_pair(vd1)? || native_pair(vd2)? {
+                EXACT_TOL_FACTOR
+            } else {
+                VD_TOL_FACTOR
+            },
+        )
     }
 
     /// Not upstream: the combine radius of two edge definitions of one proto edge in units

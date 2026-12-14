@@ -36,6 +36,49 @@ fn near(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-7 * b.abs().max(1.0)
 }
 
+fn polygon_prism(points: &[[f64; 2]], height: f64) -> Body {
+    let outline: Vec<_> = (0..points.len())
+        .map(|i| Curve::Line {
+            start: [points[i][0], points[i][1], 0.0],
+            end: [
+                points[(i + 1) % points.len()][0],
+                points[(i + 1) % points.len()][1],
+                0.0,
+            ],
+        })
+        .collect();
+    extrude(
+        &outline,
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+fn circle_prism(center: [f64; 2], radius: f64, height: f64) -> Body {
+    // The seam starts at the leftmost point, on the narrow part of these cuts.
+    let outline = [Curve::Arc {
+        center: [center[0], center[1], 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [-1.0, 0.0, 0.0],
+        radius,
+        start: 0.0,
+        end: TAU,
+    }];
+    extrude(
+        &outline,
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
 /// The body in a gzipped `.smb` file.
 fn smb_gz(gz: &[u8]) -> Body {
     let mut smb = Vec::new();
@@ -57,6 +100,60 @@ fn two_overlapping_boxes() {
     assert!(near(volume(&d), 7.0), "{}", volume(&d));
     let i = boolean(a(), b(), BooleanOp::Intersect).unwrap().unwrap();
     assert!(near(volume(&i), 1.0), "{}", volume(&i));
+}
+
+/// #19253: a coplanar copy of the quadrilateral's lower edge reaches the disc at two
+/// nearby points. Its own source edge gives no crossing angle and must not absorb the
+/// farther point into the native corner through the 0.01 mm capture distance.
+#[test]
+fn coplanar_edge_copy_keeps_near_disc_exits_distinct() {
+    all_fixes();
+    let stock = polygon_prism(&[[1.97, -1.0], [2.0, 0.0], [2.2, 1.0], [0.0, 0.0]], 2.0);
+    let tool = circle_prism([1.849_998, 0.0], 0.15, 1.0);
+    let cut = boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // Stock area is 2; the shallow lower edge excludes a 3.8671308608e-7
+    // circular segment from the cutter's disc.
+    let want = 3.929_314_552_007_316;
+    assert!((volume(&cut) - want).abs() < 5e-8, "{}", volume(&cut));
+}
+
+/// The same copied-edge crossing in a separate five-sided wedge: its shallow lower
+/// wall excludes a 3.39993887577e-7 mm² segment of the cutter's disc.
+#[test]
+fn coplanar_edge_copy_keeps_wedge_disc_exits_distinct() {
+    all_fixes();
+    let stock = polygon_prism(
+        &[
+            [-1.0, -1.0],
+            [-1.0 / 32.0, -1.0],
+            [0.0, 0.0],
+            [0.0, 1.0],
+            [-1.0, 1.0],
+        ],
+        2.0,
+    );
+    let tool = circle_prism([-0.145_01, 0.0], 0.145, 1.0);
+    let cut = boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let want = 3.902_698_354_452_162;
+    assert!((volume(&cut) - want).abs() < 5e-8, "{}", volume(&cut));
+}
+
+/// Two independent shallow edges cross at (1, 0). The copied-edge exemption
+/// must leave their real crossing and the overlapping triangular prism intact.
+#[test]
+fn independent_shallow_edges_keep_their_crossing() {
+    all_fixes();
+    let lower = polygon_prism(&[[0.0, -1.0], [2.0, -1.0], [2.0, 0.01], [0.0, -0.01]], 1.0);
+    let upper = polygon_prism(&[[0.0, 0.01], [2.0, -0.01], [2.0, 1.0], [0.0, 1.0]], 1.0);
+    let joined = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
+    let report = joined.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // Each prism has volume 2; their triangular overlap is area 0.01.
+    assert!((volume(&joined) - 3.99).abs() < 1e-7, "{}", volume(&joined));
 }
 
 /// A coarse operand can carry a wide tolerance on an edge well away from the join.
@@ -14304,4 +14401,99 @@ fn issue_32310_trimmed_surf_of_extrusion_union_within_boundary_tol() {
         (v_direct2 - v_rec2).abs() < 1e-4,
         "arch+arch vol={v_direct2} vs record={v_rec2}"
     );
+}
+
+/// Replay the original `nia_diag_quad` construction and call order for #19253.
+/// The cutter's seam is at +X, beside the quad's (2, 0) corner, and each subtraction
+/// takes a copy of one shared stock. Moving the seam to -X changes this fixture.
+#[test]
+fn a_coplanar_disc_cut_with_its_seam_next_to_the_corner_stays_distinct() {
+    all_fixes();
+    let quad = [[1.97, -1.0], [2.0, 0.0], [2.2, 1.0], [0.0, 0.0]];
+    let outline: Vec<Curve> = (0..4)
+        .map(|i| {
+            let a = quad[i];
+            let b = quad[(i + 1) % 4];
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    let stock = extrude(
+        &outline,
+        [0.0, 0.0, 1.0],
+        2.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let cutter = |cx: f64, radius: f64| {
+        let circle = [Curve::Arc {
+            center: [cx, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.0,
+            end: TAU,
+        }];
+        extrude(
+            &circle,
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let roundtrip = |body: Body| {
+        let (record, _) = body.to_record().unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    let mut failures = Vec::new();
+    // Keep the two earlier successful calls too: this is the original run's order.
+    for (cx, radius, recorded, expected) in [
+        (1.84999, 0.15, false, 3.9293144833557623),
+        (1.84999, 0.15, true, 3.9293144833557623),
+        (1.849998, 0.15, false, 3.9293145520073156),
+        (1.849998, 0.15, true, 3.9293145520073156),
+    ] {
+        let a = if recorded {
+            roundtrip(stock.copy().unwrap())
+        } else {
+            stock.copy().unwrap()
+        };
+        let b = if recorded {
+            roundtrip(cutter(cx, radius))
+        } else {
+            cutter(cx, radius)
+        };
+        let result = boolean(a, b, BooleanOp::Subtract);
+        let actual = result
+            .as_ref()
+            .map(|body| body.as_ref().map(|body| body.volume(1e-8)));
+        let detail = session::take_failure_detail();
+        eprintln!("QUAD cx={cx} radius={radius} recorded={recorded}: {actual:?} detail={detail:?}");
+        // Shoelace area of the quad is 2. Only its edge 100x - 3y = 200
+        // clips the disc: subtract the disc area minus that circular cap, 1 deep.
+        // The constants above evaluate 4 - pi*r² + r²*acos(q/r) - q*sqrt(r²-q²),
+        // where q=(2-cx)/sqrt(1.0009); they are independent analytic oracles.
+        if let Ok(Some(body)) = &result {
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "cx={cx} recorded={recorded}: {}",
+                report.text
+            );
+        }
+        match actual {
+            Ok(Some(Ok(measured))) if (measured - expected).abs() < 5e-8 => {}
+            other => failures.push(format!(
+                "cx={cx} recorded={recorded}: {other:?}, expected {expected}; detail={detail:?}"
+            )),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

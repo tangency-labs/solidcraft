@@ -437,7 +437,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// two classifications onto edges are the crossing of those two edges; any other point
     /// is known to its tolerance alone. Not upstream (tangency-labs/solidcore#3339): `along`
     /// says, for `pc1` and `pc2`, whether the interval runs along the seam its end lies on
-    /// ([`runs_along_seam`]): the curve does not cross that seam there, so it fixes no reach
+    /// ([`runs_along_edge`]): the curve does not cross that seam there, so it fixes no reach
     /// along it.
     ///
     /// # Errors
@@ -705,8 +705,24 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // (the curve the interval lies on, and its parameter at this end)
             let crossing = classification1.curve().map(|c| (c, ci1.interval.min()));
             let along = [
-                runs_along_seam(geometry, &ci1.start, &ci1.mid, &ci2.start, &ci2.mid)?,
-                runs_along_seam(geometry, &ci2.start, &ci2.mid, &ci1.start, &ci1.mid)?,
+                runs_along_edge(
+                    k,
+                    geometry,
+                    (curve_of(geometry, cc_curve)?, &this_ivl, tol),
+                    &ci1.start,
+                    &ci1.mid,
+                    &ci2.start,
+                    &ci2.mid,
+                )?,
+                runs_along_edge(
+                    k,
+                    geometry,
+                    (curve_of(geometry, cc_curve)?, &this_ivl, tol),
+                    &ci2.start,
+                    &ci2.mid,
+                    &ci1.start,
+                    &ci1.mid,
+                )?,
             ];
             match split_soft(self.find_or_create_proto_vertex_crossing(
                 k,
@@ -738,8 +754,24 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // (the curve the interval lies on, and its parameter at this end)
             let crossing = classification1.curve().map(|c| (c, ci1.interval.max()));
             let along = [
-                runs_along_seam(geometry, &ci1.end, &ci1.mid, &ci2.end, &ci2.mid)?,
-                runs_along_seam(geometry, &ci2.end, &ci2.mid, &ci1.end, &ci1.mid)?,
+                runs_along_edge(
+                    k,
+                    geometry,
+                    (curve_of(geometry, cc_curve)?, &this_ivl, tol),
+                    &ci1.end,
+                    &ci1.mid,
+                    &ci2.end,
+                    &ci2.mid,
+                )?,
+                runs_along_edge(
+                    k,
+                    geometry,
+                    (curve_of(geometry, cc_curve)?, &this_ivl, tol),
+                    &ci2.end,
+                    &ci2.mid,
+                    &ci1.end,
+                    &ci1.mid,
+                )?,
             ];
             match split_soft(self.find_or_create_proto_vertex_crossing(
                 k,
@@ -3317,7 +3349,7 @@ fn edge_direction<O: ClassObject>(
 /// so its two crossings 1.4e-4 apart are one point with the end of the line the two touch
 /// along). Of several crossings the one known worst counts. Not upstream
 /// (tangency-labs/solidcore#3339): an edge `along` marks (the interval runs along that seam,
-/// [`runs_along_seam`]) is not crossed there and gives no crossing. Any other point has the ball
+/// [`runs_along_edge`]) is not crossed there and gives no crossing. Any other point has the ball
 /// of its tolerance.
 #[allow(clippy::too_many_arguments)] // the point, what fixes it and how well
 fn crossing_region<O: ClassObject>(
@@ -3408,11 +3440,18 @@ fn crossing_region<O: ClassObject>(
 /// edge: a ring joined on the rim of a disc of its radius, overlapping it by 0.01, made the
 /// two ends of the 0.01 of seam the bodies share one proto vertex, and refused the join.
 ///
+/// Not upstream (#19253): any whole interval proved to run along the edge cannot cross
+/// that edge at its end. Surface intersections need this too: their line or circle can
+/// reproduce a native edge with a different parameterization and no copied-edge identity.
+/// The opposite edge or face still supplies its own crossing reach.
+///
 /// # Errors
 ///
-/// Those of the edge's use walk.
-fn runs_along_seam<O: ClassObject>(
+/// Those of the edge's use walk and the certified interval enclosure.
+fn runs_along_edge<O: ClassObject>(
+    k: &Kernel,
     geometry: &impl ProtoBrep<O>,
+    (curve, interval, tolerance): (&Curve, &Extent1d, f64),
     end: &PointClassification<O>,
     mid: &PointClassification<O>,
     other_end: &PointClassification<O>,
@@ -3425,6 +3464,26 @@ fn runs_along_seam<O: ClassObject>(
         return Ok(false);
     }
     if other_end.point_class() == PointClassType::Vertex {
+        return Ok(true);
+    }
+    // A surface intersection can reproduce a native edge without copied-edge identity.
+    // Its whole interval, rather than its midpoint, must certify that shared run.
+    let certified = match geometry
+        .edge_curve(e)
+        .flatten()
+        .and_then(|c| geometry.curve(c))
+    {
+        Some(edge_curve) => crate::intersect::curve_class::p3::curve_piece_runs_along_edge(
+            k,
+            geometry,
+            (e, edge_curve),
+            curve,
+            interval,
+            tolerance,
+        )?,
+        None => false,
+    };
+    if certified {
         return Ok(true);
     }
     if other_mid.point_class() != PointClassType::Face {

@@ -1,0 +1,1 @@
+boolean: a disc cut beside a native seam keeps distinct exit definitions and recognizes uncopied shared curve runs (#19253)

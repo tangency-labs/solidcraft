@@ -4697,7 +4697,7 @@ pub(super) fn snap_tangent_touch_to_end<O: ClassObject>(
 /// # Errors
 ///
 /// An unresolved handle; those of the evaluations and of the drops.
-fn curve_piece_runs_along_edge<O: ClassObject>(
+pub(crate) fn curve_piece_runs_along_edge<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ClassGeometry<O>,
     (edge, edge_crv): (O, &Curve),
