@@ -14052,6 +14052,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             nearest.is_some_and(|(t, slack)| depth > t + slack)
         };
         if accept & PROFILES != 0 && accept & (EDGES | FACES) == 0 {
+            let whole_texts = !crate::sketch_text::one_letter() && app.dialog.as_ref().is_none_or(|d| d.picks_whole());
             for sid in visible_sketches(app) {
                 let Some(ss) = st.sketch(sid) else { continue };
                 for (pi, p) in ss.profiles.iter().enumerate() {
@@ -14072,6 +14073,11 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                             .unwrap_or_default()
                     };
                     let takes = if bx.crossing { parts.iter().any(|part| bx.takes(&to2(part))) } else { bx.takes(&to2(&boundary)) };
+                    // A text's counters (the inside of an O) stay out of a marquee, as a click
+                    // on a letter leaves them (#4753, #32588), unless Shift picks single letters.
+                    if takes && whole_texts && crate::sketch_text::is_counter(&app.session, sid, pi) {
+                        continue;
+                    }
                     if takes && (regions_through || profile_shows(proj, ss, p, &bx, &boundary, &hidden)) {
                         out.push(Sel::Profile { sketch: sid, index: pi });
                     }
@@ -15801,6 +15807,40 @@ mod tests {
         assert!(far > 10200.0, "the far plane lies beyond the route: {far}");
         assert!(scene_radius(&h.app) < 500.0, "the pick radius stays at the bodies' scale: {}", scene_radius(&h.app));
         assert!(min_zoom_distance(&h.app) < 1.0, "the zoom floor stays at the bodies' scale: {}", min_zoom_distance(&h.app));
+    }
+
+    #[test]
+    fn a_marquee_over_a_text_leaves_the_letters_counters_out() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let sketch = h.app.session.active_sketch.expect("the sketch");
+        h.app.run("sketch.text", json!({"text":"O","at":[0,0],"height":10})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[3,5,0],"distance":60}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let screen = |x, y| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+        let profiles = &crate::open_meshing::session_world(&h.app.session).sketch(sketch).expect("sketch").profiles.len();
+        assert_eq!(*profiles, 2, "the ring of the O and its counter");
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-10.0, 20.0), screen(20.0, -10.0)), false, true);
+        let taken: Vec<usize> =
+            h.app.session.selection.iter().filter_map(|s| if let Sel::Profile { index, .. } = s { Some(*index) } else { None }).collect();
+        assert_eq!(taken.len(), 1, "only the letter, not its counter: {:?}", h.app.session.selection);
+        assert!(!crate::sketch_text::is_counter(&h.app.session, sketch, taken[0]));
+
+        // A line across the O cuts its counter too: the pieces of the counter stay out.
+        h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[-2, 3.6], [12, 3.6]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.session.selection.clear();
+        h.frames(3);
+        let pieces = crate::open_meshing::session_world(&h.app.session).sketch(sketch).expect("sketch").profiles.len();
+        assert_eq!(pieces, 4, "two pieces of the ring and two of the counter");
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-10.0, 20.0), screen(20.0, -10.0)), false, true);
+        let taken: Vec<usize> =
+            h.app.session.selection.iter().filter_map(|s| if let Sel::Profile { index, .. } = s { Some(*index) } else { None }).collect();
+        assert_eq!(taken.len(), 2, "only the letter's pieces: {:?}", h.app.session.selection);
+        assert!(taken.iter().all(|&i| !crate::sketch_text::is_counter(&h.app.session, sketch, i)));
     }
 
     #[test]

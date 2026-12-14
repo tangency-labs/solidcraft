@@ -4124,6 +4124,7 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -4190,6 +4191,7 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -4292,6 +4294,7 @@ fn pattern_along_x(feature: u64) -> FeatureKind {
         placements: Vec::new(),
         components: Vec::new(),
         occurrences: Vec::new(),
+        seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
     }
@@ -4511,7 +4514,8 @@ fn a_grouped_modelled_thread_cuts_and_checks_each_target_once() {
         assert_eq!(state.bodies.len(), 1);
         let flanks = state.bodies[0]
             .body
-            .record()
+            .try_record()
+            .unwrap()
             .faces
             .iter()
             .filter(|f| {
@@ -5535,10 +5539,10 @@ fn more_profiles_apart_than_one_tool_holds_join_into_several_tools() {
     let bodies: Vec<kernel::Body> = tools.iter().map(|t| t.body.clone()).collect();
     // The kernel builds a body of all 1,100 apart shells: the cap of 1,024 shells holds a record
     // that comes from outside the kernel, not one the kernel builds itself (#23997).
-    let one = kernel::join_apart(&bodies).map(|joined| joined.map(|b| b.record().shells.len()));
+    let one = kernel::join_apart(&bodies).map(|joined| joined.map(|b| b.try_record().unwrap().shells.len()));
     assert_eq!(one, Ok(Some(1100)));
     let joined = super::join_apart_tools(tools).unwrap();
-    let shells: Vec<usize> = joined.iter().map(|t| t.body.record().shells.len()).collect();
+    let shells: Vec<usize> = joined.iter().map(|t| t.body.try_record().unwrap().shells.len()).collect();
     assert_eq!(shells, vec![550, 550]);
     assert_eq!(joined.iter().map(|t| t.body.face_count()).sum::<usize>(), 6 * 1100);
 }
@@ -7982,6 +7986,7 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -8228,6 +8233,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -8360,6 +8366,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
         placements: Vec::new(),
         components: Vec::new(),
         occurrences: Vec::new(),
+        seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
     };
@@ -11157,6 +11164,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -11707,6 +11715,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -11795,6 +11804,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -12866,6 +12876,7 @@ fn saved_named_body_pattern_without_marker_rebuilds() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: true,
                 body_name_template: None,
@@ -13524,6 +13535,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -13799,6 +13811,7 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -15526,7 +15539,7 @@ fn ok_refuses_its_previews_round_with_the_words_building_it_gives() {
         return;
     }
     let mut imported = Document::new("refused round");
-    let step: Arc<str> = kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+    let step: Arc<str> = std::fs::read_to_string(kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap().into();
     let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
     let block = imported.add_feature(kind, Some("Block")).unwrap();
     imported.feature_mut(block).unwrap().body_names = vec!["Block".into()];

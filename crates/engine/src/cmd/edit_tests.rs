@@ -5,12 +5,18 @@ use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_geom::MeshGeom;
 
 use crate::{EngineError, Sel, Session};
 
 fn run(s: &mut Session, id: &str, params: Value) -> Value {
     s.execute(id, &params).unwrap_or_else(|e| panic!("{id} {params}: {e}"))
+}
+
+/// The timeline folder `timeline.group` made, as its reply names it.
+fn new_folder(s: &mut Session, params: Value) -> ObjectId {
+    ObjectId::from_json(&run(s, "timeline.group", params)["group"]).unwrap()
 }
 
 #[test]
@@ -709,6 +715,31 @@ fn redefine_keeps_allocator_above_component_and_occurrence_ids() {
 }
 
 #[test]
+fn redefine_names_the_edit_and_the_transfer_that_needs_the_missing_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 20, "body_name": "Stock"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [45, -5], "p1": [55, 45]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"name": "Divide", "sketch": "Slot", "distance": 30, "operation": "cut"}));
+    run(&mut s, "component.create", json!({"name": "Parts", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Stock (1)"], "component": "Parts"}));
+
+    // A shallower cut leaves one body, so the transfer loses its second piece.
+    let edit = json!({"feature": "Divide", "command": "solid.extrude", "params": {"sketch": "Slot", "distance": 10, "operation": "cut"}});
+    let before = s.doc.clone();
+    let error = s.execute("timeline.redefine", &edit).unwrap_err().to_string();
+    for detail in ["Divide", "Stock (1)", "BodyTransfer1", "Suppress or delete"] {
+        assert!(error.contains(detail), "{error}");
+    }
+    assert_eq!(*s.doc, *before);
+
+    run(&mut s, "timeline.suppress", json!({"feature": "BodyTransfer1"}));
+    run(&mut s, "timeline.redefine", edit);
+    assert_eq!(s.model.state().bodies.len(), 1);
+}
+
+#[test]
 fn redefine_cannot_publish_a_second_transfer_that_breaks_existing_ownership() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"Base"}));
@@ -989,7 +1020,7 @@ fn timeline_reorders_selected_features_as_one_block_and_removes_folders_in_one_s
     assert_eq!(names(&s), vec!["Second", "First", "Third"]);
     run(&mut s, "edit.undo", json!({}));
 
-    let first = run(&mut s, "timeline.group", json!({"name": "One", "features": ["First"]}))["group"].as_u64().unwrap();
+    let first = new_folder(&mut s, json!({"name": "One", "features": ["First"]}));
     run(&mut s, "edit.undo", json!({}));
     assert!(s.doc.timeline_groups.is_empty(), "creating a folder is undoable");
     run(&mut s, "edit.redo", json!({}));
@@ -1087,7 +1118,7 @@ fn timeline_move_many_is_atomic_and_one_undo_step() {
 
     let child = run(&mut s, "timeline.group", json!({"name": "Child", "features": ["Second"]}))["group"].as_u64().unwrap();
     let before_parent = (*s.doc).clone();
-    let parent = run(&mut s, "timeline.group", json!({"name": "Parent", "groups": [group, child]}))["group"].as_u64().unwrap();
+    let parent = new_folder(&mut s, json!({"name": "Parent", "groups": [group, child]}));
     assert!(s.doc.timeline_groups.iter().filter(|folder| folder.parent == Some(parent)).count() == 2);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(*s.doc, before_parent, "creating a parent for selected folders is one undo step");
@@ -1183,7 +1214,7 @@ fn timeline_move_many_with_allow_errors_moves_block_into_folder_and_lists_broken
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Base"}));
     run(&mut s, "solid.chamfer", json!({"edges": [[10, 5, 10]], "distance": 1, "name": "Bevel"}));
-    let group = run(&mut s, "timeline.group", json!({"name": "Body", "features": ["Base", "Bevel"]}))["group"].as_u64().unwrap();
+    let group = new_folder(&mut s, json!({"name": "Body", "features": ["Base", "Bevel"]}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2, "name": "Extension"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, -5], "p1": [15, 15]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -1262,8 +1293,8 @@ fn timeline_move_many_with_active_true_reports_features_broken_after_marker_adva
 fn timeline_folders_can_nest_and_reject_cycles() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Base"}));
-    let root = run(&mut s, "timeline.group", json!({"name": "Root"}))["group"].as_u64().unwrap();
-    let child = run(&mut s, "timeline.group", json!({"name": "Child", "parent": root}))["group"].as_u64().unwrap();
+    let root = new_folder(&mut s, json!({"name": "Root"}));
+    let child = new_folder(&mut s, json!({"name": "Child", "parent": root}));
     assert_eq!(s.doc.timeline_groups.iter().find(|group| group.id == child).unwrap().parent, Some(root));
     run(&mut s, "timeline.move_to_group", json!({"groups": [child], "group": null}));
     assert_eq!(s.doc.timeline_groups.iter().find(|group| group.id == child).unwrap().parent, None);
@@ -1338,9 +1369,9 @@ fn timeline_keys_prefer_exact_case_and_refuse_an_ambiguous_fallback() {
 #[test]
 fn timeline_delete_takes_a_folder_with_its_features_and_nested_folders() {
     let mut s = four_boxes();
-    let outer = run(&mut s, "timeline.group", json!({"name": "Outer", "features": ["Second"]}))["group"].as_u64().unwrap();
-    let inner = run(&mut s, "timeline.group", json!({"name": "Inner", "features": ["Third"], "parent": outer}))["group"].as_u64().unwrap();
-    let keep = run(&mut s, "timeline.group", json!({"name": "Keep", "features": ["Fourth"]}))["group"].as_u64().unwrap();
+    let outer = new_folder(&mut s, json!({"name": "Outer", "features": ["Second"]}));
+    let inner = new_folder(&mut s, json!({"name": "Inner", "features": ["Third"], "parent": outer}));
+    let keep = new_folder(&mut s, json!({"name": "Keep", "features": ["Fourth"]}));
     let before = s.doc.clone();
 
     let out = run(&mut s, "timeline.delete", json!({"groups": [outer]}));
@@ -1362,7 +1393,7 @@ fn timeline_delete_takes_a_folder_with_its_features_and_nested_folders() {
     run(&mut s, "timeline.delete", json!({"groups": [inner], "features": ["First"]}));
     assert_eq!(feature_names(&s), ["Second", "Fourth"]);
     assert_eq!(s.doc.timeline_groups.iter().map(|group| group.name.as_str()).collect::<Vec<_>>(), ["Outer", "Keep"]);
-    let empty = run(&mut s, "timeline.group", json!({"name": "Empty"}))["group"].as_u64().unwrap();
+    let empty = new_folder(&mut s, json!({"name": "Empty"}));
     assert_eq!(run(&mut s, "timeline.delete", json!({"groups": [empty]}))["deleted"], json!([]));
     assert!(!s.doc.timeline_groups.iter().any(|group| group.id == empty));
 
@@ -1380,14 +1411,13 @@ fn timeline_delete_takes_a_folder_with_its_features_and_nested_folders() {
 fn component_delete_takes_the_timeline_folders_it_empties() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"name": "Base", "corner": [0, 0, -20], "length": 10, "width": 10, "height": 10}));
-    let keep = run(&mut s, "timeline.group", json!({"name": "Keep", "features": ["Base"]}))["group"].as_u64().unwrap();
-    let empty = run(&mut s, "timeline.group", json!({"name": "Empty"}))["group"].as_u64().unwrap();
+    let keep = new_folder(&mut s, json!({"name": "Keep", "features": ["Base"]}));
+    let empty = new_folder(&mut s, json!({"name": "Empty"}));
     run(&mut s, "component.create", json!({"name": "Part A", "activate": true}));
     run(&mut s, "solid.box", json!({"name": "Box A", "corner": [0, 0, 0], "length": 20, "width": 20, "height": 10}));
     run(&mut s, "solid.box", json!({"name": "Box B", "corner": [30, 0, 0], "length": 20, "width": 20, "height": 10}));
-    let outer = run(&mut s, "timeline.group", json!({"name": "Parts", "features": ["Box A", "Box B"]}))["group"].as_u64().unwrap();
-    let folder =
-        run(&mut s, "timeline.group", json!({"name": "Part A folder", "features": ["Box A", "Box B"], "parent": outer}))["group"].as_u64().unwrap();
+    let outer = new_folder(&mut s, json!({"name": "Parts", "features": ["Box A", "Box B"]}));
+    let folder = new_folder(&mut s, json!({"name": "Part A folder", "features": ["Box A", "Box B"], "parent": outer}));
     run(&mut s, "component.activate", json!({"component": 0}));
     let folders = |s: &Session| s.doc.timeline_groups.iter().map(|g| g.id).collect::<Vec<_>>();
     assert_eq!(folders(&s), [keep, empty, outer, folder]);
@@ -3515,7 +3545,7 @@ fn feature_and_folder_names_count_characters_not_bytes() {
         assert!(error.contains("1…128 characters"), "{command}: {error}");
     }
     // A new folder is given such a name too.
-    let made = run(&mut s, "timeline.group", json!({"name": too_long.chars().skip(1).collect::<String>()}))["group"].as_u64().unwrap();
+    let made = new_folder(&mut s, json!({"name": too_long.chars().skip(1).collect::<String>()}));
     assert_eq!(s.doc.timeline_groups.iter().find(|g| g.id == made).map(|g| g.name.chars().count()), Some(128));
     // A design with such names is saved and opens again.
     let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).map_err(|e| e.to_string());
@@ -4441,7 +4471,7 @@ fn timeline_folders_stop_at_what_a_design_file_holds() {
     let mut s = Session::default();
     let cap = solidcraft_doc::MAX_FEATURES;
     let folders = (0..cap as u64 - 1).map(|i| solidcraft_doc::TimelineGroup {
-        id: 1_000 + i,
+        id: ObjectId::numbered(1_000 + i),
         name: format!("Folder{i}"),
         parent: None,
         features: Vec::new(),

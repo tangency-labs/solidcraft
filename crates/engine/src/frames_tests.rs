@@ -3517,3 +3517,13 @@ fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
         }
     }
 }
+
+#[test]
+fn every_body_key_of_the_frames_table_is_looked_up_without_its_spaces() {
+    use crate::frames::{BODY_NAME_KEYS, K, table};
+    for spec in crate::cmd::command_specs() {
+        for (key, kind) in table(spec.id) {
+            assert!(!matches!(kind, K::Body) || BODY_NAME_KEYS.contains(key), "{}: `{key}` names bodies", spec.id);
+        }
+    }
+}

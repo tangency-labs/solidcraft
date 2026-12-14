@@ -852,7 +852,7 @@ fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
     let dir = std::env::temp_dir().join(format!("solidcraft-27101-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("block.step");
-    std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+    std::fs::copy(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH, &path).unwrap();
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.apply_off_thread = Some(Duration::ZERO);
@@ -1167,6 +1167,131 @@ fn a_batch_of_readings_sent_to_a_tab_behind_is_answered_beside_the_window() {
     twin.app.drain_control(&twin.ctx);
     let at_once = at_once.try_recv().expect("answered at once");
     assert_eq!(untimed(&beside["result"]), untimed(&at_once["result"]));
+    let slot = twin.app.docs.slot(0).unwrap();
+    assert!(*doc == *slot.session.doc, "the same design");
+    assert_eq!(history, slot.session.undo.len(), "the same history");
+}
+
+/// A batch of readings with its times asked for (`flag`: `timings` or `profile`), in the design
+/// of [`crate::control::tests::joint_drive_design`]: a sweep of the arm (`sweep`), then the
+/// clearance at a gap.
+fn timed_readings(sweep: serde_json::Value, flag: &str) -> serde_json::Value {
+    let step = |command: &str, params: serde_json::Value| json!({"command": command, "params": params});
+    let mut request = json!({"commands": [
+        step("inspect.sweep_clearance", sweep),
+        step("inspect.clearance", json!({"clearance": 50})),
+    ]});
+    request[flag] = json!(true);
+    request
+}
+
+/// Whether a timed batch's `total_ms` is at least the sum of its rows' `ms` (to their rounding).
+fn counts_every_row(v: &serde_json::Value) -> bool {
+    let sum: f64 = v["result"]["timings"].as_array().into_iter().flatten().filter_map(|row| row["ms"].as_f64()).sum();
+    v["result"]["total_ms"].as_f64().is_some_and(|total| total + 0.01 >= sum)
+}
+
+/// A timed batch's reply without its timing rows, and those rows' steps (`index`, `command`).
+fn without_rows(v: &serde_json::Value) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let mut v = v.clone();
+    let rows = v["result"].as_object_mut().and_then(|o| o.remove("timings")).and_then(|rows| rows.as_array().cloned()).unwrap_or_default();
+    (untimed(&v), rows.iter().map(|row| json!([row["index"], row["command"]])).collect())
+}
+
+/// An agent looking for its slow steps sends its readings with `"timings": true` (or `profile`):
+/// such a batch of one `inspect.sweep_clearance` ran on the window thread, and held it for ten
+/// minutes on a large assembly (#32483), while the same batch without times was answered on a
+/// copy. Its readings are now answered ahead on a copy too: the batch leaves the window thread,
+/// the clearance check says it reused no pair, though a check run here then finds every pair
+/// measured (by the copy), so the window measured none; each reading's timing row is the copy's
+/// time, which `total_ms` counts. The reply but for its times, the design and its history are
+/// those of the batch run at once on the window thread.
+#[test]
+fn a_timed_batch_of_readings_is_answered_beside_the_window() {
+    for flag in ["timings", "profile"] {
+        let send = |h: &mut Harness, request: &serde_json::Value| {
+            let (req, reply) = crate::control::ControlRequest::new("engine.batch", request.clone());
+            assert!(req.ticket.take());
+            (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+        };
+        let (mut h, arm, _) = crate::control::tests::joint_drive_design();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let request = timed_readings(json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30}), flag);
+        let base = h.app.session.doc.clone();
+        let (left, reply) = send(&mut h, &request);
+        assert!(left.is_none(), "{flag}: the batch leaves the window thread");
+        assert!(std::sync::Arc::ptr_eq(&base, &h.app.session.doc), "{flag}: nothing runs while it computes");
+        let beside = answered(&mut h, &reply);
+        assert_eq!(beside["result"]["completed"], 2, "{flag}: {beside}");
+        let check = &beside["result"]["results"][1];
+        let tested = check["pairs_tested"].as_u64().unwrap_or_default();
+        assert!(tested > 0, "{flag}: the clearance check tests pairs: {check}");
+        assert_eq!(check["pairs_reused"].as_u64(), Some(0), "{flag}: measured once, on the copy: {check}");
+        let rows = beside["result"]["timings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), 2, "{flag}: {beside}");
+        for row in &rows {
+            assert!(row["ms"].as_f64().is_some_and(|ms| ms >= 0.0), "{flag}: {row}");
+            assert_eq!(row["profile"].is_object(), flag == "profile", "{flag}: {row}");
+        }
+        assert!(counts_every_row(&beside), "{flag}: total_ms counts the copy's time too: {beside}");
+        let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let here = h.app.run("inspect.clearance", json!({"clearance": 50})).unwrap();
+        assert_eq!(here["pairs_reused"].as_u64(), Some(tested), "{flag}: the window's own check finds every pair measured: {here}");
+
+        let (mut twin, ..) = crate::control::tests::joint_drive_design();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        assert!(*base == *twin.app.session.doc, "the design the batch was sent for");
+        let (req, at_once) = send(&mut twin, &request);
+        twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+        let at_once = at_once.try_recv().expect("answered at once");
+        assert_eq!(without_rows(&beside), without_rows(&at_once), "{flag}");
+        assert!(*doc == *twin.app.session.doc, "{flag}: the same design");
+        assert_eq!(history, twin.app.session.undo.len(), "{flag}: the same history");
+    }
+}
+
+/// The same timed batch of readings sent to a tab behind the shown one is answered beside the
+/// window too, as there.
+#[test]
+fn a_timed_batch_of_readings_sent_to_a_tab_behind_is_answered_beside_the_window() {
+    let request = |document: &str| {
+        let slide = json!({"occurrence": "Arm:1", "direction": [0, 1, 0], "from": 0, "to": 20, "step": 10});
+        let mut request = timed_readings(slide, "timings");
+        request["document"] = json!(document);
+        request
+    };
+    let (mut h, tx, document) = mechanism_behind(true);
+    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
+    let (req, reply) = crate::control::ControlRequest::new("engine.batch", request(&document));
+    tx.send(req).unwrap();
+    h.app.drain_control(&h.ctx);
+    let slot = h.app.docs.slot(0).unwrap();
+    assert!(slot.jobs.chat_jobs.job.is_some(), "the batch leaves the window thread");
+    assert!(std::sync::Arc::ptr_eq(&base, &slot.session.doc), "nothing runs while it computes");
+    let beside = answered(&mut h, &reply);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["completed"], 2, "{beside}");
+    let check = &beside["result"]["results"][1];
+    let tested = check["pairs_tested"].as_u64().unwrap_or_default();
+    assert!(tested > 0, "the clearance check tests pairs: {check}");
+    assert_eq!(check["pairs_reused"].as_u64(), Some(0), "measured once, on the copy: {check}");
+    assert_eq!(beside["result"]["timings"].as_array().map(Vec::len), Some(2), "{beside}");
+    assert!(counts_every_row(&beside), "total_ms counts the copy's time too: {beside}");
+    let slot = h.app.docs.slot_mut(0).unwrap();
+    let (doc, history) = (slot.session.doc.clone(), slot.session.undo.len());
+    let here = slot.session.execute("inspect.clearance", &json!({"clearance": 50})).unwrap();
+    assert_eq!(here["pairs_reused"].as_u64(), Some(tested), "the tab's own check finds every pair measured: {here}");
+
+    let (mut twin, tx, document) = mechanism_behind(false);
+    assert!(*base == *twin.app.docs.slot(0).unwrap().session.doc, "the design the batch was sent for");
+    let (req, at_once) = crate::control::ControlRequest::new("engine.batch", request(&document));
+    tx.send(req).unwrap();
+    twin.app.drain_control(&twin.ctx);
+    let at_once = at_once.try_recv().expect("answered at once");
+    assert_eq!(without_rows(&beside), without_rows(&at_once));
     let slot = twin.app.docs.slot(0).unwrap();
     assert!(*doc == *slot.session.doc, "the same design");
     assert_eq!(history, slot.session.undo.len(), "the same history");
