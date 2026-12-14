@@ -1,0 +1,44 @@
+{
+  "evidence": "analytic CPU detector tests",
+  "metrics": {
+    "plastic_fwhm_deg": [
+      17.0,
+      5.0
+    ],
+    "rubber_widths_peak_ratio": [
+      23.0,
+      7.0,
+      0.16000000000000003
+    ],
+    "pla_x_energy_and_pitch_mm": [
+      [
+        0.9986808220359903,
+        0.2
+      ],
+      [
+        0.0013191779640097437,
+        0.2
+      ],
+      [
+        0.9947647289972673,
+        0.4
+      ]
+    ],
+    "wood_x_energy_and_widths": [
+      0.0026455238122304013,
+      0.9973544761877696,
+      17.0,
+      8.0
+    ],
+    "paint_center_shoulder_gain": 2.8333104490520795
+  },
+  "rejected": {
+    "matte": "plastic roughness",
+    "rubber": "rubber matte response",
+    "pla_y": "PLA build axis or pitch",
+    "pla_double": "PLA build axis or pitch",
+    "grain_y": "wood pore direction",
+    "wood_finish": "wood finish lobe",
+    "paint_clear": "paint varnish"
+  }
+}

@@ -1,4 +1,5 @@
 //! Stateless camera commands shared by the view navigators and programmatic callers.
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::{Camera, StandardView};
@@ -93,6 +94,10 @@ CommandSpec::new("view.home", "Home View", crate::checked!("view.home", home))
     .icon("home").key("Home").noundo().doc_only().any_part()
     .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
     .params("no parameters → home orientation framing the active canvas (with a drawing open, its whole sheet); display only"),
+CommandSpec::new("view.level", "Level View", crate::checked!("view.level", level))
+    .icon("camera").noundo().doc_only().any_part()
+    .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
+    .params("no parameters → turn a rolled view about its line of sight until up (the design's own top, when it has one) is up on the screen; keeps the direction, target, zoom and projection; display only"),
 CommandSpec::new("view.tool", "Navigation Tool", crate::checked!("view.tool", tool))
     .icon("orbit").noundo().doc_only().any_part()
     .contract(&TOOL_CONTRACT).output(output_schema_for::<ToolResult>)
@@ -133,6 +138,10 @@ CommandSpec::new("view.navigation_bar", "Navigation Bar", crate::checked!("view.
     .icon("pan").noundo().doc_only()
     .contract(&NAVIGATION_BAR_CONTRACT).output(output_schema_for::<NavigationBarResult>)
     .params("visible?: bool (omitted: toggle) → visible?; show the navigation bar (window setting)"),
+CommandSpec::new("view.review", "Review", crate::checked!("view.review", review))
+    .at("SOLID", "INSPECT").icon("review_mark").noundo().doc_only()
+    .contract(&NAVIGATION_BAR_CONTRACT).output(output_schema_for::<NavigationBarResult>)
+    .params("visible?: bool (omitted: toggle) → visible?; show the Review list and the review pins on the model, and let M mark (window setting; the markups themselves are markup.*)"),
 CommandSpec::new("view.navigator", "Custom View Navigator", crate::checked!("view.navigator", navigator))
     .icon("nav_settings").noundo().doc_only()
     .contract(&NAVIGATOR_CONTRACT).output(output_schema_for::<NavigatorParams>)
@@ -205,7 +214,7 @@ CommandSpec::new("view.navigate", "Navigate View", crate::checked!("view.navigat
     .doc_only()
     .contract(&NAVIGATE_CONTRACT)
     .output(output_schema_for::<NavigateResult>)
-    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|home|fit, degrees?: 0..180 (how far left|right|up|down|clockwise|counterclockwise turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z] (also keeps a pivot fixed across direction or turn actions), factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
+    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|level|home|fit, degrees?: 0..180 (how far left|right|up|down|clockwise|counterclockwise turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z] (also keeps a pivot fixed across direction or turn actions), factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
 CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.normal_to", normal_to))
         .icon("camera")
         .noundo()
@@ -268,7 +277,8 @@ fn isometric(s: &mut Session, p: &Value) -> Result<Value> {
 /// A view command's `camera` as its handler reads it: a [`Camera`] with finite fields, a positive
 /// distance and a field of view in [0, π). None for anything else, which the handlers refuse as
 /// "invalid camera" (and `CameraParam`, its contract type, too).
-pub(crate) fn camera_form(v: &Value) -> Option<Camera> {
+#[doc(hidden)]
+pub fn camera_form(v: &Value) -> Option<Camera> {
     serde_json::from_value::<Camera>(v.clone()).ok().filter(usable_camera)
 }
 
@@ -308,13 +318,17 @@ fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
             let plane = state.body(body)?.body.planar_face(*index)?;
             Some((*point, plane.normal()))
         }
-        Sel::Plane { name } => {
+        Sel::Plane { name, feature: picked } => {
             // The design's world planes keep the precedence they always had: `XY` looks at the
             // design's XY plane before a construction plane of the same name answers (an older
             // design can hold one named `XY`) (#7313 review). A component origin key follows
             // its placement, with a construction plane of the same name still winning over it.
-            let feature = || crate::view::construction_planes(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, plane)| plane);
-            let plane = if crate::origins::datum(name).is_some() {
+            let feature = || {
+                crate::view::construction_planes(s).into_iter().find(|(f, n, _)| picked.map_or(n == name, |id| *f == id)).map(|(_, _, plane)| plane)
+            };
+            let plane = if picked.is_some() {
+                feature()
+            } else if crate::origins::datum(name).is_some() {
                 feature().or_else(|| s.origin_plane(name))
             } else {
                 cad_values::Plane::named(name).or_else(feature)
@@ -374,6 +388,11 @@ fn fit(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn home(_s: &mut Session, p: &Value) -> Result<Value> {
     view_params(p, "view.home", &[])?;
+    Ok(json!({}))
+}
+
+fn level(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_params(p, "view.level", &[])?;
     Ok(json!({}))
 }
 
@@ -445,6 +464,9 @@ fn ground_shadow(_s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn navigation_bar(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.navigation_bar", "visible")
+}
+fn review(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_toggle(p, "view.review", "visible")
 }
 fn parts_library(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.parts_library", "visible")
@@ -694,14 +716,14 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
             Some(d) => d
                 .as_f64()
                 .filter(|d| d.is_finite() && *d > 0.0 && *d <= 180.0)
-                .map(|d| if d == 90.0 { (1.0, 0.0) } else { d.to_radians().sin_cos() })
+                .map(|d| if d == 90.0 { (1.0, 0.0) } else { d.to_radians().det_sin_cos() })
                 .ok_or_else(|| bad(cmd, "degrees must be a number above 0 and at most 180"))?,
         };
         // The navigator's arrows (no `degrees`) turn about the screen's own axis and keep the roll, so
         // four clicks one way go all the way round, over the top too (#15633). The arrow keys'
         // steps stand the view upright about the world's up axis unless the camera is already rolled.
         let quarter = p.get("degrees").is_none();
-        let step_rad = if quarter { FRAC_PI_2 } else { sin.atan2(cos) };
+        let step_rad = if quarter { FRAC_PI_2 } else { sin.det_atan2(cos) };
         let upright = {
             let roll = cam.roll.rem_euclid(std::f64::consts::TAU);
             roll < 1e-6 || std::f64::consts::TAU - roll < 1e-6
@@ -723,7 +745,7 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
                 None
             } else {
                 let yaw = cam.yaw + sign * step_rad;
-                Some(Camera { yaw: yaw.sin().atan2(yaw.cos()), roll: 0.0, ..cam })
+                Some(Camera { yaw: yaw.det_sin().det_atan2(yaw.det_cos()), roll: 0.0, ..cam })
             }
         };
         // Screen axes for `rotate_in_view`: a turn about up moves the view toward the right.
@@ -736,6 +758,9 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
             Some("clockwise") => cam.roll = (cam.roll + step_rad).rem_euclid(std::f64::consts::TAU),
             Some("counterclockwise") => cam.roll = (cam.roll - step_rad).rem_euclid(std::f64::consts::TAU),
             Some("turn_around") => cam.rotate_in_view(cad_values::Vec3::new(0.0, std::f64::consts::PI, 0.0)),
+            // Up is up again: the roll goes, the direction stays (#29141). Roll 0 is upright in
+            // the design's own frame when it has one, as the angles are.
+            Some("level") => cam.roll = 0.0,
             Some("home") => {
                 cam.set_view(StandardView::Iso);
                 fit = true;
@@ -809,6 +834,7 @@ fn continuous(mut cam: Camera, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use solidcraft_viewport::UpAxis;
 
@@ -844,6 +870,7 @@ mod tests {
             ("view.ground_shadow", "on"),
             ("view.navigation_bar", "visible"),
             ("view.parts_library", "visible"),
+            ("view.review", "visible"),
         ] {
             assert_eq!(s.execute(id, &json!({})).unwrap(), json!({}));
             assert_eq!(s.execute(id, &Value::Null).unwrap(), json!({}));
@@ -868,6 +895,7 @@ mod tests {
             "view.ground_shadow",
             "view.navigation_bar",
             "view.parts_library",
+            "view.review",
         ] {
             for params in [json!(true), json!(1), json!("orbit"), json!([]), json!({"unexpected":true})] {
                 assert!(s.execute(id, &params).is_err(), "{id}: {params}");
@@ -979,7 +1007,11 @@ mod tests {
     fn look_at_planes_uses_the_first_supported_selection_and_flips_on_repeat() {
         let original = Camera { yaw: 0.3, pitch: 0.4, roll: 0.7, fov: 0.6, distance: 123.0, ..Default::default() };
         let mut s = Session {
-            selection: vec![Sel::Plane { name: "missing".into() }, Sel::Plane { name: "XY".into() }, Sel::Plane { name: "YZ".into() }],
+            selection: vec![
+                Sel::Plane { name: "missing".into(), feature: None },
+                Sel::Plane { name: "XY".into(), feature: None },
+                Sel::Plane { name: "YZ".into(), feature: None },
+            ],
             camera: Some(original),
             ..Default::default()
         };
@@ -1135,7 +1167,7 @@ mod tests {
         let step = f64::to_radians(15.0);
         let close = |a: f64, b: f64| {
             let d = a - b;
-            d.sin().atan2(d.cos()).abs() < 1e-9
+            d.det_sin().det_atan2(d.det_cos()).abs() < 1e-9
         };
         let (iso_yaw, iso_pitch) = StandardView::Iso.angles();
         for (yaw, pitch) in [(iso_yaw, iso_pitch), (0.3, 0.61), (-2.0, -0.9), (3.0, 1.2), (0.0, std::f64::consts::FRAC_PI_2)] {
@@ -1228,7 +1260,7 @@ mod tests {
             p["free_orbit"] = json!(true);
             let result = s.execute("view.navigate", &p).unwrap();
             let free: Camera = serde_json::from_value(result["camera"].clone()).unwrap();
-            assert!((free.back().dot(cam.back()) - 0.64_f64.cos()).abs() < 1e-8);
+            assert!((free.back().dot(cam.back()) - 0.64_f64.det_cos()).abs() < 1e-8);
             assert_eq!((free.target, free.distance, free.fov), (cam.target, cam.distance, cam.fov));
             assert_eq!(s.doc.to_json(), design);
             assert!(s.undo.is_empty() && s.selection.is_empty());
@@ -1355,6 +1387,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #29141: Level turns a rolled view about its line of sight until up is up. It looks the
+    /// same way at the same point from as far, and an upright view stays as it is.
+    #[test]
+    fn level_stands_a_rolled_view_upright_and_keeps_where_it_looks() {
+        let mut s = Session::default();
+        for (yaw, pitch, roll) in [(0.8, 0.6, 0.4), (-0.5, -0.3, 1.7), (2.0, 1.2, std::f64::consts::PI), (0.3, 0.2, 0.0)] {
+            let cam = Camera { yaw, pitch, roll, target: Vec3::new(5.0, -3.0, 2.0), distance: 120.0, ..Camera::default() };
+            let reply = s.execute("view.navigate", &json!({"camera": cam, "action": "level"})).unwrap();
+            let to: Camera = serde_json::from_value(reply["camera"].clone()).unwrap();
+            assert_eq!(to.roll, 0.0, "upright from {cam:?}");
+            assert!((to.back() - cam.back()).len() < 1e-12, "same direction from {cam:?}");
+            assert_eq!((to.target, to.distance, to.fov, to.yaw, to.pitch), (cam.target, cam.distance, cam.fov, cam.yaw, cam.pitch));
+        }
+        assert_eq!(s.execute("view.level", &json!({})).unwrap(), json!({}));
+        assert!(s.execute("view.level", &json!({"roll": 1})).is_err(), "no parameters");
+        assert!(s.undo.is_empty(), "display only");
     }
 
     #[test]

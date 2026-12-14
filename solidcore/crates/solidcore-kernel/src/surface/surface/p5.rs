@@ -1501,11 +1501,18 @@ impl Surface {
         let tol3 = face_tol(surface3)?;
         let new_tol = 10.0 * (tol1 + tol2 + tol3);
 
-        // when surfaces are trimmmed - turn off GlobalPointSolve PointTesting
         let kernel = k;
-        get_surface_cache(kernel, self, None::<NoObject>)?;
-        get_surface_cache(kernel, surface2, None::<NoObject>)?;
-        get_surface_cache(kernel, surface3, None::<NoObject>)?;
+        for surface in [self, surface2, surface3] {
+            // The corner solver only drops points onto these clear, unowned screw
+            // offsets. It does not read the standalone subdivision tree. Check
+            // the same surface evaluations used to set up that tree and let the
+            // global point solver build the search data it actually uses.
+            if surface.is_unowned_normal_offset_screw() {
+                super::p1::cache_tolerances(kernel, surface)?;
+            } else {
+                get_surface_cache(kernel, surface, None::<NoObject>)?;
+            }
+        }
 
         // nearest point of each surface (statuses ignored upstream; passed on as the
         // fork does, WR-663, tangency-labs/smlib 21dcf69)
@@ -2458,6 +2465,77 @@ pub fn filter_solution<O: SolutionObject>(
 
 // ---- IdenticalSolutions of the surface global solvers ---------------------------------------------
 
+/// Not upstream (tangency-labs/solidcraft#29889): whether `curve` leaves `surface` by more
+/// than the solve's tolerance between two of its solutions with it, `[t, u, v]` from
+/// `uv_at - 1` (the parent called them identical).
+///
+/// The parent calls two solutions identical when each parameter agrees within 1e-4 of its
+/// interval, which on a large curve or surface is far more than the solve's tolerance. Along
+/// a contact (a curve lying on the surface, as a high-order tangency's does) that band is
+/// what merges the solve's many hits into one; but it also merged two real crossings: a
+/// 40 m torus cut by a plane 2e-5 inside its seam's tangency crosses the seam at two points
+/// 1.39 apart, within the band in every parameter (1.75e-5 of the seam's `[0, 1]`, 1.39 of
+/// the plane's 1.7e5), and the curve through the first was traced without it. Two hits are
+/// one contact only where the curve stays on the surface between them: `false` where their
+/// surface points lie within the tolerance of each other; else the curve read at 1/4, 1/2
+/// and 3/4 of the way from one to the other (one sample can land on a third crossing), each
+/// dropped onto the surface (its true closest point, from the point between the two hits'
+/// `uv`), and `true` where any lies farther than the tolerance from it. Between the torus's
+/// crossings the arc rises 1.5e-5 and 2e-5 off the plane against 5e-6. Anything that cannot
+/// be evaluated or dropped keeps the parent's verdict (`false`).
+///
+/// # Errors
+///
+/// The kernel's cancellation and the drop's solve.
+fn curve_leaves_surface_between<O: SolutionObject>(
+    k: &Kernel,
+    base: &GlobalSolver<'_, O>,
+    surface: &Surface,
+    curve: &Curve,
+    sol1: &Solution<O>,
+    sol2: &Solution<O>,
+    uv_at: usize,
+) -> Result<bool> {
+    let tol = base.tolerance_3d;
+    let Some(t_at) = uv_at.checked_sub(1) else {
+        return Ok(false);
+    };
+    let (t1, t2) = (sol1.start.param(t_at)?, sol2.start.param(t_at)?);
+    let uv1 = Point2::new(sol1.start.param(uv_at)?, sol1.start.param(uv_at + 1)?);
+    let uv2 = Point2::new(sol2.start.param(uv_at)?, sol2.start.param(uv_at + 1)?);
+    let (Some(pt1), Some(pt2)) = (
+        ignored(surface.evaluate_point(k, uv1))?,
+        ignored(surface.evaluate_point(k, uv2))?,
+    ) else {
+        return Ok(false);
+    };
+    if pt1.closer_than(tol, pt2) {
+        return Ok(false);
+    }
+    let Some(domain) = ignored(surface.natural_uv_domain_with_nurb(k))? else {
+        return Ok(false);
+    };
+    for f in [0.25, 0.5, 0.75] {
+        let Some(on_curve) = ignored(curve.evaluate_point(k, t1 + (t2 - t1) * f))? else {
+            return Ok(false);
+        };
+        let opts = DropPointOptions {
+            guess_uv: Some(uv1 + (uv2 - uv1) * f),
+            ..DropPointOptions::default()
+        };
+        let Some(drop) = ignored(surface.drop_point::<O>(k, on_curve, &domain, &opts))? else {
+            return Ok(false);
+        };
+        if !(drop.success && drop.gap.is_finite()) {
+            return Ok(false);
+        }
+        if drop.gap > tol {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The shared body of the four `IdenticalSolutions` overrides: the parent's verdict, then
 /// the singularity/seam rules for solutions whose parameters differ.
 ///
@@ -2469,6 +2547,7 @@ fn surface_identical_solutions<O: SolutionObject>(
     k: &Kernel,
     base: &GlobalSolver<'_, O>,
     surface: Option<&Surface>,
+    curve: Option<&Curve>,
     sol1: &Solution<O>,
     sol2: &Solution<O>,
     uv_at: usize,
@@ -2478,6 +2557,19 @@ fn surface_identical_solutions<O: SolutionObject>(
     // If the parent thinks they're identical, then they are.
     let (pair, preferred) = base.identical_solutions_in(sol1, sol2, domains)?;
     if pair == SolutionPairType::Identical {
+        // Not upstream (tangency-labs/solidcraft#29889): two solutions the parent's
+        // parameter band calls identical stay one only where the curve stays on the
+        // surface between them ([`curve_leaves_surface_between`]).
+        if require_single
+            && sol1.solution_type == SolutionType::SingleValue
+            && sol2.solution_type == SolutionType::SingleValue
+        {
+            if let (Some(surf), Some(curve)) = (surface, curve) {
+                if curve_leaves_surface_between(k, base, surf, curve, sol1, sol2, uv_at)? {
+                    return Ok((SolutionPairType::DiffParameters, None));
+                }
+            }
+        }
         return Ok((pair, preferred));
     }
 
@@ -2559,7 +2651,7 @@ pub fn cs_identical_solutions<O: SolutionObject>(
     sol1: &Solution<O>,
     sol2: &Solution<O>,
 ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
-    cs_identical_solutions_in(k, base, surface, sol1, sol2, &OwnDomains)
+    cs_identical_solutions_in(k, base, surface, None, sol1, sol2, &OwnDomains)
 }
 
 /// [`cs_identical_solutions`] reading the parameter intervals of the solutions'
@@ -2572,11 +2664,12 @@ pub fn cs_identical_solutions_in<O: SolutionObject>(
     k: &Kernel,
     base: &GlobalSolver<'_, O>,
     surface: Option<&Surface>,
+    curve: Option<&Curve>,
     sol1: &Solution<O>,
     sol2: &Solution<O>,
     domains: &dyn ParameterDomains<O>,
 ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
-    surface_identical_solutions(k, base, surface, sol1, sol2, 1, true, domains)
+    surface_identical_solutions(k, base, surface, curve, sol1, sol2, 1, true, domains)
 }
 
 pub(super) fn curve_operand<O: SolutionObject>(
@@ -2623,7 +2716,7 @@ pub fn csi_identical_solutions<O: SolutionObject>(
     sol1: &Solution<O>,
     sol2: &Solution<O>,
 ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
-    csi_identical_solutions_in(k, base, surface, sol1, sol2, &OwnDomains)
+    csi_identical_solutions_in(k, base, surface, None, sol1, sol2, &OwnDomains)
 }
 
 /// [`csi_identical_solutions`] reading the parameter intervals of the solutions'
@@ -2636,11 +2729,12 @@ pub fn csi_identical_solutions_in<O: SolutionObject>(
     k: &Kernel,
     base: &GlobalSolver<'_, O>,
     surface: Option<&Surface>,
+    curve: Option<&Curve>,
     sol1: &Solution<O>,
     sol2: &Solution<O>,
     domains: &dyn ParameterDomains<O>,
 ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
-    surface_identical_solutions(k, base, surface, sol1, sol2, 1, true, domains)
+    surface_identical_solutions(k, base, surface, curve, sol1, sol2, 1, true, domains)
 }
 
 impl<O: SolutionObject> LsiGlobalSolver<'_, '_, O> {
@@ -2661,7 +2755,17 @@ impl<O: SolutionObject> LsiGlobalSolver<'_, '_, O> {
                 None,
             ],
         };
-        surface_identical_solutions(k, &self.base, self.surface, sol1, sol2, 1, true, &domains)
+        surface_identical_solutions(
+            k,
+            &self.base,
+            self.surface,
+            None,
+            sol1,
+            sol2,
+            1,
+            true,
+            &domains,
+        )
     }
 }
 
@@ -2683,7 +2787,17 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
                 None,
             ],
         };
-        surface_identical_solutions(k, &self.base, self.surface, sol1, sol2, 0, false, &domains)
+        surface_identical_solutions(
+            k,
+            &self.base,
+            self.surface,
+            None,
+            sol1,
+            sol2,
+            0,
+            false,
+            &domains,
+        )
     }
 }
 
@@ -2706,6 +2820,53 @@ mod tests {
 
     fn xy_plane() -> Surface {
         Surface::from(Plane::from_normal(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)))
+    }
+
+    /// A curve/surface solution `[t, u, v]`.
+    fn csi_single(t: f64, u: f64, v: f64) -> Solution<Obj> {
+        let mut s = Solution::new();
+        s.solution_type = SolutionType::SingleValue;
+        s.num_variables = 3;
+        s.start.parameters[0] = t;
+        s.start.parameters[1] = u;
+        s.start.parameters[2] = v;
+        s
+    }
+
+    /// Two hits the parent's band merged are one contact only where the curve stays on the
+    /// surface between them (tangency-labs/solidcraft#29889). Against the plane z = 0, with
+    /// the hits at t = 0.25 and 0.75 of a line from x = 0 to x = 2 and their plane points
+    /// 1 apart (the plane's unit scales):
+    /// - the line in the plane stays on it at t = 0.375, 0.5, 0.625 (gap 0): one contact;
+    /// - the same line raised to z = 1e-3 is 1e-3 off the plane there, more than the
+    ///   tolerance 5e-6: two points;
+    /// - two hits whose plane points lie 1e-7 apart are one point however the curve runs;
+    /// - a solve without a curve parameter (`uv_at` 0) keeps the parent's verdict.
+    #[test]
+    fn hits_the_band_merged_stay_one_only_where_the_curve_stays_on_the_surface() {
+        let k = Kernel::default();
+        let plane = xy_plane();
+        let mut base: GlobalSolver<'_, Obj> = GlobalSolver::new();
+        base.set_3d_tolerance(5e-6);
+        let line = |z: f64| {
+            Curve::from(Line::from_points(
+                Vec3::new(0.0, 0.0, z),
+                Vec3::new(2.0, 0.0, z),
+                3,
+            ))
+        };
+        let (on, off) = (line(0.0), line(1e-3));
+        let (a, b) = (csi_single(0.25, 0.0, 0.0), csi_single(0.75, 1.0, 0.0));
+        let leaves = |curve: &Curve, s1: &Solution<Obj>, s2: &Solution<Obj>, uv_at: usize| {
+            curve_leaves_surface_between(&k, &base, &plane, curve, s1, s2, uv_at).unwrap()
+        };
+        assert!(!leaves(&on, &a, &b, 1));
+        assert!(leaves(&off, &a, &b, 1));
+        assert!(leaves(&off, &b, &a, 1));
+        let near = csi_single(0.75, 1e-7, 0.0);
+        assert!(!leaves(&off, &a, &near, 1));
+        let uv_only = (csi_single(0.0, 0.0, 0.0), csi_single(1.0, 0.0, 0.0));
+        assert!(!leaves(&off, &uv_only.0, &uv_only.1, 0));
     }
 
     #[test]

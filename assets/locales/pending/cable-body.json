@@ -1,0 +1,47 @@
+{
+  "en": {
+    "ui.cable_body": "Cable",
+    "feature_name.Cable": "Cable{number}",
+    "cmd.route_body": "Cable Body"
+  },
+  "ar": {
+    "ui.cable_body": "كابل",
+    "feature_name.Cable": "كابل {number}",
+    "cmd.route_body": "جسم الكابل"
+  },
+  "de": {
+    "ui.cable_body": "Kabel",
+    "feature_name.Cable": "Kabel {number}",
+    "cmd.route_body": "Kabelkörper"
+  },
+  "es": {
+    "ui.cable_body": "Cable",
+    "feature_name.Cable": "Cable{number}",
+    "cmd.route_body": "Cuerpo de cable"
+  },
+  "fr": {
+    "ui.cable_body": "Câble",
+    "feature_name.Cable": "Câble{number}",
+    "cmd.route_body": "Corps de câble"
+  },
+  "he": {
+    "ui.cable_body": "כבל",
+    "feature_name.Cable": "כבל{number}",
+    "cmd.route_body": "גוף כבל"
+  },
+  "ja": {
+    "ui.cable_body": "ケーブル",
+    "feature_name.Cable": "ケーブル{number}",
+    "cmd.route_body": "ケーブルボディ"
+  },
+  "vi": {
+    "ui.cable_body": "Cáp",
+    "feature_name.Cable": "Cáp{number}",
+    "cmd.route_body": "Thân cáp"
+  },
+  "zh": {
+    "ui.cable_body": "线缆",
+    "feature_name.Cable": "线缆{number}",
+    "cmd.route_body": "线缆实体"
+  }
+}

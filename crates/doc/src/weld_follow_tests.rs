@@ -2,6 +2,7 @@
 //! changed, and evaluated again; the weld saved and read back between.
 
 use serde_json::{Value, json};
+use solidcraft_geom::Vec3Geom;
 
 use super::{WeldStatus, follow_document, follow_picks, follow_weld, size_that_fits};
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
@@ -46,7 +47,7 @@ fn tee(web: f64, plate: f64) -> Vec<Value> {
 
 /// A face pick: face `index` of `part`, picked at `p`, not named.
 fn face(part: &ModelBody, index: usize, p: [f64; 3]) -> WeldPick {
-    WeldPick { point: None, edge: None, face: Some(p), body: Some(part.name.clone()), index: Some(index), name: None, from_edges: None }
+    WeldPick { point: None, edge: None, face: Some(p), body: Some(part.name.clone()), index: Some(index), name: None, from_edges: None, source: None }
 }
 
 /// `s` saved as a weld and read back.
@@ -106,6 +107,24 @@ fn a_fillet_follows_its_named_faces_when_its_parts_change() {
     assert_eq!(moved.picks["line"][1].face, Some([-15.0, 0.0, 8.0]));
 }
 
+/// T345: the start an intermittent fillet chooses on its first follow is saved named, like its
+/// other picks: moved with the web straight after, it is found by its name and the weld builds,
+/// not lost at the start's old place.
+#[test]
+fn an_intermittent_fillet_s_new_start_is_named_and_follows_the_parts() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let mut s = fillet(&before, -4.0);
+    s.spans = Some(crate::weld::WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 });
+    let (named, _) = built(&saved(s), &before);
+    let start = named.picks.get("start").unwrap_or_else(|| panic!("no start saved: {:?}", named.picks));
+    assert!(!start.is_empty() && start.iter().all(|p| p.name.as_deref().is_some_and(|n| !n.is_empty())), "{start:?}");
+
+    // the web moves 10 mm along the plate straight after: the start follows it by its name
+    let after = evaluated(tee(6.0, 80.0)).state();
+    let f = follow_weld(&saved(named), &parts(&after));
+    assert_eq!(f.status, WeldStatus::Built);
+}
+
 #[test]
 fn a_weld_whose_face_or_part_is_gone_is_lost() {
     let before = evaluated(tee(-4.0, 60.0)).state();
@@ -129,6 +148,63 @@ fn a_weld_whose_face_or_part_is_gone_is_lost() {
     let alone = evaluated(tee(-4.0, 60.0).into_iter().take(1).collect()).state();
     let f = follow_weld(&named, &parts(&alone));
     assert!(matches!(&f.status, WeldStatus::Lost(why) if why.contains(&part(&before, 2).name)), "{:?}", f.status);
+}
+
+/// `features` and a move feature 3 that moves the parts named `bodies` by `translate`, turned
+/// `angle`° about `axis` through the origin when an angle is given.
+fn with_move(mut features: Vec<Value>, bodies: &[&str], translate: [&str; 3], turn: Option<([f64; 3], &str)>) -> Vec<Value> {
+    let mut m = json!({"id": 3, "name": "Move", "type": "move", "bodies": bodies, "translate": translate});
+    if let Some((axis, angle)) = turn {
+        m["rotate_axis"] = json!(axis);
+        m["angle"] = json!(angle);
+    }
+    features.push(m);
+    features
+}
+
+/// T216 by names (T80): the tee moved and turned by a move feature later in the timeline. The
+/// weld picked before it is found again by its picks' names, not moved by hand: it builds where
+/// the parts are now, as many bodies of the same volume, inside the moved tee and away from
+/// where it was.
+#[test]
+fn a_fillet_follows_its_parts_moved_and_turned_by_a_feature() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let (named, here) = built(&fillet(&before, -4.0), &before);
+    let named = saved(named);
+    let names = [part(&before, 1).name.clone(), part(&before, 2).name.clone()];
+    let bodies = [names[0].as_str(), names[1].as_str()];
+    let moved = evaluated(with_move(tee(-4.0, 60.0), &bodies, ["10", "-20", "5"], Some(([0.0, 0.6, 0.8], "37")))).state();
+    let f = follow_weld(&named, &parts(&moved));
+    assert_eq!(f.status, WeldStatus::Built);
+    let there = f.built.map(|b| b.bodies).unwrap_or_default();
+    assert_eq!(there.len(), here.len());
+    // the moved tee's box, which holds the bead (it lies in the tee's corner)
+    let tee_box = parts(&moved).iter().map(|p| p.body.exact_bounds().unwrap()).reduce(|a, b| a.union(&b)).unwrap();
+    for (t, h) in there.iter().zip(&here) {
+        let (vt, vh) = (t.volume_at(1e-9).unwrap(), h.volume_at(1e-9).unwrap());
+        assert!((vt - vh).abs() <= 1e-6 * vh, "volume {vt} followed, {vh} before the move");
+        let (a, b) = (t.exact_bounds().unwrap(), h.exact_bounds().unwrap());
+        let room = tee_box.inflated(1e-6);
+        assert!(room.contains(a.min) && room.contains(a.max), "bead {a:?} outside the moved tee {tee_box:?}");
+        assert!((a.center() - b.center()).len() > 1.0, "bead {a:?} left where it was {b:?}");
+    }
+}
+
+/// T216: a move later in the timeline that lifts the web 10 mm off the plate drives the welded
+/// parts apart: its picks are all found by their names, but the weld is not built (no bead left
+/// in the old place, none across the gap) and says why.
+#[test]
+fn a_fillet_whose_web_is_moved_off_its_plate_is_not_built() {
+    let before = evaluated(tee(-4.0, 60.0)).state();
+    let (named, _) = built(&fillet(&before, -4.0), &before);
+    let named = saved(named);
+    let web = part(&before, 2).name.clone();
+    let apart = evaluated(with_move(tee(-4.0, 60.0), &[web.as_str()], ["0", "0", "10"], None)).state();
+    // the move keeps the web's face names: found, not lost
+    assert!(follow_picks(&named, &parts(&apart)).is_ok());
+    let f = follow_weld(&named, &parts(&apart));
+    assert!(matches!(f.status, WeldStatus::Failed(_) | WeldStatus::NoLongerFits { .. }), "{:?}", f.status);
+    assert!(f.built.is_none());
 }
 
 #[test]
@@ -211,6 +287,7 @@ fn an_edge_pick_follows_its_named_edge() {
         index: Some(edge_at(plate, 30.0)),
         name: None,
         from_edges: None,
+        source: None,
     };
     let s = WeldSettings { weld_type: "butt".into(), picks: [("groove".to_owned(), vec![pick])].into_iter().collect(), ..WeldSettings::default() };
     let named = follow_picks(&s, &parts(&before)).unwrap();
@@ -285,6 +362,7 @@ fn a_pick_saved_without_a_name_whose_index_names_another_edge_or_face_is_lost() 
         index: Some(right),
         name: None,
         from_edges: None,
+        source: None,
     };
     let s = WeldSettings { weld_type: "butt".into(), picks: [("groove".to_owned(), vec![edge])].into_iter().collect(), ..WeldSettings::default() };
     let f = follow_weld(&s, &parts(&st));
@@ -638,4 +716,181 @@ fn a_butt_weld_round_two_tubes_whose_face_is_too_high_names_the_height_that_fits
     // and that height builds
     let (_, bodies) = built(&butt(fits), &st);
     assert!(!bodies.is_empty());
+}
+
+#[test]
+fn a_built_weld_s_beads_are_bodies_of_the_final_state() {
+    // #15131: the tee's fillet weld is a body of the model after every feature, in the bead colour,
+    // named after the weld; a weld that does not build adds nothing, and an unchanged weld is
+    // not built again
+    let features = tee(0.0, 60.0);
+    let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
+    doc = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 2);
+    let weld = fillet(&st, 0.0);
+    doc.welds = vec![WeldRecord { id: 3, number: 1, label: None, settings: weld.clone(), symbol: None, symbol_place: None }];
+    model.lay_weld_beads(&doc);
+    let welded = model.state();
+    assert_eq!(welded.bodies.len(), 3);
+    let bead = &welded.bodies[2];
+    assert_eq!((bead.name.as_str(), bead.feature), ("W1 bead", 3));
+    assert_eq!(bead.body.color(), Some(crate::weld_beads::BEAD_COLOR));
+    // the bead is the weld's own body: the builder's, as weld.status builds it
+    let (_, built) = built(&weld, &st);
+    let volume = |b: &solidcraft_kernel::Body| b.volume_at(1e-6).unwrap();
+    assert!((volume(&bead.body) - volume(&built[0])).abs() < 1e-6 * volume(&built[0]));
+    // the timeline's own state is left as it was: no feature reads a bead
+    assert_eq!(model.results.last().unwrap().state.bodies.len(), 2);
+    // laid again on the same model and welds: the same state, nothing built
+    model.lay_weld_beads(&doc);
+    assert!(std::sync::Arc::ptr_eq(&welded, &model.state()));
+    // evaluated again with the timeline unchanged: the weld's parts are the same, its bead kept
+    model.evaluate(&doc);
+    let again = model.state();
+    assert_eq!(again.bodies[2].body.solid_id(), bead.body.solid_id());
+    // a label names the bead
+    doc.welds[0].label = Some("Rail".into());
+    model.lay_weld_beads(&doc);
+    assert_eq!(model.state().bodies[2].name, "Rail bead");
+    // a weld too large for its joint builds nothing: no bead
+    doc.welds[0].settings.size.insert("z".into(), 500.0);
+    model.lay_weld_beads(&doc);
+    assert_eq!(model.state().bodies.len(), 2);
+    // no welds: the timeline's state itself
+    doc.welds.clear();
+    model.lay_weld_beads(&doc);
+    assert!(std::sync::Arc::ptr_eq(&model.state(), &model.results.last().unwrap().state));
+}
+
+#[test]
+fn a_hole_notice_names_the_part_by_its_name_after_a_rename() {
+    // #24180 W19 item 2: a hole through the plate under the fillet's toe (x from -4 to -2, the toe
+    // at -5); renamed, the plate keeps its geometry and the model follows the rename without
+    // evaluating, and the weld's notice names the plate by its new name, not the old
+    let hole = json!({"id": 3, "name": "Hole", "type": "box", "corner": [-4.0, -5.0, -1.0],
+        "length": "2", "width": "10", "height": "10", "operation": "cut"});
+    let features = vec![boxed(1, [-30.0, -20.0, 0.0], [60.0, 40.0, 8.0]), hole, boxed(2, [0.0, -20.0, 8.0], [8.0, 40.0, 32.0])];
+    let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
+    doc = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let st = model.state();
+    let old = part(&st, 1).name.clone();
+    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    model.lay_weld_beads(&doc);
+    let part_named = |model: &Model| -> Option<String> {
+        let notices = model.weld_notices(7)?;
+        let told = notices.iter().filter_map(crate::weld_build::WeldNotice::told).find(|t| t.code == "hole_under_toe")?;
+        told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.clone())
+    };
+    assert_eq!(part_named(&model), Some(old.clone()));
+    let mut renamed = doc.clone();
+    renamed.feature_mut(1).unwrap().body_names = vec!["Plate".into()];
+    for pick in renamed.welds[0].settings.picks.values_mut().flatten() {
+        if pick.body.as_deref() == Some(old.as_str()) {
+            pick.body = Some("Plate".into());
+        }
+    }
+    assert!(model.rename_body(&renamed, &old, "Plate"), "followed without evaluating");
+    assert_eq!(part_named(&model), Some("Plate".to_owned()));
+}
+
+#[test]
+fn a_built_weld_s_notices_are_kept_with_its_beads() {
+    // #24180 W19: a slot through the plate under the web's foot (y from -5 to 5) splits the
+    // fillet's joint; the evaluation keeps the weld's notices with its beads, so the panel reads
+    // them without building the weld again, and words the gap notice
+    let slot = json!({"id": 3, "name": "Slot", "type": "box", "corner": [-4.0, -5.0, -1.0],
+        "length": "16", "width": "10", "height": "10", "operation": "cut"});
+    let features = vec![boxed(1, [-30.0, -20.0, 0.0], [60.0, 40.0, 8.0]), slot, boxed(2, [0.0, -20.0, 8.0], [8.0, 40.0, 32.0])];
+    let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
+    doc = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let st = model.state();
+    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    assert_eq!(model.weld_notices(7), None, "not laid yet");
+    model.lay_weld_beads(&doc);
+    let notices = model.weld_notices(7).expect("laid");
+    let told: Vec<_> = notices.iter().filter_map(crate::weld_build::WeldNotice::told).collect();
+    let [gap] = told.as_slice() else { panic!("{notices:?}") };
+    assert_eq!(gap.code, "stops_at_gap");
+    let value = |name: &str| gap.values.iter().find(|(n, _)| *n == name).map(|&(_, v)| v);
+    assert_eq!(value("stretches"), Some(2.0));
+    assert!(value("length").is_some_and(|l| (l - 30.0).abs() < 1e-3), "{gap:?}");
+    // a weld that does not build keeps no notices
+    doc.welds[0].settings.size.insert("z".into(), 500.0);
+    model.lay_weld_beads(&doc);
+    assert_eq!(model.weld_notices(7), None);
+}
+
+#[test]
+fn a_weld_s_notices_are_those_of_the_beads_laid_on_the_model_s_state() {
+    // #28970 review: the gap notice of the slotted tee of
+    // `a_built_weld_s_notices_are_kept_with_its_beads` is told while its beads are laid on the
+    // model's state, still after a rename (which lays them again on the renamed state), and not
+    // once the state is replaced without laying them: the beads then belong to a state gone
+    let slot = json!({"id": 3, "name": "Slot", "type": "box", "corner": [-4.0, -5.0, -1.0],
+        "length": "16", "width": "10", "height": "10", "operation": "cut"});
+    let features = vec![boxed(1, [-30.0, -20.0, 0.0], [60.0, 40.0, 8.0]), slot, boxed(2, [0.0, -20.0, 8.0], [8.0, 40.0, 32.0])];
+    let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
+    doc = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let st = model.state();
+    let old = part(&st, 1).name.clone();
+    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    model.lay_weld_beads(&doc);
+    let gap_told = |model: &Model| {
+        model.weld_notices(7).is_some_and(|n| n.iter().filter_map(crate::weld_build::WeldNotice::told).any(|t| t.code == "stops_at_gap"))
+    };
+    assert!(gap_told(&model));
+    let mut renamed = doc.clone();
+    renamed.feature_mut(1).unwrap().body_names = vec!["Plate".into()];
+    for pick in renamed.welds[0].settings.picks.values_mut().flatten() {
+        if pick.body.as_deref() == Some(old.as_str()) {
+            pick.body = Some("Plate".into());
+        }
+    }
+    assert!(model.rename_body(&renamed, &old, "Plate"), "followed without evaluating");
+    assert!(gap_told(&model), "after the rename");
+    // the final state replaced with no beads laid on it: `state()` leaves the beads out, and the
+    // notices go with them
+    let last = model.results.last_mut().unwrap();
+    last.state = std::sync::Arc::new((*last.state).clone());
+    assert!(std::sync::Arc::ptr_eq(&model.state(), &model.results.last().unwrap().state), "no beads on it");
+    assert_eq!(model.weld_notices(7), None, "beads laid on a state gone");
+}
+
+#[test]
+fn a_weld_s_notices_follow_a_feature_rename_that_replaces_the_state() {
+    // CodeRabbit on #29090: renaming a construction plane replaces the states that label it
+    // (`Model::rename_feature`); the slotted tee's gap notice is still told after it, its beads
+    // laid again on the renamed state, as after a body rename
+    let slot = json!({"id": 3, "name": "Slot", "type": "box", "corner": [-4.0, -5.0, -1.0],
+        "length": "16", "width": "10", "height": "10", "operation": "cut"});
+    let datum = json!({"id": 4, "name": "Datum", "type": "construction_plane",
+        "plane": {"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "4"}});
+    let features = vec![boxed(1, [-30.0, -20.0, 0.0], [60.0, 40.0, 8.0]), slot, boxed(2, [0.0, -20.0, 8.0], [8.0, 40.0, 32.0]), datum];
+    let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
+    doc = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let st = model.state();
+    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    model.lay_weld_beads(&doc);
+    let gap_told = |model: &Model| {
+        model.weld_notices(7).is_some_and(|n| n.iter().filter_map(crate::weld_build::WeldNotice::told).any(|t| t.code == "stops_at_gap"))
+    };
+    assert!(gap_told(&model));
+    let before = model.state_without_beads();
+    let mut renamed = doc.clone();
+    renamed.feature_mut(4).unwrap().name = "Datum A".into();
+    assert!(model.rename_feature(&renamed, 4), "followed without evaluating");
+    assert!(!std::sync::Arc::ptr_eq(&before, &model.state_without_beads()), "the rename replaced the state");
+    assert!(gap_told(&model), "after the rename");
 }

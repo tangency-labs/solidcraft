@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 use crate::curve::curve::Curve;
+use crate::geom::certificates;
 use crate::geom::content::{Content, ContentId, Digest};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
@@ -79,7 +80,7 @@ pub(crate) fn salt(k: &Kernel, b: &Brep) -> Option<ContentId> {
     let kernel = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)?;
     let mut d = Digest::new();
     d.tag(0xFB08);
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     d.f64(b.tolerance());
     Some(d.finish())
@@ -165,6 +166,13 @@ pub(crate) fn lookup(k: &Kernel, digest: ContentId) -> Option<FaceBox> {
     }
 }
 
+/// What the memo keeps under `digest`, without counting a hit or a miss: for work done
+/// ahead of the query that looks it up ([`crate::query::brep::calculate_tight_bounding_box`]'s
+/// faces worked out beside each other), so the query's own lookups count as before.
+pub(crate) fn peek(k: &Kernel, digest: ContentId) -> Option<FaceBox> {
+    lock(&k.caches.face_box_memo).entries.get(&digest).copied()
+}
+
 /// Store `entry` under `digest` (never downgrading an `Exact` entry to `Contained`).
 pub(crate) fn insert(k: &Kernel, digest: ContentId, entry: FaceBox) {
     let mut memo = lock(&k.caches.face_box_memo);
@@ -195,7 +203,7 @@ pub(crate) fn curve_digest(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Op
     let kernel = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)?;
     let mut d = Digest::new();
     d.tag(0xCB08);
-    let _ = std::fmt::write(&mut d, format_args!("{kernel:?}"));
+    kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     match curve.owner_zone_tol_3d() {
         Some(tol) => {
@@ -235,4 +243,28 @@ pub(crate) fn insert_curve(k: &Kernel, digest: ContentId, bbox: Extent3d) {
 pub(crate) fn curve_stats(k: &Kernel) -> (usize, u64, u64) {
     let memo = lock(&k.caches.face_box_memo);
     (memo.curve_entries.len(), memo.curve_hits, memo.curve_misses)
+}
+
+/// The key of `proof` on face `f` of `b` ([`face_digest`]: its surface, tolerance, UV domain,
+/// loops, trims, edge curves, intervals and tolerances, and vertices), the surface `surface`
+/// (none when it has no digest), the B-rep's tolerance and the numbers `numbers`, with the
+/// kernel's tolerances and fixes ([`certificates::key`]). The kernel's context is not in it:
+/// for a proof that reads only those. `None` as [`certificates::key`], or when the face has no
+/// digest. Here, not in the certificates (a layer below faces), beside the face digest it takes.
+pub fn key_of_face(
+    k: &Kernel,
+    proof: certificates::Proof,
+    b: &Brep,
+    f: FaceId,
+    surface: &crate::surface::surface::Surface,
+    numbers: &[f64],
+) -> Option<ContentId> {
+    certificates::key(k, proof, true, |d| {
+        let mut salt = Digest::new();
+        salt.f64(b.tolerance());
+        d.hashed(&face_digest(b, f, salt.finish())?);
+        surface.content(d)?;
+        d.f64s(numbers);
+        Some(())
+    })
 }

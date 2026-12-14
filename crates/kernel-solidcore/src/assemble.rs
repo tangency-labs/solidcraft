@@ -7,17 +7,12 @@
 //!
 //! Faces keep the record's convention as the operation gives them: each face's loops are seen
 //! from the side the material is not on (the outward side), the outer loop counter-clockwise
-//! and holes clockwise there; [`Assembly::finish`] stores them relative to the surface's natural
-//! normal, as the record does.
-
-use std::collections::BTreeMap;
+//! and holes clockwise there; [`Finish::finish`] stores them relative to the surface's natural
+//! normal, as the record does. The assembly and its plain edits are kernel-api's
+//! ([`solidcraft_kernel_api::assembly`]); finishing it is solidcore's, here.
 
 use solidcore_ops::pcurve::{EdgeUse, pcurves_within};
-use solidcore_record::Vec3;
-use solidcore_record::brep::{
-    Brep, Curve, Curve2, Edge, Face, Frame, Loop, Natural, OrientedEdge, OrientedFace, Region, Shell, Surface, VERSION, Vertex,
-};
-use solidcraft_geom::prelude::*;
+use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, Natural, OrientedEdge, OrientedFace, Region, Shell, Surface, VERSION};
 use solidcraft_kernel_services::brep::form;
 
 use crate::body::Body;
@@ -28,223 +23,48 @@ fn invalid(m: impl std::fmt::Display) -> KernelError {
     KernelError::Failed(format!("rebuilding the B-rep: {m}"))
 }
 
-/// One edge of the assembly: its curve on `interval`, from `vertices[0]` to `vertices[1]`.
-#[derive(Clone, Debug)]
-pub struct AEdge {
-    pub curve: Curve,
-    /// The NURBS form the edge's parameter is on, as the record's `Edge::nurbs`.
-    pub nurbs: Option<Curve>,
-    pub interval: [f64; 2],
-    pub vertices: [u32; 2],
-    pub tolerance: f64,
-    /// The source record's edge this edge is, kept as it was.
-    pub source: Option<usize>,
-    /// The source record's edges this new edge is (a piece of, or the moved) edge of.
-    pub of: Vec<usize>,
-}
+use solidcraft_kernel_api::assembly::reverse;
+/// The assembly and its plain edits, kernel-api's, under the path the builders always used.
+pub use solidcraft_kernel_api::assembly::{AEdge, AFace, AUse, Assembly, AssemblyError, Finished};
 
-/// One use of an edge in a face's loop: the loop runs along it from its start (`forward`) or
-/// from its end, with the source record's pcurve where the use is one the record had.
-#[derive(Clone, Debug)]
-pub struct AUse {
-    pub edge: u32,
-    pub forward: bool,
-    pub given: Option<Curve2>,
-}
-
-/// One face of the assembly: its surface, whether its natural normal points out of the
-/// material, its loops (outer first) seen from outside, and the shell it belongs to (a shell of
-/// the source record, by index).
-#[derive(Clone, Debug)]
-pub struct AFace {
-    pub surface: Surface,
-    /// The NURBS form the face's parameters are on, as the record's `Face::nurbs`: its domain,
-    /// pcurves and `natural_out` are about this surface when it is given.
-    pub nurbs: Option<Surface>,
-    pub natural_out: bool,
-    pub loops: Vec<Vec<AUse>>,
-    pub shell: usize,
-    /// The source record's face whose surface and parameter box this face keeps.
-    pub domain: Option<[[f64; 2]; 2]>,
-}
-
-/// A body taken apart: vertices, edges and faces that [`Assembly::finish`] builds into a record.
-#[derive(Clone, Debug)]
-pub struct Assembly {
-    pub tolerance: f64,
-    pub vertices: Vec<Vertex>,
-    pub edges: Vec<AEdge>,
-    /// `None`: a face taken away.
-    pub faces: Vec<Option<AFace>>,
-    /// Vertex loops by face, each with its original position among the face's loops.
-    vertex_loops: BTreeMap<usize, Vec<(usize, u32)>>,
-    /// The source's regions, by shell index (shells keep their indices; a shell left with no
-    /// face is dropped).
-    regions: Vec<Region>,
-    shells: usize,
-}
-
-/// A finished record, with where each face of the assembly went in it (`None`: taken away).
-pub struct Finished {
-    pub record: Brep,
-    pub faces: Vec<Option<usize>>,
-    /// For each edge of the record, the assembly edge it is.
-    pub edges: Vec<usize>,
-}
-
-impl Assembly {
-    /// The record `b` taken apart, every face and edge as it is (face i and edge i of the
-    /// assembly are the record's). Only face shells: a record with wire or vertex shells is not
-    /// rebuilt here.
-    pub fn from_record(b: &Brep) -> Result<Assembly> {
-        let assembly = Self::keeping_vertex_loops(b)?;
-        if !assembly.vertex_loops.is_empty() {
-            return Err(invalid("a vertex loop"));
-        }
-        Ok(assembly)
-    }
-
-    /// Take a record apart for an edit that preserves vertex loops on surviving faces.
-    pub(crate) fn keeping_vertex_loops(b: &Brep) -> Result<Assembly> {
-        let mut faces: Vec<Option<AFace>> = vec![None; b.faces.len()];
-        let mut vertex_loops: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
-        for (s, shell) in b.shells.iter().enumerate() {
-            let Shell::Faces { faces: uses, wires } = shell else { return Err(invalid("a wire or vertex shell")) };
-            if !wires.is_empty() {
-                return Err(invalid("wire edges inside a shell"));
-            }
-            for of in uses {
-                let f = b.faces.get(of.face as usize).ok_or_else(|| invalid("face reference"))?;
-                let mut loops = Vec::with_capacity(f.loops.len());
-                for (position, l) in f.loops.iter().enumerate() {
-                    let edges = match l {
-                        Loop::Edges { edges } => edges,
-                        Loop::Vertex { vertex } => {
-                            vertex_loops.entry(of.face as usize).or_default().push((position, *vertex));
-                            continue;
-                        }
-                    };
-                    let mut lp: Vec<AUse> = edges.iter().map(|u| AUse { edge: u.edge, forward: u.forward, given: Some(u.pcurve.clone()) }).collect();
-                    // Stored about the natural normal; the assembly sees loops from outside.
-                    if !of.forward {
-                        reverse(&mut lp);
-                    }
-                    loops.push(lp);
-                }
-                let slot = faces.get_mut(of.face as usize).ok_or_else(|| invalid("face reference"))?;
-                if slot.is_some() {
-                    return Err(invalid("a face used by two shells"));
-                }
-                *slot = Some(AFace {
-                    surface: f.surface.clone(),
-                    nurbs: f.nurbs.clone(),
-                    natural_out: of.forward,
-                    loops,
-                    shell: s,
-                    domain: Some(f.domain),
-                });
-            }
-        }
-        if faces.iter().any(Option::is_none) {
-            return Err(invalid("a face no shell uses"));
-        }
-        let edges = b
-            .edges
-            .iter()
-            .enumerate()
-            .map(|(i, e)| AEdge {
-                curve: e.curve.clone(),
-                nurbs: e.nurbs.clone(),
-                interval: e.interval,
-                vertices: e.vertices,
-                tolerance: e.tolerance,
-                source: Some(i),
-                of: Vec::new(),
-            })
-            .collect();
-        Ok(Assembly {
-            tolerance: b.tolerance,
-            vertices: b.vertices.clone(),
-            edges,
-            faces,
-            vertex_loops,
-            regions: b.regions.clone(),
-            shells: b.shells.len(),
-        })
-    }
-
-    /// Move the vertex loops of a face into the face it joined.
-    pub(crate) fn move_vertex_loops(&mut self, from: usize, into: usize) {
-        if let Some(loops) = self.vertex_loops.remove(&from) {
-            self.vertex_loops.entry(into).or_default().extend(loops);
-        }
-    }
-
-    /// A new vertex at `p`.
-    pub fn vertex(&mut self, p: Vec3) -> Result<u32> {
-        if !p.is_finite() {
-            return Err(invalid("a vertex off the finite range"));
-        }
-        self.vertices.push(Vertex { point: [p.x, p.y, p.z], tolerance: self.tolerance });
-        index(self.vertices.len() - 1)
-    }
-
-    /// A vertex's point.
-    pub fn point(&self, v: u32) -> Option<Vec3> {
-        self.vertices.get(v as usize).map(|v| Vec3::from(v.point))
-    }
-
-    /// A new edge on `curve` over `interval`, from `a` to `b`.
-    pub fn edge(&mut self, curve: Curve, interval: [f64; 2], a: u32, b: u32) -> Result<u32> {
-        self.edges.push(AEdge { curve, nurbs: None, interval, vertices: [a, b], tolerance: self.tolerance, source: None, of: Vec::new() });
-        index(self.edges.len() - 1)
-    }
-
-    /// A new straight edge from vertex `a` to vertex `b` (t from 0 to 1).
-    pub fn line(&mut self, a: u32, b: u32) -> Result<u32> {
-        let (Some(p), Some(q)) = (self.point(a), self.point(b)) else { return Err(invalid("vertex reference")) };
-        if p.dist(q) <= self.tolerance {
-            return Err(invalid("a line of no length"));
-        }
-        self.edge(Curve::Line { start: [p.x, p.y, p.z], end: [q.x, q.y, q.z] }, [0.0, 1.0], a, b)
-    }
-
-    /// Record that edge `e` is (a piece of, or the moved) edge `of` of the assembly: the source
-    /// edges under `of` are under `e`.
-    pub fn piece(&mut self, e: u32, of: u32) {
-        let roots: Vec<usize> = match self.edges.get(of as usize) {
-            Some(x) => x.source.map(|s| vec![s]).unwrap_or_else(|| x.of.clone()),
-            None => Vec::new(),
-        };
-        if let Some(x) = self.edges.get_mut(e as usize) {
-            for r in roots {
-                if !x.of.contains(&r) {
-                    x.of.push(r);
-                }
-            }
-        }
-    }
-
-    /// A new face.
-    pub fn face(&mut self, face: AFace) {
-        self.faces.push(Some(face));
-    }
-
-    /// Where an edge use starts and ends (in the loop's direction).
-    pub fn ends(&self, u: &AUse) -> Option<(u32, u32)> {
-        let e = self.edges.get(u.edge as usize)?;
-        let [a, b] = e.vertices;
-        Some(if u.forward { (a, b) } else { (b, a) })
-    }
-
+/// Finishing an assembly into a record: solidcore's (pcurves, NURBS forms, canonical order).
+pub trait Finish {
     /// The record of the faces left and added, in canonical order (`Brep::canonical`), checked:
     /// each face's loops stored relative to its surface's natural normal with their pcurves and
     /// parameter box, shells and regions as the source's (a region whose outer shell lost every
     /// face is gone).
-    pub fn finish(&self) -> Result<Finished> {
+    fn finish(&self) -> Result<Finished>;
+}
+
+impl Finish for Assembly {
+    fn finish(&self) -> Result<Finished> {
+        finish(self)
+    }
+}
+
+fn finish(asm: &Assembly) -> Result<Finished> {
+    Solid(asm).finish()
+}
+
+/// An assembly being finished.
+struct Solid<'a>(&'a Assembly);
+
+impl std::ops::Deref for Solid<'_> {
+    type Target = Assembly;
+    fn deref(&self) -> &Assembly {
+        self.0
+    }
+}
+
+impl Solid<'_> {
+    /// The record of the faces left and added, in canonical order (`Brep::canonical`), checked:
+    /// each face's loops stored relative to its surface's natural normal with their pcurves and
+    /// parameter box, shells and regions as the source's (a region whose outer shell lost every
+    /// face is gone).
+    fn finish(&self) -> Result<Finished> {
         // The faces left and added, in assembly order, each in its shell.
         let kept: Vec<usize> = self.faces.iter().enumerate().filter(|(_, f)| f.is_some()).map(|(i, _)| i).collect();
-        let mut by_shell: Vec<Vec<u32>> = vec![Vec::new(); self.shells];
+        let mut by_shell: Vec<Vec<u32>> = vec![Vec::new(); self.shells()];
         let mut faces: Vec<Face> = Vec::with_capacity(kept.len());
         let mut sides: Vec<bool> = Vec::with_capacity(kept.len());
         let formed = self.formed()?;
@@ -264,7 +84,7 @@ impl Assembly {
             .collect::<Result<Vec<_>>>()?;
         let used = |s: u32| by_shell.get(s as usize).is_some_and(|f| !f.is_empty());
         let mut regions: Vec<Region> = Vec::new();
-        for region in &self.regions {
+        for region in self.regions() {
             // A bounded region whose outer shell went is gone (its faces were all taken away).
             if regions.is_empty() || region.shells.first().is_some_and(|s| used(*s)) {
                 regions.push(Region { shells: region.shells.iter().copied().filter(|s| used(*s)).collect(), void: region.void });
@@ -392,7 +212,19 @@ impl Assembly {
                 .iter()
                 .map(|l| l.iter().filter_map(|u| formed.edges.get(u.edge as usize).map(|e| (&e.label, e.label_interval, u.forward))).collect())
                 .collect();
-            let extent = form::extent(&f.surface, &boundary).ok_or_else(|| invalid(format!("face {i}: its boundary is not on its surface")))?;
+            // The face's tolerance: its edges' and their vertices', and the assembly's.
+            let reach = loops
+                .iter()
+                .flatten()
+                .filter_map(|u| self.edges.get(u.edge as usize))
+                .flat_map(|e| {
+                    let ends = e.vertices.iter().filter_map(|v| self.vertices.get(*v as usize)).map(|v| v.tolerance);
+                    std::iter::once(e.tolerance).chain(ends)
+                })
+                .fold(self.tolerance, f64::max);
+            let extent = solidcore_ops::eval_surface::extent(&f.surface, &boundary, reach)
+                .map_err(|e| invalid(format!("face {i}: {e}")))?
+                .ok_or_else(|| invalid(format!("face {i}: its boundary is not on its surface")))?;
             let (n, d) = form::surface(&f.surface, extent).ok_or_else(|| invalid(format!("face {i}: more than one turn")))?;
             (Some(n), Some(d))
         } else {
@@ -405,7 +237,7 @@ impl Assembly {
             edges: l.iter().zip(pc).map(|(u, pcurve)| OrientedEdge { edge: u.edge, forward: u.forward, pcurve: pcurve.clone() }).collect(),
         });
         let mut stored = Vec::new();
-        for &(position, vertex) in self.vertex_loops.get(&i).into_iter().flatten() {
+        for &(position, vertex) in self.vertex_loops().get(&i).into_iter().flatten() {
             let preceding = position.saturating_sub(stored.len());
             stored.extend(edge_loops.by_ref().take(preceding));
             stored.push(Loop::Vertex { vertex });
@@ -428,14 +260,6 @@ struct FormedEdge {
     label_interval: [f64; 2],
     nurbs: Option<Curve>,
     interval: [f64; 2],
-}
-
-/// Reverse a loop: the same edges, the other way round.
-fn reverse(l: &mut [AUse]) {
-    l.reverse();
-    for u in l {
-        u.forward = !u.forward;
-    }
 }
 
 fn index(i: usize) -> Result<u32> {
@@ -517,12 +341,4 @@ pub fn body_with_history(finished: Finished, assembly: &Assembly, from: &Body, f
         .collect();
     let body = Body::from_record(finished.record)?;
     Ok(crate::record::attach(body, &crate::record::counts(&[from]), faces, &edges))
-}
-
-/// Whether the face `face` of `b` has its natural normal out of the material.
-pub(crate) fn natural_out(b: &Brep, face: usize) -> Option<bool> {
-    b.shells.iter().find_map(|s| match s {
-        Shell::Faces { faces, .. } => faces.iter().find(|f| f.face as usize == face).map(|f| f.forward),
-        _ => None,
-    })
 }
