@@ -1848,8 +1848,9 @@ pub fn for_feature(
         .iter()
         .all(|e| solidcraft_engine::doc::expr::references(e).is_empty() && doc.eval(e, ValueKind::Length).is_ok_and(|v| v.abs() < 1e-12));
     // The edge or face a turn was picked about (#17974), kept as saved. In a placed component the
-    // dialog works in world space while the reference stays as saved, so it is not carried there.
-    let about = rotate_about.as_ref().filter(|_| solidcraft_engine::doc::is_identity(frame)).and_then(|g| serde_json::to_value(g).ok());
+    // dialog shows the pivot and axis in world space while the reference stays as saved: the
+    // command finds it in the component's own frame, as it saved it.
+    let about = rotate_about.as_ref().and_then(|g| serde_json::to_value(g).ok());
     // A move that only translates reopens in Translate, whichever type made it: the move keeps no
     // type, and Free Move would show the same values beside angles it doesn't have.
     let mode = if angle.is_some() && (world.is_none() || about.is_some()) && still {
