@@ -283,6 +283,27 @@ fn a_grid_over_the_warning_size_says_it_is_slow() {
     assert_eq!(s.model.result(id).unwrap().warning, None);
 }
 
+/// #32143's own case: a design saved while the size note was still the feature's warning. Its
+/// saved result is reused on open, so the note is taken off there, with anything else kept.
+#[test]
+fn a_grid_saved_with_the_old_size_warning_opens_without_it() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 146, "width": 122, "height": 3, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Field"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [146, 122]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = cut(&mut s, json!({"through_all": true, "size": 8, "web": 4, "anchor": [6, 6, 0]})).unwrap()["feature"].as_u64().unwrap();
+    let at = s.doc.features.iter().position(|f| f.id == id).unwrap();
+    let old = "120 cells: cutting more than 100 takes a while";
+    for (saved_warning, opened_warning) in [(old.to_string(), None), (format!("a note of its own; {old}"), Some("a note of its own".to_string()))] {
+        let mut saved = s.model.saved(&s.doc).expect("a saved model");
+        saved.records["features"][at]["warning"] = json!(saved_warning);
+        let opened = solidcraft_engine::Session::opened((*s.doc).clone(), Some(&saved));
+        assert_eq!(opened.model.last_recomputed, 0, "the saved result is reused, as it is for a design from an older version");
+        assert_eq!(opened.model.result(id).unwrap().warning, opened_warning);
+    }
+}
+
 #[test]
 fn more_cells_than_the_cap_are_refused_with_the_count_and_the_limit() {
     let mut s = plate(62.0, 3.0);

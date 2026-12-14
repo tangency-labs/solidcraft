@@ -2213,6 +2213,10 @@ impl Model {
         // A failing feature's warning is as it failed: evaluating adds no notes to it either.
         for (f, r) in doc.features.iter().zip(results.iter_mut()).filter(|(_, r)| !r.skipped && !r.unkept && r.error.is_none()) {
             r.warning = crate::eval::with_retained_notes(doc, r.warning.take(), f, &r.state);
+            // A Cell Grid saved up to 0.64.0 kept its size note as a warning (#32143).
+            if matches!(f.kind, crate::FeatureKind::CellGrid { .. }) {
+                r.warning = crate::eval::without_slow_cut_note(r.warning.take());
+            }
         }
         let has_capture_position = stepper.is_some();
         let resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&before)).unwrap_or_default();
