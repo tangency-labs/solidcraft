@@ -186,6 +186,21 @@ move or copy them, or **Sketch Scale** (`sketch.scale`) in the same panel to res
 The Model tab's Move/Copy moves bodies. In scripts, `sketch.insert_svg` and
 `sketch.insert_dxf` also accept `at: [x, y]` and `scale` to position and size curves during import.
 
+A DXF from a 3D scanner or a survey has points at different heights. The Insert DXF window
+flattens it onto the sketch plane unless you tick **Keep Z (3D sketch)**. Then lines, points and
+polylines keep their Z and come in as 3D lines in a 3D sketch, one sketch per layer. The file's
+units apply. Arcs, circles, splines and text are left out, and Insert as group and Simplify do not
+apply. In scripts, pass `three_d: true` to `sketch.insert_dxf`. Three more keys apply then:
+`layers` reads only the named layers, `by_layer: false` puts everything in one sketch, and
+`flatten: 2` snaps each closed loop that lies within 2 mm of a plane (measured after the drawing is
+placed) onto that plane. Measured corners are never exactly flat, so without `flatten` SolidCraft
+finds none of them as planar 3D loops; with it, it finds the loops that are flat enough.
+
+The Sketch Palette's **Sketch Grid** option, under **More**, hides the open sketch's grid. New
+sketches start with the choice you made last, in other designs and after a restart too. A sketch
+you already have keeps its own choice. Outside a sketch, **Grid** in the view bar's **Display**
+menu decides: with it off, selecting a plane shows no grid either.
+
 The Sketch Palette's **Construction Geometries** option hides construction curves while you
 work. A hidden construction curve cannot be picked by a click or by a box. Nothing invisible
 is selectable. The option belongs to one sketch and is saved with the design. Centerlines are
@@ -692,7 +707,16 @@ the distance to the centre, click the centre point instead of the edge. In scrip
 
 A point and a circle or arc measure from the point to the circle's edge, along the radius
 through the point: 0 puts the point on the circle, and a point inside the circle measures how
-far within the edge it lies. Two circles or arcs measure between their edges, along the line
+far within the edge it lies. Click the side of the circle that faces away from the point to
+measure to that far edge instead. Where you place the dimension picks the direction, as for two
+points: above or below them, the horizontal distance; beside them, the vertical distance. A
+horizontal distance goes to the circle's leftmost or rightmost point, whichever side of the
+centre you clicked, and a vertical one to its lowest or highest. The same holds for a round
+edge of a body, such as a hole's rim, clicked straight in the view. In scripts, `far` lists the
+circles measured to their far edge:
+`{"command": "sketch.dimension", "params": {"entities": ["origin", "c1"], "far": ["c1"], "type": "horizontal"}}`.
+
+Two circles or arcs measure between their edges, along the line
 through their centres: the gap between them (0 when they touch), how far they overlap when they
 cross, or, when one lies inside the other, the narrowest gap between them (the thinnest part of
 the wall). For the distance between the centres, click the two centre points instead.

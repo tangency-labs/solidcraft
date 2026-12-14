@@ -575,10 +575,21 @@ fn graphics_api_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
     }
 }
 
+/// The listed card (`adapters`: name and label) the saved one names, in start-up's order: the
+/// same name, then the same name in another case, then the same card under another graphics
+/// API's name ([`same_graphics_card`]).
+pub(super) fn saved_graphics_card(adapters: &[(String, String)], saved: &str) -> Option<usize> {
+    if saved.is_empty() {
+        return None;
+    }
+    let find = |matches: &dyn Fn(&str) -> bool| adapters.iter().position(|(name, _)| matches(name));
+    find(&|name| name == saved).or_else(|| find(&|name| name.eq_ignore_ascii_case(saved))).or_else(|| find(&|name| same_graphics_card(saved, name)))
+}
+
 /// The saved adapter picker retains validation, persistence and all fallback notices.
 fn graphics_card_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
     let t = Tokens::get();
-    let selected = app.services.graphics_adapters.iter().position(|(name, _)| *name == app.preferences.graphics_adapter);
+    let selected = saved_graphics_card(&app.services.graphics_adapters, &app.preferences.graphics_adapter);
     let missing = !app.preferences.graphics_adapter.is_empty() && selected.is_none();
     let row_width = (label_width + t.space_14 + t.space_24 * 10.0).min(ui.available_width());
     ui.horizontal_wrapped(|ui| {
@@ -590,7 +601,7 @@ fn graphics_card_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             let adapters = &app.services.graphics_adapters;
-                            let selected = adapters.iter().position(|(name, _)| *name == app.preferences.graphics_adapter);
+                            let selected = saved_graphics_card(adapters, &app.preferences.graphics_adapter);
                             let current =
                                 selected.and_then(|i| adapters.get(i)).map_or(tr!(app, "prefs.graphics_card_auto"), |(_, label)| label.as_str());
                             let mut requested = None;
@@ -621,7 +632,7 @@ fn graphics_card_row(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
         // Status / Help show the adapter actually in use; the dropdown shows the saved
         // preference. When they differ the saved card was not applied (#8341).
         let active = app.viewport.adapter.rsplit(" · ").next().unwrap_or("");
-        if !active.is_empty() && !active.eq_ignore_ascii_case(&app.preferences.graphics_adapter) {
+        if !active.is_empty() && !same_graphics_card(&app.preferences.graphics_adapter, active) {
             ui_kit::text(ui, tr!(app, "prefs.graphics_card_unused"), ui_kit::Text::Hint("graphics_card_unused"));
         }
     }
