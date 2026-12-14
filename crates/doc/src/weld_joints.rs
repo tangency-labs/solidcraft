@@ -200,6 +200,7 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
                     index: Some(face.face),
                     name: None,
                     from_edges: None,
+                    source: None,
                 })
             })
             .collect();

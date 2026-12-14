@@ -11,7 +11,7 @@
 //!
 //! Only the plugin itself changes them, through the app's `storage.*` commands; anything else in
 //! the folder is kept as it came.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -19,7 +19,7 @@ use crate::blob::Blob;
 
 /// The container folder plugin data lives in.
 pub const PREFIX: &str = "plugins/";
-/// At most this many files of plugin data in one design; past it the rest is left out.
+/// At most this many valid plugin files are loaded or saved; omissions warn and protect the source.
 pub const MAX_FILES: usize = 1024;
 
 /// A plugin data key, `<plugin-id>/<path>`: a plugin id (1–64 lowercase letters, digits and
@@ -98,16 +98,197 @@ pub fn meta(data: &BTreeMap<String, Blob>, id: &str) -> Meta {
     meta
 }
 
-/// Reads the `plugin_data` an older plain JSON design kept, base64 by key, decoding each file once.
-/// Keys that are not [`valid_key`], text that is not base64 and anything past [`MAX_FILES`] are left
-/// out, so a hand-edited design still opens. Nothing writes this field any more: a container keeps
-/// the files as parts of their own.
-pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, Blob>, D::Error> {
-    let all = BTreeMap::<String, String>::deserialize(deserializer)?;
-    Ok(all
-        .into_iter()
-        .filter(|(key, _)| valid_key(key))
-        .filter_map(|(key, text)| crate::blob::from_legacy_text(&text).map(|blob| (key, blob)))
-        .take(MAX_FILES)
-        .collect())
+/// Loaded plugin files and the supported files left out while opening. The diagnostics travel
+/// with copies and storage edits. Recovery and partial copies keep them to protect the source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Files {
+    files: BTreeMap<String, Blob>,
+    unread: BTreeMap<String, String>,
+    /// A partial copy cannot repair the missing original just by reading its own fallback bytes.
+    retained: BTreeSet<String>,
+    /// Fresh read failures still need the currently opened file bound as a protected source.
+    unbound: BTreeSet<String>,
+    source_paths: BTreeSet<String>,
+}
+
+impl std::ops::Deref for Files {
+    type Target = BTreeMap<String, Blob>;
+    fn deref(&self) -> &Self::Target {
+        &self.files
+    }
+}
+
+impl std::ops::DerefMut for Files {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.files
+    }
+}
+
+impl<'a> IntoIterator for &'a Files {
+    type Item = (&'a String, &'a Blob);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, Blob>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.files.iter()
+    }
+}
+
+impl Files {
+    /// Read a supported file without refusing the design. A container part can replace a legacy
+    /// entry, including one whose legacy text could not be read. No excess part is decompressed.
+    pub fn read_file(&mut self, key: &str, read: impl FnOnce() -> Result<Blob, String>) {
+        if !valid_key(key) {
+            return;
+        }
+        if self.files.len() >= MAX_FILES && !self.files.contains_key(key) {
+            self.unread.insert(key.into(), format!("the design exceeds the {MAX_FILES}-file plugin data limit"));
+            self.unbound.insert(key.into());
+            return;
+        }
+        match read() {
+            Ok(bytes) => {
+                self.files.insert(key.into(), bytes);
+                self.unbound.remove(key);
+                if !self.retained.contains(key) {
+                    self.unread.remove(key);
+                }
+            }
+            Err(why) => {
+                self.unread.insert(key.into(), why);
+                self.unbound.insert(key.into());
+            }
+        }
+    }
+
+    /// Supported files that could not be loaded, with their reasons, in name order.
+    pub fn omitted(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.unread.iter().map(|(key, why)| (key.as_str(), why.as_str()))
+    }
+
+    /// `doc.open` keeps the full list, including every omitted name and reason.
+    pub fn warnings(&self) -> Vec<String> {
+        self.omitted()
+            .map(|(key, why)| {
+                format!("Plugin file {key} was not loaded: {why}. Use Save As to keep your changes; the original file won't be overwritten.")
+            })
+            .collect()
+    }
+
+    /// The omitted count and first name/reason for a single desktop or save warning.
+    pub fn omission_summary(&self) -> Option<(usize, &str, &str)> {
+        self.unread.first_key_value().map(|(file, reason)| (self.unread.len(), file.as_str(), reason.as_str()))
+    }
+
+    /// Keep save replies bounded without dropping the full omission evidence from the design.
+    pub fn summary_warning(&self) -> Option<String> {
+        self.omission_summary().map(|(count, file, reason)| {
+            format!(
+                "{count} plugin files were not loaded (first: {file}: {reason}). Use Save As to keep your changes; the original file won't be overwritten."
+            )
+        })
+    }
+
+    /// Why replacing the source would discard supported data left out while opening.
+    /// Byte encoders allow partial copies and recovery; the destination-aware writer checks
+    /// this evidence against protected_sources before replacing a file.
+    pub fn save_error(&self) -> Option<String> {
+        self.unread
+            .first_key_value()
+            .map(|(key, why)| format!("plugin data was not read completely: {key}: {why}; saving would lose omitted plugin files"))
+    }
+
+    /// Bind fresh read failures to the opening source, without trusting a saved record to name
+    /// that file. An intact copy keeps its old sources; new damage in the copy protects it too.
+    pub fn protect_sources(&mut self, paths: impl IntoIterator<Item = String>) {
+        if !self.unread.is_empty() && (self.source_paths.is_empty() || !self.unbound.is_empty()) {
+            self.source_paths.extend(paths);
+            self.unbound.clear();
+        }
+    }
+
+    /// Paths a partial save must never replace, including the source's physical target.
+    pub fn protected_sources(&self) -> impl Iterator<Item = &str> {
+        self.source_paths.iter().map(String::as_str)
+    }
+
+    /// Put loss evidence into a design or recovery snapshot, never the missing bytes.
+    pub fn write_omissions(&self, value: &mut serde_json::Value) {
+        if let Some(object) = value.as_object_mut() {
+            if self.unread.is_empty() {
+                object.remove("plugin_data_omissions");
+            } else {
+                object.insert(
+                    "plugin_data_omissions".into(),
+                    serde_json::json!({
+                        "files": self.unread,
+                        "source_paths": self.source_paths,
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Read evidence leniently: damaged plugin metadata must not stop the design opening.
+    pub fn read_omissions(&mut self, value: serde_json::Value) {
+        if value.is_null() {
+            return;
+        }
+        let mut malformed = false;
+        match value.get("files").and_then(serde_json::Value::as_object) {
+            Some(files) if !files.is_empty() => {
+                for (key, why) in files {
+                    if let Some(why) = why.as_str() {
+                        self.unread.insert(key.clone(), why.into());
+                        self.retained.insert(key.clone());
+                    } else {
+                        malformed = true;
+                    }
+                }
+            }
+            _ => malformed = true,
+        }
+        match value.get("source_paths").and_then(serde_json::Value::as_array) {
+            Some(paths) => {
+                for path in paths {
+                    if let Some(path) = path.as_str().filter(|path| !path.is_empty() && !path.contains('\0')) {
+                        self.source_paths.insert(path.into());
+                    } else {
+                        malformed = true;
+                    }
+                }
+            }
+            _ => malformed = true,
+        }
+        if malformed {
+            let key = "plugin_data_omissions".to_owned();
+            self.unread.insert(key.clone(), "unreadable plugin-file omission record".into());
+            self.retained.insert(key.clone());
+            self.unbound.insert(key);
+        }
+    }
+}
+
+/// Read legacy base64 without making plugin data a reason to refuse the design. Unsupported
+/// names remain ignored; damaged supported values and excess files are reported by `Files`.
+pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Files, D::Error> {
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let mut out = Files::default();
+    let serde_json::Value::Object(values) = raw else {
+        out.unread.insert("plugin_data".into(), "expected an object of base64 plugin files".into());
+        out.unbound.insert("plugin_data".into());
+        return Ok(out);
+    };
+    for (key, value) in values {
+        if !valid_key(&key) {
+            continue;
+        }
+        let bytes = value.as_str().and_then(crate::blob::from_legacy_text);
+        match bytes {
+            Some(bytes) => out.read_file(&key, || Ok(bytes)),
+            None => {
+                out.unread.insert(key.clone(), "not valid base64 text".into());
+                out.unbound.insert(key);
+            }
+        }
+    }
+    Ok(out)
 }

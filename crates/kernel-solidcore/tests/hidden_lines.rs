@@ -1,6 +1,8 @@
 //! Hidden lines of bodies the kernel makes, through the production `prepare`, against closed forms.
 
 // The adapter's own tests and examples, written against the router's name for it.
+use cad_geom::det::DetMath;
+
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcraft_geom::prelude::*;
@@ -8,7 +10,7 @@ use std::f64::consts::{FRAC_PI_3, PI};
 
 use solidcore_record::brep;
 use solidcore_record::{Seg2, Vec2, Vec3};
-use solidcraft_kernel::hlr::{Line, Options, Placement, Source, View, Visibility, hidden_lines, prepare};
+use solidcraft_kernel::hlr::{Line, Options, Placement, Source, Visibility, hidden_lines, prepare, view};
 use solidcraft_kernel::*;
 
 const TOLERANCE: f64 = 1e-3;
@@ -24,7 +26,7 @@ fn draw(body: &Body, d: Vec3, up: Vec3) -> (Vec<Line>, brep::Brep) {
     let o = Options::default();
     let def = prepare(&record, &o).unwrap();
     let placed = Placement { body: 0, rotation: [Vec3::new(1., 0., 0.), Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)], translation: Vec3::ZERO };
-    let view = View::new(d, up).unwrap();
+    let view = view(d, up).unwrap();
     let drawing = hidden_lines(std::slice::from_ref(&def), &[placed], &view, &o, &|| false).unwrap();
     (drawing.lines, record)
 }
@@ -72,11 +74,11 @@ fn a_cut_cylinders_rims_are_drawn_on_their_own_arc() {
     // Whichever way the view's x runs, the rims keep to one side of the axis, at the radius.
     let side = drawn.iter().map(|p| p.x).fold(0., |a: f64, x| if x.abs() > a.abs() { x } else { a }).signum();
     for p in &drawn {
-        assert!((p.x.hypot(p.y) - 10.).abs() <= TOLERANCE && p.x * side >= 5. - TOLERANCE, "{p:?}");
+        assert!((p.x.det_hypot(p.y) - 10.).abs() <= TOLERANCE && p.x * side >= 5. - TOLERANCE, "{p:?}");
     }
     // The chord closes them: 2 * 10 * sin 60 on each end of the flat.
     let flats = || lines.iter().filter(|l| is_circle(l, &record, false));
-    let chord = 20. * FRAC_PI_3.sin();
+    let chord = 20. * FRAC_PI_3.det_sin();
     near(total(flats(), Visibility::Visible), chord, "near chord");
     near(under(flats()), chord, "far chord");
     // From the flat side, along x, the rims are level lines as wide as the chord.
@@ -139,15 +141,16 @@ fn a_holes_far_rim_shows_only_through_its_near_rim() {
     let body = boolean(&plate, &bore, BoolOp::Cut).unwrap().unwrap();
     let (d, up) = (Vec3::new(0., 0.25, -1.), Vec3::new(0., 1., 0.));
     let (lines, record) = draw(&body, d, up);
-    let view = View::new(d, up).unwrap();
-    let screen = |p: Vec3| view.screen(p);
+    let view = view(d, up).unwrap();
+    // `p` on the screen: its coordinates along the view's x and y.
+    let screen = |p: Vec3| [p.x * view.x.x + p.y * view.x.y + p.z * view.x.z, p.x * view.y.x + p.y * view.y.y + p.z * view.y.z];
     let (ax, by) = (screen(Vec3::new(5., 0., 0.)), screen(Vec3::new(0., 5., 0.)));
     // Radius in the rim's own circle, of a screen point against that rim's centre.
     let radial = |p: Vec2, z: f64| {
         let c = screen(Vec3::new(0., 0., z));
         let (x, y) = (p.x - c[0], p.y - c[1]);
         let det = ax[0] * by[1] - ax[1] * by[0];
-        ((x * by[1] - y * by[0]) / det).hypot((ax[0] * y - ax[1] * x) / det)
+        ((x * by[1] - y * by[0]) / det).det_hypot((ax[0] * y - ax[1] * x) / det)
     };
     let (mut near_rim, mut far_shown, mut far_hidden) = (0., 0., 0.);
     for p in lines.iter().filter(|l| is_circle(l, &record, true)).flat_map(|l| &l.pieces).filter(|p| !p.covered) {
@@ -173,7 +176,7 @@ fn a_holes_far_rim_shows_only_through_its_near_rim() {
         .map(|i| {
             let at = |k: f64| {
                 let t = k * std::f64::consts::TAU / 4096.;
-                Vec2::new(ax[0] * t.cos() + by[0] * t.sin(), ax[1] * t.cos() + by[1] * t.sin())
+                Vec2::new(ax[0] * t.det_cos() + by[0] * t.det_sin(), ax[1] * t.det_cos() + by[1] * t.det_sin())
             };
             (at(f64::from(i) + 1.) - at(f64::from(i))).len()
         })
@@ -192,7 +195,7 @@ fn silhouettes_are_deterministic_across_thread_counts() {
     let record = brep_record(&body).unwrap();
     let def = prepare(&record, &Options::default()).unwrap();
     let placed = Placement { body: 0, rotation: [Vec3::new(1., 0., 0.), Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)], translation: Vec3::ZERO };
-    let view = View::new(Vec3::new(-1., -0.7, -0.5), Vec3::new(0., 0., 1.)).unwrap();
+    let view = view(Vec3::new(-1., -0.7, -0.5), Vec3::new(0., 0., 1.)).unwrap();
     let run = |threads: usize| {
         let opts = Options { threads, ..Options::default() };
         format!("{:?}", silhouettes(&def, &placed, &view, &opts).unwrap())

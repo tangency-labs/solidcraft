@@ -26,7 +26,7 @@ fn close(a: f64, b: f64) -> bool {
 #[test]
 fn a_code_inserts_a_part_with_the_figures_its_row_and_length_give() {
     let dir = nut_package(None);
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "generator.insert", json!({"generator": path(&dir), "code": "tn m4 40"}));
     assert_eq!(r["code"], "TN-M4-40");
     assert_eq!(r["configuration"], "M4");
@@ -44,7 +44,7 @@ fn a_code_inserts_a_part_with_the_figures_its_row_and_length_give() {
 #[test]
 fn the_inserted_part_stays_parametric_and_stays_within_its_limits() {
     let dir = nut_package(None);
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "generator.insert", json!({"generator": path(&dir), "code": "TN-M4-40"}));
     let component = r["component"].as_u64().unwrap();
     assert!(close(volume(&mut s), 912.0));
@@ -69,12 +69,12 @@ fn parameters_are_kept_by_the_link_and_saved_with_the_design() {
     let dir = nut_package(None);
     let out = tempfile::tempdir().unwrap();
     let file = out.path().join("assembly.sc");
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "generator.insert", json!({"generator": path(&dir), "parameters": {"size": "M6", "length": 80}}));
     let want = 10.0 * 5.0 * 80.0 + 4.0 * 8.0;
     assert!(close(volume(&mut s), want), "{}", volume(&mut s));
     run(&mut s, "file.save", json!({"path": file}));
-    let mut again = Session::default();
+    let mut again = crate::session();
     run(&mut again, "doc.open", json!({"path": file}));
     assert!(close(volume(&mut again), want), "{}", volume(&mut again));
     let c = again.doc.components.iter().find(|c| c.id != 0).unwrap();
@@ -91,7 +91,7 @@ fn parameters_are_kept_by_the_link_and_saved_with_the_design() {
 #[test]
 fn parse_code_and_template_answer_without_changing_the_design() {
     let dir = nut_package(None);
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "generator.parse", json!({"generator": path(&dir), "code": "TN-M5-20-S"}));
     assert_eq!(r["ok"], true);
     assert_eq!(r["fields"], json!({"size": "M5", "length": 20, "grade": "steel", "grade_code": "S"}));
@@ -112,7 +112,7 @@ fn parse_code_and_template_answer_without_changing_the_design() {
 #[test]
 fn a_refused_code_is_an_error_that_changes_nothing() {
     let dir = nut_package(None);
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (code, words) in [("TN-M8-40", "not modelled"), ("TN-M4-45", "ordering code"), ("", "ordering code")] {
         let e = s.execute("generator.insert", &json!({"generator": path(&dir), "code": code})).unwrap_err().to_string();
         assert!(e.contains(words), "{code}: {e}");
@@ -127,7 +127,7 @@ fn a_refused_code_is_an_error_that_changes_nothing() {
 #[test]
 fn the_part_is_placed_and_named_from_the_code() {
     let dir = nut_package(None);
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "generator.insert", json!({"generator": path(&dir), "code": "TN-M6-30", "placement": {"translate": [100, 0, 0]}}));
     assert_eq!(r["description"], "T-nut M6 x 30 mm, zinc");
     let links = run(&mut s, "component.links", json!({}));
@@ -139,7 +139,7 @@ fn the_part_is_placed_and_named_from_the_code() {
 #[test]
 fn check_runs_the_declared_examples_and_reports_a_wrong_figure() {
     let dir = nut_package(None);
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "generator.check", json!({"generator": path(&dir)}));
     assert_eq!(r["passed"], true, "{r}");
     assert_eq!(r["results"].as_array().unwrap().len(), 2);
@@ -152,7 +152,7 @@ fn check_runs_the_declared_examples_and_reports_a_wrong_figure() {
 
 #[test]
 fn list_answers_with_the_installed_generators_and_what_it_skipped() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "generator.list", json!({}));
     assert!(r["generators"].is_array() && r["skipped"].is_array(), "{r}");
 }
@@ -160,7 +160,7 @@ fn list_answers_with_the_installed_generators_and_what_it_skipped() {
 #[test]
 fn merge_changes_one_parameter_and_keeps_the_others() {
     let dir = nut_package(None);
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "generator.insert", json!({"generator": path(&dir), "code": "TN-M4-40"}));
     let component = r["component"].as_u64().unwrap();
     // An unknown name is refused with the design's own words, whether it replaces or merges.
@@ -178,7 +178,7 @@ fn merge_changes_one_parameter_and_keeps_the_others() {
 
 #[test]
 fn a_limit_marked_enforce_on_edit_holds_on_an_ordinary_parameter_change() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
     run(&mut s, "solid.box", json!({"length": "w", "width": 5, "height": 5, "body_name": "Bar"}));
     run(&mut s, "config.configure", json!({"params": ["w"]}));
@@ -208,7 +208,7 @@ fn parse_refuses_a_resolution_outside_the_source_limits() {
     }"#,
     )
     .unwrap();
-    let mut s = Session::default();
+    let mut s = crate::session();
     let before = s.doc.clone();
     let r = run(&mut s, "generator.parse", json!({"generator": path(&dir), "code": "TN-M4-40"}));
     assert_eq!(r["ok"], false, "{r}");
@@ -219,7 +219,7 @@ fn parse_refuses_a_resolution_outside_the_source_limits() {
 #[test]
 fn insertion_metadata_refusal_rolls_back_the_whole_part() {
     let dir = nut_package(None);
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.set_command_check(Some(std::sync::Arc::new(
         |id, _, _| {
             if id == "component.metadata.set" { Err("part properties forbidden".into()) } else { Ok(()) }
@@ -245,7 +245,7 @@ fn field_insertion_uses_the_same_canonical_choices_as_code_insertion() {
     }"#,
     )
     .unwrap();
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "generator.insert", json!({"generator": path(&dir), "parameters": {"size": "m6", "length": 40}}));
     assert_eq!(r["code"], "TN-M6-40");
     assert_eq!(r["configuration"], "M6");
@@ -258,7 +258,7 @@ fn invalid_examples_fail_when_the_resolver_cannot_decide() {
     let manifest = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, manifest.replace("message_contains = \"not modelled\"", "").replace("code = \"TN-M8-40\"", "code = \"TN-M4-50\"")).unwrap();
     std::fs::write(dir.path().join("generator.rhai"), "fn resolve(f) { loop {} }").unwrap();
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "generator.check", json!({"generator": path(&dir)}));
     assert_eq!(r["passed"], false, "{r}");
     assert_eq!(r["results"][1]["ok"], false, "{r}");
@@ -271,7 +271,7 @@ fn check_reports_an_example_matching_two_templates() {
     let mut manifest = std::fs::read_to_string(&file).unwrap();
     manifest.push_str("\n[[template]]\npattern = \"tn-{size}-{length}[-{grade}]\"\n");
     std::fs::write(&file, manifest).unwrap();
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "generator.check", json!({"generator": path(&dir)}));
     assert_eq!(r["passed"], false, "{r}");
     assert!(r["results"][0]["problems"].to_string().contains("multiple templates"), "{r}");
@@ -280,7 +280,7 @@ fn check_reports_an_example_matching_two_templates() {
 #[test]
 fn insertion_keeps_catalogue_provenance_in_component_metadata() {
     let dir = nut_package(None);
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "generator.insert", json!({"generator": path(&dir), "code": "TN-M4-40"}));
     let id = r["component"].as_u64().unwrap();
     let c = s.doc.components.iter().find(|c| c.id == id).unwrap();

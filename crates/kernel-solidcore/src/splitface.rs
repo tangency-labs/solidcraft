@@ -17,6 +17,7 @@
 //! point. Every patch's normal points to the tool's positive side: a plane's normal, a face's
 //! outward side, the left of a sketch curve (inside a closed one, counter-clockwise).
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
@@ -469,12 +470,12 @@ fn beziers(s: &Seg2) -> Result<Vec<(Vec<Vec2>, Vec<f64>)>> {
             }
             let n = (sweep.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
             let h = sweep / (2 * n) as f64;
-            let at = |t: f64| center + Vec2::new(t.cos(), t.sin()) * radius;
+            let at = |t: f64| center + Vec2::new(t.det_cos(), t.det_sin()) * radius;
             (0..n)
                 .map(|i| {
                     let t0 = start + 2.0 * h * i as f64;
-                    let apex = center + Vec2::new((t0 + h).cos(), (t0 + h).sin()) * (radius / h.cos());
-                    (vec![at(t0), apex, at(t0 + 2.0 * h)], vec![1.0, h.cos(), 1.0])
+                    let apex = center + Vec2::new((t0 + h).det_cos(), (t0 + h).det_sin()) * (radius / h.det_cos());
+                    (vec![at(t0), apex, at(t0 + 2.0 * h)], vec![1.0, h.det_cos(), 1.0])
                 })
                 .collect()
         }
@@ -586,29 +587,7 @@ fn chain_closed(segs: &[Seg2]) -> bool {
     }
 }
 
-/// What one field of a split tool is, which says what its two sides are called.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FieldKind {
-    /// A plane: the side its normal points to, or the other.
-    Plane,
-    /// Another body's face: outside that body (the face's outward side), or inside.
-    Face,
-    /// A sketch curve that closes on itself: inside it, or outside.
-    Loop,
-    /// An open sketch curve: on its left (looking down the sketch normal), or its right.
-    Curve,
-}
-
-/// The pieces of a Split Face told apart by the tool: what each field of the tool is, and for
-/// each face asked about, which side of each field it lies on.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PieceSides {
-    pub fields: Vec<FieldKind>,
-    /// By face asked about, then by field: `Some(true)` on the field's first side (a plane's
-    /// normal side, outside a tool face, inside a closed curve, left of an open one), `Some(false)`
-    /// on the other, `None` where it can't be told.
-    pub sides: Vec<Vec<Option<bool>>>,
-}
+pub use solidcraft_kernel_api::picks::{FieldKind, PieceSides};
 
 /// Which side of each field of `tool` each of the faces `faces` of `split` (a body `tool` split
 /// with [`split_faces`]) lies on: the tool's field at a point inside the face, on its surface and
@@ -709,7 +688,6 @@ pub(crate) fn field_count(tool: &SplitTool) -> Result<usize> {
 /// and how many there are. Faces are in one region when they meet at an edge the tool does not
 /// run along; an edge along the tool (a split line) parts them.
 pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usize)> {
-    let record = split.record();
     let fields: Vec<ToolSide> = cutters(tool, &reach_of(split))?
         .iter()
         .map(|g| g.iter().map(Measured::new).collect::<Result<Vec<_>>>().map(ToolSide))
@@ -721,6 +699,14 @@ pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usi
         let at: Vec<Vec3> = [0.25, 0.5, 0.75].iter().filter_map(|s| c.point(t0 + (t1 - t0) * s)).collect();
         at.len() == 3 && fields.iter().any(|g| at.iter().all(|p| g.at(*p).abs() <= tol))
     };
+    regions_where(split, |_, e| Ok(along(e)))
+}
+
+/// The regions of a body: for each face (in face order), the region it lies in, and how many
+/// there are. Faces are in one region when they meet at an edge `parts` (given the edge's index
+/// and the edge) does not say parts them.
+pub(crate) fn regions_where(split: &Body, mut parts: impl FnMut(usize, &brep::Edge) -> Result<bool>) -> Result<(Vec<usize>, usize)> {
+    let record = split.record();
     let n = record.faces.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
@@ -729,8 +715,8 @@ pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usi
         }
         i
     }
-    for e in &record.edges {
-        if along(e) {
+    for (k, e) in record.edges.iter().enumerate() {
+        if parts(k, e)? {
             continue;
         }
         let faces: Vec<usize> = e.uses.iter().map(|u| u.face as usize).collect();
@@ -824,9 +810,26 @@ pub(crate) fn split_any(body: &Body, faces: &[usize], tool: &SplitTool) -> Resul
     split(body, faces, tool).map(|(b, map, _)| (b, map))
 }
 
+/// [`split_any`], `None` where the tool misses every listed face instead of that refusal; a tool
+/// that stops inside the faces, and every other failure, is still an error.
+pub(crate) fn split_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>)>> {
+    split_or_none(body, faces, tool).map(|s| s.map(|(b, map, _)| (b, map)))
+}
+
+/// [`split_if_crossed`], with for each listed face how many faces it became besides itself (0:
+/// the tool missed it).
+pub(crate) fn split_counted_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+    split_or_none(body, faces, tool)
+}
+
 /// The split, the body face each result face came from, and for each listed face how many faces
 /// it became besides itself.
 fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    split_or_none(body, faces, tool)?.ok_or_else(|| invalid("the tool does not cross the selected faces"))
+}
+
+/// [`split`], `None` where the tool misses every listed face.
+fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
     const NAME: &str = "split face";
     body.require_brep(NAME)?;
     let total = body.face_count();
@@ -838,9 +841,8 @@ fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<us
     }
     let reach = reach_of(body);
     let tools = smlib_tools(&cutters(tool, &reach)?, &reach)?;
-    let missed = || invalid("the tool does not cross the selected faces");
     if tools.is_empty() {
-        return Err(missed());
+        return Ok(None);
     }
     guard(NAME, || {
         let (sb, ob) = tagged(NAME, body)?;
@@ -850,10 +852,12 @@ fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<us
             .collect::<Option<_>>()
             .ok_or_else(|| failed(NAME, "a listed face is not in SMLib's body"))?;
         let refs: Vec<&solidcraft_smlib::ssi::Surface> = tools.iter().collect();
-        let (r, made) = sb
+        let Some((r, made)) = sb
             .split_faces(&at, &refs)
             .map_err(|e| if matches!(e, solidcraft_smlib::Error::ToolStopsShort) { stops_short(tool) } else { failed(NAME, e) })?
-            .ok_or_else(missed)?;
+        else {
+            return Ok(None);
+        };
         let (out, h) = brought_back(NAME, body, &ob, &r)?;
         let map = h
             .faces
@@ -862,7 +866,7 @@ fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<us
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| failed(NAME, "a face of the result comes from no face of the body"))?;
         let out = with_split_boundary(out, body, &h)?.with_checked_history(Some(h), &record::counts(&[body]));
-        Ok((out, map, made))
+        Ok(Some((out, map, made)))
     })
 }
 
@@ -1143,6 +1147,30 @@ pub fn has_cap_at(body: &Body, plane: &Plane, height: f64, span: f64) -> bool {
         .any(|p| solidcore_ops::cap::is_square_plane_at_height(a3(p.origin), a3(p.normal()), a3(plane.origin), n, height, tol))
 }
 
+/// Whether the swept body's named end cap lies on the target plane and faces its specified side.
+pub fn has_sweep_end_cap_at(body: &Body, plane: &Plane, positive: bool) -> bool {
+    let Some(history) = body.history() else { return false };
+    let tol = body.record().tolerance.min(0.25 * body.size());
+    let normal = plane.normal();
+    history
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, face)| face.origins.contains(&FaceOrigin::Cap { end: true }))
+        .filter_map(|(i, _)| body.planar_face(i))
+        .any(|cap| {
+            let outward = cap.normal();
+            solidcore_ops::revolve_plane::sweep_end_cap_faces(
+                [cap.origin.x, cap.origin.y, cap.origin.z],
+                [outward.x, outward.y, outward.z],
+                [plane.origin.x, plane.origin.y, plane.origin.z],
+                [normal.x, normal.y, normal.z],
+                positive,
+                tol,
+            )
+        })
+}
+
 /// The record edges of the section a split made (the faces with no origin in the body it
 /// split).
 fn section_edges(part: &Body) -> Vec<usize> {
@@ -1275,6 +1303,7 @@ fn split_by_sheet(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Re
 mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, split_faces};
+    use cad_geom::det::DetMath;
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
@@ -1620,7 +1649,7 @@ mod tests {
         let v = volumes(&parts);
         let pi = std::f64::consts::PI;
         // The rod inside the sphere: twice the integral of sqrt(225 - r^2) over the r 5 disc.
-        let core = 4.0 * pi / 3.0 * (15.0_f64.powi(3) - 200.0_f64.powf(1.5));
+        let core = 4.0 * pi / 3.0 * (15.0_f64.det_powi(3) - 200.0_f64.det_powf(1.5));
         let whole = pi * 25.0 * 60.0;
         let end = (whole - core) / 2.0;
         assert!(v.len() == 3, "{v:?}");
@@ -1651,8 +1680,8 @@ mod tests {
         let tube = crate::boolean(&outer, &bore, crate::BoolOp::Cut).unwrap().unwrap();
         let whole = pi * (289.0 - 256.0) * 20.0;
         // The integral of sqrt(r^2 - u^2) and of u sqrt(r^2 - u^2).
-        let f = |r: f64, u: f64| u / 2.0 * (r * r - u * u).sqrt() + r * r / 2.0 * (u / r).asin();
-        let g = |r: f64, u: f64| -(r * r - u * u).powf(1.5) / 3.0;
+        let f = |r: f64, u: f64| u / 2.0 * (r * r - u * u).sqrt() + r * r / 2.0 * (u / r).det_asin();
+        let g = |r: f64, u: f64| -(r * r - u * u).det_powf(1.5) / 3.0;
         let below = |r: f64| 2.0 * pi * (5.0 * 16.5 - (g(r, 2.0) - g(r, 1.0)) - 15.0 * (f(r, 2.0) - f(r, 1.0)));
         // The round's face of each body: the face at the point (17.5, 0, z) of its torus.
         let round_of = |b: &Body, r: f64| {
@@ -1779,7 +1808,7 @@ mod tests {
         let sheet = crate::extrude_sheet(&Plane::XY, &[quarter], -5.0, 10.0).unwrap();
         let h = 10.0 / 2f64.sqrt();
         let near = Vec3::new(30.0 + h, 20.0 + h, 2.0);
-        let primitive = |u: f64| u / 2.0 * (100.0 - u * u).sqrt() + 50.0 * (u / 10.0).asin();
+        let primitive = |u: f64| u / 2.0 * (100.0 - u * u).sqrt() + 50.0 * (u / 10.0).det_asin();
         let segment = primitive(8.0) - primitive(2.0);
         for (from, to, travel, want) in [(-10.0, 60.0, Vec3::X, 4.0 * (240.0 + segment)), (60.0, -10.0, -Vec3::X, 4.0 * (180.0 - segment))] {
             let bar = crate::box_solid(Vec3::new(f64::min(from, to), 22.0, 0.0), Vec3::new(f64::max(from, to), 28.0, 4.0)).unwrap();

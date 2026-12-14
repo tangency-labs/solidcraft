@@ -7,6 +7,8 @@ use serde_json::{Value as Json, json};
 
 use crate::{CancelReason, HostError, Limit, Limits, Maths, Profile, Run, Runtime, ScriptError};
 
+// std's functions on purpose: the tests tell them from the det versions the host passes in.
+#[allow(clippy::disallowed_methods)]
 fn std_maths() -> Maths {
     Maths {
         sin: f64::sin,
@@ -200,6 +202,25 @@ fn nesting_stops_at_the_value_depth_inside_the_script() {
     assert!(matches!(run("fn f() { this }"), Err(ScriptError::Compile { .. })));
 }
 
+/// A closure holds the values it captured, as an array holds its items, and Rhai measures neither.
+#[test]
+fn closures_count_toward_the_value_depth_and_sizes() {
+    // Each closure captures the one before: a chain Rhai drops recursively. Some 8,000 links
+    // overflowed a 1 MiB stack and aborted the process.
+    let rt = Arc::new(runtime());
+    let chain = on_stack(1024, move || rt.run("let f = || 0; loop { let g = f; f = || g; }", &quiet()).map(|o| o.value));
+    assert_eq!(limit_of(chain), Limit::ValueDepth);
+    // Each curry copies everything captured so far: the copies double, and no limit saw them.
+    assert_eq!(limit_of(run("let f = Fn(\"x\"); for i in range(0, 20) { f = f.curry(f); } 1")), Limit::ArraySize);
+    let text = "let s = \"x\"; for i in range(0, 11) { s += s; } let f = Fn(\"x\"); for i in range(0, 3) { f = f.curry(s); } let g = f; 1";
+    assert_eq!(limit_of(run(text)), Limit::StringSize);
+    // The keys of a captured map are text too.
+    let keys = "let s = \"x\"; for i in range(0, 11) { s += s; } s += \"y\"; let a = #{}; a[s] = 1; let b = #{}; b[s] = 1; let f = Fn(\"x\").curry(a).curry(b); let g = f; 1";
+    assert_eq!(limit_of(run(keys)), Limit::StringSize);
+    // Closures within the limits still work.
+    assert_eq!(run("let k = 2; let f = |x| x * k; let g = |x| f.call(x) + 1; [1, 2].map(g)").unwrap(), json!([3, 5]));
+}
+
 #[test]
 fn a_value_nested_deeper_than_the_limit_cannot_leave_the_script() {
     let r = run("let a = 1; for i in range(0, 20) { a = [a]; } a");
@@ -255,8 +276,8 @@ fn the_deadline_ends_a_run_on_the_hosts_clock() {
     let rt = Runtime::new(Profile::new(limits)).unwrap();
     let now = Arc::new(AtomicU64::new(0));
     let n = now.clone();
-    let r = rt.run("loop { }", &quiet().clock_ms(move || n.fetch_add(5, Ordering::Relaxed)));
-    assert_eq!(r, Err(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 100 } }));
+    let r = rt.run("loop { }", &quiet().clock_ms(move || n.fetch_add(50, Ordering::Relaxed)));
+    assert_eq!(r, Err(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 5_000 } }));
 }
 
 #[test]
@@ -264,13 +285,30 @@ fn time_inside_a_host_call_counts_toward_the_deadline() {
     let now = Arc::new(AtomicU64::new(0));
     let n = now.clone();
     let rt = Runtime::new(Profile::new(Limits::generator()).function("slow", 0, move |_, _| {
-        n.fetch_add(1000, Ordering::Relaxed);
+        n.fetch_add(10_000, Ordering::Relaxed);
         Ok(Json::Null)
     }))
     .unwrap();
     let n = now.clone();
     let r = rt.run("slow(); 1", &quiet().clock_ms(move || n.load(Ordering::Relaxed)));
-    assert_eq!(r, Err(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 100 } }));
+    assert_eq!(r, Err(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 5_000 } }));
+}
+
+#[test]
+fn a_generator_within_its_operations_finishes_on_a_busy_machine() {
+    // A loaded machine (load ~110) made each of a code's ~24 table lookups slow: 10 ms each here,
+    // 240 ms in all, which a 100 ms wall time refused. The operation limit decides, not the clock.
+    let now = Arc::new(AtomicU64::new(0));
+    let n = now.clone();
+    let rt = Runtime::new(Profile::new(Limits::generator()).function("table", 1, move |_, _| {
+        n.fetch_add(10, Ordering::Relaxed);
+        Ok(json!(1))
+    }))
+    .unwrap();
+    let n = now.clone();
+    let r = rt.run("let t = 0; for i in 0..24 { t += table(i); } t", &quiet().clock_ms(move || n.load(Ordering::Relaxed)));
+    assert_eq!(r.unwrap().value, json!(24));
+    assert_eq!(now.load(Ordering::Relaxed), 240);
 }
 
 /// Maths that answer with markers, to prove which implementation a script reaches.
