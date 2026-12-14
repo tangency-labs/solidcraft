@@ -1,5 +1,5 @@
 {
-  "order": 270,
+  "order": 251,
   "provenance": "Military radio and control panels: olive drab faces, black crinkle finish, white silkscreen legends, black keypad keys, red and orange function keys, teal connector inserts and cadmium-plated connectors. Made with Claude at the author's request.",
   "base": "dark",
   "colors": {
@@ -43,8 +43,8 @@
     "dialog_footer": "#3b3f2e",
     "dialog_label": "#ecebe0",
     "dialog_rule": "#5b5f47",
-    "dimension": "#e8d49a",
-    "dimension_driven": "#a99a6c",
+    "dimension": "#f4e09c",
+    "dimension_driven": "#9c9060",
     "error": "#d23a2e",
     "field": "#25271e",
     "form_accent": "#9c8760",

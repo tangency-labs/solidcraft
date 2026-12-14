@@ -1,5 +1,5 @@
 {
-  "order": 280,
+  "order": 252,
   "provenance": "The light variant of Cadmium Dark: sun-faded olive drab panels, placard-white fields, an olive drab housing, black keypad keys, red and orange function keys, teal connector inserts and cadmium-plated connectors. Made with Claude at the author's request.",
   "base": "light",
   "colors": {
@@ -43,8 +43,8 @@
     "dialog_footer": "#cbcdb6",
     "dialog_label": "#22241b",
     "dialog_rule": "#8f9278",
-    "dimension": "#6b5216",
-    "dimension_driven": "#8f7c4e",
+    "dimension": "#543c00",
+    "dimension_driven": "#64583c",
     "error": "#b8261c",
     "field": "#ebecdf",
     "form_accent": "#6e5c3c",
