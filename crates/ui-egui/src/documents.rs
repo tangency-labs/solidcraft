@@ -573,6 +573,40 @@ impl Documents {
         (self.slots.iter_mut().filter_map(Option::as_mut), self.shared_agent_chat.as_deref_mut())
     }
 
+    /// Disjoint mutable access to background tab slots, the parked Main assistant and the active
+    /// tab's parked dedicated assistant.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn background_shared_and_active_dedicated_mut(
+        &mut self,
+    ) -> (impl Iterator<Item = &mut DocSlot>, Option<&mut crate::agent_chat::AgentChat>, Option<&mut crate::agent_chat::AgentChat>) {
+        (self.slots.iter_mut().filter_map(Option::as_mut), self.shared_agent_chat.as_deref_mut(), self.active_tab_dedicated_chat.as_deref_mut())
+    }
+
+    /// Take the dedicated assistants of background tabs with a turn going out of their slots, each
+    /// with its slot's index, so that a request another tab runs for one of them reaches its turn;
+    /// [`Self::return_lent_dedicated`] puts them back.
+    pub(crate) fn lend_background_dedicated(&mut self) -> Vec<(usize, crate::agent_chat::AgentChat)> {
+        let active = self.active;
+        self.slots
+            .iter_mut()
+            .enumerate()
+            .filter(|(idx, _)| *idx != active)
+            .filter_map(|(idx, slot)| {
+                let slot = slot.as_mut().filter(|slot| slot.dedicated_chat && slot.agent_chat.has_active_turn())?;
+                Some((idx, std::mem::take(&mut slot.agent_chat)))
+            })
+            .collect()
+    }
+
+    /// Put back what [`Self::lend_background_dedicated`] took.
+    pub(crate) fn return_lent_dedicated(&mut self, lent: Vec<(usize, crate::agent_chat::AgentChat)>) {
+        for (idx, chat) in lent {
+            if let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+                slot.agent_chat = chat;
+            }
+        }
+    }
+
     /// Disjoint mutable access to background tab slots and the active tab's parked dedicated assistant.
     pub(crate) fn background_and_active_dedicated_mut(&mut self) -> (impl Iterator<Item = &mut DocSlot>, Option<&mut crate::agent_chat::AgentChat>) {
         (self.slots.iter_mut().filter_map(Option::as_mut), self.active_tab_dedicated_chat.as_deref_mut())

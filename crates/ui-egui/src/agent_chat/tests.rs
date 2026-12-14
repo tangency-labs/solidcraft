@@ -12597,6 +12597,43 @@ fn dedicated_closing_another_tab_keeps_its_working_tab() {
     }
 }
 
+/// A Dedicated assistant's edit on a linked part behind is recorded in its own turn, whichever tab's
+/// queue runs it: with the assistant shown on its assembly, or with the assembly behind another tab.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dedicated_edit_on_a_linked_part_behind_is_recorded_in_its_turn() {
+    for owner_behind in [false, true] {
+        let (mut app, _main_script, ctx) = app_with_script();
+        app.preferences.agent_shared_session = true;
+        app.preferences.ai_permissions = agents::Mode::All;
+        let owner_tab = app.docs.active_tab();
+        let (dir, parts) = linked_parts(&mut app, &format!("dedicated-records-{owner_behind}"), 1, true);
+        let (part_tab, part_id, _) = parts[0].clone();
+        crate::documents::open_tab_behind_at(&mut app, solidcraft_engine::Session::default(), 2).unwrap();
+        open_dedicated_chat(&mut app, None);
+        let ded_script = Script::default();
+        app.agent_chat.backend = Some(Box::new(ded_script.clone()));
+        app.agent_chat.state = Some(State::Ready);
+        let (ded_tx, ded_rx) = channel();
+        app.agent_chat.tools_rx = Some(ded_rx);
+        send(&mut app, &ctx, "edit the part".into());
+        set_dedicated_working_tab(&mut app, owner_tab, part_tab);
+        if owner_behind {
+            crate::documents::switch(&mut app, 2);
+        }
+
+        let edit = ask(&ded_tx, "engine.execute", boxed(40.0));
+        let edited = pump_and_drain_reply(&mut app, &ctx, &edit);
+        assert_eq!(edited["ok"], true, "owner behind: {owner_behind}: {edited}");
+        assert_eq!(app.docs.slot_for_tab(part_tab).unwrap().session.doc.features.len(), 2, "the edit lands on the part");
+        let dedicated = dedicated_chat_for_owner(&app, owner_tab).expect("Dedicated stays open");
+        let (document, features) = &dedicated.turn.as_ref().expect("Dedicated's turn goes on").feature_changes;
+        assert_eq!(document, &part_id, "owner behind: {owner_behind}");
+        assert_eq!(features.len(), 1, "the turn records the part's new feature (owner behind: {owner_behind})");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// `sort` stands in for an agent's program: every system has it, and it runs until its input
 /// closes, as an agent does.
 #[cfg(not(target_arch = "wasm32"))]
