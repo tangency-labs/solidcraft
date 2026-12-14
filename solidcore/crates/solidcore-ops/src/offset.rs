@@ -68,7 +68,8 @@ fn ring_failed(e: Error) -> Option<Error> {
 /// ([`typed`]); a face's surface the kernel refuses to extend as far as the faces beside it
 /// need, its `ExtendRefused` as it reaches the operation unwrapped, as
 /// [`OffsetRefusal::NotExtended`] (solidcraft#18802: [`crate::error::status`] gives it no type,
-/// so it read as a bare `SM_ERR`); else as [`crate::error::status`].
+/// so it read as a bare `SM_ERR`); else as [`crate::error::status`], the kernel's own words kept
+/// for the call's failure detail ([`crate::session::keep_words`]) where that is a bare status.
 fn status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Error {
     match typed(&e, index) {
         Some(r) => crate::session::noted(&e, r),
@@ -85,7 +86,12 @@ fn status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> E
                 };
                 crate::session::noted(&e, r)
             }
-            e => kernel_status(e),
+            e => {
+                // typed here, inside the call, the kernel's words would never reach the caller,
+                // which then had only the status (solidcraft#29646)
+                crate::session::keep_words(&e);
+                kernel_status(e)
+            }
         },
     }
 }
@@ -1308,14 +1314,35 @@ pub fn draft_with(
         // the tangent blends on the drafted faces follow them: taken off, the faces drafted,
         // put back (the kernel's face move whose blends follow; with none, the local operation)
         let mut exec = OffsetFacesExecutive::new();
-        if let Err(e) = exec.move_onto(k, b, &picked, surfaces) {
+        if let Err(e) = exec.move_draft_onto(k, b, &picked, surfaces) {
             if let Some(refused) = faces_move_refused(&exec) {
                 return Ok(Err(refused));
             }
             // a drafted face that would cut through a face it does not meet is why the local
             // operation fails, whatever stage of it then refuses (an edge of the offset closing
             // to nothing, a bare status): that face is named; a cancelled call stays cancelled
-            return Ok(Err(match (status(e, &in_order(order)), through) {
+            let refusal = if through.is_none()
+                && exec.followed_blends() == 0
+                && e.failure().is_some_and(|f| {
+                    matches!(
+                        f.reason,
+                        Reason::Defeature(
+                            solidcore::error::defeature::DefeatureFailure::NotEnclosed { .. }
+                        )
+                    )
+                }) {
+                crate::session::noted(
+                    &e,
+                    Error::Refused {
+                        operation: "draft",
+                        reason:
+                            "the faces around the draft could not be extended to close the opening",
+                    },
+                )
+            } else {
+                status(e, &in_order(order))
+            };
+            return Ok(Err(match (refusal, through) {
                 (Error::Cancelled, _) => Error::Cancelled,
                 (_, Some(t)) => Error::DraftCutsThrough {
                     at: [t.at.x, t.at.y, t.at.z],
