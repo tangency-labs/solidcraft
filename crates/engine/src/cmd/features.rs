@@ -4031,7 +4031,11 @@ fn separate_placements(
         let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
         let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
         let copy_occurrence = made["occurrence"].as_u64();
-        s.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([occurrence]));
+        // A pattern copying the part from this placement loses the part, as when the placement is
+        // deleted: left naming a placement that is gone, it would copy the first one instead.
+        let placement = std::collections::BTreeSet::from([occurrence]);
+        s.doc_mut().remove_pattern_seeds(&placement)?;
+        s.doc_mut().remove_occurrences(&placement);
         s.refresh();
         frames = combine_frames(s);
         placements = None;

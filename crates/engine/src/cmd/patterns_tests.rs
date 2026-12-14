@@ -10939,6 +10939,54 @@ fn deleting_the_placement_a_pattern_copies_takes_it_out_of_the_pattern() {
     assert_eq!(s.doc.occurrence_of(screw).map(|o| o.id), Some(screw_first));
 }
 
+/// Combine making a later placement independent (a root body joined with it) takes that placement
+/// out of a pattern that copies its part from it, as deleting the placement does: a pattern of that
+/// part alone goes with its copies, a pattern of it and another part keeps placing the other one,
+/// and no copy moves to the part's first placement. Before, the pattern kept naming the placement
+/// that was gone and copied the first placement instead.
+#[test]
+fn combining_the_placement_a_pattern_copies_takes_it_out_of_the_pattern() {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Screw");
+    placed_box_component(&mut s, "Washer");
+    let id_of = |s: &Session, name: &str| s.doc.components.iter().find(|c| c.name == name).map(|c| c.id).expect("component");
+    let (screw, washer) = (id_of(&s, "Screw"), id_of(&s, "Washer"));
+    let (screw_first, washer_first) = (s.doc.occurrence_of(screw).unwrap().id, s.doc.occurrence_of(washer).unwrap().id);
+    let first_at = s.doc.occurrences.iter().find(|o| o.id == screw_first).unwrap().transform;
+    let second = run(&mut s, "occurrence.copy", json!({"component": screw, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
+    let alone =
+        run(&mut s, "solid.pattern.rectangular", json!({"occurrences": [[second]], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30, "name": "Row"}));
+    let alone = alone["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {alone}"));
+    let p = json!({"occurrences": [[second], [washer_first]], "dir1": [0, 0, 1], "count1": 2, "spacing1": 30, "name": "Pair"});
+    let both = run(&mut s, "solid.pattern.rectangular", p);
+    let both = both["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {both}"));
+    assert_eq!((pattern_seeds_of(&s.doc, alone), pattern_seeds_of(&s.doc, both)), (vec![second], vec![second]));
+    let row_copies = pattern_copies(&s.doc, alone);
+    assert_eq!((row_copies.len(), pattern_copies(&s.doc, both).len()), (2, 2));
+    let washer_copy = pattern_copies(&s.doc, both)[1];
+    // A root body overlapping the second placement only, joined with that placement's body.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [5, 45, 0], "body_name": "Base", "operation": "new"}));
+    let tool = super::combine_frames(&s).into_iter().find(|f| f.2 == screw && f.3 == [second]).map(|f| f.0).expect("the second placement's body");
+    let r = run(&mut s, "solid.combine", json!({"target": "Base", "tools": [tool], "operation": "join"}));
+    assert_eq!(s.doc.notes.len(), 1, "the second placement was made independent: {r}");
+    assert!(s.doc.occurrences.iter().all(|o| o.id != second));
+
+    assert!(s.doc.feature(alone).is_none(), "the pattern of that placement alone goes");
+    match s.doc.feature(both).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { components, seeds, occurrences, .. }) => {
+            assert_eq!(components, &[washer]);
+            assert!(seeds.is_empty(), "{seeds:?}");
+            assert_eq!(occurrences, &[washer_copy]);
+        }
+        other => panic!("the pattern of two parts stays: {other:?}"),
+    }
+    assert!(row_copies.iter().all(|id| s.doc.occurrences.iter().all(|o| o.id != *id)), "the copies go with their pattern");
+    // The part keeps its first placement alone, where it was: no copy was moved onto it.
+    let screws: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.component == screw).map(|o| o.id).collect();
+    assert_eq!(screws, [screw_first]);
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == screw_first).map(|o| o.transform), Some(first_at));
+}
+
 /// Editing a component pattern to change its component list keeps every old seed whose component
 /// remains in the pattern: dropping another part leaves the surviving part's copies on its later
 /// placement and following it when a joint moves it, while dropping the seeded part clears its
