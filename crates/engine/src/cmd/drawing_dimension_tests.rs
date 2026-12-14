@@ -421,6 +421,68 @@ fn an_offset_given_keeps_its_sign() {
     assert_eq!(offset_of(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}), json!({"offset_mm": -5})), -5.0, "into the box");
 }
 
+/// A block 50 x 40 x 30 mm with a 10 x 10 mm notch cut across its front bottom edge from x 20 to
+/// 30, drawn from the front at 1:1: corners along its bottom at x 0, 20, 30 and 50.
+fn notched_front_view() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 30, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 10, "corner": [20, 0, 0], "operation": "cut", "targets": ["Block"]}));
+    drawn_from_the_front(s)
+}
+
+/// Each text box and dimension line of an added dimension's layout, each as the box round it.
+fn laid_out(added: &Value) -> (Vec<Aabb2>, Vec<Aabb2>) {
+    let boxed = |points: &Value| {
+        let mut round = Aabb2::EMPTY;
+        points.as_array().unwrap().iter().for_each(|p| round.add(Vec2::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap())));
+        round
+    };
+    let layout = &added["layout"];
+    let all = |key: &str| layout[key].as_array().unwrap_or_else(|| panic!("no {key}: {added}")).iter().map(boxed).collect::<Vec<_>>();
+    (all("text_boxes"), all("dimension_lines"))
+}
+
+/// Whether two boxes share area or, as a horizontal or vertical line's flat box, lie along each
+/// other for more than a point.
+fn collide(a: &Aabb2, b: &Aabb2) -> bool {
+    let shared = a.intersection(b).size();
+    let (across, along) = (shared.x.min(shared.y), shared.x.max(shared.y));
+    across > -1e-6 && along > 1e-3
+}
+
+/// The issue's case (#29387): a chain and a baseline set added one after the other along the
+/// block's bottom, with no offset, put the second on the first one's dimension line, its texts on
+/// top of the chain's. The second now stands one set's spacing (7 mm at 3.5 mm text) farther out,
+/// and a length dimension of the bottom's first edge goes past both sets' lines. Nothing any of
+/// them draws lies on another's line or text. An offset given is kept as given.
+#[test]
+fn a_default_dimension_stands_clear_of_the_dimensions_already_on_its_side() {
+    let (mut s, view) = notched_front_view();
+    let chain = add(&mut s, view, json!({"chain": {"points": [[0, 0, 0], [20, 0, 0], [30, 0, 0], [50, 0, 0]], "direction": "horizontal"}}));
+    let baseline = add(&mut s, view, json!({"baseline": {"origin": [0, 0, 0], "targets": [[20, 0, 0], [50, 0, 0]], "direction": "horizontal"}}));
+    let length = add(&mut s, view, json!({"length": {"edge": [10, 0, 0]}}));
+    let offsets: Vec<f64> = [&chain, &baseline, &length].iter().map(|added| added["record"]["offset_mm"].as_f64().unwrap()).collect();
+    assert_eq!(offsets, [-10.0, -17.0, -31.0], "below the block, each past the lines already there");
+    let all = [&chain, &baseline, &length].map(laid_out);
+    for (i, (texts, lines)) in all.iter().enumerate() {
+        for (other_texts, other_lines) in all.iter().skip(i + 1) {
+            let clash = texts.iter().any(|t| other_texts.iter().any(|o| collide(t, o)));
+            assert!(!clash, "texts share area: {chain} {baseline} {length}");
+            let clash = lines.iter().any(|l| other_lines.iter().any(|o| collide(l, o)));
+            assert!(!clash, "dimension lines lie along each other: {chain} {baseline} {length}");
+        }
+    }
+    let given = offset_of(
+        &mut s,
+        view,
+        json!({"baseline": {"origin": [0, 0, 0], "targets": [[20, 0, 0], [50, 0, 0]], "direction": "horizontal"}}),
+        json!({"offset_mm": -10}),
+    );
+    assert_eq!(given, -10.0, "an offset given is kept, on another's line or not");
+    let above = add(&mut s, view, json!({"length": {"edge": [25, 0, 30]}}));
+    assert_eq!(above["record"]["offset_mm"], json!(10.0), "nothing above the block: the usual offset");
+}
+
 /// At the upper-right sheet edge the unbroken 80 mm span extends 20 mm past the drawing space.
 /// The 20..60 mm break with a 5 mm gap removes 35 mm, so the shortened span fits horizontally.
 /// Only its inward (negative) offset fits vertically; the fit check must use those same anchors.
