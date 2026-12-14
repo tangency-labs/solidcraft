@@ -91,7 +91,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::consumed::{plane, Plane};
 use super::p1::OffsetExecutive;
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
@@ -173,12 +173,13 @@ fn point_box(p: Point3, error: f64) -> [Interval; 3] {
 }
 
 fn position_box(extent: Extent3d) -> [Interval; 3] {
-    let min = coords(extent.min());
-    let max = coords(extent.max());
-    [0, 1, 2].map(|i| Interval {
-        lo: min[i],
-        hi: max[i],
-    })
+    let (min, max) = (extent.min(), extent.max());
+    let interval = |lo, hi| Interval { lo, hi };
+    [
+        interval(min.x, max.x),
+        interval(min.y, max.y),
+        interval(min.z, max.z),
+    ]
 }
 
 fn plane_value(p: Plane, point: [Interval; 3]) -> Interval {
@@ -192,7 +193,7 @@ fn plane_value(p: Plane, point: [Interval; 3]) -> Interval {
 }
 
 fn line_trim(b: &Brep, e: EdgeId) -> Result<Option<[(Point3, f64); 2]>> {
-    let Some(CurveKind::Line(line)) = edge::curve(b, e)?.map(|c| c.kind()) else {
+    let Some(CurveKind::Line(line)) = edge::curve(b, e)?.map(Curve::kind) else {
         return Ok(None);
     };
     Ok(line.segment_over(&edge::interval(b, e)?))
@@ -286,18 +287,17 @@ fn clipped_plane_rails(
             if !plane_pair_closes(strip, n1, n2, d, tol, parallel) {
                 continue;
             }
-            let bounds = match bounds {
-                Some(input) => input,
-                None => {
-                    if !crate::topology::brep::p2::is_manifold_solid(b)? {
-                        return Ok(None);
-                    }
-                    let input = brep_bounding_box(k, b, false)?;
-                    bounds = Some(input);
-                    input
+            let domain = if let Some(input) = bounds {
+                input
+            } else {
+                if !crate::topology::brep::p2::is_manifold_solid(b)? {
+                    return Ok(None);
                 }
+                let input = brep_bounding_box(k, b, false)?;
+                bounds = Some(input);
+                input
             };
-            if !wedge_closes_in_box(strip, n1, n2, d, bounds, tol) {
+            if !wedge_closes_in_box(strip, n1, n2, d, domain, tol) {
                 continue;
             }
             if result.is_some() {
@@ -508,8 +508,9 @@ fn retains_end_run(
     if !length.is_finite()
         || length <= tol
         || !run
-            .windows(2)
-            .all(|pair| pair[0].1.points[1].distance(pair[1].1.points[0]) <= tol)
+            .iter()
+            .zip(run.iter().skip(1))
+            .all(|((_, prev), (_, next))| prev.points[1].distance(next.points[0]) <= tol)
     {
         return Ok(false);
     }
