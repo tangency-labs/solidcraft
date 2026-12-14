@@ -9,10 +9,11 @@
 //!
 //! A drawing can save `centre_style`: how its centre marks and lines are drawn, as lengths on paper
 //! (`extension_mm`, how far automatic marks and lines run past their circle or ends; `gap_mm`, the
-//! gap between a mark's small cross and its arms; `mark_mm`, that small cross's size). It is saved
+//! gap between a mark's small cross and its arms; `mark_mm`, that small cross's size; `break_mm`,
+//! the break each side of a dimension's line or text that a mark or line crosses). It is saved
 //! only when the drawing has a style of its own; a drawing at the default saves none, as before, and
 //! an older drawing has none, so nothing in it is rewritten. The last release (v0.64.0) warns about
 //! the newer drawing format, opens the drawing and draws its centre marks and lines as it always did:
-//! automatic ones 2 mm past their circle or ends, every mark one stroke each way. It keeps
-//! `centre_style` as it was saved, through a save, as a field it doesn't understand
-//! (`drawing/newer.rs`).
+//! automatic ones 2 mm past their circle or ends, every mark one stroke each way, each broken 1 mm
+//! each side of a dimension it crosses. It keeps `centre_style` as it was saved, through a save,
+//! as a field it doesn't understand (`drawing/newer.rs`).

@@ -463,3 +463,23 @@ fn centre_style_round_trips_and_none_saves_as_before() {
         }
     }
 }
+
+/// The centre style's break at dimensions (#32487): 1 mm by default, today's break each side of a
+/// dimension a centre mark or line crosses. A style with another break saves it as `break_mm` and
+/// reads it back. A break that isn't finite, is negative or is longer than a sheet is refused.
+#[test]
+fn the_centre_style_break_defaults_to_today_and_round_trips() {
+    let (mut d, _) = marked();
+    assert_eq!(CentreStyle::DEFAULT.break_mm, 1.0, "today's break");
+    let wider = CentreStyle { break_mm: 3.0, ..CentreStyle::DEFAULT };
+    d.set_centre_style(wider);
+    let text = d.to_json().unwrap();
+    assert!(text.contains("\"break_mm\": 3.0"), "{text}");
+    assert_eq!(Drawing::from_json(&text).unwrap().centre_style(), wider);
+    for bad in [f64::NAN, f64::INFINITY, -1.0, MAX_SIDE_MM + 1.0] {
+        let mut refused = d.clone();
+        refused.centre_style = Some(CentreStyle { break_mm: bad, ..CentreStyle::DEFAULT });
+        let error = refused.validate().unwrap_err().to_string();
+        assert!(error.contains("centre style"), "{bad}: {error}");
+    }
+}

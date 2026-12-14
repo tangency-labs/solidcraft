@@ -5967,6 +5967,86 @@ fn the_centre_style_sets_automatic_and_new_manual_extensions() {
     let undone = settled(&mut s, sheet);
     assert_eq!(bytes(&undone.scene), bytes(&longer.scene), "undo takes the gap back in one step");
 }
+/// A block with a post on it seen from the front, and a centre line up the post at x = 50 running
+/// 30 mm past each end, for the break tests (#32487): the sheet, the front view and the line.
+fn post_with_centre_line() -> (Session, u64, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":100,"width":50,"height":20,"body_name":"Block"}));
+    run(&mut s, "solid.box", json!({"corner":[50,0,0],"length":10,"width":10,"height":20,"body_name":"Post","operation":"new"}));
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let line = run(&mut s, "drawing.center_line.add", json!({"view":ids::encode(front),"a":[50,0,0],"b":[50,0,20],"overshoot_mm":30.0}));
+    let line = ids::decode(line["line"].as_str().unwrap()).unwrap();
+    (s, sheet, front, line)
+}
+
+/// Where each piece of a centre line runs up the sheet: its first and last y.
+fn pieces_along_y(group: &Group) -> Vec<(f64, f64)> {
+    group
+        .items
+        .iter()
+        .map(|item| {
+            let Item::Stroke { path, .. } = item else { panic!("expected stroke") };
+            (path[0].start().y, path[0].end().y)
+        })
+        .collect()
+}
+
+/// A centre line breaks where it crosses a dimension's line by the drawing's centre style's break
+/// (#32487). The dimension line is at y = 165: 3 mm each side leaves [115, 162] and [168, 185],
+/// where the default 1 mm leaves [115, 164] and [166, 185]
+/// (`centre_line_gaps_follow_dimension_edits_and_survive_svg_export` pins that). The export draws
+/// the new pieces, the provider and a one-shot build agree, and the grips don't move: they are read
+/// before the cut. Undo takes the break back.
+#[test]
+fn the_centre_style_sets_the_break_where_a_centre_line_crosses_a_dimension() {
+    let (mut s, sheet, front, line) = post_with_centre_line();
+    let dimension = top_edge(&mut s, front);
+    run(&mut s, "drawing.dimension.edit", json!({"dimension":ids::encode(dimension),"set":{"text":{"at":[20.0,0.0]},"override_text":"1"}}));
+    let near = |got: Vec<(f64, f64)>, want: [(f64, f64); 2]| {
+        got.len() == 2 && got.iter().zip(want).all(|(g, w)| (g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9)
+    };
+    let default = settled(&mut s, sheet);
+    let pieces = pieces_along_y(group_of(&default.scene, line));
+    assert!(near(pieces.clone(), [(115.0, 164.0), (166.0, 185.0)]), "{pieces:?}");
+
+    let reply = run(&mut s, "drawing.center_style.set", json!({"break_mm": 3.0}));
+    assert_eq!(reply["changed"], json!(["break_mm"]), "{reply}");
+    let wider = settled(&mut s, sheet);
+    let cut = group_of(&wider.scene, line);
+    let pieces = pieces_along_y(cut);
+    assert!(near(pieces.clone(), [(115.0, 162.0), (168.0, 185.0)]), "{pieces:?}");
+    assert_eq!(bytes(&wider.scene), bytes(&built(&s, sheet).scene));
+    assert_eq!(wider.centres, default.centres, "the grips stay on the line's ends");
+
+    // The A3 sheet is 297 mm high, and SVG reverses the paper y axis.
+    let svg = run(&mut s, "drawing.export", json!({"sheet":ids::encode(sheet)}));
+    let svg = svg["svg"].as_str().unwrap();
+    let marker = format!("<g data-object=\"{line}\" data-kind=\"centre_line\">");
+    let xml = svg.split_once(&marker).unwrap().1.split_once("</g>").unwrap().0;
+    let Item::Stroke { path, .. } = &cut.items[0] else { panic!("expected stroke") };
+    let x = path[0].start().x;
+    for d in [format!("M{x} 182L{x} 135"), format!("M{x} 129L{x} 112")] {
+        assert!(xml.contains(&format!("d=\"{d}\"")), "{d}: {xml}");
+    }
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&default.scene), "undo takes the break back");
+}
+
+/// A centre line that crosses no dimension draws exactly as before whatever the break (#32487): one
+/// stroke from end to end, and the whole sheet the same bytes with the break at 4 mm as at the
+/// default.
+#[test]
+fn a_centre_line_that_crosses_no_dimension_draws_as_before_whatever_the_break() {
+    let (mut s, sheet, _, line) = post_with_centre_line();
+    let before = settled(&mut s, sheet);
+    let pieces = pieces_along_y(group_of(&before.scene, line));
+    assert_eq!(pieces.len(), 1, "one stroke: {pieces:?}");
+    run(&mut s, "drawing.center_style.set", json!({"break_mm": 4.0}));
+    let after = settled(&mut s, sheet);
+    assert_eq!(bytes(&after.scene), bytes(&before.scene));
+    assert_eq!(bytes(&built(&s, sheet).scene), bytes(&before.scene));
+}
 /// Dimensions and centre annotations share the provider's cache; neither edit can discard the
 /// other, and the title block stays above both as in a sheet with dimensions alone.
 #[test]

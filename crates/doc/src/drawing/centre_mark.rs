@@ -50,17 +50,19 @@ pub struct CentreStyle {
     pub gap_mm: f64,
     /// The small cross at a centre mark's centre, end to end, drawn once the mark has a gap.
     pub mark_mm: f64,
+    /// The break each side of a dimension's line or text that a centre mark or line crosses.
+    pub break_mm: f64,
 }
 
 impl CentreStyle {
     /// Today's look, what a drawing with no style of its own draws: each mark and automatic line
-    /// 2 mm past its circle or ends, one stroke each way through the centre. The mark size shows only
-    /// once a gap is set.
-    pub const DEFAULT: Self = Self { extension_mm: 2.0, gap_mm: 0.0, mark_mm: 3.0 };
+    /// 2 mm past its circle or ends, one stroke each way through the centre, broken 1 mm each side of
+    /// a dimension it crosses. The mark size shows only once a gap is set.
+    pub const DEFAULT: Self = Self { extension_mm: 2.0, gap_mm: 0.0, mark_mm: 3.0, break_mm: 1.0 };
 
     /// Its lengths, each checked the same way.
-    fn lengths(&self) -> [f64; 3] {
-        [self.extension_mm, self.gap_mm, self.mark_mm]
+    fn lengths(&self) -> [f64; 4] {
+        [self.extension_mm, self.gap_mm, self.mark_mm, self.break_mm]
     }
 }
 

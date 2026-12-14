@@ -38,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("mark: id → removed mark. One undo step."),
     CommandSpec::new(STYLE, "Set Center Mark Style", crate::checked!("drawing.center_style.set", style))
         .icon("edit").in_drawing().doc_only().contract(&STYLE_CONTRACT).output(output_schema_for::<StyleResult>)
-        .params("extension_mm?: how far automatic centre marks and lines run past their circle or ends, on paper, and where the Center Mark and Center Line tools start; gap_mm?: the gap between a centre mark's small cross and its arms (0: one stroke each way through the centre); mark_mm?: the small cross's size end to end, drawn once there is a gap. Each 0 to 5000 mm; one left out keeps its value → {style: {extension_mm, gap_mm, mark_mm}, own: whether the drawing keeps a style of its own (false: the default, saved as nothing), changed: [lengths]}. A manual mark or line keeps its own overshoot. With no length it changes nothing and answers the style. One undo step if changed."),
+        .params("extension_mm?: how far automatic centre marks and lines run past their circle or ends, on paper, and where the Center Mark and Center Line tools start; gap_mm?: the gap between a centre mark's small cross and its arms (0: one stroke each way through the centre); mark_mm?: the small cross's size end to end, drawn once there is a gap; break_mm?: the break each side of a dimension's line or text that a centre mark or line crosses. Each 0 to 5000 mm; one left out keeps its value → {style: {extension_mm, gap_mm, mark_mm, break_mm}, own: whether the drawing keeps a style of its own (false: the default, saved as nothing), changed: [lengths]}. A manual mark or line keeps its own overshoot. With no length it changes nothing and answers the style. One undo step if changed."),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -119,6 +119,7 @@ fn style(s: &mut Session, p: &Value) -> Result<Value> {
         extension_mm: request.extension_mm.unwrap_or(before.extension_mm),
         gap_mm: request.gap_mm.unwrap_or(before.gap_mm),
         mark_mm: request.mark_mm.unwrap_or(before.mark_mm),
+        break_mm: request.break_mm.unwrap_or(before.break_mm),
     };
     s.edit_drawing(STYLE, |d| {
         d.set_centre_style(after);
@@ -128,6 +129,7 @@ fn style(s: &mut Session, p: &Value) -> Result<Value> {
         ("extension_mm", before.extension_mm, after.extension_mm),
         ("gap_mm", before.gap_mm, after.gap_mm),
         ("mark_mm", before.mark_mm, after.mark_mm),
+        ("break_mm", before.break_mm, after.break_mm),
     ];
     let changed = lengths.into_iter().filter(|(_, was, now)| was != now).map(|(name, ..)| name.to_owned()).collect();
     let own = s.drawing(STYLE)?.centre_style.is_some();

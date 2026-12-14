@@ -1040,6 +1040,7 @@ fn built_sheet(
             mark.group = Some(moved(group, *centre));
         }
     }
+    assembly.centre_break_mm = drawing.centre_style().break_mm;
     assembly.add_centre_annotations(marks);
     assembly.add_labels(&labels);
     // Tables paint in their own band, under the sheet's own notes, so a note placed on one stays readable.
@@ -2764,6 +2765,9 @@ struct Assembly {
     /// Each manual centre mark and centre line that joined, with its ends.
     centres: Vec<CentreState>,
     gap_obstacles: solidcraft_feature_drawing::drawing_centre_mark::GapObstacles,
+    /// How far each centre annotation breaks each side of a dimension's line or text it crosses: the
+    /// drawing's centre style's break, set before [`Assembly::add_centre_annotations`].
+    centre_break_mm: f64,
     balloons: Vec<BalloonState>,
     tags: Vec<TagState>,
     sketches: Vec<SketchState>,
@@ -2886,7 +2890,7 @@ impl Assembly {
             return;
         }
         let obstacles = std::mem::take(&mut self.gap_obstacles);
-        let mut gaps = solidcraft_feature_drawing::drawing_centre_mark::GapCutter::new(&obstacles, 1.0);
+        let mut gaps = solidcraft_feature_drawing::drawing_centre_mark::GapCutter::new(&obstacles, self.centre_break_mm);
         for mark in marks {
             self.add_centre_annotation(mark, &mut gaps);
         }
@@ -3259,6 +3263,7 @@ fn assemble<D: Borrow<Drawn>>(
         annotation_failures: Vec::new(),
         centres: Vec::new(),
         gap_obstacles: Default::default(),
+        centre_break_mm: solidcraft_doc::drawing::centre_mark::CentreStyle::DEFAULT.break_mm,
     };
     let views: Vec<(u64, Vec2, D)> = views.collect();
     // Only when the sheet's views would exceed `MAX_RECORDS` do we decimate over-sampled polyline
@@ -4497,6 +4502,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 // Resolve centre marks against the accepted view frames before sheet content joins.
                 let datum_lines = dimension_lines(inputs.dimensions.iter().filter_map(|(id, _)| cache.dimensions.get(id).map(|e| &e.drawn)));
                 let (mark_groups, fresh_marks) = provider_marks(s, &d, &on, &state, &assembly.placed, &assembly.states, &datum_lines);
+                assembly.centre_break_mm = d.centre_style().break_mm;
                 assembly.add_centre_annotations(mark_groups);
                 let cache = &mut s.drawing_scenes;
                 for (view, marks) in fresh_marks {

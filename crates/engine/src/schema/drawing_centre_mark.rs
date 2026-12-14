@@ -118,6 +118,9 @@ pub struct StyleParams {
     /// The small cross's size, end to end, drawn once a mark has a gap.
     #[serde(default)]
     pub mark_mm: Option<f64>,
+    /// The break each side of a dimension's line or text that a centre mark or line crosses.
+    #[serde(default)]
+    pub break_mm: Option<f64>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
