@@ -721,9 +721,10 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             // pick lies on it wherever it is on the cylinder between the endcaps (#3782). On a
             // partial wall, on the picked face itself: between its ends and within its angles,
             // so a pick on a neighbouring face of the same cylinder names that face, not this one.
+            // A face of a whole turn has no such neighbour, so any angle, its seam's too, is on it.
             let h = (at - o).dot(axis);
             let v = at - o - axis * h;
-            let off_face = whole.is_none() && outline.is_none() && {
+            let off_face = whole.is_none() && outline.is_none() && !full_turn && {
                 // Onto the turn the face's angles start (a whole-turn face's run past ±π).
                 let angle = alo + (v.dot(tangent).det_atan2(v.dot(radial)) - alo).rem_euclid(std::f64::consts::TAU);
                 angle <= alo + tol / r || angle >= ahi - tol / r
@@ -3753,6 +3754,10 @@ mod tests {
                 let want = regions.iter().map(|g| g.area().abs() * per_area).sum::<f64>();
                 let got = volume(&result) - before;
                 assert!((got - want).abs() < 4e-7 * before, "{case}: {got} vs {want}");
+                // A saved pick on the seam still names the wall: no other face is on its cylinder.
+                let on_seam =
+                    emboss_cylinder_at(&cup, at(-r, 50., r), &sketch, &regions, depth).unwrap_or_else(|e| panic!("{case}, picked on the seam: {e}"));
+                assert!((volume(&on_seam) - volume(&result)).abs() < 4e-7 * before, "{case}, picked on the seam");
                 let mesh = result.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
                 let rho = r + 0.5 * depth;
                 for x in regions.iter().map(|g| g.outer.segs[0].start().x + 10.) {
