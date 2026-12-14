@@ -133,6 +133,10 @@ const PICKED_POINTS: [&str; 7] = [
     "construct.point.average",
 ];
 
+/// Commands of which [`table`] maps only the face picks: the rest of their geometry goes into the
+/// active component's frame with the feature, as for a command with no entry.
+const FACE_PICKS_ONLY: [&str; 2] = ["solid.pattern.rectangular", "solid.pattern.circular"];
+
 /// The parameters each command takes in world coordinates.
 fn table(id: &str) -> &'static [(&'static str, K)] {
     match id {
@@ -179,6 +183,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // vertex, face or edge it grows about, in the frame of the body picked, where it is looked for.
         "solid.scale" => &[("origin", Moved), ("about", Picks), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
+        // A pattern of faces. Its directions and axes stay in the world for `to_active_frame`
+        // (`FACE_PICKS_ONLY`).
+        "solid.pattern.rectangular" | "solid.pattern.circular" => &[("faces", Picks), ("body", Body)],
         // Split Face finds its faces where they are shown, and its plane in the frame of the faces
         // picked. Its tool face's point goes into that frame too: the split cuts with the tool's
         // surface as the tool body has it, so a tool face is found only on a body placed with the
@@ -1325,7 +1332,8 @@ impl Nested {
         });
         if outer {
             let inner = if id == "timeline.redefine" { None } else { Some(id) };
-            MAPPED.with(|m| m.set(inner.is_none_or(|i| table(i).iter().any(|(_, k)| *k != PendingPicks))));
+            let maps = |i: &str| !FACE_PICKS_ONLY.contains(&i) && table(i).iter().any(|(_, k)| *k != PendingPicks);
+            MAPPED.with(|m| m.set(inner.is_none_or(maps)));
             OUTER_MOVE.with(|m| m.set(id == "solid.move"));
         }
         (Nested, outer)

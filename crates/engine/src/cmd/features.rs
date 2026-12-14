@@ -5236,16 +5236,13 @@ fn face_pattern(s: &mut Session, p: &Value, pattern: solidcraft_doc::PatternKind
             return Err(bad(cmd, format!("`{key}` is for copied bodies: a pattern of faces changes one body and makes none")));
         }
     }
-    let faces = face_points(s, p, cmd)?;
-    let body = pattern_faces_body(s, p, &faces, cmd)?;
-    let picked = faces_body(s, p, &faces);
-    let kind = FeatureKind::Pattern {
+    let mut kind = FeatureKind::Pattern {
         body_name_template: None,
         body_name_start: None,
         features: Vec::new(),
         pattern,
-        faces: faces.into_iter().map(solidcraft_doc::FacePick).collect(),
-        faces_body: body.map(BodyName),
+        faces: Vec::new(),
+        faces_body: None,
         bodies: Vec::new(),
         placements: Vec::new(),
         components: Vec::new(),
@@ -5253,6 +5250,18 @@ fn face_pattern(s: &mut Session, p: &Value, pattern: solidcraft_doc::PatternKind
         join: false,
         blend_copies_together,
     };
+    // Directions and axes are still in the world. The face picks are not: `frames` has taken
+    // them into their body's frame, so they join the feature after it is moved, and nothing
+    // moves them again.
+    super::component::to_active_frame(s, &mut kind);
+    let _local = crate::frames::local_geometry();
+    let points = face_points(s, p, cmd)?;
+    let body = pattern_faces_body(s, p, &points, cmd)?;
+    let picked = faces_body(s, p, &points);
+    if let FeatureKind::Pattern { faces, faces_body, .. } = &mut kind {
+        *faces = points.into_iter().map(solidcraft_doc::FacePick).collect();
+        *faces_body = body.map(BodyName);
+    }
     add_face_feature(&picked, s, p, kind)
 }
 

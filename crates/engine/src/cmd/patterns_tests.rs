@@ -11322,5 +11322,10 @@ fn a_face_pattern_copies_faces_of_a_body_in_a_moved_component() {
         let r = run(&mut s, "solid.pattern.rectangular", json!({"faces": faces, "dir1": [-1, 0, 0], "count1": 3, "spacing1": 30}));
         assert!(r["warning"].is_null(), "{active}: {r}");
         assert_solid(&mut s, Some(21), 144000.0 - 3.0 * 800.0);
+        // Edit Feature picks the faces where they are shown, as the new feature did.
+        let id = s.doc.features.last().unwrap().id;
+        let params = json!({"faces": faces, "dir1": [-1, 0, 0], "count1": 2, "spacing1": 40});
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.pattern.rectangular", "params": params}));
+        assert_solid(&mut s, Some(16), 144000.0 - 2.0 * 800.0);
     }
 }

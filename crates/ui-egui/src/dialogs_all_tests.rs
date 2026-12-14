@@ -1329,7 +1329,10 @@ fn a_rectangular_pattern_takes_picked_faces_and_edits_them() {
     assert!(d.pattern_uses_faces());
     assert_eq!(d.inputs[0].items.len(), 1, "{:?}", d.inputs[0].items);
     let commands = apply_commands(&h.app, d).unwrap();
-    assert_eq!(commands.last().map(|(_, p)| p["set"]["faces"].as_array().or(p["faces"].as_array()).map(Vec::len)), Some(Some(1)), "{commands:?}");
+    assert_eq!(commands.last().and_then(|(_, p)| p["params"]["faces"].as_array()).map(Vec::len), Some(1), "{commands:?}");
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
 
     h.app.dialog = None;
     h.app.start("solid.pattern.rectangular");
