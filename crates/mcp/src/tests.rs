@@ -392,6 +392,89 @@ fn tool(s: &mut Server, name: &str, args: Value) -> Value {
     if c["type"] == "text" { serde_json::from_str(c["text"].as_str().unwrap()).unwrap_or(Value::Null) } else { c.clone() }
 }
 
+/// #32363: every argument of every tool whose schema takes a boolean reads a quoted "true" or
+/// "false", in any case and with spaces, as the boolean. The reader goes by the schema, so a new
+/// boolean argument is covered when it is listed; anything else in a plain flag is refused with
+/// what it got and a call that works.
+#[test]
+fn every_boolean_argument_of_every_tool_reads_quoted_true_and_false() {
+    let mut fields = 0;
+    for opts in [crate::Options::default(), crate::Options { compact: true, ..Default::default() }] {
+        let defs = crate::tool_definitions_with(opts);
+        for def in &defs {
+            let name = def["name"].as_str().unwrap();
+            for (key, shape) in def["inputSchema"]["properties"].as_object().into_iter().flatten() {
+                let alternatives: Vec<&Value> =
+                    shape["anyOf"].as_array().map_or_else(|| vec![&shape["type"]], |alts| alts.iter().map(|alt| &alt["type"]).collect());
+                if !alternatives.iter().any(|t| **t == "boolean") {
+                    continue;
+                }
+                fields += 1;
+                for (text, flag) in [("true", true), ("false", false), ("TRUE", true), ("False", false), (" false ", false), ("\ttrue\n", true)] {
+                    let mut args = json!({ key: text });
+                    solidcraft_mcp_server::read_quoted_booleans(&defs, name, &mut args);
+                    assert_eq!(args[key], json!(flag), "{name}.{key} given {text:?}");
+                }
+                for other in [json!("yes"), json!("1"), json!("summary"), json!(1)] {
+                    let mut args = json!({ key: other });
+                    solidcraft_mcp_server::read_quoted_booleans(&defs, name, &mut args);
+                    assert_eq!(args[key], other, "{name}.{key}: only true and false are read as a boolean");
+                }
+                if alternatives.len() == 1 {
+                    let refused = solidcraft_mcp_server::check_arguments(&defs, name, &json!({ key: "yes" }));
+                    let wanted = format!("`{key}` must be true or false (got string \"yes\"); example: {{\"{key}\": false}}");
+                    // A tool with required arguments refuses their absence first.
+                    assert!(refused.as_ref().is_err_and(|e| e.contains(&wanted) || e.contains("missing required")), "{name}.{key}: {refused:?}");
+                }
+            }
+        }
+    }
+    assert!(fields > 80, "the tools list {fields} boolean arguments in the two modes");
+}
+
+/// #32363: the quoted flags do what the booleans do, in a tool's own call, in compact mode and as
+/// a batch step: `timeline: "true"` was refused, and a caller that skipped the server's check got
+/// the default for `measure: "false"`.
+#[test]
+fn quoted_flags_run_a_tool_as_the_booleans_do() {
+    for compact in [false, true] {
+        let mut s = server().with_options(crate::Options { compact, ..Default::default() });
+        plate_with_holes_and_boss(&mut s);
+        let plain = json!({"measure": false, "sketches": false, "timeline": false, "bodies": true, "joints": false});
+        let quoted = json!({"measure": "false", "sketches": "FALSE", "timeline": " false ", "bodies": "True", "joints": "false"});
+        let wanted = tool(&mut s, "inspect_design", plain.clone());
+        assert_eq!(tool(&mut s, "inspect_design", quoted.clone()), wanted, "compact: {compact}");
+        assert!(wanted.get("timeline").is_none(), "{wanted}");
+        let all = tool(&mut s, "inspect_design", json!({"timeline": "true", "measure": "false"}));
+        assert_eq!(all, tool(&mut s, "inspect_design", json!({"timeline": true, "measure": false})));
+        assert!(all.get("timeline").is_some(), "{all}");
+        // As a batch step, and the batch's own flags.
+        let step = |params: &Value, verbose: Value| json!({"commands": [{"command": "inspect_design", "params": params}], "verbose": verbose});
+        assert_eq!(tool(&mut s, "batch", step(&quoted, json!("false"))), tool(&mut s, "batch", step(&plain, json!(false))));
+        assert_eq!(tool(&mut s, "measure", json!({"summary": "true"})), tool(&mut s, "measure", json!({"summary": true})));
+        // A caller that does not come through the server's check.
+        let opts = crate::Options { compact, ..Default::default() };
+        let mut b = Headless::new(solidcraft_engine_app::session());
+        let direct = |b: &mut Headless, args: Value| crate::tools::call_tool_with(b, "inspect_design", &args, opts);
+        assert_eq!(direct(&mut b, quoted.clone()), direct(&mut b, plain.clone()));
+        // Anything else is refused, never read as the default.
+        let r = raw_tool(&mut s, "inspect_design", json!({"measure": "yes"}));
+        assert!(
+            r["error"]["message"].as_str().unwrap().contains("`measure` must be true or false (got string \"yes\"); example: {\"measure\": false}"),
+            "{r}"
+        );
+        let r = raw_tool(&mut s, "inspect_design", json!({"timeline": "yes"}));
+        assert!(r.to_string().contains("`timeline` must be true, false or"), "{r}");
+        // `joints` had no such check: any word listed every joint.
+        for word in ["yes", "none", "off"] {
+            let r = raw_tool(&mut s, "inspect_design", json!({"joints": word}));
+            assert!(r.to_string().contains("`joints` must be true, false or"), "{word}: {r}");
+        }
+        let r = raw_tool(&mut s, "inspect_design", json!({"joints": " Summary "}));
+        assert!(!r.to_string().contains("`joints` must be"), "{r}");
+    }
+}
+
 /// A large whitespace prefix must not evade the raw 16 MiB JSON-RPC line limit.
 #[test]
 fn whitespace_does_not_bypass_mcp_request_limit() {
@@ -2434,7 +2517,10 @@ fn execute_delta_reports_what_each_step_did() {
 
     let before = volume(&mut s);
     let r = raw_tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}, "delta": "yes"}));
-    assert!(r["error"]["message"].as_str().unwrap().contains("`delta` must be of type \"boolean\""), "{r}");
+    assert!(
+        r["error"]["message"].as_str().unwrap().contains("`delta` must be true or false (got string \"yes\"); example: {\"delta\": false}"),
+        "{r}"
+    );
     assert!(rel(volume(&mut s), before) < 1e-12, "a refused delta runs nothing");
 }
 
@@ -3863,7 +3949,7 @@ fn compact_execute_keeps_changes_ids_and_default_replies() {
         assert!((volume(&mut s) - expected_volume).abs() < 1e-9);
         let inspect = tool(&mut s, "execute", json!({"command": "sketch.inspect", "verbose": false}));
         assert_eq!(inspect["curves"].as_array().map(Vec::len), Some(4));
-        let invalid = raw_tool(&mut s, "execute", json!({"command": "solid.box", "verbose": "false"}));
+        let invalid = raw_tool(&mut s, "execute", json!({"command": "solid.box", "verbose": "no"}));
         assert_eq!(invalid["error"]["code"], -32602);
         assert!((volume(&mut s) - expected_volume).abs() < 1e-9);
         let error = raw_tool(&mut s, "execute", json!({"command": "not.a.command", "verbose": false}));
@@ -3878,8 +3964,10 @@ fn compact_reply_counts_repeated_mesh_warnings() {
     let mut warnings: Vec<String> = (0..130)
         .map(|i| format!("Node: face {i}: smallest angle {:.2}°, short of the 25° asked (stopped by: Corner)", 24.0 - f64::from(i) * 0.08))
         .collect();
-    warnings.push("Node: face 200: its shaping stopped at a bound (Points) with the 25° asked reached (smallest angle 25.04°)".into());
-    warnings.push("Node: face 201: its shaping stopped at a bound (Points) with the 25° asked reached (smallest angle 25.01°)".into());
+    warnings
+        .push("Node: face 200: reaches the 25° asked (smallest angle 25.04°); its shaping stopped at a bound (Points), for information only".into());
+    warnings
+        .push("Node: face 201: reaches the 25° asked (smallest angle 25.01°); its shaping stopped at a bound (Points), for information only".into());
     warnings.push(
         "Node: face 7: its shared boundary was kept. Its triangles lie up to 1.200e-3 mm off the surface, past it (chord tolerance 1.000e-3 mm)"
             .into(),
@@ -3892,7 +3980,7 @@ fn compact_reply_counts_repeated_mesh_warnings() {
         compact["warnings"],
         json!([
             "130 faces short of the 25° asked (stopped by: Corner); the sharpest: smallest angle 13.68° (\"Node\": face 129); bodies: \"Node\" (130)",
-            "2 faces whose shaping stopped at a bound (Points) with the 25° asked reached; the sharpest: smallest angle 25.01° (\"Node\": face 201); bodies: \"Node\" (2)",
+            "2 faces that reach the 25° asked, their shaping stopped at a bound (Points), for information only; the sharpest: smallest angle 25.01° (\"Node\": face 201); bodies: \"Node\" (2)",
             "Node: face 7: its shared boundary was kept. Its triangles lie up to 1.200e-3 mm off the surface, past it (chord tolerance 1.000e-3 mm)",
             "Lid has a print face but was written as it lies",
         ]),

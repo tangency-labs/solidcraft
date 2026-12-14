@@ -4473,6 +4473,11 @@ fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
     let mut preview = solidcraft_io::DesignPreview::default();
     let mut bytes = 0usize;
     let mut triangles = 0usize;
+    // The bodies kept in full so far, by the feature that made them and their mesh's size: a part
+    // placed again is one of them, moved, and is kept as its placement (#31607). The budget above
+    // counts every body's whole mesh all the same, so the same designs keep a preview.
+    type Full<'a> = (usize, &'a solidcraft_doc::ModelBody, std::sync::Arc<solidcraft_geom::Mesh>);
+    let mut full: std::collections::HashMap<(u64, usize, usize), Vec<Full<'_>>> = std::collections::HashMap::new();
     for body in &world.bodies {
         let mesh = body.cached_mesh()?;
         bytes =
@@ -4481,9 +4486,46 @@ fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
         if bytes > 8 << 20 || triangles > 100_000 {
             return None;
         }
-        preview.meshes.push(mesh_data(&s.doc, body, &mesh));
+        let alike = full.entry((body.feature, mesh.positions.len(), mesh.triangle_count())).or_default();
+        let copy = alike.iter().find_map(|(of, shown, shown_mesh)| placed_copy(*of, shown, shown_mesh, body, &mesh));
+        match copy {
+            Some(_) => preview.meshes.push(solidcraft_doc::MeshData {
+                name: body.name.clone(),
+                positions: Default::default(),
+                triangles: Default::default(),
+                color: s.doc.body_color(body),
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }),
+            None => {
+                alike.push((preview.meshes.len(), body, mesh.clone()));
+                preview.meshes.push(mesh_data(&s.doc, body, &mesh));
+            }
+        }
+        preview.instances.push(copy);
     }
     Some(preview)
+}
+
+/// `body` as the body `shown` (kept in full as mesh `of` of a preview) placed again: the placement
+/// that takes `shown` to `body`, when `body`'s display mesh is `shown`'s moved by it. The two
+/// frames say where the placement would be; the meshes say whether it is one, so two bodies that
+/// only share a feature (a pattern's copies, a split's pieces) are each kept in full. So are two
+/// whose vertices and triangles agree but whose shading normals or fan diagonals do not: a copy
+/// is drawn as the body it shows.
+fn placed_copy(
+    of: usize,
+    shown: &solidcraft_doc::ModelBody,
+    shown_mesh: &solidcraft_geom::Mesh,
+    body: &solidcraft_doc::ModelBody,
+    mesh: &solidcraft_geom::Mesh,
+) -> Option<solidcraft_io::PreviewInstance> {
+    if shown.body.fan_diagonals() != body.body.fan_diagonals() {
+        return None;
+    }
+    let back = solidcraft_doc::mat_inverse(&shown.source_transform)?;
+    let placement = solidcraft_doc::mat_mul(&body.source_transform, &back);
+    cad_geom::placed_copy::mesh_is_placed_copy(shown_mesh, mesh, &placement).then_some(solidcraft_io::PreviewInstance { of, placement })
 }
 
 /// `body`'s mesh `mesh`, in the design's coordinates, as mesh data with the body's name and colour.
@@ -10198,6 +10240,98 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(editing.active_sketch.is_some());
         assert!(saved_preview(&editing).is_none());
         assert!(saved_geometry(&editing, &editing.doc).is_none());
+    }
+
+    /// The preview a window's save of `s` writes and what a reader gets back from the file, with
+    /// every placed body's display mesh warm, as a window that has drawn them has it.
+    fn written_and_read_preview(s: &mut Session, file: &str) -> (solidcraft_io::DesignPreview, solidcraft_io::DesignPreview) {
+        let world = s.world_state().unwrap();
+        for body in &world.bodies {
+            body.mesh();
+        }
+        let written = saved_preview(s).unwrap();
+        let path = std::env::temp_dir().join(format!("solidcraft-{file}-{}.sc", std::process::id()));
+        s.execute("file.save", &json!({"path": path, "preview": true})).unwrap();
+        let read = solidcraft_io::read_design_preview(&std::fs::read(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.bak", path.display()));
+        // Whatever the file keeps, a reader gets each placed body's own mesh, where it is.
+        assert_eq!(read.meshes.len(), world.bodies.len());
+        for (body, mesh) in world.bodies.iter().zip(&read.meshes) {
+            let own = mesh_data(&s.doc, body, &body.cached_mesh().unwrap());
+            assert_eq!((&mesh.name, mesh.color, &mesh.triangles), (&own.name, own.color, &own.triangles));
+            assert_eq!(mesh.positions.len(), own.positions.len(), "{}", body.name);
+            assert!(mesh.positions.iter().zip(own.positions.iter()).all(|(a, b)| (a - b).abs() < 1e-9), "{} is not where it is placed", body.name);
+            assert_eq!(mesh.corner_normals.len(), own.corner_normals.len(), "{}", body.name);
+            assert!(mesh.corner_normals.iter().zip(own.corner_normals.iter()).all(|(a, b)| (a - b).abs() < 1e-9), "{}: shading", body.name);
+        }
+        (written, read)
+    }
+
+    /// #31607: a part placed twenty times (a screw from the parts library, patterned) kept twenty
+    /// whole display meshes in the file. It keeps one, and each further placement as a placement.
+    #[test]
+    fn preview_keeps_one_mesh_for_a_part_placed_many_times() {
+        let mut s = Session::default();
+        let root = s.active_component;
+        let peg = s.execute("component.create", &json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "corner": [3, 4, 5]})).unwrap();
+        s.execute("component.activate", &json!({"component": root})).unwrap();
+        let rows = json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 5, "spacing1": 40, "dir2": [0, 1, 0], "count2": 4, "spacing2": 40});
+        s.execute("solid.pattern.rectangular", &rows).unwrap();
+        // One more placement, turned as well as moved and far from the others: a copy is more
+        // than a shift, wherever it lies.
+        let turned = s.execute("occurrence.copy", &json!({"component": peg})).unwrap()["occurrence"].as_u64().unwrap();
+        let far =
+            solidcraft_doc::rigid(cad_values::Vec3::new(2.0e5, -3.0e5, 70.0), cad_values::Vec3::ZERO, cad_values::Vec3::new(1.0, 2.0, 3.0), 0.7);
+        s.doc_mut().occurrences.iter_mut().find(|o| o.id == turned).unwrap().transform = far;
+        s.refresh();
+        let (written, read) = written_and_read_preview(&mut s, "preview-placed");
+        assert_eq!(read.meshes.len(), 21);
+        let kept_whole = written.meshes.iter().filter(|m| !m.positions.is_empty()).count();
+        assert_eq!(kept_whole, 1, "one mesh for the part");
+        assert_eq!(written.instances.iter().flatten().count(), 20, "and a placement for each further copy");
+        assert!(written.instances.iter().flatten().all(|copy| copy.of == 0));
+    }
+
+    /// Two bodies whose vertices and triangles agree but whose shading normals differ are not one
+    /// placed again: the second would be shaded as the first. Each is kept in full.
+    #[test]
+    fn preview_keeps_each_mesh_of_bodies_that_are_shaded_differently() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let world = s.world_state().unwrap();
+        let body = &world.bodies[0];
+        let mesh = body.mesh();
+        assert!(!mesh.normals.is_empty());
+        assert!(placed_copy(0, body, &mesh, body, &mesh).is_some(), "the same mesh is its own copy in place");
+        let mut shaded = (*mesh).clone();
+        let n = shaded.normals[0];
+        shaded.normals[0] = cad_values::Vec3::new(n.y, n.z, n.x);
+        assert_ne!(shaded.normals[0], n, "a box's normal lies along one axis");
+        assert!(placed_copy(0, body, &mesh, body, &shaded).is_none(), "other normals: kept in full");
+    }
+
+    /// Bodies that only come from one feature are not each other placed again: a body pattern's
+    /// copies and two different bodies of one component each keep their own mesh.
+    #[test]
+    fn preview_keeps_each_mesh_of_bodies_that_are_not_one_part_placed_again() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let block = s.model.state().bodies[0].name.clone();
+        s.execute("solid.pattern.rectangular", &json!({"bodies": [block], "dir1": [1, 0, 0], "count1": 3, "spacing1": 40})).unwrap();
+        // A second part, of two bodies of different sizes, placed twice: each of its bodies is
+        // kept once and placed once.
+        let root = s.active_component;
+        s.execute("component.create", &json!({"name": "Pair"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [0, 100, 0]})).unwrap();
+        s.execute("solid.box", &json!({"length": 7, "width": 5, "height": 5, "corner": [20, 100, 0], "operation": "new"})).unwrap();
+        s.execute("component.activate", &json!({"component": root})).unwrap();
+        s.execute("solid.pattern.rectangular", &json!({"components": ["Pair"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 50})).unwrap();
+        let (written, read) = written_and_read_preview(&mut s, "preview-apart");
+        assert_eq!(read.meshes.len(), 7);
+        assert_eq!(written.meshes.iter().filter(|m| !m.positions.is_empty()).count(), 5, "three pattern copies and the pair, in full");
+        assert_eq!(written.instances.iter().flatten().count(), 2, "the pair's second placement");
     }
 
     /// A save with a failing downstream feature keeps the model cache, the failing feature with
