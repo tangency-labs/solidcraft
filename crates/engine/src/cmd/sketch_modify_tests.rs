@@ -10405,6 +10405,13 @@ fn a_loft_connector_stays_at_its_point_when_its_curve_is_broken() {
         run(&mut s, "sketch.finish", json!({}));
         let (.., after) = connector(&s, "Circle", 1);
         assert!(before.dist(after) < 1e-6, "{cmd}: {before:?} became {after:?}");
+        // A Trim of one end shortens the curve: the point has another fraction of it.
+        let mut s = lofted(cmd);
+        run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+        run(&mut s, "sketch.line", json!({"points": [[6, -12], [6, -8]]}));
+        run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [8, -10]}));
+        let (curve, fraction, p) = connector(&s, "Square", 0);
+        assert!(curve == "s1" && close(fraction, 0.625) && p.dist(Vec2::new(0.0, -10.0)) < 1e-6, "{cmd} end trim: {fraction} at {p:?}");
         // A middle Trim leaves the point on the far piece.
         let mut s = lofted(cmd);
         run(&mut s, "sketch.edit", json!({"sketch": "Square"}));

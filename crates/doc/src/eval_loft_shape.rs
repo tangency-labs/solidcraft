@@ -49,12 +49,9 @@ impl Document {
     /// on a curve it cut stays where it was, on the piece that now holds it. A point no piece
     /// holds is left as it is.
     pub fn follow_loft_connectors(&mut self, sketch: u64, before: &Sketch, after: &Sketch) {
-        // The curves the cut made.
+        // The curves the cut made: none when it only shortened a curve.
         let made: Vec<usize> =
             (0..after.curves.len()).filter(|&i| after.curves.get(i).is_some_and(|c| before.curve_index(&c.id).is_none())).collect();
-        if made.is_empty() {
-            return;
-        }
         let moved = |point: &LoftConnectorPoint| -> Option<LoftConnectorPoint> {
             let p = on_curve(&sketch_curve_pieces(before, before.curve_index(&point.curve)?), point.at)?;
             let tolerance = on_section_tolerance(&sketch_curve_pieces(before, before.curve_index(&point.curve)?));
