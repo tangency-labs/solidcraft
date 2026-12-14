@@ -12,7 +12,7 @@
   {"expect": {"tool": null, "shown_handles": ["sketch:polygon-badge:polygon1", "browser:sketch-polygon:1:polygon1"]}},
   {"shot": "polygon-badge"},
   {"click": {"handle": "sketch:polygon-badge:polygon1"}, "double": true},
-  {"expect": {"dialog": "SketchPolygon", "shown": "Changing the polygon may remove dimensions or relations on its sides."}},
+  {"expect": {"dialog": "SketchPolygon", "shown": "Changing the polygon may remove dimensions or relations."}},
   {"shot": "polygon-editor"},
   {"click": {"handle": "dialog:sketch.polygon.sides"}},
   {"key": "A", "ctrl": true},
