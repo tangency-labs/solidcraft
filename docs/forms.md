@@ -208,8 +208,21 @@ Both sides must have the same layout, and the plane must lie between them: when
 it cuts into the kept side, move the plane or keep the other side. The symmetry
 row shows a plane other than the Form's own three as **Other plane**.
 
-Make symmetric works on an unrefined Form without Match or Form Surface, and
-Apply is one Undo step.
+**Make circular…** repeats the cage around an axis, for spinners, cowls and
+hubs: edit one sector and the others follow. Choose one of the Form's own axes
+or a construction axis, the number of **Sectors** (2 to 64), and what is kept:
+the **Average of all sectors**, or the **Sector of the selected point**, the
+one centred on the point selected when the tool opened. Points on the axis then
+move only along it. A layout that does not repeat that many times is refused
+with the counts that do fit: a cylinder's square end caps repeat two or four
+times around, a tube with eight points around its ring two, four or eight times.
+A cage of many hundred points is refused without those counts. An axis so far
+off the middle that copies of the kept sector would overlap is refused too. The
+symmetry row shows **Circular** with the sector count; choose **Off** to turn it
+off.
+
+Both tools work on an unrefined Form without Match or Form Surface, and Apply is
+one Undo step.
 
 ## Geometry and source references
 
@@ -312,6 +325,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
 | `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
+| `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
 | `form.surface`, `form.pipe` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
@@ -331,7 +345,10 @@ an active Form for export does not finish or mutate the live editor.
 
 - With symmetry on, Insert Point, Bridge, Weld, Unweld, refined Erase and Fill,
   Collapse, New cap, derived caps, trim walls and Form Surface stay unavailable.
-  Make symmetric does not add or remove points.
+  Circular symmetry also refuses Match and refined Insert Loop, and does not
+  keep a mirror inside each sector. With as many sectors as faces around the
+  axis, a side face touches its own copies, so it extrudes along the axis only.
+  Make symmetric and Make circular do not add or remove points.
 - Some topology operations require a base cage. Shift extrusion also supports
   trimmed boundary edges, mirrored free boundary edges and matched faces.
   Extrusion retains the matched opening; a candidate that fails the requested

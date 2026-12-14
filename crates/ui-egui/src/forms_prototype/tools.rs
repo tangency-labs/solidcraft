@@ -261,10 +261,12 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
             let ends = h.seam_endpoints(face, key.2).ok()?;
             let (_, curve) = candidate.surface.boundaries.iter().find(|(edge, _)| edge.contains(&ends[0]) && edge.contains(&ends[1]))?;
             let mut curves = vec![curve.clone()];
-            if let Some(symmetry) = &form.symmetry {
-                let reflected: Vec<_> = curve.iter().map(|p| form.world_point(symmetry.reflect(form.placement.local_point(*p)))).collect();
-                if curve.iter().zip(&reflected).any(|(a, b)| a.dist(*b) > 1e-9) {
-                    curves.push(reflected);
+            if let Some(map) = form.symmetry.as_ref().and_then(|symmetry| symmetry.map().ok()) {
+                for steps in 1..map.order() {
+                    let reflected: Vec<_> = curve.iter().map(|p| form.world_point(map.point(form.placement.local_point(*p), steps))).collect();
+                    if curve.iter().zip(&reflected).any(|(a, b)| a.dist(*b) > 1e-9) {
+                        curves.push(reflected);
+                    }
                 }
             }
             Some(curves)

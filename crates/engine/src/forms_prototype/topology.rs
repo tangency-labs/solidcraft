@@ -6,6 +6,14 @@ use solidcraft_feature_forms::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Insert Loop on a refined Form inserts one mirrored copy of the loop, not one per sector.
+fn refuse_circular(symmetry: &Symmetry) -> Result<()> {
+    if symmetry.circular.is_some() {
+        return Err(error("Insert Loop on a refined Form supports mirror symmetry only; turn circular symmetry off first"));
+    }
+    Ok(())
+}
+
 impl Form {
     pub fn insert_loop(&mut self, edge: [usize; 2], fraction: f64) -> Result<Vec<[usize; 2]>> {
         if self.hierarchy.is_some() {
@@ -192,6 +200,7 @@ impl Form {
 
     fn insert_regular_loop(&mut self, records: &[InsertRecord], state: Option<&crate::doc::ModelState>, tolerance: f64) -> Result<()> {
         let Some(symmetry) = &self.symmetry else { return self.insert_source_points(records, state, tolerance, true) };
+        refuse_circular(symmetry)?;
         let mirrored = records
             .iter()
             .map(|&(edge, fraction)| {
@@ -217,6 +226,7 @@ impl Form {
         let original = source.hierarchy.as_ref().ok_or_else(|| error("missing insertion hierarchy"))?;
         let mut plans = vec![seed.trace(original)?];
         if let Some(symmetry) = &source.symmetry {
+            refuse_circular(symmetry)?;
             plans.push(seed.mirrored(&candidate, original, symmetry)?.trace(original)?);
         }
         let cuts: Vec<_> = plans.iter().flat_map(|plan| plan.cuts.iter().copied()).collect();

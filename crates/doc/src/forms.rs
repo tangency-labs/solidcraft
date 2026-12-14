@@ -112,6 +112,9 @@ fn validate_definition(definition: &Definition) -> Result<()> {
     }
     if let Some(symmetry) = &definition.symmetry {
         symmetry.validate(&definition.cage).map_err(|e| DocError::Invalid(e.to_string()))?;
+        if symmetry.circular.is_some() && definition.matching.is_some() {
+            return Err(DocError::Invalid("Match keeps a mirror symmetry only, not circular symmetry".into()));
+        }
     }
     if let Some(hierarchy) = &definition.hierarchy {
         if hierarchy.has_boundary_collapse() && (definition.matching.is_some() || definition.symmetry.is_some() || definition.pipe.is_some()) {

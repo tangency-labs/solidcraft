@@ -139,17 +139,21 @@ impl Form {
             }
         }
         if let Some(symmetry) = &mut definition.symmetry {
-            let skewed = "this scale would skew the mirror plane; disable symmetry before applying it";
-            if symmetry.normal.is_some() {
-                let plane = symmetry.plane().map_err(error)?.mapped(local).ok_or_else(|| error(skewed))?;
-                *symmetry = Symmetry::of(plane, std::mem::take(&mut symmetry.partners));
+            let skewed = if symmetry.circular.is_some() {
+                "this scale would skew the circular symmetry; disable symmetry before applying it"
+            } else {
+                "this scale would skew the mirror plane; disable symmetry before applying it"
+            };
+            if symmetry.normal.is_some() || symmetry.circular.is_some() {
+                let map = symmetry.map().map_err(error)?.mapped(local).ok_or_else(|| error(skewed))?;
+                *symmetry = Symmetry::of(map, std::mem::take(&mut symmetry.partners));
             } else {
                 let axis = [Vec3::X, Vec3::Y, Vec3::Z].get(symmetry.axis).copied().ok_or_else(|| error("invalid symmetry axis"))?;
                 symmetry.origin *= solidcraft_kernel::form_maths::component_along(local(axis), axis);
             }
-            let plane = symmetry.plane().map_err(error)?;
+            let map = symmetry.map().map_err(error)?;
             for (i, &j) in symmetry.partners.iter().enumerate() {
-                if plane.reflect(definition.cage.point(i).map_err(error)?).dist(definition.cage.point(j).map_err(error)?) > 2e-6 {
+                if map.point(definition.cage.point(i).map_err(error)?, 1).dist(definition.cage.point(j).map_err(error)?) > 2e-6 {
                     return Err(error(skewed));
                 }
             }
