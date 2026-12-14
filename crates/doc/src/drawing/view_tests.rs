@@ -792,7 +792,7 @@ fn automatic_centre_mark_rule_round_trips_and_keeps_missing_references() {
     let (mut d, _, id) = front();
     assert!(file(&d)["views"][0].get("centre_marks").is_none());
     let edge = ModelEdge { body: "Plate".into(), origin_feature: 1, name: "top|hole".into(), path: vec![7, 9] };
-    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()] });
+    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()], kinds: None });
     let saved = d.to_json().unwrap();
     let reopened = Drawing::from_json(&saved).unwrap();
     assert_eq!(reopened.view(id).unwrap().centre_marks.as_ref().unwrap().exclude, vec![edge]);
@@ -809,7 +809,7 @@ fn automatic_centre_mark_rule_round_trips_and_keeps_missing_references() {
 fn automatic_centre_mark_rule_refuses_invalid_or_duplicate_exclusions() {
     let (mut d, _, id) = front();
     let edge = ModelEdge { body: "Plate".into(), origin_feature: 1, name: "top|hole".into(), path: vec![7] };
-    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()] });
+    view_mut(&mut d, id).centre_marks = Some(AutoMarks { exclude: vec![edge.clone()], kinds: None });
     assert!(d.validate().is_ok());
     let mut other = edge.clone();
     other.path = vec![8];

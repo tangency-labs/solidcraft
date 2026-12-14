@@ -5,7 +5,8 @@
 //! the ends of points that lie on one line instead (a centre line through hole centres). A centre
 //! mark's arm or a centre line's end, dragged along its own line, is moved here too, a centre
 //! mark's cross with a gap is laid out here ([`gapped_cross`]), and a cross is turned to lie along
-//! a straight edge ([`cross_turn`], [`turned_about`]).
+//! a straight edge ([`cross_turn`], [`turned_about`]). How much of a turn a circle's arcs cover
+//! ([`arc_cover`]) says which arcs get an automatic centre mark.
 
 use crate::prelude::*;
 use cad_values::Vec2;
@@ -188,6 +189,49 @@ pub fn along(from: Vec2, end: Vec2, by: Vec2) -> Option<f64> {
 pub fn moved_along(from: Vec2, end: Vec2, by: f64) -> Option<Vec2> {
     let way = (end - from).normalized()?;
     by.is_finite().then(|| end + way * by)
+}
+
+/// How much of a full turn the arcs `spans` of one circle cover together, in radians from 0 up to
+/// a full turn: the union of their angles, so arcs that overlap count once. Each span is
+/// `(start, sweep)` in radians, a negative sweep running clockwise. A fillet's arc seen face on
+/// covers a quarter turn, a slot's end half a turn, a whole rim a full turn. `None` when there are
+/// no spans or a value isn't finite; the caller bounds how many there are.
+#[must_use]
+pub fn arc_cover(spans: &[(f64, f64)]) -> Option<f64> {
+    use std::f64::consts::TAU;
+    if spans.is_empty() {
+        return None;
+    }
+    // Each arc as a piece of [0, TAU), split in two where it runs past the start of the turn.
+    let mut pieces = Vec::new();
+    for &(start, sweep) in spans {
+        if !(start.is_finite() && sweep.is_finite()) {
+            return None;
+        }
+        let width = sweep.abs().min(TAU);
+        let first = (if sweep < 0.0 { start - width } else { start }).rem_euclid(TAU);
+        let end = first + width;
+        pieces.push((first, end.min(TAU)));
+        if end > TAU {
+            pieces.push((0.0, end - TAU));
+        }
+    }
+    pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut covered, mut open) = (0.0, None::<(f64, f64)>);
+    for (from, to) in pieces {
+        open = match open {
+            Some((lo, hi)) if from <= hi => Some((lo, hi.max(to))),
+            Some((lo, hi)) => {
+                covered += hi - lo;
+                Some((from, to))
+            }
+            None => Some((from, to)),
+        };
+    }
+    if let Some((lo, hi)) = open {
+        covered += hi - lo;
+    }
+    Some(covered.min(TAU))
 }
 
 #[cfg(test)]
@@ -525,5 +569,31 @@ mod tests {
             assert_eq!(moved_along(from, end, bad), None);
             assert_eq!(moved_along(from, Vec2::new(0.0, bad), 1.0), None);
         }
+    }
+
+    /// The arcs of one circle cover the union of their angles: a fillet's quarter turn either
+    /// way round, two halves a whole rim, overlapping arcs once, an arc across the start of the
+    /// turn its own width, and never more than a full turn. No arcs, or a value that isn't
+    /// finite, give none.
+    #[test]
+    fn arc_cover_measures_the_union_of_arcs() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+        let near = |got: Option<f64>, want: f64| got.is_some_and(|g| (g - want).abs() < TOL);
+        assert!(
+            near(arc_cover(&[(0.0, FRAC_PI_2)]), FRAC_PI_2),
+            "a quarter turn"
+        );
+        assert!(near(arc_cover(&[(PI, -FRAC_PI_2)]), FRAC_PI_2), "clockwise");
+        assert!(near(arc_cover(&[(0.0, PI), (PI, PI)]), TAU), "two halves");
+        assert!(
+            near(arc_cover(&[(0.0, PI), (FRAC_PI_2, PI)]), 1.5 * PI),
+            "overlapping arcs count once"
+        );
+        assert!(near(arc_cover(&[(1.5 * PI, PI)]), PI), "across the start");
+        assert!(near(arc_cover(&[(0.0, 3.0 * TAU)]), TAU), "at most a turn");
+        assert!(near(arc_cover(&[(0.0, 0.0)]), 0.0));
+        assert_eq!(arc_cover(&[]), None);
+        assert_eq!(arc_cover(&[(f64::NAN, 1.0)]), None);
+        assert_eq!(arc_cover(&[(0.0, f64::INFINITY)]), None);
     }
 }
