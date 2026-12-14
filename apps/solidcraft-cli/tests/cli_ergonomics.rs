@@ -96,10 +96,12 @@ fn an_option_given_twice_is_refused_instead_of_using_the_first() {
     let design = parametric_design(&dir);
     let (design, a, b) = (design.to_str().unwrap(), dir.0.join("a.sc"), dir.0.join("b.sc"));
     let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
-    let cases: [(&[&str], &str); 8] = [
+    let cases: [(&[&str], &str); 10] = [
         (&["run", "--in", design, "--save", a, "--save", b], "run: --save may be given only once"),
         (&["run", "--in", design, "--in", b], "run: --in may be given only once"),
         (&["run", "--in", design, "--json-out", a, "--json-out", b], "run: --json-out may be given only once"),
+        (&["run", "--in", design, "--profile-out", a, "--profile-out", b], "--profile-out may be given only once"),
+        (&["eval", design, "--profile-out", a, "--profile-out", b], "--profile-out may be given only once"),
         (&["eval", "--in", design, "--in", b], "eval: --in may be given only once"),
         (&["eval", design, "--json-out", a, "--json-out", b], "eval: --json-out may be given only once"),
         (&["script", design, "--out", a, "--out", b], "script: --out may be given only once"),

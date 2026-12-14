@@ -1137,7 +1137,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         &["--quiet", "--results", "--timings", "--profile", "--allow-errors", "--script-relative"],
         true,
     )?;
-    given_once("run", args, &["--in", "--save", "--json-out", "--param-check", "--validation", "--profile-out"])?;
+    given_once("run", args, &["--in", "--save", "--json-out", "--param-check", "--validation"])?;
     let validation = validation_flag("run", args)?;
     let quality = export_quality("run", args)?;
     let chord = export_chord("run", args)?;
@@ -1769,7 +1769,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         &["--profile", "--allow-errors", "--quiet"],
         true,
     )?;
-    given_once("eval", args, &["--in", "--json-out", "--validation", "--profile-out"])?;
+    given_once("eval", args, &["--in", "--json-out", "--validation"])?;
     let validation = validation_flag("eval", args)?;
     let path = one_positional("eval", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     let overrides = param_overrides("eval", args)?;
