@@ -4222,6 +4222,105 @@ fn transform_face_translates_a_bore_without_resizing_it() {
     assert!(rel(volume(&b), ABC - 40.0 * PI) <= 1e-9);
 }
 
+/// #32075 (cads-last-stand `edit.move_face`): a 60 x 40 x 25 block with a through bore r 5
+/// about (30, 20), its wall moved along -x until it breaks `g` through the side x = 0: its axis
+/// to x = d, d = 5 - g. The wall and the side meet along the two lines x = 0, y = 20 +- h,
+/// h = sqrt(25 - d^2), from the top to the bottom, so the top's and the bottom's loops each
+/// cross at the two lines' ends. The side is cut along the lines and its part between them
+/// goes, and so does the wall's part past the side: the bore is an open slot. The body is the
+/// block less 25 times the part of the disc r 5 about x = d inside x >= 0, the disc less its
+/// segment past x = 0, 25 acos(d / 5) - d h.
+///
+/// The bored block is the box's 6 faces, 12 edges and 8 vertices and the wall, its two rims
+/// and its seam with their two ends: [7, 15, 10]. On the top and on the bottom the side's
+/// edge is split at the crossing nearer each end and the rim runs between the crossings
+/// through the seam's end (two edges and two vertices more on each), and the two lines are
+/// edges (two more): 21 edges, 14 vertices. The slot splits the side in two, and the wall,
+/// cut along both lines away from its seam, keeps the pieces either side of the seam, which
+/// joins them as an edge of two faces: two faces more, every face a disc, so that
+/// V - E + F = 2 for the solid of genus 0 the slot leaves: [9, 21, 14].
+///
+/// Moved along +x through the side x = 60 instead (its axis to x = 60 - d), the wall's seam
+/// (at the bore's +x side) is in the part that goes, with its two ends. The box's 12 edges, the
+/// side's top and bottom edges each split in two by the slot (two more), the two rims between
+/// the crossings and the two lines: 18 edges; the box's 8 vertices and the four crossings: 12;
+/// the box's 6 faces, the side in two and the wall in one piece: 8, and 12 - 18 + 8 = 2:
+/// [8, 18, 12]. The volume is the same; the points are the same mirrored in x = 30.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_bores_wall_moved_through_a_side_leaves_a_slot() {
+    all_fixes();
+    // at the origin, and turned 30 degrees about z and moved far off it (the corpus's poses)
+    for (turn, far) in [(0.0, [0.0; 3]), (PI / 6.0, [1000.0, -700.0, 300.0])] {
+        let (c, s) = (det::cos(turn), det::sin(turn));
+        let turned = |[x, y, z]: [f64; 3]| [c * x - s * y, s * x + c * y, z];
+        let placed = |p: [f64; 3]| {
+            let [x, y, z] = turned(p);
+            [x + far[0], y + far[1], z + far[2]]
+        };
+        for (g, dir) in [(2.0_f64, -1.0), (0.01, -1.0), (2.0, 1.0), (0.01, 1.0)] {
+            let d = 5.0 - g;
+            let h = (25.0 - d * d).sqrt();
+            // x as it is along -x, mirrored in x = 30 along +x
+            let mx = |x: f64| 30.0 + dir * (30.0 - x);
+            let drill = make_cylinder([30.0, 20.0, 0.0], 5.0, 25.0).unwrap();
+            let b = crate::boolean::boolean(
+                make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap(),
+                drill,
+                crate::BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(b.counts().unwrap(), [7, 15, 10]);
+            b.transform(&[
+                [c, s, 0.0, 0.0],
+                [-s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [far[0], far[1], far[2], 1.0],
+            ])
+            .unwrap();
+            let o = order(&b);
+            let wall = through(&b, &o, placed([35.0, 20.0, 12.5]));
+            let delta = turned([mx(d) - 30.0, 0.0, 0.0]);
+            transform_face(&b, &o, wall, delta, [0.0; 3], [0.0, 0.0, 1.0], 0.0)
+                .unwrap_or_else(|e| panic!("turn {turn} g {g} dir {dir}: {e:?}"));
+            let disc = 25.0 * PI - (25.0 * det::acos(d / 5.0) - d * h);
+            let want = 60.0 * 40.0 * 25.0 - 25.0 * disc;
+            let got = volume(&b);
+            assert!(
+                rel(got, want) < 1e-9,
+                "turn {turn} g {g} dir {dir}: {got} vs {want}"
+            );
+            let counts = if dir < 0.0 { [9, 21, 14] } else { [8, 18, 12] };
+            assert_eq!(b.counts().unwrap(), counts, "turn {turn} g {g} dir {dir}");
+            for ([x, y, z], wanted) in [
+                // in the slot, just inside the side, and on the bore's axis
+                ([1e-3, 20.0, 12.5], crate::PointClass::Outside),
+                ([d, 20.0, 12.5], crate::PointClass::Outside),
+                // beside the slot, just inside the side, and past the bore
+                ([1e-3, 20.0 + h + 0.5, 12.5], crate::PointClass::Inside),
+                ([d + 6.0, 20.0, 12.5], crate::PointClass::Inside),
+            ] {
+                let point = placed([mx(x), y, z]);
+                assert_eq!(
+                    b.classify_point(point).unwrap(),
+                    wanted,
+                    "turn {turn} g {g} dir {dir}: {point:?}"
+                );
+            }
+            assert!(b.is_manifold_solid().unwrap());
+            b.check_solid().unwrap();
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(
+                report.failures, 0,
+                "turn {turn} g {g} dir {dir}: {}",
+                report.text
+            );
+            b.to_record().unwrap();
+        }
+    }
+}
+
 #[test]
 #[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
 fn transform_face_retrims_two_tangent_step_rounds() {
@@ -7879,6 +7978,7 @@ mod drafts {
     use crate::offset::{draft, draft_with, mark_moved, moved_faces};
     use crate::{make_box, make_cone, make_cylinder, Contract, Error, Order};
     use solidcore::geom::attribute::{ids, Attribute, Behavior};
+    use solidcore::math::det;
     use solidcore::EntityRef;
     use std::f64::consts::PI;
 
@@ -8018,6 +8118,83 @@ mod drafts {
             assert!(report.is_valid(), "{c:?}: {}", report.text);
             assert_eq!(b.counts().unwrap(), [7, 18, 12], "{c:?}");
             assert!(rel(volume(&b), want) < 1e-9, "{c:?}: {} {want}", volume(&b));
+        }
+    }
+
+    /// #32075 (cads-last-stand `combo.draft_hole`): the block of #27396 with the hole's axis
+    /// 50000 + e along x, e = 1e-4, so that the drafted wall's top edge ends e inside the hole.
+    /// Its edge then crosses the hole's rim at about asin(sqrt(2 r e) / r), 0.01 degrees, where
+    /// a crossing found in UV space lies far along the edge from where the two meet. The draft
+    /// builds at the origin, far off it, and turned 30 degrees about z and far off it. The
+    /// sliver of the wedge inside the hole, 1/0.2 times the integral of the circular segment's
+    /// area over its depth, is (8/3) sqrt(2 r) e^(5/2) to first order, 3e-8, so the volume is
+    /// the block's less the hole and the wedge to 1e-9 relative, which cannot see it; the
+    /// wall's top edge meets the rim where the circle meets x = 55000, and the topology is
+    /// #27396's.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn a_wall_drafted_a_shallow_hair_into_a_hole_builds_in_every_pose() {
+        all_fixes();
+        let atan_fifth = 0.197_395_559_849_880_78;
+        let (l, w, h, r, e) = (60000.0, 40000.0, 25000.0, 5000.0, 1e-4);
+        let wedge = h * h * 0.2 / 2.0 * w;
+        let want = l * w * h - PI * r * r * h - wedge;
+        for (turn, far) in [
+            (0.0, [0.0; 3]),
+            (0.0, [100000.0, -200000.0, 50000.0]),
+            (PI / 6.0, [100000.0, -200000.0, 50000.0]),
+        ] {
+            let (c, s) = (det::cos(turn), det::sin(turn));
+            let placed =
+                |[x, y, z]: [f64; 3]| [c * x - s * y + far[0], s * x + c * y + far[1], z + far[2]];
+            let block = make_box([0.0; 3], [l, w, h]).unwrap();
+            let hole = make_cylinder([50000.0 + e, 20000.0, 0.0], r, h).unwrap();
+            let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            b.transform(&[
+                [c, s, 0.0, 0.0],
+                [-s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [far[0], far[1], far[2], 1.0],
+            ])
+            .unwrap();
+            let o = order(&b);
+            let wall = super::through(&b, &o, placed([l, 20000.0, 12500.0]));
+            draft(&b, &o, &[wall], far, Z, Z, atan_fifth)
+                .unwrap_or_else(|err| panic!("turn {turn} far {far:?} e {e}: {err:?}"));
+            assert!(b.is_manifold_solid().unwrap());
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(
+                report.failures, 0,
+                "turn {turn} far {far:?} e {e}: {}",
+                report.text
+            );
+            assert_eq!(
+                b.counts().unwrap(),
+                [7, 18, 12],
+                "turn {turn} far {far:?} e {e}"
+            );
+            let got = volume(&b);
+            assert!(
+                rel(got, want) < 1e-9,
+                "turn {turn} far {far:?} e {e}: {got} {want}"
+            );
+            // the volume cannot see the sliver: the top edge of the drafted wall, x = 55000,
+            // meets the hole's rim at y = 20000 +- sqrt(2 r e - e^2), within the body's
+            // tolerance 1e-5
+            let half = (2.0 * r * e - e * e).sqrt();
+            let (record, _) = b.to_record().unwrap();
+            for y in [20000.0 - half, 20000.0 + half] {
+                let p = placed([55000.0, y, h]);
+                let gap = |q: [f64; 3]| {
+                    ((q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2)).sqrt()
+                };
+                assert!(
+                    record.vertices.iter().any(|v| gap(v.point) < 1e-5),
+                    "turn {turn} far {far:?}: no vertex at {p:?}"
+                );
+            }
         }
     }
 

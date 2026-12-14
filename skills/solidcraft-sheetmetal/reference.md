@@ -24,7 +24,8 @@ that rule's thickness), `corner_relief_shape` (`notch`|`round`|`rectangular`|`te
 - `k_factor` is validated to 0…1, `bend_radius` to at least 0.
 - The default rule is Steel (mm), 2.5 mm thick, K 0.44, bend radius = thickness, relief width =
   thickness, relief depth = thickness × 0.5.
-- A flange refuses `thickness`, `k_factor` and `bend_radius`: they belong to the rule.
+- A flange refuses `thickness`, `k_factor` and `bend_radius`: they belong to the rule. An edge
+  flange is the exception for the K-factor: its own `k_factor` or `bend_allowance` (below).
 - `sheet.rules` lists the rules and the active one.
 
 ### `sheet.flange`
@@ -257,6 +258,16 @@ stays the same: read the derived K from `sheet.rules` (`values.k_factor`). One c
 one thickness and radius, so make one rule per chart line. A library pick (`material` with
 `gauge`) changes the thickness, so it takes such a rule back to `k_factor`, said in `notes`,
 unless the same call gives `unfold_method` or `unfold_value`.
+
+A bend made at another angle or with another tool than the rest of the part can unfold by its own
+K-factor: give the edge flange `k_factor` (0…1), or `bend_allowance`, the flat length of the bend
+at its own angle θ, which gives it K = (BA/θ − R)/T (θ in radians). A measured allowance may give a
+K outside 0…1, and that is taken: `{"type":"edge","edges":[[50,0,2]],"height":20,"angle":30,
+"bend_allowance":"2.5 mm"}` on a 2 mm sheet with a 2 mm radius unfolds by K 1.387. Not both, and
+not on a base or contour flange. The folded part is the same; the flat, the bend table's
+`allowance` and its row's `k_factor` follow the bend's own, and the table's top `k_factor` stays the
+rule's. A converted part whose bends were laid out by a bend deduction at several angles needs
+this: a deduction at each angle is another K (BA = 2·(R + T)·tan(θ/2) − BD).
 
 ## Corners and relief
 
