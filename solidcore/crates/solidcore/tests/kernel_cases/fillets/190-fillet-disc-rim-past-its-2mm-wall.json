@@ -1,0 +1,148 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b3"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b3"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b4"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b4"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b5"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  10.632286511053705,
+                  7.480272959382259,
+                  2.0
+                ],
+                [
+                  10.632286511053705,
+                  7.480272959382259,
+                  2.0
+                ]
+              ],
+              "index": 2
+            }
+          ],
+          "points": [
+            [
+              -10.632286511053694,
+              -7.480272959382275,
+              2.0
+            ]
+          ],
+          "tolerance": 1.5079539903602537
+        },
+        "kind": "round",
+        "sizes": [
+          2.5
+        ]
+      }
+    }
+  ],
+  "case": "190-fillet-disc-rim-past-its-2mm-wall",
+  "expected": {
+    "body_count": 1,
+    "continuity": {
+      "order": "g1"
+    },
+    "method": "the round keeps the disc's bottom rim (#30466, docs/generic-blend.md section 3.4): in (rho, z) the ball is tangent to the top z = 2 at rho = 13 - xc, xc = sqrt(2 r t - t^2) = sqrt 6, its centre (13 - xc, -0.5), and passes through the bottom rim (13, 0). The disc loses 2 pi Int rho dA over the region above that arc, 2 pi ((13 - xc)(2.5 xc - Q(xc)) + 2.5 xc^2 / 2 + (0.5^3 - 2.5^3) / 3), Q(u) = Int_0^u sqrt(6.25 - w^2) dw. V = 965.536758055394. The wall is used up; the bottom face stays a disc of radius 13. (Built as if the wall went on and cut by the bottom face it was 957.6922389452784, the bottom face left a disc of radius 12.949.)",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#190",
+      "tangency-labs/solidcraft#318"
+    ],
+    "volume_mm3": 965.5367580553944,
+    "what": "an R2.5 round of the top rim of a disc R13 x 2: the round is bigger than its 2 mm wall and keeps the bottom rim"
+  },
+  "expressible": false,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 3,
+      "faces": 3,
+      "vertices": 2
+    }
+  },
+  "records": "190-fillet-disc-rim-past-its-2mm-wall.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b6"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 1130.4543670653702,
+      "body_count": 1,
+      "edges": 3,
+      "faces": 3,
+      "vertices": 2,
+      "volume_mm3": 965.5367580553944
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#190",
+    "tangency-labs/solidcraft#318"
+  ],
+  "traced_ops": [
+    "extrude",
+    "copy",
+    "copy",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [
+    "continuity: SolidCraft computes it"
+  ],
+  "what": "an R2.5 round of the top rim of a disc R13 x 2: the round is bigger than its 2 mm wall and keeps the bottom rim",
+  "why_not": []
+}

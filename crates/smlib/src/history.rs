@@ -1,4 +1,4 @@
-//! Face and edge history out of SMLib operations, in [`solidcraft_geom::brep::history`]'s terms.
+//! Face and edge history out of SMLib operations, in [`solidcore_record::brep::history`]'s terms.
 //!
 //! SMLib carries identity through its own edits: every split, merge, copy and coincidence an
 //! operation makes passes the attributes of what it changes on to what it makes. So each operand
@@ -10,11 +10,11 @@
 //! [`Raw::history`] renumbers them into canonical order (docs/native-brep.md) with the
 //! [`Order`] the export gives each body.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use solidcraft_geom::brep::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, Failed, History, Side};
+use solidcore_record::brep::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, Failed, History, Side};
 
-use crate::{Brep, Error, Result, error, ffi};
+use crate::{Brep, Result, core};
 
 /// A result face as SMLib reports it: how it relates to its origins, and the (operand, face)
 /// pairs it came from, sorted.
@@ -68,53 +68,19 @@ impl Brep {
     /// SMLib's order, which the copy keeps). Run an operation on tagged copies, then read its
     /// result's [`Brep::history`].
     pub fn tagged(&self, operand: usize) -> Result<Brep> {
-        let operand = i32::try_from(operand).map_err(|_| Error::Argument)?;
-        ffi::history::tag(&self.0, operand).map(Brep).map_err(error)
+        let r = core::history::tag(self.core(), operand).map(Brep::made_core);
+        crate::trace::made("tagged", &[self], &r, || serde_json::json!({"operand": operand}));
+        r
     }
 
     /// The history of this body, made by an operation from tagged operands: each face's and
     /// edge's origins among them. Faces and edges no tag reached have none.
     pub fn history(&self) -> Result<Raw> {
-        let v = ffi::history::read(&self.0).map_err(error)?;
-        Raw::decode(&v).ok_or(Error::Exception)
+        core::history::read(self.core())
     }
 }
 
 impl Raw {
-    /// Decodes `smlib_history_read`'s records; `None` where they don't read as its layout.
-    fn decode(v: &[i64]) -> Option<Raw> {
-        let mut r = Reader(v.iter());
-        if r.next()? != usize::try_from(ffi::history::VERSION).ok()? {
-            return None;
-        }
-        let (nf, ne) = (r.next()?, r.next()?);
-        // Every entry takes at least two values: no more entries than values.
-        if nf.saturating_add(ne) > v.len() {
-            return None;
-        }
-        let mut faces = Vec::with_capacity(nf);
-        for _ in 0..nf {
-            let change = match r.next()? {
-                0 => Change::Kept,
-                1 => Change::Modified,
-                2 => Change::Split,
-                3 => Change::Merged,
-                4 => Change::Generated,
-                _ => return None,
-            };
-            let n = r.next()?;
-            faces.push(RawFace { change, origins: r.pairs(n)? });
-        }
-        let mut edges = Vec::with_capacity(ne);
-        for _ in 0..ne {
-            let m = r.next()?;
-            let bounds = (0..m).map(|_| r.next()).collect::<Option<Vec<_>>>()?;
-            let n = r.next()?;
-            edges.push(RawEdge { faces: bounds, origins: r.pairs(n)? });
-        }
-        r.0.next().is_none().then_some(Raw { faces, edges })
-    }
-
     /// As a [`History`] over `operands.len()` operands, every index renumbered into canonical
     /// order: operand k's through `operands[k]`, the result's through `result`. An edge with no
     /// origin is where its two faces meet; one bounding other than two faces, or a face new to
@@ -212,11 +178,24 @@ impl Raw {
 /// no picked edge is such, every taken-up edge that is. A chamfer running up past the end of the
 /// face beside it takes up that face's side edge and lies between its faces too: it is made from
 /// the picked edge alone. A corner patch between several blends matches none of them and stays
-/// without origin.
+/// without origin. A face a blend took away whole lies under the blend face holding one of its edges.
+/// Only for a Generated face that this leaves without origin, a face the blend took up with every
+/// edge of it (a concave chamfer at least as wide as the floor it runs along fills the floor up to
+/// the walls past its rims) also lies under it where it meets every face that one bordered.
 pub fn blends(h: &mut History, operand: &[EdgeProv], picked: &[usize], taken_up: &[usize]) {
+    let kept: BTreeSet<FaceOrigin> = h.faces.iter().flat_map(|f| f.origins.iter().copied()).collect();
     let mut next_to: Vec<BTreeSet<FaceOrigin>> = vec![BTreeSet::new(); h.faces.len()];
     for e in &h.edges {
+        let gone = e.origins.iter().filter_map(|o| match o {
+            EdgeOrigin::Edge { operand: 0, edge } => operand.get(*edge),
+            _ => None,
+        });
+        let gone: Vec<FaceOrigin> =
+            gone.flat_map(|p| p.faces.iter().map(|&face| FaceOrigin::Face { operand: 0, face })).filter(|o| !kept.contains(o)).collect();
         for f in &e.faces {
+            if let Some(set) = next_to.get_mut(*f) {
+                set.extend(gone.iter().copied());
+            }
             for g in &e.faces {
                 if let (Some(set), Some(p)) = (next_to.get_mut(*f), h.faces.get(*g))
                     && f != g
@@ -239,10 +218,19 @@ pub fn blends(h: &mut History, operand: &[EdgeProv], picked: &[usize], taken_up:
             }
         }
     }
-    for (f, around) in h.faces.iter_mut().zip(&next_to) {
-        if f.change != Change::Generated || !f.origins.is_empty() {
-            continue;
+    // Each operand face no result face comes from, with the operand faces it bordered.
+    let mut bordered: BTreeMap<FaceOrigin, BTreeSet<FaceOrigin>> = BTreeMap::new();
+    for p in operand {
+        for &a in &p.faces {
+            let gone = FaceOrigin::Face { operand: 0, face: a };
+            if !kept.contains(&gone) {
+                bordered.entry(gone).or_default().extend(p.faces.iter().filter(|&&b| b != a).map(|&b| FaceOrigin::Face { operand: 0, face: b }));
+            }
         }
+    }
+    // The picked edges, else the taken-up edges, whose two faces both lie in `around` and no
+    // longer meet.
+    let from = |around: &BTreeSet<FaceOrigin>| {
         let under = |e: &&usize| {
             operand.get(**e).is_some_and(|p| {
                 let [a, b] = p.faces.as_slice() else { return false };
@@ -250,29 +238,24 @@ pub fn blends(h: &mut History, operand: &[EdgeProv], picked: &[usize], taken_up:
                 around.contains(&a) && around.contains(&b) && !meeting.contains(&(a.min(b), a.max(b)))
             })
         };
-        let mut edges: Vec<usize> = picked.iter().filter(under).copied().collect();
+        let edges: Vec<usize> = picked.iter().filter(under).copied().collect();
+        if edges.is_empty() { taken_up.iter().filter(under).copied().collect() } else { edges }
+    };
+    for (f, next) in h.faces.iter_mut().zip(&next_to) {
+        if f.change != Change::Generated || !f.origins.is_empty() {
+            continue;
+        }
+        let mut edges = from(next);
+        // Only where that finds none: a face taken up whole lies under this face where this face
+        // meets every face it bordered.
         if edges.is_empty() {
-            edges = taken_up.iter().filter(under).copied().collect();
+            let mut around = next.clone();
+            around.extend(bordered.iter().filter(|(_, by)| !by.is_empty() && by.is_subset(next)).map(|(&gone, _)| gone));
+            if around.len() > next.len() {
+                edges = from(&around);
+            }
         }
         f.origins = edges.into_iter().map(|e| FaceOrigin::Edge { operand: 0, edge: e }).collect();
-    }
-}
-
-/// Reads non-negative values off the records.
-struct Reader<'a>(std::slice::Iter<'a, i64>);
-
-impl Reader<'_> {
-    fn next(&mut self) -> Option<usize> {
-        self.0.next().and_then(|x| usize::try_from(*x).ok())
-    }
-
-    /// `n` pairs; `None` past the end (so a huge `n` costs nothing).
-    fn pairs(&mut self, n: usize) -> Option<Vec<(usize, usize)>> {
-        let mut v = Vec::with_capacity(n.min(self.0.len() / 2));
-        for _ in 0..n {
-            v.push((self.next()?, self.next()?));
-        }
-        Some(v)
     }
 }
 

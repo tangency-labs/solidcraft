@@ -1,0 +1,461 @@
+//! The client against the shared server ([`crate::server::Hub`]) on an ephemeral loopback port.
+
+use super::*;
+use crate::ControlRequest;
+use crate::server::{Hub, Protocol, Stop, Summary, Waits as ServerWaits};
+use std::ffi::OsString;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::channel;
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+fn no_dir() -> Option<PathBuf> {
+    None
+}
+
+fn no_env(_: &str) -> Option<OsString> {
+    None
+}
+
+fn utc(secs: u64) -> String {
+    secs.to_string()
+}
+
+/// An app with no token files and no environment: a client sends only the token it is given.
+const APP: App = App { name: "Probe", data_dir: no_dir, env: no_env, utc, default_port: 0 };
+
+/// An app whose requests all may change its document.
+struct Probe;
+
+impl Protocol for Probe {
+    fn summary(&self, method: &str, _: &Value) -> Summary {
+        Summary { what: format!("`{method}`"), effect: Effect::Changes, command: None, steps: None, long: false }
+    }
+    fn document(&self) -> &'static str {
+        "design"
+    }
+    fn change_event(&self) -> &'static str {
+        "design.changed"
+    }
+    fn revision_method(&self) -> &'static str {
+        "document.revision"
+    }
+    fn docs(&self) -> &'static str {
+        "docs/control-protocol.md"
+    }
+    fn capabilities(&self) -> Value {
+        json!({})
+    }
+}
+
+/// The app on `port` (0: an ephemeral one) behind [`TOKEN`]: its window answers each request after
+/// `delay` with the request's method and parameters, and the server says a request is still
+/// running after `wait`.
+fn serve(port: u16, delay: Duration, wait: Duration) -> Stop {
+    // A port just closed may take a moment to be free again on a loaded machine.
+    let started = Instant::now();
+    let mut bound = TcpListener::bind(("127.0.0.1", port));
+    while bound.is_err() && started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(10));
+        bound = TcpListener::bind(("127.0.0.1", port));
+    }
+    let listener = bound.unwrap();
+    let (tx, rx) = channel::<ControlRequest>();
+    std::thread::spawn(move || {
+        for req in rx {
+            std::thread::sleep(delay);
+            let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method, "params": req.params}}));
+        }
+    });
+    let waits = ServerWaits { short: wait, long: wait, token: Duration::from_secs(5) };
+    let hub = Arc::new(Hub::new(Probe, || {}, 1 << 20).with_waits(waits));
+    hub.listen_stoppable(listener, TOKEN.into(), tx, false).unwrap()
+}
+
+fn addr(port: u16) -> String {
+    format!("127.0.0.1:{port}")
+}
+
+/// The port of an address nothing can ever listen on. Binding port 0 asks the system for any free
+/// port, so no listener is ever at port 0 and a connect to it cannot succeed. The client reports
+/// every failed connect as "not running", whichever error the system gives (refused at once, an
+/// unusable address, or a timeout).
+const NEVER_LISTENING_PORT: u16 = 0;
+
+#[test]
+fn a_call_is_one_round_trip_with_the_token() {
+    let app = serve(0, Duration::ZERO, Duration::from_secs(10));
+    let mut c = Connection::new(APP, &addr(app.port()), Some(TOKEN));
+    assert!(!c.is_connected());
+    let r = c.call(Request::new("document.inspect", json!({"a": 1}))).unwrap();
+    assert_eq!(r, json!({"method": "document.inspect", "params": {"a": 1}}));
+    assert!(c.is_connected());
+    let serial = c.serial();
+    // the next call goes on the same connection
+    c.call(Request::new("document.inspect", json!({}))).unwrap();
+    assert_eq!(c.serial(), serial);
+    // `try_connect` sees the app there and leaves no connection open
+    let mut fresh = Connection::new(APP, &addr(app.port()), Some(TOKEN));
+    fresh.try_connect().unwrap();
+    assert!(!fresh.is_connected());
+}
+
+#[test]
+fn a_capability_checked_exchange_does_not_reconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let answer = |method| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&mut stream).read_line(&mut request).unwrap();
+            let v: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(v["method"], method, "{v}");
+            writeln!(stream, "{}", json!({"id":v["id"], "ok":true, "result":method})).unwrap();
+        };
+        answer("control.capabilities");
+        // The first socket closed. Only the following ordinary request may connect again.
+        answer("ui.view");
+    });
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.ask("control.capabilities", json!({})).unwrap();
+    let render = Request::new("ui.render", json!({"labels":"bodies"}));
+    assert!(matches!(c.exchange_on_current(render, true), Err(CallError::Lost(_))));
+    let view = c.call(Request::new("ui.view", json!({}))).unwrap();
+    assert_eq!(view, "ui.view");
+    server.join().unwrap();
+}
+
+#[test]
+fn a_wrong_token_or_none_is_refused() {
+    let app = serve(0, Duration::ZERO, Duration::from_secs(10));
+    for token in [Some("fedcba9876543210fedcba9876543210"), None] {
+        let mut c = Connection::new(APP, &addr(app.port()), token);
+        match c.call(Request::new("document.inspect", json!({}))) {
+            Err(CallError::Refused(e)) => assert!(e.starts_with("unauthorized"), "{token:?}: {e}"),
+            other => panic!("{token:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_app_not_running_says_how_to_start_it() {
+    let port = NEVER_LISTENING_PORT;
+    // If a system let this connect through, say so here, not as a confusing `Lost` below.
+    assert!(
+        std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), CONNECT_TIMEOUT).is_err(),
+        "a connect to port 0 succeeded on this system"
+    );
+    // `Connection::new` reads an address it cannot parse as port 0, so check it reads a real port.
+    let real = Connection::new(APP, &addr(4242), None);
+    assert_eq!(real.port(), 4242);
+    // The message names the address and the port it was given, not a fixed one. Nothing connects to 4242.
+    let CallError::NotRunning(m) = real.explain(&std::io::Error::from(std::io::ErrorKind::NotConnected)) else { panic!("not `NotRunning`") };
+    assert!(m.contains("127.0.0.1:4242") && m.contains("--control 4242"), "{m}");
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    let e = c.call(Request::new("document.inspect", json!({}))).unwrap_err();
+    let CallError::NotRunning(m) = &e else { panic!("{e:?}") };
+    assert!(m.starts_with(&format!("no Probe app is listening at 127.0.0.1:{port}")), "{m}");
+    assert!(m.contains(&format!("`probe --control {port}`")), "{m}");
+    assert_eq!(c.try_connect().unwrap_err().kind(), std::io::ErrorKind::NotConnected);
+}
+
+/// An app that goes away during a call is lost, not "not running"; the next call says it is not
+/// running, and once it runs again the next call reaches it.
+#[test]
+fn an_app_gone_during_a_call_is_lost_and_reached_again_once_back() {
+    let app = serve(0, Duration::ZERO, Duration::from_secs(10));
+    let port = app.port();
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.call(Request::new("document.inspect", json!({}))).unwrap();
+    // The port is closed from here until `serve` binds it again below, and a test that binds port 0
+    // in that gap can be given it. The test needs it closed (to see "not running"), and std cannot
+    // hold a bound socket that does not listen, so this window stays.
+    app.stop();
+    let e = c.call(Request::new("document.inspect", json!({}))).unwrap_err();
+    let CallError::Lost(m) = &e else { panic!("{e:?}") };
+    assert!(m.contains("may have quit") && m.contains("Inspect the design") && m.contains(&format!("`probe --control {port}`")), "{m}");
+    assert!(matches!(c.call(Request::new("document.inspect", json!({}))), Err(CallError::NotRunning(_))));
+    let _back = serve(port, Duration::ZERO, Duration::from_secs(10));
+    assert_eq!(c.call(Request::new("ui.view", json!({}))).unwrap()["method"], json!("ui.view"));
+}
+
+/// A server that reads a request and closes the connection without a reply: the call is lost
+/// (after one more try on a fresh connection), and the reply is never taken for "not running".
+#[test]
+fn a_connection_closed_without_a_reply_is_lost() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            let _ = BufReader::new(stream).read_line(&mut line);
+        }
+    });
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    let e = c.call(Request::new("document.inspect", json!({}))).unwrap_err();
+    assert!(matches!(e, CallError::Lost(_)), "{e:?}");
+    assert!(!c.is_connected());
+}
+
+/// The wait a request asks for is set on the socket its reply is read from. On Windows a cloned
+/// socket keeps its own receive timeout, so the reader and the writer are two sockets here, as
+/// they behave there: set on the writer alone, every reply was read with the connect-time
+/// `READ_TIMEOUT`, and a batch (`ONCE_TIMEOUT`) was reported lost after 300 s while the app ran it.
+#[test]
+fn a_read_timeout_is_set_on_the_socket_the_reply_is_read_from() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let reader = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let writer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    reader.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    writer.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.conn = Some((BufReader::new(reader), writer));
+    for t in [ONCE_TIMEOUT, Duration::from_secs(2), READ_TIMEOUT] {
+        c.set_read_timeout(t);
+        let Some((reader, _)) = &c.conn else { panic!("the connection is kept") };
+        assert_eq!(reader.get_ref().read_timeout().unwrap(), Some(t));
+    }
+}
+
+/// A short wait asked for one request ends its read on time (on Windows it waited the
+/// connect-time 300 s instead): the app answering later is reported as not answering.
+#[test]
+fn a_short_read_timeout_ends_the_read_on_time() {
+    let app = serve(0, Duration::from_millis(1500), Duration::from_secs(10));
+    let mut c = Connection::new(APP, &addr(app.port()), Some(TOKEN));
+    let started = Instant::now();
+    let e = c.quick("document.inspect", json!({}), Duration::from_millis(200)).unwrap_err();
+    let CallError::Lost(m) = &e else { panic!("{e:?}") };
+    assert!(m.contains("did not answer"), "{m}");
+    assert!(started.elapsed() < Duration::from_millis(1200), "the read waited {:?}", started.elapsed());
+}
+
+/// On a patient connection (the Assistant's endpoint: the app holds every request up to its long
+/// wait, as a person may have to allow it) a request that outlasts the client's read timeout is
+/// still waited for, and its reply arrives: it is never "did not answer" while the app holds it.
+/// On any other connection the read timeout stays as it was.
+#[test]
+fn a_patient_connection_waits_for_the_app_past_the_read_timeout() {
+    for patient in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = channel::<ControlRequest>();
+        std::thread::spawn(move || {
+            for req in rx {
+                std::thread::sleep(Duration::from_millis(600));
+                let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method}}));
+            }
+        });
+        let waits = ServerWaits { short: Duration::from_secs(5), long: Duration::from_secs(5), token: Duration::from_secs(5) };
+        let hub = Arc::new(Hub::new(Probe, || {}, 1 << 20).with_waits(waits));
+        let _stop = hub.listen_stoppable(listener, TOKEN.into(), tx, patient).unwrap();
+        let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+        let reply = c.exchange_with_timeout(Request::new("solid.slow", json!({})), true, Some(Duration::from_millis(150)));
+        if patient {
+            let reply = reply.unwrap_or_else(|e| panic!("patient: {e:?}"));
+            assert_eq!(reply["result"]["method"], json!("solid.slow"), "{reply}");
+        } else {
+            let e = reply.unwrap_err();
+            let CallError::Lost(m) = &e else { panic!("{e:?}") };
+            assert!(m.contains("did not answer"), "{m}");
+        }
+    }
+}
+
+/// A request the app says is still running is waited for through `control.pending`, on the same
+/// connection, and its own reply is the call's result.
+#[test]
+fn a_request_still_running_is_waited_for_through_pending() {
+    let app = serve(0, Duration::from_millis(400), Duration::from_millis(50));
+    let mut c = Connection::new(APP, &addr(app.port()), Some(TOKEN));
+    c.set_waits(Waits { pending: Duration::from_secs(10), settle: Duration::from_secs(10), poll: Duration::from_millis(5) });
+    let r = c.call(Request::new("solid.slow", json!({"n": 2}))).unwrap();
+    assert_eq!(r, json!({"method": "solid.slow", "params": {"n": 2}}));
+    assert!(!c.has_outstanding());
+    assert_eq!(c.pending(), json!({"pending": null}));
+}
+
+/// Past the wait, the call says the request is still running, and `pending` later has its end.
+#[test]
+fn a_request_still_running_past_the_wait_is_reported_and_its_end_kept() {
+    let app = serve(0, Duration::from_millis(400), Duration::from_millis(20));
+    let mut c = Connection::new(APP, &addr(app.port()), Some(TOKEN));
+    c.set_waits(Waits { pending: Duration::from_millis(30), settle: Duration::from_secs(10), poll: Duration::from_millis(5) });
+    let mut slow = Request::new("solid.slow", json!({}));
+    slow.what = "`solid.slow` (now)".into();
+    let e = c.call(slow).unwrap_err();
+    let CallError::StillRunning(m) = &e else { panic!("{e:?}") };
+    assert!(m.starts_with(STILL_RUNNING) && m.contains("`solid.slow` (now)") && m.contains("will still apply"), "{m}");
+    assert!(c.has_outstanding());
+    let end = c.pending();
+    assert_eq!(end["done"], json!(true), "{end}");
+    assert_eq!(end["reply"]["result"]["method"], json!("solid.slow"), "{end}");
+}
+
+/// An attached progress sink receives monotonically increasing `WaitProgress` updates while
+/// polling `control.pending`, and an out-of-band cancel flag stops the wait early.
+#[test]
+fn progress_sink_and_cancel_flag_govern_pending_wait() {
+    use std::sync::Mutex;
+
+    let app = serve(0, Duration::from_millis(250), Duration::from_millis(30));
+    let mut c = Connection::new(APP, &addr(app.port()), Some(TOKEN));
+    c.set_waits(Waits { pending: Duration::from_secs(5), settle: Duration::from_secs(5), poll: Duration::from_millis(10) });
+    c.set_progress_interval(Duration::from_millis(20));
+
+    let updates: Arc<Mutex<Vec<WaitProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&updates);
+    c.set_progress_sink(Some(Arc::new(move |u| {
+        log.lock().unwrap().push(u.clone());
+    })));
+    let r = c.call(Request::new("solid.slow", json!({"n": 1}))).unwrap();
+    assert_eq!(r["method"], "solid.slow");
+    let updates = updates.lock().unwrap();
+    assert!(updates.len() >= 2, "expected multiple progress updates: {updates:?}");
+    for pair in updates.windows(2) {
+        assert!(pair[1].progress > pair[0].progress, "progress must increase: {updates:?}");
+    }
+    assert!(updates.last().unwrap().message.contains("finished"), "{updates:?}");
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::clone(&flag);
+    c.set_cancel_flag(Some(flag));
+    c.set_progress_sink(Some(Arc::new(move |_| {
+        trigger.store(true, Ordering::SeqCst);
+    })));
+    let err = c.call(Request::new("solid.slow", json!({"n": 2}))).unwrap_err();
+    assert!(matches!(err, CallError::Refused(ref m) if m.starts_with("cancelled:")), "{err:?}");
+}
+
+/// Exercise the client's cancellation path with the control protocol's actual reply shapes.
+fn cancellation_replies(cancel_reply: Value, follow_up: Option<Value>) -> (Connection, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut answer = |method: &str, response: Value| {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            writeln!(stream, "{response}").unwrap();
+        };
+        answer("solid.slow", json!({"ok": false, "running": true}));
+        answer("control.cancel", cancel_reply);
+        if let Some(reply) = follow_up {
+            answer("control.pending", reply);
+        }
+    });
+    let mut connection = Connection::new(APP, &addr(port), Some(TOKEN));
+    let flag = Arc::new(AtomicBool::new(false));
+    connection.set_cancel_flag(Some(Arc::clone(&flag)));
+    connection.set_progress_sink(Some(Arc::new(move |_| {
+        flag.store(true, Ordering::SeqCst);
+    })));
+    (connection, worker)
+}
+
+#[test]
+fn a_refused_cancellation_leaves_the_request_pending() {
+    let (mut connection, worker) = cancellation_replies(
+        json!({"ok": false, "cancellable": false, "error": "cannot be cancelled: request already runs in the app"}),
+        Some(json!({"ok": true, "result": {"pending": 1, "done": true, "reply": {"ok": true, "result": "finished"}}})),
+    );
+    let error = connection.call(Request::new("solid.slow", json!({}))).unwrap_err();
+    assert!(matches!(error, CallError::StillRunning(_)), "{error:?}");
+    assert!(connection.has_outstanding());
+    connection.set_cancel_flag(None);
+    connection.set_progress_sink(None);
+    assert_eq!(connection.pending()["reply"]["result"], "finished");
+    assert!(!connection.has_outstanding());
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_request_that_finishes_during_cancellation_returns_its_result() {
+    let (mut connection, worker) = cancellation_replies(
+        json!({"ok": true, "result": {"cancelled": null, "pending": 1, "done": true, "reply": {"ok": true, "result": "finished"}}}),
+        None,
+    );
+    assert_eq!(connection.call(Request::new("solid.slow", json!({}))).unwrap(), "finished");
+    assert!(!connection.has_outstanding());
+    worker.join().unwrap();
+}
+
+#[test]
+fn read_only_request_skips_settle_earlier_when_outstanding() {
+    struct ReadProbe;
+    impl Protocol for ReadProbe {
+        fn summary(&self, method: &str, p: &Value) -> Summary {
+            Probe.summary(method, p)
+        }
+        fn document(&self) -> &'static str {
+            "design"
+        }
+        fn change_event(&self) -> &'static str {
+            "design.changed"
+        }
+        fn revision_method(&self) -> &'static str {
+            "document.revision"
+        }
+        fn docs(&self) -> &'static str {
+            "docs/control-protocol.md"
+        }
+        fn capabilities(&self) -> Value {
+            json!({})
+        }
+        fn is_read_only(&self, method: &str, params: &Value) -> bool {
+            method == "engine.execute" && params.get("command").and_then(Value::as_str) == Some("document.list")
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = channel::<ControlRequest>();
+    let (gate_tx, gate_rx) = channel::<()>();
+    let mut gate = Some(gate_rx);
+    std::thread::spawn(move || {
+        for req in rx {
+            if req.method == "slow"
+                && let Some(gate_rx) = gate.take()
+            {
+                std::thread::spawn(move || {
+                    let _ = gate_rx.recv();
+                    let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method}}));
+                });
+            } else {
+                let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method}}));
+            }
+        }
+    });
+    let waits = ServerWaits { short: Duration::from_millis(60), long: Duration::from_millis(60), token: Duration::from_secs(5) };
+    let hub = Arc::new(Hub::new(ReadProbe, || {}, 1 << 20).with_waits(waits));
+    let _stop = hub.listen_stoppable(listener, TOKEN.into(), tx, false).unwrap();
+
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.set_waits(Waits { pending: Duration::from_millis(80), settle: Duration::from_secs(5), poll: Duration::from_millis(20) });
+
+    let err = c.call(Request::new("slow", json!({}))).unwrap_err();
+    assert!(matches!(err, CallError::StillRunning(_)), "{err:?}");
+    assert!(c.has_outstanding());
+
+    // A read_only request executes immediately without blocking for `settle` (5s) or failing StillRunning.
+    let started = Instant::now();
+    let mut read_req = Request::new("engine.execute", json!({"command": "document.list"}));
+    read_req.read_only = true;
+    let listed = c.call(read_req).unwrap();
+    assert_eq!(listed["method"], "engine.execute", "{listed}");
+    assert!(started.elapsed() < Duration::from_secs(2), "read_only bypassed settle_earlier: {:?}", started.elapsed());
+    assert!(c.has_outstanding(), "outstanding request stays tracked");
+
+    gate_tx.send(()).unwrap();
+    let settled = c.pending();
+    assert_eq!((&settled["done"], &settled["reply"]["result"]["method"]), (&json!(true), &json!("slow")), "{settled}");
+    assert!(!c.has_outstanding());
+}

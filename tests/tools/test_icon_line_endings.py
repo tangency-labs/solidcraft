@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 
-TOOLS = Path(__file__).resolve().parents[2] / 'assets/icons/ui/design/tools'
+TOOLS = Path(__file__).resolve().parents[2] / 'crates/look/icons/design/tools'
 sys.path.insert(0, str(TOOLS))
 import icon_palette  # noqa: E402
 import review_state  # noqa: E402
@@ -33,7 +33,6 @@ class LineEndingTest(unittest.TestCase):
             self.assertEqual(icon_palette.revision(path), icon_palette.revision(lf))
             icon_palette.save_colours(path, icon_palette.revision(path), {'roles.ink': {'light': '#222222', 'dark': '#dddddd'}})
             self.assertIn('dark = "#dddddd"', path.read_text(encoding='utf-8'))
-
 
 if __name__ == '__main__':
     unittest.main()

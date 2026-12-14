@@ -1,11 +1,9 @@
 # Mutation testing
 
-SolidCraft will move from truck to solidcore (#1597). The tests that have to catch regressions
-across that switch are the ones that don't depend on the kernel: the reference tests
+SolidCraft runs on solidcore. The tests that have to catch kernel regressions are the ones that don't depend on the kernel: the reference tests
 ([docs/oracle.md](oracle.md)) and the engine's command tests. The reference for what the kernel
 builds is the kernel-cases ladder (`tests/kernel-cases/ladder/`,
-[docs/kernel-ladder.md](kernel-ladder.md)). Most of the kernel's own unit tests call
-truck-specific code and go away with it.
+[docs/kernel-ladder.md](kernel-ladder.md)).
 
 Mutation testing checks those suites. [cargo-mutants](https://mutants.rs) makes small changes to
 the source, one at a time (`*` becomes `/`, a condition is negated, a function returns a default
@@ -28,7 +26,7 @@ the black-box suites would miss once the kernel is swapped.
 ```
 cargo install cargo-mutants --locked
 CARGO_TARGET_DIR=$PWD/target cargo mutants --in-place \
-  -f crates/kernel/src/measure.rs \
+  -f crates/kernel-solidcore/src/measure.rs \
   --test-package solidcraft-cli --test-package solidcraft-engine \
   --baseline skip --timeout 900 --build-timeout 900
 ```
@@ -56,7 +54,7 @@ Two problems with cargo-mutants 27.1 are behind the flags above:
 
 | Sample | Mutants that build | Caught by the black-box suites |
 |---|---:|---:|
-| `crates/kernel/src/measure.rs`, every mutant | 85 | 85% |
+| `crates/kernel-solidcore/src/measure.rs`, every mutant | 85 | 85% |
 | Whole kernel, every 200th mutant | 173 | 15% (95% interval 10–21%) |
 
 Out of 49 of the kernel sample's survivors, the kernel's own unit tests caught 21 (43%) and

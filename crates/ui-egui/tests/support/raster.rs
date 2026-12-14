@@ -1,7 +1,7 @@
 //! Deterministic software rasterisation of the actual egui meshes and texture uploads.
 use egui::{ColorImage, TextureId, pos2, vec2};
 
-use solidcraft_ui_egui::scenario::Harness;
+use super::Harness;
 use std::collections::HashMap;
 
 pub fn paint(h: &mut Harness, textures: &mut HashMap<TextureId, ColorImage>, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -23,6 +23,11 @@ pub fn paint_at(h: &mut Harness, textures: &mut HashMap<TextureId, ColorImage>, 
             h.app.ui(ui);
         },
     );
+    collect_textures(textures, &mut out);
+    out
+}
+
+pub fn collect_textures(textures: &mut HashMap<TextureId, ColorImage>, out: &mut egui::FullOutput) {
     for (id, deltas) in &out.textures_delta.set {
         for delta in deltas {
             let egui::ImageData::Color(image) = &delta.image;
@@ -40,7 +45,6 @@ pub fn paint_at(h: &mut Harness, textures: &mut HashMap<TextureId, ColorImage>, 
         }
     }
     out.textures_delta.clear();
-    out
 }
 
 pub fn raster(h: &mut Harness, textures: &HashMap<TextureId, ColorImage>, out: egui::FullOutput) -> image::RgbaImage {

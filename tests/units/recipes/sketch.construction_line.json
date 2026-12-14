@@ -1,0 +1,119 @@
+[
+  {
+    "call": {
+      "command": "sketch.construction_line",
+      "params": {
+        "at": [
+          0,
+          100
+        ],
+        "length": "$V",
+        "mode": "horizontal"
+      }
+    },
+    "field": ".length",
+    "read": {
+      "path": "curves.1.end_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 12.7,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "a"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              200,
+              0
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.5
+  },
+  {
+    "call": {
+      "command": "sketch.construction_line",
+      "params": {
+        "at": [
+          0,
+          100
+        ],
+        "length": "1 in",
+        "mode": "horizontal",
+        "offset": "$V"
+      }
+    },
+    "field": ".offset",
+    "read": {
+      "path": "curves.1.start_at.1",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "a"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              200,
+              0
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

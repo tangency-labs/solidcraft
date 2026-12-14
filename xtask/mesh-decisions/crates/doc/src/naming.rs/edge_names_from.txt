@@ -1,0 +1,1 @@
+names an imported mesh body's edges from its faces by the display mesh

@@ -4,7 +4,9 @@
 //! rather than the product of the triangle counts.
 
 use crate::compare::closest_on_triangle;
-use crate::{Aabb3, Bvh, Mesh, Vec3};
+use crate::prelude::*;
+use crate::{Aabb3, Bvh, Mesh};
+use cad_values::Vec3;
 
 /// A mesh's triangles with their B-rep faces, indexed for distance queries.
 #[derive(Clone, Debug, Default)]
@@ -28,12 +30,32 @@ pub struct MeshClosest {
 impl TriangleSet {
     /// The set of `mesh`'s triangles (ones with a vertex that is not finite are left out).
     pub fn new(mesh: &Mesh) -> TriangleSet {
-        let mut tris = Vec::with_capacity(mesh.triangles.len());
-        let mut face = Vec::with_capacity(mesh.triangles.len());
-        let mut boxes = Vec::with_capacity(mesh.triangles.len());
+        Self::try_from_indexed(&mesh.positions, &mesh.triangles, &mesh.tri_face, None).unwrap_or_default()
+    }
+
+    /// Fallibly builds a [`TriangleSet`] from indexed triangle buffers, optionally placing each
+    /// vertex through a column-major affine transform `transform` without cloning a moved [`Mesh`].
+    pub fn try_from_indexed(
+        positions: &[Vec3],
+        indices: &[[u32; 3]],
+        tri_face: &[u32],
+        transform: Option<&[[f64; 4]; 4]>,
+    ) -> Result<TriangleSet, std::collections::TryReserveError> {
+        let mut tris: Vec<[Vec3; 3]> = Vec::new();
+        let mut face: Vec<u32> = Vec::new();
+        let mut boxes: Vec<Aabb3> = Vec::new();
+        tris.try_reserve_exact(indices.len())?;
+        face.try_reserve_exact(indices.len())?;
+        boxes.try_reserve_exact(indices.len())?;
         let mut bounds = Aabb3::EMPTY;
-        for (k, t) in mesh.triangles.iter().enumerate() {
-            let Some(p) = mesh.tri(t) else { continue };
+        for (k, &[i0, i1, i2]) in indices.iter().enumerate() {
+            let (Some(&v0), Some(&v1), Some(&v2)) = (positions.get(i0 as usize), positions.get(i1 as usize), positions.get(i2 as usize)) else {
+                continue;
+            };
+            let p = match transform {
+                Some(m) => [apply_point(m, v0), apply_point(m, v1), apply_point(m, v2)],
+                None => [v0, v1, v2],
+            };
             if !p.iter().all(|v| v.is_finite()) {
                 continue;
             }
@@ -44,9 +66,19 @@ impl TriangleSet {
             bounds = bounds.union(&b);
             boxes.push(b);
             tris.push(p);
-            face.push(mesh.tri_face.get(k).copied().unwrap_or(0));
+            face.push(tri_face.get(k).copied().unwrap_or(0));
         }
-        TriangleSet { bvh: Bvh::new(&boxes), tris, face, bounds }
+        let bvh = Bvh::try_new(&boxes)?;
+        Ok(TriangleSet { bvh, tris, face, bounds })
+    }
+
+    /// Rough heap footprint of this triangle set and its BVH in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        self.tris
+            .capacity()
+            .saturating_mul(std::mem::size_of::<[Vec3; 3]>())
+            .saturating_add(self.face.capacity().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(self.bvh.estimated_bytes())
     }
 
     /// The box around every triangle.
@@ -74,19 +106,25 @@ impl TriangleSet {
 
     /// The nearest points of this set and `other`, if they come within `limit` of each other
     /// (`f64::INFINITY`: always). Triangles that cross count as distance 0, at a point where
-    /// they meet.
+    /// they meet. Of pairs at the same distance the first one met is kept, so the walk stops at
+    /// the first pair at distance 0: no later pair can replace it.
     pub fn closest(&self, other: &TriangleSet, limit: f64) -> Option<MeshClosest> {
         let mut best: Option<MeshClosest> = None;
         let bound = std::cell::Cell::new(if limit.is_nan() { f64::INFINITY } else { limit });
+        let met = std::cell::Cell::new(false);
         let mut found = |i: u32, j: u32| {
+            if met.get() {
+                return;
+            }
             let (Some(x), Some(y)) = (self.tris.get(i as usize), other.tris.get(j as usize)) else { return };
             let (d, a, b) = triangle_distance(x, y);
             if d <= bound.get() && best.is_none_or(|m| d < m.distance) {
                 best = Some(MeshClosest { distance: d, a, b, tri_a: i, tri_b: j });
                 bound.set(d);
+                met.set(d <= 0.0);
             }
         };
-        self.bvh.visit_pairs(&other.bvh, |x, y| box_gap(x, y) <= bound.get(), &mut found);
+        self.bvh.visit_pairs(&other.bvh, |x, y| !met.get() && box_gap(x, y) <= bound.get(), &mut found);
         best
     }
 
@@ -116,6 +154,15 @@ impl TriangleSet {
             .map(|[a, b, c]| closest_on_triangle(p, *a, *b, *c).dist(p))
             .fold(f64::INFINITY, f64::min)
     }
+}
+
+/// Column-major 4x4 affine point transform.
+pub(crate) fn apply_point(m: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
+    Vec3::new(
+        m[0][0] * p.x + m[1][0] * p.y + m[2][0] * p.z + m[3][0],
+        m[0][1] * p.x + m[1][1] * p.y + m[2][1] * p.z + m[3][1],
+        m[0][2] * p.x + m[1][2] * p.y + m[2][2] * p.z + m[3][2],
+    )
 }
 
 /// The gap between two boxes (0 when they meet).
@@ -257,5 +304,77 @@ mod tests {
         assert!(n > 0);
         let far = TriangleSet::new(&cube(Vec3::new(5.0, 5.0, 5.0), 10.0));
         assert_eq!(a.closest(&far, f64::INFINITY).map(|c| c.distance), Some(0.0), "overlapping cubes cross");
+    }
+
+    #[test]
+    fn try_from_indexed_with_transform_matches_moved_mesh() {
+        let base = cube(Vec3::ZERO, 10.0);
+        let translate = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [13.0, 14.0, 0.0, 1.0]];
+        let a = TriangleSet::new(&base);
+        let b = TriangleSet::try_from_indexed(&base.positions, &base.triangles, &base.tri_face, Some(&translate)).unwrap();
+        assert!(b.estimated_bytes() > 0);
+        let c = a.closest(&b, f64::INFINITY).unwrap();
+        assert!((c.distance - 5.0).abs() < 1e-12, "{c:?}");
+    }
+
+    /// An `n` by `n` grid of square cells from `at`, along `u` and `v`, two triangles a cell.
+    fn grid(at: Vec3, u: Vec3, v: Vec3, n: u32) -> Mesh {
+        let mut m = Mesh::default();
+        for i in 0..=n {
+            for j in 0..=n {
+                m.positions.push(at + u * f64::from(i) + v * f64::from(j));
+            }
+        }
+        let k = |i: u32, j: u32| i * (n + 1) + j;
+        for i in 0..n {
+            for j in 0..n {
+                m.triangles.push([k(i, j), k(i + 1, j), k(i + 1, j + 1)]);
+                m.triangles.push([k(i, j), k(i + 1, j + 1), k(i, j + 1)]);
+                m.tri_face.push(0);
+                m.tri_face.push(0);
+            }
+        }
+        m
+    }
+
+    /// The nearest pair within `limit`, met first in the order of the walk over every pair.
+    fn first_nearest(a: &TriangleSet, b: &TriangleSet, limit: f64) -> Option<MeshClosest> {
+        let mut best: Option<MeshClosest> = None;
+        a.within(b, f64::INFINITY, |c| {
+            if c.distance <= limit && best.is_none_or(|m| c.distance < m.distance) {
+                best = Some(c);
+            }
+        });
+        best
+    }
+
+    fn bits(c: Option<MeshClosest>) -> Option<(u64, [u64; 6], u32, u32)> {
+        c.map(|c| (c.distance.to_bits(), [c.a.x, c.a.y, c.a.z, c.b.x, c.b.y, c.b.z].map(f64::to_bits), c.tri_a, c.tri_b))
+    }
+
+    /// Stopping at the first pair at distance 0 keeps the same answer to the bit as walking every
+    /// pair: grids lying on one another, crossing, meeting along an edge and apart. Crossing and
+    /// along the edge, the nearest pair is at distance 0 exactly, where the walk stops.
+    #[test]
+    fn the_nearest_pair_is_the_first_met_at_the_least_distance() {
+        let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+        let floor = TriangleSet::new(&grid(Vec3::ZERO, x, y, 40));
+        let cases = [
+            ("on the floor", grid(Vec3::new(0.5, 0.25, 0.0), x, y, 40), false),
+            ("through the floor", grid(Vec3::new(0.3, 0.2, -5.0), x + z * 0.25, y, 40), true),
+            ("along an edge", grid(Vec3::new(40.0, 0.0, 0.0), y, x + z * 0.5, 40), true),
+            ("above the floor", grid(Vec3::new(0.5, 0.25, 0.5), x, y, 40), false),
+        ];
+        for (name, mesh, meets) in &cases {
+            let other = TriangleSet::new(mesh);
+            for limit in [f64::INFINITY, 1.0, 0.1, 0.0] {
+                let got = floor.closest(&other, limit);
+                assert_eq!(bits(got), bits(first_nearest(&floor, &other, limit)), "{name}, limit {limit}");
+                if *meets {
+                    assert_eq!(got.map(|c| c.distance), Some(0.0), "{name}, limit {limit}");
+                }
+            }
+            assert_eq!(bits(other.closest(&floor, 1.0)), bits(first_nearest(&other, &floor, 1.0)), "{name}, swapped");
+        }
     }
 }

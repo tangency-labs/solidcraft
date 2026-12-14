@@ -6,7 +6,7 @@
 //! is refused when the feature is evaluated, which fails the command.
 
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::types::{AngleExpr, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
 
@@ -126,7 +126,8 @@ pub struct PointCenterParams {
 #[schemars(deny_unknown_fields)]
 pub struct PointEdgePlaneParams {
     /// The line: a straight edge, a sketch line, X, Y, Z or a construction axis (a circular edge
-    /// or a cylinder, cone or torus face gives its axis), not parallel to the plane.
+    /// or a cylinder, cone or torus face gives its axis), not parallel to the plane. Or a curve (a
+    /// sketch arc, circle or spline, or another curved model edge) that meets the plane at one point.
     pub edge: GeoRefParam,
     /// The plane or planar face.
     pub plane: GeoRefParam,
@@ -145,6 +146,24 @@ pub struct PointAlongPathParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NumberExpr")]
     pub t: Option<NumberExpr>,
+    /// Whether the path brings what continues it tangentially, so `t` runs along the whole
+    /// chain: an edge the edges Fillet's Tangent chain takes, a sketch curve the curves of its
+    /// sketch (#26900). Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<bool>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: ConstructionCommon,
+}
+
+/// Add a construction point at the average (the centroid) of two or more points.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PointAverageParams {
+    /// The points, in any order: vertices, construction points, sketch points, fixed points, or
+    /// the centres of circular edges, sketch circles or arcs, or spherical or toroidal faces. The
+    /// new point stays at their average as they move.
+    #[schemars(length(min = 2, max = 1000))]
+    pub points: Vec<GeoRefParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
 }
@@ -207,7 +226,10 @@ pub struct PlaneThreePointsParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneTangentParams {
-    /// The face: a plane, or a planar, cylindrical, conical, spherical or toroidal face.
+    /// The face: a plane or any face of a body. On a cylindrical, conical, spherical or toroidal
+    /// face the plane touches the whole surface the face lies on; on any other curved face (a
+    /// loft's, a sweep's, a patch's, an extruded spline's) it touches the face itself, with the
+    /// face's exact normal there.
     pub face: GeoRefParam,
     /// Where the plane touches the face, in mm: the point of the face nearest it. Not on the
     /// axis of a round face. Default, for a face picked by a point: that point; required
@@ -215,7 +237,8 @@ pub struct PlaneTangentParams {
     #[serde(default)]
     pub at: Option<Point3>,
     /// A plane or planar face to line the plane up with: it touches where the face turns
-    /// towards the reference, parallel to it, on the side of `at`.
+    /// towards the reference, parallel to it, on the side of `at`. On a planar, cylindrical,
+    /// conical, spherical or toroidal face only.
     #[serde(default)]
     pub reference: Option<GeoRefParam>,
     /// With `reference`, how far the plane is turned from it about the face's axis. Not on a
@@ -237,8 +260,32 @@ pub struct PlaneAlongPathParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NumberExpr")]
     pub t: Option<NumberExpr>,
+    /// Whether the path brings what continues it tangentially, so `t` runs along the whole
+    /// chain: an edge the edges Fillet's Tangent chain takes, a sketch curve the curves of its
+    /// sketch (#26900). Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<bool>,
+    /// Which way the plane stands: `across` the path, square to it (the default), or `along`
+    /// it, holding the path's tangent (its x axis) and square to the path's own plane, facing out
+    /// of the way the path turns. On a body's edge beside an upright wall (a face within 60° of
+    /// the plane's normal) it touches the wall and faces out of the material as the wall does, on
+    /// a hole's rim too. A straight path has no plane of its own, so `along` needs a curved path
+    /// or a chain of edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<PathPlaneOrientation>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
+}
+
+/// Which way a plane along a path stands.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathPlaneOrientation {
+    /// Square to the path.
+    Across,
+    /// Holding the path's tangent, square to the path's own plane: against an upright wall
+    /// beside a body's edge, facing out of the material.
+    Along,
 }
 
 /// Add a construction plane that holds a line and is square to a plane.
@@ -254,6 +301,41 @@ pub struct PlanePerpendicularParams {
     pub common: PlaneCommon,
 }
 
-#[cfg(test)]
-#[path = "construct_tests.rs"]
-mod tests;
+/// Add a construction plane that passes through a point and is square to a line.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PlaneSquareToLineParams {
+    /// The line the new plane is square to: a straight edge, a sketch line, X, Y, Z or a
+    /// construction axis (a circular edge or a cylinder, cone or torus face gives its axis).
+    pub line: GeoRefParam,
+    /// The point the new plane passes through: a vertex, sketch point, construction point or
+    /// fixed point, on the line or off it.
+    pub point: GeoRefParam,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: PlaneCommon,
+}
+
+/// Add a construction plane, axis or point (`construct.plane`, `construct.axis`,
+/// `construct.point`) with the first of the family's methods (`construct.plane.*`…, in the order
+/// the commands are listed) that takes the references in its reference parameters, with `with`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConstructAutoParams {
+    /// What to build it from, one to three references in any order.
+    #[schemars(length(min = 1, max = 3))]
+    pub refs: Vec<GeoRefParam>,
+    /// The method's other parameters (`offset`, `angle`, `t`, `name`…): only a method that takes
+    /// them all is used.
+    #[serde(default)]
+    pub with: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// What `construct.plane`, `construct.axis` and `construct.point` return: the feature, and the
+/// method they chose.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConstructAutoResult {
+    /// The id of the CONSTRUCT command whose method was used (`construct.plane.midplane`…).
+    pub method: String,
+    #[serde(flatten)]
+    pub feature: super::features::FeatureResult,
+}
