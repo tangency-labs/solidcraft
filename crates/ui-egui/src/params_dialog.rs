@@ -102,6 +102,7 @@ pub struct ParamsDialog {
     /// active document changes, not on view-only updates or every frame.
     listed: Option<((String, u64), Arc<Vec<Row>>)>,
     user_groups: Vec<solidcraft_engine::doc::UserParameterGroup>,
+    group_paths: std::collections::BTreeMap<u64, String>,
     group_name: Option<redesign::GroupNameDraft>,
     group_action: Option<(&'static str, Value)>,
     /// The add row's live check, by `((document_id, model_revision), unit, expression)`.
@@ -499,9 +500,10 @@ pub(crate) fn close(app: &mut SolveApp) {
 pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     if !app.home.open
         && let Some(d) = app.params.as_mut()
-        && (d.redesign.naming.is_some() || d.redesign.demote.is_some())
+        && (d.group_name.is_some() || d.redesign.naming.is_some() || d.redesign.demote.is_some())
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
+        d.group_name = None;
         d.redesign.naming = None;
         d.redesign.demote = None;
         d.renaming = None;
@@ -547,10 +549,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if app.params.is_some() || requested {
         publish(app, ctx);
     }
+    // The shortcut handler defers Escape to the top modal when viewport
+    // status is enabled. Give the prompt the same cancellation path here.
+    if app.params.as_ref().is_some_and(|d| d.group_name.is_some()) {
+        cancel_on_escape(app, ctx);
+    }
     let Some(mut d) = app.params.take() else { return };
     forget_refused_add(app, &mut d);
     d.sort = ctx.data_mut(|m| m.get_persisted(sort_id())).unwrap_or_default();
     let sort = d.sort;
+    // The modal owns Enter before the underlying parameter table consumes it.
+    redesign::edit_group_name(ctx, &mut d);
     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let viewport = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     if !viewport.is_finite() || !viewport.is_positive() {
@@ -638,14 +647,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     SIZE.apply(ctx, resize, panel.width, panel.last_body_height(ctx), viewport);
     redesign::confirm_demote(app, ctx, &mut d, &all);
-    redesign::edit_group_name(ctx, &mut d);
     if let Some((command, params)) = d.group_action.take()
         && redesign::finish_view_edit(app, ctx, &mut d, &all)
     {
-        d.error = app.run(command, params).err();
-        if d.error.is_none() && matches!(command, "parameters.group.create" | "parameters.group.rename") {
-            d.group_name = None;
-        }
+        redesign::run_group_action(app, &mut d, &all, command, params);
     }
     // Held edits (#9279) and any active uncommitted cell edit (#25551) are committed by OK (and
     // held edits by Apply); Cancel, the close button and Escape drop them. Cancel and Escape also
@@ -1017,6 +1022,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                     (*text != r.expression).then(|| check_cached(self.app, self.d, text, &r.unit))
                 };
                 let (shown, error) = match (&live, &r.error) {
+                    (Some(Err(_)), _) if crate::expression_complete::navigating(ui.ctx(), id) => (String::new(), false),
                     (Some(Err(message)), _) | (None, Some(message)) => (message.clone(), true),
                     (Some(Ok(value)), _) => (value.clone(), false),
                     (None, None) => (show_value(&r), false),
@@ -1101,6 +1107,7 @@ fn grid_state(d: &ParamsDialog, salt: &str) -> egui::Id {
 }
 
 struct NamedBand<'a> {
+    depth: usize,
     key: String,
     label: String,
     rows: Vec<&'a Row>,
@@ -1108,11 +1115,17 @@ struct NamedBand<'a> {
 
 fn named_bands<'a>(sections: &Sections<'a>, groups: &[solidcraft_engine::doc::UserParameterGroup], filtered: bool) -> Vec<NamedBand<'a>> {
     let mut bands = vec![
-        NamedBand { key: "fav".into(), label: tr!("parameters.redesign.key").to_string(), rows: sections.favorites.clone() },
-        NamedBand { key: "user".into(), label: tr!("parameters.redesign.named").to_string(), rows: Vec::new() },
+        NamedBand { depth: 0, key: "fav".into(), label: tr!("parameters.redesign.key").to_string(), rows: sections.favorites.clone() },
+        NamedBand { depth: 0, key: "user".into(), label: tr!("parameters.redesign.named").to_string(), rows: Vec::new() },
     ];
     let indices: std::collections::HashMap<_, _> = groups.iter().enumerate().map(|(index, group)| (group.id, index + bands.len())).collect();
-    bands.extend(groups.iter().map(|group| NamedBand { key: format!("user-group:{}", group.id), label: group.name.clone(), rows: Vec::new() }));
+    // Groups arrive in tree order, so the parent's depth is already known.
+    for group in groups {
+        let parent = group.parent.and_then(|id| indices.get(&id)).and_then(|i| bands.get(*i));
+        let depth = parent.map_or(0, |p| p.depth + 1);
+        let label = if group.namespace { format!("{}.", group.name) } else { group.name.clone() };
+        bands.push(NamedBand { depth, key: format!("user-group:{}", group.id), label, rows: Vec::new() });
+    }
     for row in sections.users.iter().copied() {
         let index = row.user_group.and_then(|id| indices.get(&id).copied()).unwrap_or(1);
         if let Some(band) = bands.get_mut(index) {
@@ -1120,8 +1133,30 @@ fn named_bands<'a>(sections: &Sections<'a>, groups: &[solidcraft_engine::doc::Us
         }
     }
     if filtered {
-        bands.retain(|band| !band.key.starts_with("user-group:") || !band.rows.is_empty());
+        // Retain the breadcrumb to each matching row even if its parent is empty.
+        let mut keep = std::collections::HashSet::new();
+        for group in groups.iter().rev() {
+            if keep.contains(&group.id) || indices.get(&group.id).and_then(|i| bands.get(*i)).is_some_and(|b| !b.rows.is_empty()) {
+                keep.insert(group.id);
+                keep.extend(group.parent);
+            }
+        }
+        bands.retain(|band| group_id(&band.key).is_none_or(|id| keep.contains(&id)));
     }
+    bands
+}
+
+/// Drawing and Shift-selection must omit exactly the same descendants.
+fn visible_bands<'a>(d: &ParamsDialog, sections: &Sections<'a>) -> Vec<NamedBand<'a>> {
+    let mut closed = None;
+    let mut bands = named_bands(sections, &d.user_groups, !d.filter.is_empty());
+    bands.retain(|band| {
+        if closed.is_some_and(|depth| band.depth > depth) {
+            return false;
+        }
+        closed = (d.bands.get(&band.key) == Some(&false)).then_some(band.depth);
+        true
+    });
     bands
 }
 
@@ -1149,8 +1184,8 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
             true
         });
         if d.redesign.view == redesign::View::Named {
-            for section in named_bands(sections, &d.user_groups, !d.filter.is_empty()) {
-                band(app, ui, table, d, (&section.key, &section.label, &section.rows), &columns);
+            for section in visible_bands(d, sections) {
+                band_at(app, ui, table, d, (&section.key, &section.label, &section.rows), &columns, section.depth);
             }
         } else {
             // The Dimensions view keeps the component tree and flat-list preference.
@@ -1174,17 +1209,6 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
             crate::scenario::publish_count(&format!("dialog:table:{salt}:content_width"), width);
         }
     }
-}
-
-fn band(
-    app: &mut SolveApp,
-    ui: &mut egui::Ui,
-    table: &mut ui_kit::Table<'_>,
-    d: &mut ParamsDialog,
-    band: (&str, &str, &[&Row]),
-    columns: &[ui_kit::GridColumn],
-) {
-    band_at(app, ui, table, d, band, columns, 0);
 }
 
 /// A band `depth` component folders deep.
@@ -1215,7 +1239,7 @@ fn band_at(
     let group = group_id(salt);
     if let Some(id) = group {
         crate::scenario::publish_handle(&format!("params:user-group:{id}"), response.rect.center());
-        redesign::group_menu(d, &response, id, label);
+        redesign::group_menu(d, &response, id);
     }
     if !show_rows {
         return;
@@ -1421,7 +1445,9 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
         }
         let unit = if unit_text.trim().is_empty() { Ok(unit) } else { unit_from(&unit_text) };
         let unit = unit.unwrap_or("mm");
-        add_steps(&mut all, group_id(salt), name.trim(), &expression, unit, &comment);
+        let group = group_id(salt);
+        let name = draft_name(app, group, name.trim());
+        add_steps(&mut all, group, &name, &expression, unit, &comment);
     }
     if all.is_empty() {
         // Held edits only: the message is the check's.
@@ -1761,9 +1787,21 @@ fn add_steps(steps: &mut Vec<(&'static str, Value)>, group: Option<u64>, name: &
     }
 }
 
+fn draft_name(app: &SolveApp, group: Option<u64>, name: &str) -> String {
+    if !name.contains('.')
+        && let Some(id) = group
+        && let Ok(tree) = app.session.doc.user_parameter_groups.tree()
+        && let Some((_, path, _)) = tree.iter().find(|(g, ..)| g.id == id && g.namespace)
+    {
+        return format!("{path}.{name}");
+    }
+    name.to_owned()
+}
+
 fn add_parameter(app: &mut SolveApp, d: &ParamsDialog, unit: &str) -> Result<(), String> {
     let mut steps = Vec::new();
-    add_steps(&mut steps, d.new_group, d.new_name.trim(), &d.new_expr, unit, &d.new_comment);
+    let name = draft_name(app, d.new_group, d.new_name.trim());
+    add_steps(&mut steps, d.new_group, &name, &d.new_expr, unit, &d.new_comment);
     app.run_as_one(&steps)
 }
 
@@ -1806,6 +1844,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                     let live = if d.new_expr.trim().is_empty() { Ok(String::new()) } else { new_check(app, d, unit) };
                     let (value, invalid) = match live {
                         Ok(v) => (v, false),
+                        Err(_) if crate::expression_complete::navigating(ui.ctx(), expr_id) => (String::new(), false),
                         Err(e) => (e, true),
                     };
                     if col == EXPRESSION {
@@ -4625,6 +4664,147 @@ mod tests {
     }
 
     #[test]
+    fn native_group_prompt_requires_explicit_namespace_opt_in() {
+        let mut h = redesign_model();
+        h.step(&json!({"click":{"handle":"params:user-group:create"}})).unwrap();
+        h.frames(4);
+        assert!(h.app.params.as_ref().unwrap().group_name.is_some());
+        escape_key(&mut h, true);
+        escape_key(&mut h, false);
+        h.frames(4);
+        assert!(h.app.params.as_ref().expect("only the prompt closes").group_name.is_none());
+        assert!(h.app.session.doc.user_parameter_groups.groups().is_empty());
+        for (name, namespace) in [("Original group", false), ("servo", true)] {
+            h.step(&json!({"click":{"handle":"params:user-group:create"}})).unwrap();
+            h.frames(4);
+            h.step(&json!({"text":name})).unwrap();
+            if namespace {
+                h.step(&json!({"click":{"handle":"params:user-group:namespace"}})).unwrap();
+            }
+            h.frames(3);
+            h.step(&json!({"key":"Enter"})).unwrap();
+            h.frames(4);
+            let groups = h.app.session.doc.user_parameter_groups.groups();
+            let group = groups.iter().find(|g| g.name == name).unwrap_or_else(|| panic!("expected {name} in {groups:?}"));
+            assert_eq!(group.namespace, namespace);
+            assert!(group.parent.is_none());
+            assert!(crate::scenario::handle_at(&format!("params:user-group:{}", group.id)).is_some());
+        }
+    }
+
+    #[test]
+    fn nested_parameter_group_creation_filter_and_collapse_share_the_same_tree() {
+        let mut h = redesign_model();
+        let root = h.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap()["group"]["id"].as_u64().unwrap();
+        h.app.run("parameters.group.create", json!({"name":"pcb","namespace":true})).unwrap();
+        let child = h.app.run("parameters.group.create", json!({"name":"mounting","parent":root})).unwrap()["group"]["id"].as_u64().unwrap();
+        h.frames(5);
+        let header = format!("params:user-group:{root}");
+        let count = format!("dialog:table:parameters:group:user-group:{child}:count");
+        assert_eq!(crate::scenario::count_of(&count), Some(0.0));
+        h.run(&json!([
+            {"click":{"handle":format!("dialog:table:user-group:{child}:add")}},
+            {"text":"hole"}, {"key":"Enter"}, {"text":"2 mm"}, {"key":"Enter"}
+        ]))
+        .unwrap();
+        h.frames(5);
+        let key = "servo.mounting.hole";
+        assert_eq!(h.app.session.doc.user_parameter_groups.membership(key), Some(child));
+        assert_eq!(crate::scenario::count_of(&count), Some(1.0));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.param(key).is_none());
+        h.app.run("edit.redo", json!({})).unwrap();
+        h.frames(5);
+        let dialog = h.app.params.as_ref().unwrap();
+        let all = &dialog.listed.as_ref().unwrap().1;
+        let visible: Vec<_> = all.iter().filter(|r| r.matches("hole")).collect();
+        let sections = sections(&visible, ui_kit::Sort::Ascending);
+        let bands = named_bands(&sections, &dialog.user_groups, true);
+        assert_eq!(bands.len(), 4);
+        assert_eq!(bands[2].label, "servo.");
+        assert_eq!(bands[3].depth, 1);
+        assert_eq!(bands[3].rows[0].name, key);
+        h.step(&json!({"click":{"handle":header}})).unwrap();
+        h.frames(4);
+        let dialog = h.app.params.as_ref().unwrap();
+        assert_eq!(dialog.bands.get(&format!("user-group:{root}")), Some(&false));
+        assert!(crate::scenario::count_of(&count).is_none());
+        h.step(&json!({"click":{"handle":header}})).unwrap();
+        h.frames(4);
+        assert_eq!(crate::scenario::count_of(&count), Some(1.0));
+        h.app.run("parameters.favorite", json!({"name":key,"favorite":true})).unwrap();
+        h.frames(5);
+        let mut d = h.app.params.take().unwrap();
+        d.redesign.selected.insert(key.into());
+        let listed = d.listed.as_ref().unwrap().1.clone();
+        redesign::run_group_action(&mut h.app, &mut d, &listed, "parameters.group.rename", json!({"group":child,"name":"drill","parent":null}));
+        assert!(d.error.is_none());
+        assert!(d.redesign.selected.contains("drill.hole"));
+        assert!(h.app.session.doc.favorites.contains("drill.hole"));
+        assert_eq!(draft_name(&h.app, Some(child), "pitch"), "drill.pitch");
+    }
+
+    #[test]
+    fn parameter_group_add_is_atomic_including_undo_and_redo() {
+        let mut h = redesign_model();
+        let group = h.app.run("parameters.group.create", json!({"name":"Mount"})).unwrap()["group"]["id"].as_u64().unwrap();
+        h.frames(5);
+        for (target, name, expr) in [("user".to_string(), "span", "20 mm"), (format!("user-group:{group}"), "depth", "span * 2")] {
+            h.run(&json!([
+                {"click":{"handle":format!("dialog:table:{target}:add")}},
+                {"text":name}, {"key":"Enter"}, {"text":expr}, {"key":"Enter"}
+            ]))
+            .unwrap();
+            h.frames(4);
+            let expected = (name == "depth").then_some(group);
+            assert_eq!(h.app.session.doc.param(name).unwrap().expr, expr);
+            assert_eq!(h.app.session.doc.user_parameter_groups.membership(name), expected);
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(h.app.session.doc.param(name).is_none());
+            assert_eq!(h.app.session.doc.user_parameter_groups.membership(name), None);
+            h.app.run("edit.redo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.param(name).unwrap().expr, expr);
+            assert_eq!(h.app.session.doc.user_parameter_groups.membership(name), expected);
+            h.frames(4);
+        }
+        let mut d = h.app.params.take().unwrap();
+        d.new_name = "span".into();
+        d.new_expr = "1 mm".into();
+        assert!(add_parameter(&mut h.app, &d, "mm").is_err());
+        assert_eq!(h.app.session.doc.user_parameter_groups.membership("span"), None);
+        d.new_name = "orphan".into();
+        d.new_group = Some(u64::MAX);
+        assert!(add_parameter(&mut h.app, &d, "mm").is_err());
+        assert!(h.app.session.doc.param("orphan").is_none());
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.param("depth").is_none(), "neither failed batch entered history");
+    }
+
+    #[test]
+    fn grouped_text_draft_and_paste_use_their_destination() {
+        let mut h = redesign_model();
+        let id = h.app.run("parameters.group.create", json!({"name":"Mount"})).unwrap()["group"]["id"].as_u64().unwrap();
+        let mut d = h.app.params.take().unwrap();
+        d.new_group = Some(id);
+        d.adding = true;
+        d.new_name = "tag".into();
+        d.new_expr = "Servo".into();
+        d.new_unit = UNITS.iter().position(|u| *u == "text").unwrap();
+        assert!(commit_pending(&mut h.app, &mut d, &[], true, ui_kit::Action::Ok));
+        assert_eq!(h.app.session.doc.text_param("tag").unwrap().text, "Servo");
+        assert_eq!(h.app.session.doc.user_parameter_groups.membership("tag"), Some(id));
+        let edits = [(NAME, "pitch"), (UNIT, "mm"), (EXPRESSION, "8 mm")]
+            .into_iter()
+            .map(|(col, text)| ui_kit::Edit::Set { row: ui_kit::RowRef::New(0), col, text: text.into() })
+            .collect();
+        apply_grid(&mut h.app, &h.ctx, &mut d, &[], &format!("user-group:{id}"), ui_kit::GridOutput { edits, ..Default::default() });
+        assert_eq!(h.app.session.doc.user_parameter_groups.membership("pitch"), Some(id));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.param("pitch").is_none());
+        assert_eq!(h.app.session.doc.user_parameter_groups.membership("tag"), Some(id));
+    }
+
+    #[test]
     fn user_group_header_keeps_its_collapse_state_after_rename() {
         let mut h = redesign_model();
         h.app.run("parameters.add", json!({"name": "span", "expression": "20 mm"})).unwrap();
@@ -5412,6 +5592,53 @@ mod tests {
             let group_texts = texts_in(&h.shapes, group_rect);
             assert_eq!(group_texts.last().map(String::as_str), Some("Delete"), "width={width}: user group name must stay literal: {group_texts:?}");
             assert!(!group_texts.contains(&german_delete), "width={width}: user group name must not be translated: {group_texts:?}");
+        }
+    }
+
+    #[test]
+    fn group_move_menu_keeps_user_group_names_literal_in_german() {
+        fn texts_in(shapes: &[egui::epaint::ClippedShape], rect: egui::Rect) -> Vec<String> {
+            fn collect(shape: &egui::Shape, rect: egui::Rect, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(text) if rect.contains(text.pos) => out.push(text.galley.text().to_owned()),
+                    egui::Shape::Vec(children) => {
+                        for child in children {
+                            collect(child, rect, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for clipped in shapes {
+                collect(&clipped.shape, rect, &mut out);
+            }
+            out
+        }
+
+        crate::i18n::install();
+        let german_delete = solidcraft_ui_text::Locale::for_language("de").label("Delete").to_owned();
+        assert_ne!(german_delete, "Delete", "the German catalog translates Delete");
+
+        for (width, expect_narrow) in [(1200, false), (520, true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.language = "de".into();
+            h.call("ui.resize", json!({"width": width, "height": 900}));
+            let target = h.app.run("parameters.group.create", json!({"name": "Delete"})).unwrap()["group"]["id"].as_u64().unwrap();
+            let source = h.app.run("parameters.group.create", json!({"name": "Mount"})).unwrap()["group"]["id"].as_u64().unwrap();
+            h.app.start("parameters.change");
+            h.frames(6);
+            assert_eq!(h.app.params.as_ref().unwrap().redesign.narrow, expect_narrow, "width={width}");
+
+            h.step(&json!({"click": {"handle": format!("params:user-group:{source}")}, "button": "right"})).unwrap();
+            h.frames(3);
+            h.step(&json!({"click": {"handle": "menu:parent"}})).unwrap();
+            h.frames(3);
+            let dest_rect = crate::scenario::rect_of(&format!("menu:parent:{target}")).expect("move destination row");
+            let dest_texts = texts_in(&h.shapes, dest_rect);
+            assert_eq!(dest_texts.last().map(String::as_str), Some("Delete"), "width={width}: move destination must stay literal: {dest_texts:?}");
+            assert!(!dest_texts.contains(&german_delete), "width={width}: move destination must not be translated: {dest_texts:?}");
         }
     }
 }

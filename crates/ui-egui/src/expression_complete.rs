@@ -153,11 +153,19 @@ pub(crate) fn open_state(ctx: &egui::Context) -> (bool, bool) {
         .map_or((false, false), |p| (p.count > 0, p.accept))
 }
 
-/// Whether `editor`'s suggestions were drawn in the last frame.
+fn visible_popup(ctx: &egui::Context, editor: egui::Id) -> Option<Popup> {
+    ctx.data(|d| d.get_temp::<Popup>(popup_id()))
+        .filter(|p| p.editor == editor && p.count > 0 && !p.dismissed && p.frame.saturating_add(1) >= ctx.cumulative_frame_nr())
+}
+
+/// Suppress the transient parser message only while browsing a prefix with children.
+pub(crate) fn navigating(ctx: &egui::Context, editor: egui::Id) -> bool {
+    visible_popup(ctx, editor).is_some_and(|p| p.word.ends_with('.'))
+}
+
 #[cfg(test)]
 pub(crate) fn showing(ctx: &egui::Context, editor: egui::Id) -> bool {
-    ctx.data(|d| d.get_temp::<Popup>(popup_id()))
-        .is_some_and(|p| p.editor == editor && p.count > 0 && !p.dismissed && p.frame.saturating_add(1) >= ctx.cumulative_frame_nr())
+    visible_popup(ctx, editor).is_some()
 }
 
 /// Whether the char at `at` is inside a text in quotes (`'…'` or `"…"`, a doubled quote within
@@ -574,6 +582,7 @@ mod tests {
         e.key(Key::Tab);
         assert_eq!(e.text, "width + servo. * 2");
         e.frames(3);
+        assert!(navigating(&e.ctx, e.id));
         assert_eq!(suggestions(&e.ctx, "servo.").iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["servo.mounting.", "servo.width"]);
         let at = e.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().rows[0].center();
         e.frame(vec![egui::Event::PointerMoved(at)]);
@@ -585,6 +594,8 @@ mod tests {
         e.key(Key::Enter);
         assert_eq!(e.text, "width + servo.mounting.hole * 2");
         assert_eq!(e.cursor(), "width + servo.mounting.hole".len());
+        e.frames(2);
+        assert!(!navigating(&e.ctx, e.id));
         assert!(e.ctx.memory(|m| m.has_focus(e.id)));
         assert!(suggestions(&e.ctx, "servo..").is_empty());
         assert!(suggestions(&e.ctx, "missing.").is_empty());

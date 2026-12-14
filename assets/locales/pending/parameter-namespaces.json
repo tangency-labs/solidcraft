@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "parameters.hierarchy.child": "مجموعة فرعية جديدة",
+    "parameters.hierarchy.move": "نقل المجموعة إلى",
+    "parameters.hierarchy.namespace": "استخدام اسم المجموعة في التعبيرات",
+    "parameters.hierarchy.root": "المستوى الأعلى"
+  },
+  "de": {
+    "parameters.hierarchy.child": "Neue Untergruppe",
+    "parameters.hierarchy.move": "Gruppe verschieben nach",
+    "parameters.hierarchy.namespace": "Gruppenname in Ausdrücken verwenden",
+    "parameters.hierarchy.root": "Oberste Ebene"
+  },
+  "en": {
+    "parameters.hierarchy.child": "New subgroup",
+    "parameters.hierarchy.move": "Move group to",
+    "parameters.hierarchy.namespace": "Use group name in expressions",
+    "parameters.hierarchy.root": "Top level"
+  },
+  "he": {
+    "parameters.hierarchy.child": "תת־קבוצה חדשה",
+    "parameters.hierarchy.move": "העברת קבוצה אל",
+    "parameters.hierarchy.namespace": "שימוש בשם הקבוצה בביטויים",
+    "parameters.hierarchy.root": "רמה עליונה"
+  },
+  "ja": {
+    "parameters.hierarchy.child": "サブグループを作成",
+    "parameters.hierarchy.move": "グループの移動先",
+    "parameters.hierarchy.namespace": "式でグループ名を使用",
+    "parameters.hierarchy.root": "最上位"
+  },
+  "ko": {
+    "parameters.hierarchy.child": "새 하위 그룹",
+    "parameters.hierarchy.move": "그룹 이동 위치",
+    "parameters.hierarchy.namespace": "수식에 그룹 이름 사용",
+    "parameters.hierarchy.root": "최상위"
+  },
+  "vi": {
+    "parameters.hierarchy.child": "Nhóm con mới",
+    "parameters.hierarchy.move": "Di chuyển nhóm đến",
+    "parameters.hierarchy.namespace": "Dùng tên nhóm trong biểu thức",
+    "parameters.hierarchy.root": "Cấp cao nhất"
+  },
+  "zh": {
+    "parameters.hierarchy.child": "新建子组",
+    "parameters.hierarchy.move": "将组移至",
+    "parameters.hierarchy.namespace": "在表达式中使用组名",
+    "parameters.hierarchy.root": "顶层"
+  }
+}
