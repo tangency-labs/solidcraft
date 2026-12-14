@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::CommandSpec;
 use super::drawing_dimension::status_words;
+use crate::drawing_scene::MAX_AUTO_MARK_BAND_MM;
 use crate::params::bad;
 use crate::schema::drawing_auto_mark::{
     BoltCircleResult, DefaultsParams, DefaultsResult, ExcludeParams, ExclusionResult, HideParams, IncludeParams, KindsParams, NoBoltCircleResult,
@@ -30,8 +31,6 @@ const EXCLUDE_CONTRACT: TypedContract<ExcludeParams> = TypedContract::new();
 const INCLUDE_CONTRACT: TypedContract<IncludeParams> = TypedContract::new();
 const DEFAULTS_CONTRACT: TypedContract<DefaultsParams> = TypedContract::new();
 const HIDE_CONTRACT: TypedContract<HideParams> = TypedContract::new();
-/// The widest band round a point that `drawing.auto_center_mark.hide` looks in, on paper.
-const MAX_HIDE_BAND_MM: f64 = 50.0;
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(SET, "Set Automatic Center Marks", crate::checked!("drawing.auto_center_mark.set", set))
@@ -211,8 +210,8 @@ fn hide(s: &mut Session, p: &Value) -> Result<Value> {
     let request: HideParams = crate::schema::read(HIDE, p)?;
     let id = request.view.0;
     let band = request.band_mm.unwrap_or(1.0);
-    if !(band.is_finite() && (0.0..=MAX_HIDE_BAND_MM).contains(&band)) {
-        return Err(bad(HIDE, format!("band_mm is 0 to {MAX_HIDE_BAND_MM} mm")));
+    if !(band.is_finite() && (0.0..=MAX_AUTO_MARK_BAND_MM).contains(&band)) {
+        return Err(bad(HIDE, format!("band_mm is 0 to {MAX_AUTO_MARK_BAND_MM} mm")));
     }
     let view = s.drawing(HIDE)?.view(id).ok_or_else(|| bad(HIDE, "the drawing has no such view"))?;
     if view.centre_marks.is_none() {
