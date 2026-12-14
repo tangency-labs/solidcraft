@@ -3204,7 +3204,7 @@ fn exploded_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, act
     let r = node_row(
         rows,
         Spec { key, ..Default::default() },
-        Row { depth, fold: Some(open), icon: "folder", label: solidcraft_ui_text::tr("ui.exploded_views"), ..Default::default() },
+        Row { depth, fold: Some(open), icon: "folder", label: tr!("ui.exploded_views"), ..Default::default() },
     );
     if r.fold || r.clicked {
         toggle(app, key, true);
@@ -3219,14 +3219,14 @@ fn exploded_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, act
     // A view's placements stay shown after the view is deleted (#30315): Assembled is marked only
     // once the parts are back where the design places them.
     let apart = !app.session.exploded.is_empty();
-    let hint = solidcraft_ui_text::tr("ui.exploded_views_show");
+    let hint = tr!("ui.exploded_views_show");
     let r = node_row(
         rows,
         Spec { key: "explodedview:assembled", ..Default::default() },
         Row {
             depth: depth + 1,
             icon: "component",
-            label: solidcraft_ui_text::tr("ui.exploded_views_assembled"),
+            label: tr!("ui.exploded_views_assembled"),
             radio: Some(!apart),
             radio_hint: hint,
             ..Default::default()
