@@ -157,3 +157,60 @@ fn mirror_of_a_mirrored_boss_makes_all_four_bosses() {
     let got = measured["total"]["volume_mm3"].as_f64().unwrap();
     assert!((got - (40.0 * 40.0 * 5.0 + 4.0 * 5.0 * 5.0 * 5.0)).abs() < 1e-6, "{measured}");
 }
+
+/// The hole centres `inspect.holes` reports, sorted by x then y, rounded to 1e-6.
+fn hole_centres(s: &mut Session) -> Vec<[f64; 2]> {
+    let report = run(s, "inspect.holes", json!({}));
+    let mut out: Vec<[f64; 2]> = report["holes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            let c = &h["center"];
+            let r = |v: &serde_json::Value| (v.as_f64().unwrap() * 1e6).round() / 1e6;
+            [r(&c[0]), r(&c[1])]
+        })
+        .collect();
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    out
+}
+
+/// #32379: a feature Mirror after the body was moved copies the feature where it is now. The
+/// hole is drawn at x = 20 on a 100 mm plate, the plate moved by -50 (hole at x = -30), and the
+/// hole mirrored over YZ: the copy is at x = +30. Before, it was mirrored where it was drawn and
+/// landed at x = -20, next to the original.
+#[test]
+fn a_feature_mirrored_after_a_move_is_mirrored_where_the_feature_is_now() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-50, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [30.0, 20.0]]);
+}
+
+/// #32379: the same for a turn. The plate, centred on the origin, is turned a half turn about Z,
+/// so the hole drawn at (20, 10) is at (-20, -10), and mirrored over YZ its copy is at
+/// (20, -10). Before, the copy was the image of the drawn spot, (-20, 10).
+#[test]
+fn a_feature_mirrored_after_a_turn_is_mirrored_where_the_feature_is_now() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-50, -20, 0], "length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 10, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "axis": [0, 0, 1], "angle": "180 deg"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut s), vec![[-20.0, -10.0], [20.0, -10.0]]);
+}
+
+/// #32379: a feature pattern after a Move has the same cause. The hole at x = -30 after the Move,
+/// patterned twice 30 mm along X, has its copy at x = 0. Before, the copy was placed from the
+/// drawn spot, at x = 50, on the plate's end face, and no second hole was cut.
+#[test]
+fn a_feature_patterned_after_a_move_is_patterned_from_where_the_feature_is_now() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-50, 0, 0]}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+    assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [0.0, 20.0]]);
+}

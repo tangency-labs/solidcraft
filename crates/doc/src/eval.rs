@@ -27366,7 +27366,74 @@ fn replay(
     sources: Option<&SourceStates>,
 ) -> Result<()> {
     let plan = copy_plan(doc, vals, st, f.component, features, mats, pattern, false, None)?;
+    let plan = carried_by_moves(doc, history, st, f, plan);
     replay_planned(doc, vals, f, st, features, plan, None, history, warning, sources)
+}
+
+/// `plan` with each source's copies carried by the in-place Moves made on the bodies the source
+/// works on between it and `f` (#32379): a source's tools are built where it was drawn, and a
+/// Move after it has carried its result (a hole, a cut) along with the body, so a copy is first
+/// carried the same way, then placed. Mirroring a hole at X = 20 over YZ after the body moved by
+/// -50 put the copy at X = -20, the image of where the hole was drawn, instead of +30, the image
+/// of where it is. A source whose bodies no Move carried keeps its copies as they were.
+fn carried_by_moves<'a>(
+    doc: &Document,
+    history: &ReplayHistory<'_>,
+    st: &ModelState,
+    f: &Feature,
+    mut plan: Vec<FeatureCopies<'a>>,
+) -> Vec<FeatureCopies<'a>> {
+    for (src, placements, _) in &mut plan {
+        if let Some(motion) = moved_since(doc, history, st, src, f) {
+            for placement in placements.iter_mut() {
+                placement.transform = crate::mat_mul(&placement.transform, &motion);
+            }
+        }
+    }
+    plan
+}
+
+/// The motion the in-place Moves between `src` and `f` in the timeline gave the bodies `src`
+/// works on (its participants, else every body there when it ran): each body's support frame
+/// now ([`ModelBody::support_frame`], which an in-place Move carries) after the inverse of its
+/// frame just after `src`. `None` where no in-place Move lies between them, where a body
+/// transfer does (a hole's copies are carried by its transfers already,
+/// [`crate::body_transfer::carried_between`]), where those bodies moved differently from each
+/// other (no one motion carries the source), and where they did not move.
+fn moved_since(doc: &Document, history: &ReplayHistory<'_>, st: &ModelState, src: &Feature, f: &Feature) -> Option<Mat> {
+    let (from, to) = (doc.feature_index(src.id)?, doc.feature_index(f.id)?);
+    let between = || doc.features.iter().take(to).skip(from.saturating_add(1)).filter(|g| !g.suppressed);
+    if !between().any(|g| matches!(g.kind, FeatureKind::Move { copy: false, .. }))
+        || between().any(|g| matches!(g.kind, FeatureKind::BodyTransfer { .. }))
+    {
+        return None;
+    }
+    let made = history.results.iter().find(|r| r.id == src.id && !r.skipped)?.state.as_ref();
+    let scope = effective_participants(made, src);
+    let names: Vec<&str> = if scope.is_empty() || scope.iter().any(|b| b == "*") {
+        made.bodies.iter().map(|b| b.name.as_str()).collect()
+    } else {
+        scope.iter().map(String::as_str).collect()
+    };
+    // (two frames the same to the bit are no motion: the inverse's rounding is not taken for one)
+    let mut motion: Option<Mat> = None;
+    for name in names {
+        let (Some(then), Some(now)) = (made.body(name), st.body(name)) else { continue };
+        let (then, now) = (then.support_frame(), now.support_frame());
+        let d = if then == now { crate::IDENTITY } else { crate::mat_mul(&now, &crate::mat_inverse(&then)?) };
+        match &motion {
+            None => motion = Some(d),
+            Some(m) if same_motion(m, &d) => {}
+            Some(_) => return None,
+        }
+    }
+    motion.filter(|m| !crate::is_identity(m))
+}
+
+/// Whether two motions agree to `1e-9` relative in every entry, the rounding of a support frame
+/// and its inverse ([`moved_since`]).
+fn same_motion(a: &Mat, b: &Mat) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9 * (1.0 + x.abs().max(y.abs())))
 }
 
 /// A body's outer copy offset and, for new-body sources, its reserved number within that copy.
@@ -32355,6 +32422,7 @@ fn eval_feature_kind(
                     // Track the outer copy that produced each body. Keep the flattened
                     // placement index for persistent face names inside nested patterns.
                     let plan = copy_plan(doc, vals, st, f.component, features, &mats, Some(pattern), false, None)?;
+                    let plan = carried_by_moves(doc, history, st, f, plan);
                     let mut produced = BTreeMap::new();
                     replay_planned(doc, vals, f, st, features, plan, Some((&mut produced, mats.len())), history, warning, sources)?;
                     let mut counts = BTreeMap::<usize, usize>::new();
