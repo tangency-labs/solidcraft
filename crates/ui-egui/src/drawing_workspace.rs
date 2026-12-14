@@ -2604,6 +2604,40 @@ mod tests {
         assert_eq!(marks(&h).map(|rule| rule.kinds), Some(None), "it follows the drawing's again, marks still on");
     }
 
+    /// Edit View's Hole patterns row gives the view kinds of its own with hole grids' lines on, the
+    /// other kinds as they were, in one undo step (#32487).
+    #[test]
+    fn a_views_panel_turns_hole_pattern_lines_on() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3, "body_name": "Plate"})).unwrap();
+        for x in [10, 20, 30] {
+            let hole = json!({"radius": 2, "height": 5, "base": [x, 10, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]});
+            h.app.run("solid.cylinder", hole).unwrap();
+        }
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top"})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.app.run("drawing.auto_center_mark.set", json!({"view": made["view"].clone(), "enabled": true})).unwrap();
+        h.frames(4);
+        let kinds =
+            |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().view(view).unwrap().centre_marks.as_ref().and_then(|rule| rule.kinds);
+        assert_eq!(kinds(&h), None, "it follows the drawing's, with no hole grid lines");
+        let steps = h.app.session.undo.len();
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "Hole patterns (rows and grids)"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        let own = kinds(&h).unwrap();
+        assert!(own.patterns && own.holes && own.bolt_circles && own.axes, "{own:?}");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    }
+
     /// A view of an assembly with an exploded view offers it in the view's panel: picking it and OK
     /// saves the view drawing that exploded view, and picking Assembled puts it back. A projected
     /// view also offers Same as parent, which it shows until it picks its own. A design with no

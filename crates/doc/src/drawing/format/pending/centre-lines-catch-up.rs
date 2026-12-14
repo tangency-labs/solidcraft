@@ -30,12 +30,14 @@
 //! A drawing can save `auto_centres`: whether new views start with automatic centre marks
 //! (`new_views`: a base view on, a view made from another as its parent has them) and `kinds`,
 //! which automatic marks and lines its views draw (`holes`, other round edges `rounds`, centre
-//! lines seen from the side `axes`, `bolt_circles`; a radius from `min_radius_mm` up to
+//! lines seen from the side `axes`, `bolt_circles`, centre lines through the rows and columns of
+//! hole grids `patterns`, saved only when on; a radius from `min_radius_mm` up to
 //! `max_radius_mm`; arcs that cover at least `min_arc_deg` of their circle). A view's automatic
 //! marks can save `kinds` of their own in the same shape; a view with none follows its nearest
 //! parent that has some, then the drawing's. Each is saved only when set; the default is what every
-//! drawing drew before (every kind, any radius, whole circles only, new views off), so a drawing at
-//! the default saves none, and an older drawing has none, so nothing in it is rewritten. A view a
+//! drawing drew before (every kind but hole grids' lines, any radius, whole circles only, new views
+//! off), so a drawing at the default saves none, and an older drawing has none, so nothing in it is
+//! rewritten. v0.64.0 draws no hole grid's lines, as before. A view a
 //! rule started saves only `centre_marks`, as before. The last release (v0.64.0) warns about the
 //! newer drawing format and opens the drawing. It draws each view's automatic marks as it always
 //! did, every kind at any radius on whole circles, and its own new views start without them; it

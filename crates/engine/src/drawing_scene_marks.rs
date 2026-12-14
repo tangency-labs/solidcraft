@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use cad_values::Vec2;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{
-    CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, arc_candidates, axis_lines, bolt_circles, circular_edges, group_candidates,
-    hole_marks, resolve_exclusions,
+    CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, arc_candidates, axis_lines, bolt_circles, circular_edges, grid_lines,
+    group_candidates, hole_marks, resolve_exclusions,
 };
 use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::centre_mark::{ARMS, CentreStyle};
@@ -246,7 +246,8 @@ fn to_detail_window(windows: &BTreeMap<u64, solidcraft_geom::drawing_detail::Sha
 }
 
 /// One automatic mark, centre line or bolt circle of a view, and the rims whose exclusion hides it:
-/// none for a bolt circle, which goes when every one of its holes' marks is hidden.
+/// none for a bolt circle or a hole grid's centre line, which goes when every one of its holes' marks
+/// is hidden.
 pub(super) struct AutoDrawn {
     pub mark: Mark,
     pub sources: Vec<ModelEdge>,
@@ -317,17 +318,29 @@ fn view_automatic(
         let arcs = arc_candidates(&edges, least).map_err(|e| bad(CMD, e.to_string()))?;
         out.extend(arcs.iter().filter(|arc| kinds.keeps_mark(arc.radius, false) && !is_excluded(&arc.sources)).map(cross));
     }
-    // The circle through the centres of holes laid evenly round one circle, read from every hole
-    // whatever the kinds keep: it stays while any of its holes' marks isn't hidden.
-    if kinds.bolt_circles {
-        let circles = bolt_circles(&candidates, &view.basis).map_err(|e| bad(CMD, e.to_string()))?;
-        for circle in circles.circles {
-            if circle.holes.iter().all(|hole| hidden.get(*hole).copied().unwrap_or(true)) {
-                continue;
-            }
-            let centre = frame.to_paper(view.basis.to_world(circle.center)) + at;
-            let group = bolt_circle_group(id, centre, circle.diameter / 2.0 * frame.scale().factor(), line_group, iso);
-            out.push(AutoDrawn { mark: automatic(id, Ok(group)), sources: Vec::new() });
+    // The circle through the centres of holes laid evenly round one circle, and the centre lines
+    // through the rows and columns of holes laid out as a grid, read from every hole whatever the
+    // kinds keep: each stays while any of its holes' marks isn't hidden.
+    let shown_hole = |holes: &[usize]| holes.iter().any(|hole| hidden.get(*hole).is_some_and(|hidden| !hidden));
+    let circles = if kinds.bolt_circles { bolt_circles(&candidates, &view.basis).map_err(|e| bad(CMD, e.to_string()))?.circles } else { Vec::new() };
+    for circle in circles.iter().filter(|circle| shown_hole(&circle.holes)) {
+        let centre = frame.to_paper(view.basis.to_world(circle.center)) + at;
+        let group = bolt_circle_group(id, centre, circle.diameter / 2.0 * frame.scale().factor(), line_group, iso);
+        out.push(AutoDrawn { mark: automatic(id, Ok(group)), sources: Vec::new() });
+    }
+    if kinds.patterns {
+        // A line whose holes all lie on one bolt circle drawn (a square of four) is left to it.
+        let on_circle = |holes: &[usize]| circles.iter().any(|circle| holes.iter().all(|hole| circle.holes.contains(hole)));
+        for line in grid_lines(&candidates, &view.basis).iter().filter(|line| shown_hole(&line.holes) && !on_circle(&line.holes)) {
+            let [a, b] = line.ends.map(|end| frame.to_paper(view.basis.to_world(end)) + at);
+            // Past each end hole's rim by the style's extension, as the hole's own mark reaches.
+            let reach = line.radii.map(|radius| radius * frame.scale().factor() + style.extension_mm);
+            let drawn = drawing_centre_mark::centre_line_ends(a, b, reach).map(|segment| Group {
+                object: id,
+                kind: ObjectKind::CentreMark,
+                items: vec![stroke(segment, line_group, iso)],
+            });
+            out.push(AutoDrawn { mark: automatic(id, drawn.map_err(|e| e.to_string())), sources: Vec::new() });
         }
     }
     // The centre line of each round feature the view sees from the side, kept unless one of its

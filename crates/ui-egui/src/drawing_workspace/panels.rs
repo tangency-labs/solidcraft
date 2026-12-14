@@ -407,6 +407,7 @@ struct MarksEdit {
     rounds: bool,
     axes: bool,
     bolt_circles: bool,
+    patterns: bool,
     min_radius: String,
     /// Empty: no upper limit.
     max_radius: String,
@@ -427,6 +428,7 @@ impl MarksEdit {
             rounds: false,
             axes: false,
             bolt_circles: false,
+            patterns: false,
             min_radius: String::new(),
             max_radius: String::new(),
             min_arc: String::new(),
@@ -444,6 +446,7 @@ impl MarksEdit {
         self.rounds = kinds.rounds;
         self.axes = kinds.axes;
         self.bolt_circles = kinds.bolt_circles;
+        self.patterns = kinds.patterns;
         self.min_radius = kinds.min_radius_mm.to_string();
         self.max_radius = kinds.max_radius_mm.map(|max| max.to_string()).unwrap_or_default();
         self.min_arc = kinds.min_arc_deg.to_string();
@@ -461,6 +464,7 @@ impl MarksEdit {
             rounds: self.rounds,
             axes: self.axes,
             bolt_circles: self.bolt_circles,
+            patterns: self.patterns,
             min_radius_mm: number(&self.min_radius)?,
             max_radius_mm,
             min_arc_deg: number(&self.min_arc)?,
@@ -487,6 +491,7 @@ impl MarksEdit {
                 "rounds": now.rounds,
                 "axes": now.axes,
                 "bolt_circles": now.bolt_circles,
+                "patterns": now.patterns,
                 "min_radius_mm": now.min_radius_mm,
                 "max_radius_mm": now.max_radius_mm.unwrap_or(0.0),
                 "min_arc_deg": now.min_arc_deg,
@@ -508,6 +513,7 @@ fn marks_rows(ui: &mut egui::Ui, marks: &mut MarksEdit) -> bool {
     ui_kit::checkbox(ui, tr!("ui.drawing_panel.auto_rounds"), &mut marks.rounds);
     ui_kit::checkbox(ui, tr!("ui.drawing_panel.auto_axes"), &mut marks.axes);
     ui_kit::checkbox(ui, tr!("ui.drawing_panel.auto_bolt_circles"), &mut marks.bolt_circles);
+    ui_kit::checkbox(ui, tr!("ui.drawing_panel.auto_patterns"), &mut marks.patterns);
     ui_kit::text_row(ui, tr!("ui.drawing_panel.auto_min_radius"), &mut marks.min_radius, "0");
     ui_kit::text_row(ui, tr!("ui.drawing_panel.auto_max_radius"), &mut marks.max_radius, "");
     ui_kit::text_row(ui, tr!("ui.drawing_panel.auto_min_arc"), &mut marks.min_arc, "360");

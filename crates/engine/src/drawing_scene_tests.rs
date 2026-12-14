@@ -12377,3 +12377,83 @@ fn a_hole_edited_past_the_radius_limit_loses_its_mark() {
     in_the_model(&mut s, "timeline.edit", json!({"feature": "Bolt0", "set": {"radius": 4}}));
     assert_eq!(crosses(&mut s), 1, "at the limit again");
 }
+
+/// Holes laid out as a full rectangular grid get a chain-dashed centre line through each row and
+/// each column once the view's kinds take hole patterns. The kind is off by default, so the same
+/// view drew only its six crosses before. A 3 x 2 grid at x = 20, 50, 80 and z = 30, 70: two rows
+/// and three columns, each from its first hole to its last and on past each end by the hole's
+/// radius at 1:2 and the style's 2 mm extension (3 * 0.5 + 2 = 3.5), as the hole's own cross
+/// reaches. A line stays while any of its holes' marks isn't hidden, and the kind goes off again in
+/// one undo step.
+#[test]
+fn hole_grids_draw_centre_lines_through_their_rows_and_columns() {
+    let grid: Vec<[f64; 2]> = [30.0, 70.0].iter().flat_map(|z| [20.0, 50.0, 80.0].map(|x| [x, *z])).collect();
+    let (mut s, sheet, front) = bolted(&grid);
+    let view = ids::encode(front);
+    let before = settled(&mut s, sheet).scene;
+    assert!(automatic_lines(&before, front).is_empty(), "no grid lines by default");
+    assert_eq!(automatic_scene_groups(&before, front).len(), 6, "six crosses");
+
+    let reply = run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true, "kinds": {"patterns": true}}));
+    assert_eq!(reply["kinds"]["patterns"], true, "{reply}");
+    let listed = reply["grid_lines"].as_array().cloned().unwrap_or_default();
+    let mut marks: Vec<u64> = listed.iter().filter_map(|line| line["marks"].as_u64()).collect();
+    marks.sort_unstable();
+    assert_eq!(marks, vec![2, 2, 2, 3, 3], "inspect lists the lines: {reply}");
+    let scene = settled(&mut s, sheet).scene;
+    assert_eq!(bytes(&scene), bytes(&built(&s, sheet).scene));
+    assert_eq!(automatic_scene_groups(&scene, front).len(), 11, "six crosses and five lines");
+    let lines = automatic_lines(&scene, front);
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    let at = |x: f64, z: f64| paper_of(&s, sheet, front, Vec3::new(x, 0.0, z));
+    let runs = [
+        [(20.0, 30.0), (80.0, 30.0)],
+        [(20.0, 70.0), (80.0, 70.0)],
+        [(20.0, 30.0), (20.0, 70.0)],
+        [(50.0, 30.0), (50.0, 70.0)],
+        [(80.0, 30.0), (80.0, 70.0)],
+    ];
+    for [(xa, za), (xb, zb)] in runs {
+        let (a, b) = (at(xa, za), at(xb, zb));
+        let way = (b - a) * (1.0 / a.dist(b));
+        let (a, b) = (a - way * 3.5, b + way * 3.5);
+        let found = lines.iter().any(|[p, q]| (p.dist(a) < 1e-6 && q.dist(b) < 1e-6) || (p.dist(b) < 1e-6 && q.dist(a) < 1e-6));
+        assert!(found, "a line from ({xa}, {za}) to ({xb}, {zb}): {lines:?}");
+    }
+
+    // Every mark of the lower row hidden: its line goes, and each column keeps its upper hole.
+    for x in [20.0, 50.0, 80.0] {
+        run(&mut s, "drawing.auto_center_mark.exclude", json!({"view": view, "edge": [x + 3.0, 0.0, 30.0]}));
+    }
+    assert_eq!(automatic_lines(&settled(&mut s, sheet).scene, front).len(), 4);
+
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true, "kinds": {"patterns": false}}));
+    assert!(automatic_lines(&settled(&mut s, sheet).scene, front).is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(automatic_lines(&settled(&mut s, sheet).scene, front).len(), 4);
+}
+
+/// Hole grid lines follow the drawing's defaults, and only full grids get them: a square of four
+/// holes on one circle is left to its bolt circle (its four lines drawn once bolt circles are off),
+/// a row of three evenly spaced is one line, and an uneven row, a stagger and a grid with a place
+/// missing get none. Each hole keeps its cross whatever the lines do.
+#[test]
+fn hole_grid_lines_follow_the_drawing_and_leave_a_square_to_its_bolt_circle() {
+    let drawn = |centres: &[[f64; 2]], kinds: Value| -> (usize, usize, usize) {
+        let (mut s, sheet, front) = bolted(centres);
+        let reply = run(&mut s, "drawing.auto_center_mark.defaults", json!({"kinds": kinds}));
+        assert!(reply["changed"].as_array().is_some_and(|changed| changed.contains(&json!("patterns"))), "{reply}");
+        let scene = settled(&mut s, sheet).scene;
+        let lines = automatic_lines(&scene, front).len();
+        let (crosses, circles) = crosses_and_circles(&scene, front);
+        (crosses.len() - lines, lines, circles.len())
+    };
+    let on = || json!({"patterns": true});
+    let square = [[30.0, 30.0], [70.0, 30.0], [30.0, 70.0], [70.0, 70.0]];
+    assert_eq!(drawn(&square, on()), (4, 0, 1), "a square of four is its bolt circle");
+    assert_eq!(drawn(&square, json!({"patterns": true, "bolt_circles": false})), (4, 4, 0));
+    assert_eq!(drawn(&[[20.0, 50.0], [50.0, 50.0], [80.0, 50.0]], on()), (3, 1, 0), "a row");
+    assert_eq!(drawn(&[[20.0, 50.0], [50.0, 50.0], [90.0, 50.0]], on()), (3, 0, 0), "an uneven row");
+    assert_eq!(drawn(&[[20.0, 30.0], [50.0, 30.0], [80.0, 30.0], [35.0, 70.0], [65.0, 70.0]], on()), (5, 0, 0), "a stagger");
+    assert_eq!(drawn(&[[20.0, 30.0], [50.0, 30.0], [80.0, 30.0], [20.0, 70.0], [50.0, 70.0]], on()), (5, 0, 0), "a place missing");
+}

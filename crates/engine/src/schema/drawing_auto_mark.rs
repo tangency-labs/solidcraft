@@ -37,6 +37,9 @@ pub struct KindsParams {
     /// Circles through holes laid evenly round one circle.
     #[serde(default)]
     pub bolt_circles: Option<bool>,
+    /// Centre lines through the rows and columns of holes laid out as a rectangular grid.
+    #[serde(default)]
+    pub patterns: Option<bool>,
     /// The smallest radius that gets a mark, in model millimetres.
     #[serde(default)]
     pub min_radius_mm: Option<f64>,
@@ -145,6 +148,10 @@ pub struct RuleResult {
     /// Each placed body whose holes make no bolt circle, and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub no_bolt_circle: Vec<NoBoltCircleResult>,
+    /// The centre lines through the rows and columns of the view's hole grids, while its kinds draw
+    /// them, read before exclusions: each is drawn while any of its holes' marks isn't hidden.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grid_lines: Vec<GridLineResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -156,6 +163,15 @@ pub struct BoltCircleResult {
     pub centre: [f64; 3],
     /// Its diameter, in model millimetres.
     pub diameter: f64,
+    /// How many automatic marks it passes through.
+    pub marks: usize,
+}
+
+/// A centre line through one row or one column of a hole grid.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GridLineResult {
+    /// Its ends, the centres of the first and the last hole on it, in model millimetres.
+    pub ends: [[f64; 3]; 2],
     /// How many automatic marks it passes through.
     pub marks: usize,
 }

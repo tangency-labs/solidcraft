@@ -12,6 +12,7 @@
     "ui.drawing_panel.auto_max_radius": "Largest radius (empty: none)",
     "ui.drawing_panel.auto_min_arc": "Least arc angle",
     "ui.drawing_panel.auto_min_radius": "Smallest radius",
+    "ui.drawing_panel.auto_patterns": "Hole patterns (rows and grids)",
     "ui.drawing_panel.auto_rounds": "Round edges"
   },
   "ar": {
@@ -27,6 +28,7 @@
     "ui.drawing_panel.auto_max_radius": "أكبر نصف قطر (فارغ: بلا حد)",
     "ui.drawing_panel.auto_min_arc": "أصغر زاوية قوس",
     "ui.drawing_panel.auto_min_radius": "أصغر نصف قطر",
+    "ui.drawing_panel.auto_patterns": "أنماط الثقوب (صفوف وشبكات)",
     "ui.drawing_panel.auto_rounds": "الحواف الدائرية"
   },
   "he": {
@@ -42,6 +44,7 @@
     "ui.drawing_panel.auto_max_radius": "הרדיוס הגדול ביותר (ריק: ללא)",
     "ui.drawing_panel.auto_min_arc": "זווית הקשת הקטנה ביותר",
     "ui.drawing_panel.auto_min_radius": "הרדיוס הקטן ביותר",
+    "ui.drawing_panel.auto_patterns": "תבניות חורים (שורות ורשתות)",
     "ui.drawing_panel.auto_rounds": "קצוות מעוגלים"
   },
   "ja": {
@@ -57,6 +60,7 @@
     "ui.drawing_panel.auto_max_radius": "最大半径（空欄: 制限なし）",
     "ui.drawing_panel.auto_min_arc": "最小円弧角度",
     "ui.drawing_panel.auto_min_radius": "最小半径",
+    "ui.drawing_panel.auto_patterns": "穴パターン（列と格子）",
     "ui.drawing_panel.auto_rounds": "円形エッジ"
   },
   "vi": {
@@ -72,6 +76,7 @@
     "ui.drawing_panel.auto_max_radius": "Bán kính lớn nhất (để trống: không giới hạn)",
     "ui.drawing_panel.auto_min_arc": "Góc cung nhỏ nhất",
     "ui.drawing_panel.auto_min_radius": "Bán kính nhỏ nhất",
+    "ui.drawing_panel.auto_patterns": "Mẫu lỗ (hàng và lưới)",
     "ui.drawing_panel.auto_rounds": "Cạnh tròn"
   },
   "zh": {
@@ -87,6 +92,7 @@
     "ui.drawing_panel.auto_max_radius": "最大半径（留空：无限制）",
     "ui.drawing_panel.auto_min_arc": "最小圆弧角度",
     "ui.drawing_panel.auto_min_radius": "最小半径",
+    "ui.drawing_panel.auto_patterns": "孔阵列（行和网格）",
     "ui.drawing_panel.auto_rounds": "圆形边"
   },
   "en-GB": {
@@ -108,6 +114,7 @@
     "ui.drawing_panel.auto_max_radius": "Größter Radius (leer: keiner)",
     "ui.drawing_panel.auto_min_arc": "Kleinster Bogenwinkel",
     "ui.drawing_panel.auto_min_radius": "Kleinster Radius",
+    "ui.drawing_panel.auto_patterns": "Lochmuster (Reihen und Raster)",
     "ui.drawing_panel.auto_rounds": "Runde Kanten"
   },
   "ko": {
@@ -123,6 +130,7 @@
     "ui.drawing_panel.auto_max_radius": "최대 반지름 (비우면 제한 없음)",
     "ui.drawing_panel.auto_min_arc": "최소 호 각도",
     "ui.drawing_panel.auto_min_radius": "최소 반지름",
+    "ui.drawing_panel.auto_patterns": "구멍 패턴 (행 및 격자)",
     "ui.drawing_panel.auto_rounds": "둥근 모서리"
   }
 }
