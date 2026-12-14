@@ -22,6 +22,13 @@ pub fn foot_on_line(a: Vec2, b: Vec2, middle: Vec2, toward: Vec2, keep: f64) -> 
     Some(a + run * t)
 }
 
+/// Where a datum feature's triangle sits on a dimension drawn with the dimension `lines` (each a run
+/// of points): the point of them nearest `toward`, the datum's box. None when no line has a piece
+/// with length, or a point is not a number.
+pub fn foot_on_dimension(lines: &[Vec<Vec2>], toward: Vec2) -> Option<Vec2> {
+    solidcraft_math::nearest_on_polylines(lines, toward)
+}
+
 /// Where a datum's leader leaves the box `min`..`max` for its triangle at `to`: `side`, the place a
 /// leader leaves it, or, when that is too near for a leader (twice the triangle's `size_mm`), the
 /// box's point nearest `to`, its corners included. The triangle then points square at the box and

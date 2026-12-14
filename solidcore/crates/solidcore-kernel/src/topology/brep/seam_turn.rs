@@ -37,6 +37,37 @@ const OP_JOIN: &str = "topology::brep::seam_turn::join_across_seam";
 /// A full turn, in radians.
 const TURN: f64 = 2.0 * PI;
 
+/// Store internal seam edges in the exact spline representation that the
+/// B-rep record can carry. Both trims and all edge attributes are retained.
+///
+/// # Errors
+/// The topology queries or exact iso-curve conversion can refuse.
+pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    let mut seams = Vec::new();
+    for e in b.edge_list().to_vec() {
+        if matches!(
+            b.edge(e)?
+                .curve
+                .as_ref()
+                .map(crate::curve::curve::Curve::kind),
+            Some(CurveKind::CrvOnSurf(_))
+        ) && edge::faces(b, e, None)?.len() == 1
+            && edge::is_seam(k, b, e)?
+        {
+            seams.push(e);
+        }
+    }
+    if seams.is_empty() {
+        return Ok(());
+    }
+    p3::edit_brep(k, b, |k, b, scope| {
+        for e in seams {
+            face1::store_imported_seam_curve(k, b, e, scope.env)?;
+        }
+        Ok(())
+    })
+}
+
 /// Gives face `f` the surface `turned`, which is `f`'s own surface placed again about its axis
 /// (the same point set, its seam on another ruling), in one edit ([`p3::edit_brep`], so the
 /// body's attributes follow the splits and joins):
