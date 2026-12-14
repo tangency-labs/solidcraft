@@ -5163,6 +5163,32 @@ fn open_arc_and_circle_extrude_walls_follow_tangent_cross_sweep_direction() {
     }
 }
 
+/// #31048: the calls of the issue reach ops with the kernel's refusal still on them, so each is
+/// refused by name and not as a bare status.
+#[test]
+fn a_capped_turn_about_an_axis_square_to_its_profile_is_refused_by_name() {
+    rig_fixes();
+    let disc = vec![circle(
+        [5.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        1.0,
+    )];
+    for angle in [FRAC_PI_2, TAU] {
+        let e = revolve(&disc, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap_err();
+        assert_eq!(e, Error::AxisNormalToProfile, "angle {angle}");
+    }
+}
+
+#[test]
+fn a_loft_from_a_holed_section_to_a_plain_one_is_refused_by_name() {
+    rig_fixes();
+    let mut holed = square(-5.0, -5.0, 10.0, 0.0);
+    holed.push(circle([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], 2.0));
+    let e = loft(&[holed, square(-5.0, -5.0, 10.0, 10.0)], 1, true).unwrap_err();
+    assert_eq!(e, Error::SectionLayersDiffer { first: 2, this: 1 });
+}
+
 /// #31749: a full-turn revolve of a right triangle or rectangle leaving a tiny hole
 /// (`0.0001..0.0005` mm in radius) far from the origin (`(50_000, 50_000, 0)` and
 /// `(100_000, -200_000, 50_000)`) must build one valid solid (`CheckLevel::All`) matching

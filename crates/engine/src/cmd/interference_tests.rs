@@ -1109,6 +1109,137 @@ fn whole_body_overlap_contradicted_rejects_partial_overlap_claiming_entire_body(
     assert_eq!(super::impossible_overlap(&partial_mass, screw, plate), None);
 }
 
+/// A hollow tube (Ø20 / Ø16, 40 long) seated in an annular groove of a
+/// housing, around the housing's pin (0.2 mm clear on both sides), its box inside the housing's.
+/// A shared part claimed equal to the whole tube is refused: the tube's centre and box quarter
+/// points all lie in its own hole, so they can't tell; points in its walls classify outside the
+/// housing. The same tube embedded in a solid block is a genuine whole-tube overlap and stands.
+#[test]
+fn whole_body_overlap_of_a_hollow_tube_is_checked_in_its_walls() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 50, "corner": [-20, -20, 0], "operation": "new", "body_name": "Housing"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10.2, "height": 46, "base": [0, 0, 5], "operation": "cut", "targets": ["Housing"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 7.8, "height": 45, "base": [0, 0, 5], "operation": "join", "targets": ["Housing"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [0, 0, 8], "operation": "new", "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 42, "base": [0, 0, 7], "operation": "cut", "targets": ["Tube"]}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 50, "corner": [-20, -20, 0], "operation": "new", "body_name": "Solid"}));
+
+    let i = run(&mut s, "inspect.interference", json!({"bodies": ["Tube", "Housing"]}));
+    assert_eq!(i["count"], 0, "{i}");
+    let embedded = run(&mut s, "inspect.interference", json!({"bodies": ["Tube", "Solid"]}));
+    assert_eq!(embedded["count"], 1, "{embedded}");
+
+    let st = s.world_state().unwrap();
+    let housing = &st.body("Housing").unwrap().body;
+    let solid = &st.body("Solid").unwrap().body;
+    let tube = &st.body("Tube").unwrap().body;
+    let tube_mass = solidcraft_kernel::measure_mass(tube).unwrap();
+    let want = std::f64::consts::PI * (100.0 - 64.0) * 40.0;
+    assert!((tube_mass.volume - want).abs() < 1e-3 * want, "{}", tube_mass.volume);
+
+    let refused = |r: &Option<String>| r.as_deref().is_some_and(|r| r.contains("interior points classify outside"));
+    let rejected = super::impossible_overlap(&tube_mass, tube, housing);
+    assert!(refused(&rejected), "{rejected:?}");
+    let rejected_swapped = super::impossible_overlap(&tube_mass, housing, tube);
+    assert!(refused(&rejected_swapped), "{rejected_swapped:?}");
+    let rejected_unchecked = super::unchecked_overlap_invalid(&tube_mass, tube, housing);
+    assert!(refused(&rejected_unchecked), "{rejected_unchecked:?}");
+
+    assert_eq!(super::impossible_overlap(&tube_mass, tube, solid), None);
+    assert_eq!(super::unchecked_overlap_invalid(&tube_mass, tube, solid), None);
+    assert!((f(&embedded["interferences"][0]["volume_mm3"]) - tube_mass.volume).abs() < 1e-4 * want, "{embedded}");
+}
+
+/// A genuine near-whole overlap (>= 99.99% of the smaller body) with a tiny protrusion poking out
+/// of the other body must be measured normally, not refused as a boolean misread: a 10 mm cube
+/// with a 1 x 0.1 x 0.1 mm stem inside a box covering the cube and not the stem shares 1000 of
+/// 1000.01 mm³. Even though the stem's input-body material probes classify outside the box, they
+/// do not contradict the genuine 1000 mm³ overlap.
+#[test]
+fn near_whole_overlap_with_protruding_stem_is_measured_not_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "StemCube"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 1, "width": 0.1, "height": 0.1, "corner": [10, 4.95, 4.95], "operation": "join", "targets": ["StemCube"]}),
+    );
+    run(&mut s, "solid.box", json!({"length": 11, "width": 12, "height": 12, "corner": [-1, -1, -1], "operation": "new", "body_name": "Cover"}));
+
+    let i = run(&mut s, "inspect.interference", json!({"bodies": ["StemCube", "Cover"]}));
+    assert_eq!(i["count"], 1, "{i}");
+    assert_eq!(i["unchecked"], json!([]), "{i}");
+    let got = f(&i["interferences"][0]["volume_mm3"]);
+    assert!((got - 1000.0).abs() < 1e-3, "expected ~1000 mm³ overlap, got {got}: {i}");
+
+    let st = s.world_state().unwrap();
+    let stem_cube = &st.body("StemCube").unwrap().body;
+    let cover = &st.body("Cover").unwrap().body;
+    let probes = stem_cube.material_points(super::WHOLE_BODY_PROBE_FACES).unwrap();
+    let classes = cover.classify_points(&probes).unwrap();
+    assert!(classes.contains(&solidcraft_kernel::PointClass::Outside), "stem probes should classify outside Cover: {classes:?}");
+
+    let shared = solidcraft_kernel::boolean(stem_cube, cover, solidcraft_kernel::BoolOp::Intersect).unwrap().unwrap();
+    let shared_mass = solidcraft_kernel::measure_mass(&shared).unwrap();
+    assert_eq!(super::impossible_overlap(&shared_mass, stem_cube, cover), None);
+    assert_eq!(super::impossible_overlap(&shared_mass, cover, stem_cube), None);
+    assert_eq!(super::unchecked_overlap_invalid(&shared_mass, stem_cube, cover), None);
+}
+
+/// A small body with a large tolerance (box diagonal under `1e4 * tol`) must never be silently
+/// accepted when a whole-body overlap is claimed: when a tolerance-sized step still finds material
+/// points, a false whole-body claim against a pocketed housing is refused; when the body is
+/// smaller than its own tolerance so no material point can be taken, both gates report "not
+/// checked" instead of `None`.
+#[test]
+fn whole_body_overlap_with_high_tolerance_small_body_is_never_silently_accepted() {
+    use solidcraft_kernel::api::record::Vec3;
+
+    // 1) 1 mm cube with tolerance 1e-2 (diag ~1.73 < 1e4 * tol = 100) inside a pocket of Housing.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, -5], "operation": "new", "body_name": "Housing"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1], "operation": "cut", "targets": ["Housing"]}));
+    let st = s.world_state().unwrap();
+    let housing = &st.body("Housing").unwrap().body;
+
+    let with_tolerance = |body: &solidcraft_kernel::Body, tol: f64| {
+        let mut rec = body.record().clone();
+        rec.tolerance = tol;
+        for e in &mut rec.edges {
+            e.tolerance = tol;
+        }
+        for v in &mut rec.vertices {
+            v.tolerance = tol;
+        }
+        solidcraft_kernel::Body::from_record(rec).unwrap()
+    };
+
+    let base_small = solidcraft_kernel::box_solid(Vec3::new(-0.5, -0.5, -0.5), Vec3::new(0.5, 0.5, 0.5)).unwrap();
+    let small = with_tolerance(&base_small, 1e-2);
+    let small_mass = solidcraft_kernel::measure_mass(&small).unwrap();
+    assert!(!small.material_points(super::WHOLE_BODY_PROBE_FACES).unwrap().is_empty());
+
+    let refused_checked = super::impossible_overlap(&small_mass, &small, housing);
+    assert!(refused_checked.as_deref().is_some_and(|r| r.starts_with("not checked:")), "{refused_checked:?}");
+    let refused_unchecked = super::unchecked_overlap_invalid(&small_mass, &small, housing);
+    assert!(refused_unchecked.as_deref().is_some_and(|r| r.starts_with("not checked:")), "{refused_unchecked:?}");
+
+    // 2) Sub-tolerance 0.005 mm cube with tolerance 1e-2: no material point can be sampled, so a
+    //    claimed whole-body overlap must report "not checked", never `None`.
+    let base_tiny = solidcraft_kernel::box_solid(Vec3::new(-0.0025, -0.0025, -0.0025), Vec3::new(0.0025, 0.0025, 0.0025)).unwrap();
+    let tiny = with_tolerance(&base_tiny, 1e-2);
+    let tiny_mass = solidcraft_kernel::measure_mass(&tiny).unwrap();
+    assert!(tiny.material_points(super::WHOLE_BODY_PROBE_FACES).unwrap().is_empty());
+
+    let unchecked_checked = super::impossible_overlap(&tiny_mass, &tiny, housing);
+    assert!(unchecked_checked.as_deref().is_some_and(|r| r.starts_with("not checked:") && r.contains("no material point")), "{unchecked_checked:?}");
+    let unchecked_fallback = super::unchecked_overlap_invalid(&tiny_mass, &tiny, housing);
+    assert!(
+        unchecked_fallback.as_deref().is_some_and(|r| r.starts_with("not checked:") && r.contains("no material point")),
+        "{unchecked_fallback:?}"
+    );
+}
+
 /// A surface body cutting through a solid is never passed as clear: its pair is listed under
 /// `unchecked` as an open body. A closed pair beside it is still intersected.
 #[test]
