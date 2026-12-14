@@ -18,5 +18,7 @@
   "ui.window_hide": "Hide {title}",
   "ui.window_maximize": "Maximize",
   "ui.window_minimize": "Minimize",
-  "ui.window_restore": "Restore"
+  "ui.window_restore": "Restore",
+  "value_combo.presets": "{name} presets",
+  "value_combo.presets_plain": "Presets"
 }

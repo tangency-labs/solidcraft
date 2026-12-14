@@ -9,10 +9,16 @@ const SPACINGS: [f64; 7] = [1.0, 1.15, 1.25, 1.5, 2.0, 2.5, 3.0];
 /// One frame of a kit window holding a size and a spacing combo. Gives the window's action and
 /// whether either combo said its value changed.
 fn window_frame(ctx: &egui::Context, events: Vec<egui::Event>, size: &mut f64, spacing: &mut f64) -> (Action, bool) {
+    let (action, changed, _) = window_output(ctx, events, size, spacing);
+    (action, changed)
+}
+
+/// [`window_frame`], with the events the frame told the platform (what a screen reader hears).
+fn window_output(ctx: &egui::Context, events: Vec<egui::Event>, size: &mut f64, spacing: &mut f64) -> (Action, bool, Vec<egui::output::OutputEvent>) {
     registry::clear_handles();
     let mut changed = false;
     let mut action = Action::None;
-    raw_frame(
+    let output = raw_frame(
         ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
@@ -25,14 +31,14 @@ fn window_frame(ctx: &egui::Context, events: Vec<egui::Event>, size: &mut f64, s
                 .actions("OK", "Cancel", None)
                 .show(ui.ctx(), true, |ui| {
                     ui.horizontal(|ui| {
-                        changed |= ValueCombo::new("size", &SIZES).range(1.0..=20.0).suffix(" mm").width(82.0).show(ui, size).changed();
+                        changed |= ValueCombo::new("size", &SIZES).range(1.0..=20.0).suffix(" mm").width(82.0).hover("Size").show(ui, size).changed();
                         changed |= ValueCombo::new("spacing", &SPACINGS).range(0.8..=3.0).width(76.0).show(ui, spacing).changed();
                     });
                 })
                 .1;
         },
     );
-    (action, changed)
+    (action, changed, output.platform_output.events)
 }
 
 /// Press and release on a handle, over two frames.
@@ -141,4 +147,62 @@ fn opening_one_list_closes_the_other() {
     idle(&ctx, 1, &mut size, &mut spacing);
     assert!(registry::rect_of("spacing:list").is_none() && registry::rect_of("size:list").is_none());
     assert_eq!((size, spacing), (3.5, 1.15));
+}
+
+/// The arrow is named for screen readers, and in its tooltip, by what it offers: "Size presets"
+/// with a hover label, "Presets" without one.
+#[test]
+fn the_arrow_says_what_it_offers() {
+    let ctx = context();
+    ctx.enable_accesskit();
+    let (mut size, mut spacing) = (3.5, 1.15);
+    settle(&ctx, &mut size, &mut spacing);
+    for (handle, name) in [("size:arrow", "Size presets"), ("spacing:arrow", "Presets")] {
+        let at = registry::handle_at(handle).unwrap();
+        window_output(&ctx, pointer(at, true), &mut size, &mut spacing);
+        let (_, _, events) = window_output(&ctx, pointer(at, false), &mut size, &mut spacing);
+        let clicked = events.iter().find_map(|event| match event {
+            egui::output::OutputEvent::Clicked(info) => Some(info.clone()),
+            _ => None,
+        });
+        let clicked = clicked.unwrap_or_else(|| panic!("{handle}: a click says what was clicked"));
+        assert_eq!((clicked.role, clicked.label.as_deref()), (egui::Role::ComboBox, Some(name)), "{handle}");
+        window_frame(&ctx, key(egui::Key::Escape), &mut size, &mut spacing);
+        idle(&ctx, 1, &mut size, &mut spacing);
+    }
+}
+
+/// With the list open, Down and Up move a highlight from the current value, and Enter picks it:
+/// the value changes, the list closes and the window takes neither key (no OK).
+#[test]
+fn up_down_and_enter_pick_from_the_open_list() {
+    let ctx = context();
+    let (mut size, mut spacing) = (3.5, 1.15);
+    settle(&ctx, &mut size, &mut spacing);
+    click(&ctx, "size:arrow", &mut size, &mut spacing);
+    idle(&ctx, 2, &mut size, &mut spacing);
+    for _ in 0..2 {
+        window_frame(&ctx, key(egui::Key::ArrowDown), &mut size, &mut spacing);
+    }
+    idle(&ctx, 1, &mut size, &mut spacing);
+    assert_eq!(registry::rect_of("size:highlight"), registry::rect_of("size:preset:4"), "two down from 3.5");
+    assert_eq!(size, 3.5, "a highlight is not a pick: the number is not stepped");
+    window_frame(&ctx, key(egui::Key::ArrowUp), &mut size, &mut spacing);
+    idle(&ctx, 1, &mut size, &mut spacing);
+    assert_eq!(registry::rect_of("size:highlight"), registry::rect_of("size:preset:3"));
+    let (action, changed) = window_frame(&ctx, key(egui::Key::Enter), &mut size, &mut spacing);
+    assert_eq!(action, Action::None, "Enter picks; it does not press OK");
+    assert!(changed);
+    idle(&ctx, 1, &mut size, &mut spacing);
+    assert_eq!(size, 5.0);
+    assert!(registry::rect_of("size:list").is_none(), "closed after Enter");
+    // Up at the top stays at the top; opened again, the highlight starts from the new value.
+    click(&ctx, "size:arrow", &mut size, &mut spacing);
+    idle(&ctx, 2, &mut size, &mut spacing);
+    for _ in 0..5 {
+        window_frame(&ctx, key(egui::Key::ArrowUp), &mut size, &mut spacing);
+    }
+    idle(&ctx, 1, &mut size, &mut spacing);
+    assert_eq!(registry::rect_of("size:highlight"), registry::rect_of("size:preset:0"));
+    assert_eq!(size, 5.0);
 }
