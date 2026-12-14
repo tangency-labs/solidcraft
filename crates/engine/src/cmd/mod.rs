@@ -99,6 +99,7 @@ mod holes;
 mod join_pieces;
 mod loft_handles;
 mod tab_slot;
+mod terminals;
 mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
@@ -940,6 +941,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
+    v.extend(terminals::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());

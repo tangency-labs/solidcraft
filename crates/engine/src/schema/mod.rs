@@ -232,6 +232,7 @@ pub mod tab_layouts;
 pub mod tab_slot;
 pub mod tab_views;
 pub mod tab_windows;
+pub mod terminals;
 pub mod timeline_clipboard;
 pub mod tolerance_stack;
 pub mod ui_prefs;
