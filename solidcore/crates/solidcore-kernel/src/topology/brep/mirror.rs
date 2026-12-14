@@ -991,7 +991,7 @@ mod tests {
     ) -> Brep {
         use crate::geom::attribute::AttributeStore;
         use crate::surface::torus::{Torus, TorusOptions};
-        use crate::topology::brep::p2::NotifyEnv;
+        use crate::topology::edge::NotifyEnv;
         use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
         use crate::topology::loopuse;
         use crate::topology::topology::NotifyRecords;
