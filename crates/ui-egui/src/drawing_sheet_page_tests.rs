@@ -4121,6 +4121,115 @@ fn a_resting_dimension_drag_runs_nothing_until_release() {
     }
 }
 
+/// Whether the sheet's kept ink is what a fresh build of its marks gives: its runs hold every mark
+/// the sheet inks, once each and in the sheet's order, and each run made holds the meshes its marks
+/// tessellate to now. Ink kept over a scene change is right only so.
+fn kept_ink_is_fresh(h: &Harness) -> bool {
+    let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+    let kept = marks.ink.lock().unwrap();
+    let ink = kept.as_ref().expect("the sheet's ink is kept");
+    let ppp = f32::from_bits(ink.key.ppp);
+    let fresh = marks.ink_runs(Vec::new(), &ink.made_at, ppp, None, &ink.key.except, false);
+    let marks_of = |runs: &[InkRun]| runs.iter().flat_map(|run| run.marks.clone()).collect::<Vec<_>>();
+    fn drawn<'a>(shapes: impl Iterator<Item = &'a egui::Shape>) -> Vec<(Vec<(Pos2, Pos2, Color32)>, Vec<u32>)> {
+        let mesh = |shape: &egui::Shape| if let egui::Shape::Mesh(mesh) = shape { Some(mesh.clone()) } else { None };
+        shapes.filter_map(mesh).map(|mesh| (mesh.vertices.iter().map(|v| (v.pos, v.uv, v.color)).collect(), mesh.indices.clone())).collect()
+    }
+    let made_now = ink.runs.iter().all(|run| {
+        let Some(made) = &run.made else { return true };
+        let (shapes, fills) = marks.shapes_of(&run.marks, &ink.made_at, ALL_PAPER, ink.key.colours, 1.0 / ppp.max(0.1));
+        let mut now = tessellated(shapes, made.clip, ppp, ink.key.options);
+        now.extend((!fills.is_empty()).then(|| egui::Shape::mesh(fills)));
+        drawn(ink.meshes[made.lines.clone()].iter().chain(&ink.meshes[made.fills.clone()])) == drawn(now.iter())
+    });
+    marks_of(&ink.runs[..]) == marks_of(&fresh[..]) && made_now
+}
+
+/// A dimension drag's release makes again only the runs of the sheet's kept ink that hold the
+/// dimension, where it was and where it went: every other run keeps its very meshes, and the ink is
+/// what a fresh build of the new marks gives. Before, the release's new scene made the whole sheet's
+/// ink again.
+#[test]
+fn a_release_retessellates_only_the_runs_that_changed() {
+    let (mut h, id, from) = plate_dimension_selected();
+    settle(&mut h);
+    let (before, _) = still_ink(&h);
+    let holding = runs_holding(&h, id);
+    let untouched: Vec<_> = before.iter().zip(&holding).filter(|(_, (it, _))| !it).flat_map(|(run, _)| run.clone()).collect();
+    assert!(!untouched.is_empty(), "the sheet has ink besides the dimension");
+    let undo = h.app.session.undo.len();
+    let by = egui::vec2(60.0, -40.0);
+    drag_in_frames(&mut h, from, by, 20);
+    release(&mut h, from + by);
+    settle(&mut h);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the release moved the dimension");
+    let (after, except) = still_ink(&h);
+    assert!(except.is_empty(), "the sheet's ink holds the dimension again: {except:?}");
+    let now: Vec<_> = after.iter().flatten().cloned().collect();
+    let kept_whole = untouched.iter().all(|mesh| now.iter().any(|one| std::sync::Arc::ptr_eq(mesh, one)));
+    assert!(kept_whole, "every run that didn't hold the dimension keeps its very meshes");
+    let old = |mesh: &std::sync::Arc<egui::Mesh>| before.iter().flatten().any(|one| std::sync::Arc::ptr_eq(one, mesh));
+    let shown: Vec<_> = after.iter().filter(|run| !run.is_empty()).collect();
+    let made = shown.iter().filter(|run| run.iter().all(|mesh| !old(mesh))).count();
+    let kept = shown.iter().filter(|run| run.iter().all(old)).count();
+    let (was, is) = (holding.iter().filter(|&&(it, _)| it).count(), runs_holding(&h, id).iter().filter(|&&(it, _)| it).count());
+    assert!(is > 0, "the sheet's ink holds the dimension where it went");
+    assert_eq!(made + kept, shown.len(), "a run keeps all its meshes or is made again whole");
+    assert!((is..=was + is).contains(&made), "made again: {made}, the runs that held it {was} and that hold it now {is}");
+    assert!(made < shown.len(), "not every run is made again: {made} of {}", shown.len());
+    assert!(kept_ink_is_fresh(&h), "the ink is what a fresh build of the new marks gives");
+}
+
+/// The runs of the sheet's kept ink as their marks are, by group and mark index.
+fn run_marks(h: &Harness) -> Vec<Vec<(usize, usize)>> {
+    let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+    let kept = marks.ink.lock().unwrap();
+    kept.as_ref().expect("the sheet's ink is kept").runs.iter().map(|run| run.marks.clone()).collect()
+}
+
+/// A note added on the sheet keeps the kept ink of the groups before its place in the sheet's
+/// order: the very meshes of every run of only those. The groups after it move up a place, so their
+/// runs are made again, and the ink is what a fresh build of the new marks gives. Before, every edit
+/// on the sheet made all of its ink again.
+#[test]
+fn an_edit_that_adds_a_group_keeps_the_runs_before_it() {
+    let (mut h, _) = plate_sheet();
+    settle(&mut h);
+    let (before, runs) = (still_ink(&h).0, run_marks(&h));
+    let added = h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap();
+    let note = solidcraft_engine::doc::ids::decode(added["note"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+    let place = marks.groups.iter().position(|group| group.owner == note).expect("the note is drawn");
+    let earlier = before.iter().zip(&runs).filter(|(_, held)| held.iter().all(|&(g, _)| g < place));
+    let earlier: Vec<_> = earlier.flat_map(|(meshes, _)| meshes.clone()).collect();
+    assert!(!earlier.is_empty(), "the sheet has ink before the note's place {place}");
+    let (after, except) = still_ink(&h);
+    assert!(except.is_empty(), "nothing is left out: {except:?}");
+    let now: Vec<_> = after.into_iter().flatten().collect();
+    let kept = earlier.iter().all(|mesh| now.iter().any(|one| std::sync::Arc::ptr_eq(mesh, one)));
+    assert!(kept, "the runs before the note's place keep their very meshes");
+    assert!(run_marks(&h).iter().flatten().any(|&(g, _)| g == place), "the note's marks are in the ink");
+    assert!(kept_ink_is_fresh(&h), "the ink is what a fresh build of the new marks gives, mesh for mesh");
+}
+
+/// A zoom with a scene change makes the sheet's ink all again: kept ink is for one size, and the
+/// runs a new scene keeps are no exception.
+#[test]
+fn a_zoom_after_a_scene_change_makes_every_run_again() {
+    let (mut h, _) = plate_sheet();
+    settle(&mut h);
+    let before: Vec<_> = still_ink(&h).0.into_iter().flatten().collect();
+    assert!(!before.is_empty(), "the sheet's ink is made");
+    h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap();
+    h.app.drawing_workspace.page.scale *= 1.25;
+    settle(&mut h);
+    let after: Vec<_> = still_ink(&h).0.into_iter().flatten().collect();
+    assert!(!after.is_empty(), "the sheet's ink is made at the new zoom");
+    assert!(after.iter().all(|mesh| before.iter().all(|one| !std::sync::Arc::ptr_eq(one, mesh))), "every run is made again");
+    assert!(kept_ink_is_fresh(&h), "the ink is what a fresh build of the new marks gives");
+}
+
 /// Whether two JSON texts hold the same numbers to a micrometre: a way moved in two parts adds the
 /// same floating point numbers in another order.
 fn same_places(a: &str, b: &str) -> bool {
