@@ -1264,6 +1264,144 @@ fn four_faces_rebuilt_round_one_corner_agree_on_it() {
     }
 }
 
+/// A straight cubic from `a` to `b` on the clamped knots `knots` (five control points evenly
+/// along it, so the same segment whatever its interior knot).
+fn straight_on(a: [f64; 3], b: [f64; 3], knots: &[f64]) -> Curve3 {
+    Curve3::Nurbs {
+        degree: 3,
+        points: (0..5)
+            .map(|i| {
+                let t = f64::from(i) / 4.0;
+                [
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t,
+                    1.0,
+                ]
+            })
+            .collect(),
+        knots: knots.to_vec(),
+    }
+}
+
+/// Four panels in a strip across y (`-1..0`, `0..1`, `1..2`, `2..3`), each lofted at degree 1
+/// between two straight cubics along x that are not parallel (so a spline, not a plane), sewn at
+/// 1e-6. The first two are on the knots `first` along x and the last two on `second`. With the
+/// sewn record and its four faces in that order: the two middle panels are rebuilt, and each
+/// holds its outer row on the outer panel next to it.
+fn knot_strip(first: &[f64], second: &[f64]) -> (Brep, [usize; 4]) {
+    let line =
+        |y: f64, z: [f64; 2], knots: &[f64]| straight_on([0.0, y, z[0]], [4.0, y, z[1]], knots);
+    let heights = [[0.5, 0.0], [0.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.5, 0.0]];
+    let panels: Vec<Body> = (0..4)
+        .map(|k| {
+            let knots = if k < 2 { first } else { second };
+            let y = k as f64 - 1.0;
+            loft(
+                &[
+                    vec![line(y, heights[k], knots)],
+                    vec![line(y + 1.0, heights[k + 1], knots)],
+                ],
+                1,
+                false,
+            )
+            .unwrap()
+        })
+        .collect();
+    let r = record(&sew(&panels.iter().collect::<Vec<_>>(), 1e-6).unwrap().body);
+    assert_eq!(r.faces.len(), 4);
+    // each panel's face: the one whose net's middle is at its middle y
+    let mut faces = [usize::MAX; 4];
+    for f in 0..4 {
+        let n = face_net(&r, f).unwrap();
+        let y = n.points.iter().map(|p| p[1]).sum::<f64>() / n.points.len() as f64;
+        faces[(y + 1.0).floor() as usize] = f;
+    }
+    (r, faces)
+}
+
+/// solidcraft#32569's review: two rebuilt faces sharing an edge, each holding a row on a face not
+/// picked, whose held knots along the shared edge differ by one unit in the last place, are put
+/// on one knot vector: the edit is made, the two faces' knots along the edge and their shared
+/// rows are the same bit for bit, and every edge (the shared one and both held ones) still ties
+/// by the body's seam check.
+#[test]
+fn held_knots_an_ulp_apart_become_one_knot_vector() {
+    let first = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let mut second = first;
+    second[4] = 0.5_f64.next_up();
+    let (r, [_, a, b, _]) = knot_strip(&first, &second);
+    // the strip runs across the sections in u, so the sections' knots are along v
+    assert_eq!(face_net(&r, a).unwrap().knots[1], first.to_vec());
+    assert_eq!(face_net(&r, b).unwrap().knots[1], second.to_vec());
+    let limits = EditLimits {
+        tolerance: 1e-6,
+        keep: None,
+    };
+    let both = [rebuild_as(&r, a, own), rebuild_as(&r, b, own)];
+    let (after, report) = edit_faces(&r, &both, &limits).unwrap();
+    let k = kinds(&report);
+    assert_eq!(
+        k.iter().filter(|(_, kind)| *kind == EdgeKind::Held).count(),
+        2,
+        "{report:?}"
+    );
+    let (na, nb) = (face_net(&after, a).unwrap(), face_net(&after, b).unwrap());
+    assert_eq!(na.knots[1], nb.knots[1]);
+    // the shared row: `a`'s last across the strip, `b`'s first
+    let row = |n: &Net, i: usize| (0..n.cols).map(|j| at(n, (i, j))).collect::<Vec<_>>();
+    let (top, bottom) = (row(&na, na.rows - 1), row(&nb, 0));
+    assert!(
+        top == bottom || top.iter().rev().eq(bottom.iter()),
+        "{top:?} {bottom:?}"
+    );
+    let tied = tied_points(&after).unwrap();
+    assert_eq!(tied.len(), 3, "{tied:?}");
+    assert!(tied.iter().all(|t| t.ties.is_ok()), "{tied:?}");
+    Body::from_record(&after, false).unwrap();
+}
+
+/// solidcraft#32569's review: where the two held rows' knots along the shared edge are further
+/// apart than the seam check allows, one knot vector cannot leave both held rows tied to their
+/// neighbours, and the edit is refused naming the two faces. On a domain at 1e7, eight units in
+/// the last place of its middle knot (1.5e-8 of the span) are within the rounding `held_row`
+/// allows for placing a knot (1.8e-8 there), so the row is held on its own knot, but past the
+/// seam check's 1.2e-8.
+#[test]
+fn held_knots_that_do_not_match_are_refused_naming_the_edge() {
+    let first = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let far = 1e7;
+    let middle = (0..8).fold(far + 0.5, |k, _| f64::next_up(k));
+    let second = [
+        far,
+        far,
+        far,
+        far,
+        middle,
+        far + 1.0,
+        far + 1.0,
+        far + 1.0,
+        far + 1.0,
+    ];
+    let (r, [_, a, b, _]) = knot_strip(&first, &second);
+    assert_eq!(face_net(&r, b).unwrap().knots[1], second.to_vec());
+    let limits = EditLimits {
+        tolerance: 1e-3,
+        keep: None,
+    };
+    let both = [rebuild_as(&r, a, own), rebuild_as(&r, b, own)];
+    match edit_faces(&r, &both, &limits) {
+        Err(EditRefusal::SpansDiffer { faces, .. }) => {
+            let mut faces = faces;
+            faces.sort_unstable();
+            let mut want = [a, b];
+            want.sort_unstable();
+            assert_eq!(faces, want);
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
 /// The wavy wall rebuilt as a quadratic: its edges on the caps cannot be held (a cubic is no
 /// quadratic) but stay in the caps' planes exactly (every refitted point an affine combination of
 /// samples in the plane), so the caps follow; its straight edges are held. The solid stays closed
