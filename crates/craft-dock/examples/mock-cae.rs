@@ -10,6 +10,8 @@
 mod logger;
 #[path = "common/partner.rs"]
 mod partner;
+#[path = "common/undock.rs"]
+mod undock;
 
 use craft_dock::ToolSet;
 use craft_dock::app::{AppEnv, DockableApp};
@@ -18,6 +20,8 @@ struct MockCae {
     load: f32,
     solved: bool,
     phase: f32,
+    /// Whether it was undocked when it last logged its state.
+    logged: Option<bool>,
 }
 
 fn tool_set(id: &str, name: &str, description: &str) -> ToolSet {
@@ -44,6 +48,9 @@ impl DockableApp for MockCae {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, env: &mut AppEnv) {
+        undock::log_on_move(ui, env, &mut self.logged, || {
+            format!("load {:.1} N, {}, tool sets {:?}", self.load, if self.solved { "solved" } else { "not solved" }, env.enabled_tool_sets)
+        });
         if !env.docked {
             ui.heading("MockCAE");
         }
@@ -80,6 +87,7 @@ impl DockableApp for MockCae {
                     }
                 }
             });
+            undock::controls(ui, env, "MockCAD");
         });
 
         ui.horizontal(|ui| {
@@ -126,7 +134,7 @@ impl DockableApp for MockCae {
 
 fn main() {
     logger::install();
-    let app = MockCae { load: 400.0, solved: false, phase: 0.0 };
+    let app = MockCae { load: 400.0, solved: false, phase: 0.0, logged: None };
     // `--open` opens the partner at once; `--partner PATH` opens another app instead of MockCAD.
     let partner = partner::from_args("MockCAD", "mock-cad");
     if let Err(e) = craft_dock::app::run(app, partner) {
