@@ -1706,6 +1706,9 @@ pub(crate) fn extrusion_target_error(s: &Session, cmds: &[(String, Value)], befo
             for target in targets.iter().filter_map(Value::as_str) {
                 if target == "*" {
                     found |= !before.bodies.is_empty();
+                } else if let Some(component) = target.strip_prefix(solidcraft_engine::doc::PART_SCOPE) {
+                    // Every body of one part (T-6296): there is one to change while the part has a body.
+                    found |= component.parse::<u64>().is_ok_and(|c| before.bodies.iter().any(|b| !b.envelope && b.component == c));
                 } else if before.body(target).is_some() {
                     found = true;
                 } else {

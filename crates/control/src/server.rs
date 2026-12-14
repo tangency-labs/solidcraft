@@ -511,9 +511,13 @@ pub struct Waits {
     pub token: Duration,
 }
 
+/// How long a long request (a batch, or any request on a patient connection) waits for the app's
+/// reply before the server says it is still running ([`Waits::long`] by default).
+pub const LONG_WAIT: Duration = Duration::from_secs(3600);
+
 impl Default for Waits {
     fn default() -> Self {
-        Waits { short: Duration::from_secs(60), long: Duration::from_secs(3600), token: TOKEN_WAIT }
+        Waits { short: Duration::from_secs(60), long: LONG_WAIT, token: TOKEN_WAIT }
     }
 }
 
@@ -1067,7 +1071,13 @@ impl Hub {
                         self.orphans.prune();
                         json!({"ok": true, "result": with_background(running.result(connection), &*self.protocol)})
                     } else if method == "control.capabilities" {
-                        json!({"ok": true, "result": self.protocol.capabilities()})
+                        let mut capabilities = self.protocol.capabilities();
+                        // Every request of a patient connection waits as long as a batch: a client
+                        // reads that, so it does not give up on its reply first.
+                        if patient && let Some(c) = capabilities.as_object_mut() {
+                            c.insert("patient_wait_ms".into(), json!(u64::try_from(waits.long.as_millis()).unwrap_or(u64::MAX)));
+                        }
+                        json!({"ok": true, "result": capabilities})
                     } else if method == "control.cancel"
                         && late.is_none()
                         && let Some(other) = params.get("connection").and_then(Value::as_u64).filter(|c| *c != connection)

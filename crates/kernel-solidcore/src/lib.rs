@@ -178,6 +178,7 @@ pub mod ops;
 #[cfg(test)]
 mod outline_tests;
 mod par;
+mod pull_side;
 #[cfg(test)]
 mod split_cone_tests;
 #[cfg(test)]
@@ -191,6 +192,7 @@ pub use par::map_with_local_pools;
 #[cfg(test)]
 mod display_plan_tests;
 mod foot_blend;
+mod kernel_case;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
@@ -226,6 +228,7 @@ mod sphere_area_tests;
 mod sphere_lens_tests;
 pub mod splitface;
 mod step;
+mod step_crossing;
 mod step_in;
 mod step_out;
 mod stitch_split;
@@ -631,6 +634,7 @@ pub use solidcraft_smlib::trace as smlib_trace;
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::write_kernel_profiles;
 
+pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
@@ -644,6 +648,7 @@ pub use splitface::{FieldKind, PieceSides, split_piece_sides};
 pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;
+pub use step_crossing::SolidcoreStepCrossing;
 pub use step_in::FileMaterial;
 pub use step_in::HealedBody;
 pub use step_in::ImportCheckProgress;

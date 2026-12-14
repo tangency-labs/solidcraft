@@ -96,7 +96,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          parameters?: {name: expression} values to build the design with on top of the row (kept with the link; refused outside the limits the design declares); \
          name? (default: the design's name); parent?: component id or name (default: the active one); \
          translate?: [x,y,z] in mm from the destination parent's origin (default [0,0,0], also with reuse); \
-         axis?: [x,y,z], angle?: radians or \"30 deg\", origin?: [x,y,z]; \
+         axis?: [x,y,z], angle?: radians (a plain number; the reply adds angle_note saying so) or \"30 deg\", origin?: [x,y,z]; \
          matrix?: [12 or 16 numbers] (row-major 3x4 or 4x4, its translation column numbers or length expressions) or to_matrix?: [12 or 16 numbers]; \
          tolerance?: largest accepted |RᵀR − I| (default 1e-9, at most 1e-3); \
          reuse?: bool (default false): insert a free occurrence, reusing an existing link to the same file and configuration when available; \
@@ -4505,7 +4505,11 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return reply(
                 cmd,
-                InsertDesignResult { inserted: DesignInserted::Reused { occurrence, component, joints, warnings }, param_warnings: Vec::new() },
+                InsertDesignResult {
+                    inserted: DesignInserted::Reused { occurrence, component, joints, warnings },
+                    angle_note: radians_note(p),
+                    param_warnings: Vec::new(),
+                },
             );
         }
     }
@@ -4677,7 +4681,21 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         subcomponents: (kept.components > 0).then_some(kept.components),
         joints: (kept.joints > 0).then_some(kept.joints),
     };
-    reply(cmd, InsertDesignResult { inserted, param_warnings: Vec::new() })
+    reply(cmd, InsertDesignResult { inserted, angle_note: radians_note(p), param_warnings: Vec::new() })
+}
+
+/// `component.insert_design`'s note when `angle` is a plain nonzero number: other commands
+/// (joints, patterns, `joint.drive`) read a plain angle as degrees, this one as radians.
+fn radians_note(p: &Value) -> Option<String> {
+    let value = match p.get("angle") {
+        Some(Value::Number(n)) => n.as_f64()?,
+        _ => return None,
+    };
+    if value == 0.0 || !value.is_finite() {
+        return None;
+    }
+    let degrees = (value.to_degrees() * 1e4).round() / 1e4;
+    Some(format!("angle {value} was read as radians ({degrees} deg): write \"{value} deg\" for degrees"))
 }
 
 /// The importer plugin that reads the file `component.insert_design` is given: the one `format`
@@ -5109,9 +5127,10 @@ fn apply_evaluated_link(
     // The design's occurrences, read once for the three lookups below: nothing changes them
     // between the first and the last.
     let occurrences = (!same && !old_link_reads()).then(|| OccurrenceComponents::of(&ctx.s.doc));
-    // Joints on faces told apart only by a positional tie number, and where they were, so a
-    // shift this update gives them is said instead of passing unnoticed.
-    let tie_before = if same { Vec::new() } else { snapshot_tie_numbered_joints_in(ctx.s, occurrences.as_ref(), comp, link.feature) };
+    // Joints on linked faces (tie-numbered or hashed), and where they were, so an update that
+    // shifts a tie-numbered face, or turns a linked face or makes it of another radius or kind (the
+    // linked design may have given its name to another face), is said instead of passing unnoticed.
+    let tie_before = if same { Vec::new() } else { snapshot_linked_joints_in(ctx.s, occurrences.as_ref(), comp, link.feature, true) };
     if !same {
         for name in numbered_references(ctx.s, occurrences.as_ref(), comp, link.feature) {
             ctx.link_warnings[slot].push(format!(
@@ -6090,39 +6109,66 @@ fn numbered_references(s: &Session, index: Option<&OccurrenceComponents>, comp: 
     joints.chain(origins).collect()
 }
 
-/// A joint side on a linked component referencing a positional tie-numbered linked face
-/// (`F<feature>:link:<digest>#<k>`), captured before `component.update_links` replaces the bodies.
+/// Whether `name` references a linked face of Import feature `feature` (`F<feature>:link:...`,
+/// `F<feature>:split:link:...`, or `F<feature>:fold:link:...`).
+fn has_link_face(name: &str, feature: u64) -> bool {
+    let link = format!("F{feature}:link:");
+    let split = format!("F{feature}:split:link:");
+    let fold = format!("F{feature}:fold:link:");
+    name.trim_start_matches(solidcraft_doc::naming::LEGACY_MARK)
+        .split('|')
+        .any(|part| part.starts_with(&link) || part.starts_with(&split) || part.starts_with(&fold))
+}
+
+/// A joint side on a linked component referencing a linked face (`F<feature>:link:<digest>` or
+/// positional tie-numbered `...#<k>`), captured before `component.update_links` replaces the bodies.
 struct TieNumberedJointSide {
     joint_id: u64,
     joint_name: String,
     is_a: bool,
     face_name: String,
+    tie_numbered: bool,
     before: Option<solidcraft_doc::Mat>,
+    before_radius: Option<f64>,
 }
 
 /// Snapshot every joint side on occurrences of `comp` that references a positional tie-numbered
 /// linked face of `feature`, together with its resolved origin frame before the update.
 #[cfg(test)]
 fn snapshot_tie_numbered_joints(s: &Session, comp: u64, feature: u64) -> Vec<TieNumberedJointSide> {
-    snapshot_tie_numbered_joints_in(s, None, comp, feature)
+    snapshot_linked_joints_in(s, None, comp, feature, false)
 }
 
-/// The snapshot of the joint sides on a tie-numbered face of `feature` before the update, with
-/// the design's occurrences read once already (`index`), or read for each side when there is none.
-fn snapshot_tie_numbered_joints_in(s: &Session, index: Option<&OccurrenceComponents>, comp: u64, feature: u64) -> Vec<TieNumberedJointSide> {
+/// Snapshot joint sides on `feature`'s linked faces before an update: tie-numbered ones, and when
+/// `include_hashed` is true, plain `F<feature>:link:<digest>` faces as well.
+fn snapshot_linked_joints_in(
+    s: &Session,
+    index: Option<&OccurrenceComponents>,
+    comp: u64,
+    feature: u64,
+    include_hashed: bool,
+) -> Vec<TieNumberedJointSide> {
     let st = s.model.state();
-    let tie_face = |o: &solidcraft_doc::joints::JointOrigin| -> Option<String> {
+    let linked_face = |o: &solidcraft_doc::joints::JointOrigin| -> Option<(String, bool)> {
         if !part_within(s, index, o.part(), comp) {
             return None;
         }
-        o.snap.face_names().into_iter().find(|n| solidcraft_doc::naming::has_tie_numbered_link_face(n.as_str(), feature)).cloned()
+        let names = o.snap.face_names();
+        if let Some(n) = names.iter().find(|n| solidcraft_doc::naming::has_tie_numbered_link_face(n.as_str(), feature)) {
+            return Some(((*n).clone(), true));
+        }
+        if include_hashed && let Some(n) = names.iter().find(|n| has_link_face(n.as_str(), feature)) {
+            return Some(((*n).clone(), false));
+        }
+        None
     };
     let mut out = Vec::new();
     for j in &s.doc.assembly.joints {
         for (is_a, side) in [(true, &j.a), (false, &j.b)] {
-            if let Some(face_name) = tie_face(side) {
+            if let Some((face_name, tie_numbered)) = linked_face(side) {
                 let before = solidcraft_doc::joints::resolve_origin(&s.doc, &st, side).ok();
-                out.push(TieNumberedJointSide { joint_id: j.id, joint_name: j.name.clone(), is_a, face_name, before });
+                let before_radius = solidcraft_doc::joints::named_round_radius(&s.doc, &st, side);
+                out.push(TieNumberedJointSide { joint_id: j.id, joint_name: j.name.clone(), is_a, face_name, tie_numbered, before, before_radius });
             }
         }
     }
@@ -6144,9 +6190,10 @@ fn tie_numbered_origin_references(s: &Session, index: Option<&OccurrenceComponen
         .collect()
 }
 
-/// Warnings for joints that still resolve through a positional tie-numbered linked face after
-/// `component.update_links` (missing faces are reported as joint errors instead). Reports the
-/// exact shift distance and/or tilt angle whenever the resolved origin moved or tilted.
+/// Warnings for joints that still resolve through a linked face after `component.update_links`:
+/// positional tie-numbered faces always warn (reporting shift/tilt), while hashed `link:<digest>`
+/// faces warn when the named face tilted, changed radius or stopped being round (the linked
+/// design may have given that name to another face).
 fn tie_numbered_joint_warnings(s: &Session, cname: &str, sides: &[TieNumberedJointSide]) -> Vec<String> {
     let st = s.model.state();
     let mut out = Vec::new();
@@ -6154,6 +6201,34 @@ fn tie_numbered_joint_warnings(s: &Session, cname: &str, sides: &[TieNumberedJoi
         let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == entry.joint_id) else { continue };
         let side = if entry.is_a { &j.a } else { &j.b };
         let Ok(after) = solidcraft_doc::joints::resolve_origin(&s.doc, &st, side) else { continue };
+        if !entry.tie_numbered {
+            // A face moved along by the update is followed in silence; one of another size or
+            // kind, or turned, may be another face the linked design now gives that name.
+            let mut changes = Vec::new();
+            match (entry.before_radius, solidcraft_doc::joints::named_round_radius(&s.doc, &st, side)) {
+                (Some(was), Some(now)) if (now - was).abs() > 1e-3 => {
+                    changes.push(format!("is now round with radius {now:.2} mm instead of {was:.2} mm"));
+                }
+                (Some(_), None) => changes.push("is no longer round (the joint takes a round face beside it)".to_string()),
+                _ => {}
+            }
+            let (dist, deg) = entry.before.map_or((0.0, 0.0), |before| frame_deviation(&before, &after));
+            if deg > 1.0 {
+                changes.push(format!("tilted by {deg:.1}°"));
+            }
+            if !changes.is_empty() {
+                if dist > 1e-3 {
+                    changes.push(format!("moved by {dist:.2} mm"));
+                }
+                out.push(format!(
+                    "joint {} is on linked face `{}` of {cname}, which {} in this update: if that is another face now, pick it again",
+                    entry.joint_name,
+                    entry.face_name,
+                    changes.join(", ")
+                ));
+            }
+            continue;
+        }
         let moved = entry.before.and_then(|before| {
             let (dx, dy, dz) = (after[3][0] - before[3][0], after[3][1] - before[3][1], after[3][2] - before[3][2]);
             let dist = (dx * dx + dy * dy + dz * dz).sqrt();
@@ -6655,9 +6730,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `names: "sync"`: the linked bodies, by position, take the names the new source gives them,
 /// through the rename `body.rename` does, so the materials, appearances and later features that
-/// name a body follow it. A body that cannot take its new name (another body has it) keeps its
-/// name and is reported. The linked feature takes the source design's name when it still has the
-/// component's (the pair Insert Design makes); the component keeps its name.
+/// name a body follow it. A body whose new name another body has takes the first free
+/// `name (2)`, `name (3)`…, as Insert Design names it, and is reported. The linked feature takes
+/// the source design's name when it still has the component's (the pair Insert Design makes); the
+/// component keeps its name.
 fn sync_names(s: &mut Session, comp: u64, feature: u64, source_name: &str, source: &[String], warnings: &mut Vec<String>) {
     // The feature's own build result names every body it made, in build order, which is what the
     // stored name slots follow; a later feature may have removed some of them from the model.
@@ -9728,6 +9804,38 @@ mod tests {
         let warnings = tie_numbered_joint_warnings(&s, "Plate", &before);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("joint PinInHole") && warnings[0].contains("shifted by 30.00 mm"), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A joint on a hashed linked face whose name the linked design now gives to a face that is
+    /// not round (the joint then takes a cylinder beside that face) is warned about, not followed
+    /// in silence.
+    #[test]
+    fn hashed_linked_face_that_is_no_longer_round_emits_warning() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-not-round-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plate.solidcraft");
+        let _part = plate(&path);
+        let mut s = pinned(&path, false);
+        let (&comp, link) = s.doc.links.iter().next().unwrap();
+        let feature = link.feature;
+        let before = snapshot_linked_joints_in(&s, None, comp, feature, true);
+        assert_eq!(before.len(), 1);
+        assert!(!before[0].tie_numbered && before[0].before_radius.is_some_and(|r| (r - 3.0).abs() < 1e-6), "{:?}", before[0].before_radius);
+
+        // The hole's name now on the plate's top face, as a linked design that gave it there would.
+        let top = {
+            let st = s.model.state();
+            solidcraft_doc::joints::face_name_at(&s.doc, &st, comp, cad_values::Vec3::new(-20.0, 10.0, 5.0), false).unwrap()
+        };
+        if let solidcraft_doc::joints::Snap::CircleCenter { face, .. } = &mut s.doc_mut().assembly.joints[0].a.snap {
+            *face = Some(top);
+        }
+        s.refresh();
+        let warnings = tie_numbered_joint_warnings(&s, "Plate", &before);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("joint PinInHole") && warnings[0].contains("no longer round"), "{warnings:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

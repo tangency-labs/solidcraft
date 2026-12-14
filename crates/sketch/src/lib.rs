@@ -349,6 +349,8 @@ mod ends_tests;
 #[cfg(test)]
 mod font_tests;
 #[cfg(test)]
+mod island_cache_drag_tests;
+#[cfg(test)]
 mod least_motion_tests;
 #[cfg(test)]
 mod line_circle_tests;
