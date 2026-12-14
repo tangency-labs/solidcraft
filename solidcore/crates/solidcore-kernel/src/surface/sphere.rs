@@ -168,13 +168,15 @@ use crate::surface::cone::Cone;
 use crate::surface::plane::p2::PlaneOwner;
 use crate::surface::plane::Plane;
 use crate::surface::surf_of_revolution::{
-    test_for_iso_circles, IsoCircles, RevolutionIsoCurve, Revolved, SurfOfRevolution,
+    iso_circles_both_ways, test_for_iso_circles, IsoCircles, RevolutionIsoCurve, Revolved,
+    SurfOfRevolution,
 };
 use crate::surface::surface::p1::convert_domain_from_nurbs_to_step_with;
 use crate::surface::surface::p2::{
     scale_step_angular_derivatives, Surface, SurfaceIntersection, SurfaceKind, TsectCurveType,
     SPHERE_TYPE,
 };
+use crate::surface::torus::Torus;
 use crate::topology::database_io::{DatabaseReader, FileType, InputStream};
 
 const OP_NEW: &str = "surface::sphere::Sphere::new";
@@ -485,6 +487,82 @@ impl Sphere {
             &|s, k, uv| convert_uv_from_nurbs_to_step(s, k, uv),
             &|s, k, p, t| Ok(iso_curve(s, shape, k, p, t, None, false)?.curve),
         )
+    }
+
+    /// Not upstream: the sphere of a support's own numbers (its placement and radius) on its
+    /// NURBS form `form`, parametrised as the form is, with nothing fitted to the form: its
+    /// conventions are read about the support's axis as a torus's are ([`Torus::conventions_on`],
+    /// a sphere being the torus of major radius 0), and the latitudes of its meridian's ends
+    /// about its own centre. The recogniser fits both circles of a patch to three points each,
+    /// good only to their rounding over the square of the arc: a patch of 1.1 by 1.6 degrees of a
+    /// sphere of radius 35.6 came back 1e-11 to 8e-11 off its centre (#31382).
+    ///
+    /// The result is not proved here (`AnalyticSupport::build` does), nor the frame turned: the
+    /// first meridian is taken to be the one on the placement's x axis. `None` where the form
+    /// gives no reading.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`], cancellation and a spent work budget from the reading; those of
+    /// the meridian, its circle and the sweep converter.
+    pub(crate) fn of_support(
+        k: &Kernel,
+        placement: Axis2Placement,
+        radius: f64,
+        form: &BSplineSurface,
+    ) -> Result<Option<Self>> {
+        let read = match Torus::conventions_on(k, &placement, 0.0, radius, form) {
+            Ok(Some(read)) => read,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        let domain = form.natural_uv_domain();
+        let (across, at) = if read.swap_uv {
+            (SurfParamType::V, domain.v_min())
+        } else {
+            (SurfParamType::U, domain.u_min())
+        };
+        let generator = form
+            .create_iso_parametric_curve(k, across, at, IsoCurveOptions::default())?
+            .curve;
+        let (centre, x, z) = (placement.origin(), placement.x_axis(), placement.z_axis());
+        // (a pole's rounding can fall past the axis)
+        let latitude = |t: f64| -> Result<f64> {
+            let out = generator.evaluate_point(t)? - centre;
+            Ok((det::atan2(out.dot(z), out.dot(x)) * 180.0 / PI).clamp(-90.0, 90.0))
+        };
+        let interval = generator.natural_interval();
+        let (start, end) = (latitude(interval.min())?, latitude(interval.max())?);
+        let circle = Ellipse::new_circle(
+            k,
+            centre,
+            x,
+            z,
+            Extent1d::from_min_max(min2(start, end), max2(start, end)),
+            radius,
+            &EllipseOptions {
+                dim: 3,
+                nurb: Some(&generator),
+                inside_out: read.inside_out,
+            },
+        )?;
+        let tube = circle.step_interval();
+        let mut base = SurfOfRevolution::empty();
+        base.planar_generator = true;
+        base.position = placement;
+        base.anal_uv_domain =
+            Extent2d::from_bounds(read.sweep.min(), tube.min(), read.sweep.max(), tube.max());
+        base.swap_uv = read.swap_uv;
+        base.gen_curve = Some(Curve::from(circle));
+        base.base = form.copy();
+        let mut sphere = Self {
+            base,
+            radius,
+            inside_out: read.inside_out,
+        };
+        sphere.rebuild_polar_converter(k)?;
+        sphere.sync_domain_with_converters();
+        Ok(Some(sphere))
     }
 
     /// `RebuildPolarConverter` with the sphere's iso circles.
@@ -2289,21 +2367,12 @@ impl Sphere {
             * (1.0 + min_pnt.max_dimension() + max_pnt.max_dimension());
         let ang_tol = EFF_ZERO_SQRT * tolerance_scale;
 
-        // test sequence of V Direction (U Constant) isoCurves for circularity and
-        // parallelism
-        let iso_u = test_for_iso_circles(k, test, SurfParamType::U, scaled_zero, ang_tol)?;
-        // quit when not a sphere
-        if !iso_u.found_circles {
+        // test the sequences of V Direction (U Constant) and U Direction (V Constant)
+        // isoCurves for circularity and parallelism; quit when not a sphere (not upstream:
+        // the direction with fewer knots first, #25640)
+        let Some((iso_u, iso_v)) = iso_circles_both_ways(k, test, scaled_zero, ang_tol)? else {
             return Ok(None);
-        }
-
-        // test sequence of U Direction (V Constant) isoCurves for circularity and
-        // parallelism
-        let iso_v = test_for_iso_circles(k, test, SurfParamType::V, scaled_zero, ang_tol)?;
-        // quit when not a sphere
-        if !iso_v.found_circles {
-            return Ok(None);
-        }
+        };
 
         // see if we have a U or a V oriented sphere
         let angles_u = iso_u.angles.unwrap_or(Extent1d::new());
@@ -3557,6 +3626,66 @@ mod tests {
                 let r = s.evaluate_step_point(back).expect("eval back");
                 assert!((p - r).length() < 1e-9);
             }
+        }
+    }
+
+    /// #31382: a patch of a degree or two of a sphere, its form read with the sphere's own
+    /// numbers in a frame that starts elsewhere, is that sphere exactly and evaluates as the
+    /// form, whichever way the form runs; a label off the form gives none.
+    #[test]
+    fn a_short_patch_takes_its_label() {
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(Vec3::new(0.0, 0.0, 12.5), Vec3::X, Vec3::Y);
+        let label = |radius| crate::surface::implicit::AnalyticSupport::Sphere {
+            placement: frame,
+            radius,
+        };
+        let patch = Extent2d::from_bounds(36.5, -18.2, 37.6, -16.6);
+        for (swap_uv, inside_out) in [(false, false), (false, true), (true, false), (true, true)] {
+            let at = format!("swap {swap_uv}, inside out {inside_out}");
+            let options = SphereOptions {
+                swap_uv,
+                inside_out,
+                circle_nurb: None,
+            };
+            let (o, x, y) = (frame.origin(), frame.x_axis(), frame.y_axis());
+            let mut made = Sphere::new(&k, o, x, y, patch, 35.6, options).unwrap();
+            made.make_nurb(&k).unwrap();
+            let form = made.base.base.copy();
+            let read = label(35.6)
+                .build_unless_found_stands(&k, &form, None)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{at}: no sphere"));
+            let SurfaceKind::Sphere(sphere) = read.kind() else {
+                panic!("{at}: another kind");
+            };
+            assert_eq!(
+                (sphere.radius(), sphere.base().position().origin()),
+                (35.6, o)
+            );
+            assert_eq!(
+                (sphere.base().swap_uv(), sphere.inside_out()),
+                (swap_uv, inside_out)
+            );
+            let d = form.natural_uv_domain();
+            for (a, b) in [(0.0, 0.4567), (0.4567, 0.7654), (0.9, 0.1)] {
+                let uv = d.evaluate(a, b);
+                let step = sphere.convert_uv_from_nurbs_to_step(&k, uv).unwrap();
+                let off =
+                    sphere.evaluate_step_point(step).unwrap() - form.evaluate_point(uv).unwrap();
+                assert!(
+                    off.length() < 64.0 * f64::EPSILON * 35.6,
+                    "{at}: {:e} off",
+                    off.length()
+                );
+            }
+            assert!(
+                label(35.601)
+                    .build_unless_found_stands(&k, &form, None)
+                    .unwrap()
+                    .is_none(),
+                "{at}: a sphere off the form"
+            );
         }
     }
 

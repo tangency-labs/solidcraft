@@ -75,8 +75,10 @@ fn atrous(@builtin(global_invocation_id) gid:vec3<u32>) {
         let weight=kernel(x)*kernel(y)*guide_weight*exp(-select(1.0,4.0,optical)*dc/color_scale)*contrast;
         if weight>0.0 {
             total+=weight;
-            // Online convex averaging avoids overflow of radiance times kernel.
-            mean+=(v.xyz-mean)*(weight/total);
+            // Online convex averaging avoids overflow of radiance times kernel. WGSL
+            // division may be off by 2.5 ulp: a share computed just above 1 would take
+            // a black tap's mean below zero, so it is capped at 1 (#27163).
+            mean+=(v.xyz-mean)*min(weight/total,1.0);
         }
     }}
     if first_pass && support_count>=5u && center_peak>16.0*(0.25+support_peak) {

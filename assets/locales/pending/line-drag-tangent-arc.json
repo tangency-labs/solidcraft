@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.line_arc_drag_hint": "Tangent arc: let go where the arc ends; Esc drops it"
+  },
+  "ar": {
+    "ui.line_arc_drag_hint": "قوس مماسي: أفلت حيث ينتهي القوس؛ Esc يلغيه"
+  },
+  "he": {
+    "ui.line_arc_drag_hint": "קשת משיקה: שחררו היכן שהקשת מסתיימת; Esc מבטל אותה"
+  },
+  "ja": {
+    "ui.line_arc_drag_hint": "接線円弧: 円弧の終点で離します。Esc で取り消します"
+  },
+  "vi": {
+    "ui.line_arc_drag_hint": "Cung tiếp tuyến: thả ra tại điểm cuối của cung; Esc để bỏ"
+  },
+  "zh": {
+    "ui.line_arc_drag_hint": "相切圆弧：在圆弧终点处松开；按 Esc 放弃"
+  },
+  "de": {
+    "ui.line_arc_drag_hint": "Tangentialbogen: am Ende des Bogens loslassen; Esc verwirft ihn"
+  },
+  "ko": {
+    "ui.line_arc_drag_hint": "접선 호: 호가 끝나는 곳에서 놓으세요. Esc를 누르면 취소됩니다"
+  }
+}

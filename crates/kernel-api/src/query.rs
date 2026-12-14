@@ -5,7 +5,7 @@
 //! ([`Queries::FaceSurface`]), which finds the point of it nearest a given point.
 
 use cad_values::Vec3;
-use solidcore_record::brep::Brep;
+use solidcore_record::brep::{Brep, Surface};
 
 use crate::Backend;
 
@@ -20,6 +20,18 @@ pub struct OutlineStretch {
     pub ends: [Vec3; 2],
     /// It is the whole edge.
     pub whole: bool,
+}
+
+/// The axial extent of a cylinder face's boundary along its axis, measured from its frame's
+/// origin ([`Queries::query_cylinder_axial_extent`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxialExtent {
+    /// Minimum and maximum projection along the cylinder's unit axis from its frame's origin
+    /// (`[lo, hi]` with `lo < hi`).
+    pub range: [f64; 2],
+    /// Whether every boundary edge's axial extent met the requested tolerance (not capped by a
+    /// subdivision budget).
+    pub within_tolerance: bool,
 }
 
 /// The point of a face's surface nearest a given point ([`Queries::face_surface_closest`]).
@@ -100,6 +112,14 @@ pub trait Queries: Backend {
     /// `record` made ready. A curve or surface the kernel cannot read is one the queries cannot
     /// evaluate, as a malformed one.
     fn query<'a>(&self, record: &'a Brep) -> Self::Query<'a>;
+    /// `body` made ready: the record of the form this kernel holds the body in. A body another
+    /// kernel holds has its record made, and that read counted where this is asked from.
+    #[track_caller]
+    fn query_of<'a>(&self, body: &'a Self::Form) -> Self::Query<'a>;
+    /// The record `query` reads.
+    fn query_record<'a>(&self, query: &Self::Query<'a>) -> &'a Brep
+    where
+        Self: 'a;
 
     /// Edge `e`'s point and derivative at `t` on its parameter. `None` for a traced intersection
     /// curve (its tangent is not held).
@@ -139,6 +159,17 @@ pub trait Queries: Backend {
     /// meeting given is certain; the untested face could come before it.
     fn query_ray_known(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
 
+    /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and its
+    /// axial coordinate in `u`. `None` when `f` is out of range, not a cylinder, or cannot be
+    /// read.
+    fn query_cylinder_angle_in_v(&self, query: &Self::Query<'_>, f: usize) -> Option<bool>;
+
+    /// The axial extent of cylinder face `f`'s boundary edges along its axis from its frame's
+    /// origin, computed to within `tolerance` mm, together with whether every edge met
+    /// `tolerance`. `None` when `f` is out of range, not a cylinder, `tolerance` is not finite
+    /// and positive, an edge cannot be evaluated, or the boundary has no axial height.
+    fn query_cylinder_axial_extent(&self, query: &Self::Query<'_>, f: usize, tolerance: f64) -> Option<AxialExtent>;
+
     /// Whether face `face`'s NURBS form turns its natural normal against its surface's: a
     /// shell's `forward` is about the face's surface, so the side the form is used on is
     /// `forward != turns`. `Some(false)` for a face without a form or whose form is its
@@ -154,4 +185,9 @@ pub trait Queries: Backend {
     /// The point of the face's surface nearest `p`, from the guess `guess` (the face's (u, v)),
     /// within the face's parameter box.
     fn face_surface_closest(&self, surface: &Self::FaceSurface, p: [f64; 3], guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused>;
+    /// The point of the record surface `surface` at the parameters `uv`, exactly (the surface's
+    /// own closed form or its basis functions, weights divided out). `None` where it has none
+    /// there (`uv` not finite or outside a closed form's range). Refused where the kernel cannot
+    /// evaluate the record.
+    fn surface_at(&self, surface: &Surface, uv: [f64; 2]) -> Result<Option<Vec3>, QueryRefused>;
 }

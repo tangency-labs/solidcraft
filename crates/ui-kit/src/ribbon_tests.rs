@@ -660,3 +660,48 @@ fn split_button_parts_are_separated_without_overlap() {
         });
     }
 }
+
+/// #31460: a group's name that is wider than the group is shortened with an ellipsis and drawn
+/// inside the group, with its arrow; a name that fits is drawn whole.
+#[test]
+fn a_group_name_wider_than_its_group_is_shortened_inside_the_group() {
+    let ctx = crate::test_support::context();
+    let t = Tokens::get();
+    let long = "A GROUP NAME FAR WIDER THAN ONE BUTTON";
+    let draw = |label: &'static str| {
+        solidcraft_ui_registry::clear_handles();
+        let mut one = group("G", vec![button("g.one", true)]);
+        one.label = label;
+        let row = Row {
+            groups: vec![one, group("B", vec![button("b.on", true)])],
+            labels: true,
+            small_icons: false,
+            accent: solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main),
+            exit: false,
+            reveal: None,
+            more_tip: "More",
+            handles: HANDLES,
+        };
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 400.0))), ..Default::default() };
+        let output = crate::test_support::raw_frame(&ctx, input, |ui| {
+            show(ui, &row, Rect::from_min_size(pos2(0.0, 30.0), vec2(600.0, GROUP_HEIGHT + 1.0)), &mut |_| None);
+        });
+        let group_rect = solidcraft_ui_registry::rect_of(&handle(HANDLES.group, "G")).expect("the group is drawn");
+        let texts: Vec<(String, Rect)> =
+            crate::test_support::text_shapes(&output).map(|s| (s.galley.text().to_string(), s.visual_bounding_rect())).collect();
+        (group_rect, texts)
+    };
+
+    let (group_rect, texts) = draw(long);
+    assert!(!texts.iter().any(|(text, _)| text == long), "the whole name does not fit a one-button group");
+    let (name, at) = texts
+        .iter()
+        .find(|(text, _)| text.ends_with('…') && long.starts_with(text.trim_end_matches('…').trim_end()))
+        .expect("the name is drawn shortened");
+    assert!(name.chars().count() > 2, "some of the name is left: {name}");
+    assert!(at.left() >= group_rect.left() && at.right() <= group_rect.right(), "{name} at {at:?} stays inside the group {group_rect:?}");
+
+    let (group_rect, texts) = draw("FIT");
+    let (_, at) = texts.iter().find(|(text, _)| text == "FIT").expect("a name that fits is drawn whole");
+    assert!(at.left() >= group_rect.left() && at.right() <= group_rect.right());
+}

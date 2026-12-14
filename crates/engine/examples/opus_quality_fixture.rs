@@ -1,5 +1,6 @@
 //! Prepare an explicitly shaded OPUS copy and physical CPU/GPU reference setups.
 //! No render is started. Geometry and the original OPUS Master setup are retained.
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::{
     Session,
@@ -135,7 +136,7 @@ fn crease_audit(mesh: &MeshData) -> Result<Value, Box<dyn Error>> {
             boundary_or_nonmanifold += 1;
             continue;
         };
-        let angle = face_normals[a / 3].dot(face_normals[b / 3]).clamp(-1.0, 1.0).acos().to_degrees();
+        let angle = face_normals[a / 3].dot(face_normals[b / 3]).clamp(-1.0, 1.0).det_acos().to_degrees();
         let bin = [1.0, 5.0, 10.0, 22.5, 45.0, 90.0].iter().position(|&max| angle <= max).unwrap_or(6);
         bins[bin] += 1;
         if angle > 10.0 + 1e-9 {
@@ -155,6 +156,7 @@ fn crease_audit(mesh: &MeshData) -> Result<Value, Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let mut args = std::env::args_os().skip(1);
     let baseline = PathBuf::from(args.next().ok_or("usage: opus_quality_fixture BASELINE.sc NEW_OUTPUT_DIRECTORY")?);
     let output = PathBuf::from(args.next().ok_or("missing new output directory")?);

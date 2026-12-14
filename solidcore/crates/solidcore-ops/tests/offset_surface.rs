@@ -398,3 +398,237 @@ fn tight_corner_face_offsets_in_both_directions() {
         offset_areas[1][0]
     );
 }
+
+/// solidcraft#31383: a 60 x 40 x 25 block with its upright edges and corners rounded off by a
+/// ball, shelled closed. Near the wall at which the insets of two sides first meet, the corner of
+/// the two and the ball's inset was left as two vertices about 2e-5 apart, and at all of these
+/// walls but 1.1 the edge between them was shorter than its tolerance, which the check refuses.
+/// The body is convex, so the cavity is the block and the ball each moved in by the wall; the
+/// volumes are that difference by Simpson's rule over 200 000 slices (`box_ball_volume` in
+/// solidcore's shell tests). The cavity has 36 edges: 8 corners of 3 arcs, 8 straight ones, and
+/// the 4 upright ones where the sides meet. The body goes through its record, as SolidCraft hands
+/// it over; as the boolean leaves it, the two vertices were one.
+#[test]
+fn a_block_rounded_by_a_ball_shells_with_one_vertex_at_each_corner() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::offset::shell_with;
+    use solidcore_ops::{BooleanOp, CheckLevel, Contract};
+    all_fixes();
+    let cases = [
+        (35.75, 1.1, 10073.181115),
+        (35.75, 1.0, 9202.542833),
+        (35.75, 1.2, 10934.874287),
+        (35.5, 1.8, 15868.794726),
+        (36.0, 0.4, 3802.484156),
+        (36.0, 0.5, 4730.023749),
+    ];
+    let mut wrong = Vec::new();
+    for (radius, wall, volume) in cases {
+        let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let ball = make_sphere([0.0, 0.0, 12.5], radius).unwrap();
+        let body = boolean(block, ball, BooleanOp::Intersect).unwrap().unwrap();
+        let body = Body::from_record(&body.to_record().unwrap().0, true)
+            .unwrap()
+            .0;
+        let order = body.to_record().unwrap().1;
+        let [_, skin, _] = body.counts().unwrap();
+        shell_with(&body, &order, &[], -wall, Contract::Closed)
+            .unwrap_or_else(|e| panic!("ball {radius}, wall {wall}: {e}"));
+        let check = body.check(CheckLevel::All).unwrap();
+        let got = body.volume(1e-9).unwrap();
+        let [_, edges, _] = body.counts().unwrap();
+        if !check.is_valid() || (got - volume).abs() > 1e-8 * volume || edges != skin + 36 {
+            wrong.push(format!(
+                "ball {radius}, wall {wall}: {edges} edges, {got} for {volume}, {check}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// SolidCraft #32442: shelling a plate with a chamfered hemispherical ball pocket when the
+/// wall consumes the chamfer must build consistently across pocket positions, wall
+/// thicknesses, and both open-bottom and closed shells, with exact cavity volume.
+#[test]
+fn issue_32442_shell_chamfered_ball_pocket_across_positions() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::offset::shell_with;
+    use solidcore_ops::{
+        chamfer_sides_facing, pick, shell, BooleanOp, ChamferSecond, CheckLevel, Contract,
+    };
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    let build_pocket = |cx: f64, cy: f64, radius: f64, d: f64| -> (Body, f64) {
+        let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+        let ball = make_sphere([cx, cy, 20.0], radius).unwrap();
+        let body = boolean(plate, ball, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let rim = pick::edges(&body, &[[cx, cy + radius, 20.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        chamfer_sides_facing(&body, &rim, d, ChamferSecond::Distance(d), [0.0, 0.0, 1.0])
+            .unwrap_or_else(|e| panic!("chamfer at ({cx},{cy}): {e:?}"));
+        let body = rt(&body);
+        let v_outer = body.volume(1e-7).unwrap();
+        (body, v_outer)
+    };
+
+    let cavity_vol = |r: f64, t: f64, closed: bool| -> f64 {
+        let h_in = if closed { 20.0 - 2.0 * t } else { 20.0 - t };
+        let v_box = (40.0 - 2.0 * t).powi(2) * h_in;
+        // Expanded ball of radius `r + t` centred at `z = 20` extends below the ceiling
+        // `z = 20 - t` as a spherical cap of height `r`.
+        let v_cap = (PI / 3.0) * r * r * (2.0 * r + 3.0 * t);
+        v_box - v_cap
+    };
+
+    let r = 6.0;
+    let d = 0.5;
+    let mut failures = Vec::new();
+
+    // Grid of positions at t = 1.0 (bottom open): reproduces position-dependent
+    // `topology::brep::p6: no radial sector of the edge takes the new edge use`.
+    let open_cases: &[(&str, f64, f64, f64)] = &[
+        ("pos (0,0) t=1", 0.0, 0.0, 1.0),
+        ("pos (-6,0) t=1", -6.0, 0.0, 1.0),
+        ("pos (-6,3) t=1", -6.0, 3.0, 1.0),
+        ("pos (-3,6) t=1", -3.0, 6.0, 1.0),
+        ("pos (-3,3) t=1", -3.0, 3.0, 1.0),
+        ("pos (0,6) t=1", 0.0, 6.0, 1.0),
+        ("pos (3,3) t=1", 3.0, 3.0, 1.0),
+        ("pos (6,3) t=1", 6.0, 3.0, 1.0),
+        ("pos (-3,-3) t=1", -3.0, -3.0, 1.0),
+        ("pos (3,-3) t=1", 3.0, -3.0, 1.0),
+        ("pos (-3,-6) t=1", -3.0, -6.0, 1.0),
+        ("pos (0,-6) t=1", 0.0, -6.0, 1.0),
+        ("pos (6,-6) t=1", 6.0, -6.0, 1.0),
+        ("pos (5,0) t=1", 5.0, 0.0, 1.0),
+        ("pos (0,0) t=1.2", 0.0, 0.0, 1.2),
+        ("pos (5,0) t=1.2", 5.0, 0.0, 1.2),
+        ("pos (0,0) t=1.5", 0.0, 0.0, 1.5),
+        ("pos (5,0) t=1.5", 5.0, 0.0, 1.5),
+        ("pos (0,0) t=2.0", 0.0, 0.0, 2.0),
+        ("pos (5,0) t=2.0", 5.0, 0.0, 2.0),
+        ("pos (0,0) t=3.0", 0.0, 0.0, 3.0),
+        ("pos (5,0) t=3.0", 5.0, 0.0, 3.0),
+    ];
+
+    for &(label, cx, cy, t) in open_cases {
+        let (body, v_outer) = build_pocket(cx, cy, r, d);
+        let want = v_outer - cavity_vol(r, t, false);
+        let bottom = pick::faces(&body, &[[-19.0, -19.0, 0.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match shell(&body, &order, &bottom, -t) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let [faces, _, _] = body.counts().unwrap();
+                    if faces != 14 {
+                        failures.push(format!("{label}: faces={faces} vs want=14"));
+                    }
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: shell failed: {e:?}")),
+        }
+    }
+
+    // Control: at t = 0.9 the chamfer still survives (15 faces, strictly smaller cavity than
+    // the collapsed-chamfer formula).
+    {
+        let (body, _) = build_pocket(0.0, 0.0, r, d);
+        let bottom = pick::faces(&body, &[[-19.0, -19.0, 0.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        shell(&body, &order, &bottom, -0.9).expect("control t=0.9 should build");
+        let body = rt(&body);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        let [faces, _, _] = body.counts().unwrap();
+        assert_eq!(
+            faces, 15,
+            "control t=0.9 must retain the inner chamfer face"
+        );
+    }
+
+    // Other pocket radii and chamfer sizes reported in #32442.
+    for &(label, rad, ch, t) in &[
+        ("r=4 d=0.5 t=1", 4.0, 0.5, 1.0),
+        ("r=5 d=1.0 t=2.5", 5.0, 1.0, 2.5),
+        ("r=8 d=1.0 t=2", 8.0, 1.0, 2.0),
+    ] {
+        let (body, v_outer) = build_pocket(0.0, 0.0, rad, ch);
+        let want = v_outer - cavity_vol(rad, t, false);
+        let bottom = pick::faces(&body, &[[-19.0, -19.0, 0.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match shell(&body, &order, &bottom, -t) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let [faces, _, _] = body.counts().unwrap();
+                    if faces != 14 {
+                        failures.push(format!("{label}: faces={faces} vs want=14"));
+                    }
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: shell failed: {e:?}")),
+        }
+    }
+
+    // Closed shells (no open face) at t = 1.0 across positions.
+    for &(label, cx, cy, t) in &[
+        ("closed (0,0) t=1", 0.0, 0.0, 1.0),
+        ("closed (5,0) t=1", 5.0, 0.0, 1.0),
+    ] {
+        let (body, v_outer) = build_pocket(cx, cy, r, d);
+        let want = v_outer - cavity_vol(r, t, true);
+        let order = body.own_order();
+        match shell_with(&body, &order, &[], -t, Contract::Closed) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let [faces, _, _] = body.counts().unwrap();
+                    if faces != 15 {
+                        failures.push(format!("{label}: faces={faces} vs want=15"));
+                    }
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-5 * want {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: shell failed: {e:?}")),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32442 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

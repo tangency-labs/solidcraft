@@ -36,7 +36,7 @@ use winit::window::{Window, WindowId};
 
 use crate::painter::Painter;
 use crate::recovery::{DeviceReset, Request};
-use egui_wgpu::{RenderState, WgpuConfiguration, WgpuError};
+use egui_wgpu::{RenderState, WgpuConfiguration};
 
 /// How soon the loop paints a window that the window system will not ask to repaint. eframe uses
 /// the same interval for invisible windows: long enough not to busy-loop, short enough that a
@@ -154,7 +154,7 @@ pub enum RunError {
     #[error(transparent)]
     Os(#[from] winit::error::OsError),
     #[error(transparent)]
-    Gpu(#[from] WgpuError),
+    Gpu(#[from] crate::painter::OpenError),
 }
 
 /// What the loop is woken with from other threads.
@@ -1235,7 +1235,8 @@ mod tests {
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), events, ..Default::default() };
         let mut text = String::new();
         let mut rect = egui::Rect::NOTHING;
-        let output = ctx.run_ui(raw, |ui| rect = ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("text box"))).rect);
+        let mut output = ctx.run_ui(raw, |ui| rect = ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("text box"))).rect);
+        output.textures_delta.clear();
         (output, rect)
     }
 

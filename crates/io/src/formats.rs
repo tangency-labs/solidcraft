@@ -138,12 +138,19 @@ const UP_Y: OptionSpec = OptionSpec {
     kind: OptionKind::Choice { choices: &[("y", "The file has Y up"), ("z", "Keep the file's axes (Z up)")], default: 0 },
 };
 
-/// What imported bodies are named after (see [`crate::StepNames`]).
+/// What imported bodies are named after (see [`crate::StepNames`]). The first choice is the
+/// command's own default (`auto`), which the dialog shows and, untouched, leaves the command to
+/// use; each other choice is then sent when picked.
 const STEP_NAMES: OptionSpec = OptionSpec {
     param: "names",
     label: "Body names",
     kind: OptionKind::Choice {
-        choices: &[("solid", "The solid's own name"), ("product", "The part that holds it"), ("instance", "The assembly occurrence")],
+        choices: &[
+            ("auto", "Automatic"),
+            ("solid", "The solid's own name"),
+            ("product", "The part that holds it"),
+            ("instance", "The assembly occurrence"),
+        ],
         default: 0,
     },
 };
@@ -158,10 +165,13 @@ const SPLIT_FOLDER: OptionSpec = OptionSpec {
     kind: OptionKind::Text { default: "", hint: "Same folder as the STEP file" },
 };
 
+/// With [`SPLIT_TO_FILES`]: keep each linked assembly's components (Insert Design's Keep its components).
+const SPLIT_STRUCTURE: OptionSpec = OptionSpec { param: "structure", label: "Keep its components", kind: OptionKind::Bool { default: true } };
+
 const BREP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES];
 
 /// STEP Open / Insert options, including split-to-files (IGES, FreeCAD and Rhino stay on [`BREP_IMPORT`]).
-const STEP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES, SPLIT_TO_FILES, SPLIT_FOLDER];
+const STEP_IMPORT: &[OptionSpec] = &[UP_Z, STEP_NAMES, SPLIT_TO_FILES, SPLIT_FOLDER, SPLIT_STRUCTURE];
 
 /// What a FreeCAD file brings: its feature history rebuilt as features (sketches, Pad, Pocket,
 /// Revolution, Groove, Fillet, Chamfer, primitives), or only its solids (see `doc.open`).
