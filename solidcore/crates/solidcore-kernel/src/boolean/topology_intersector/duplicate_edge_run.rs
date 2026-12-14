@@ -437,9 +437,19 @@ pub(super) fn drop_duplicate_edge_runs<O: ClassObject>(
 /// is tested (module docs).
 const RUN_PIECES: u32 = 16;
 
+/// Propagates cancellation and maps any other check failure to `None`, so a failed
+/// optional merge-rule check stays on the unmerged path rather than failing the boolean.
+fn optional_check<T>(res: Result<T>) -> Result<Option<T>> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Whether `p` lies within `tol` of `edge_curve` over `range`: `p`'s distance to the
 /// curve's point at the closest parameter, clamped to `range`, is at most `tol`.
-/// A closest-point solve failure or non-finite value gives `false`.
+/// A non-cancellation check failure or non-finite value gives `false`; cancellation propagates.
 fn point_within_edge_curve(
     k: &Kernel,
     edge_curve: &Curve,
@@ -447,22 +457,28 @@ fn point_within_edge_curve(
     p: Point3,
     tol: f64,
 ) -> Result<bool> {
-    let Ok(near) = curve_closest_point(k, edge_curve, p) else {
+    let Some(near) = optional_check(curve_closest_point(k, edge_curve, p))? else {
         return Ok(false);
     };
-    let q = edge_curve.evaluate_point(k, range.clamp_value(near.parameter))?;
+    let Some(q) = optional_check(edge_curve.evaluate_point(k, range.clamp_value(near.parameter)))?
+    else {
+        return Ok(false);
+    };
     // A non-finite distance or tolerance refuses the merge rather than passing it.
     let d = (p - q).length();
     Ok(d.is_finite() && tol.is_finite() && d <= tol)
 }
 
 /// Whether `p` lies within `tol` of the edge `e` of `b` over the edge's own interval.
-/// A missing curve, closest-point solve failure, or non-finite value gives `false`.
+/// A missing curve, non-cancellation check failure, or non-finite value gives `false`;
+/// cancellation propagates.
 fn point_within_edge(k: &Kernel, (b, e): (&Brep, EdgeId), p: Point3, tol: f64) -> Result<bool> {
-    let Some(edge_curve) = edge::evaluation_curve(b, e)? else {
+    let Some(Some(edge_curve)) = optional_check(edge::evaluation_curve(b, e))? else {
         return Ok(false);
     };
-    let range = edge::interval(b, e)?;
+    let Some(range) = optional_check(edge::interval(b, e))? else {
+        return Ok(false);
+    };
     point_within_edge_curve(k, &edge_curve, range, p, tol)
 }
 
@@ -583,8 +599,9 @@ fn run_read_on_neighbour<O: ClassObject>(
 
 /// Whether any single-point intersection or other curve interval's imprinting end in
 /// `intersections` (excluding intervals `ll` and `ll + 1` of curve `(pi, ci)` named by
-/// `at = (pi, ci, ll)`) lies within tolerance of `p` (missing curve evaluations or
-/// non-finite tolerances or distances conservatively return `true`).
+/// `at = (pi, ci, ll)`) lies within tolerance of `p`. Missing curve evaluations,
+/// non-cancellation check errors, or non-finite tolerances or distances conservatively
+/// return `true`; cancellation propagates.
 fn other_event_at_point<O: ClassObject>(
     k: &Kernel,
     g: &impl ClassGeometry<O>,
@@ -613,7 +630,11 @@ fn other_event_at_point<O: ClassObject>(
                     continue;
                 }
                 k.check_cancelled(OP_MERGE)?;
-                let (oi1, oi2) = (oc1.at(oll)?, oc2.at(oll)?);
+                let (Some(oi1), Some(oi2)) =
+                    (optional_check(oc1.at(oll))?, optional_check(oc2.at(oll))?)
+                else {
+                    return Ok(true);
+                };
                 if !can_imprint(oi1.mid.point_class()) || !can_imprint(oi2.mid.point_class()) {
                     continue;
                 }
@@ -624,11 +645,15 @@ fn other_event_at_point<O: ClassObject>(
                     if !can_imprint(pc1.point_class()) || !can_imprint(pc2.point_class()) {
                         continue;
                     }
-                    let Some(q) = point_of(k, g, oc1, t_end)? else {
+                    let Some(Some(q)) = optional_check(point_of(k, g, oc1, t_end))? else {
                         return Ok(true);
                     };
-                    let t1 = pc1.obj_zone_tol_3d(k, g)?;
-                    let t2 = pc2.obj_zone_tol_3d(k, g)?;
+                    let (Some(t1), Some(t2)) = (
+                        optional_check(pc1.obj_zone_tol_3d(k, g))?,
+                        optional_check(pc2.obj_zone_tol_3d(k, g))?,
+                    ) else {
+                        return Ok(true);
+                    };
                     if !t1.is_finite() || !t2.is_finite() {
                         return Ok(true);
                     }
@@ -648,7 +673,8 @@ fn other_event_at_point<O: ClassObject>(
 /// middles on the same edge `E` of face `B`, a common split point `P` classified on a
 /// different edge `G != E` of the same B-rep within `E`'s zone tolerance, one imprintable
 /// class and object on face `A`, and no other event meeting `P` across `intersections`
-/// (module docs, variant 2).
+/// (module docs, variant 2). Non-cancellation check errors return `false`; cancellation
+/// propagates.
 fn same_edge_split_on_neighbour<O: ClassObject>(
     k: &Kernel,
     g: &impl ClassGeometry<O>,
@@ -658,8 +684,14 @@ fn same_edge_split_on_neighbour<O: ClassObject>(
     on_a: &CurveClassification<O>,
 ) -> Result<bool> {
     let (_, _, ll) = at;
-    let (b0, b1) = (on_b.at(ll)?, on_b.at(ll + 1)?);
-    let (a0, a1) = (on_a.at(ll)?, on_a.at(ll + 1)?);
+    let (Some(b0), Some(b1), Some(a0), Some(a1)) = (
+        optional_check(on_b.at(ll))?,
+        optional_check(on_b.at(ll + 1))?,
+        optional_check(on_a.at(ll))?,
+        optional_check(on_a.at(ll + 1))?,
+    ) else {
+        return Ok(false);
+    };
     if !(can_imprint(a0.mid.point_class())
         && same_class(&a0.mid, &a1.mid)
         && same_class(&a0.end, &a0.mid)
@@ -680,12 +712,16 @@ fn same_edge_split_on_neighbour<O: ClassObject>(
     if !core::ptr::eq(gb, eb) || g_id == e_id {
         return Ok(false);
     }
-    let e_tol = b0.mid.obj_zone_tol_3d(k, g)?;
-    let split_tol = b0.end.obj_zone_tol_3d(k, g)?;
+    let (Some(e_tol), Some(split_tol)) = (
+        optional_check(b0.mid.obj_zone_tol_3d(k, g))?,
+        optional_check(b0.end.obj_zone_tol_3d(k, g))?,
+    ) else {
+        return Ok(false);
+    };
     if !e_tol.is_finite() || !split_tol.is_finite() {
         return Ok(false);
     }
-    let Some(p) = point_of(k, g, on_b, b0.interval.max())? else {
+    let Some(Some(p)) = optional_check(point_of(k, g, on_b, b0.interval.max()))? else {
         return Ok(false);
     };
     if !point_within_edge(k, (eb, e_id), p, e_tol)? {
@@ -696,7 +732,7 @@ fn same_edge_split_on_neighbour<O: ClassObject>(
         return Ok(false);
     }
     if b1.interval.min() != b0.interval.max() {
-        let Some(p2) = point_of(k, g, on_b, b1.interval.min())? else {
+        let Some(Some(p2)) = optional_check(point_of(k, g, on_b, b1.interval.min()))? else {
             return Ok(false);
         };
         let gap = p.distance(p2);
@@ -1454,4 +1490,31 @@ pub(super) fn drop_grazing_edge_spurs<O: ClassObject>(
         dropped += 1;
     }
     Ok(dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::optional_check;
+    use crate::error::SolidError;
+
+    #[test]
+    fn optional_check_maps_non_cancel_errors_and_propagates_cancellation() {
+        assert_eq!(optional_check(Ok(42)).unwrap(), Some(42));
+        let non_cancel = SolidError::invalid_input("test", "failed check");
+        assert_eq!(optional_check::<i32>(Err(non_cancel)).unwrap(), None);
+
+        let cancelled = SolidError::cancelled("test");
+        assert!(optional_check::<i32>(Err(cancelled))
+            .unwrap_err()
+            .is_cancelled());
+
+        let out_of_fuel = SolidError::OutOfFuel {
+            operation: "test",
+            spent: 1,
+            limit: 1,
+        };
+        assert!(optional_check::<i32>(Err(out_of_fuel))
+            .unwrap_err()
+            .is_cancelled());
+    }
 }
