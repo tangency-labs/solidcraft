@@ -22916,6 +22916,17 @@ const MAX_INSTANCES: usize = MAX_PATTERN_INSTANCES;
 const PATTERN_SPACING_COORDINATE_RANGE: &str = "A pattern copy would lie beyond the supported coordinate range. Reduce the spacing or count.";
 const PATTERN_CIRCULAR_COORDINATE_RANGE: &str = "A pattern copy would lie beyond the supported coordinate range. Adjust the axis, angle, or count.";
 
+/// The new bodies a pattern or mirror just made from `src`'s copies (those from `before` on) kept
+/// surface bodies where their shells close, as `src`'s own is: a Surface Loft whose result stays
+/// a surface (`stays_surface`, #21969) is built again at each copy, and its copies are its sheet.
+fn stay_surfaces(st: &mut ModelState, src: &Feature, op: Operation, before: usize) {
+    if op == Operation::NewBody && matches!(src.kind, FeatureKind::SurfaceLoft { stays_surface: true, .. }) {
+        for b in st.bodies.iter_mut().skip(before) {
+            b.sheet = true;
+        }
+    }
+}
+
 /// Move a copy using the same record checks as any other transform, with advice for the pattern
 /// whose copy fails the coordinate ceiling.
 fn transform_pattern_copy(kind: &FeatureKind, body: &Body, matrix: Mat) -> Result<Body> {
@@ -28562,6 +28573,7 @@ fn replay_planned(
                 let _frames = ToolFrames::install(doc, src, st);
                 apply_traced_with(doc, st, &scoped, built.copies, op, &targets, &[], &slots, &built.output_seeds, 1)?;
             }
+            stay_surfaces(st, src, op, before);
             let per_copy = placements_per_copy * built.tools_per_placement;
             if let Some((named, _)) = &mut produced {
                 for (body, slot) in st.bodies.iter().skip(before).zip(built.output_slots) {
@@ -28574,6 +28586,7 @@ fn replay_planned(
         if built.copies.is_empty() {
             continue;
         }
+        let before = st.bodies.len();
         apply_single_entry(
             doc,
             vals,
@@ -28589,6 +28602,7 @@ fn replay_planned(
             warning,
             sources,
         )?;
+        stay_surfaces(st, src, op, before);
     }
     if let Some(batch) = pending.take() {
         flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;

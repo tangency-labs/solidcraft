@@ -10853,3 +10853,115 @@ fn sixteen_external_grip_flutes_complete_with_the_expected_volume() {
     assert_eq!(state.bodies.len(), 1);
     assert_eq!(state.bodies[0].name, "LID");
 }
+
+/// #31010: the copies of a Surface Loft or a Boundary Surface in a moved component are made
+/// where the copy puts the sheet as it is shown. The strip of [`block_and_a_sheet`], 15 nearer
+/// the origin (x = 10 to 15), is built in a component `Part` moved 100 along X: mirrored across
+/// the design's YZ plane it lands at x = -115 to -110, a circular pattern of 4 about the
+/// design's Z turns it about that axis, a rectangular one moves it 20 along Y, and a mirror made
+/// in `Part` across `Part`'s own YZ plane (x = 100 in the design) lands at x = 85 to 90. The
+/// copies stay in `Part`. Reopened, the mirror is where it was.
+#[test]
+fn copies_of_a_sheet_in_a_moved_component_land_where_it_is_shown() {
+    let strip = |x0: f64, y0: f64| [[x0, y0, 2.0], [x0 + 5.0, y0 + 10.0, 8.0]];
+    let turned = |x0: f64, y0: f64| [[x0, y0, 2.0], [x0 + 10.0, y0 + 5.0, 8.0]];
+    for boundary in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "sketch.create3d", json!({"name": "L3"}));
+        run(&mut s, "sketch.line3d", json!({"points": [[10, -5, 2], [10, 5, 2]]}));
+        run(&mut s, "sketch.line3d", json!({"points": [[15, -5, 8], [15, 5, 8]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        if boundary {
+            run(&mut s, "surface.boundary", json!({"sketch": "L3", "u": ["w1", "w2"], "name": "F", "body_name": "Sheet"}));
+        } else {
+            let sections = json!([{"sketch": "L3", "curves": ["w1"]}, {"sketch": "L3", "curves": ["w2"]}]);
+            run(&mut s, "surface.loft", json!({"sections": sections, "name": "F", "body_name": "Sheet"}));
+        }
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+        let _ = s.execute("component.activate", &json!({"component": "Root"}));
+        let source = strip(110.0, -5.0);
+        let boxes = |s: &mut Session, want: &[[[f64; 3]; 2]], what: &str| {
+            let got = body_boxes(s);
+            assert_eq!(got.len(), want.len(), "{what} (boundary: {boundary}): {got:?}");
+            for (g, w) in got.iter().zip(want) {
+                assert_box(g, *w);
+            }
+        };
+        let mirror = run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": "YZ"}));
+        assert!(mirror["error"].is_null() && mirror["warning"].is_null(), "{mirror}");
+        boxes(&mut s, &[strip(-115.0, -5.0), source], "mirror");
+        let part = s.doc.components.iter().find(|c| c.name == "Part").map(|c| c.id).unwrap();
+        assert!(s.model.state().bodies.iter().all(|b| b.component == part), "the copies stay in Part");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        boxes(&mut reopened, &[strip(-115.0, -5.0), source], "mirror reopened");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "solid.pattern.circular", json!({"features": ["F"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 4}));
+        boxes(&mut s, &[strip(-115.0, -5.0), turned(-5.0, -115.0), turned(-5.0, 110.0), source], "circular");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["F"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20}));
+        boxes(&mut s, &[source, strip(110.0, 15.0)], "rectangular");
+        run(&mut s, "edit.undo", json!({}));
+        let _ = s.execute("component.activate", &json!({"component": "Part"}));
+        run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": "YZ"}));
+        boxes(&mut s, &[strip(85.0, -5.0), source], "mirror in Part");
+    }
+}
+
+/// A ring of four circles of radius 3, 20 from the Z axis in the planes x = 20, y = 20, x = -20
+/// and y = -20, lofted round and back to the first (`F`, body `Ring`): a closed shell that stays
+/// a surface body (#21969).
+fn a_closed_surface_loft() -> Session {
+    let mut s = Session::default();
+    let planes = [
+        ("A", json!({"origin": [20, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]})),
+        ("B", json!({"origin": [0, 20, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]})),
+        ("C", json!({"origin": [-20, 0, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]})),
+        ("D", json!({"origin": [0, -20, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]})),
+    ];
+    for (name, plane) in planes {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": plane}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections: Vec<Value> = ["A", "B", "C", "D", "A"].iter().map(|k| json!({"sketch": k, "profiles": [0]})).collect();
+    run(&mut s, "surface.loft", json!({"sections": sections, "name": "F", "body_name": "Ring"}));
+    s
+}
+
+/// #31010: the copies of a Surface Loft whose closed result stays a surface body stay surface
+/// bodies, as its own: a rectangular pattern 20 up Z and a mirror across the plane z = 10 of
+/// [`a_closed_surface_loft`] each make one more closed surface body 20 up Z, with no open edge
+/// and no volume, not a solid. Undo and redo, and a reopened design, give the same.
+#[test]
+fn copies_of_a_closed_surface_loft_stay_surface_bodies() {
+    for (copy, params) in [
+        ("solid.pattern.rectangular", json!({"features": ["F"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 20})),
+        ("solid.mirror", json!({"features": ["F"], "plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}})),
+    ] {
+        let mut s = a_closed_surface_loft();
+        let kinds = |s: &Session| {
+            let st = s.world_state().unwrap();
+            st.bodies.iter().map(|b| (b.is_surface(), b.is_closed(), b.body.open_edge_count().unwrap())).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&s), [(true, false, 0)], "the source");
+        let r = run(&mut s, copy, params.clone());
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{copy}: {r}");
+        let check = |s: &mut Session, when: &str| {
+            assert_eq!(kinds(s), [(true, false, 0); 2], "{copy} {when}");
+            let m = run(s, "inspect.measure", json!({}));
+            assert!(m["bodies"].as_array().unwrap().iter().all(|b| b["volume_mm3"].is_null()), "{copy} {when}: {m}");
+            let mut b = body_boxes(s);
+            b.sort_by(|p, q| p[0][2].total_cmp(&q[0][2]));
+            let [low, high] = [b[0], b[1]];
+            assert_box(&high, low.map(|c| [c[0], c[1], c[2] + 20.0]));
+        };
+        check(&mut s, "made");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(kinds(&s), [(true, false, 0)], "{copy} undone");
+        run(&mut s, "edit.redo", json!({}));
+        check(&mut s, "redone");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&mut reopened, "reopened");
+    }
+}
