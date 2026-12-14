@@ -890,6 +890,9 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
         return Err(fail("that would delete every face"));
     }
     let size = body.size().max(1e-9);
+    if let Some(joined) = guard("delete face", || rejoin_split_pieces(body, &rec, &del, size))? {
+        return Ok(joined);
+    }
     // Classified before any healing: a curved neighbour the healer cannot take goes to fillet
     // removal. A record the healer cannot assemble takes none, so its error stands only when
     // every neighbour is planar.
@@ -926,6 +929,56 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
         Err(e @ KernelError::Invalid(_)) if round_chain(&rec, &del) => delete_fillet_chain(body, &del)?.ok_or(e),
         outcome => outcome?,
     }
+}
+
+/// Deleted faces that are pieces of split planar faces, each joined (through other deleted pieces
+/// on its plane) to a piece that stays: the piece that stays, extended, covers them exactly, so
+/// the heal is the join of the pieces across the edges between them, and nothing else of the
+/// body moves (#32212). The corner solve does not see that: it closes the gap at the corner of
+/// the neighbours' planes, which takes the end of a split line on the next face along with it
+/// (a block's +X and +Y sides split at half height, the upper +X piece deleted: the +Y split
+/// line's end went from mid height to the top corner, its pieces 300 and 100 mm² for 200 and
+/// 200). `None` where some deleted face is not such a piece, or SMLib's join does not take
+/// the edges: the heal goes on as it did. The result's history is over `[body]`: the joined face
+/// comes from the pieces it is made of.
+fn rejoin_split_pieces(body: &Body, rec: &Brep, del: &BTreeSet<usize>, size: f64) -> Result<Option<Body>> {
+    let n = rec.faces.len();
+    let tol = (size * 1e-7).max(1e-9) * 100.0;
+    let plane = |f: usize| surf_of(rec, f).filter(|s| matches!(s, Surf::Plane { .. }));
+    let mut uses: HashMap<u32, Vec<usize>> = HashMap::new();
+    for f in 0..n {
+        for e in crate::offset::face_edges(rec, f) {
+            uses.entry(e).or_default().push(f);
+        }
+    }
+    let mut group: Vec<usize> = (0..n).collect();
+    let mut seams: Vec<usize> = Vec::new();
+    for (e, fs) in &uses {
+        let [a, b] = fs[..] else { continue };
+        if a == b || !(del.contains(&a) || del.contains(&b)) {
+            continue;
+        }
+        let (Some(pa), Some(pb)) = (plane(a), plane(b)) else { continue };
+        if !pa.same(&pb, tol) {
+            continue;
+        }
+        let (ra, rb) = (crate::heal::find(&mut group, a), crate::heal::find(&mut group, b));
+        if let Some(slot) = group.get_mut(ra) {
+            *slot = rb;
+        }
+        seams.push(*e as usize);
+    }
+    let staying: BTreeSet<usize> = (0..n).filter(|f| !del.contains(f)).map(|f| crate::heal::find(&mut group, f)).collect();
+    if seams.is_empty() || !del.iter().all(|f| staying.contains(&crate::heal::find(&mut group, *f))) {
+        return Ok(None);
+    }
+    seams.sort_unstable();
+    let Some((joined, history)) = crate::body::planar_regularize::merge_edges(body, &seams)? else { return Ok(None) };
+    // Every deleted piece is gone: a join that left one standing is not this heal.
+    if joined.face_count() + del.len() != n {
+        return Ok(None);
+    }
+    Ok(Some(joined.with_split_lines(body.split_lines().cloned()).with_checked_history(Some(history), &crate::record::counts(&[body]))))
 }
 
 /// The planar heal moves the neighbours' corners and stretches their edges by the gap alone, not

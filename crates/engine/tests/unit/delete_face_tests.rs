@@ -242,6 +242,43 @@ fn a_refused_pick_names_the_face_it_took_on_the_same_surface() {
     assert_eq!(s.doc.features.len(), n);
 }
 
+/// #32212: a 40 × 40 × 10 block with its +X and +Y sides split at half height; the upper +X
+/// piece deleted with heal on. The +X side is one face of 400 mm² again, and the +Y side is as
+/// it was: two pieces of 200 mm² divided at z = 5 (they were 300 and 100, the split line's end
+/// at the shared corner moved up to z = 10). With all four sides split the other three keep
+/// their pieces too. The body is the block: 16000 mm³, 4800 mm².
+#[test]
+fn deleting_one_piece_of_a_split_face_leaves_the_neighbours_split_lines_where_they_are() {
+    for sides in [vec![[20, 0, 5], [0, 20, 5]], vec![[20, 0, 5], [0, 20, 5], [-20, 0, 5], [0, -20, 5]]] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block"}));
+        run(&mut s, "solid.split_face", json!({"body": "Block", "faces": sides, "plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}}));
+        let split = faces(&s, "Block");
+        run(&mut s, "face.delete", json!({"body": "Block", "faces": [[20, 0, 7.5]], "heal": true}));
+        assert_eq!(faces(&s, "Block"), split - 1, "{sides:?}");
+        assert!((volume(&mut s, "Block") - 16000.0).abs() < 1e-6, "{sides:?}");
+        let listed = run(&mut s, "model.faces", json!({"body": "Block"}));
+        let listed = listed["faces"].as_array().cloned().unwrap_or_default();
+        let num = |f: &Value, key: &str, k: usize| f[key][k].as_f64().unwrap_or(f64::NAN);
+        // The faces whose centroid is at `at`, by their areas.
+        let areas = |at: [f64; 3]| -> Vec<f64> {
+            listed.iter().filter(|f| (0..3).all(|k| (num(f, "centroid", k) - at[k]).abs() < 1e-6)).filter_map(|f| f["area"].as_f64()).collect()
+        };
+        let one = |at: [f64; 3], area: f64| {
+            let found = areas(at);
+            assert!(found.len() == 1 && (found[0] - area).abs() < 1e-6, "{sides:?}: at {at:?} {found:?}, want {area}: {listed:?}");
+        };
+        one([20.0, 0.0, 5.0], 400.0);
+        for side in sides.iter().skip(1) {
+            let (x, y) = (f64::from(side[0]), f64::from(side[1]));
+            one([x, y, 2.5], 200.0);
+            one([x, y, 7.5], 200.0);
+        }
+        let total: f64 = listed.iter().filter_map(|f| f["area"].as_f64()).sum();
+        assert!((total - 4800.0).abs() < 1e-6, "{sides:?}: {total}");
+    }
+}
+
 /// A pick that heals on its own deletes nothing more and says nothing of it.
 #[test]
 fn a_pick_that_heals_alone_adds_no_faces() {
