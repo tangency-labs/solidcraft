@@ -1105,11 +1105,18 @@ mod tests {
         }
     }
 
-    /// The reporter's case of #12128: a chamfer wider than the rounds at the corners of a block's
-    /// top edge is refused, naming the largest distance that fits (the rounds' radius), in a
-    /// chamfer's words: no rolling ball, which a chamfer has not.
+    /// #12128: a chamfer too large for a block's top edge is refused in a chamfer's words, with
+    /// no rolling ball, which a chamfer does not have, and names a distance that builds. The
+    /// reporter's 3 mm on the 2.5 mm rounds was the refused case until #12127 made a chamfer
+    /// past its corner rounds build (a sharp inner corner, with a cone at each round). So 3 mm
+    /// now builds, and the refusal is checked at 12 mm, more than the 10 mm sides of the block.
+    ///
+    /// The 3 mm volume in closed form, as in #12127's tests: the 60 x 30 x 10 block, less
+    /// 10 r^2 (1 - pi/4) at each of the four rounds (r = 2.5), less the chamfer past r:
+    /// L d^2/2 + (2/3) pi r^2 d - (4/3) d (d - r)(d - 2r) with L = 160, the four straight runs.
+    /// At d = 3 that is 18000 - 250 + 62.5 pi - (720 + 12.5 pi + 4) = 17026 + 50 pi.
     #[test]
-    fn a_chamfer_too_wide_for_the_rounded_corners_is_refused_in_its_own_words() {
+    fn a_chamfer_past_the_rounded_corners_builds_and_one_taller_than_the_block_is_refused_in_its_own_words() {
         let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 30.0, 10.0)).unwrap();
         let uprights = [Vec3::new(0.0, 0.0, 5.0), Vec3::new(60.0, 0.0, 5.0), Vec3::new(60.0, 30.0, 5.0), Vec3::new(0.0, 30.0, 5.0)];
         let rounded = crate::fillet(&block, &uprights, 2.5).unwrap();
@@ -1126,17 +1133,33 @@ mod tests {
             Vec3::new(c, 30.0 - c, 10.0),
         ];
         assert!(imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[2.0; 8]).is_ok(), "a 2 mm chamfer fits the 2.5 mm rounds");
-        let e = imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[3.0; 8]).unwrap_err();
+        // #12127: past the rounds' radius the chamfer builds.
+        let past = imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[3.0; 8]).unwrap();
+        let v = crate::validity(&past);
+        assert!(v.record.is_ok(), "{:?}", v.record);
+        assert!(matches!(v.smlib, Some(crate::SmlibCheck::Valid)), "{:?}", v.smlib);
+        assert_eq!(past.face_count(), 18);
+        let expected = 17026.0 + 50.0 * std::f64::consts::PI;
+        let volume = past.volume_at(1e-6).unwrap();
+        assert!((volume - expected).abs() <= 1e-9 * expected, "3 mm: {volume} mm^3, closed form {expected} mm^3");
+        // Wider than the block's 10 mm sides: still too large, in a chamfer's words.
+        let e = imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[12.0; 8]).unwrap_err();
         let KernelError::TooLarge(text) = &e else { panic!("{e:?}") };
-        // 2.5, the rounds' radius, as a distance solidcore built the chamfer at
-        assert!(text.contains("it builds at a distance of 2.5 mm"), "{text}");
+        assert!(text.starts_with("the chamfer is larger than the faces beside its edges allow"), "{text}");
+        assert!(text.contains("the chamfer's offset does not fit a face it runs along; it builds at a distance of "), "{text}");
         assert!(!text.contains("ball") && !text.contains("roll"), "{text}");
+        // The distance it names builds and is below the one asked. Which distance (today 2.5, the
+        // rounds' radius) is #12127's known limit, so it is not pinned here.
+        let Some(crate::BlendFit::Distance(fits)) = crate::named_blend_fit(text) else { panic!("{text}") };
+        assert!(fits < 12.0, "{text}");
+        assert!(imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[fits; 8]).is_ok(), "{text}");
     }
 
     /// #16404: a 35 mm boss on a 50 mm base, 7.5 mm off its centre, so the boss's base circle
     /// touches the base's rim at (0, -25, 15) and the top face between them narrows to a point
-    /// there. A round of the boss's base circle is refused at any radius, naming that point; with
-    /// the boss 1 mm clear of the rim it is too large, with the largest radius that fits.
+    /// there. A round of the boss's base circle is refused at any radius, naming that point. With
+    /// the boss 1 mm clear of the rim (#31695), r = 2 mm overflows cleanly onto the continued
+    /// cylindrical disc wall instead of being refused.
     #[test]
     fn a_round_beside_a_face_that_narrows_to_a_point_is_refused_naming_it() {
         let on_base = |offset: f64| {
@@ -1153,12 +1176,46 @@ mod tests {
             assert!(text.contains("-25.000, 15.000), where the edge touches another edge of that face tangentially"), "r{radius}: {text}");
         }
         let clear = on_base(6.5);
-        let e = imp::blend(&clear, "fillet", Kind::Round(FilletTurn::Mitre), &[Vec3::new(17.5, -6.5, 15.0)], &[2.0]).unwrap_err();
-        let KernelError::TooLarge(text) = &e else { panic!("{e:?}") };
-        // 0.999, a radius solidcore built the round at: the one next under the 1 mm the rim
-        // leaves that "reduce to fit" takes (it steps by 0.001 for a 2 mm round), not
-        // solidcore's estimate, 0.99 (1 less its margin), which reduce then passed (#27832)
-        assert!(text.contains("it builds at a radius of 0.999 mm"), "{text}");
+        let clear_vol = volume(&clear);
+        let built = imp::blend(&clear, "fillet", Kind::Round(FilletTurn::Mitre), &[Vec3::new(17.5, -6.5, 15.0)], &[2.0]).unwrap();
+        assert!(built.validity().is_empty(), "{:?}", built.validity());
+        // Exact slice-integrated volume added by the R = 2 concave round clipped to the R = 25 disc:
+        // substitute h = r (1 - sin(theta)) to eliminate the endpoint derivative singularity.
+        let circle_inter_area = |r1: f64, r2: f64, d: f64| -> f64 {
+            if d >= r1 + r2 {
+                return 0.0;
+            }
+            if d <= (r1 - r2).abs() {
+                let small = r1.min(r2);
+                return std::f64::consts::PI * small * small;
+            }
+            let a1 = cad_geom::det::acos(((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).clamp(-1.0, 1.0));
+            let a2 = cad_geom::det::acos(((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).clamp(-1.0, 1.0));
+            let t = ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)).max(0.0).sqrt();
+            r1 * r1 * a1 + r2 * r2 * a2 - 0.5 * t
+        };
+        let (r_disc, r_boss, offset, r) = (25.0, 17.5, 6.5, 2.0);
+        let boss_area = std::f64::consts::PI * r_boss * r_boss;
+        let n = 128_u32;
+        let dth = std::f64::consts::FRAC_PI_2 / f64::from(n);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let th = f64::from(i) * dth;
+            let w = r * (1.0 - cad_geom::det::cos(th));
+            let extra = circle_inter_area(r_disc, r_boss + w, offset) - boss_area;
+            let wt = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            sum += wt * extra * r * cad_geom::det::cos(th);
+        }
+        let expected_added = sum * dth / 3.0;
+        let added = volume(&built) - clear_vol;
+        assert!((added - expected_added).abs() < 1e-3, "added={added:.6} vs expected={expected_added:.6}");
+        assert_eq!(built.classify_point(Vec3::new(0.0, -25.05, 16.0)).unwrap(), crate::PointClass::Outside);
     }
 
     /// A fixed-angle chamfer's refusal identifies the edge, limiting top face and first

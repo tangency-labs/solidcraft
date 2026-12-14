@@ -5550,3 +5550,41 @@ fn inspecting_a_linked_designs_feature_leaves_out_its_records() {
     assert!(matches!(&s.doc.find_feature("Bracket").unwrap().kind, FeatureKind::Import { records: Some(_), .. }));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A body named while the history is rolled back skips the names the features after the marker give
+/// their bodies: it is numbered as a second body of that name is. Rolled forward, the later body
+/// keeps its name and the later features that name it, the Fillet and the Join, still act on it.
+#[test]
+fn a_body_named_with_the_history_rolled_back_skips_the_names_of_later_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "A", "name": "BoxA"}));
+    let corner = [30, 0, 0];
+    let later = run(
+        &mut s,
+        "solid.box",
+        json!({"length": 20, "width": 20, "height": 10, "corner": corner, "operation": "new_body", "body_name": "B", "name": "BoxB"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "solid.fillet", json!({"body": "B", "edges": [[50, 10, 10]], "radius": 2, "name": "RoundB"}));
+    let volume = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+    let before = volume(&s, "B");
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    let added = run(
+        &mut s,
+        "solid.box",
+        json!({"length": 7, "width": 7, "height": 7, "corner": [0, 60, 0], "operation": "new_body", "body_name": "B", "name": "BoxX"}),
+    );
+    assert_eq!(added["created_bodies"], json!(["B (2)"]), "{added}");
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    let state = s.model.state();
+    assert_eq!(state.body("B").map(|b| b.feature), Some(later), "the body BoxB makes keeps its name");
+    assert!(state.body("B (2)").is_some_and(|b| b.feature != later));
+    drop(state);
+    assert!((volume(&s, "B") - before).abs() < 1e-6, "RoundB still rounds it");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    reopened.refresh();
+    assert!((volume(&reopened, "B") - before).abs() < 1e-6);
+}

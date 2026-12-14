@@ -36,6 +36,51 @@ pub(crate) fn render<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Fie
     render_fields(ui, fields, None)
 }
 
+/// Only offer to define the name the feature actually refused. The editor also checks
+/// its current text, since a preview can finish after the user has edited the field.
+pub(crate) fn unknown_variable(doc: &solidcraft_engine::doc::Document, error: Option<&str>) -> Option<String> {
+    let (_, rest) = error?.split_once("unknown parameter `")?;
+    let (name, _) = rest.split_once('`')?;
+    if solidcraft_engine::doc::Document::param_name_problem(name).is_some() || doc.free_param_name(name) != name {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// Share the refusal only with expression rows drawn by this feature panel, including
+/// rows inside sections. Other editors (such as Change Parameters) keep their own rules.
+pub(crate) fn value_fields(ctx: &egui::Context, unknown: Option<String>, draw: impl FnOnce() -> bool) -> (bool, Vec<(egui::Id, usize)>) {
+    let Some(name) = unknown else { return kit::value_fields(ctx, draw) };
+    let key = egui::Id::unique("feature_unknown_variable");
+    ctx.data_mut(|data| data.insert_temp(key, name));
+    let result = kit::value_fields(ctx, draw);
+    ctx.data_mut(|data| data.remove::<String>(key));
+    result
+}
+
+fn offer_variable(ui: &mut egui::Ui, value: &mut String) {
+    use egui::text::{CCursor, CCursorRange};
+    let name = value.trim();
+    if !ui.is_enabled() || ui.data(|data| data.get_temp::<String>(egui::Id::unique("feature_unknown_variable"))).as_deref() != Some(name) {
+        return;
+    }
+    let label = tr!("dialog.dimension_create_variable", name = name);
+    let response = kit::button(ui, label, kit::Button::Normal);
+    visible_target(ui, "dialog:create_variable", response.rect);
+    if response.clicked() {
+        // The feature command interprets a bare number in the field's own units and
+        // commits the definition with the feature. Select just the seed for replacement.
+        *value = format!("{name} = 1");
+        if let Some(id) = kit::last_value_field(ui.ctx()) {
+            let end = value.chars().count();
+            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(end - 1), CCursor::new(end))));
+            state.store(ui.ctx(), id);
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+    }
+}
+
 /// Keep the native keyboard and commit event at the presentation boundary.
 pub(crate) fn editing_value(ctx: &egui::Context, id: &str) -> bool {
     if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Tab)) {
@@ -91,7 +136,9 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
             if let (Element::Expression { label, value, hint: "", positive: false, .. }, Some(handle)) =
                 (&mut element, target.and_then(|key| key.strip_prefix("dialog:")))
             {
-                kit::expr_row_as(ui, label, handle, value)
+                let enter = kit::expr_row_as(ui, label, handle, value);
+                offer_variable(ui, value);
+                enter
             } else {
                 let draw = |ui: &mut egui::Ui| show(ui, id, host_id, element, help, &mut control_rect, scoped.as_deref());
                 if let Some(help) = help { kit::with_row_label_tooltip(ui, help, draw) } else { draw(ui) }
@@ -156,14 +203,22 @@ fn show(
     scoped: Option<&str>,
 ) -> bool {
     match element {
-        Element::Expression { label, value, hint, positive, .. } => match (positive, hint.is_empty()) {
-            (false, true) => kit::expr_row(ui, label, value),
-            (true, true) => kit::expr_row_positive(ui, label, value),
-            (false, false) => kit::hint_row(ui, label, value, hint),
-            (true, false) => kit::hint_row_positive(ui, label, value, hint),
-        },
+        Element::Expression { label, value, hint, positive, .. } => {
+            let enter = match (positive, hint.is_empty()) {
+                (false, true) => kit::expr_row(ui, label, value),
+                (true, true) => kit::expr_row_positive(ui, label, value),
+                (false, false) => kit::hint_row(ui, label, value, hint),
+                (true, false) => kit::hint_row_positive(ui, label, value, hint),
+            };
+            offer_variable(ui, value);
+            enter
+        }
 
-        Element::Step { label, value, hint, step, advance } => kit::step_row(ui, label, value, hint, step, advance),
+        Element::Step { label, value, hint, step, advance } => {
+            let enter = kit::step_row(ui, label, value, hint, step, advance);
+            offer_variable(ui, value);
+            enter
+        }
         Element::Text { label, value, placeholder, changed } => {
             let (entered, edited) = kit::text_row(ui, label, value, placeholder);
             if let Some(changed) = changed {

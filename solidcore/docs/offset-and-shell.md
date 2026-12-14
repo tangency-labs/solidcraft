@@ -441,6 +441,14 @@ the band. A band whose sides do not come out in matching arcs, or beside another
 closes at the same wall, is offset as any other face, and refused as before where its inset
 turns inside out.
 
+A chamfer that runs round a rounded corner has a sector of such a band there: one loop of four
+edges, two opposite arcs on the corner's cylinder and on the bottom, two ends on the strips
+beside it. Its section is the band's, so it closes at the strips' distance; `rails` decides it on
+the meridian lines (`closed_section`) and it is mated and its ends squeezed out as a strip's are
+(`a_shell_thicker_than_a_chamfer_round_rounded_corners_drops_it_from_its_cavity`). From a wall of
+the corner's radius on the cylinder has no inset either: the sector is left out with it, the two
+sides meet in a sharp corner and the bottom's arc is squeezed into it.
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
@@ -590,6 +598,16 @@ cut is on the sphere's side, where the cylinder runs on along its rulings past i
 plane does. A sphere moved inside the cylinder, or a pair not proved coaxial, stays refused. An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
+
+**A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
+quadric can meet tangentially along an edge. The spline's UV trim identifies the
+isoparametric boundary row and its interval on the kept surface. A Bernstein identity
+places that row on the quadric to rounding. Opposite signed plane heights enclose a
+crossing inside the trim. The control hull of the bracket bounds the distance from
+the old vertex (`kept_rail_corner` in `reach.rs`).
+For a round that carries an [exact definition](definitions-and-certificates.md#33-exact-rounds),
+the reach check verifies that its rational form represents the definition with bound zero.
+This lets the check use the round's surface while its definition is still attached.
 
 **Loops that touch at a vertex.** Where two loops of a moved face share a vertex (a hole's rim
 touching the outer rim within tolerance, which the boolean merges into one vertex), or one loop
