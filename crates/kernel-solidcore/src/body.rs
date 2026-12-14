@@ -3499,12 +3499,14 @@ impl Body {
     /// ([`solidcore_ops::faceted_volume`]: every face flat, every edge straight, closed shells),
     /// else [`Body::measured_volume`]. The validity check and Convert Mesh's volume check, which
     /// a faceted solid passes or fails by its volume's sign and size, integrated its mass
-    /// properties for it: about 2 s for a mesh of 4,000 triangles (#18458).
+    /// properties for it: about 2 s for a mesh of 4,000 triangles (#18458). A body another
+    /// kernel holds is measured by its kernel ([`Body::measured_volume`]), with no record made.
     pub(crate) fn validated_volume(&self) -> Result<f64> {
         if let Some(own) = self.own() {
             return own.validated_volume();
         }
         if self.mesh.is_none()
+            && self.held_body().is_none()
             && let Ok(Some(volume)) = solidcore_ops::faceted_volume(self.record())
         {
             return Ok(volume);
@@ -5503,15 +5505,10 @@ impl Body {
     }
 
     /// [`Body::validity`]'s faults of closure: shells that aren't closed, faces that don't mesh.
+    /// Read from its topology ([`Body::topology`]): no record read for a body another kernel
+    /// holds that gives its topology.
     fn closure_faults(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for (i, shell) in self.record.shells.iter().enumerate() {
-            if let Shell::Faces { .. } = shell
-                && !self.record.regions.iter().skip(1).any(|r| r.shells.first() == Some(&(i as u32)))
-            {
-                out.push(format!("shell {i} is open, not closed"));
-            }
-        }
+        let mut out: Vec<String> = self.topology().open_face_shells().into_iter().map(|i| format!("shell {i} is open, not closed")).collect();
         let missing = self.unmeshed_faces();
         if missing > 0 {
             out.push(format!("{missing} face(s) don't mesh"));
