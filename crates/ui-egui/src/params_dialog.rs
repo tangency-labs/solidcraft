@@ -1282,8 +1282,16 @@ fn band_at(
     if out.add_row {
         // A partially entered draft must never silently change its destination.
         if d.adding && d.new_group != group && has_draft(d) {
-            let key = d.new_group.map_or_else(|| "user".to_owned(), |id| format!("user-group:{id}"));
-            d.bands.insert(key, true);
+            if let Some(mut id) = d.new_group {
+                for _ in 0..16 {
+                    d.bands.insert(format!("user-group:{id}"), true);
+                    let Ok(g) = app.session.doc.user_parameter_groups.group(id) else { break };
+                    let Some(parent) = g.parent else { break };
+                    id = parent;
+                }
+            } else {
+                d.bands.insert("user".to_owned(), true);
+            }
             d.filter.clear();
             refuse_add(app, d, tr!("parameters.grid_new_needs").to_owned());
         } else {
@@ -5641,5 +5649,121 @@ mod tests {
             assert_eq!(dest_texts.last().map(String::as_str), Some("Delete"), "width={width}: move destination must stay literal: {dest_texts:?}");
             assert!(!dest_texts.contains(&german_delete), "width={width}: move destination must not be translated: {dest_texts:?}");
         }
+    }
+
+    #[test]
+    fn refusing_draft_destination_change_expands_collapsed_ancestors() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1200, "height": 900}));
+        let parent = h.app.run("parameters.group.create", json!({"name": "Outer"})).unwrap()["group"]["id"].as_u64().unwrap();
+        let child = h.app.run("parameters.group.create", json!({"name": "Inner", "parent": parent})).unwrap()["group"]["id"].as_u64().unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+
+        // Hold an unfinished draft inside `Inner`, collapse `Outer`, then click Add parameter in User Parameters.
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.adding = true;
+            d.new_group = Some(child);
+            d.new_name = "draft_gap".into();
+            d.bands.insert(format!("user-group:{parent}"), false);
+            d.bands.insert(format!("user-group:{child}"), false);
+        }
+        h.frames(3);
+        let add_btn = h
+            .call("ui.handles", json!({"prefix": "grid:"}))
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|v| v["name"].as_str().is_some_and(|n| n.contains("user") && n.contains("add")));
+        if let Some(btn) = add_btn {
+            h.call("ui.click", json!({"x": btn["x"], "y": btn["y"]}));
+            h.frames(3);
+        } else {
+            // Directly click the User Parameters band's "+ Add parameter" row via known geometry.
+            let y = h.shapes.iter().find_map(|c| {
+                if let egui::Shape::Text(t) = &c.shape
+                    && t.galley.text().contains("Add parameter")
+                {
+                    Some(c.clip_rect.center().min(t.pos + egui::vec2(20.0, 6.0)))
+                } else {
+                    None
+                }
+            });
+            let p = y.expect("Add parameter row in User Parameters");
+            h.call("ui.click", json!({"x": p.x, "y": p.y}));
+            h.frames(3);
+        }
+
+        let d = h.app.params.as_ref().unwrap();
+        assert_eq!(d.new_group, Some(child), "existing draft destination must stay unchanged");
+        assert_eq!(d.new_name, "draft_gap", "existing draft text must stay unchanged");
+        assert_eq!(d.bands.get(&format!("user-group:{parent}")).copied(), Some(true), "collapsed parent ancestor must expand");
+        assert_eq!(d.bands.get(&format!("user-group:{child}")).copied(), Some(true), "draft group must expand");
+    }
+
+    #[test]
+    fn namespace_rename_rekeys_all_drafts_before_rewriting_literal_text() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1200, "height": 900}));
+        let ns = h.app.run("parameters.group.create", json!({"name": "a", "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+        h.app.run("parameters.add", json!({"name": "a.n", "expression": "10 mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "a.tag", "expression": "init", "unit": "text"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "a.note", "expression": "'N=' + number(a.n, 0)", "unit": "text"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "span", "expression": "a.n * 2"})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.editing.insert("a.tag".into(), "a.n".into());
+            d.applied.insert("a.tag".into(), ("a.n".into(), "a.n".into()));
+            d.redesign.compact = Some(std::collections::BTreeMap::from([("a.tag".into(), "a.n".into()), ("span".into(), "a.n * 2".into())]));
+            d.editing.insert("a.note".into(), "'Val ' + number(a.n, 0)".into());
+            d.editing.insert("span".into(), "a.n + 1 mm".into());
+        }
+
+        // Rename namespace `a` -> `b` through the dialog's group-action path.
+        h.step(&json!({"click": {"handle": format!("params:user-group:{ns}")}, "button": "right"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "menu:rename"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "params:user-group:name"}})).unwrap();
+        h.call("ui.key", json!({"key": "A", "cmd": true}));
+        h.call("ui.text", json!({"text": "b"}));
+        h.call("ui.key", json!({"key": "Enter"}));
+        h.frames(4);
+
+        let d = h.app.params.as_ref().unwrap();
+        assert_eq!(d.editing.get("b.tag").map(String::as_str), Some("a.n"), "literal text draft must stay unchanged");
+        assert_eq!(d.applied.get("b.tag"), Some(&("a.n".into(), "a.n".into())), "literal applied draft must stay unchanged");
+        assert_eq!(
+            d.redesign.compact.as_ref().and_then(|m| m.get("b.tag")).map(String::as_str),
+            Some("a.n"),
+            "literal compact original must stay unchanged"
+        );
+        assert_eq!(d.editing.get("b.note").map(String::as_str), Some("'Val ' + number(b.n, 0)"), "built text draft must rewrite");
+        assert_eq!(d.editing.get("span").map(String::as_str), Some("b.n + 1 mm"), "numeric draft must rewrite");
+        assert_eq!(
+            d.redesign.compact.as_ref().and_then(|m| m.get("span")).map(String::as_str),
+            Some("b.n * 2"),
+            "numeric compact original must rewrite"
+        );
+
+        // Also verify in-flight `applying` drafts directly across a batch rename (`b` -> `c`).
+        h.app.run("parameters.group.rename", json!({"group": ns, "name": "c"})).unwrap();
+        let mut d = h.app.params.take().unwrap();
+        d.applying.insert("b.tag".into(), "b.n".into());
+        d.applying.insert("b.note".into(), "'Val ' + number(b.n, 0)".into());
+        d.applying.insert("span".into(), "b.n * 3".into());
+        let pairs = vec![("b.n".into(), "c.n".into()), ("b.tag".into(), "c.tag".into()), ("b.note".into(), "c.note".into())];
+        redesign::reconcile_renamed_drafts(&h.app, &mut d, &pairs, false);
+        assert_eq!(d.applying.get("c.tag").map(String::as_str), Some("b.n"), "literal applying draft must stay unchanged");
+        assert_eq!(d.applying.get("c.note").map(String::as_str), Some("'Val ' + number(c.n, 0)"), "built applying draft must rewrite");
+        assert_eq!(d.applying.get("span").map(String::as_str), Some("c.n * 3"), "numeric applying draft must rewrite");
+        h.app.params = Some(d);
     }
 }

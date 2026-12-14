@@ -3876,6 +3876,24 @@ fn nested_parameter_groups_and_namespace_renames_handle_cpu_reflection_bindings(
     setups::sync_revision(&mut h.app);
     assert!(image_request(&h.app).is_ok(), "doc-only subgroup moves and empty namespace renames preserve bindings");
 
+    // Creating a group, undoing it, and creating another skips the undone ID via the engine's
+    // issued-ID floor; bindings must stay valid while unrelated next_id bumps stay rejected.
+    let before_undo_skip = h.app.session.doc.clone();
+    let g_id = h.app.run("parameters.group.create", json!({"name":"TempG"})).unwrap()["group"]["id"].as_u64().unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    let h_id = h.app.run("parameters.group.create", json!({"name":"TempH"})).unwrap()["group"]["id"].as_u64().unwrap();
+    assert!(h_id > g_id, "issued-ID floor must advance past undone group id {g_id}, got {h_id}");
+    assert!(setups::same_model_source(&h.app, &Arc::downgrade(&before_undo_skip)), "skipped undone group IDs must keep model source equal");
+    setups::sync_revision(&mut h.app);
+    assert!(image_request(&h.app).is_ok(), "undo + recreate group must not report render.cpu_binding_stale");
+
+    let before_extra = h.app.session.doc.clone();
+    let mut bumped = (*before_extra).clone();
+    bumped.next_id += 1;
+    h.app.session.doc = Arc::new(bumped);
+    assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&before_extra)));
+    h.app.session.doc = before_extra;
+
     // Renaming a populated namespace rewrites parameter names and invalidates the model source.
     let before_ns_rename = h.app.session.doc.clone();
     h.app.run("parameters.group.rename", json!({"group":root_ns,"name":"motor"})).unwrap();

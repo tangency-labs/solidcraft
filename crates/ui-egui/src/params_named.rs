@@ -436,6 +436,17 @@ pub(super) fn name_editor(app: &SolveApp, ui: &mut egui::Ui, r: &Row, id: egui::
     ui_kit::CellEditor { response, taken: false }
 }
 
+fn rekey_map<V>(map: &mut BTreeMap<String, V>, mapping: &BTreeMap<&str, &str>) {
+    if mapping.is_empty() || map.is_empty() {
+        return;
+    }
+    let entries = std::mem::take(map);
+    for (key, value) in entries {
+        let next = mapping.get(key.as_str()).map_or(key, |&to| to.to_owned());
+        map.insert(next, value);
+    }
+}
+
 fn rewrite_draft(app: &SolveApp, name: &str, expression: &mut String, old: &str, new: &str) {
     if app.session.doc.text_param(name).is_some() {
         if solidcraft_engine::doc::text_params::is_built(expression) {
@@ -446,29 +457,44 @@ fn rewrite_draft(app: &SolveApp, name: &str, expression: &mut String, old: &str,
     }
 }
 
-pub(super) fn renamed(app: &SolveApp, d: &mut ParamsDialog, old: &str, new: &str) {
-    for drafts in [&mut d.editing, &mut d.comments, &mut d.applying] {
-        if let Some(value) = drafts.remove(old) {
-            drafts.insert(new.to_owned(), value);
+/// Re-key every affected draft map across `pairs` first so every draft carries its final
+/// post-rename parameter identity and type before rewriting any expression references.
+pub(super) fn reconcile_renamed_drafts(app: &SolveApp, d: &mut ParamsDialog, pairs: &[(String, String)], select_all: bool) {
+    if pairs.is_empty() {
+        return;
+    }
+    let mapping: BTreeMap<&str, &str> = pairs.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
+    rekey_map(&mut d.editing, &mapping);
+    rekey_map(&mut d.comments, &mapping);
+    rekey_map(&mut d.applying, &mapping);
+    rekey_map(&mut d.applied, &mapping);
+    if let Some(originals) = &mut d.redesign.compact {
+        rekey_map(originals, &mapping);
+    }
+    for (old, new) in pairs {
+        for (name, expression) in d.editing.iter_mut().chain(d.applying.iter_mut()).chain(d.redesign.compact.iter_mut().flat_map(|m| m.iter_mut())) {
+            rewrite_draft(app, name, expression, old, new);
+        }
+        for (name, (before, after)) in &mut d.applied {
+            rewrite_draft(app, name, before, old, new);
+            rewrite_draft(app, name, after, old, new);
         }
     }
-    if let Some(value) = d.applied.remove(old) {
-        d.applied.insert(new.to_owned(), value);
+    let selected = std::mem::take(&mut d.redesign.selected);
+    for name in selected {
+        let next = mapping.get(name.as_str()).map_or(name, |&to| to.to_owned());
+        d.redesign.selected.insert(next);
     }
-    if let Some(originals) = &mut d.redesign.compact
-        && let Some(value) = originals.remove(old)
-    {
-        originals.insert(new.to_owned(), value);
+    if select_all {
+        for (_, new) in pairs {
+            d.redesign.selected.insert(new.clone());
+        }
     }
-    for (name, expression) in d.editing.iter_mut().chain(d.applying.iter_mut()).chain(d.redesign.compact.iter_mut().flat_map(|m| m.iter_mut())) {
-        rewrite_draft(app, name, expression, old, new);
-    }
-    for (name, (before, after)) in &mut d.applied {
-        rewrite_draft(app, name, before, old, new);
-        rewrite_draft(app, name, after, old, new);
-    }
-    d.redesign.selected.remove(old);
-    d.redesign.selected.insert(new.to_owned());
+}
+
+pub(super) fn renamed(app: &SolveApp, d: &mut ParamsDialog, old: &str, new: &str) {
+    let pairs = [(old.to_owned(), new.to_owned())];
+    reconcile_renamed_drafts(app, d, &pairs, true);
     d.redesign.naming = None;
     d.redesign.view = View::Named;
     let old = if is_unnamed_key(old) { tr!("parameters.redesign.unnamed_driven") } else { old };
@@ -841,19 +867,16 @@ pub(super) fn run_group_action(app: &mut SolveApp, d: &mut ParamsDialog, all: &[
         && let Ok(tree) = app.session.doc.user_parameter_groups.tree()
     {
         let paths: BTreeMap<_, _> = tree.into_iter().map(|(g, path, _)| (g.id, path)).collect();
+        let mut pairs = Vec::new();
         for row in all {
             let Some((prefix, leaf)) = row.name.rsplit_once('.') else { continue };
             if let Some(path) = row.user_group.and_then(|id| paths.get(&id))
                 && path != prefix
             {
-                let new = format!("{path}.{leaf}");
-                let selected = d.redesign.selected.contains(&row.name);
-                renamed(app, d, &row.name, &new);
-                if !selected {
-                    d.redesign.selected.remove(&new);
-                }
+                pairs.push((row.name.clone(), format!("{path}.{leaf}")));
             }
         }
+        reconcile_renamed_drafts(app, d, &pairs, false);
     }
 }
 

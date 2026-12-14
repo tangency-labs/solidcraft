@@ -463,8 +463,10 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
 }
 
 /// Creating or undoing a user parameter group allocates from `Document.next_id` without changing
-/// model geometry or materials. Accept that counter delta only when every allocated id in the
-/// span belongs to a parameter group added between the two documents.
+/// model geometry or materials. Because undo keeps the engine's issued-ID floor, recreating a
+/// group can skip undone IDs in `start..later.next_id`; require the highest allocated ID to belong
+/// to a newly added live parameter group and every newly added group in the span to be absent in
+/// `earlier`, while still rejecting unrelated `next_id` advances.
 fn group_only_next_id_change(source: &solidcraft_engine::doc::Document, current: &solidcraft_engine::doc::Document) -> bool {
     let (earlier, later) = match source.next_id.cmp(&current.next_id) {
         std::cmp::Ordering::Equal => return true,
@@ -474,14 +476,22 @@ fn group_only_next_id_change(source: &solidcraft_engine::doc::Document, current:
     let Ok(start) = earlier.next_item_id() else {
         return false;
     };
-    let Some(allocated) = later.next_id.checked_sub(start) else {
+    let Some(last_id) = later.next_id.checked_sub(1) else {
         return false;
     };
-    let group_count = u64::try_from(later.user_parameter_groups.groups().len()).unwrap_or(u64::MAX);
-    if allocated == 0 || allocated > group_count {
+    if last_id < start {
         return false;
     }
-    (start..later.next_id).all(|id| later.user_parameter_groups.group(id).is_ok() && earlier.user_parameter_groups.group(id).is_err())
+    let added_last = later.user_parameter_groups.group(last_id).is_ok() && earlier.user_parameter_groups.group(last_id).is_err();
+    if !added_last {
+        return false;
+    }
+    later
+        .user_parameter_groups
+        .groups()
+        .iter()
+        .filter(|g| g.id >= start)
+        .all(|g| g.id < later.next_id && earlier.user_parameter_groups.group(g.id).is_err())
 }
 
 /// Compare the complete authoring source, excluding saved Render settings, drawings, review

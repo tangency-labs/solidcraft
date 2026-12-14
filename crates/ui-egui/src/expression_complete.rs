@@ -379,11 +379,21 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     let chars: Vec<char> = text.chars().collect();
     let before: String = chars.get(..start).map(|s| s.iter().collect()).unwrap_or_default();
     // Replace the rest of this same token too, including a stale path
-    // suffix. Never consume the next operator, unit or expression.
+    // suffix. Never consume a decimal operand (such as `.5`), the next
+    // operator, unit or expression.
     let mut end = cursor.min(chars.len());
     if start < end {
-        while chars.get(end).is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.')) {
-            end += 1;
+        while let Some(&c) = chars.get(end) {
+            if c.is_alphanumeric() || c == '_' {
+                end += 1;
+            } else if c == '.' {
+                if chars.get(end + 1).is_some_and(char::is_ascii_digit) {
+                    break;
+                }
+                end += 1;
+            } else {
+                break;
+            }
         }
     }
     let after: String = chars.get(end..).map(|s| s.iter().collect()).unwrap_or_default();
@@ -1015,5 +1025,38 @@ mod tests {
         assert!(e.leaked.contains(&Key::Tab));
         assert_eq!(e.text, "wi");
         assert!(!e.accepted);
+    }
+
+    #[test]
+    fn completion_preserves_decimal_operand_after_parameter_name() {
+        let mut e = Editor::new("width.5");
+        let mut state = egui::TextEdit::load_state(&e.ctx, e.id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new("width".len()))));
+        state.store(&e.ctx, e.id);
+        e.frame(Vec::new());
+        e.key(Key::ArrowDown);
+        e.frame(Vec::new());
+        e.key(Key::ArrowDown);
+        e.frame(Vec::new());
+        e.key(Key::Enter);
+        assert!(e.accepted);
+        assert_eq!(e.text, "width_extra.5");
+
+        // Stale namespace suffix such as `.width` is still replaced cleanly.
+        let root = e.app.run("parameters.group.create", json!({"name": "servo", "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+        let _ = root;
+        e.app.run("parameters.add", json!({"name": "servo.width", "expression": "10 mm"})).unwrap();
+        e.app.run("parameters.add", json!({"name": "servo.height", "expression": "20 mm"})).unwrap();
+        params_dialog::publish(&mut e.app, &e.ctx);
+        e.text = "servo.width".into();
+        let mut state = egui::TextEdit::load_state(&e.ctx, e.id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new("servo.h".len().min("servo.".len())))));
+        state.store(&e.ctx, e.id);
+        e.frame(Vec::new());
+        e.key(Key::ArrowDown);
+        e.frame(Vec::new());
+        e.key(Key::Enter);
+        assert!(e.accepted);
+        assert_eq!(e.text, "servo.height");
     }
 }
