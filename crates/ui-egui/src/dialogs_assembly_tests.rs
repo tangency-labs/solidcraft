@@ -4416,6 +4416,25 @@ fn drive_all_joints_switch_remembered_and_applies_as_one_undo() {
     assert_eq!(cmds[0].1["joint"], json!(hinge));
     assert_eq!(cmds[1].1["joint"], json!(rail));
 
+    // Switching to One joint, resetting Hinge back to 0 deg, and returning to All joints
+    // updates the existing edited entry rather than leaving a stale 35 deg command.
+    h.step(&json!({"click": {"handle": "dialog::One joint"}})).unwrap();
+    h.frames(2);
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Kind::Assembly(Asm::Drive { values, .. }) = &mut d.kind
+    {
+        *values = vec!["0 deg".into()];
+    }
+    h.step(&json!({"click": {"handle": "dialog::All joints"}})).unwrap();
+    h.frames(2);
+    let d_reset = h.app.dialog.clone().unwrap();
+    let cmds_reset = apply_commands(&h.app, &d_reset).unwrap();
+    let hinge_cmd = cmds_reset.iter().find(|(_, p)| p["joint"] == json!(hinge)).unwrap();
+    assert_eq!(hinge_cmd.1["values"][0], json!("0 deg"), "returning to 0 deg must update edited: {cmds_reset:?}");
+
+    // Restore original dialog edits (35 deg / 15 mm) for the Cancel and OK assertions below.
+    h.app.dialog = Some(d.clone());
+
     // Cancel leaves both joints untouched.
     h.app.dialog = None;
     h.app.preview.clear();
@@ -4459,6 +4478,15 @@ fn drive_all_joints_syncs_coupled_pose_and_per_row_stop() {
         assert!(!rocker_text.is_empty() && rocker_text != "0 deg", "Rocker must follow Crank: {rocker_text:?}");
     }
 
+    // Sub-tenth synchronized angle precision is preserved in editable drafts (not rounded to tenths).
+    let mut fine_pose = pose;
+    fine_pose.generation = 2;
+    fine_pose.joints.iter_mut().find(|j| j.joint == rocker).unwrap().values[0].value = 0.149;
+    if let Kind::Assembly(Asm::Drive { drafts, edited, .. }) = &mut d.kind {
+        sync_drive_pose(&app.session, &fine_pose, edited, drafts);
+        assert_eq!(drafts.get(&rocker).and_then(|v| v.first()).map(String::as_str), Some("0.149 deg"));
+    }
+
     // Drive Rocker past its toggle position: stopped_joints records the loop stop under Rocker's id.
     if let Kind::Assembly(Asm::Drive { drafts, edited, .. }) = &mut d.kind {
         drafts.insert(rocker, vec!["100 deg".into()]);
@@ -4481,9 +4509,9 @@ fn drive_all_joints_multi_dof_and_name_filter() {
     h.app.run("component.activate", json!({"component": "root"})).unwrap();
     let at = |o: &str, x: f64| json!({"occurrence": o, "point": [x, 10, 5], "z": [1, 0, 0]});
     h.app.run("joint.create", json!({"type": "cylindrical", "a": at("A", 25.0), "b": at("B", 25.0), "name": "Piston"})).unwrap();
-    h.app.run("joint.create", json!({"type": "revolute", "a": at("A", 40.0), "b": at("C", 40.0), "name": "Shoulder"})).unwrap();
+    h.app.run("joint.create", json!({"type": "revolute", "a": at("A", 40.0), "b": at("C", 40.0), "name": "Épaule"})).unwrap();
     let piston = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Piston").unwrap().id;
-    let shoulder = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Shoulder").unwrap().id;
+    let shoulder = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Épaule").unwrap().id;
 
     h.app.ui.drive_joints_all = true;
     h.app.start("joint.drive");
@@ -4502,6 +4530,16 @@ fn drive_all_joints_multi_dof_and_name_filter() {
     assert!(crate::scenario::handle_at(&format!("drive_slider:{piston}:0")).is_some());
     assert!(crate::scenario::handle_at(&format!("drive_slider:{piston}:1")).is_some());
     assert!(crate::scenario::handle_at(&format!("drive_slider:{shoulder}:0")).is_none());
+
+    // Unicode case-insensitive filter: "épaule" matches "Épaule".
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Kind::Assembly(Asm::Drive { filter, .. }) = &mut d.kind
+    {
+        *filter = "épaule".into();
+    }
+    h.frames(3);
+    assert!(crate::scenario::handle_at(&format!("drive_slider:{shoulder}:0")).is_some());
+    assert!(crate::scenario::handle_at(&format!("drive_slider:{piston}:0")).is_none());
 
     // Non-matching filter shows the empty-filter hint.
     if let Some(d) = h.app.dialog.as_mut()

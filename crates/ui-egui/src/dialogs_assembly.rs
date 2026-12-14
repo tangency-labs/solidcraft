@@ -2321,7 +2321,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     {
                         if !values.is_empty() {
                             drafts.insert(cur_joint.id, values.clone());
-                            if *values != current_values(s, *joint) {
+                            if *values != current_values(s, *joint) || edited.iter().any(|(id, _)| *id == cur_joint.id) {
                                 set_drive_edited(edited, cur_joint.id, values.clone());
                             }
                         }
@@ -2348,11 +2348,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 if list.len() > 1 {
                     host.show([Field::text("drive_filter", tr!("drive.filter"), filter, tr!("drive.filter_placeholder"))]);
                 }
-                let needle = filter.trim().to_ascii_lowercase();
+                let needle = filter.trim().to_lowercase();
                 let mut shown_any = false;
                 for &idx in &list {
                     let Some(j) = app.session.doc.assembly.joints.get(idx).cloned() else { continue };
-                    if !needle.is_empty() && !j.name.to_ascii_lowercase().contains(&needle) {
+                    if !needle.is_empty() && !j.name.to_lowercase().contains(&needle) {
                         continue;
                     }
                     shown_any = true;
@@ -4260,7 +4260,7 @@ fn sync_drive_pose(
             let cur =
                 crate::length_input::eval(&s.doc, slot, unit_kind).ok().filter(|x| x.is_finite()).map(|x| if angle { x.to_degrees() } else { x });
             if cur.is_none_or(|c| (c - nv.value).abs() > 1e-3) {
-                *slot = if angle { num((nv.value * 10.0).round() / 10.0, "deg") } else { crate::length_input::model(&s.doc, nv.value) };
+                *slot = if angle { num(nv.value, "deg") } else { crate::length_input::model(&s.doc, nv.value) };
             }
         }
     }
