@@ -3358,8 +3358,6 @@ pub fn face_intersect_breps_cached(
             face_seams[1],
             own_edge_1,
         )?;
-        cc1.set_tangency_partner(None);
-        cc2.set_tangency_partner(None);
 
         let extract = ExtractOptions {
             uv_curves1: true,
@@ -3367,7 +3365,10 @@ pub fn face_intersect_breps_cached(
             points_3d: true,
         };
         // the point drops of `Homogenize` make the faces' trimmed caches on their
-        // B-reps (smsurf_GetSurfaceCache)
+        // B-reps (smsurf_GetSurfaceCache); keep `tangency_partner` live across
+        // `extract_geometry_mut` so homogenization (`fix_end_point_class` /
+        // `change_edge_point_class_to_near_vertex`) can evaluate the local surface
+        // crossing reach at poles.
         let ex = {
             let mut objects = IntersectObjectsMut {
                 b: &mut *this_brep,
@@ -3389,6 +3390,8 @@ pub fn face_intersect_breps_cached(
             }
             ex?
         };
+        cc1.set_tangency_partner(None);
+        cc2.set_tangency_partner(None);
         let found = !ex.curves_3d.is_empty();
         out.curves_3d.extend(ex.curves_3d);
         if let Some(v) = out.this_uv_curves.as_mut() {
