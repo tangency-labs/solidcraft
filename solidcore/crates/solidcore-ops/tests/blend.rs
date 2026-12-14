@@ -10925,6 +10925,72 @@ fn a_round_overflowing_a_split_flange_s_tab_top_leaves_the_bends_on_their_surfac
     }
 }
 
+/// A round wider than a thin disc's side rolling past (`EdgeOverflow::RollPast`): R2 on the top
+/// rim of a disc r 23, h 1.5 rolls past the side onto the bottom face and takes the side off
+/// whole, its bottom circle with it. Tilted off the world axes (turned 0.5 rad about the line
+/// square to where its circles start, so the bottom circle's start, where the trim samples it,
+/// is its lowest point), that circle lies outside the axis-aligned box of the round's edges by
+/// 0.0635 sin 0.5; the round still cuts the side face, so it is the round's own to take and the
+/// round builds, to its closed form. The round's centre circle has radius a = r - rf = 21 and
+/// lies rf - h = 0.5 below the bottom face; with u the height above it (0.5 to 2) the body keeps
+/// rho <= a + s(u) past a, s = sqrt(rf² - u²): V = pi a² h + pi (2 a S1 + S2),
+/// S1 = [u s / 2 + rf² / 2 asin(u / rf)], S2 = [rf² u - u³ / 3], both from 0.5 to 2.
+#[test]
+fn rolling_past_the_side_of_a_thin_tilted_disc_takes_the_side_off_whole() {
+    rig_fixes();
+    let (r, h, rf, tilt) = (23.0, 1.5, 2.0, 0.5_f64);
+    let a = r - rf;
+    let (u0, u1) = (rf - h, rf);
+    let s1 = |u: f64| 0.5 * u * (rf * rf - u * u).sqrt() + 0.5 * rf * rf * det::asin(u / rf);
+    let s2 = |u: f64| rf * rf * u - u * u * u / 3.0;
+    let want = PI * a * a * h + PI * (2.0 * a * (s1(u1) - s1(u0)) + (s2(u1) - s2(u0)));
+    let b = make_cylinder([0.0; 3], r, h).unwrap();
+    // where the bottom circle starts: its vertex, d the way to it from the axis
+    let (rec, _) = b.to_record().unwrap();
+    let start = rec
+        .edges
+        .iter()
+        .find_map(|e| match &e.curve {
+            solidcore_record::brep::Curve::Circle { frame, .. } if frame.origin[2].abs() < 1e-9 => {
+                Some(rec.vertices[e.vertices[0] as usize].point)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let d = Vec3::new(start[0], start[1], 0.0) * (1.0 / r);
+    // turned about k = z × d: d goes down to d cos t - z sin t (Rodrigues), k stays
+    let k = Vec3::new(0.0, 0.0, 1.0).cross(d);
+    let turn = |v: Vec3| {
+        v * det::cos(tilt) + k.cross(v) * det::sin(tilt) + k * (k.dot(v) * (1.0 - det::cos(tilt)))
+    };
+    let row = |v: Vec3| [v.x, v.y, v.z, 0.0];
+    b.transform(&[
+        row(turn(Vec3::new(1.0, 0.0, 0.0))),
+        row(turn(Vec3::new(0.0, 1.0, 0.0))),
+        row(turn(Vec3::new(0.0, 0.0, 1.0))),
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let (rec, _) = b.to_record().unwrap();
+    assert!(
+        rec.vertices
+            .iter()
+            .any(|v| (v.point[2] + r * det::sin(tilt)).abs() < 1e-9),
+        "the bottom circle's start is its lowest point"
+    );
+    // the top rim, a quarter turn from its start (off the seam's vertex)
+    let rim = k * r + turn(Vec3::new(0.0, 0.0, h));
+    let e = edge_at(&b, [rim.x, rim.y, rim.z]);
+    let rolling = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+    blend_with(&b, Blend::Round, &[e], &[rf], &[], Corners::Filled, rolling)
+        .unwrap_or_else(|e| panic!("the tilted disc's rim does not round: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert!(rel(volume(&b), want) < 1e-6, "{} vs {want}", volume(&b));
+}
+
 /// #17616 rolling past (`EdgeOverflow::RollPast`, how fillets saved before #30466 build): the
 /// R10 round on the tab's top outside edge runs onto the inside face x = 87 and is trimmed at its
 /// crease there, its ball's centre (80, 40) in x, z: it takes off, per unit length, the tab's

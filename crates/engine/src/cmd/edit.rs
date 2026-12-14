@@ -574,6 +574,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.active_sheet_sketch = snap.active_sheet_sketch;
     s.prune_sheet_sketch_edit();
     s.pending_moves = snap.pending_moves;
+    s.exploded = snap.exploded;
     s.pending_move_records = snap.pending_move_records;
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
@@ -4217,6 +4218,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::surface::COMMANDS)
         .chain(super::surface_boundary::COMMANDS)
         .chain(super::surface_morph::COMMANDS)
+        .chain(super::surface_match::COMMANDS)
         .any(|candidate| candidate.id == spec.id)
         || matches!(
             spec.id,
@@ -4892,7 +4894,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let r = {
         // Offset Plane and Trim have no parameter mapping in `frames::map_local`: their constructors
         // map a world plane themselves, or capture a face directly in the authoring frame.
-        let _world = matches!(spec.id, "construct.plane.offset" | "frame.trim").then(crate::frames::world_geometry);
+        // The surface commands and Pipe take their picks in the world, as a new one does, and no
+        // table row maps them: their constructors take them into the component's frame.
+        let _world = (matches!(spec.id, "construct.plane.offset" | "frame.trim") || crate::frames::picks_stay_world(spec.id))
+            .then(crate::frames::world_geometry);
         spec.run_nested_continuing(&mut trial, &params)
     };
     trial.construct_only = false;
