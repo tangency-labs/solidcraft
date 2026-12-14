@@ -7290,6 +7290,15 @@ fn a_centre_mark_arm_drags_longer_in_one_undo_step() {
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(mark_ends(&h), (2.0, None), "undo puts the arm back");
     settle(&mut h);
+    // An undo clears the selection, as it does everywhere (edit.undo), so a click selects the mark
+    // again before each drag that follows one.
+    let select_mark = |h: &mut Harness| {
+        let at = on_screen(h, Vec2::new(140.0, 180.0));
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(2);
+        assert_eq!(view_tools::selected(&h.app, drawing_id), vec![mark_id], "a click selects the mark again");
+    };
+    select_mark(&mut h);
 
     // Back past the centre: the arm stops at the rim.
     h.step(&json!({"drag": [{"handle": "centre_end_+x"}, on_screen(&h, Vec2::new(130.0, 180.0))], "steps": 6})).unwrap();
@@ -7297,6 +7306,7 @@ fn a_centre_mark_arm_drags_longer_in_one_undo_step() {
     assert_eq!(mark_ends(&h), (2.0, Some([0.0, 2.0, 2.0, 2.0])), "past the centre the +x arm ends on the rim");
     h.app.run("edit.undo", json!({})).unwrap();
     settle(&mut h);
+    select_mark(&mut h);
 
     // Shift: every arm runs as far as the dragged one, and the record keeps one shared length.
     let plus_y = end_at(&mut h, mark_id, "+y");
