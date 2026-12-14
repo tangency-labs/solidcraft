@@ -1012,6 +1012,31 @@ What the port does today:
   tolerance each band takes the class of the point a hundred intersection tolerances off its
   middle, away from the other band. There is no lower bound: the circles are imprinted below the
   contact tolerance too.
+  Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
+  inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
+  stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the
+  crossing and the edge the side lies within g of the wall, the wall within g of the side. The
+  edge lies on the wall by the summed tolerances and is imprinted there, so each strip has
+  both its long edges on the other operand's boundary, and the radial sector at either,
+  stepped off within the tolerance, reads past the strip to where the planes have crossed:
+  for every g from 5e-6 to the intersection tolerance both strips were kept, four faces met
+  at the crossing line, and the merge refused (the wrong sector, or no face use of the other
+  operand). The distance to a plane is affine, so a plane face with line edges lies between
+  its vertices' distances from the other plane; a face is such a strip where every vertex lies
+  within the intersection tolerance of a plane face of the other operand that its plane
+  crosses, all on one side past the rounding (none on the other past the contact tolerance),
+  one of its edges lies on that plane to the contact tolerance (the crossing), and every
+  vertex's foot falls within that face's box. The two strips lie on opposite sides of each
+  other's planes, unlike two cylinders' strips, which each lie inside the other: each takes
+  the class of the point a hundred intersection tolerances off its middle on its own side. A
+  cut then drops both and ends the walls at the crossing line, a union keeps the wall's strip
+  and an intersection the side's. Two parallel planes within the tolerance are the coincident
+  case of §5, not a strip. The two faces must also bound their bodies on the same side (outward
+  normals within a quarter turn), so that each body runs on into the other past the strip, as
+  the block's top runs into the box: two faces facing each other across such a strip are two
+  bodies touching along a sliver within the tolerance (two cubes, one turned a few degrees,
+  `wr_619_imprint_skips_collapsed_definition`), whose overlap is under the tolerance
+  everywhere, and stay the contact of §5's near-coincident strips.
   Two more sites read the same contact where a surface intersection meets such a lens. The
   surface intersection of a curved face with a wall standing on the other face's flat (a
   ball cut flat, or a half torus, under a boss a hair past its rim) finds the lens where it

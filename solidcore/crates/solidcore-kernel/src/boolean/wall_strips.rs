@@ -62,15 +62,42 @@
 //! bulge past each other. The witness lies off the band's middle on the side away from `g`:
 //! towards the sphere's centre from the cone, away from it from the sphere.
 //!
+//! **A plane crossing a plane at a small angle** ([`plane_strip_witness`], #32349). A plane
+//! face that crosses a plane face of the other operand along a line, and on one side of the
+//! crossing runs on within the intersection tolerance of it to an edge of its own (a block's
+//! side drafted until the top edge stops a hair inside a box's wall: the side crosses the wall
+//! `δ / sin θ` below the edge, the edge `δ` inside it), leaves a strip between the crossing and
+//! that edge, and the other operand's plane a strip beside it. The edge lies on the other
+//! face by the summed tolerances and is imprinted there, so each strip is bounded by two edges
+//! on the other face's boundary, and the radial sector at either, stepped off within the
+//! tolerance, reads past the strip's far edge to where the planes have crossed: the strips
+//! were kept, four faces met at the crossing line, and the merge refused. The distance to a
+//! plane is affine, so a plane face whose edges are lines lies between its vertices'
+//! distances from the other plane: where every vertex lies within the intersection tolerance
+//! of it, all on one side past the rounding (the crossing's vertices on it to the contact
+//! tolerance), and some edge of the face lies on it to the contact tolerance (the crossing),
+//! the whole face does. Its foot must fall within the other face's box, so that face is the
+//! one the strip lies along. Unlike two cylinders crossing, where each strip lies inside the
+//! other operand, the two strips here lie on opposite sides: the side is read from the
+//! vertices, and the witness lies a hundred intersection tolerances off the strip's middle on
+//! that side. The planes must cross: two parallel planes within the tolerance are the
+//! coincident case of docs/booleans.md §5. And the two faces must bound their bodies on the
+//! same side (outward normals within a quarter turn): each body then runs on into the other
+//! past the strip, as the block's top runs into the box. Two faces facing each other are two
+//! bodies touching along a sliver within the tolerance (two cubes, one turned a few degrees,
+//! whose faces stay within the tolerance across a strip), which stays a contact: their overlap
+//! is under the tolerance everywhere.
+//!
 //! | Rust | What |
 //! |------|------|
 //! | [`strip_witness`] | where a face is such a strip or band of a wall of the other operand, the point whose class it takes |
 //!
 //! Deviations: not upstream. Two cylinders only from outside each other (two bosses, two holes
 //! or a boss and a hole crossing by a hair, not one cylinder inside another); a cone only with a
-//! sphere centred on its axis, and only bands all round (not one a plane cuts through).
+//! sphere centred on its axis, and only bands all round (not one a plane cuts through); two
+//! planes only where every edge of the strip is a line.
 
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
@@ -129,6 +156,9 @@ pub(crate) fn strip_witness(
     opposite: &Brep,
 ) -> Result<Option<Point3>> {
     if let Some(witness) = band_witness(k, source, f, opposite)? {
+        return Ok(Some(witness));
+    }
+    if let Some(witness) = plane_strip_witness(k, source, f, opposite)? {
         return Ok(Some(witness));
     }
     let Some(own) = cylinder(source, f)? else {
@@ -207,6 +237,135 @@ pub(crate) fn strip_witness(
         let step = (WITNESS_STEP * reach).min(0.5 * wall.radius);
         let middle = own.origin + (0.5 * (lo + hi)) * own.axis;
         return Ok(Some(middle + (own.radius + step) * towards));
+    }
+    Ok(None)
+}
+
+/// A plane face's plane: a point of it and its unit normal out of the material (the face
+/// use's orientation applied); `None` for a face on another surface or without a face use.
+///
+/// # Errors
+///
+/// Those of reading the face and its face use.
+fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+    let Some(SurfaceKind::Plane(plane)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(None);
+    };
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let normal = plane.evaluate_normal();
+    let length = normal.length();
+    if length.is_nan() || length <= 0.0 {
+        return Ok(None);
+    }
+    let same =
+        b.faceuse(fu)?.orientation == crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Same;
+    let sense = if same { 1.0 } else { -1.0 };
+    Ok(Some((plane.position().origin(), normal * (sense / length))))
+}
+
+/// Where face `f` of `source` is a plane strip along a plane face of `opposite` that it crosses
+/// at a small angle (the module's proof, "A plane crossing a plane at a small angle"): the point
+/// whose class it takes, a hundred intersection tolerances off its middle on the side of that
+/// face it lies; `None` where it is not proved to be one.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, edges, vertices and the boxes.
+fn plane_strip_witness(
+    k: &Kernel,
+    source: &Brep,
+    f: FaceId,
+    opposite: &Brep,
+) -> Result<Option<Point3>> {
+    let Some((_, own)) = outward_plane(source, f)? else {
+        return Ok(None);
+    };
+    // the face's vertices, and its line edges' ends: every edge a line, so the face lies
+    // within the hull of its vertices
+    let mut vertices: Vec<Point3> = Vec::new();
+    let mut lines: Vec<(Point3, Point3)> = Vec::new();
+    for e in face4::edges(source, f, None, false, None)? {
+        let data = source.edge(e)?;
+        if !matches!(
+            data.curve.as_ref().map(Curve::kind),
+            Some(CurveKind::Line(_))
+        ) {
+            return Ok(None);
+        }
+        let (Some(s), Some(z)) = edge::start_end_vertices(source, e)? else {
+            return Ok(None);
+        };
+        let (s, z) = (source.vertex(s)?.point, source.vertex(z)?.point);
+        lines.push((s, z));
+        vertices.extend([s, z]);
+    }
+    if lines.len() < 3 {
+        return Ok(None);
+    }
+    let contact = contact_tol_3d(k);
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    let size = vertices
+        .iter()
+        .fold(0.0_f64, |m, p| m.max(p.max_dimension()));
+    for g in bp1::faces(opposite, None)? {
+        let Some((origin, normal)) = outward_plane(opposite, g)? else {
+            continue;
+        };
+        // the planes cross (parallel ones within the tolerance are coincident faces), and the
+        // two faces bound their bodies on the same side: each body runs on into the other past
+        // the strip, a real overlap; two faces facing each other are bodies touching along a
+        // sliver within the tolerance (docs/booleans.md §5, near-coincident strips), which
+        // stays a contact
+        if own.cross(normal).length() <= PARALLEL || own.dot(normal) <= 0.0 {
+            continue;
+        }
+        let size = size.max(origin.max_dimension());
+        let offset = |p: &Point3| (*p - origin).dot(normal);
+        let offsets: Vec<f64> = vertices.iter().map(offset).collect();
+        // every vertex within the intersection tolerance of the plane
+        if !offsets
+            .iter()
+            .all(|d| within_contact_tol(d.abs(), reach, size))
+        {
+            continue;
+        }
+        // an edge on the plane: the crossing
+        if !lines.iter().any(|(s, z)| {
+            within_contact_tol(offset(s).abs(), contact, size)
+                && within_contact_tol(offset(z).abs(), contact, size)
+        }) {
+            continue;
+        }
+        // one side: the farthest vertex past the rounding, none on the other side past the
+        // contact tolerance
+        let far = offsets
+            .iter()
+            .copied()
+            .fold(0.0_f64, |m, d| if d.abs() > m.abs() { d } else { m });
+        if within_contact_tol(far.abs(), 0.0, size)
+            || offsets
+                .iter()
+                .any(|d| d * far < 0.0 && !within_contact_tol(d.abs(), contact, size))
+        {
+            continue;
+        }
+        // the strip lies along `g`: every vertex's foot within `g`'s box
+        let bounds = crate::query::api_queries::face_bounding_box(k, opposite, g, false)?;
+        if !vertices
+            .iter()
+            .zip(&offsets)
+            .all(|(p, d)| bounds.contains_point(*p - *d * normal, reach))
+        {
+            continue;
+        }
+        let count = vertices.len() as f64;
+        let middle = vertices
+            .iter()
+            .fold(Point3::new(0.0, 0.0, 0.0), |m, p| m + *p / count);
+        let side = if far > 0.0 { 1.0 } else { -1.0 };
+        return Ok(Some(middle + (side * WITNESS_STEP * reach) * normal));
     }
     Ok(None)
 }
