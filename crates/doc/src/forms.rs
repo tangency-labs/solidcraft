@@ -2046,7 +2046,7 @@ mod tests {
                 for t in [0.25, 0.5, 0.75] {
                     let point = curve.at(t).unwrap().0;
                     let uv = face.parameters(point, None, 1e-7).unwrap();
-                    let jet = face.surface.jet(uv[0], uv[1]).map(solidcraft_geom::tess::SurfaceJet::from_kernel).unwrap();
+                    let jet = face.surface.jet(uv[0], uv[1]).unwrap();
                     let normal = if (point.x.abs() - 1.0).abs() < 1e-5 { Vec3::X } else { Vec3::Y };
                     assert!(jet.normal().unwrap().dot(normal).abs().det_acos().to_degrees() < 0.11);
                     if order == 2 {
@@ -2448,7 +2448,7 @@ mod tests {
             if order > 0 {
                 for i in 0..cad.face_count() {
                     let geometry = crate::kernel::face_geometry(&cad, i).unwrap();
-                    let jet = geometry.surface.jet(0.37, 0.61).map(solidcraft_geom::tess::SurfaceJet::from_kernel).unwrap();
+                    let jet = geometry.surface.jet(0.37, 0.61).unwrap();
                     assert!((jet.point.z - 8.0).abs() < 1e-7);
                     assert!((jet.normal().unwrap().dot(Vec3::Z).abs() - 1.0).abs() < 1e-7);
                     assert!(jet.curvature(Vec3::X, Vec3::X).unwrap().abs() < 1e-7);
@@ -2921,7 +2921,7 @@ mod tests {
         let (_, report, _, frames) = convert_with_selection(&authored, 0.05).unwrap();
         assert!(report.patch_roots.contains(&face));
         let frame = frames.faces[&face];
-        assert!(crate::kernel::services::form_affine::proper_axes(frame, 1e-12));
+        assert!(crate::kernel::form_maths::proper_axes(frame, 1e-12));
         assert!(frame[2].dist(Vec3::Z) < 1e-10, "{frame:?}");
 
         let placed =
@@ -2931,7 +2931,7 @@ mod tests {
             assert!(a.dist(b) < 1e-12);
         }
         let world = moved.faces[&face].map(|axis| placed.placement.vector(axis));
-        assert!(crate::kernel::services::form_affine::proper_axes(world, 1e-12));
+        assert!(crate::kernel::form_maths::proper_axes(world, 1e-12));
         assert!(world[2].dist(Vec3::X) < 1e-10);
         assert_eq!(authored, before);
 
@@ -2981,7 +2981,7 @@ mod tests {
         assert_eq!(report.patch_roots, prepared.face_owners);
         let frame = SelectionFrames::from_faces(&saved, &fitted).faces[&face];
         let (point, du, dv) = prepared.surface.derivs([0.5, 0.5]).unwrap();
-        assert!(point.is_finite() && crate::kernel::services::form_affine::proper_axes(frame, 1e-12));
+        assert!(point.is_finite() && crate::kernel::form_maths::proper_axes(frame, 1e-12));
         let normal = du.cross(dv).normalized().unwrap();
         assert!(frame[0].dist(du.normalized().unwrap()) < 1e-12);
         assert!(frame[2].dist(normal) < 1e-12);
@@ -3173,7 +3173,7 @@ mod tests {
         for cap in &fitted.quad_caps {
             let frame = frames.faces[&cap.face];
             let (_, du, dv) = cap.surface.derivs([0.5, 0.5]).unwrap();
-            assert!(crate::kernel::services::form_affine::proper_axes(frame, 1e-12));
+            assert!(crate::kernel::form_maths::proper_axes(frame, 1e-12));
             assert!(frame[0].dist(du.normalized().unwrap()) < 1e-12);
             assert!(frame[2].dist(du.cross(dv).normalized().unwrap()) < 1e-12);
         }
@@ -3298,7 +3298,7 @@ mod tests {
         let native = report.patch_roots.iter().position(|&owner| owner == face).unwrap();
         let [[u0, u1], [v0, v1]] = body.record().faces[native].domain;
         let geometry = crate::kernel::face_geometry(&body, native).unwrap();
-        let (point, _, _) = geometry.surface.derivs((u0 + u1) / 2.0, (v0 + v1) / 2.0).map(solidcraft_geom::tess::from_kernel3).unwrap();
+        let (point, _, _) = geometry.surface.derivs((u0 + u1) / 2.0, (v0 + v1) / 2.0).unwrap();
         assert!(point.dist(Vec3::new(original.x, original.y, point.z)) < 1e-9);
         // The fine control also raises the exact rim. The cap follows that rim,
         // with a lower center than the sculpted patch at the same XY station.

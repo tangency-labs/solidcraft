@@ -73,6 +73,7 @@ fn boxed() -> Fixture {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         }),
         Arc::new(View {
             id: right,
@@ -85,6 +86,7 @@ fn boxed() -> Fixture {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         }),
     ]);
     d.validate().unwrap();
@@ -827,6 +829,7 @@ fn a_spheres_size_reads_on_its_contour_where_its_faces_are() {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     let from_above = f.add(top, sphere(&cap), None);
     let r = f.resolve(from_above);
@@ -1017,6 +1020,7 @@ fn base_view(f: &mut Fixture, direction: ViewDirection, at: [f64; 2]) -> u64 {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     id
 }

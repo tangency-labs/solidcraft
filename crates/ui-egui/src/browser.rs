@@ -356,6 +356,10 @@ pub(crate) fn reveal_in_history(app: &mut SolveApp, id: u64) {
 #[path = "browser_model_tests.rs"]
 mod model_tests;
 
+#[cfg(test)]
+#[path = "browser_change_perf_tests.rs"]
+mod change_perf_tests;
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
@@ -4985,8 +4989,20 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 /// Yes while components were moved without capturing their positions, except for the commands
 /// that capture, revert or keep moving, and the ones that join, ground or unjoin parts: putting
 /// an assembly together moves parts, and asking at every joint only got in the way (#26617).
+///
+/// A command that only reads the design never asks (#31977); where a moved component sits makes
+/// no difference to it. That is one its specification declares read-only (Measure, Inspect
+/// Design), or an analysis or report: an `inspect.` command that adds no undo step (Zebra, Draft,
+/// Interference; Section adds one and asks), Component Properties and Check Contact. Other
+/// commands that add no undo step still ask: some end a mode that moved parts (Finish Assemble)
+/// or write the shown model out (Save, the exports).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
+    let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
+        spec.effect == solidcraft_engine::plugin::Effect::Read
+            || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
+    });
     app.session.has_uncaptured_positions()
+        && !reads
         && !matches!(
             what,
             "component.capture_position"
