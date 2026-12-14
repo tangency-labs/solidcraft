@@ -257,9 +257,13 @@ for 7 days (`solidcraft-<shortsha>-<platform>`).
 
 - Actions > Test build > Run workflow: a `ref` (default `main`) and a platform (`windows-portable`,
   `linux-appimage`, `macos-dmg` or `all`), or `gh workflow run test-build.yml -f ref=<ref> -f platform=<platform>`.
+  The ref must be a branch or tag of this repository, or a commit already on main or release; a fork
+  PR's commit is refused (use the label).
 - On a pull request, a maintainer adds `build:windows`, `build:linux`, `build:macos` or `build:all`.
-  The PR's head is built (fork PRs too, with no secrets), one comment on the PR is edited with the
-  artifact link and the SHA, and the label comes off so it can be added again.
+  The PR's head is built (fork PRs too) on `pull_request`, so a fork's build has no secrets, a
+  read-only token and only its own PR's cache. Then `test-build-comment.yml` edits one comment on the
+  PR with the artifact link and the SHA, and takes the label off so it can be added again. Read the
+  diff before adding a label: the PR's code runs on our runners.
 
 The packaging is the release's own scripts. The Windows build is just the portable zip
 (`solidcraft.exe` and the CLI), Linux is the x86_64 AppImage, macOS is an ad-hoc signed Apple Silicon

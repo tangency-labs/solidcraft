@@ -367,17 +367,7 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
 /// [`directions_parallel`]; an edge's own pieces run along its line within it ([`edge_line`]).
 pub const PARALLEL_ANGLE: f64 = 0.01 * std::f64::consts::PI / 180.0;
 
-/// An edge that runs along one straight line: its ends from its start vertex to its end, and the
-/// line's unit direction in the edge's way from its start to its end.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EdgeLine {
-    /// The edge's start.
-    pub start: Vec3,
-    /// The edge's end.
-    pub end: Vec3,
-    /// The unit direction of the line it runs along.
-    pub direction: Vec3,
-}
+pub use solidcraft_kernel_api::body_values::EdgeLine;
 
 /// Edge `edge` of `record` when its curve is one straight line: a line label, or straight pieces
 /// end to end along one line (a polyline). `None` for an edge the record does not have, a curved
@@ -388,7 +378,11 @@ pub struct EdgeLine {
 /// answers with [`directions_parallel`]; it keeps the selection, not the maths.
 #[must_use]
 pub fn edge_line(record: &brep::Brep, edge: usize) -> Option<EdgeLine> {
-    let e = record.edges.get(edge)?;
+    record_edge_line(record.edges.get(edge)?)
+}
+
+/// Record edge `e` when its curve is one straight line ([`edge_line`]).
+pub(crate) fn record_edge_line(e: &brep::Edge) -> Option<EdgeLine> {
     let path = curve_path(e.parameters(), e.interval).ok()?;
     let ends = |seg: &PathSeg| match seg {
         PathSeg::Line { a, b } => Some((*a, *b)),

@@ -170,9 +170,26 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 .map(|n| st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`"))))
                 .collect::<Result<_>>()?;
             let Some(&first) = idx.first() else { return Err(DocError::Invalid("pick the surfaces to stitch".into())) };
-            let refs: Vec<&kernel::Body> = idx.iter().filter_map(|i| st.bodies.get(*i).map(|b| &b.body)).collect();
-            let sewn = kernel::stitch(&refs, tol)?;
             let Some(mb) = st.bodies.get(first).cloned() else { return Err(DocError::Invalid("body".into())) };
+            // The result is kept in the first body's frame, so each other body is sewn where it is
+            // shown from there, as Trim's cutting body is (a body is kept in its own frame, and
+            // placed by its offset when it has one). A result made from another component is kept
+            // as transferred, without an offset of its own: the first body's offset is then taken
+            // into the result as the others' are.
+            let transferred = mb.transferred || mb.component != f.component;
+            let baked = transferred && doc.model_body_offset(&mb).is_some();
+            let sewn = {
+                let placed: Vec<Option<kernel::Body>> = idx
+                    .iter()
+                    .map(|&i| match st.bodies.get(i).filter(|_| baked || i != first) {
+                        Some(b) => shown_from(doc, &mb, b, baked)?.map(|m| kernel::transform_matrix(&b.body, m)).transpose().map_err(Into::into),
+                        None => Ok(None),
+                    })
+                    .collect::<Result<_>>()?;
+                let refs: Vec<&kernel::Body> =
+                    idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
+                kernel::stitch(&refs, tol)?
+            };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
                 if let Some(flag) = consumed.get_mut(i) {
@@ -206,7 +223,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             let mut out = ModelBody::new(name, sewn, creator);
             out.component = mb.component;
-            out.transferred = mb.transferred || mb.component != f.component;
+            out.transferred = transferred;
             out.source_name = mb.source_name;
             out.source_transform = mb.source_transform.clone();
             if let Some(slot) = st.bodies.get_mut(first) {
@@ -232,6 +249,18 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let mut tools = Vec::new();
             for (index, n) in bodies.iter().enumerate() {
                 let b = st.body(n).cloned().ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
+                // A slab that cuts or joins is a drawn tool: it is built in the feature's component
+                // frame, as the targets are then moved to meet it, so a sheet kept in another
+                // component's frame is brought into it first.
+                let b = if *operation == crate::Operation::NewBody {
+                    b
+                } else {
+                    let frame = doc.component_transform(f.component);
+                    let inverse = crate::mat_inverse(&frame)
+                        .ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+                    let moved = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], &b);
+                    st.body_in_frame(&b, &moved).map_err(|e| DocError::Invalid(format!("body `{n}` cannot be moved into the frame: {e}")))?
+                };
                 let form = doc.feature(b.feature).and_then(|feature| match &feature.kind {
                     FeatureKind::Form { definition, .. } => Some(definition),
                     _ => None,
@@ -370,7 +399,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface } => {
+        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mode = match mode {
@@ -385,29 +414,73 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => 0.0,
             };
             let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle };
+            if *extend_target && !matches!(up_to, Some(crate::ExtendTo::Body(_))) {
+                return Err(DocError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
+            }
+            // A body or face to stop at is used where it is shown, as Trim's cutting body is: the
+            // model as seen from this feature's component (a body is kept in its own frame). The
+            // sheet is read in that frame too, and the extended sheet put back in its own.
+            let placed_target = matches!(up_to, Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)));
+            let tst = if placed_target { crate::eval::state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(&*st) };
+            // The matrix that takes a body from where it is shown (in this feature's component
+            // frame) back to its own frame; none where the two are the same.
+            let back_into_own = |b: &ModelBody| -> Result<Option<_>> {
+                let frame = doc.component_transform(f.component);
+                let inverse =
+                    crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+                let moved = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], b);
+                Ok(crate::mat_inverse(&moved).filter(|_| !crate::is_identity(&moved)))
+            };
+            let (sheet, back) = match tst.body(body).filter(|_| placed_target) {
+                Some(shown) => (shown.body.clone(), back_into_own(&mb)?),
+                None => (mb.body.clone(), None),
+            };
             let out = match up_to {
-                None => {
-                    kernel::extend_surface(&mb.body, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(val(vals, distance, Kind::Length)?)))?
-                }
-                Some(crate::ExtendTo::Bounds) => kernel::extend_surface(&mb.body, &crate::plain(edges), &at(kernel::ExtendLimit::Bounds))?,
+                None => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(val(vals, distance, Kind::Length)?)))?,
+                Some(crate::ExtendTo::Bounds) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Bounds))?,
+                Some(crate::ExtendTo::EachOther) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::EachOther))?,
                 Some(crate::ExtendTo::Plane(plane)) => {
                     let tool = kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?);
-                    kernel::extend_surface(&mb.body, &crate::plain(edges), &at(kernel::ExtendLimit::UpTo(&tool)))?
+                    kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpTo(&tool)))?
                 }
                 Some(crate::ExtendTo::Body(target)) => {
                     if target == body {
                         return Err(DocError::Invalid("a surface can't extend up to itself".into()));
                     }
-                    let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
-                    kernel::extend_surface(&mb.body, &crate::plain(edges), &at(kernel::ExtendLimit::UpToBody(&tb.body)))?
+                    let tb = tst.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+                    if *extend_target {
+                        // The target's faces the extension stops on grow to meet it (#31077): the
+                        // target is changed in place, under its name. It is read where it is shown
+                        // and the grown body goes back into its own frame.
+                        let j = st.bodies.iter().position(|b| &b.name == target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+                        let Some(own) = st.bodies.get(j).cloned() else { return Err(DocError::Invalid("body".into())) };
+                        let limit = at(kernel::ExtendLimit::UpToBody(&tb.body));
+                        let (out, grown) = kernel::extend_surface_growing_target(&sheet, &crate::plain(edges), &limit)?;
+                        if let Some(grown) = grown {
+                            let grown = match back_into_own(&own)? {
+                                Some(back) => kernel::transform_matrix(&grown, back)?,
+                                None => grown,
+                            };
+                            if let Some(slot) = st.bodies.get_mut(j) {
+                                *slot = own.remade(Traced::step(grown, &[&own.traced()]));
+                            }
+                        }
+                        out
+                    } else {
+                        kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpToBody(&tb.body)))?
+                    }
                 }
                 Some(crate::ExtendTo::Face(t)) => {
-                    let tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
+                    let tb = tst.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
                     let face = crate::appearance::face_index_at(tb, t.point.0)
                         .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the target point", t.body)))?;
                     let tool = kernel::SplitTool::Face { body: &tb.body, face };
-                    kernel::extend_surface(&mb.body, &crate::plain(edges), &at(kernel::ExtendLimit::UpTo(&tool)))?
+                    kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpTo(&tool)))?
                 }
+            };
+            let out = match back {
+                Some(back) => kernel::transform_matrix(&out, back)?,
+                None => out,
             };
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = ModelBody { sheet: mb.sheet || *stays_surface, ..ModelBody::new(mb.name, out, mb.feature) };
@@ -823,11 +896,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let ss = super::require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
+                // The profile joins the path where both are shown: in the feature's frame, as
+                // `edge_path_segments` reads the path's body (#31386).
+                let profile = super::sketch_in_feature_frame(doc, ss, f.component)?;
+                let ss = &profile;
                 let chains = sheet_chains(ss, profiles.as_ref(), curves)?;
                 // The path runs on from the end nearest the middle of the curves.
                 let pts: Vec<Vec2> = chains.iter().flatten().flat_map(|s| s.polyline(1e-2)).collect();
                 let start = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
-                let segs = crate::eval::edge_path_segments(st, body, path_edges, start, Some(&ss.plane))?;
+                let segs = crate::eval::edge_path_segments(doc, st, f.component, body, path_edges, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, path_start)?;
                 let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
@@ -1598,6 +1675,20 @@ fn round_seam(
     extend: bool,
     round: &dyn Fn(&kernel::Body, &[Vec3]) -> Result<kernel::Body>,
 ) -> Result<()> {
+    // Every seam of the sewn body is rounded: a surface's own joins would be rounded with the
+    // seams between the two (or refused, where smooth), so each surface is one face for now.
+    for x in [a, b] {
+        if let Some(m) = st.bodies.iter().find(|m| m.name == x.body.0)
+            && m.body.is_surface()
+            && m.body.face_count() > 1
+        {
+            return Err(DocError::Invalid(format!(
+                "not supported yet: Surface Fillet and Chamfer of a surface of more than one face (`{}` has {}): pick two surfaces of one face each",
+                x.body,
+                m.body.face_count()
+            )));
+        }
+    }
     let solid = |x: &FaceAt| st.bodies.iter().find(|m| m.name == x.body.0).is_some_and(|m| !m.body.is_surface());
     match (solid(a), solid(b)) {
         (true, true) => {
@@ -1870,6 +1961,30 @@ fn mutual_trim(st: &mut ModelState, i: usize, other: &str, keeps: kernel::TrimKe
     Ok(())
 }
 
+/// How `body` is placed to be shown from the frame `first` is kept in: its component's placement
+/// relative to `first`'s, then its own offset, with `first`'s offset taken back out (as
+/// [`crate::eval::state_in_frame`] places each body, from where `first` is kept). Two bodies
+/// with the same offset in one component are where they are kept. With `component_frame`, from
+/// `first`'s component's frame instead, `first`'s offset left in. `None` where it is shown as it
+/// is kept.
+pub(super) fn shown_from(doc: &Document, first: &ModelBody, body: &ModelBody, component_frame: bool) -> Result<Option<crate::Mat>> {
+    if doc.occurrences.is_empty() && doc.body_offsets.is_empty() {
+        return Ok(None);
+    }
+    let comp = doc.model_body_component(first);
+    let frame = doc.component_transform(comp);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+    let shown = crate::eval::body_frame_in(doc, comp, &frame, &inv, &[], body);
+    let m = if component_frame {
+        shown
+    } else {
+        let own = crate::eval::body_frame_in(doc, comp, &frame, &inv, &[], first);
+        let back = crate::mat_inverse(&own).ok_or_else(|| DocError::Invalid(format!("body `{}`'s offset cannot be inverted", first.name)))?;
+        crate::mat_mul(&back, &shown)
+    };
+    Ok((!crate::is_identity(&m)).then_some(m))
+}
+
 /// What a surface builder sweeps: the boundary loops of the picked profiles, then the picked
 /// curves chained end to end.
 fn sheet_chains(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[String]) -> Result<Vec<Vec<Seg2>>> {
@@ -2015,8 +2130,8 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
     Ok((ss, chain))
 }
 
-/// A multi-section blend: every section as frames, the body ones read off the face their edge
-/// chain bounds, and the first and last leaving with `continuity` where the caller asks for it.
+/// A multi-section blend: every section as frames, a body's end held past G0 read off the face its
+/// edge chain bounds, and the first and last leaving with `continuity` where the caller asks for it.
 fn loft_blend(
     st: &mut ModelState,
     f: &Feature,
@@ -2073,8 +2188,24 @@ fn loft_blend(
         };
         match piece {
             Piece::Body(name, edges) => {
-                let b = st.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?.body.clone();
-                frames.push(kernel::loft_blend::section_frames(&b, edges, leave, stations)?);
+                // The edges are taken where their body is shown, as a sweep's path edges are: the
+                // model as seen from this feature's component (a body is kept in its own frame).
+                let shown = crate::eval::state_in_frame(doc, st, f.component)?;
+                let b = shown.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?.body.clone();
+                // Only an end held past G0 leaves through the body's face; the others are held by
+                // position alone.
+                let end = if i == 0 {
+                    continuity.first()
+                } else if i == last {
+                    continuity.last()
+                } else {
+                    None
+                };
+                frames.push(if end.is_some_and(|g| *g != kernel::Continuity::G0) {
+                    kernel::loft_blend::section_frames(&b, edges, leave, stations)?
+                } else {
+                    kernel::loft_blend::section_positions(&b, edges, leave, stations)?
+                });
             }
             Piece::Points(pts) => frames.push(point_frames(pts, leave, stations)?),
         }
