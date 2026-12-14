@@ -2538,14 +2538,16 @@ jobs:
         run: cargo test --workspace --exclude goldens --profile goldens --doc
       # The tests of the `profile` feature (the profiler's own, and the ones that count a kernel's
       # calls through it) build only with it, so the archive the shards run leaves them out. Only
-      # the test targets that hold them, so the rest of the workspace's tests are not built twice.
+      # the test targets that hold them, so the rest of the workspace's tests are not built twice:
+      # ops' check_cost, proof_reuse, profile_hook and prism modules (all in its `ops` binary) and
+      # the kernel library's profiler tests.
       - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-nextest@0.9.150
       - name: Tests of the profile feature
         run: |
-          cargo nextest run --cargo-profile goldens --no-tests=fail -p solidcore-ops --features profile \
-            --test check_cost --test proof_reuse --test profile_hook --test prism
+          cargo nextest run --cargo-profile goldens --no-tests=fail -p solidcore-ops --features profile --test ops \
+            -E 'test(/^(check_cost|proof_reuse|profile_hook|prism)::/)'
           cargo nextest run --cargo-profile goldens --no-tests=fail -p solidcore-kernel --features profile --lib \
             -E 'test(/^profile::/) | test(/::the_memo_off_switch_runs_every_search$/)'
       # The solids report exits 1 while any primitive fails, so only a crash or a missing JSON fails.
