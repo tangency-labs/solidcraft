@@ -325,7 +325,7 @@ pub fn apply_deformed_geometry(
     >,
     mapped_surfaces: std::collections::BTreeMap<
         crate::topology::FaceId,
-        crate::surface::surface::p2::Surface,
+        Surface,
     >,
     rebuild_faces: &std::collections::BTreeSet<crate::topology::FaceId>,
 ) -> Result<()> {
@@ -991,7 +991,6 @@ mod tests {
         domain: crate::geom::extent2d::Extent2d,
         inside_out: bool,
     ) -> Brep {
-        use crate::surface::surface::p2::Surface;
         use crate::surface::torus::{Torus, TorusOptions};
         use crate::topology::brep::p2::ArenaNotifyState;
         use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};

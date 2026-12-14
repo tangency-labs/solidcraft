@@ -2951,6 +2951,7 @@ mod tests {
     /// revolution, not as a spindle torus.
     #[test]
     fn a_revolved_arc_is_recognised_as_a_surface_of_revolution() {
+        use crate::surface::surface::SurfaceKind;
         let k = Kernel::default();
         let frame = Axis2Placement::new(Point3::new(-16.0, 0.0, 33.0), Vec3::X, Vec3::Z);
         let meridian = BSplineCurve::create_circle_segment(
