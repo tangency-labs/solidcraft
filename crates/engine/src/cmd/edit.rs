@@ -663,7 +663,9 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
-    s.rebuild_from_nothing();
+    // Kept apart from what was kept before: built from nothing, it takes none of it.
+    let kept = s.model.kept().map(|k| k.rebuilt());
+    s.rebuild_from_nothing(kept);
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     reply("timeline.compute_all", TimelineComputeAllResult { features: s.model.results.len(), errors, param_warnings: Vec::new() })
 }

@@ -3777,7 +3777,7 @@ impl Session {
         // A rebuild beside the window ran on the kernel before: it is started again on this one
         // once the design is rebuilt, so it never brings that kernel's model back.
         let rechecking = self.recheck.take().is_some();
-        self.rebuild_from_nothing();
+        self.rebuild_from_nothing(None);
         if rechecking {
             self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
         }
@@ -3785,10 +3785,13 @@ impl Session {
 
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
     /// validation, and nothing taken from the configuration rows built before (`config.activate`)
-    /// or the clearance and interference checks.
-    pub(crate) fn rebuild_from_nothing(&mut self) {
+    /// or the clearance and interference checks. The fresh model keeps its results in `kept`, if
+    /// given ([`Model::keep`]): a rebuild evaluated ahead on a copy keeps there what it builds,
+    /// and the run that follows here takes it rather than building it all again on the window.
+    pub(crate) fn rebuild_from_nothing(&mut self, kept: Option<Arc<solidcraft_doc::KeptResults>>) {
         let validation = self.validation();
         self.model = Model::new();
+        self.model.keep(kept);
         self.row_models.clear();
         if let Ok(mut cache) = self.clearance_cache.lock() {
             cache.clear();

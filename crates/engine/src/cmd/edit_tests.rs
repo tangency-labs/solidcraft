@@ -5651,6 +5651,104 @@ fn a_body_named_with_the_history_rolled_back_skips_the_names_of_later_bodies() {
     assert!((volume(&reopened, "B") - before).abs() < 1e-6);
 }
 
+/// The design the `timeline.compute_all` tests evaluate ahead: a box of length `len` with a boss
+/// joined on it and a hole cut through both.
+fn compute_all_design() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "len", "expression": "60 mm"}));
+    run(&mut s, "solid.box", json!({"length": "len", "width": 20, "height": 10}));
+    run(&mut s, "solid.box", json!({"corner": [5, 5, 10], "length": 10, "width": 10, "height": 5, "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"base": [10, 10, -1], "axis": [0, 0, 1], "radius": 2, "height": 20, "operation": "cut"}));
+    s
+}
+
+/// `timeline.compute_all` evaluated ahead on a copy ([`Session::ahead`]) keeps what it builds
+/// from nothing: the run that follows here takes it and builds nothing again, and answers as a
+/// rebuild started here does. The copy still builds every feature, taking none of what a command
+/// before it in the batch kept.
+#[test]
+fn compute_all_evaluated_ahead_is_not_built_again_by_the_run_that_follows() {
+    let design = compute_all_design;
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let change = ("parameters.change".to_string(), json!({"name": "len", "expression": "70 mm"}));
+    let compute_all = ("timeline.compute_all".to_string(), json!({}));
+    for batch in [vec![compute_all.clone()], vec![change, compute_all]] {
+        // The same batch run here alone, with nothing computed ahead.
+        let mut direct = design();
+        let want: Vec<Value> = batch.iter().map(|(id, p)| run(&mut direct, id, p.clone())).collect();
+        assert!(direct.model.recomputed >= direct.doc.features.len(), "a rebuild here builds every feature");
+
+        let mut s = design();
+        let ahead = s.ahead();
+        let kept = ahead.kept();
+        let evaluated = ahead.evaluate(&batch).unwrap();
+        assert!(evaluated.0.recomputed >= s.doc.features.len(), "{batch:?}: the copy builds every feature from nothing");
+        s.model.keep(Some(kept));
+        let got: Vec<Value> = batch.iter().map(|(id, p)| run(&mut s, id, p.clone())).collect();
+        s.model.keep(None);
+        assert_eq!(s.model.recomputed, 0, "{batch:?}: the rebuild ahead is taken, nothing is built again");
+        assert_eq!(got.last(), want.last(), "{batch:?}: the same answer");
+        assert_eq!(s.model.results.len(), direct.model.results.len());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        assert!((volume(&mut s) - volume(&mut direct)).abs() < 1e-6, "{batch:?}: the same design");
+    }
+}
+
+/// Each `timeline.compute_all` of a batch evaluated ahead keeps its rebuild in a store of its own
+/// (`KeptResults::rebuilt`), and every one of them is charged against the byte budget of the store
+/// the batch was handed: what the batch keeps across them stays within that one budget (it held a
+/// full budget per rebuild), and the run that follows here builds again what was not kept, with
+/// the same answer and design as the batch run here alone.
+#[test]
+fn compute_alls_in_one_batch_keep_within_one_byte_budget() {
+    use solidcraft_doc::KeptResults;
+    use std::sync::Arc;
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let change = ("parameters.change".to_string(), json!({"name": "len", "expression": "70 mm"}));
+    let compute_all = ("timeline.compute_all".to_string(), json!({}));
+    for batch in [vec![compute_all.clone(), compute_all.clone()], vec![change, compute_all.clone(), compute_all.clone(), compute_all]] {
+        let rebuilds = batch.iter().filter(|(id, _)| id == "timeline.compute_all").count();
+        // The batch evaluated ahead keeping in a store of `budget` bytes, then run here with it.
+        let replay = |budget: usize| {
+            let mut s = compute_all_design();
+            let mut ahead = s.ahead();
+            let kept = Arc::new(KeptResults::with_budget(budget));
+            ahead.0.model.keep(Some(Arc::clone(&kept)));
+            let _evaluated = ahead.evaluate(&batch).unwrap();
+            s.model.keep(Some(Arc::clone(&kept)));
+            let got: Vec<Value> = batch.iter().map(|(id, p)| run(&mut s, id, p.clone())).collect();
+            s.model.keep(None);
+            // The store handed in, then the one each rebuild kept in.
+            let mut stores = vec![kept];
+            for _ in 0..rebuilds {
+                let next = stores.last().unwrap().rebuilt();
+                stores.push(next);
+            }
+            let held: Vec<usize> = stores.iter().map(|k| k.bytes()).collect();
+            (s, held, stores[0].held_bytes(), got)
+        };
+        let mut direct = compute_all_design();
+        let want: Vec<Value> = batch.iter().map(|(id, p)| run(&mut direct, id, p.clone())).collect();
+
+        // With room for everything, every rebuild keeps all it built and nothing is built again.
+        let (whole, held, _, _) = replay(usize::MAX);
+        assert_eq!(whole.model.recomputed, 0, "{batch:?}: the last rebuild ahead is taken");
+        assert!(held[1..].iter().all(|b| *b > 0), "{batch:?}: every rebuild keeps what it built: {held:?}");
+        let all: usize = held.iter().sum();
+
+        // Two thirds of that: no more is kept across the batch's stores, and the run gives the same
+        // answer and design.
+        let budget = all / 3 * 2;
+        let (mut s, held, counted, got) = replay(budget);
+        assert!(held.iter().sum::<usize>() <= budget, "{batch:?}: {held:?} kept past one budget of {budget}");
+        assert_eq!(held.iter().sum::<usize>(), counted, "{batch:?}: one count for every store");
+        assert_eq!(got.last(), want.last(), "{batch:?}: the same answer");
+        assert_eq!(s.model.results.len(), direct.model.results.len());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        assert!((volume(&mut s) - volume(&mut direct)).abs() < 1e-6, "{batch:?}: the same design");
+    }
+}
+
 /// An error that names another feature takes that feature's new name at once, and keeps it
 /// through a later suppress and an undo: the cached result does not bring back the old name.
 #[test]
