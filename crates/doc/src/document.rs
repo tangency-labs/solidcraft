@@ -1403,6 +1403,8 @@ pub enum FeatureKind {
         to: Option<FacePick>,
         /// To Object on a construction plane through the axis or a construction point (#8527),
         /// found again on each evaluation so the revolve follows it; `to` then holds a point on it.
+        /// A plane that does not hold the axis, or a planar face (a face plane picked by a point
+        /// on it), ends the solid in that plane: each point of the profile turns until it meets it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_ref: Option<ObjectRef>,
     },
@@ -3139,6 +3141,17 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "End extension")]
         end_extension: Option<Expr>,
+        /// These flanges' bends unfold by a K-factor of their own, in place of the sheet's rule's
+        /// (#32315): `k_factor`, from 0 to 1, or `bend_allowance`, the flat length of each bend at
+        /// its own angle, which gives the bend the K-factor `(BA / θ − R) / T` (outside 0 to 1
+        /// where a shop's measured allowance is). One of them at most; none follows the rule.
+        /// Walked last, so the inputs before them keep their names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(unitless = "K-factor")]
+        k_factor: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Bend allowance")]
+        bend_allowance: Option<Expr>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {

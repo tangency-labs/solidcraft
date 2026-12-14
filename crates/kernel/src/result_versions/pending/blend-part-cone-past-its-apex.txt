@@ -1,0 +1,1 @@
+blend: an offset made for a blend that takes part of a turn of a cone past its apex builds the cone over its own sweep, not over a full turn (#31521)

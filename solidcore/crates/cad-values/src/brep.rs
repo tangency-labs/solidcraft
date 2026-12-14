@@ -11,11 +11,12 @@
 //! bounds are its `interval`, a face's its `domain` and loops.
 use serde::{Deserialize, Serialize};
 
-pub mod blend;
+/// A blend face's definition, also reachable here as `brep::blend`.
+pub use crate::blend;
 mod curve2;
-pub mod envelope;
 mod footprint;
-pub mod history;
+/// A body's face and edge history, also reachable here as `brep::history`.
+pub use crate::history;
 pub mod part;
 pub mod sweep;
 mod topology;
@@ -369,9 +370,18 @@ pub enum Surface {
 }
 
 /// Why a record is refused.
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("portable B-rep: {0}")]
+#[derive(Clone, Debug)]
 pub struct Invalid(pub &'static str);
+
+// Written by hand so cad-values keeps serde as its only dependency; the message is the one the
+// record gave.
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "portable B-rep: {}", self.0)
+    }
+}
+
+impl std::error::Error for Invalid {}
 
 /// A record check's result.
 pub type Result<T> = std::result::Result<T, Invalid>;

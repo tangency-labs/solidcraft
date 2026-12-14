@@ -180,17 +180,17 @@ struct Shape {
 /// What [`Torus::of_support`] reads off a form about a support's axis
 /// (`Torus::conventions_on`).
 #[derive(Debug, Clone, Copy)]
-struct Conventions {
+pub(crate) struct Conventions {
     /// The form's v is the sweep direction.
-    swap_uv: bool,
+    pub(crate) swap_uv: bool,
     /// The tube runs against the frame.
-    inside_out: bool,
+    pub(crate) inside_out: bool,
     /// The first meridian's direction square to the axis.
-    x: Vec3,
+    pub(crate) x: Vec3,
     /// The axis crossed with `x`.
-    y: Vec3,
+    pub(crate) y: Vec3,
     /// The sweep's interval from `x`, in degrees.
-    sweep: Extent1d,
+    pub(crate) sweep: Extent1d,
 }
 
 /// A torus (`SmTorus`): the surface of revolution of a minor circle of radius
@@ -637,13 +637,16 @@ impl Torus {
     ///   above `r² - R²`. Every point of a ring torus is. It is read at the meridian's point
     ///   farthest from the axis (of its start, its end and its point at 0.45).
     ///
+    /// A sphere is read as the torus of `major` 0 ([`super::sphere::Sphere::of_support`]): its
+    /// meridian's centre is on the axis, and the meridian never crosses to the far side of it.
+    ///
     /// `None` where the form is not rational of degree 2 both ways, has no net, or an end
     /// meridian has no point off the axis.
     ///
     /// # Errors
     ///
     /// Those of the form's control net, its first meridian's extraction and evaluation.
-    fn conventions_on(
+    pub(crate) fn conventions_on(
         k: &Kernel,
         placement: &Axis2Placement,
         major: f64,
@@ -778,7 +781,7 @@ impl Torus {
             return Ok(None);
         };
         let reach = far - origin;
-        let toward = if reach.dot(reach) + major * major - minor * minor > 0.0 {
+        let toward = if major == 0.0 || reach.dot(reach) + major * major - minor * minor > 0.0 {
             out
         } else {
             out * -1.0
@@ -872,55 +875,6 @@ impl Torus {
         self.minor_radius = minor;
         self.base.base = form;
         self.rebuild_polar_converter(k)
-    }
-
-    /// Not upstream: the torus of a label's own numbers (a placement and two radii) on the
-    /// face's NURBS form `form`, for a reader that works a torus back out of the form
-    /// ([`Self::is_nurb_surface_torus`], as SMLib's flat arrays are read) and has `found` that
-    /// one, where such a reader needs the label: `found` is missing, or the form does not prove
-    /// it ([`AnalyticSupport::proved_on`]: the form lies on it and it evaluates as the form).
-    ///
-    /// A torus worked back out of its form is good only to the form's rounding over the square
-    /// of the arc its tube shows. A 1.2 degree arc of a tube of radius 13.7 comes back 3e-10
-    /// to 5e-10 off the form it was found in, which a body's own check then refuses, and
-    /// under about 0.3 degrees none is found. The label's numbers are the ones the torus was
-    /// made with. They are taken as the record's reader takes a label
-    /// ([`crate::surface::face_surface`], owner 22254): only where the kernel proves the form
-    /// on them (`AnalyticSupport::build`: the form lies on the torus, and the torus evaluates
-    /// as the form at the form's own parameters).
-    ///
-    /// `None` where the form proves `found` (the reader keeps `found`, to the last bit) and
-    /// where the form does not prove the label (the label gives the reader no torus).
-    ///
-    /// # Errors
-    ///
-    /// Those of [`AnalyticSupport::proved_on`]. From the proof of the label only an
-    /// unported path or a cancellation ([`SolidError::is_unported_or_cancelled`]): a label
-    /// its form does not prove is no torus, as it is none for the record's reader.
-    pub fn from_label_unless_found_stands(
-        k: &Kernel,
-        placement: Axis2Placement,
-        major: f64,
-        minor: f64,
-        form: &BSplineSurface,
-        found: Option<&crate::surface::surface::Surface>,
-    ) -> Result<Option<crate::surface::surface::Surface>> {
-        use crate::surface::implicit::AnalyticSupport;
-        if let Some(found) = found {
-            if AnalyticSupport::proved_on(k, found, form)? {
-                return Ok(None);
-            }
-        }
-        let label = AnalyticSupport::Torus {
-            placement,
-            major_radius: major,
-            minor_radius: minor,
-        };
-        match label.build(k, form.copy()) {
-            Ok(torus) => Ok(Some(torus)),
-            Err(e) if e.is_unported_or_cancelled() => Err(e),
-            Err(_) => Ok(None),
-        }
     }
 
     /// `RebuildPolarConverter` with the torus's iso circles.
