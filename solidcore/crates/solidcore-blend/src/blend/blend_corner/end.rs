@@ -71,6 +71,7 @@ use crate::error::blend::{
 use crate::error::topology::TopologyFailure;
 use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::assert_array::c_general;
+use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::zone_tol3d;
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -4584,20 +4585,18 @@ fn rail_gap(k: &Kernel, curve: &Curve, p: Point3) -> Result<(f64, f64)> {
     })
 }
 
-/// Not the fork's (#32020): of the pieces of the side edge of `side_eu`, which seams split
-/// ([`side_edgeuse_across_seam_vertex`]), the one that comes nearest the rail, over
-/// [`NEAREST_APPROACH_SAMPLES`] samples of each. The pieces are walked both ways from
-/// `side_eu`, any one of them.
+/// Not the fork's (#32020): the pieces the side edge of `side_eu` is split into by seams
+/// ([`side_edgeuse_across_seam_vertex`]), walked both ways from `side_eu`, any one of them,
+/// which comes first.
 ///
 /// # Errors
-/// Those of the topology walk and of the evaluations.
-fn side_piece_nearest_rail(
+/// Those of the topology walk.
+fn side_edge_pieces(
     k: &Kernel,
     target: &mut Brep,
     corner: &FilletCorner,
-    rail_curve: &Curve,
     side_eu: EdgeuseId,
-) -> Result<EdgeId> {
+) -> Result<Vec<EdgeId>> {
     let tol_deg = rad_to_deg(corner.tangency_tol_radians);
     let first = eu1::edge(target, side_eu)?.ok_or_else(nul)?;
     let mut pieces = vec![first];
@@ -4619,19 +4618,60 @@ fn side_piece_nearest_rail(
             );
         }
     }
-    let mut best = (BIG_DOUBLE, first);
-    for e in pieces {
-        let curve = edge::evaluation_curve(target, e)?.ok_or_else(nul)?;
-        let ivl = edge::interval(target, e)?;
-        for i in 0..=NEAREST_APPROACH_SAMPLES {
-            let t = ivl.evaluate((i as f64) / (NEAREST_APPROACH_SAMPLES as f64));
-            let (gap, _) = rail_gap(k, rail_curve, curve.evaluate_point(k, t)?)?;
-            if gap < best.0 {
-                best = (gap, e);
-            }
+    Ok(pieces)
+}
+
+/// Where the curve `side_curve`, over `side_ivl`, comes nearest the rail: the distance and the
+/// parameter there, from the nearest of [`NEAREST_APPROACH_SAMPLES`] samples by the golden
+/// section between its neighbours. `None` where no sample has a foot on the rail.
+///
+/// # Errors
+/// Those of the evaluations.
+fn nearest_approach(
+    k: &Kernel,
+    rail_curve: &Curve,
+    side_curve: &Curve,
+    side_ivl: &Extent1d,
+) -> Result<Option<(f64, f64)>> {
+    let gap_at = |t: f64| -> Result<f64> {
+        Ok(rail_gap(k, rail_curve, side_curve.evaluate_point(k, t)?)?.0)
+    };
+    let mut best = (BIG_DOUBLE, side_ivl.min());
+    let mut lo = side_ivl.min();
+    let mut hi = side_ivl.max();
+    let step = (side_ivl.max() - side_ivl.min()) / (NEAREST_APPROACH_SAMPLES as f64);
+    for i in 0..=NEAREST_APPROACH_SAMPLES {
+        let t = (side_ivl.min() + step * (i as f64)).min(side_ivl.max());
+        let gap = gap_at(t)?;
+        if gap < best.0 {
+            best = (gap, t);
+            lo = (t - step).max(side_ivl.min());
+            hi = (t + step).min(side_ivl.max());
         }
     }
-    Ok(best.1)
+    if best.0 >= BIG_DOUBLE {
+        return Ok(None);
+    }
+    let gold = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut c = hi - gold * (hi - lo);
+    let mut e = lo + gold * (hi - lo);
+    let (mut at_c, mut at_e) = (gap_at(c)?, gap_at(e)?);
+    for _ in 0..END_FACE_SOLVE_STEPS {
+        if at_c <= at_e {
+            hi = e;
+            e = c;
+            at_e = at_c;
+            c = hi - gold * (hi - lo);
+            at_c = gap_at(c)?;
+        } else {
+            lo = c;
+            c = e;
+            at_c = at_e;
+            e = lo + gold * (hi - lo);
+            at_e = gap_at(e)?;
+        }
+    }
+    Ok(Some(if at_c <= at_e { (at_c, c) } else { (at_e, e) }))
 }
 
 /// Samples of the side edge the search for its nearest approach to the rail starts from.
@@ -4738,10 +4778,25 @@ fn cap_end_whose_rail_misses_side_edge(
     let rail_curve = edge::curve(pseudo.brep(), rail)?.ok_or_else(nul)?.clone();
     // the End at the side edge's other end, whose blend this one may meet (#32020)
     let facing = pseudo.fillet_vertex(miss_fv)?.facing_end;
-    let side_edge = if facing.is_some() {
-        side_piece_nearest_rail(k, target, corner, &rail_curve, side_eu)?
+    let pieces = if facing.is_some() {
+        side_edge_pieces(k, target, corner, side_eu)?
     } else {
-        eu1::edge(target, side_eu)?.ok_or_else(nul)?
+        vec![eu1::edge(target, side_eu)?.ok_or_else(nul)?]
+    };
+    // Q, the side edge's point nearest the rail, over all its pieces: where a seam lies beside
+    // it, the pieces on both sides of the seam have the seam's vertex as their nearest sample
+    let mut nearest: Option<(f64, f64, EdgeId)> = None;
+    for piece in pieces {
+        let curve = edge::evaluation_curve(target, piece)?.ok_or_else(nul)?;
+        let ivl = edge::interval(target, piece)?;
+        if let Some((gap, t)) = nearest_approach(k, &rail_curve, &curve, &ivl)? {
+            if nearest.is_none_or(|(least, _, _)| gap < least) {
+                nearest = Some((gap, t, piece));
+            }
+        }
+    }
+    let Some((_, t_q, side_edge)) = nearest else {
+        return Ok(MissedEnd::NotTaken);
     };
     let side_curve = edge::evaluation_curve(target, side_edge)?.ok_or_else(nul)?;
     let side_ivl = edge::interval(target, side_edge)?;
@@ -4757,49 +4812,9 @@ fn cap_end_whose_rail_misses_side_edge(
         return Ok(MissedEnd::NotTaken);
     }
 
-    // Q, the side edge's point nearest the rail, and T, its foot on the rail: the nearest of
-    // the samples, then the golden section between its neighbours
-    let gap_at = |k: &Kernel, t: f64| -> Result<(f64, f64)> {
-        rail_gap(k, &rail_curve, side_curve.evaluate_point(k, t)?)
-    };
-    let mut best = (BIG_DOUBLE, side_ivl.min());
-    let mut lo = side_ivl.min();
-    let mut hi = side_ivl.max();
-    let step = (side_ivl.max() - side_ivl.min()) / (NEAREST_APPROACH_SAMPLES as f64);
-    for i in 0..=NEAREST_APPROACH_SAMPLES {
-        let t = (side_ivl.min() + step * (i as f64)).min(side_ivl.max());
-        let (gap, _) = gap_at(k, t)?;
-        if gap < best.0 {
-            best = (gap, t);
-            lo = (t - step).max(side_ivl.min());
-            hi = (t + step).min(side_ivl.max());
-        }
-    }
-    if best.0 >= BIG_DOUBLE {
-        return Ok(MissedEnd::NotTaken);
-    }
-    let gold = 0.5 * (5.0_f64.sqrt() - 1.0);
-    let mut c = hi - gold * (hi - lo);
-    let mut e = lo + gold * (hi - lo);
-    let (mut at_c, mut at_e) = (gap_at(k, c)?.0, gap_at(k, e)?.0);
-    for _ in 0..END_FACE_SOLVE_STEPS {
-        if at_c <= at_e {
-            hi = e;
-            e = c;
-            at_e = at_c;
-            c = hi - gold * (hi - lo);
-            at_c = gap_at(k, c)?.0;
-        } else {
-            lo = c;
-            c = e;
-            at_c = at_e;
-            e = lo + gold * (hi - lo);
-            at_e = gap_at(k, e)?.0;
-        }
-    }
-    let t_q = if at_c <= at_e { c } else { e };
-    let (gap, t_t) = gap_at(k, t_q)?;
+    // and T, its foot on the rail
     let q = side_curve.evaluate_point(k, t_q)?;
+    let (gap, t_t) = rail_gap(k, &rail_curve, q)?;
     let t_pt = rail_curve.evaluate_point(k, t_t)?;
     let at_vertex = vertex::point(target, vertex)?;
     let corner_id = pseudo
