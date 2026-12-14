@@ -9012,6 +9012,30 @@ fn a_draft_refused_at_a_face_lists_the_face_and_keeps_its_code() {
     assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "nothing changes");
 }
 
+/// The same refusal reached by redefining a built draft (`timeline.redefine`, the marker at the
+/// end, as a script or an agent edits it): the post drafted 5° builds, and redefined to 20° the
+/// error lists the -X wall with its code, as the draft's own command does (the redefine runs the
+/// constructor in the draft's place, which refuses it there); the 5° draft stays.
+#[test]
+fn a_draft_redefined_to_a_refused_angle_lists_the_face() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
+    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "5 deg", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
+    let redefine =
+        json!({"feature": "Taper", "command": "solid.draft", "params": {"faces": faces, "angle": "20 deg", "neutral": "XY", "body": "Post"}});
+    let e = s.execute("timeline.redefine", &redefine).unwrap_err();
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::EdgeVanishes);
+    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
+    assert_eq!((face.name.as_str(), face.feature.as_deref()), ("F1:-x", Some("Box1")));
+    assert!(e.error_code().is_some_and(|c| c.class == "refusal"), "{:?}", e.error_code());
+    assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "the 5° draft stays");
+}
+
 /// A wedge whose top face slopes across the axis of a Ø4.2 x 15 hole at the origin, the hole
 /// naming the wedge alone, and `Block`, another body, inside the wedge beside the entry point:
 /// from y = -1 out and up to 0.5 mm over the entry face's plane.

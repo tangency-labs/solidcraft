@@ -22,16 +22,14 @@ pub(crate) fn of_kernel(doc: &Document, mb: &ModelBody, e: KernelError, head: Re
     let names = crate::naming::face_names(mb);
     let name = names.get(face).cloned().unwrap_or_else(|| format!("face {face}"));
     let feature = made_by(doc, &name);
-    // what kind of face, from the kernel's facts about it against the pull. A cancelled job's
-    // answer is no answer: its error goes back as the kernel's, not kept as the refusal. Any
-    // other failure (a body the kernel can't read exactly, a fact it can't prove) leaves the
-    // face listed and lit, named by its name alone.
-    let facts = match kernel::pull_side_facts(&mb.body, pull) {
-        Ok(facts) => Some(facts),
-        Err(stop) if kernel::stop_token().is_some_and(|t| t.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled() => {
-            return DocError::Kernel(stop);
-        }
-        Err(_) => None,
+    // The refusal's code, read before the facts below: `code_for` reads the thread's last
+    // translated failure, which another kernel call can replace.
+    let code = kernel::failure::code_for(&e);
+    // what kind of face, from the kernel's facts about it against the pull
+    let cancelled = || kernel::stop_token().is_some_and(|t| t.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled();
+    let facts = match facts_or_none(kernel::pull_side_facts(&mb.body, pull), cancelled()) {
+        Ok(facts) => facts,
+        Err(stop) => return DocError::Kernel(stop),
     };
     let kind = kind_of(facts.as_ref().and_then(|f| f.get(face)), &name);
     let why = match cause {
@@ -43,7 +41,6 @@ pub(crate) fn of_kernel(doc: &Document, mb: &ModelBody, e: KernelError, head: Re
         Some(OffsetCause::NotManifold) => RefusedWhy::NotManifold,
         _ => RefusedWhy::Other,
     };
-    let code = kernel::failure::code_for(&e);
     let message = e.to_string();
     let faces = RefusedFaces {
         body: mb.name.clone(),
@@ -51,6 +48,36 @@ pub(crate) fn of_kernel(doc: &Document, mb: &ModelBody, e: KernelError, head: Re
         groups: vec![RefusedGroup { why, faces: vec![RefusedFace { face, name, feature, kind }], move_before: Vec::new() }],
     };
     DocError::RefusedFaces { message, faces: Box::new(faces), code }
+}
+
+/// The kernel's facts about a body's faces (`facts`, its answer), or none where it couldn't give
+/// them: the face is then listed and lit by its name alone. A cancelled job's answer
+/// (`cancelled`) is no answer, and a panic the kernel caught is its bug, not a fact it couldn't
+/// prove: each goes back as the kernel's error, in place of the refusal.
+fn facts_or_none(facts: Result<Vec<FaceFacts>, KernelError>, cancelled: bool) -> Result<Option<Vec<FaceFacts>>, KernelError> {
+    match facts {
+        Ok(facts) => Ok(Some(facts)),
+        Err(stop) if cancelled => Err(stop),
+        Err(internal @ KernelError::Internal(_)) => Err(internal),
+        // A body the kernel can't read exactly (a mesh, a record it refuses), a pull it can't
+        // take, or a fact it can't prove; the rest are kinds the facts query doesn't make.
+        Err(
+            KernelError::Invalid(_)
+            | KernelError::CoordinateCeiling
+            | KernelError::HalfSpaceOutOfRange
+            | KernelError::Failed(_)
+            | KernelError::GrazingCut { .. }
+            | KernelError::Wrapper { .. }
+            | KernelError::TooLarge(_)
+            | KernelError::Lip(_)
+            | KernelError::Repair(_)
+            | KernelError::Heal(_)
+            | KernelError::Dome(_)
+            | KernelError::WallFolds { .. }
+            | KernelError::Datum(_)
+            | KernelError::Refused { .. },
+        ) => Ok(None),
+    }
 }
 
 /// The name of the feature a face named `name` (`F15:side`) was made by, where the design has it.
@@ -115,5 +142,20 @@ mod tests {
         assert_eq!(kind(Lie::Along, Shape::Cylinder, Catch::Free, "F5:blend:F2:top|F3:side"), RefusedKind::Round);
         assert_eq!(kind_of(None, "F5:blend(F2:top|F3:side)"), RefusedKind::Round);
         assert_eq!(kind_of(None, "F1:-x"), RefusedKind::Face);
+    }
+
+    /// The facts' failures: a body the kernel can't read leaves the face named by its name alone;
+    /// a panic the kernel caught, and any failure of a cancelled job, go back as the kernel's
+    /// error instead of the refusal.
+    #[test]
+    fn a_caught_panic_or_a_cancel_reading_the_facts_is_not_a_face_without_facts() {
+        let unread = || KernelError::Failed("pull side: the body has no exact faces".into());
+        assert!(matches!(facts_or_none(Err(unread()), false), Ok(None)));
+        assert!(matches!(facts_or_none(Err(KernelError::Invalid("pull side: a pull with no direction".into())), false), Ok(None)));
+        let panicked = KernelError::Internal("pull side: boom".into());
+        assert_eq!(facts_or_none(Err(panicked.clone()), false), Err(panicked));
+        assert_eq!(facts_or_none(Err(unread()), true), Err(unread()));
+        let one = vec![facts(Lie::Along, Shape::Plane, Catch::Free)];
+        assert!(matches!(facts_or_none(Ok(one), false), Ok(Some(f)) if f.len() == 1));
     }
 }
