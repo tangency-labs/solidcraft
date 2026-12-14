@@ -963,6 +963,67 @@ fn an_angle_at_a_pitch_circles_centre_reads_between_its_holes() {
     assert_eq!(*on, copied_circle, "on the circle's copy");
     assert!((value(&run(&mut s, DIMENSION_INSPECT, json!({"dimension": ids::encode(at_copy.id)}))) - 120.0).abs() < 1e-6);
 }
+const DIMENSION_REPAIR: &str = "drawing.dimension.repair";
+
+/// A dimension on a deleted centre annotation is repaired by naming another of the view's (#32487):
+/// a distance's lost mark by another mark, a PCD's lost circle by a new one, and an angle's lost
+/// centre line by another line. It keeps its id, and the repair is one undo step. An end still
+/// there, a model pick, an annotation the drawing doesn't have and a radius as a distance's end are
+/// refused without a change.
+#[test]
+fn a_dimension_on_a_deleted_centre_annotation_is_repaired_by_naming_another() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 90.0));
+    let on_view = ids::encode(view);
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let mark = |s: &mut Session, rim: usize| {
+        run(s, ADD, json!({"view": on_view, "edge": {"body": "Plate", "index": rims[rim]}, "overshoot_mm": 2.0}))["mark"].clone()
+    };
+    let (gone, other) = (mark(&mut s, 0), mark(&mut s, 1));
+    let to_circle = run(&mut s, DIMENSION_ADD, centres(view, json!({"mark": gone}), json!({"circle": circle})))["dimension"].clone();
+    run(&mut s, REMOVE, json!({"mark": gone}));
+    let status = |s: &mut Session, id: &Value| run(s, DIMENSION_INSPECT, json!({"dimension": id}))["status"].clone();
+    assert_eq!(status(&mut s, &to_circle), "lost");
+
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let repair = |slot: &str, pick: Value| json!({"dimension": to_circle, "slot": slot, "pick": pick});
+    let refused = |s: &mut Session, p: Value| s.execute(DIMENSION_REPAIR, &p).unwrap_err().to_string();
+    let why = refused(&mut s, repair("b", json!({"centre": {"circle": circle}})));
+    assert!(why.contains("this centre annotation is still there"), "{why}");
+    let why = refused(&mut s, repair("a", json!({"edge": [50, 0, 80]})));
+    assert!(why.contains("give {centre: …}"), "{why}");
+    let why = refused(&mut s, repair("a", json!({"centre": {"mark": on_view}})));
+    assert!(why.contains("the drawing has no centre mark"), "{why}");
+    let why = refused(&mut s, repair("a", json!({"centre": {"radius": {"circle": circle, "hole": 0}}})));
+    assert!(why.contains("a radius is only an angle's line"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "a refusal changes nothing");
+
+    let repaired = run(&mut s, DIMENSION_REPAIR, repair("a", json!({"centre": {"mark": other}})));
+    assert_eq!((repaired["status"].as_str(), repaired["text"].as_str()), (Some("ok"), Some("30.00")), "{repaired}");
+    assert_eq!(repaired["dimension"], to_circle, "the same dimension");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(status(&mut s, &to_circle), "lost", "one undo step");
+
+    let pcd = run(&mut s, DIMENSION_ADD, pitch(view, &circle, None))["dimension"].clone();
+    run(&mut s, "drawing.center_circle.remove", json!({"circle": circle}));
+    let again = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    let repaired = run(&mut s, DIMENSION_REPAIR, json!({"dimension": pcd, "slot": "circle", "pick": {"centre": {"circle": again}}}));
+    assert_eq!((repaired["status"].as_str(), repaired["text"].as_str()), (Some("ok"), Some("Ø60.00 PCD")), "{repaired}");
+
+    let centre = |rim: usize| json!({"centre": {"body": "Plate", "index": rim}});
+    let line = |s: &mut Session, a: usize, b: usize| {
+        run(s, "drawing.center_line.add", json!({"view": on_view, "a": centre(rims[a]), "b": centre(rims[b]), "overshoot_mm": 2.0}))["line"].clone()
+    };
+    let (across, slanted) = (line(&mut s, 1, 2), line(&mut s, 0, 1));
+    let radius = json!({"radius": {"circle": again, "hole": 0}});
+    let angle = run(&mut s, DIMENSION_ADD, centre_angle(view, json!({"line": across}), radius))["dimension"].clone();
+    run(&mut s, "drawing.center_line.remove", json!({"line": across}));
+    assert_eq!(status(&mut s, &angle), "lost");
+    let why = refused(&mut s, json!({"dimension": angle, "slot": "a", "pick": {"centre": {"mark": other}}}));
+    assert!(why.contains("an angle's line is a centre line or a pitch circle's radius"), "{why}");
+    let repaired = run(&mut s, DIMENSION_REPAIR, json!({"dimension": angle, "slot": "a", "pick": {"centre": {"line": slanted}}}));
+    assert_eq!(repaired["status"], "ok", "{repaired}");
+    assert!((repaired["value"].as_f64().unwrap() - 30.0).abs() < 1e-6, "the radius and the slanted line: {repaired}");
+}
 const FROM_HOLES: &str = "drawing.center_marks.from_holes";
 
 /// Adding, inspecting and making pitch circles read the model, so a stale one is brought up to date

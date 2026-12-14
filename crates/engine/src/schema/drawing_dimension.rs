@@ -28,8 +28,10 @@ const LINE: &str = "a line is {edge: an edge} or {axis: a cylinder or cone face}
 const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {edge} or {axis}";
 const CORNER: &str =
     "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc} or {intersection: {a, b}}, with path?";
-const PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}; a candidate of the slot's kind passes as it stands";
-const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, or a chain's point or a set's target by its number from 0";
+const PICK: &str = "a pick is {edge: an edge}, {corner: a corner}, {face: a face} or {centre: a centre annotation}; a candidate of the slot's kind passes as it stands";
+const CENTRE_PICK: &str =
+    "a centre annotation is {mark}, {line_end: {line, end: a or b}}, {line}, {circle} or {radius: {circle, hole}}, each by its id";
+const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, `circle`, or a chain's point or a set's target by its number from 0";
 /// The most numbered slots a dimension has: a chain's points or a set's targets.
 const NUMBERED_SLOTS: usize = if MAX_CHAIN_POINTS > MAX_SET_TARGETS { MAX_CHAIN_POINTS } else { MAX_SET_TARGETS };
 
@@ -62,6 +64,20 @@ pub enum PickParam {
     Edge(EdgePick),
     Corner(CornerPick),
     Face(EdgePick),
+    Centre(CentrePickParam),
+}
+
+/// A centre annotation a repair names now, by its id, as `drawing.dimension.add` names one: a
+/// centre mark, one of a centre line's ends or the line, a pitch circle, or a pitch circle's radius
+/// through one of its holes (its number from 0).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CentrePickParam {
+    Mark(super::drawing_centre_mark::MarkId),
+    LineEnd { line: super::drawing_centre_line::LineId, end: String },
+    Line(super::drawing_centre_line::LineId),
+    Circle(super::drawing_centre_circle::CircleId),
+    Radius { circle: super::drawing_centre_circle::CircleId, hole: usize },
 }
 
 /// Which reference of a dimension a repair is for.
@@ -75,6 +91,8 @@ pub enum SlotParam {
     Origin,
     /// A chain's point or a set's target, from 0.
     Point(usize),
+    /// A pitch circle's dimension's circle.
+    Circle,
 }
 
 /// One of a cylinder's silhouettes to measure from: a face on the cylinder, and which silhouette.
@@ -194,7 +212,7 @@ fn corner_param(v: &Value) -> Result<CornerParam, String> {
 }
 
 fn pick_param(v: &Value) -> Result<PickParam, String> {
-    let o = keys(v, &["edge", "corner", "face"], PICK)?;
+    let o = keys(v, &["edge", "corner", "face", "centre"], PICK)?;
     let (kind, inner) = o.iter().next().filter(|_| o.len() == 1).ok_or_else(|| PICK.to_string())?;
     // Another part is another reference: a repair keeps the one it has.
     if inner.get("path").is_some() {
@@ -204,6 +222,7 @@ fn pick_param(v: &Value) -> Result<PickParam, String> {
         "edge" => edge_pick(inner).map(PickParam::Edge),
         "corner" => corner_param_inner(inner, true).map(|c| PickParam::Corner(c.pick)),
         "face" => pick(inner, "a face", FACE).map(PickParam::Face),
+        "centre" => CentrePickParam::deserialize(inner).map(PickParam::Centre).map_err(|_| CENTRE_PICK.to_string()),
         _ => Err(PICK.to_string()),
     }
 }
@@ -216,6 +235,7 @@ fn slot_param(v: &Value) -> Result<SlotParam, String> {
             "edge" => Ok(SlotParam::Edge),
             "face" => Ok(SlotParam::Face),
             "origin" => Ok(SlotParam::Origin),
+            "circle" => Ok(SlotParam::Circle),
             _ => Err(SLOT.to_string()),
         },
         _ => v.as_u64().and_then(|k| usize::try_from(k).ok()).filter(|k| *k < NUMBERED_SLOTS).map(SlotParam::Point).ok_or_else(|| SLOT.to_string()),
@@ -296,7 +316,7 @@ impl JsonSchema for PickParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "What a reference names now: {edge: an edge}, {corner: a corner} or {face: a face}, each as drawing.dimension.add takes it but without path (the reference keeps its own); a candidate inspect lists is one as it stands.",
+            "description": "What a reference names now: {edge: an edge}, {corner: a corner} or {face: a face}, each as drawing.dimension.add takes it but without path (the reference keeps its own); a candidate inspect lists is one as it stands. A centre annotation is named again by {centre: {mark}, {line_end: {line, end}}, {line}, {circle} or {radius: {circle, hole}}}, each by its id.",
             "type": "object"
         })
     }
@@ -308,8 +328,8 @@ impl JsonSchema for SlotParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Which of a dimension's references: `a` or `b` (a linear dimension's corners, an angle's edges, or the faces of silhouettes or of faces), `edge` (a length's or a radial dimension's), `face` (a cylinder's or a sphere's), `origin` (a set's), or a chain's point or a set's target by its number from 0.",
-            "anyOf": [{"type": "string", "enum": ["a", "b", "edge", "face", "origin"]}, {"type": "integer", "minimum": 0, "maximum": NUMBERED_SLOTS - 1}]
+            "description": "Which of a dimension's references: `a` or `b` (a linear dimension's corners, an angle's edges, or the faces of silhouettes or of faces), `edge` (a length's or a radial dimension's), `face` (a cylinder's or a sphere's), `origin` (a set's), `circle` (a pitch circle's dimension's), or a chain's point or a set's target by its number from 0.",
+            "anyOf": [{"type": "string", "enum": ["a", "b", "edge", "face", "origin", "circle"]}, {"type": "integer", "minimum": 0, "maximum": NUMBERED_SLOTS - 1}]
         })
     }
 }
