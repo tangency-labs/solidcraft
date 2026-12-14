@@ -1091,8 +1091,31 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, kind)
 }
 
+/// `names` with the names of another placement of the active component's bodies (`Sheet (Part:2)`,
+/// a copy of the part) as the bodies' own names. A feature of that component makes its result in
+/// it, so every placement shows the result where it shows the bodies. The names stay as given,
+/// and are refused below, unless they are all bodies of the active component seen in one
+/// placement: elsewhere the result would be made at the component's first placement.
+fn own_names(s: &Session, names: Vec<String>) -> Vec<String> {
+    let st = s.model.state();
+    if names.iter().all(|n| st.body(n).is_some()) {
+        return names;
+    }
+    let shown = s.placed_document().body_frames_with_source(&st);
+    let mut own = Vec::with_capacity(names.len());
+    let mut placement = None;
+    for name in &names {
+        let Some((_, body, component, path, _)) = shown.iter().find(|(world, ..)| world == name) else { return names };
+        if *component != s.active_component || *placement.get_or_insert(path) != path {
+            return names;
+        }
+        own.push(body.clone());
+    }
+    own
+}
+
 fn bodies_param(s: &Session, p: &Value, cmd: &str) -> Result<Vec<String>> {
-    let bodies = string_list(cmd, p, "bodies")?;
+    let bodies = own_names(s, string_list(cmd, p, "bodies")?);
     if bodies.is_empty() {
         return Err(bad(cmd, "`bodies` must list bodies"));
     }
@@ -1161,7 +1184,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         form_half_walls,
         form_planar_walls: planar.iter().any(|&wall| wall).then_some(planar),
         operation: operation(p, cmd)?,
-        targets: string_list(cmd, p, "targets")?.into_iter().map(BodyName).collect(),
+        targets: own_names(s, string_list(cmd, p, "targets")?).into_iter().map(BodyName).collect(),
     };
     add_feature(s, p, kind)
 }
@@ -2751,6 +2774,57 @@ mod tests {
             let kept_now = made(&s.model.state());
             assert_eq!(kept_now, made(&fresh.state()), "{bodies:?}: the kept stitch against a fresh evaluation");
             assert_ne!(kept_now.1, 7, "{bodies:?}: parted sheets are not sewn");
+        }
+    }
+
+    /// A part placed twice, edited in its copy: Stitch and Thicken take the sheets by the names
+    /// that copy shows them under (`A (Part:2)`), and the result is shown on them in both.
+    #[test]
+    fn stitch_and_thicken_take_the_sheets_of_a_copy_of_the_active_part() {
+        let low = |s: &Session, name: &str| {
+            let st = s.world_state().unwrap();
+            let bb = st.body(name).unwrap().mesh().bounds();
+            [bb.min.x.round(), bb.min.y.round(), bb.min.z.round()]
+        };
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "XY", "B", [10.0, 0.0], [20.0, 10.0]);
+        sheet(&mut s, "XY", "C", [0.0, 20.0], [5.0, 25.0]);
+        run(&mut s, "solid.box", json!({"corner": [0, 20, 0], "length": 10, "width": 10, "height": 5, "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let copy = run(&mut s, "occurrence.copy", json!({"component": "Part"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.move", json!({"occurrence": copy, "space": "world", "translate": [0, 40, 0]}));
+        let [a, b] = ["A", "B"].map(|n| s.doc.world_body_name(&s.model.state(), n, part, &[copy]));
+        assert_eq!(a, "A (Part:2)");
+
+        // With the root active the result would be made at the part's first placement: refused.
+        for (cmd, params) in
+            [("surface.stitch", json!({"bodies": [a, b]})), ("surface.thicken", json!({"bodies": [a], "thickness": 2, "operation": "new_body"}))]
+        {
+            let e = s.execute(cmd, &params).unwrap_err().to_string();
+            assert!(e.contains("no body `A (Part:2)`"), "{cmd}: {e}");
+        }
+
+        run(&mut s, "component.activate", json!({"component": "Part", "occurrence": copy, "path": [copy]}));
+        // One sheet from each placement: they are apart where they are shown.
+        let e = s.execute("surface.stitch", &json!({"bodies": ["A", b]})).unwrap_err().to_string();
+        assert!(e.contains("no body `B (Part:2)`"), "{e}");
+
+        run(&mut s, "surface.stitch", json!({"bodies": [a, b]}));
+        let slab = run(&mut s, "surface.thicken", json!({"bodies": [a], "thickness": 2, "operation": "new_body"}));
+        let slab = slab["created_bodies"][0].as_str().unwrap().to_string();
+        let on_copy = s.doc.world_body_name(&s.model.state(), &slab, part, &[copy]);
+        // A target named as the copy shows it is cut too.
+        let block = s.doc.world_body_name(&s.model.state(), "Block", part, &[copy]);
+        run(&mut s, "surface.thicken", json!({"bodies": ["C"], "thickness": 2, "operation": "cut", "targets": [block]}));
+        assert!((volume(&s, "Block") - 450.0).abs() < 1e-6, "{}", volume(&s, "Block"));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&s, &cold] {
+            // The stitched sheet, C, the block and the new slab, each in both placements.
+            assert_eq!(s.world_state().unwrap().bodies.len(), 8);
+            assert_eq!(low(s, &slab), [0.0, 0.0, 0.0]);
+            assert_eq!(low(s, &on_copy), [0.0, 40.0, 0.0]);
         }
     }
 
