@@ -2760,7 +2760,7 @@ pub(crate) fn background_checks_hold(
 /// [`offload_background_chat_control`] answers `req` beside the window on a copy of the design
 /// as it is: a plugin run, a reading on a copy, or an export while an answering place is free
 /// ([`answered_on_a_copy`]).
-fn answered_on_a_copy_now(session: &solidcraft_engine::Session, answering: usize, req: &ControlRequest, agent_off_thread: bool) -> bool {
+pub(crate) fn answered_on_a_copy_now(session: &solidcraft_engine::Session, answering: usize, req: &ControlRequest, agent_off_thread: bool) -> bool {
     // A plugin's own command (`acme.gear`) is a plugin run too: the queue makes it one
     // (`plugins::normalize_request`) only once it takes the request.
     let plugin_run = cfg!(not(target_arch = "wasm32")) && matches!(req.method.as_str(), "engine.execute" | "command") && {

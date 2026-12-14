@@ -6809,6 +6809,14 @@ impl SolveApp {
                 && self.docs.slot_for_tab(tab_id).is_some_and(|s| {
                     s.jobs.chat_jobs.answering.len() >= control_job::MAX_ANSWERING && control_job::copy_read_for(&s.session, &req).is_some()
                 }))
+            // Requests for that design wait held (for its checks, an answering place or a job): the
+            // read waits behind them, so a read sent after a design change reads the design
+            // changed, unless it is answered on a copy now.
+            && !self.docs.slot_for_tab(tab_id).is_some_and(|s| {
+                !s.jobs.chat_jobs.held.is_empty()
+                    && !(apply_off_thread.is_some()
+                        && control_job::answered_on_a_copy_now(&s.session, s.jobs.chat_jobs.answering.len(), &req, agent_off_thread))
+            })
             // It would wait for that design's checks on the window thread: it waits held instead.
             && !self.docs.slot_for_tab_mut(tab_id).is_some_and(|s| {
                 control_job::background_checks_hold(

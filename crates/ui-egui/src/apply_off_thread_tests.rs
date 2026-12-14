@@ -646,17 +646,18 @@ fn a_result_warmed_for_a_new_display_quality_is_adopted_while_another_window_dra
     h.step(&json!({"expect":{"bodies":1,"volume":13000}})).unwrap();
 }
 
-/// Like #29136, for a design in a tab in the background: the agent's requests on it that come
-/// while that design's SMLib checks run (it went to the background with them running) wait for
-/// them held in its tab's queue, not on the window thread. Frames return with the check still
-/// running and nothing answered; once it ends, the requests run in the order they came, with the
-/// answers they got when the window waited, every feature checked.
-#[test]
-fn requests_for_a_background_tab_wait_held_for_its_running_feature_checks() {
-    fn slot(h: &mut Harness, tab: u64) -> &mut crate::documents::DocSlot {
-        h.app.docs.slot_for_tab_mut(tab).expect("the first design's tab")
-    }
-    // The desktop app, an agent's design change running here.
+/// The open design in tab `tab`.
+fn slot(h: &mut Harness, tab: u64) -> &mut crate::documents::DocSlot {
+    h.app.docs.slot_for_tab_mut(tab).expect("the first design's tab")
+}
+
+/// The desktop app, an agent's design change running here, with a 10 mm box in a tab that went
+/// to the background with its SMLib checks running. Its document id, tab and revision, the closure
+/// that ends the checks, and the channel the agent's requests come on. Only the test ends the
+/// checks: a frame that waits for them on the window thread hangs, and the test runner's timeout
+/// fails the test.
+fn a_background_design_being_checked()
+-> (Harness, String, u64, serde_json::Value, impl FnOnce() + Send + 'static, std::sync::mpsc::Sender<crate::ControlRequest>) {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.apply_off_thread = Some(Duration::ZERO);
@@ -670,21 +671,47 @@ fn requests_for_a_background_tab_wait_held_for_its_running_feature_checks() {
     h.frames(1);
     assert_ne!(h.app.session.document_id, doc_a);
     let before = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
-    // The check the first design went to the background with. Only the test ends it: a frame
-    // that waits for it on the window thread hangs, and the test runner's timeout fails the test.
     let end = slot(&mut h, tab_a).session.model.running_feature_checks_for_tests(Duration::ZERO);
     let (tx, rx) = std::sync::mpsc::channel();
     h.app.control_rx = Some(rx);
-    let revision = || json!({"document": doc_a, "command": "document.revision", "params": {}});
-    let (first_read, first_reply) = crate::ControlRequest::new("engine.execute", revision());
-    let (change, change_reply) = crate::ControlRequest::new(
+    (h, doc_a, tab_a, before, end, tx)
+}
+
+/// An agent's design change on the background design `doc`: a second, separate 5 mm box.
+fn second_box(doc: &str) -> (crate::ControlRequest, std::sync::mpsc::Receiver<serde_json::Value>) {
+    crate::ControlRequest::new(
         "engine.execute",
         json!({
-            "document": doc_a,
+            "document": doc,
             "command": "solid.box",
             "params": {"corner": [20, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}
         }),
-    );
+    )
+}
+
+/// Frames until `reply` comes.
+fn frames_until_answered(h: &mut Harness, reply: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
+    for _ in 0..3000 {
+        h.frames(1);
+        if let Ok(got) = reply.try_recv() {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("not answered once the check ended")
+}
+
+/// Like #29136, for a design in a tab in the background: the agent's requests on it that come
+/// while that design's SMLib checks run (it went to the background with them running) wait for
+/// them held in its tab's queue, not on the window thread. Frames return with the check still
+/// running and nothing answered; once it ends, the requests run in the order they came, with the
+/// answers they got when the window waited, every feature checked.
+#[test]
+fn requests_for_a_background_tab_wait_held_for_its_running_feature_checks() {
+    let (mut h, doc_a, tab_a, before, end, tx) = a_background_design_being_checked();
+    let revision = || json!({"document": doc_a, "command": "document.revision", "params": {}});
+    let (first_read, first_reply) = crate::ControlRequest::new("engine.execute", revision());
+    let (change, change_reply) = second_box(&doc_a);
     let (read, read_reply) = crate::ControlRequest::new("engine.execute", revision());
     for req in [first_read, change, read] {
         tx.send(req).unwrap();
@@ -698,16 +725,7 @@ fn requests_for_a_background_tab_wait_held_for_its_running_feature_checks() {
     assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 3, "the requests wait held in the tab's queue");
     assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 1, "the design is as it was");
     end();
-    let mut read_got = None;
-    for _ in 0..3000 {
-        h.frames(1);
-        read_got = read_reply.try_recv().ok();
-        if read_got.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let read_got = read_got.expect("answered once the check ended");
+    let read_got = frames_until_answered(&mut h, &read_reply);
     let first_got = first_reply.try_recv().expect("the first read was answered");
     let change_got = change_reply.try_recv().expect("the design change was answered");
     assert!(!slot(&mut h, tab_a).session.model.checking_features());
@@ -721,6 +739,34 @@ fn requests_for_a_background_tab_wait_held_for_its_running_feature_checks() {
     assert_eq!(read_got["ok"], true, "{read_got}");
     assert_eq!(read_got["result"], after, "the read came after the change and read it");
     assert_ne!(h.app.session.document_id, doc_a, "the shown tab stayed");
+}
+
+/// A design change held for a background design's checks keeps its place once they end: a read
+/// that comes before a frame has run it waits behind it in the tab's queue and reads the design
+/// changed, as when the window waited for the checks.
+#[test]
+fn a_read_after_a_change_held_for_a_background_tabs_checks_reads_the_change() {
+    let (mut h, doc_a, tab_a, before, end, tx) = a_background_design_being_checked();
+    let (change, change_reply) = second_box(&doc_a);
+    tx.send(change).unwrap();
+    h.frames(2);
+    assert!(change_reply.try_recv().is_err(), "the design change waits for the check");
+    assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 1);
+    // The checks end, as a frame finds them, before the read comes.
+    end();
+    slot(&mut h, tab_a).session.settle_feature_checks(true);
+    assert!(!slot(&mut h, tab_a).session.model.checking_features());
+    assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 1, "no frame has run the design change yet");
+    let (read, read_reply) = crate::ControlRequest::new("engine.execute", json!({"document": doc_a, "command": "document.revision", "params": {}}));
+    tx.send(read).unwrap();
+    let read_got = frames_until_answered(&mut h, &read_reply);
+    let change_got = change_reply.try_recv().expect("the design change was answered before the read");
+    assert_eq!(change_got["ok"], true, "{change_got}");
+    assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 2, "the second box is in");
+    let after = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
+    assert_ne!(after, before);
+    assert_eq!(read_got["ok"], true, "{read_got}");
+    assert_eq!(read_got["result"], after, "the read came after the change and read it");
 }
 
 /// #2698: Section Stack fits a sketch for every plane, which takes seconds on a large scan, so OK
