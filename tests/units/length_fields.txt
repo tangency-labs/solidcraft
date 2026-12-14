@@ -704,6 +704,7 @@ sheet.convert .skip[]<FaceRef> Point3
 sheet.convert .skip[]<FaceRef>.point Point3
 sheet.corner_join .gap LengthExpr
 sheet.corner_join .overlap LengthExpr
+sheet.flange .bend_allowance LengthExpr
 sheet.flange .corner_relief LengthExpr
 sheet.flange .corners[]<FlangeCornerParams>.gap LengthExpr
 sheet.flange .corners[]<FlangeCornerParams>.overlap LengthExpr

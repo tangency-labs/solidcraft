@@ -1821,7 +1821,7 @@ fn revolved_edge_almost_square_to_the_axis_reads_back() {
 /// The flat reader refused that face ("a NURBS form that is not its analytic surface"), so the
 /// body did not read back and Split Body failed with it; it now reads it back as the arrays' own
 /// torus where the kernel proves it on the form, or as the form itself
-/// (`Torus::from_label_unless_found_stands`). The profile is a cylinder of radius 20 up to the arc
+/// (`AnalyticSupport::build_unless_found_stands`). The profile is a cylinder of radius 20 up to the arc
 /// and a cone to the apex at 40: its volume is theirs less the arc's segment swept round the
 /// axis (Pappus, 7.5e-8 mm3). Split 10 along the axis, the lower half is the cylinder of height
 /// 10. The 1e-6 relative bound is that of `revolved_edge_almost_square_to_the_axis_reads_back`.
@@ -12741,57 +12741,71 @@ fn draft_on_a_cylinder_side_makes_a_frustum() {
 
 /// #19686: a 2400 x 1600 x 1000 block with a Ø190 blind hole from the top, 500 deep, its four
 /// sides drafted 3° about the base. 3° leans the +X side in by 1000 tan 3° = 52.4 at the top, so a
-/// hole whose wall is nearer the side than that is cut through by the drafted side, which no
-/// draft does: it is refused naming the hole's wall, for the issue's 0.00002 wall as for a 10 one,
-/// and the design is left as it was. A 60 wall stays clear of the drafted side and builds: the
-/// drafted block less the whole hole.
+/// hole whose wall is nearer the side than that is cut through by the drafted side. The draft is
+/// made as if before the hole (#32349): for a 10 wall the drafted side opens the hole near the top,
+/// the same body as drafting the block first and cutting the hole after. The issue's 0.00002 wall
+/// is still refused naming the hole's wall, as the hole cannot be cut again a wall that thin from
+/// the side (the cut's boolean fails in its merge, #32349), and the design is left as it was. A 60
+/// wall stays clear of the drafted side and builds: the drafted block less the whole hole.
 #[test]
-fn a_draft_that_would_cut_through_a_hole_near_the_side_is_refused_naming_it() {
-    let block = |hole: Option<f64>| {
+fn a_draft_that_cuts_into_a_hole_near_the_side_opens_it_or_is_refused_naming_it() {
+    let hole = |s: &mut Session, x: f64| {
+        run(s, "solid.cylinder", json!({"radius": 95, "height": 500, "base": [x, 0, 500], "axis": "Z", "operation": "cut", "targets": ["Part"]}));
+    };
+    let block = |at: Option<f64>| {
         let mut s = Session::default();
         run(
             &mut s,
             "solid.box",
             json!({"length": 2400, "width": 1600, "height": 1000, "corner": [-1200, -800, 0], "operation": "new", "body_name": "Part"}),
         );
-        if let Some(x) = hole {
-            run(
-                &mut s,
-                "solid.cylinder",
-                json!({"radius": 95, "height": 500, "base": [x, 0, 500], "axis": "Z", "operation": "cut", "targets": ["Part"]}),
-            );
+        if let Some(x) = at {
+            hole(&mut s, x);
         }
         s
     };
     let draft = json!({"faces": [[1200, 0, 500], [-1200, 0, 500], [0, 800, 500], [0, -800, 500]], "angle": "3 deg", "neutral": "XY"});
-    for wall in [0.00002, 10.0] {
-        let mut s = block(Some(1200.0 - 95.0 - wall));
-        let features = s.doc.features.len();
-        let error = s.execute("solid.draft", &draft).unwrap_err().to_string();
-        // The whole sentence, the point and depth between its words, with no run of spaces.
-        let words = [
-            "draft: the drafted face would cut through the face at (",
-            concat!(
-                " mm past it without meeting it (a hole's or pocket's wall near the side); ",
-                "a draft only extends or trims the faces around the drafted face: use a smaller draft angle, ",
-                "or move that face farther from the drafted one"
-            ),
-        ];
-        let (Some(start), Some(end)) = (error.find(words[0]), error.find(words[1])) else { panic!("wall {wall}: {error}") };
-        let between = &error[start + words[0].len()..end];
-        assert!(between.contains("), which reaches at least ") && !error.contains("  "), "wall {wall}: {error}");
-        assert_eq!(s.doc.features.len(), features, "wall {wall}: the draft is not added");
-    }
+    let one_valid_body = |s: &Session| {
+        let state = s.world_state().unwrap();
+        assert_eq!(state.bodies.len(), 1);
+        assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
+    };
+
+    let mut s = block(Some(1200.0 - 95.0 - 0.00002));
+    let features = s.doc.features.len();
+    let error = s.execute("solid.draft", &draft).unwrap_err().to_string();
+    // The whole sentence, the point and depth between its words, with no run of spaces.
+    let words = [
+        "draft: the drafted face would cut through the face at (",
+        concat!(
+            " mm past it without meeting it (a hole's or pocket's wall near the side); ",
+            "a draft only extends or trims the faces around the drafted face: use a smaller draft angle, ",
+            "or move that face farther from the drafted one"
+        ),
+    ];
+    let (Some(start), Some(end)) = (error.find(words[0]), error.find(words[1])) else { panic!("{error}") };
+    let between = &error[start + words[0].len()..end];
+    assert!(between.contains("), which reaches at least ") && !error.contains("  "), "{error}");
+    assert_eq!(s.doc.features.len(), features, "the draft is not added");
+
+    let x = 1200.0 - 95.0 - 10.0;
+    let mut s = block(Some(x));
+    run(&mut s, "solid.draft", draft.clone());
+    one_valid_body(&s);
+    let mut after = block(None);
+    run(&mut after, "solid.draft", draft.clone());
+    hole(&mut after, x);
+    // Below the drafted block's volume less the whole hole: part of the hole is outside it.
     let mut plain = block(None);
     run(&mut plain, "solid.draft", draft.clone());
+    let whole = volume(&mut plain) - PI * 95.0 * 95.0 * 500.0;
+    let (cut, expect) = (volume(&mut s), volume(&mut after));
+    assert!(rel(cut, expect) < 1e-9 && cut > whole + 1e5, "{cut} vs {expect} (whole hole {whole})");
+
     let mut s = block(Some(1200.0 - 95.0 - 60.0));
     run(&mut s, "solid.draft", draft);
-    let state = s.world_state().unwrap();
-    assert_eq!(state.bodies.len(), 1);
-    assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
-    drop(state);
-    let expect = volume(&mut plain) - PI * 95.0 * 95.0 * 500.0;
-    assert!(rel(volume(&mut s), expect) < 1e-9, "{} vs {expect}", volume(&mut s));
+    one_valid_body(&s);
+    assert!(rel(volume(&mut s), whole) < 1e-9, "{} vs {whole}", volume(&mut s));
 }
 
 /// The copies added after a rename keep their numbers through undo/redo, save/reopen and a
@@ -14138,6 +14152,39 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
 }
 
+/// Refs #7946: closing a rounded gasket path must keep every segment of the pipe.
+#[test]
+fn pipe_closes_a_rounded_gasket_path() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [2, 2], "p1": [48, 48], "radius": 3}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": 1, "path": ["l1", "a1", "l2", "a2", "l3", "a3", "l4", "a4"], "diameter": 1}));
+    // Four 40 mm straights and four quarter circles of radius 3,
+    // swept with a circular cross section of radius 0.5.
+    let expected = (160.0 + 6.0 * PI) * PI / 4.0;
+    assert!(rel(volume(&mut s), expected) < 1e-6);
+    assert_eq!(s.model.state().bodies.len(), 1);
+}
+
+/// Refs #7945: the joined extrusion follows its supporting face after a parameter edit.
+#[test]
+fn joined_extrusion_follows_parameter_driven_top_face() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "50", "unit": "mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [50, 50]}));
+    run(&mut s, "solid.extrude", json!({"distance": "w"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [25, 25, 50]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "join"}));
+    for height in [100, 20] {
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": height.to_string()}));
+        // A 50 x 50 base and a 10 x 10 x 10 boss, still joined at its top.
+        assert!(rel(volume(&mut s), 2500.0 * f64::from(height) + 1000.0) < 1e-6);
+        assert_eq!(s.model.state().bodies.len(), 1);
+    }
+}
+
 pub(crate) fn sheet_of(s: &Session) -> String {
     solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id)
 }
@@ -14216,4 +14263,25 @@ pub(crate) fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str
     }
     assert!(runs.is_empty(), "unexpected words on table {table}");
     assert!(!built.scene.fonts.is_empty());
+}
+
+/// Refs #10965: equal-radius cylinders meet a half torus at its cut ends.
+#[test]
+fn tangent_cylinder_legs_join_a_half_torus() {
+    let mut s = Session::default();
+    run(&mut s, "solid.torus", json!({"major":35.5,"minor":5}));
+    run(&mut s, "solid.box", json!({"length":100,"width":50,"height":20,"corner":[-50,-50,-10],"operation":"cut"}));
+    for x in [35.5, -35.5] {
+        run(&mut s, "solid.cylinder", json!({"diameter":10,"height":30,"base":[x,0,0],"axis":[0,-1,0],"operation":"join"}));
+        let joined = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(joined["body_count"], 1, "leg at x={x} must join the torus");
+        assert_eq!(joined["bodies"][0]["closed"], true, "leg at x={x} must leave a closed body");
+    }
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(measured["bodies"][0]["closed"], true);
+    // Half of 2 pi² R r² plus two disjoint legs of pi r² h.
+    let want = PI * PI * 35.5 * 25.0 + 2.0 * PI * 25.0 * 30.0;
+    let got = measured["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((got - want).abs() < 1e-4, "{got} vs {want}");
 }
