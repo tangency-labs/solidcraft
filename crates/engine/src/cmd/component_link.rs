@@ -1271,6 +1271,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
             .collect();
         let mut unpinned_inherited = if !step_file { realign_unpinned_inherited(doc, &link.inherited, &feature.body_names) } else { None };
         let new_source_names = feature.body_names.clone();
+        let names_before = doc.feature(link.feature).map(|f| f.body_names.clone()).unwrap_or_default();
         let renamed_source = if step_file { None } else { source_names_as_now(&link.source_names, &feature.kind, &feature.body_names) };
         let old_source_names = renamed_source.as_deref().unwrap_or(&link.source_names);
         let mut update_source_names = false;
@@ -1362,6 +1363,8 @@ pub(super) fn read_left_out_bodies_with_repairs(
                 warnings.push(format!("{name}: {e}"));
             }
         }
+        let lost = lost_body_overrides(doc, link.feature, &removed, &other_bodies, &names_before, &link.inherited);
+        warnings.extend(lost.into_iter().map(|lost| format!("{name}: {lost}")));
         remove_stale_body_properties(doc, link.feature, &removed, &other_bodies);
     }
     warnings
@@ -3955,13 +3958,15 @@ fn hide_hidden_source_placements(
 /// link's body names and what it last took from each, by slot.
 fn lost_body_overrides(
     doc: &Document,
+    feature: u64,
     removed: &[String],
     other_bodies: &std::collections::HashSet<String>,
     old_names: &[String],
     inherited: &[LinkedBodyProperties],
 ) -> Vec<String> {
+    let stale = stale_body_names(doc, feature, removed, other_bodies);
     let mut lost = Vec::new();
-    for name in removed.iter().filter(|name| !other_bodies.contains(name.as_str()) && !doc.body_components.contains_key(name.as_str())) {
+    for name in removed.iter().filter(|name| stale.contains(name.as_str())) {
         let took = old_names.iter().position(|was| was == name).and_then(|slot| inherited.get(slot));
         let mut what = Vec::new();
         // A custom material edited here keeps its name: its definition tells, as for an update.
@@ -3986,7 +3991,8 @@ fn lost_body_overrides(
             what.push("face colours");
         }
         if !what.is_empty() {
-            lost.push(format!("the linked design has no body called `{name}` now: the {} set on it here was removed", what.join(" and ")));
+            let verb = if what.len() > 1 || what == ["face colours"] { "were" } else { "was" };
+            lost.push(format!("the linked design has no body called `{name}` now: the {} set on it here {verb} removed", what.join(" and ")));
         }
     }
     lost
@@ -5307,7 +5313,7 @@ fn apply_evaluated_link(
         {
             kept.inherited = next_inherited;
         }
-        let lost = lost_body_overrides(&ctx.s.doc, &removed, &other_bodies, &old_names, &link.inherited);
+        let lost = lost_body_overrides(&ctx.s.doc, link.feature, &removed, &other_bodies, &old_names, &link.inherited);
         ctx.link_warnings[slot].extend(lost.into_iter().map(|lost| format!("{cname}: {lost}")));
         remove_stale_body_properties(ctx.s.doc_mut(), link.feature, &removed, &other_bodies);
     }
@@ -6842,21 +6848,30 @@ fn realign_unpinned_inherited(doc: &Document, old_inherited: &[LinkedBodyPropert
 
 /// Remove per-body material, appearance and metadata entries for bodies that a linked feature no
 /// longer builds, leaving any name still owned by another feature or `body_components` alone.
+/// The `removed` bodies of the Import `feature` whose names nothing else in `doc` still uses:
+/// the ones [`remove_stale_body_properties`] clears.
+fn stale_body_names<'a>(
+    doc: &Document,
+    feature: u64,
+    removed: &'a [String],
+    other_bodies: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<&'a str> {
+    let still_used: std::collections::HashSet<&str> = doc
+        .features
+        .iter()
+        .filter(|f| f.id != feature)
+        .flat_map(|f| f.body_names.iter().map(String::as_str))
+        .chain(other_bodies.iter().map(String::as_str))
+        .chain(doc.body_components.keys().map(String::as_str))
+        .collect();
+    removed.iter().map(String::as_str).filter(|name| !still_used.contains(name)).collect()
+}
+
 fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[String], other_bodies: &std::collections::HashSet<String>) {
     if removed.is_empty() {
         return;
     }
-    let stale: std::collections::HashSet<&str> = {
-        let still_used: std::collections::HashSet<&str> = doc
-            .features
-            .iter()
-            .filter(|f| f.id != feature)
-            .flat_map(|f| f.body_names.iter().map(String::as_str))
-            .chain(other_bodies.iter().map(String::as_str))
-            .chain(doc.body_components.keys().map(String::as_str))
-            .collect();
-        removed.iter().map(String::as_str).filter(|name| !still_used.contains(name)).collect()
-    };
+    let stale = stale_body_names(doc, feature, removed, other_bodies);
     if stale.is_empty() {
         return;
     }
@@ -7828,7 +7843,7 @@ fn take_design(
         f.kind = sf.kind;
         f.link_faces = faces;
     }
-    warnings.extend(lost_body_overrides(&s.doc, &removed, &other_bodies, &names_before, &link.inherited));
+    warnings.extend(lost_body_overrides(&s.doc, link.feature, &removed, &other_bodies, &names_before, &link.inherited));
     remove_stale_body_properties(s.doc_mut(), link.feature, &removed, &other_bodies);
     s.doc_mut().links.insert(
         comp,

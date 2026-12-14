@@ -4940,12 +4940,13 @@ fn relink_sync_names_batch_updates_placed_combine_tool_after_freeing_label() {
 }
 
 /// A body the linked design renamed is another body to the link, and what was set on it here
-/// goes with the old one. Update Links and Relink say so, naming the body and what was lost, and
-/// say nothing about a body nothing was set on.
+/// goes with the old one. Update Links, Relink and opening a design saved without link bodies say
+/// so, naming the body and what was lost, and say nothing about a body nothing was set on.
 #[test]
 fn update_and_relink_say_which_overrides_a_renamed_linked_body_took_with_it() {
-    for relink in [false, true] {
-        let dir = folder(&format!("lost-overrides-{relink}"));
+    for how in ["update", "relink", "open"] {
+        let relink = how == "relink";
+        let dir = folder(&format!("lost-overrides-{how}"));
         let file = dir.join("src.sc");
         let mut source = Session::default();
         for (i, name) in ["Pin", "Cap", "Nut"].into_iter().enumerate() {
@@ -4957,21 +4958,25 @@ fn update_and_relink_say_which_overrides_a_renamed_linked_body_took_with_it() {
         run(&mut s, "material.assign", json!({"bodies": ["Pin"], "material": "Brass"}));
         run(&mut s, "appearance.assign", json!({"bodies": ["Pin"], "color": "#010203"}));
 
+        let host = dir.join("host.sc");
+        if how == "open" {
+            run(&mut s, "file.save", json!({"path": host, "linked_bodies": false}));
+        }
         run(&mut source, "body.rename", json!({"body": "Pin", "name": "Stud"}));
         run(&mut source, "body.rename", json!({"body": "Cap", "name": "Lid"}));
         let changed = dir.join(if relink { "changed.sc" } else { "src.sc" });
         run(&mut source, "file.save", json!({"path": changed}));
-        let reply = if relink {
-            run(&mut s, "component.relink", json!({"component": component, "path": changed}))
-        } else {
-            run(&mut s, "component.update_links", json!({}))
+        let reply = match how {
+            "relink" => run(&mut s, "component.relink", json!({"component": component, "path": changed})),
+            "open" => run(&mut Session::default(), "doc.open", json!({"path": host})),
+            _ => run(&mut s, "component.update_links", json!({})),
         };
         let warnings: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         let lost: Vec<&&str> = warnings.iter().filter(|w| w.contains("set on it here")).collect();
-        assert_eq!(lost.len(), 1, "relink {relink}: {warnings:?}");
+        assert_eq!(lost.len(), 1, "{how}: {warnings:?}");
         assert!(
-            lost[0].contains("no body called `Pin` now") && lost[0].contains("material and appearance set on it here was removed"),
-            "relink {relink}: {warnings:?}"
+            lost[0].contains("no body called `Pin` now") && lost[0].contains("material and appearance set on it here were removed"),
+            "{how}: {warnings:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
