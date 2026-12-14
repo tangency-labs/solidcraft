@@ -448,6 +448,20 @@ two (an edge of tolerance 7.6e-3 running 4.5e-3 off a face: two curve ends 0.019
 their distances from the face 4e-5 apart). With two vertices for one crossing the intersection
 loop stayed open between them.
 
+**A spur on an edge in a face.** A tube's hole rim, read at a STEP file's tolerance of 0.01, runs
+within that of an M4 thread's flank over about 80° of the hole, up to 0.0095 below the flank's curve
+across the hole's wall. That curve is classified on the rim where the gap is within the rim's
+tolerance (-13° to -54° about the hole) and off the wall beyond it: the piece on the rim ends at
+-54°, where no other curve does, while the loop runs through its other end on the flank's curve
+across the tube's outside, which meets the rim at -15° and -82° only. Imprinted, it left the loop
+open. A proto edge on an edge of one body and in a face of the other, one end of which no other
+proto edge reaches while an even number of others (at least two) run through the other, is taken for
+such a spur and deleted after `ResolveOverlappingProtoEdges` (`drop_loose_edge_in_face_pieces`,
+`proto_topology/p3.rs`). A piece with both ends loose (two bodies touching along a line) or one that
+continues a chain stays: the merge may close the loop with it. So does a piece coincident with a
+face, the copy of an edge a coincident pair places whole on the other body's face of the same
+surface (a bore recut coaxially at its own radius, above).
+
 **A curve end on the face's boundary.** An interval of a curve inside a face used to take an end
 the boundary intersections left unclassified for a point inside the face
 (`ClassifyFaceInterval`). Such an end is now classified by the face's trims first

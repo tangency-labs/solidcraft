@@ -2493,6 +2493,10 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             deleted.extend(d);
         }
 
+        // Not upstream (tangency-labs/solidcraft#30859): a piece of a face pair's curve on an
+        // edge and in a face that ends where nothing else does is no part of a loop
+        deleted.extend(mgr.drop_loose_edge_in_face_pieces(k)?);
+
         // all done
         Ok(deleted)
     }

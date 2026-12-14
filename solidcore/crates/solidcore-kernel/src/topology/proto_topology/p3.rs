@@ -2883,6 +2883,104 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         Ok(())
     }
+
+    /// Not upstream (tangency-labs/solidcraft#30859): deletes every spur of the intersection
+    /// loop that lies on an edge of one B-rep and in a face of the other (each of its
+    /// definitions comes from one such edge and face). A spur ends at a
+    /// proto vertex no other proto edge reaches, and starts at one the loop runs through
+    /// without it: an even number of other proto edges, at least two. A face pair's curve that
+    /// runs within the edge's tolerance of an edge of its face is classified on that edge
+    /// there, and where its gap to the edge grows past the tolerance it leaves the edge
+    /// outward: off the face, it ends. The edge's other face meets the face in a curve of its
+    /// own, which reaches the edge only where it crosses or touches it, not where the first
+    /// curve's gap reached the tolerance. So the piece's end there joins nothing, and imprinted
+    /// it left the loop open (a tube's hole rim up to 0.0095 under an M4 thread's flank, at its
+    /// tolerance of 0.01: the flank's curve in the hole's wall ran on the rim from -13° to -54°
+    /// about the hole and stopped there, while the flank's curve in the tube's outside meets
+    /// the rim at -15° and -82° only, and goes on through -15°). A piece with both ends loose
+    /// (two bodies touching along a line), or one that continues a chain (one other proto edge
+    /// at its other end), may be what the merge closes the loop with, and stays; so does a piece
+    /// coincident with a proto face, an edge a coincident face pair copies whole onto the
+    /// other body's face of the same surface (a bore recut coaxially at its own radius). One pass
+    /// finds them all: deleting a spur leaves its loose proto vertex without proto edges and an
+    /// odd number of others at its other one, so it makes no new spur, and a spur found before
+    /// is checked again before it goes. Returns the curves deleted.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted object; [`SolidError::Cancelled`].
+    pub(crate) fn drop_loose_edge_in_face_pieces(&mut self, k: &Kernel) -> Result<Vec<O>> {
+        let mut spurs = Vec::new();
+        for &pe in self.proto_edges() {
+            k.check_cancelled("topology::proto_topology::p3::drop_loose_edge_in_face_pieces")?;
+            if self.is_loose_edge_in_face_piece(pe)? {
+                spurs.push(pe);
+            }
+        }
+        let mut deleted_curves = Vec::new();
+        for pe in spurs {
+            k.check_cancelled("topology::proto_topology::p3::drop_loose_edge_in_face_pieces")?;
+            if self.proto_edge(pe).is_some() && self.is_loose_edge_in_face_piece(pe)? {
+                self.take_out_proto_edges(&[pe], &mut deleted_curves)?;
+            }
+        }
+        Ok(deleted_curves)
+    }
+
+    /// Whether `pe` lies on an edge of one B-rep and in a face of the other, by every one of
+    /// its definitions, and is a spur of the loop: one of its two (distinct) proto vertices has
+    /// no other proto edge, the other an even number of others, at least two
+    /// ([`Self::drop_loose_edge_in_face_pieces`]).
+    fn is_loose_edge_in_face_piece(&self, pe: ProtoEdgeId) -> Result<bool> {
+        let e = self
+            .proto_edge(pe)
+            .ok_or(dangling("proto edge is deleted"))?;
+        let (Some(start), Some(end)) = (e.start_proto_vertex(), e.end_proto_vertex()) else {
+            return Ok(false);
+        };
+        if start == end {
+            return Ok(false);
+        }
+        let eds = e.edge_definitions();
+        let Some(&first) = eds.first() else {
+            return Ok(false);
+        };
+        let d = self
+            .edge_def(first)
+            .ok_or(dangling("edge definition is deleted"))?;
+        let topos = (as_topology(d.src_topo(1)), as_topology(d.src_topo(2)));
+        let edge_in_face = |(t1, t2): (Option<O>, Option<O>)| {
+            (as_kind(t1, ClassObjectKind::Edge).is_some()
+                && as_kind(t2, ClassObjectKind::Face).is_some())
+                || (as_kind(t1, ClassObjectKind::Face).is_some()
+                    && as_kind(t2, ClassObjectKind::Edge).is_some())
+        };
+        if !edge_in_face(topos) {
+            return Ok(false);
+        }
+        for &ed in eds {
+            let d = self
+                .edge_def(ed)
+                .ok_or(dangling("edge definition is deleted"))?;
+            if (as_topology(d.src_topo(1)), as_topology(d.src_topo(2))) != topos {
+                return Ok(false);
+            }
+        }
+        let count = |pv: ProtoVertexId| -> Result<usize> {
+            Ok(self
+                .proto_vertex(pv)
+                .ok_or(dangling("proto vertex is deleted"))?
+                .num_proto_edges())
+        };
+        let (at_start, at_end) = (count(start)?, count(end)?);
+        // one end reaches no other proto edge; the other is on a loop without this one: an even
+        // number of others, at least two, run through it
+        let on_loop = |n: usize| n >= 3 && (n - 1) % 2 == 0;
+        let spur = (at_start == 1 && on_loop(at_end)) || (at_end == 1 && on_loop(at_start));
+        // a piece that coincides with a proto face is a copy of an edge onto a face of the same
+        // surface, which coincident face pairs place whole: it is no curve's spur
+        Ok(spur && e.coinc_proto_faces().is_empty())
+    }
 }
 
 /// The dimension `sm_TopoDimension` returns, as the `ULONG` upstream stores it
