@@ -874,6 +874,8 @@ impl SurfOfRevolution {
                     let d = self.anal_uv_domain;
                     self.anal_uv_domain =
                         Extent2d::from_bounds(closed.min(), d.min().y, closed.max(), d.max().y);
+                } else {
+                    circle.set_step_interval(sweep);
                 }
             } else {
                 circle.set_step_interval(sweep);
@@ -3015,6 +3017,29 @@ mod tests {
                 .unwrap();
             assert!(valid, "radius {radius} partial: {report:?}");
         }
+
+        // Fallback control: when the measured sweep iso is a whole turn and the
+        // sweep endpoints match within coordinate rounding, but the closed 360°
+        // interval fails its endpoint check, fall back to main's
+        // `circle.set_step_interval(sweep)` instead of keeping the measured interval.
+        let fallback = Cone::create_canonical_cylinder(&k, &placement, 0.01).unwrap();
+        let mut rev = fallback.rev().clone_exact();
+        let mut iso_curve = rev.polar_curve.take().unwrap();
+        if let CurveKind::Ellipse(c) = iso_curve.kind_mut() {
+            c.set_step_interval(Extent1d::from_min_max(0.0, 360.000_05));
+        }
+        rev.anal_uv_domain = Extent2d::from_bounds(-0.000_08, 0.05, 360.000_08, 0.30);
+        let iso = std::cell::RefCell::new(Some(iso_curve));
+        rev.rebuild_polar_converter(&k, &|_, _, _, _| Ok(iso.borrow_mut().take().unwrap()))
+            .unwrap();
+        let polar_u = rev.polar_curve().unwrap().step_interval();
+        assert!(
+            (polar_u.min() - (-0.000_08)).abs() < 1e-12
+                && (polar_u.max() - 360.000_08).abs() < 1e-12,
+            "fallback polar_u=[{}, {}]",
+            polar_u.min(),
+            polar_u.max()
+        );
     }
 }
 
