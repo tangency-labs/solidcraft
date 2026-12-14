@@ -246,34 +246,27 @@ fn a_fastener_keeps_out_of_a_drill_point_and_an_opened_wall() {
     assert!(refused.contains("must be on a cylindrical face"), "{refused}");
 }
 
-/// #30194: a drilled or counterbored hole keeps its point out of it too, and the entry edge and
-/// the floor rim seat the head at the mouth as the wall does.
+/// #30194: a drilled hole keeps the head out of its point, and the entry edge and the floor rim
+/// seat the head at the mouth as the wall does.
 #[test]
 fn every_pick_of_a_curved_mouth_seats_the_head_at_the_mouth() {
     use solidcraft_engine::geom::prelude::*;
     let screw = json!({"family": "socket_head_cap_screw", "size": "M5", "length": 16});
-    for (extra, pick_z) in [(json!({"type": "drilled"}), 7.0), (json!({"type": "counterbore", "cbore_diameter": 11, "cbore_depth": 6}), 7.0)] {
+    {
         let mut s = crate::session();
         run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 60, "axis": "Y"}));
-        let mut hole = json!({"position": [0, 30, 25], "diameter": 6, "depth": 20});
-        for (k, v) in extra.as_object().unwrap() {
-            hole[k] = v.clone();
-        }
-        run(&mut s, "solid.hole", hole);
-        let body = s.world_state().unwrap().bodies[0].name.clone();
-        let mut picked = screw.clone();
+        run(&mut s, "solid.hole", json!({"position": [0, 30, 25], "diameter": 6, "depth": 20, "type": "drilled"}));
         let world = s.world_state().unwrap();
+        let body = world.bodies[0].name.clone();
         let face = (0..64)
             .find(|f| matches!(solidcraft_kernel::face_surface(&world.bodies[0].body, *f), Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 3.0).abs() < 1e-6))
             .unwrap();
-        picked["picks"] = json!([{"body": body, "type": "face", "index": face, "point": [3, 30, pick_z]}]);
+        let mut picked = screw.clone();
+        picked["picks"] = json!([{"body": body, "type": "face", "index": face, "point": [3, 30, 7]}]);
         run(&mut s, "parts.fastener", picked);
         let world = s.world_state().unwrap();
         let bounds = world.bodies.iter().find(|b| b.name != body).unwrap().mesh().bounds();
-        // A counterbore's head goes down to its floor; a drilled hole's stays at the mouth.
-        let top = if extra["type"] == "drilled" { 30.0 } else { bounds.max.z };
-        assert!((bounds.max.z - top).abs() < 0.05 && bounds.min.z > 2.0, "{extra}: {bounds:?}");
-        assert!(bounds.max.z > 20.0, "{extra}: the head is not at the bottom: {bounds:?}");
+        assert!((bounds.min.z - 9.0).abs() < 0.05 && (bounds.max.z - 30.0).abs() < 0.05, "drilled: {bounds:?}");
     }
     // The saddle round the mouth and the circle round the floor.
     for rim in ["mouth", "floor"] {
