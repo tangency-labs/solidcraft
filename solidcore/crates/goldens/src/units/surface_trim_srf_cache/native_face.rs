@@ -514,11 +514,23 @@ mod tests {
     /// Each expectation is derived here from the face; none is a recorded row.
     #[test]
     fn point_tests_on_faces_with_loops_are_the_face_classification() {
+        // the seven rows #20179 moved: each must be judged (a setup failure must not hide
+        // one) and have a probe the face culls
+        const MOVED: [&str; 7] = [
+            "native_face_bspline_editing_does_not_implant_trims",
+            "native_face_bspline_get_tree_after_editing_implants_trims",
+            "native_face_bspline_get_tree_editing_rebuilds_standalone",
+            "native_face_holed_plane_editing_keeps_standalone_flags",
+            "native_face_holed_plane_get_tree_after_editing_implants_trims",
+            "native_face_holed_plane_get_tree_editing_rebuilds_standalone",
+            "native_face_holed_plane_get_tree_unbuilt_editing",
+        ];
         use solidcore::surface::surface_cache::face_context::FaceQueries;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let fx: Value = serde_json::from_str(
             &std::fs::read_to_string(root.join("fixtures/surface.trim_srf_cache/native_faces.json")).unwrap(),
         ).unwrap();
+        let mut culled_in: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         let (mut faces, mut culled) = (0usize, 0usize);
         for case in fx["cases"].as_array().unwrap() {
             let Some(name) = case["name"].as_str() else { continue };
@@ -541,6 +553,7 @@ mod tests {
                 continue;
             }
             faces += 1;
+            let mine = culled_in.entry(name.to_string()).or_insert(0);
             assert_eq!(flat[13], 1.0, "{name}: point testing is on");
             let handle_of = |e| Ok(e);
             let q = PreparedFaceQueries::new(&brep, face, &handle_of).unwrap();
@@ -552,12 +565,15 @@ mod tests {
                 object(&mut want, obj);
                 for off in [5usize, 13] {
                     assert_eq!(&p[off..off + 4], &want[..], "{name} probe {pi} off {off}");
-                    if p[off + 1] == 0.0 { culled += 1; }
+                    if p[off + 1] == 0.0 { culled += 1; *mine += 1; }
                 }
             }
         }
-        // the seven faces #20179 moved are among them, and some probes lie outside
-        assert!(faces >= 7, "{faces} faces with loop uses");
+        for name in MOVED {
+            let n = culled_in.get(name).unwrap_or_else(|| panic!("{name}: not judged (setup failed or skipped)"));
+            assert!(*n > 0, "{name}: no probe is culled");
+        }
+        assert!(faces >= MOVED.len(), "{faces} faces with loop uses");
         assert!(culled > 0, "no probe is culled");
     }
 }
