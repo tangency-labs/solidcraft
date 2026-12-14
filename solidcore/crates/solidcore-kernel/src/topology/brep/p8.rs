@@ -83,6 +83,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
+use crate::geom::point_set::{PointContainment, PointSequence};
 use crate::geom::solution_array::{SolutionArray, SolutionType, SortKey};
 use crate::geom::tol::{self, SmallTopoType};
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -107,7 +108,7 @@ use crate::topology::topology_traverser::Marks;
 use crate::topology::trimming_tools::curve_loops::{
     CurveIntersections, CurveKey, CurveLoops, IsoXSectSegment, LoopObject, StoreDomains,
 };
-use crate::topology::trimming_tools::find_outer_loops;
+use crate::topology::trimming_tools::{find_outer_loops, loop_polygon};
 use crate::topology::vertex;
 use crate::topology::{Brep, EdgeId, FaceId, LoopId, RegionId, ShellId, VertexId};
 
@@ -1408,8 +1409,8 @@ pub fn make_faces_with_curves(
     let mut points_of =
         loop_points_by_piece(k, &sub_patches, &which_sub_patch, &loop_points, zone_tol)?;
     for (ii, sub_patch) in sub_patches.iter().enumerate() {
-        // this piece's vertex loop points, given to its first face
-        let mut loop_points = points_of
+        // this piece's vertex loop points
+        let piece_points = points_of
             .get_mut(ii)
             .map(std::mem::take)
             .unwrap_or_default();
@@ -1443,12 +1444,23 @@ pub fn make_faces_with_curves(
             &mut norm,
             zone_tol,
         )?;
+        let points_by_group = loop_points_by_group(
+            k,
+            &store,
+            &ordered,
+            &patch_loops,
+            &outer_loop_counts,
+            piece_points,
+            norm,
+            curve_dim == 2,
+            zone_tol,
+        )?;
         patch_loops.curves = ordered.into_iter().map(CurveKey).collect();
 
         // Create a Face for each outer loop group.
         let mut group = CurveLoops::new();
         let mut group_start = 0usize;
-        for &num_in_group in &outer_loop_counts {
+        for (&num_in_group, loop_points) in outer_loop_counts.iter().zip(points_by_group) {
             group.reset();
             for kk in 0..num_in_group {
                 group.append_loop(&patch_loops, group_start + kk)?;
@@ -1550,25 +1562,22 @@ pub fn make_faces_with_curves(
                     }
                 }
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                // the piece's own split found a loop point on no piece with a loop: refused
-                // as the first split's is, not a face left out (#31818)
-                Err(e)
-                    if matches!(
-                        e.topology_failure(),
-                        Some(TopologyFailure::LoopPointOffSurface { .. })
-                    ) =>
-                {
-                    return Err(e)
-                }
+                // a face that was to hold a vertex loop's point is not left out, which would
+                // lose the point with no word of it (#31818)
+                Err(e) if !loop_points.is_empty() => return Err(e),
                 Err(_) => {}
             }
-
-            // sLoopPoints only used on the 1st pass (of the piece they lie on, #31818)
-            loop_points.clear();
         }
     }
     let _ = surface_uses; // (unused sub-patches are dropped)
     Ok(out)
+}
+
+/// A vertex loop's point and its parameters on the piece of the surface it lies on.
+#[derive(Debug, Clone, Copy)]
+struct LoopPoint {
+    at: Point3,
+    uv: Point2,
 }
 
 /// (not upstream, solidcraft#31818) The vertex loop points `points` of a creased surface split
@@ -1582,16 +1591,15 @@ pub fn make_faces_with_curves(
 /// # Errors
 ///
 /// [`TopologyFailure::LoopPointOffSurface`] for a point on none of those pieces; those of
-/// the pieces' domains; [`SolidError::Unported`] and a cancellation from the drops (a drop
-/// that fails otherwise counts as not on that piece).
+/// the pieces' domains and of the drops.
 fn loop_points_by_piece(
     k: &Kernel,
     pieces: &[Surface],
     which_piece: &[usize],
     points: &[Point3],
     zone_tol: f64,
-) -> Result<Vec<Vec<Point3>>> {
-    let mut by_piece: Vec<Vec<Point3>> = vec![Vec::new(); pieces.len()];
+) -> Result<Vec<Vec<LoopPoint>>> {
+    let mut by_piece: Vec<Vec<LoopPoint>> = vec![Vec::new(); pieces.len()];
     for &p in points {
         let mut nearest = f64::INFINITY;
         let mut on = None;
@@ -1601,27 +1609,103 @@ fn loop_points_by_piece(
                 continue;
             }
             let domain = piece.natural_uv_domain_with_nurb(k)?;
-            let gap =
-                match piece.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default()) {
-                    Ok(dropped) => dropped.gap,
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => continue,
-                };
-            if gap <= zone_tol {
-                on = Some(ii);
+            let dropped =
+                piece.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+            if dropped.gap <= zone_tol {
+                on = Some((ii, dropped.result_uv));
                 break;
             }
-            nearest = nearest.min(gap);
+            nearest = nearest.min(dropped.gap);
         }
-        let Some(held) = on.and_then(|ii| by_piece.get_mut(ii)) else {
+        let Some((held, uv)) = on.and_then(|(ii, uv)| Some((by_piece.get_mut(ii)?, uv))) else {
             return Err(failure(TopologyFailure::LoopPointOffSurface {
                 at: [p.x, p.y, p.z],
                 gap: nearest,
             }));
         };
-        held.push(p);
+        held.push(LoopPoint { at: p, uv });
     }
     Ok(by_piece)
+}
+
+/// (not upstream, solidcraft#31818) The vertex loop points `points` of one piece, each given
+/// to the group whose outer loop it lies in, by the polygon and the containment test
+/// [`find_outer_loops`] groups the loops by (so no outer loop lies in another). `curves` and
+/// `loops` are that function's output, `group_counts` the loops in each group, `norm` the
+/// plane's normal and `in_uv` whether the curves are parameter curves. With one group, and
+/// for a point in no outer loop, the first group takes it, as upstream's first face does.
+///
+/// # Errors
+///
+/// Those of the polygons and the containment tests.
+#[allow(clippy::too_many_arguments)]
+fn loop_points_by_group(
+    k: &Kernel,
+    store: &[Curve],
+    curves: &[usize],
+    loops: &CurveLoops,
+    group_counts: &[usize],
+    points: Vec<LoopPoint>,
+    norm: Vec3,
+    in_uv: bool,
+    tol: f64,
+) -> Result<Vec<Vec<Point3>>> {
+    let mut by_group: Vec<Vec<Point3>> = vec![Vec::new(); group_counts.len()];
+    if points.is_empty() {
+        return Ok(by_group);
+    }
+    if group_counts.len() < 2 {
+        if let Some(first) = by_group.first_mut() {
+            first.extend(points.iter().map(|p| p.at));
+        }
+        return Ok(by_group);
+    }
+    // each group's outer loop, the first of its loops
+    let mut outer_loops: Vec<Vec<Point3>> = Vec::new();
+    let mut counts = loops.loop_counts.iter();
+    let mut start = 0usize;
+    for &n in group_counts {
+        let outer = start;
+        let mut outer_end = start;
+        for (ll, &count) in counts.by_ref().take(n).enumerate() {
+            start += count;
+            if ll == 0 {
+                outer_end = start;
+            }
+        }
+        outer_loops.push(loop_polygon(
+            k,
+            store,
+            curves,
+            &loops.orients,
+            outer..outer_end,
+        )?);
+    }
+    for p in points {
+        let at = if in_uv {
+            Point3::new(p.uv.x, p.uv.y, 0.0)
+        } else {
+            p.at
+        };
+        let mut holder = 0usize;
+        for (ii, outer) in outer_loops.iter().enumerate() {
+            // the loop seen along the normal, in the plane through the point: a curved
+            // piece's point may stand outside its loop's box
+            let flat = outer
+                .iter()
+                .map(|&q| q - norm * (q - at).dot(norm))
+                .collect();
+            let mut polygon = PointSequence::new(flat, tol, true, Some(&mut norm.clone()));
+            if polygon.point_containment(at)? != PointContainment::Outside {
+                holder = ii;
+                break;
+            }
+        }
+        if let Some(held) = by_group.get_mut(holder) {
+            held.push(p.at);
+        }
+    }
+    Ok(by_group)
 }
 
 /// Each curve of `input` its loop runs reversed ([`OrientType::Opposite`]) turned into a
@@ -2006,6 +2090,10 @@ mod tests {
     /// at uv (0.8, 0.5), `crease_v` at (0.5, 0.8)). Now every point is a vertex of the B-rep and it
     /// passes the check, wherever the point lies. A point off the surface is refused, the
     /// sentence naming it.
+    ///
+    /// Two loops on one piece, the second loop's face holding the point: with every point of a
+    /// piece given to its first face, the point lay outside that face's loop, and on the
+    /// surface creased both ways the first loop's own split refused it.
     #[test]
     fn a_vertex_loop_point_goes_to_the_piece_it_lies_on() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -2030,9 +2118,9 @@ mod tests {
             let nl = NlSurface::new(net, 2, 2, u_knots.to_vec(), v_knots.to_vec()).unwrap();
             Surface::from(BSplineSurface::from_nurb(nl, false))
         };
-        // the four sides of the square from `lo` to `hi` in UV, counterclockwise
-        let square = |lo: f64, hi: f64| -> Vec<Curve> {
-            let corners = [[lo, lo], [hi, lo], [hi, hi], [lo, hi]];
+        // the four sides of the box from `lo` to `hi` in UV, counterclockwise
+        let box_sides = |lo: [f64; 2], hi: [f64; 2]| -> Vec<Curve> {
+            let corners = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
             (0..4)
                 .map(|i| {
                     let (a, b) = (corners[i], corners[(i + 1) % 4]);
@@ -2047,7 +2135,7 @@ mod tests {
         let input = |point: Point3, (lo, hi): (f64, f64)| FaceCurvesInput {
             loops: vec![4],
             curves_3d: None,
-            uv_curves: Some(square(lo, hi)),
+            uv_curves: Some(box_sides([lo, lo], [hi, hi])),
             orientations: vec![OrientType::Same; 4],
             loop_points: vec![point],
         };
@@ -2125,6 +2213,50 @@ mod tests {
         let (made, _) = make(s, p, (0.1, 0.4));
         let e = made.unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+
+        // two loops on the piece below the U crease, one each side of v = 0.5, the point in
+        // either: its face is the one whose corners it lies between
+        for (name, (u_knots, v_knots)) in surfaces {
+            for v in [0.25, 0.75] {
+                let s = surface(u_knots, v_knots);
+                let p = s.evaluate_point(&k, Point2::new(0.25, v)).unwrap();
+                let corner = s.evaluate_point(&k, Point2::new(0.1, v - 0.15)).unwrap();
+                let two = FaceCurvesInput {
+                    loops: vec![4, 4],
+                    curves_3d: None,
+                    uv_curves: Some(
+                        [
+                            box_sides([0.1, 0.1], [0.4, 0.4]),
+                            box_sides([0.1, 0.6], [0.4, 0.9]),
+                        ]
+                        .concat(),
+                    ),
+                    orientations: vec![OrientType::Same; 8],
+                    loop_points: vec![p],
+                };
+                let (made, mut b) = with_brep(|k, b, fenv| {
+                    make_faces_with_curves(k, b, None, two, s, &unit_box(), OrientType::Same, fenv)
+                });
+                let made = made.unwrap_or_else(|e| panic!("{name} at v {v}: {e}"));
+                assert_eq!(made.faces.len(), 2, "{name} at v {v}");
+                let has = |f: FaceId, at: Point3| {
+                    crate::topology::face::p4::vertices(&b, f, None, false, None)
+                        .unwrap()
+                        .iter()
+                        .any(|&w| (b.vertex(w).unwrap().point - at).length() <= 1e-12)
+                };
+                let holders: Vec<FaceId> =
+                    made.faces.iter().copied().filter(|&f| has(f, p)).collect();
+                assert_eq!(holders.len(), 1, "{name} at v {v}: one face has the point");
+                assert!(
+                    has(holders[0], corner),
+                    "{name} at v {v}: the point is on the other loop's face"
+                );
+                let mut k = Kernel::default();
+                let sound = crate::topology::brep::validation::soundness(&mut k, &mut b).unwrap();
+                assert!(sound.check.is_valid(), "{name} at v {v}: {:?}", sound.check);
+            }
+        }
     }
 
     #[test]
