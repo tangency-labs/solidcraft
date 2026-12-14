@@ -2579,7 +2579,7 @@ fn a_paste_inside_a_token_lands_after_it() {
 #[test]
 fn doubled_braces_stay_literal_braces() {
     let field = TokenField::new("{{value}} {value}");
-    assert_eq!(field.text.borrow().spans(), [10..17], "`{{value}}` reads as the words {value}, not a token");
+    assert_eq!(field.text.borrow().spans(), [10..17], "doubled braces read as words, not as a token");
     let output = field.frame(vec![]);
     let (_, galley) = painted_galley(&output, "{{value}} {value}");
     let chips: Vec<&str> = galley
