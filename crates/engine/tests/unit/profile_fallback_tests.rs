@@ -940,3 +940,103 @@ fn a_strip_whose_line_rises_across_its_neighbour_stays_the_strip() {
     assert_eq!(error, None, "the extrude keeps its body");
     assert!((volume(&s) - 41.8).abs() < 0.5, "{}", volume(&s));
 }
+
+/// A 20 × 10 outline of loose lines `l1`..`l4` (`l1` along the bottom), the inside picked by a
+/// point and extruded 5 mm; then the sketch is edited as `steps` say.
+fn loose_outline(sides: &[[[f64; 2]; 2]], steps: &[(&str, Value)]) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    for line in sides {
+        run(&mut s, "sketch.line", json!({"points": line, "connect": false}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "5 mm", "profiles": [{"point": [10, 5]}], "name": "E1"}));
+    assert!((volume(&s) - 1000.0).abs() < 0.5, "{}", volume(&s));
+    edit(&mut s, steps);
+    s
+}
+
+const OUTLINE: [[[f64; 2]; 2]; 4] = [[[0., 0.], [20., 0.]], [[20., 0.], [20., 10.]], [[20., 10.], [0., 10.]], [[0., 10.], [0., 0.]]];
+
+fn move_end(point: &str, to: [f64; 2]) -> (&'static str, Value) {
+    ("sketch.move_point", json!({"point": point, "to": to}))
+}
+
+fn new_line(points: [[f64; 2]; 2]) -> (&'static str, Value) {
+    ("sketch.line", json!({"points": points, "connect": false}))
+}
+
+fn delete(ids: &[&str]) -> (&'static str, Value) {
+    ("sketch.delete", json!({"entities": ids}))
+}
+
+/// A sketch turned over shows its lines on the other side while no two of them cross: the pick
+/// keeps its region, with a warning, whether one side or both were drawn again.
+#[test]
+fn a_turned_over_outline_with_sides_drawn_again_keeps_its_region() {
+    let turned = [move_end("l3.start", [20., -10.]), move_end("l3.end", [0., -10.]), move_end("l4.start", [0., -10.]), move_end("l4.end", [0., 0.])];
+    let mut right = vec![delete(&["l2"])];
+    right.extend(turned.clone());
+    right.push(new_line([[20., -10.], [20., 0.]]));
+    let mut both = vec![delete(&["l2", "l4"])];
+    both.extend(turned[..2].iter().cloned());
+    both.extend([new_line([[20., -10.], [20., 0.]]), new_line([[0., -10.], [0., 0.]])]);
+    for steps in [right, both] {
+        let s = loose_outline(&OUTLINE, &steps);
+        let (error, warning) = result(&s, "E1");
+        assert_eq!(error, None);
+        assert!(warning.is_some(), "the changed outline is said");
+        assert!((volume(&s) - 1000.0).abs() < 0.5, "{}", volume(&s));
+    }
+}
+
+/// Where two of the shared lines cross, end in the middle of one another or run past each other
+/// the outline is not turned over, it is another shape: the region on the other side of the saved
+/// lines is not the picked one and the extrude is refused instead of building it.
+#[test]
+fn shared_lines_that_cross_do_not_make_a_turned_over_outline() {
+    let right = new_line([[20., -10.], [20., 0.]]);
+    let slope = |end: [f64; 2]| vec![delete(&["l2", "l4"]), move_end("l3.start", [20., -10.]), move_end("l3.end", end), right.clone()];
+    let mut tip_cut = slope([0., 10.]);
+    tip_cut.push(new_line([[12., 1.], [12., -9.]]));
+    for (name, steps, sides) in [
+        ("a triangle whose sloped side crosses the bottom", slope([0., 10.]), OUTLINE.to_vec()),
+        ("a side that ends in the middle of the bottom", slope([10., 0.]), OUTLINE.to_vec()),
+        ("the triangle with its tip cut off", tip_cut, OUTLINE.to_vec()),
+    ] {
+        let s = loose_outline(&sides, &steps);
+        let (error, _) = result(&s, "E1");
+        assert!(error.is_some(), "{name}: built {} {:?}", volume(&s), result(&s, "E1"));
+    }
+}
+
+/// A circle in the outline keeps its side when the sketch is turned over and the lines change
+/// theirs: the pick keeps its region with the hole.
+#[test]
+fn a_turned_over_outline_keeps_the_hole_of_its_region() {
+    let hole = std::f64::consts::PI * 4.0 * 5.0;
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    for line in OUTLINE {
+        run(&mut s, "sketch.line", json!({"points": line, "connect": false}));
+    }
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 5], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "5 mm", "profiles": [{"point": [3, 5]}], "name": "E1"}));
+    assert!((volume(&s) - (1000.0 - hole)).abs() < 0.5, "{}", volume(&s));
+    edit(
+        &mut s,
+        &[
+            delete(&["l2"]),
+            move_end("l3.start", [20., -10.]),
+            move_end("l3.end", [0., -10.]),
+            move_end("l4.start", [0., -10.]),
+            move_end("l4.end", [0., 0.]),
+            move_end("c1.center", [10., -5.]),
+            new_line([[20., -10.], [20., 0.]]),
+        ],
+    );
+    let (error, _) = result(&s, "E1");
+    assert_eq!(error, None);
+    assert!((volume(&s) - (1000.0 - hole)).abs() < 0.5, "{}", volume(&s));
+}
