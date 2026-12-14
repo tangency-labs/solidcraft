@@ -2856,6 +2856,54 @@ fn tessellated_assembly(item: &str) -> String {
 
 const TETRAHEDRON: &str = "TRIANGULATED_SURFACE_SET('',#771,4,(),(),((1,3,2),(1,2,4),(2,3,4),(3,1,4)))";
 
+/// An AP242 assembly placing `meshes` copies of a tessellated tetrahedron, then `solids` copies
+/// of a B-rep cube, each copy its own NEXT_ASSEMBLY_USAGE_OCCURRENCE on a 20 mm grid.
+fn many_placement_assembly(meshes: usize, solids: usize) -> String {
+    let mut t =
+        HEAD.replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }");
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += &product(50, "Block");
+    t += &product(70, "Assembly");
+    t += &product(750, "Tetrahedron");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    t += "#65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n";
+    t += "#760=TESSELLATED_SHAPE_REPRESENTATION('',(#770,#765),#20);\n#761=SHAPE_DEFINITION_REPRESENTATION(#754,#760);\n";
+    t += "#765=AXIS2_PLACEMENT_3D('',#766,$,$);\n#766=CARTESIAN_POINT('',(0.,0.,0.));\n";
+    t += &format!("#771=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));\n#770={TETRAHEDRON};\n");
+    let mut targets = Vec::new();
+    for k in 0..meshes + solids {
+        let n = 10_000 + k * 10;
+        let (part, rep, origin) = if k < meshes { (750, 760, 765) } else { (50, 60, 65) };
+        let (x, y) = ((k % 100) * 20, (k / 100) * 20);
+        t += &format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,0.));\n#{}=AXIS2_PLACEMENT_3D('',#{},$,$);\n", n + 5, n + 6, n + 5);
+        targets.push(format!("#{}", n + 6));
+        t += &format!("#{n}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{k}','P:{k}','',#70,#{part},$);\n");
+        t += &format!("#{}=PRODUCT_DEFINITION_SHAPE('','',#{n});\n", n + 1);
+        t += &format!("#{}=ITEM_DEFINED_TRANSFORMATION('','',#{origin},#{});\n", n + 2, n + 6);
+        t += &format!("#{}=(REPRESENTATION_RELATIONSHIP('','',#{rep},#80)", n + 3);
+        t += &format!("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{})SHAPE_REPRESENTATION_RELATIONSHIP());\n", n + 2);
+        t += &format!("#{}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{},#{});\n", n + 4, n + 3, n + 1);
+    }
+    t += &format!("#80=SHAPE_REPRESENTATION('',({}),#20);\n#88=SHAPE_DEFINITION_REPRESENTATION(#74,#80);\n", targets.join(","));
+    t += TAIL;
+    t
+}
+
+/// #32276: a design places up to 100,000 parts, and an import reads as many. It once stopped at
+/// 10,000 bodies, every placed copy counting and a mesh as much as a solid, so this file of 8,000
+/// placed meshes and then 4,000 placed solids came in with only the first 2,000 of its solids.
+#[test]
+fn an_assembly_of_twelve_thousand_placed_meshes_and_solids_keeps_every_body() {
+    let imp = step_import(&many_placement_assembly(8_000, 4_000)).unwrap();
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 12_000);
+    assert_eq!(imp.bodies.iter().filter(|b| b.body.is_mesh()).count(), 8_000);
+    assert_eq!(imp.bodies.iter().filter(|b| !b.body.is_mesh()).count(), 4_000);
+    assert_eq!(imp.tree[0].children.len(), 12_000);
+}
+
 #[test]
 fn ap242_tessellated_part_keeps_assembly_placement() {
     let imp = step_import(&tessellated_assembly(TETRAHEDRON)).unwrap();

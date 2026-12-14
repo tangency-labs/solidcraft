@@ -137,6 +137,34 @@ const PICKED_POINTS: [&str; 7] = [
     "construct.point.average",
 ];
 
+/// The keys whose values name bodies, wherever they are in a command's params: a body name given
+/// with spaces around it is looked up without them. Every `Body` key of `table` is here.
+pub(crate) const BODY_NAME_KEYS: &[&str] = &[
+    "against",
+    "as_mesh",
+    "bodies",
+    "body",
+    "exclude_pairs",
+    "face_body",
+    "ignore",
+    "keep_body",
+    "part",
+    "participants",
+    "path_body",
+    "slot_plate",
+    "slot_plates",
+    "source_body",
+    "tab_plate",
+    "tab_plates",
+    "target",
+    "target_bodies",
+    "target_body",
+    "targets",
+    "tool",
+    "tool_bodies",
+    "tools",
+];
+
 /// The parameters each command takes in world coordinates.
 fn table(id: &str) -> &'static [(&'static str, K)] {
     match id {

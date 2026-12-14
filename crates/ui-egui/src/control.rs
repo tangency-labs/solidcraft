@@ -458,7 +458,8 @@ fn form_validation_refusal(app: &SolveApp, steps: &[Value]) -> Option<&'static s
 
 /// `engine.batch {commands, rollback?, timings?, profile?}`: the steps in one request, so in one
 /// frame (#743). With `timings` the reply adds each step's time and `total_ms`, with `profile`
-/// each step's kernel share too (`solidcraft_engine::timing`, #1833). Each
+/// each step's kernel share too (`solidcraft_engine::timing`, #1833); a reading answered ahead on
+/// a copy ([`crate::control_job::ReadAnswers`]) reports the copy's time, which `total_ms` counts. Each
 /// step runs as `engine.execute` runs it; the first failure stops the batch and, with
 /// `rollback` (the default), the design goes back to its checkpoint. Step failures are part of
 /// the reply; refusals (`engine.batch unavailable: …`) come before anything runs, so the client
@@ -551,6 +552,8 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     let timed = profile || q.timings;
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
+    // The time of the readings answered ahead on a copy, before the run here (in `total_ms`).
+    let mut ahead_ms = 0.0;
     let checkpoint = if rollback { app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
@@ -601,8 +604,11 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                 None => Err("missing `command`".to_string()),
             });
             app.session.set_defer_edit_refreshes(false);
+            // A reading answered ahead on a copy reports the copy's time.
+            let ahead = app.read_answers.as_ref().and_then(|answers| answers.took_ahead());
+            ahead_ms += ahead.map_or(0.0, |ahead| ahead.ms);
             if timed {
-                rows.push(took.to_json(i, command(step).unwrap_or_default()));
+                rows.push(crate::control_job::step_timing(took, ahead, profile, i, command(step).unwrap_or_default()));
             }
             match r {
                 Ok(v) => {
@@ -642,7 +648,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                     let failed = json!({"index": i, "command": command(step), "error": e});
                     // `rolled_back`: the design really is back at its checkpoint.
                     let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
-                    return ok(with_timings(reply, timed, rows, clock.ms()));
+                    return ok(with_timings(reply, timed, rows, clock.ms() + ahead_ms));
                 }
             }
         }
@@ -660,7 +666,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
         failing_before.add_to(&app.session, json!({"completed": results.len(), "results": results, "undone": 0})),
         timed,
         rows,
-        clock.ms(),
+        clock.ms() + ahead_ms,
     ))
 }
 
@@ -2894,14 +2900,19 @@ fn batch_background(
             }
         }
     }
-    ok(batch_on(session, &q, |session, id, params| execute_background(session, cam, big_operation, sketch_last_views, bg, id, params)))
+    let answers = bg.read_answers.clone();
+    ok(batch_on(session, &q, answers.as_deref(), |session, id, params| {
+        execute_background(session, cam, big_operation, sketch_last_views, bg, id, params)
+    }))
 }
 
 /// The steps of a batch run on `session`, each by `run`, as the window runs them: a background
-/// tab's batch, and a dry run's batch on a copy of the window's design. The batch's result.
+/// tab's batch, and a dry run's batch on a copy of the window's design. `answers`: those of the
+/// readings computed ahead, whose times the timing rows give. The batch's result.
 pub(crate) fn batch_on(
     session: &mut solidcraft_engine::Session,
     q: &params::Batch,
+    answers: Option<&crate::control_job::ReadAnswers>,
     mut run: impl FnMut(&mut solidcraft_engine::Session, &str, Value) -> Result<Value, String>,
 ) -> Value {
     let steps = &q.commands;
@@ -2913,6 +2924,7 @@ pub(crate) fn batch_on(
     let timed = profile || q.timings;
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
+    let mut ahead_ms = 0.0;
     let checkpoint = if rollback { session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
@@ -2940,8 +2952,10 @@ pub(crate) fn batch_on(
                 Some(id) => run(session, id, step_params(step)),
                 None => Err("missing `command`".to_string()),
             });
+            let ahead = answers.and_then(crate::control_job::ReadAnswers::took_ahead);
+            ahead_ms += ahead.map_or(0.0, |ahead| ahead.ms);
             if timed {
-                rows.push(took.to_json(i, command(step).unwrap_or_default()));
+                rows.push(crate::control_job::step_timing(took, ahead, profile, i, command(step).unwrap_or_default()));
             }
             match r {
                 Ok(v) => results.push(v),
@@ -2949,7 +2963,7 @@ pub(crate) fn batch_on(
                     let restored = checkpoint.is_some_and(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).is_ok());
                     let failed = json!({"index": i, "command": command(step), "error": e});
                     let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
-                    return with_timings(reply, timed, rows, clock.ms());
+                    return with_timings(reply, timed, rows, clock.ms() + ahead_ms);
                 }
             }
         }
@@ -2957,7 +2971,12 @@ pub(crate) fn batch_on(
     if let Some(id) = checkpoint {
         let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true}));
     }
-    with_timings(failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})), timed, rows, clock.ms())
+    with_timings(
+        failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})),
+        timed,
+        rows,
+        clock.ms() + ahead_ms,
+    )
 }
 
 fn script_background(
