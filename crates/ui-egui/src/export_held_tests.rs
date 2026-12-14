@@ -146,3 +146,47 @@ fn an_export_for_a_background_tab_waits_held_while_its_answering_places_are_take
     h.frames(1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The same for a design in a background tab: its cancelled export, held while the tab's answering
+/// places are taken, does not keep a design change for that design waiting.
+#[test]
+fn a_cancelled_held_export_for_a_background_tab_does_not_keep_a_design_change_waiting() {
+    let (mut h, dir, path) = box_exported_here("export-held-cancelled-background");
+    let (doc_a, tab_a) = (h.app.session.document_id.clone(), h.app.docs.current_tab());
+    crate::documents::new_tab(&mut h.app);
+    assert_ne!(h.app.docs.current_tab(), tab_a);
+    let places = answering_places_taken(&mut h);
+    let taken = std::mem::take(&mut h.app.control_answering);
+    h.app.docs.slot_for_tab_mut(tab_a).unwrap().jobs.chat_jobs.answering.extend(taken);
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let (export, export_reply) =
+        crate::ControlRequest::new("engine.execute", json!({"document": doc_a, "command": "file.export_stl", "params": {"path": path}}));
+    let ticket = std::sync::Arc::clone(&export.ticket);
+    tx.send(export).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.docs.slot_for_tab(tab_a).unwrap().jobs.chat_jobs.held.len(), 1, "the export waits in the tab's queue");
+    ticket.cancel();
+    let (change, change_reply) = crate::ControlRequest::new(
+        "engine.execute",
+        json!({
+            "document": doc_a,
+            "command": "solid.box",
+            "params": {"corner": [20, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}
+        }),
+    );
+    tx.send(change).unwrap();
+    let got = frames_until(&mut h, &change_reply);
+    assert_eq!(got["ok"], true, "{got}");
+    let cancelled = export_reply.try_recv().expect("the cancelled export was answered");
+    assert_eq!(cancelled["cancelled"], true, "{cancelled}");
+    let slot = h.app.docs.slot_for_tab(tab_a).unwrap();
+    assert_eq!(slot.jobs.chat_jobs.answering.len(), MAX_ANSWERING, "no answering place freed meanwhile");
+    assert!(slot.jobs.chat_jobs.held.is_empty());
+    assert!(!std::path::Path::new(&path).exists(), "the cancelled export wrote nothing");
+    for (done, _) in places {
+        let _ = done.send(Some(json!({"ok": true})));
+    }
+    h.frames(1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

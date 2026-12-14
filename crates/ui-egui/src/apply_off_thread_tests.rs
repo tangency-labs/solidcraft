@@ -741,11 +741,10 @@ fn requests_for_a_background_tab_wait_held_for_its_running_feature_checks() {
     assert_ne!(h.app.session.document_id, doc_a, "the shown tab stayed");
 }
 
-/// A design change held for a background design's checks keeps its place once they end: a read
-/// that comes before a frame has run it waits behind it in the tab's queue and reads the design
-/// changed, as when the window waited for the checks.
-#[test]
-fn a_read_after_a_change_held_for_a_background_tabs_checks_reads_the_change() {
+/// A design change held for a background design's checks, the checks ended before a frame has run
+/// it, then the agent's read `command` on that design. The app, the design's tab, its revision
+/// before the change and the read's answer, the change answered before it.
+fn a_read_after_a_change_held_for_the_checks(command: &str, params: serde_json::Value) -> (Harness, u64, serde_json::Value, serde_json::Value) {
     let (mut h, doc_a, tab_a, before, end, tx) = a_background_design_being_checked();
     let (change, change_reply) = second_box(&doc_a);
     tx.send(change).unwrap();
@@ -757,16 +756,36 @@ fn a_read_after_a_change_held_for_a_background_tabs_checks_reads_the_change() {
     slot(&mut h, tab_a).session.settle_feature_checks(true);
     assert!(!slot(&mut h, tab_a).session.model.checking_features());
     assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 1, "no frame has run the design change yet");
-    let (read, read_reply) = crate::ControlRequest::new("engine.execute", json!({"document": doc_a, "command": "document.revision", "params": {}}));
+    let (read, read_reply) = crate::ControlRequest::new("engine.execute", json!({"document": doc_a, "command": command, "params": params}));
     tx.send(read).unwrap();
     let read_got = frames_until_answered(&mut h, &read_reply);
     let change_got = change_reply.try_recv().expect("the design change was answered before the read");
     assert_eq!(change_got["ok"], true, "{change_got}");
     assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 2, "the second box is in");
+    (h, tab_a, before, read_got)
+}
+
+/// A design change held for a background design's checks keeps its place once they end: a read
+/// that comes before a frame has run it waits behind it in the tab's queue and reads the design
+/// changed, as when the window waited for the checks.
+#[test]
+fn a_read_after_a_change_held_for_a_background_tabs_checks_reads_the_change() {
+    let (mut h, tab_a, before, read_got) = a_read_after_a_change_held_for_the_checks("document.revision", json!({}));
     let after = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
     assert_ne!(after, before);
     assert_eq!(read_got["ok"], true, "{read_got}");
     assert_eq!(read_got["result"], after, "the read came after the change and read it");
+}
+
+/// The same for a read answered on a copy of the design (`model.faces`): it waits behind the held
+/// change too, so the copy it reads has the second box.
+#[test]
+fn a_read_on_a_copy_after_a_change_held_for_a_background_tabs_checks_reads_the_change() {
+    let (_h, _tab_a, _before, read_got) = a_read_after_a_change_held_for_the_checks("model.faces", json!({"body": "Body2"}));
+    assert_eq!(read_got["ok"], true, "the read found the second box's body: {read_got}");
+    assert_eq!(read_got["result"]["body"], "Body2", "{read_got}");
+    let areas: Vec<f64> = read_got["result"]["faces"].as_array().expect("its faces").iter().filter_map(|f| f["area"].as_f64()).collect();
+    assert!(areas.len() == 6 && areas.iter().all(|a| (a - 25.0).abs() < 1e-6), "the six 5 x 5 faces of the second box: {areas:?}");
 }
 
 /// #2698: Section Stack fits a sketch for every plane, which takes seconds on a large scan, so OK
