@@ -230,7 +230,7 @@ pub enum LineRole {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub lines: Vec<(LineRole, Vec<Vec2>)>,
-    /// Painted dimension lines after arrowhead trimming, in the same local coordinates.
+    /// Painted dimension lines after trimming for arrows and angular text, in the same local coordinates.
     pub painted_dimension_lines: Vec<Vec<Vec2>>,
     /// Each arrowhead's tip and the unit direction it points in.
     pub arrows: Vec<(Vec2, Vec2)>,
@@ -364,9 +364,28 @@ pub fn paper_group(
         lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir, back));
         marks.extend(mark);
     }
-    laid.painted_dimension_lines =
-        laid.lines.iter().zip(&lines).filter(|((role, _), _)| *role == LineRole::Dimension).map(|(_, line)| line.clone()).collect();
-    let mut items: Vec<Item> = lines.iter().filter_map(|line| stroke(line, line_mm)).collect();
+    // Keep an angle's complete arc for inspection and dragging. Break only the printed
+    // strokes, including a run-on beyond either arrow, at the final, turned text box.
+    let angular_text = match dimension.kind {
+        DimensionKind::Angle { .. } | DimensionKind::Cone { .. } => laid.text_boxes.first().copied(),
+        _ => None,
+    };
+    let mut items = Vec::new();
+    for ((role, _), line) in laid.lines.iter().zip(lines) {
+        let mut paint = |run: Vec<Vec2>| {
+            items.extend(stroke(&run, line_mm));
+            if *role == LineRole::Dimension {
+                laid.painted_dimension_lines.push(run);
+            }
+        };
+        if let Some(rect) = angular_text {
+            for run in cad_geom::vec_geom::polyline_outside_rect(&line, rect, GAP_MM + line_mm * 0.5) {
+                paint(run);
+            }
+        } else {
+            paint(line);
+        }
+    }
     items.extend(marks);
     items.extend(texts.into_iter().map(|mut item| {
         if let Item::Text(run) = &mut item {
