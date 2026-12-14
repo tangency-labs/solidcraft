@@ -326,21 +326,22 @@ pub fn hole_grid(points: &[Vec2], tol: f64) -> Option<HoleGrid> {
     if across.dot(way).abs() > tol {
         return None;
     }
-    // How many steps `step` takes from the corner to `d`, when that is a whole number to `tol`.
+    // The whole number of steps `step` nearest the corner's offset `d`, within the grid's size.
     let steps = |d: Vec2, step: Vec2| -> Option<usize> {
         let length = step.len();
         if length <= tol {
             return Some(0);
         }
-        let count = d.dot(step) / (length * length);
-        let whole = count.round();
-        let near = ((count - whole) * length).abs() <= tol;
-        (near && (0.0..total as f64).contains(&whole)).then_some(whole as usize)
+        let whole = (d.dot(step) / (length * length)).round();
+        (0.0..total as f64)
+            .contains(&whole)
+            .then_some(whole as usize)
     };
     let mut places = Vec::new();
     for p in points {
         let d = *p - origin;
         let (i, j) = (steps(d, along)?, steps(d, across)?);
+        // A point is on the grid only within `tol` of its nearest place.
         if (along * i as f64 + across * j as f64).dist(d) > tol {
             return None;
         }
@@ -803,6 +804,10 @@ mod tests {
         );
         let between = [0.0, 10.0, 15.0, 20.0].map(|x| Vec2::new(x, 0.0));
         assert!(none(&between), "a point between places");
+        assert!(
+            none(&[0.0, 10.0, 25.0].map(|x| Vec2::new(x, 0.0))),
+            "uneven gaps: 25 is 5 from its nearest place"
+        );
         let slanted =
             [(0.0, 0.0), (10.0, 0.0), (5.0, 8.0), (15.0, 8.0)].map(|(x, y)| Vec2::new(x, y));
         assert!(none(&slanted), "rows not square to their step");
