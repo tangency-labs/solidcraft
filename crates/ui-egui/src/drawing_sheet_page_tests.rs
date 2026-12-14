@@ -6871,3 +6871,32 @@ fn a_chain_or_a_sets_member_opens_the_edit_dimension_window_for_the_whole_set() 
         assert!(!crate::drawing_workspace::dimension_window::editing(&h.app), "{kind}: Cancel closes the window");
     }
 }
+
+/// A double-click on a member of a chain, a baseline set or an ordinate set opens the same Edit
+/// Dimension window as its menu's Edit Dimension…, for the whole chain or set, not its options in the
+/// right panel (#32091): a member has no text of its own to edit where it is drawn. What OK applies
+/// reaches the chain or set, in one undo step.
+#[test]
+fn a_double_click_on_a_chain_or_a_sets_member_opens_the_edit_dimension_window() {
+    for kind in ["chain", "baseline", "ordinate"] {
+        let (mut h, id, at) = member_set_sheet(kind);
+        let members = h.app.tr("ui.drawing_dimension_window.members").to_owned();
+        h.step(&json!({"click": at, "double": true})).unwrap();
+        h.frames(4);
+        assert!(!crate::dim_view::editing(), "{kind}: no text box opens");
+        assert!(crate::drawing_workspace::dimension_window::editing(&h.app), "{kind}: the double-click opens the window");
+        assert!(h.widget(&members).is_some(), "{kind}: the window of the whole chain or set");
+        assert!(!crate::drawing_workspace::inspector_visible(&h.app), "{kind}: not the options panel");
+
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click": {"handle": "dimension_window:decimals:arrow"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dimension_window:decimals:preset:3"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+        h.frames(3);
+        assert!(!crate::drawing_workspace::dimension_window::editing(&h.app), "{kind}: OK closes the window");
+        assert_eq!(dimension_record(&mut h, id)["decimals"], json!(3), "{kind}: OK edits the chain or set");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{kind}: in one undo step");
+    }
+}

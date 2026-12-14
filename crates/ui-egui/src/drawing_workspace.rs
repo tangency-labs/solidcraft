@@ -789,10 +789,11 @@ pub(crate) fn edit(app: &mut SolveApp, object: u64, at: egui::Pos2) {
 }
 
 /// What a double-click on `object` (a `kind` of [`page_for`]) opens when its text isn't edited where
-/// it is drawn: a dimension whose text has several lines opens its Edit Dimension window (#32090),
-/// anything else its options ([`edit_object`]).
+/// it is drawn: a dimension whose text has several lines, or a member of a chain or a set, opens its
+/// Edit Dimension window (#32090), as the menu's Edit Dimension… does; anything else its options
+/// ([`edit_object`]).
 pub(crate) fn edit_elsewhere(app: &mut SolveApp, kind: &str, object: u64) {
-    if kind == "dimension" && dimension_window::has_lines(app, object) {
+    if kind == "dimension" && dimension_window::opens_on_double_click(app, object) {
         dimension_window::open(app, object);
     } else {
         edit_object(app, kind, object);
@@ -801,8 +802,8 @@ pub(crate) fn edit_elsewhere(app: &mut SolveApp, kind: &str, object: u64) {
 
 /// A double-click on a dimension or a one-line note edits its text where it is, in the box a
 /// sketch dimension's value is typed in (true: the box opened at `at`). Anything else (a view, a
-/// table, a chain dimension, a note with fields or several lines) has no single text: its options
-/// open instead ([`edit_object`]).
+/// table, a chain dimension, a note with fields or several lines) has no single text: it opens
+/// where [`edit_elsewhere`] says instead.
 pub(crate) fn edit_in_place(app: &mut SolveApp, object: u64, at: egui::Pos2) -> bool {
     use crate::dim_view::SheetText;
     use solidcraft_engine::geom::cell::Part;

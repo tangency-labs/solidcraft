@@ -123,14 +123,12 @@ fn read(app: &SolveApp, dimension: u64) -> Option<Read> {
     Some(Read { saved, tolerance_decimals, own_text: d.kind.takes_text(), text_gap: d.kind.takes_text_gap() })
 }
 
-/// Whether dimension `dimension`'s own text has several lines: a double-click can't edit it where it
-/// is drawn, so it opens the window.
-pub(crate) fn has_lines(app: &SolveApp, dimension: u64) -> bool {
-    app.session
-        .drawing("drawing.inspect")
-        .ok()
-        .and_then(|drawing| drawing.dimension(dimension)?.override_text.as_deref())
-        .is_some_and(|text| text.contains('\n'))
+/// Whether a double-click on dimension `dimension` opens the window, as it can't edit the text where
+/// it is drawn: its own text has several lines, or it has none (a chain's or a set's members each
+/// show their own number).
+pub(crate) fn opens_on_double_click(app: &SolveApp, dimension: u64) -> bool {
+    let Some(d) = app.session.drawing("drawing.inspect").ok().and_then(|drawing| drawing.dimension(dimension)) else { return false };
+    !d.kind.takes_text() || d.override_text.as_deref().is_some_and(|text| text.contains('\n'))
 }
 
 /// The preview of a draft: the dimension alone as the draft's edit would draw it, or why the edit
