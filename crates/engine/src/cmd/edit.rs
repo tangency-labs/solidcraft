@@ -5284,7 +5284,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(e) = res.error.clone()
     {
         // A blend's only build is this one: its failure is the constructor's, with its code.
-        return Err(if blend { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
+        // Preserve `unretried` for any feature so a live preview can retry certified (#29568).
+        return Err(if blend || res.unretried { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
     // What this edit rebuilt: the trial computed the edited feature and the features after it. The
     // session's evaluation below only takes those results from what the trial kept, so its own
