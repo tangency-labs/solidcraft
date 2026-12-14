@@ -172,6 +172,10 @@ pub struct AgentConfig {
     pub key: bool,
     /// OpenAI-compatible API: explicit consent to send the key over HTTP to this endpoint.
     pub allow_insecure_http: bool,
+    /// iPad's explicit data-sharing permission, bound to one protocol and normalized endpoint.
+    /// Only the visible Add/Edit dialog grants it; old preferences have no permission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ios_data_sharing: Option<String>,
     /// API: how long one model request may take, in seconds (clamped to
     /// [`MIN_REQUEST_TIMEOUT_S`]..=[`MAX_REQUEST_TIMEOUT_S`] where it is used).
     pub request_timeout_s: u64,
@@ -194,10 +198,29 @@ impl Default for AgentConfig {
             ollama: false,
             key: false,
             allow_insecure_http: false,
+            ios_data_sharing: None,
             request_timeout_s: DEFAULT_REQUEST_TIMEOUT_S,
             reasoning_effort: String::new(),
             openai_responses: false,
         }
+    }
+}
+
+/// A versioned disclosure can request fresh permission if its data categories change later.
+pub(super) fn data_sharing_key(kind: Kind, url: &str) -> Option<String> {
+    if !kind.is_api() {
+        return None;
+    }
+    Some(format!("v1:{}:{}", kind.id(), normalize_url(url).ok()?))
+}
+
+pub(super) fn data_sharing_allowed(kind: Kind, url: &str, granted: Option<&str>) -> bool {
+    !cfg!(target_os = "ios") || !kind.is_api() || data_sharing_key(kind, url).is_some_and(|key| Some(key.as_str()) == granted)
+}
+
+impl AgentConfig {
+    pub(super) fn data_sharing_allowed(&self) -> bool {
+        data_sharing_allowed(self.kind, &self.base_url, self.ios_data_sharing.as_deref())
     }
 }
 
@@ -245,6 +268,7 @@ pub struct Entry {
     pub model: String,
     pub key: bool,
     pub allow_insecure_http: bool,
+    pub data_sharing_allowed: bool,
     /// API: seconds one model request may take (in range).
     pub request_timeout_s: u64,
     /// API: the reasoning effort to send, empty for none (trimmed, in length).
@@ -271,6 +295,7 @@ impl Entry {
             model: c.model.clone(),
             key: c.key,
             allow_insecure_http: c.kind == Kind::Api && c.allow_insecure_http,
+            data_sharing_allowed: c.data_sharing_allowed(),
             request_timeout_s: c.request_timeout_s.clamp(MIN_REQUEST_TIMEOUT_S, MAX_REQUEST_TIMEOUT_S),
             reasoning_effort: reasoning_effort(&c.reasoning_effort),
             openai_responses: c.kind == Kind::Api && c.openai_responses && !is_opencode_go(&c.base_url),
@@ -332,6 +357,7 @@ pub(super) fn entries_with(
             model: String::new(),
             key: false,
             allow_insecure_http: false,
+            data_sharing_allowed: true,
             request_timeout_s: DEFAULT_REQUEST_TIMEOUT_S,
             reasoning_effort: String::new(),
             openai_responses: false,

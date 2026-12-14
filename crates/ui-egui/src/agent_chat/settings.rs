@@ -44,6 +44,8 @@ pub struct AddState {
     /// Consent belongs to the normalized URL, never to a different endpoint typed later.
     insecure_http_url: Option<String>,
     confirm_insecure_http: Option<String>,
+    /// Explicit iPad data-sharing permission for exactly the draft's protocol and endpoint.
+    ios_data_sharing: Option<String>,
     test: Option<Test>,
     /// The endpoint the model picker lists: what the fields said when they were last left.
     listing: Option<ListingKey>,
@@ -85,6 +87,10 @@ impl AddState {
 
     fn allow_insecure_http(&self) -> bool {
         self.insecure_http_url.as_ref().is_some_and(|url| self.insecure_http_endpoint().as_ref() == Some(url))
+    }
+
+    fn data_sharing_allowed(&self) -> bool {
+        agents::data_sharing_allowed(self.protocol.kind(), &self.base_url, self.ios_data_sharing.as_deref())
     }
 }
 
@@ -251,6 +257,16 @@ pub(super) fn poll_listing(app: &mut SolveApp, ctx: &egui::Context) {
         state.listing = None;
     }
     let Some((key, agent)) = state.card_listing.take() else { return };
+    if cfg!(target_os = "ios")
+        && !app.preferences.agents.iter().any(|entry| {
+            entry.id == agent
+                && entry.data_sharing_allowed()
+                && entry.kind.protocol() == Some(key.0)
+                && agents::normalize_url(&entry.base_url).ok().as_ref() == Some(&key.1)
+        })
+    {
+        return;
+    }
     let secrets = app.services.secrets.clone().filter(|_| key.2);
     start_listing(app, ctx, key, move || match secrets {
         Some(secrets) => secrets.get(&agent).map_err(|e| tr!("ui.ai_keychain_error", error = &e)),
@@ -263,6 +279,10 @@ pub(super) fn poll_listing(app: &mut SolveApp, ctx: &egui::Context) {
 fn list_for_dialog(app: &mut SolveApp, ctx: &egui::Context) {
     let state = &mut app.agent_chat.settings;
     let Some(s) = state.add.as_mut().filter(|s| s.kind == AddKind::Api) else { return };
+    if !s.data_sharing_allowed() {
+        s.listing = None;
+        return;
+    }
     let typed = Some(s.key.trim().to_string()).filter(|typed| !typed.is_empty());
     // Editing an agent whose key is kept: the listing goes with that key, read on its thread.
     let stored = s.editing.clone().filter(|_| s.saved_key && typed.is_none());
@@ -343,7 +363,7 @@ pub(super) fn poll_capabilities(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(not(target_arch = "wasm32"))]
 fn capability_selection(app: &SolveApp) -> Option<((String, String), bool)> {
     let entry = agents::current(app)?;
-    if entry.kind != Kind::Api {
+    if entry.kind != Kind::Api || !entry.data_sharing_allowed {
         return None;
     }
     let model = if app.agent_chat.backend.is_none() || app.agent_chat.model.is_empty() { entry.model } else { app.agent_chat.model.clone() };
@@ -411,6 +431,7 @@ pub fn open_edit(app: &mut SolveApp, id: &str) -> bool {
         s.model = c.model.clone();
         s.saved_key = c.key;
         s.insecure_http_url = c.allow_insecure_http.then(|| c.base_url.clone());
+        s.ios_data_sharing = c.ios_data_sharing.clone();
     } else {
         s.kind = AddKind::Custom;
         s.command = c.command.clone();
@@ -435,6 +456,7 @@ pub(super) fn choose_preset(s: &mut AddState, protocol: Protocol, index: usize) 
     s.list_again = true;
     s.insecure_http_url = None;
     s.confirm_insecure_http = None;
+    s.ios_data_sharing = None;
 }
 
 /// The host and port of an address a user typed (scheme, path and credentials left out).
@@ -479,6 +501,9 @@ pub(super) fn follow_url_edit(s: &mut AddState) {
 /// for its models).
 #[cfg(not(target_arch = "wasm32"))]
 fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
+    if !e.data_sharing_allowed {
+        return Test::Done(Err(TestError::Other(tr!("ipad.api.consent_required").to_string())));
+    }
     let test: Box<dyn FnOnce() -> Result<String, TestError> + Send> = match e.kind {
         Kind::Acp => {
             let argv = e.argv.clone();
@@ -1764,6 +1789,18 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                         });
                     });
                     ui_kit::text(ui, tr_by_id(if has_keychain { "ui.ai_key_note" } else { "ui.ai_no_keychain" }), ui_kit::Text::Note("keychain"));
+                    if cfg!(target_os = "ios") {
+                        ui_kit::text(ui, &tr!("ipad.api.disclosure", endpoint = &s.base_url), ui_kit::Text::Note("api_disclosure"));
+                        let mut allow = s.data_sharing_allowed();
+                        let response = ui_kit::checkbox(ui, tr!("ipad.api.allow"), &mut allow);
+                        solidcraft_ui_registry::publish_target("ai_add:data_sharing", response.rect);
+                        if response.changed() {
+                            s.ios_data_sharing = allow.then(|| agents::data_sharing_key(s.protocol.kind(), &s.base_url)).flatten();
+                            s.list_again = true;
+                            s.test = None;
+                            s.error = None;
+                        }
+                    }
                     if let Some(url) = s.insecure_http_endpoint() {
                         let mut allow = s.allow_insecure_http();
                         let r = ui_kit::checkbox(ui, tr!("ai.http.allow"), &mut allow).backing_on_hover_text(tr!("ai.http.warning"));
@@ -1814,6 +1851,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
                 model: s.model.trim().to_string(),
                 key: false,
                 allow_insecure_http: s.allow_insecure_http(),
+                data_sharing_allowed: s.data_sharing_allowed(),
                 request_timeout_s: s.request_timeout_s,
                 reasoning_effort: agents::reasoning_effort(&s.reasoning_effort),
                 openai_responses: s.protocol == Protocol::OpenAi && s.openai_responses && !agents::is_opencode_go(&s.base_url),
@@ -1823,7 +1861,10 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
             // Editing with the key field left empty tests with the stored key, which is only ever
             // read after the endpoint's key policy has been checked.
             let key = Some(s.key.trim().to_string()).filter(|k| !k.is_empty()).or_else(|| {
-                let id = s.editing.as_deref().filter(|_| s.saved_key && agents::key_allowed_for(&e.base_url, e.allow_insecure_http))?;
+                let id = s
+                    .editing
+                    .as_deref()
+                    .filter(|_| s.saved_key && e.data_sharing_allowed && agents::key_allowed_for(&e.base_url, e.allow_insecure_http))?;
                 app.services.secrets.as_ref().and_then(|store| store.get(id).ok().flatten())
             });
             let result = match url {
@@ -1882,6 +1923,7 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
             c.ollama = s.protocol == Protocol::OpenAi && s.preset == 0;
             c.base_url = agents::normalize_url(&s.base_url)?;
             c.allow_insecure_http = s.allow_insecure_http();
+            c.ios_data_sharing = s.ios_data_sharing.clone().filter(|_| s.data_sharing_allowed());
             c.model = s.model.trim().to_string();
             c.request_timeout_s = s.request_timeout_s.clamp(agents::MIN_REQUEST_TIMEOUT_S, agents::MAX_REQUEST_TIMEOUT_S);
             c.reasoning_effort = agents::reasoning_effort(&s.reasoning_effort);
@@ -1920,7 +1962,8 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
     match app.preferences.agents.get_mut(at) {
         None => return Err(tr!("ui.ai_edit_gone").to_string()),
         Some(old) => {
-            let revoked = old.allow_insecure_http && !c.allow_insecure_http;
+            let revoked = (old.allow_insecure_http && !c.allow_insecure_http)
+                || (cfg!(target_os = "ios") && (!c.data_sharing_allowed() || old.base_url != c.base_url || old.kind != c.kind));
             let changed_protocol = old.openai_responses != c.openai_responses;
             // An endpoint edited into a program (or one whose key was dropped) leaves no key behind.
             if old.key
@@ -3265,6 +3308,7 @@ mod card_tests {
             model: String::new(),
             key: false,
             allow_insecure_http: false,
+            data_sharing_allowed: true,
             request_timeout_s: agents::MIN_REQUEST_TIMEOUT_S,
             reasoning_effort: String::new(),
             openai_responses: false,

@@ -6941,6 +6941,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-ios"
+version = "0.64.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "keyring",
+ "rustls",
+ "serde_json",
+ "solidcraft-control",
+ "solidcraft-engine",
+ "solidcraft-engine-app",
+ "solidcraft-look",
+ "solidcraft-mcp",
+ "solidcraft-ui-egui",
+ "solidcraft-ui-text",
+ "solidcraft-viewport-gpu",
+ "ureq",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "solidcraft-kernel"
 version = "0.64.0"
 dependencies = [

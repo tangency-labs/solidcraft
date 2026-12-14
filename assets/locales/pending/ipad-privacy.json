@@ -1,0 +1,58 @@
+{
+  "ar": {
+    "ipad.privacy.links": "تُفتح الروابط التي تختارها في المتصفح. وتخضع الملفات التي تشاركها بنفسك لسياسات التطبيق أو الخدمة التي تختارها.",
+    "ipad.privacy.local": "يحفظ هذا الإصدار تصاميمك وإعداداتك ونسخ الاسترداد في مساحة تخزين التطبيق. لا يتطلب حسابًا ولا يتضمن تحليلات استخدام أو تحميلًا تلقائيًا لبياناتك.",
+    "ipad.privacy.policy": "قراءة سياسة خصوصية iPad",
+    "ipad.privacy.testflight": "يجمع TestFlight من Apple سجلات الأعطال وبيانات الاستخدام بصورة منفصلة ويشاركها، إلى جانب الملاحظات التي ترسلها، مع مطوّر النسخة التجريبية.",
+    "ipad.privacy.title": "خصوصية نسخة iPad التجريبية"
+  },
+  "de": {
+    "ipad.privacy.links": "Links, die du auswählst, öffnen sich im Browser. Für selbst geteilte Dateien gelten die Regeln der gewählten App oder des Anbieters.",
+    "ipad.privacy.local": "Diese Version speichert Entwürfe, Einstellungen und Wiederherstellungskopien im App-Speicher. Sie benötigt kein Konto und enthält keine Nutzungsanalyse oder automatischen Uploads deiner Daten.",
+    "ipad.privacy.policy": "iPad-Datenschutzerklärung lesen",
+    "ipad.privacy.testflight": "Apple TestFlight erfasst separat Absturzberichte und Nutzungsdaten und teilt sie zusammen mit deinem eingesendeten Feedback mit dem Entwickler der Beta-Version.",
+    "ipad.privacy.title": "Datenschutz der iPad-Beta"
+  },
+  "en": {
+    "ipad.privacy.links": "Links you choose open in your browser. Files you share yourself are handled by your chosen app or provider.",
+    "ipad.privacy.local": "This build stores designs, settings and recovery copies in the app's storage. It needs no account and includes no usage analytics or automatic uploads of your data.",
+    "ipad.privacy.policy": "Read iPad privacy policy",
+    "ipad.privacy.testflight": "Apple TestFlight separately collects crash reports and usage data and shares them, together with feedback you submit, with the beta developer.",
+    "ipad.privacy.title": "iPad beta privacy"
+  },
+  "he": {
+    "ipad.privacy.links": "קישורים שבחרת נפתחים בדפדפן. קבצים ששיתפת בעצמך מטופלים על ידי היישום או הספק שבחרת.",
+    "ipad.privacy.local": "גרסה זו שומרת עיצובים, הגדרות ועותקי שחזור באחסון של היישום. אין צורך בחשבון, ואין ניתוח שימוש או העלאה אוטומטית של הנתונים שלך.",
+    "ipad.privacy.policy": "קריאת מדיניות הפרטיות ל-iPad",
+    "ipad.privacy.testflight": "Apple TestFlight אוסף בנפרד דוחות קריסה ונתוני שימוש ומשתף אותם, יחד עם משוב ששלחת, עם מפתח גרסת הבטא.",
+    "ipad.privacy.title": "פרטיות גרסת הבטא ל-iPad"
+  },
+  "ja": {
+    "ipad.privacy.links": "選択したリンクはブラウザで開きます。ご自身で共有したファイルには、選択したアプリやサービスの方針が適用されます。",
+    "ipad.privacy.local": "このビルドは設計、設定、復元用コピーをアプリ内に保存します。アカウントは不要で、利用状況の分析やデータの自動アップロードは行いません。",
+    "ipad.privacy.policy": "iPadのプライバシーポリシーを読む",
+    "ipad.privacy.testflight": "Apple TestFlightは別途クラッシュレポートと利用状況を収集し、送信したフィードバックとともにベータ版の開発者に共有します。",
+    "ipad.privacy.title": "iPadベータ版のプライバシー"
+  },
+  "ko": {
+    "ipad.privacy.links": "선택한 링크는 브라우저에서 열립니다. 직접 공유한 파일은 선택한 앱이나 서비스 제공자가 처리합니다.",
+    "ipad.privacy.local": "이 빌드는 설계, 설정 및 복구 사본을 앱 저장 공간에 보관합니다. 계정이 필요하지 않으며 사용 분석이나 데이터 자동 업로드를 포함하지 않습니다.",
+    "ipad.privacy.policy": "iPad 개인정보 처리방침 읽기",
+    "ipad.privacy.testflight": "Apple TestFlight는 충돌 보고서와 사용 데이터를 별도로 수집하고, 제출한 피드백과 함께 베타 개발자에게 공유합니다.",
+    "ipad.privacy.title": "iPad 베타 개인정보 보호"
+  },
+  "vi": {
+    "ipad.privacy.links": "Các liên kết bạn chọn sẽ mở trong trình duyệt. Tệp bạn tự chia sẻ sẽ do ứng dụng hoặc nhà cung cấp bạn chọn xử lý.",
+    "ipad.privacy.local": "Bản dựng này lưu thiết kế, cài đặt và bản sao khôi phục trong bộ nhớ của ứng dụng. Không cần tài khoản, không có phân tích sử dụng hoặc tự động tải dữ liệu của bạn lên.",
+    "ipad.privacy.policy": "Đọc chính sách quyền riêng tư cho iPad",
+    "ipad.privacy.testflight": "Apple TestFlight thu thập riêng báo cáo sự cố và dữ liệu sử dụng, rồi chia sẻ chúng cùng phản hồi bạn gửi với nhà phát triển bản beta.",
+    "ipad.privacy.title": "Quyền riêng tư của bản beta iPad"
+  },
+  "zh": {
+    "ipad.privacy.links": "你选择的链接会在浏览器中打开。你自行共享的文件由所选应用或服务提供商处理。",
+    "ipad.privacy.local": "此版本将设计、设置和恢复副本保存在应用存储中。无需账户，不包含使用情况分析，也不会自动上传你的数据。",
+    "ipad.privacy.policy": "阅读 iPad 隐私政策",
+    "ipad.privacy.testflight": "Apple TestFlight 会单独收集崩溃报告和使用数据，并将这些信息及你提交的反馈分享给测试版开发者。",
+    "ipad.privacy.title": "iPad 测试版隐私"
+  }
+}
