@@ -310,7 +310,17 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         }
         return unkept;
     };
+    // A quit asks nothing about an import only looked at: its file holds it all, so no copy of it
+    // is kept, as when its tab is closed (#15111). A close the host forces keeps it.
+    let quit = app.docs.quit_chosen;
+    let looked_at = |session: &Session| quit && session.unchanged_import();
     for slot in app.docs.background_mut() {
+        if looked_at(&slot.session) {
+            if let Some(saver) = slot.autosave.take() {
+                saver.discard();
+            }
+            continue;
+        }
         if let Err(e) = save_slot(&a.dir, &mut slot.autosave, &slot.session, true, None) {
             lost(&slot.session, e.to_string());
         }
@@ -318,11 +328,17 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
             saver.close(&slot.session);
         }
     }
-    if let Err(e) = a.save(&app.session) {
-        lost(&app.session, e.to_string());
-    }
-    if let Some(saver) = a.active.take() {
-        saver.close(&app.session);
+    if looked_at(&app.session) {
+        if let Some(saver) = a.active.take() {
+            saver.discard();
+        }
+    } else {
+        if let Err(e) = a.save(&app.session) {
+            lost(&app.session, e.to_string());
+        }
+        if let Some(saver) = a.active.take() {
+            saver.close(&app.session);
+        }
     }
     if a.keep_current {
         // The writer removes the record after anything it still had to write, so nothing brings it
@@ -372,10 +388,10 @@ pub(crate) fn ago(secs: u64) -> String {
 pub fn ago_between(now: u64, secs: u64) -> String {
     let d = now.saturating_sub(secs);
     match d {
-        0..=59 => solidcraft_ui_text::tr("recovery.just_now").to_string(),
-        60..=3599 => solidcraft_ui_text::format("recovery.min_ago", &[("count", &(d / 60).to_string())]),
-        3600..=86_399 => solidcraft_ui_text::format("recovery.hours_ago", &[("count", &(d / 3600).to_string())]),
-        _ => solidcraft_ui_text::format("recovery.days_ago", &[("count", &(d / 86_400).to_string())]),
+        0..=59 => tr!("recovery.just_now").to_string(),
+        60..=3599 => tr!("recovery.min_ago", count = &(d / 60).to_string()),
+        3600..=86_399 => tr!("recovery.hours_ago", count = &(d / 3600).to_string()),
+        _ => tr!("recovery.days_ago", count = &(d / 86_400).to_string()),
     }
 }
 
@@ -417,17 +433,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                 act = Some((e.clone(), false));
                             }
                         });
-                        let file = e.path.as_deref().map_or_else(|| solidcraft_ui_text::tr("recovery.never_saved"), crate::display_user_path);
-                        let detail = solidcraft_ui_text::format(
-                            "recovery.detail",
-                            &[("file", file), ("features", &e.features.to_string()), ("when", &ago(e.saved_at))],
-                        );
+                        let file = e.path.as_deref().map_or_else(|| tr!("recovery.never_saved"), crate::display_user_path);
+                        let detail = tr!("recovery.detail", file = file, features = &e.features.to_string(), when = &ago(e.saved_at));
                         ui_kit::text(ui, &detail, ui_kit::Text::Note(&format!("detail:{index}")));
                     }
                 },
                 // Away from Later: it asks first, then discards every listed autosave (#9299).
                 |ui| {
-                    let response = ui_kit::button(ui, solidcraft_ui_text::tr("recovery.discard_all"), ui_kit::Button::Normal);
+                    let response = ui_kit::button(ui, tr!("recovery.discard_all"), ui_kit::Button::Normal);
                     crate::scenario::publish_target("recovery:discard_all", response.rect);
                     discard_all = response.clicked();
                 },
@@ -519,22 +532,22 @@ pub fn browser_copies_window(ctx: &egui::Context, language: &str, copies: &[Brow
     let _language = solidcraft_ui_text::scope(language);
     copies.first()?;
     let title = match copies {
-        [one] => solidcraft_ui_text::format("recovery.restore_title_one", &[("name", &crate::i18n::tr_name(one.name)), ("when", &one.when)]),
-        _ => solidcraft_ui_text::tr("recovery.restore_title").to_string(),
+        [one] => tr!("recovery.restore_title_one", name = &crate::i18n::tr_name(one.name), when = &one.when),
+        _ => tr!("recovery.restore_title").to_string(),
     };
     let mut act = None;
     let _ = ui_kit::Window::new(egui::Id::unique("sc_browser_keep_restore"), "restore", &title).required().show_body(ctx, |ui| {
-        ui_kit::text(ui, solidcraft_ui_text::tr("recovery.restore_intro"), ui_kit::Text::Report("intro", false));
+        ui_kit::text(ui, tr!("recovery.restore_intro"), ui_kit::Text::Report("intro", false));
         for (index, c) in copies.iter().enumerate() {
             if copies.len() > 1 {
                 ui_kit::divider(ui, &format!("entry:{index}"));
-                let row = solidcraft_ui_text::format("recovery.restore_row", &[("name", &crate::i18n::tr_name(c.name)), ("when", &c.when)]);
+                let row = tr!("recovery.restore_row", name = &crate::i18n::tr_name(c.name), when = &c.when);
                 ui_kit::text(ui, &row, ui_kit::Text::Report(&format!("row:{index}"), false));
             }
             ui.horizontal(|ui| {
-                let mut answers = vec![(CopyAnswer::Restore, solidcraft_ui_text::tr("recovery.restore"))];
+                let mut answers = vec![(CopyAnswer::Restore, tr!("recovery.restore"))];
                 if c.open_saved {
-                    answers.push((CopyAnswer::OpenSaved, solidcraft_ui_text::tr("recovery.open_saved")));
+                    answers.push((CopyAnswer::OpenSaved, tr!("recovery.open_saved")));
                 }
                 answers.push((CopyAnswer::Discard, solidcraft_ui_text::tr_label("Discard")));
                 for (answer, text) in answers {
@@ -551,16 +564,13 @@ pub fn browser_copies_window(ctx: &egui::Context, language: &str, copies: &[Brow
 /// Discard all asks first; Cancel (or the close button) goes back to the list unchanged.
 fn confirm_discard_all(app: &mut SolveApp, ctx: &egui::Context) {
     let count = app.recoverable.len();
-    let title = if count == 1 {
-        solidcraft_ui_text::tr("recovery.discard_all_title_one").to_string()
-    } else {
-        solidcraft_ui_text::format("recovery.discard_all_title", &[("count", &count.to_string())])
-    };
+    let title =
+        if count == 1 { tr!("recovery.discard_all_title_one").to_string() } else { tr!("recovery.discard_all_title", count = &count.to_string()) };
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_recover_discard_all"), "delete", &title)
         .tone(ui_kit::Tone::Danger)
-        .actions(solidcraft_ui_text::tr("recovery.discard_all"), solidcraft_ui_text::tr("ui.cancel"), None)
+        .actions(tr!("recovery.discard_all"), tr!("ui.cancel"), None)
         .show(ctx, true, |ui| {
-            ui_kit::text(ui, solidcraft_ui_text::tr("recovery.discard_all_detail"), ui_kit::Text::Report("discard_all", false));
+            ui_kit::text(ui, tr!("recovery.discard_all_detail"), ui_kit::Text::Report("discard_all", false));
         });
     match action {
         ui_kit::Action::Ok => {
@@ -833,7 +843,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-recovery-after-crash-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         // Another run's entry, from long ago (its id names another process).
-        let mut other = Session::default();
+        let mut other = solidcraft_engine_app::session();
         other.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
         let mut theirs = Autosaver::new(&dir, Duration::ZERO).unwrap();
         theirs.save(&other).unwrap();
@@ -916,13 +926,13 @@ mod tests {
         app.run("form.prototype.create", json!({"size":12,"segments":[1,1,1],"levels":1})).unwrap();
         app.run("form.prototype.set_vertices", json!({"vertices":[0],"positions":[[-6,-6,-8]]})).unwrap();
         let before = app.session.execute("form.prototype.inspect", &json!({})).unwrap()["points"].clone();
-        app.forms_prototype.projected = vec![(0, solidcore_record::Vec3::ZERO, egui::pos2(40.0, 40.0))];
+        app.forms_prototype.projected = vec![(0, solidcraft_kernel::api::Vec3::ZERO, egui::pos2(40.0, 40.0))];
         documents::new_tab(&mut app);
         assert!(app.forms_prototype.projected.is_empty());
         assert!(app.session.forms_prototype.is_none());
         tick_and_wait(&mut app);
         documents::switch(&mut app, 0);
-        assert_eq!(app.forms_prototype.projected, vec![(0, solidcore_record::Vec3::ZERO, egui::pos2(40.0, 40.0))]);
+        assert_eq!(app.forms_prototype.projected, vec![(0, solidcraft_kernel::api::Vec3::ZERO, egui::pos2(40.0, 40.0))]);
         drop(app);
 
         let mut recovered = restart(&dir);
@@ -1160,6 +1170,39 @@ mod tests {
         }
     }
 
+    /// Don't Save and a noninteractive forced quit also discard what is not in the document yet:
+    /// a component move not captured, and an active Form.
+    #[test]
+    fn a_confirmed_discard_quit_keeps_no_recovery_of_uncaptured_moves_or_a_form() {
+        use crate::control::{ControlRequest, handle};
+
+        for forced in [false, true] {
+            let (mut app, dir) = app(if forced { "forced-pending" } else { "dont-save-pending" }, Duration::ZERO);
+            edit(&mut app);
+            app.run("component.from_bodies", json!({"bodies": [app.session.model.state().bodies[0].name.clone()]})).unwrap();
+            let occurrence = app.session.doc.occurrences[0].id;
+            app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [7, 0, 0], "capture": false, "move_grounded": true})).unwrap();
+            assert!(app.session.moved_uncaptured());
+            documents::new_tab(&mut app);
+            app.run("form.prototype.create", json!({"size": 10, "segments": [1, 1, 1], "levels": 1})).unwrap();
+            tick_and_wait(&mut app);
+            assert_eq!(entries(&dir).len(), 2);
+            if forced {
+                let (req, _rx) = ControlRequest::new("app.quit", json!({"ask": false, "force": true}));
+                handle(&mut app, &egui::Context::default(), &req);
+            } else {
+                documents::request_quit(&mut app);
+                documents::answer_prompt(&mut app, documents::Answer::DontSave);
+                documents::answer_prompt(&mut app, documents::Answer::DontSave);
+            }
+            assert!(app.quit_requested);
+            assert_eq!(close(&mut app), Vec::<String>::new());
+            let offered: Vec<_> = recovery::orphans(&dir).into_iter().map(|e| e.name).collect();
+            assert!(offered.is_empty(), "forced {forced}: offered again {offered:?}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn cadence_and_big_operations_follow_the_document_and_preferences() {
         let (mut app, dir) = app("cadence", Duration::from_secs(3600));
@@ -1183,6 +1226,41 @@ mod tests {
         assert_eq!(entries(&dir).len(), 2, "changed preferences apply to every tab");
         drop(app);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An opened STEP file only looked at: quit asks nothing about it, so no copy of it is left
+    /// to offer, as when its tab is closed. A shutdown without a quit keeps it, and a Form on it
+    /// is work to ask about.
+    #[test]
+    fn quitting_with_an_unchanged_import_open_leaves_nothing_to_recover() {
+        let step = std::env::temp_dir().join(format!("solidcraft-recovery-import-{}.step", std::process::id()));
+        let mut maker = solidcraft_engine_app::session();
+        maker.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        maker.execute("file.export", &json!({"path": step.to_string_lossy()})).unwrap();
+        for (tag, quit, forced) in [("import-shutdown", false, false), ("import-forced", false, true), ("import-quit", true, false)] {
+            let (mut app, dir) = app(tag, Duration::ZERO);
+            app.run("doc.open", json!({"path": step.to_string_lossy()})).unwrap();
+            tick_and_wait(&mut app);
+            assert_eq!(entries(&dir).len(), 1, "a crash now brings the import back");
+            // As a system shutdown or a lost GPU closes the app: nobody was asked.
+            app.quit_requested = forced;
+            if quit {
+                documents::request_quit(&mut app);
+                assert!(app.quit_requested, "nothing to ask about");
+            }
+            assert_eq!(close(&mut app), Vec::<String>::new());
+            assert_eq!(recovery::orphans(&dir).len(), usize::from(!quit));
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        let (mut app, dir) = app("import-form", Duration::ZERO);
+        app.run("doc.open", json!({"path": step.to_string_lossy()})).unwrap();
+        app.run("form.prototype.create", json!({"size": 10, "segments": [1, 1, 1], "levels": 1})).unwrap();
+        documents::request_quit(&mut app);
+        assert!(!app.quit_requested && app.docs.closing == Some(0), "the Form is asked about");
+        close(&mut app);
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_file(step).unwrap();
     }
 
     #[test]

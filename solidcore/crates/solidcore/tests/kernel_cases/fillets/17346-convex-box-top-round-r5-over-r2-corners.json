@@ -1,0 +1,641 @@
+{
+  "area": "fillets",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                40.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                40.0,
+                20.0,
+                0.0
+              ],
+              "start": [
+                40.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                20.0,
+                0.0
+              ],
+              "start": [
+                40.0,
+                20.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                20.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b1"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  40.0,
+                  20.0,
+                  0.0
+                ],
+                [
+                  40.0,
+                  20.0,
+                  20.0
+                ]
+              ],
+              "index": 4
+            },
+            {
+              "at": [
+                [
+                  0.0,
+                  20.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  20.0,
+                  20.0
+                ]
+              ],
+              "index": 6
+            },
+            {
+              "at": [
+                [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  20.0
+                ]
+              ],
+              "index": 8
+            },
+            {
+              "at": [
+                [
+                  40.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  40.0,
+                  0.0,
+                  20.0
+                ]
+              ],
+              "index": 10
+            }
+          ],
+          "points": [
+            [
+              40.0,
+              20.0,
+              10.0
+            ],
+            [
+              0.0,
+              20.0,
+              10.0
+            ],
+            [
+              0.0,
+              0.0,
+              10.0
+            ],
+            [
+              40.0,
+              0.0,
+              10.0
+            ]
+          ],
+          "tolerance": 0.01
+        },
+        "kind": "round",
+        "sizes": [
+          2.0,
+          2.0,
+          2.0,
+          2.0
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  0.0,
+                  18.0,
+                  20.0
+                ],
+                [
+                  0.0,
+                  2.0,
+                  20.0
+                ]
+              ],
+              "index": 0
+            },
+            {
+              "at": [
+                [
+                  2.0,
+                  0.0,
+                  20.0
+                ],
+                [
+                  0.0,
+                  2.0,
+                  20.0
+                ]
+              ],
+              "index": 1
+            },
+            {
+              "at": [
+                [
+                  2.0,
+                  0.0,
+                  20.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  20.0
+                ]
+              ],
+              "index": 2
+            },
+            {
+              "at": [
+                [
+                  40.0,
+                  2.0,
+                  20.0
+                ],
+                [
+                  38.0,
+                  0.0,
+                  20.0
+                ]
+              ],
+              "index": 3
+            },
+            {
+              "at": [
+                [
+                  40.0,
+                  2.0,
+                  20.0
+                ],
+                [
+                  40.0,
+                  18.0,
+                  20.0
+                ]
+              ],
+              "index": 4
+            },
+            {
+              "at": [
+                [
+                  38.0,
+                  20.0,
+                  20.0
+                ],
+                [
+                  40.0,
+                  18.0,
+                  20.0
+                ]
+              ],
+              "index": 5
+            },
+            {
+              "at": [
+                [
+                  38.0,
+                  20.0,
+                  20.0
+                ],
+                [
+                  2.0,
+                  20.0,
+                  20.0
+                ]
+              ],
+              "index": 6
+            },
+            {
+              "at": [
+                [
+                  0.0,
+                  18.0,
+                  20.0
+                ],
+                [
+                  2.0,
+                  20.0,
+                  20.0
+                ]
+              ],
+              "index": 7
+            }
+          ],
+          "points": [
+            [
+              0.0,
+              10.0,
+              20.0
+            ],
+            [
+              0.5857864376269049,
+              0.5857864376269049,
+              20.0
+            ],
+            [
+              20.0,
+              0.0,
+              20.0
+            ],
+            [
+              39.414213562373096,
+              0.5857864376269049,
+              20.0
+            ],
+            [
+              40.0,
+              10.0,
+              20.0
+            ],
+            [
+              39.414213562373096,
+              19.414213562373096,
+              20.0
+            ],
+            [
+              20.0,
+              20.0,
+              20.0
+            ],
+            [
+              0.5857864376269049,
+              19.414213562373096,
+              20.0
+            ]
+          ],
+          "tolerance": 0.01
+        },
+        "kind": "round",
+        "sizes": [
+          5.0,
+          5.0,
+          5.0,
+          5.0,
+          5.0,
+          5.0,
+          5.0,
+          5.0
+        ]
+      }
+    }
+  ],
+  "case": "17346-convex-box-top-round-r5-over-r2-corners",
+  "expected": {
+    "body_count": 1,
+    "faces": 18,
+    "method": "40x20x20 box (V0 = 16000 mm^3), four vertical r=2 convex rounds of height 20 remove 4 * 20 * (1 - pi/4) * 4 = 320 - 80*pi. Top closed loop R=5 removes four straight segments of remaining total length 2*(40-10) + 2*(20-10) = 80 mm, removing 80 * (1 - pi/4) * 25 = 2000 - 500*pi, plus four convex tight corners (dual of the concave right-angle tight corner with apexes at (5,5,20), (35,5,20), (35,15,20), (5,15,20)) removing 4 * (5/3) * (25 - (1 - pi/4) * 4) = 140 + (20/3)*pi. Total exact analytic volume: 13540 + (1720/3)*pi = 15341.179788058148 mm^3. Faces: 6 box faces + 4 vertical r=2 cylinders + 4 top R=5 cylinders + 4 tight-corner patches = 18.",
+    "outcome": "solid",
+    "seam_tolerance_basis": "Extruded operands carry a 2e-5 mm intersection tolerance; fillet preparation exports 8e-5 mm on blend seams. All twelve seams bordering the four convex TightCorner patches are exact quarter-circles on the r=2 vertical cylinders or exact quarter-ellipses on the flanking R=5 top cylinders meeting G1 (normal dot = 1.0): require endpoints within 1e-9 mm, outward-normal dot within 1e-9 of 1.0, and every sampled edge/face gap plus rounding bound within 1e-6 mm.",
+    "seams": [
+      {
+        "ends": [
+          [
+            0.0,
+            2.0,
+            15.0
+          ],
+          [
+            2.0,
+            0.0,
+            15.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            0.0,
+            2.0,
+            15.0
+          ],
+          [
+            5.0,
+            5.0,
+            20.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            2.0,
+            0.0,
+            15.0
+          ],
+          [
+            5.0,
+            5.0,
+            20.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            38.0,
+            0.0,
+            15.0
+          ],
+          [
+            40.0,
+            2.0,
+            15.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            38.0,
+            0.0,
+            15.0
+          ],
+          [
+            35.0,
+            5.0,
+            20.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            40.0,
+            2.0,
+            15.0
+          ],
+          [
+            35.0,
+            5.0,
+            20.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            40.0,
+            18.0,
+            15.0
+          ],
+          [
+            38.0,
+            20.0,
+            15.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            40.0,
+            18.0,
+            15.0
+          ],
+          [
+            35.0,
+            15.0,
+            20.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            38.0,
+            20.0,
+            15.0
+          ],
+          [
+            35.0,
+            15.0,
+            20.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            2.0,
+            20.0,
+            15.0
+          ],
+          [
+            0.0,
+            18.0,
+            15.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            2.0,
+            20.0,
+            15.0
+          ],
+          [
+            5.0,
+            15.0,
+            20.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      },
+      {
+        "ends": [
+          [
+            0.0,
+            18.0,
+            15.0
+          ],
+          [
+            5.0,
+            15.0,
+            20.0
+          ]
+        ],
+        "max_edge_tolerance_mm": 8e-05,
+        "max_gap_mm": 1e-06,
+        "normal_dot": 1.0,
+        "normal_dot_abs": 1e-09,
+        "position_abs_mm": 1e-09
+      }
+    ],
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#17346",
+      "tangency-labs/solidcore#2546"
+    ],
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "volume_mm3": 15341.179788058148,
+    "what": "40x20x20 box whose four vertical edges are rounded r=2, then its entire closed top loop rounded R=5 (> r)"
+  },
+  "expressible": true,
+  "gallery_note": "Convex dual of #17346: closed top loop R=5 sweeps over r=2 vertical box corners via four certified TightCorner patches meeting G1 across all twelve seams.",
+  "operation_expressible": true,
+  "result": [
+    {
+      "made": "b3"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#17346",
+    "tangency-labs/solidcore#2546"
+  ],
+  "ungraded": [],
+  "what": "40x20x20 box whose four vertical edges are rounded r=2, then its entire closed top loop rounded R=5 (> r)",
+  "why_not": []
+}

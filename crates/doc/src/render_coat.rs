@@ -81,7 +81,7 @@ impl Default for FlakeMaterial {
 impl FlakeMaterial {
     pub fn to_runtime(self) -> Result<FlakeLayer> {
         let [r, g, b] = self.color.map(srgb8_to_linear);
-        FlakeLayer::new(self.coverage, self.size_mm, self.spread, self.depth, solidcore_record::Vec3::new(r, g, b), self.metallic, self.roughness)
+        FlakeLayer::new(self.coverage, self.size_mm, self.spread, self.depth, cad_values::Vec3::new(r, g, b), self.metallic, self.roughness)
             .map_err(|e| DocError::Invalid(e.to_string()))
     }
 }

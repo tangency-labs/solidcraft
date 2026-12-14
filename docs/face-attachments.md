@@ -32,7 +32,12 @@ thickened surface: the face that was kept, the offset (`F3:inner(F2:side:l1)`) a
 the surface's edges (`F3:blend(…)`). A sketch on any of those follows the thickness. A lineage face's
 plane is its current exact plane, measured in a frame that depends on the plane alone: its
 origin where the definition origin projects onto it, its x axis the first of the definition's
-X, Y and Z axes not steep to it (`|cos| < 0.6`), projected. The construction certificates
+X, Y and Z axes not steep to it (`|cos| < 0.6`), projected. The definition frame is where a
+placement, a component frame or a transfer puts the body; a Move of the body in place leaves it,
+so a sketch on a moved body's face stays where it was drawn. 0.52 and 0.53 put the Moves into
+it: an attachment those releases saved (`moved_frame`) takes the frame with the Moves only when
+that is nearer the plane the design saved for it, since they also re-saved sketches drawn
+before (T-2073, T-3665). The construction certificates
 above still come first; a lineage certificate is used where none names the face alone. Copies
 carry their seed's construction certificate, so a sketch attached to the seed before it was
 patterned keeps resolving to the seed: of the faces carrying one certificate, the producing
@@ -94,6 +99,9 @@ keeps existing sketch geometry, IDs, and dimensions. When the selected source ch
 previous automatically projected boundary becomes ordinary geometry on the new plane;
 it is not replaced by a newly projected boundary. Rebinding to the same certified source
 retains its live boundary. Manually created projection links retain their own sources.
+
+The panel's **Offset** field moves the sketch that far along the chosen plane's or face's
+normal, as a length or an expression; empty puts it on the plane itself.
 
 Choose an explicit fixed plane to detach the sketch. This preserves its current local
 geometry and dimensions and converts only its automatically projected face boundary to

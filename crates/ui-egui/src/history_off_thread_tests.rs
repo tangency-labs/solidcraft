@@ -404,7 +404,7 @@ fn switching_from_a_sketch_to_a_feature_restores_partial_markers_and_sketch_chan
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(h.app.dialog.is_some());
-        h.app.session.selection = vec![solidcraft_engine::Sel::Axis { name: "X".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }];
         *h.app.session.model.cache.lock().unwrap() = Default::default();
         let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         solidcraft_engine::doc::progress::watch(window.clone(), || crate::dialogs::cancel(&mut h.app));
@@ -413,7 +413,7 @@ fn switching_from_a_sketch_to_a_feature_restores_partial_markers_and_sketch_chan
         assert_eq!(h.app.session.model.state().bodies.len(), bodies);
         assert_eq!(h.app.session.doc.sketch(sketches[0]).unwrap(), &changed);
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
-        assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "X".into() }]);
+        assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }]);
     }
 }
 
@@ -524,7 +524,7 @@ fn switching_from_a_sketch_to_a_feature_preserves_the_marker_through_cancel_and_
                 crate::dialogs::cancel(&mut h.app);
             }
             _ => {
-                let other = solidcraft_engine::Session::new(Default::default());
+                let other = solidcraft_engine_app::session_new(Default::default());
                 crate::documents::open_tab(&mut h.app, other).unwrap();
                 if next == "tab" {
                     h.frames(10);
@@ -553,10 +553,11 @@ fn switching_from_a_sketch_to_a_feature_defers_a_new_command_until_restoration()
     assert_eq!(marker(&h), None);
     assert_eq!(h.app.dialog.as_ref().unwrap().editing, None);
     let undo = h.app.session.undo.len();
-    // Wait for the box's preview, as a person does: the window's height changes while it
-    // computes, and a click aimed at OK a frame earlier can miss it.
+    // Wait for the box's preview and its automatic operation, as a person does: the window's
+    // height changes while the preview computes, and again when the operation turns to Join
+    // (Target Bodies come with it), and a click aimed at OK a frame earlier can miss it.
     for _ in 0..3000 {
-        if !h.app.preview.busy && h.app.applying.is_none() {
+        if !h.app.preview.busy && h.app.applying.is_none() && !h.app.dialog.as_ref().is_some_and(|d| d.op_auto.pending) {
             break;
         }
         h.frames(1);
@@ -1025,7 +1026,7 @@ fn an_agent_batch_computes_off_the_window_thread() {
 #[test]
 fn an_agent_export_runs_on_a_copy() {
     let (mut h, tx) = agent_harness();
-    let dir = std::env::temp_dir().join(format!("sc-agent-export-{}", std::process::id()));
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-export-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("part.stl").to_string_lossy().to_string();
     let export = ask(&tx, "engine.execute", json!({"command": "file.export", "params": {"path": path}}));
@@ -1091,6 +1092,41 @@ fn an_agent_cope_computes_ahead_and_its_template_export_reads_a_copy() {
     assert!(path.is_file());
     assert!(std::sync::Arc::ptr_eq(&treated, &h.app.session.doc));
     assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// An agent's `parts.insert` is computed ahead on a copy like its other design changes: building
+/// the part and finding the holes it is seated on took the window thread minutes on a large
+/// assembly. The part is the one the command makes when it runs here, as one undo step.
+#[test]
+fn an_agent_part_insert_computes_ahead() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 30, "height": 10})).unwrap();
+    for x in [15, 45] {
+        h.app.run("solid.hole", json!({"position": [x, 15, 10], "diameter": 6.4})).unwrap();
+    }
+    let params = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [[18.2, 15, 10], [48.2, 15, 10]]});
+    let mut here = h.app.session.scratch();
+    let expected = here.execute("parts.insert", &params).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    let insert = ask(&tx, "engine.execute", json!({"command": "parts.insert", "params": params}));
+    let view = ask(&tx, "ui.inspect", json!({}));
+    h.frames(1);
+    assert!(view.try_recv().is_ok_and(|r| r["ok"] == true), "the window answers meanwhile");
+    // The worker may already have finished; while it computes, the design is untouched.
+    if h.app.agent_computing().is_some() {
+        assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc));
+    }
+    let reply = reply_to(&mut h, &insert);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(expected["joints"].as_array().map(Vec::len), Some(2), "{expected}");
+    assert_eq!(h.app.session.doc.to_json(), here.doc.to_json());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
 }
 
 /// #4604: measuring the whole design (an inspection measures every body) reads a copy off the
@@ -1205,6 +1241,7 @@ fn a_clearance_check_reads_a_copy_off_the_window_thread() {
     let untimed = |mut v: serde_json::Value| {
         if let Some(o) = v.as_object_mut() {
             o.remove("ms");
+            o.remove("elapsed_ms");
         }
         v
     };
@@ -1221,6 +1258,98 @@ fn a_clearance_check_reads_a_copy_off_the_window_thread() {
     let r = reply_to(&mut h, &interference);
     assert_eq!(untimed(r["result"].clone()), interference_here, "{r}");
     assert!(h.app.control_answering.is_empty());
+}
+
+/// A parameter sweep rebuilds the design once per value, and a machinability check compares every
+/// face of a body with the others: both read a copy, with the answers they give here.
+#[test]
+fn a_parameter_sweep_and_a_machinability_check_read_a_copy_off_the_window_thread() {
+    let (mut h, tx) = agent_harness();
+    h.app.preferences.agent_off_thread = false;
+    h.app.run("parameters.add", json!({"name": "tall", "expression": "5 mm"})).unwrap();
+    h.app
+        .run("solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": "tall", "operation": "new", "body_name": "Tall"}))
+        .unwrap();
+    // The answers but their timing.
+    fn untimed(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                for key in ["ms", "elapsed_ms", "slowest_ms"] {
+                    o.remove(key);
+                }
+                o.values_mut().for_each(untimed);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(untimed),
+            _ => {}
+        }
+    }
+    let asked = [("inspect.parameter_sweep", json!({"parameter": "tall", "values": [4, "8 mm", 0]})), ("inspect.machinability", json!({}))];
+    let doc = h.app.session.doc.clone();
+    let mut here: Vec<_> = asked.iter().map(|(id, p)| h.app.run(id, p.clone()).unwrap()).collect();
+    here.iter_mut().for_each(untimed);
+    let replies: Vec<_> = asked.iter().map(|(id, p)| ask(&tx, "engine.execute", json!({"command": id, "params": p}))).collect();
+    h.frames(1);
+    assert_eq!(h.app.control_answering.len(), 2, "both read a copy");
+    for (reply, here) in replies.iter().zip(&here) {
+        let r = reply_to(&mut h, reply);
+        let mut there = r["result"].clone();
+        untimed(&mut there);
+        assert_eq!(&there, here, "{r}");
+    }
+    assert!(h.app.control_answering.is_empty());
+    assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &doc), "the design is left as it was");
+}
+
+/// Prints how long the window draws nothing while an agent sweeps a parameter of a plate with
+/// many holes, and while it checks the plate's machinability: the longest frame until the reply.
+/// Run with `--ignored --nocapture` in a `profiling` build.
+#[test]
+#[ignore = "a measure, not a check"]
+fn bench_the_window_during_an_agents_sweep() {
+    for n in [6, 12] {
+        let (mut h, tx) = agent_harness();
+        let size = 10 * n + 10;
+        h.app.run("parameters.add", json!({"name": "tall", "expression": "5 mm"})).unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({"corner": [100, 0, 0], "length": size, "width": size, "height": "tall", "operation": "new", "body_name": "Plate"}),
+            )
+            .unwrap();
+        h.app
+            .run("solid.cylinder", json!({"base": [110, 10, -5], "axis": [0, 0, 1], "radius": 2, "height": 20, "operation": "cut", "name": "Bore"}))
+            .unwrap();
+        h.app
+            .run(
+                "solid.pattern.rectangular",
+                json!({"features": ["Bore"], "dir1": [1, 0, 0], "count1": n, "spacing1": 10, "dir2": [0, 1, 0], "count2": n, "spacing2": 10}),
+            )
+            .unwrap();
+        h.frames(3);
+        for (id, p) in
+            [("inspect.parameter_sweep", json!({"parameter": "tall", "from": 4, "to": 8, "steps": 10})), ("inspect.machinability", json!({}))]
+        {
+            let reply = ask(&tx, "engine.execute", json!({"command": id, "params": p}));
+            let asked = std::time::Instant::now();
+            let mut longest = Duration::ZERO;
+            let answer = loop {
+                let frame = std::time::Instant::now();
+                h.frames(1);
+                longest = longest.max(frame.elapsed());
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                std::thread::yield_now();
+            };
+            assert_eq!(answer["ok"], true, "{answer}");
+            println!(
+                "SWEEP holes={} {id} longest_frame_ms={:.1} answered_ms={:.1}",
+                n * n,
+                longest.as_secs_f64() * 1e3,
+                asked.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    }
 }
 
 /// With the preference off (Preferences > AI, the default) an agent's design change runs on the
@@ -1368,6 +1497,9 @@ fn delete_on_the_selection_checks_off_the_window_thread() {
 fn a_confirmed_delete_runs_with_what_its_check_kept() {
     let mut h = Harness::new();
     h.app.home.open = false;
+    // Include a structural deletion: sketch-only deletes defer later failures to Finish Sketch.
+    let spare = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
     let sk = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
     let side = h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [30, 20], [10, 20]], "closed": true})).unwrap()["curves"][0]
         .as_str()
@@ -1378,10 +1510,10 @@ fn a_confirmed_delete_runs_with_what_its_check_kept() {
     for i in 0..3 {
         h.app.run("solid.cylinder", json!({"base": [12 + 6 * i, 8, -1], "radius": 1, "height": 10, "operation": "cut"})).unwrap();
     }
-    h.app.run("timeline.roll_to", json!({"position": 1})).unwrap();
+    h.app.run("timeline.roll_to", json!({"position": 2})).unwrap();
     h.app.run("sketch.edit", json!({"sketch": sk})).unwrap();
     h.app.apply_off_thread = Some(Duration::ZERO);
-    crate::delete::request(&mut h.app, json!({"items": [{"type": "sketch_curve", "id": side}]}));
+    crate::delete::request(&mut h.app, json!({"items": [{"type": "sketch_curve", "id": side}, {"type": "feature", "id": spare}]}));
     assert!(h.app.computing_since().is_some(), "checking");
     until_settled(&mut h);
     let pending = h.app.menu.confirm.clone().expect("what the delete breaks after the marker is confirmed first");
@@ -1392,6 +1524,7 @@ fn a_confirmed_delete_runs_with_what_its_check_kept() {
     assert!(crate::delete::confirm(&mut h.app, true));
     let curves = |h: &Harness| h.app.session.model.state().sketch(sk).map(|s| s.sketch.curves.len()).unwrap_or(0);
     assert_eq!(curves(&h), 3, "deleted");
+    assert!(h.app.session.doc.feature(spare).is_none(), "the structural item is deleted too");
     assert_eq!(kept.len(), built, "the delete built nothing the check had not kept");
 }
 
@@ -1563,7 +1696,7 @@ fn a_batch_the_cursor_acts_out_computes_nothing_on_the_window_thread() {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn plugin_package_for_worker_test(tag: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!("solidcraft-plugin-worker-{}-{tag}", std::process::id()));
+    let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-plugin-worker-{}-{tag}", std::process::id()));
     let dir = root.join("sample");
     std::fs::create_dir_all(&dir).unwrap();
     let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
@@ -1581,7 +1714,7 @@ fn plugin_package_for_worker_test(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn design_notifications_coalesce_a_burst_and_preserve_the_latest_token() {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     let mut events = crate::plugin_events::State::default();
     let initial = session.design_token();
     events.observe(Some(initial), 0.0);
@@ -1628,7 +1761,7 @@ fn linked_file_notifications_retry_and_deliver_without_a_design_edit() {
         },
     );
     let source = root.join("part.sc");
-    let mut part = solidcraft_engine::Session::default();
+    let mut part = solidcraft_engine_app::session();
     part.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
     part.execute("file.save", &json!({"path":source})).unwrap();
     let inserted = h.app.session.execute("component.insert_design", &json!({"path":source,"name":"Bracket"})).unwrap();
@@ -1808,7 +1941,7 @@ fn design_notifications_observe_undo_redo_document_switch_and_close() {
         events.observe(Some(app.session.design_token()), time);
         assert_eq!(events.take_due(time + 0.11), Some(Some(app.session.design_token())), "{command}");
     }
-    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
     events.observe(Some(app.session.design_token()), 4.0);
     assert_eq!(events.take_due(4.11), Some(Some(app.session.design_token())));
     let active = app.docs.active;
@@ -1925,6 +2058,55 @@ fn design_notifications_run_on_the_command_worker_and_return_panel_data() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A listener's time limit is the wall clock in the app, so a busy machine counts against it. In
+/// these tests the harness stops that clock, and the stopped clock goes with the call to the
+/// worker that runs it: the worker's session reads it, and a listener with a 1 ms limit returns its
+/// panel data however busy the machine is.
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn a_busy_machine_cannot_stop_a_test_listener_on_the_command_worker() {
+    let mut h = Harness::new();
+    let root = plugin_package_for_worker_test("busy-machine");
+    let dir = root.join("sample");
+    let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+    let wat = include_str!("plugin_fixture.wat").replace("PLUGIN_PACKAGE", package).replace("PLUGIN_VERSION", version).replace(
+        "i32.const 0\n    )\n    (data",
+        "i32.const 4 local.get 2 i32.store i32.const 8 local.get 3 i32.store i32.const 0\n    )\n    (data",
+    );
+    std::fs::write(dir.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        json!({
+            "id":"sample","name":"Worker sample","version":"1","capabilities":["commands@0.1","design@0.1"],
+            "runtime":{"module":"plugin.wasm","entries":[{"name":"refresh","effect":"read"}],"commands":[],
+                "listeners":[{"entry":"refresh","on":["design.changed"]}],"limits":{"fuel":1000000,"memory_mib":16,"deadline_ms":1}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let inspected = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap();
+    h.app.session.plugin_state.grants.insert(
+        "sample".into(),
+        solidcraft_engine::plugin::Grants { package_hash: Some(inspected["approval"].as_str().unwrap().into()), ..Default::default() },
+    );
+    h.app.preferences.plugin_grants.clone_from(&h.app.session.plugin_state.grants);
+    h.app.now = 1.0;
+    crate::plugin_events::observe(&mut h.app);
+    h.app.now = 1.11;
+    let mut worker_clock_stopped = None;
+    crate::plugin_events::tick_with_spawner_for_test(&mut h.app, &h.ctx, |scratch, _| {
+        worker_clock_stopped = Some(scratch.plugin_state.time_limit_clock_stopped());
+        None
+    });
+    assert_eq!(worker_clock_stopped, Some(true), "the listener's worker reads the harness's stopped clock");
+    h.app.now = 1.22;
+    crate::plugin_events::tick(&mut h.app, &h.ctx);
+    crate::plugin_events::drain(&mut h.app).unwrap();
+    assert!(h.app.session.plugin_state.listener_failures.is_empty(), "{:?}", h.app.session.plugin_state.listener_failures);
+    assert_eq!(h.app.session.plugin_state.listener_data.get("sample.refresh"), Some(&json!({"design":h.app.session.design_token()})));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn plugin_execution_is_off_thread_even_with_agent_off_thread_disabled() {
@@ -1943,7 +2125,7 @@ fn plugin_execution_is_off_thread_even_with_agent_off_thread_disabled() {
     assert_eq!(h.app.session.plugin_state.packages.get("sample"), Some(&path), "async inspection registers namespaced entries");
     assert_eq!(
         h.app.run("PLUGIN.RUN", json!({"path":path,"approval":inspected["approval"],"entry":"make"})).unwrap_err(),
-        h.app.tr("ui.plugin_standalone")
+        h.app.tr_by_id("ui.plugin_standalone")
     );
     let (release, gate) = std::sync::mpsc::channel();
     h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
@@ -2043,6 +2225,33 @@ fn a_plugin_result_is_discarded_after_design_or_selection_changes() {
     }
 }
 
+/// #30451: a run that the worker refuses because the design moved on before it started answers
+/// `stale_revision` and leaves the plugin's last recorded failure as it was.
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn a_plugin_run_the_worker_refuses_as_stale_keeps_the_last_failure() {
+    let (mut h, tx) = agent_harness();
+    let root = plugin_package_for_worker_test("stale-at-worker");
+    let manifest_path = root.join("sample/plugin.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["capabilities"] = json!(["commands@0.1", "design@0.1"]);
+    std::fs::write(manifest_path, manifest.to_string()).unwrap();
+    let path = root.join("sample").to_string_lossy().into_owned();
+    let inspected = h.app.run("plugin.inspect", json!({"path":path})).unwrap();
+    let expected = h.app.session.design_token();
+    // The design moves on before the run is asked for: the worker's copy refuses it.
+    h.app.run("solid.box", json!({"length":2,"width":2,"height":2,"corner":[100,100,100]})).unwrap();
+    h.app.session.plugin_state.run_failures.record("sample", "make", "an earlier trap");
+    let earlier = h.app.session.plugin_state.run_failures.get("sample").cloned();
+    let params = json!({"path":path,"approval":inspected["approval"],"entry":"make","expected_design":expected});
+    let reply = reply_to(&mut h, &ask(&tx, "engine.execute", json!({"command":"plugin.run","params":params})));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["kind"], "stale_revision", "{reply}");
+    assert_eq!(reply["expected"], json!(expected), "{reply}");
+    assert_eq!(h.app.session.plugin_state.run_failures.get("sample").cloned(), earlier, "a stale refusal is not a failed run");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn cancelling_a_plugin_worker_answers_stopped_without_adopting_its_result() {
@@ -2099,7 +2308,7 @@ fn plugin_commands_in_batches_and_scripts_are_refused_before_an_earlier_edit() {
             );
             let key = if command.eq_ignore_ascii_case("plugin.run") { "ui.plugin_standalone" } else { "ui.plugin_management_standalone" };
             assert_eq!(reply["ok"], false, "{method}: {reply}");
-            assert_eq!(reply["error"], h.app.tr(key), "{method}: {reply}");
+            assert_eq!(reply["error"], h.app.tr_by_id(key), "{method}: {reply}");
             assert_eq!(h.app.session.doc.to_json(), before, "{method}: {command}");
             assert!(h.app.session.undo.is_empty());
             assert_eq!(std::fs::read_to_string(package.join("keep.txt")).unwrap(), "removal must never reach this folder");
@@ -2120,7 +2329,7 @@ fn plugin_preflight_checks_namespaced_calls_after_ten_thousand_steps() {
     steps[0] = json!({"command":"solid.box","params":{"length":2,"width":3,"height":4}});
     steps.push(json!({"command":"sample.make","params":{"approval":inspected["approval"]}}));
     let (reply, _) = h.call_queued("engine.script", json!({"commands":steps}));
-    assert_eq!(reply["error"], h.app.tr("ui.plugin_standalone"), "{reply}");
+    assert_eq!(reply["error"], h.app.tr_by_id("ui.plugin_standalone"), "{reply}");
     assert_eq!(h.app.session.doc.to_json(), before);
     assert!(h.app.session.undo.is_empty());
     let _ = std::fs::remove_dir_all(root);
@@ -2140,7 +2349,7 @@ fn plugin_inspections_reject_another_session_and_older_results() {
         assert_eq!(h.app.control_answering.len(), 1);
         h.app.apply_gate = None;
         let newer_root = if context == "tab" {
-            crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+            crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
             None
         } else {
             let newer_root = plugin_package_for_worker_test(&format!("inspect-new-{context}"));
@@ -2155,7 +2364,7 @@ fn plugin_inspections_reject_another_session_and_older_results() {
         release.send(()).unwrap();
         let reply = reply_to(&mut h, &first);
         assert_eq!(reply["ok"], false, "{reply}");
-        assert_eq!(reply["error"], h.app.tr("ui.plugin_context_changed"));
+        assert_eq!(reply["error"], h.app.tr_by_id("ui.plugin_context_changed"));
         if let Some(newer_root) = newer_root {
             assert_eq!(h.app.session.plugin_state.packages["sample"], newer_root.join("sample").to_string_lossy());
             let _ = std::fs::remove_dir_all(newer_root);
@@ -2228,7 +2437,7 @@ fn stopping_a_plugin_at_the_window_warns_about_possible_file_writes() {
 
 #[test]
 fn cancelled_plugin_display_warmup_leaves_parallel_body_meshes_cold() {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     for i in 0..17 {
         session.execute("solid.box", &json!({"length":1,"width":1,"height":1,"corner":[i*3,0,0]})).unwrap();
     }
@@ -2265,20 +2474,27 @@ fn accepted_plugin_sketch_exits_clear_the_window_tool() {
             "(func $open i32.const 2048 i32.const 11 i32.const 3072 i32.const {} i32.const 0 call $run)\n    (func $execute",
             open_args.len()
         );
-        let wat = include_str!("../../engine/src/plugin/fixture.wat")
-            .replace("__PACKAGE__", package)
-            .replace("__VERSION__", version)
-            .replace("call $box\n      call $box", "call $open\n      call $box")
-            .replacen("(func $execute (;3;)", &format!("{open} (;3;)"), 1)
-            .replace("file.export", "sketch.edit")
-            .replacen("    (@producers", &format!("    (data (i32.const 3072) \"{}\")\n    (@producers", open_args.replace('"', r"\22")), 1)
-            .replace(
-                "i32.const 9\n      i32.const 1024\n      i32.const 33",
-                &format!("i32.const {}\n      i32.const 1024\n      i32.const 2", command.len()),
-            )
-            .replace("solid.box", command)
-            .replace(r#"{\22length\22:2,\22width\22:3,\22height\22:4}"#, "{}");
-        std::fs::write(path.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+        let fixture = include_str!("../../engine/src/plugin/fixture.wat").replace("\r\n", "\n");
+        let component = |source: &str| {
+            let wat = source
+                .replace("\r\n", "\n")
+                .replace("__PACKAGE__", package)
+                .replace("__VERSION__", version)
+                .replace("call $box\n      call $box", "call $open\n      call $box")
+                .replacen("(func $execute (;3;)", &format!("{open} (;3;)"), 1)
+                .replace("file.export", "sketch.edit")
+                .replacen("    (@producers", &format!("    (data (i32.const 3072) \"{}\")\n    (@producers", open_args.replace('"', r"\22")), 1)
+                .replace(
+                    "i32.const 9\n      i32.const 1024\n      i32.const 33",
+                    &format!("i32.const {}\n      i32.const 1024\n      i32.const 2", command.len()),
+                )
+                .replace("solid.box", command)
+                .replace(r#"{\22length\22:2,\22width\22:3,\22height\22:4}"#, "{}");
+            wat::parse_str(wat).unwrap()
+        };
+        let wasm = component(&fixture);
+        assert_eq!(component(&fixture.replace('\n', "\r\n")), wasm, "fixture line endings must not change the invoked command");
+        std::fs::write(path.join("plugin.wasm"), wasm).unwrap();
         let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path.join("plugin.json")).unwrap()).unwrap();
         manifest["runtime"]["commands"] = json!(["sketch.edit", command]);
         std::fs::write(path.join("plugin.json"), manifest.to_string()).unwrap();
@@ -2477,7 +2693,7 @@ fn form_cad_control_waiting_preparation_refuses_changed_sources_documents_and_pr
                 h.app.session.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x,p.y,p.z+1.0]]})).unwrap();
             }
             1 => {
-                h.app.session = solidcraft_engine::Session::default();
+                h.app.session = solidcraft_engine_app::session();
                 h.app
                     .session
                     .execute("form.prototype.create", &json!({"primitive":"face","dimensions":[8,8,1],"segments":[1,1,1],"levels":0}))
@@ -2996,4 +3212,85 @@ fn drawing_snapshot_scene_and_export_answer_on_a_copy_without_blocking_control()
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(untimed_stats(r["result"].clone()), export_here);
     assert!(h.app.control_answering.is_empty());
+}
+
+#[test]
+fn design_notifications_coalesce_changes_during_a_running_listener() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    app.now = 0.11;
+    let (send, done) = std::sync::mpsc::channel();
+    let mut reply = None;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |scratch, _| {
+        assert_eq!(scratch.plugin_state.listener_open_plugins, Some(Default::default()));
+        reply = Some(scratch.plugin_state);
+        Some(done)
+    });
+    for index in 0..3 {
+        app.now = 0.12 + f64::from(index) * 0.01;
+        app.run("document.metadata.set", json!({"key":"description","value":format!("Change {index}")})).unwrap();
+    }
+    app.now = 0.3;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
+        panic!("an active listener must not spawn another call");
+    });
+    send.send(reply.unwrap()).unwrap();
+    let latest = app.session.design_token();
+    let (send, done) = std::sync::mpsc::channel();
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |scratch, token| {
+        assert_eq!(token, Some(latest));
+        send.send(scratch.plugin_state).unwrap();
+        Some(done)
+    });
+    crate::plugin_events::drain(&mut app).unwrap();
+    app.now = 1.0;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
+        panic!("the coalesced follow-up must drain the entire burst");
+    });
+}
+
+#[test]
+fn listener_panel_adoption_budgets_the_panels_still_open_at_completion() {
+    use solidcraft_engine::plugin::{PanelPackage, ui};
+    fn package(panels: usize) -> PanelPackage {
+        let mut data = std::collections::BTreeMap::new();
+        for index in 0..panels {
+            let mut panel = ui::PanelData::default();
+            panel.set_data(&[ui::Datum { path: "/text".into(), value: ui::UiValue::Text("x".repeat(900 * 1024)) }]).unwrap();
+            // Leave updates pending: those bytes count before the next rendering frame.
+            data.insert(format!("panel{index}"), panel);
+        }
+        PanelPackage {
+            name: "Budget test".into(),
+            approval: "approved".into(),
+            declarations: ui::Declarations::default(),
+            data,
+            visible: Default::default(),
+            visibility_revision: Default::default(),
+        }
+    }
+    let mut h = Harness::new();
+    for (id, count) in [("a", 8), ("b", 8), ("c", 1)] {
+        h.app.session.plugin_state.panels.insert(id.into(), package(count));
+        h.app
+            .preferences
+            .plugin_grants
+            .insert(id.into(), solidcraft_engine::plugin::Grants { package_hash: Some("approved".into()), ..Default::default() });
+    }
+    let mut result = h.app.session.plugin_state.clone();
+    result.grants = h.app.preferences.plugin_grants.clone();
+    result.panels.insert("a".into(), package(1));
+    result.panels.insert("c".into(), package(8));
+    let all_open = ["a", "b", "c"].into_iter().map(String::from).collect();
+    let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &all_open).unwrap();
+    assert_eq!(candidate.plugin_state.panels, result.panels, "all-open results are adopted unchanged");
+    let before = h.app.session.plugin_state.panels.clone();
+    let remaining = ["b", "c"].into_iter().map(String::from).collect();
+    assert!(crate::plugin_events::panel_candidate(&h.app, &result, &remaining).is_none(), "keeping A's live data would exceed 16 MiB");
+    assert_eq!(h.app.session.plugin_state.panels, before, "rejected candidates publish nothing");
+    // A worker retried with A closed must keep its eight live panels in its budget.
+    result.panels = before.clone();
+    let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &remaining).unwrap();
+    assert_eq!(candidate.plugin_state.panels, before);
 }

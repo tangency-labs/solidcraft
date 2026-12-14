@@ -34,9 +34,9 @@ pub(super) fn gizmo_value(change: crate::gizmo::Change, drag: &Drag, handle: cra
         crate::gizmo::Change::Translate(delta) if drag.scale => {
             let factors = if handle == crate::gizmo::Handle::Ball {
                 let (r, u, _) = camera.basis();
-                solidcraft_kernel::services::form_transform::uniform_factors(delta, drag.length, r, u)
+                solidcraft_kernel::form_maths::uniform_factors(delta, drag.length, r, u)
             } else {
-                solidcraft_kernel::services::form_transform::scale_factors(delta, drag.length, drag.basis)
+                solidcraft_kernel::form_maths::scale_factors(delta, drag.length, drag.basis)
             };
             Value::Scale(factors)
         }
@@ -86,23 +86,20 @@ pub(super) fn text(app: &SolveApp, snapshot: Snapshot) -> String {
     let length = |v: f64| crate::prefs::format_length(if v.abs() < 1e-12 { 0.0 } else { v }, &app.session.doc.units, app.preferences.length_decimals);
     let value = match snapshot.value {
         Value::Move(delta) => {
-            let (magnitude, components) = solidcraft_kernel::services::form_transform::translation_measure(delta, snapshot.basis);
+            let (magnitude, components) = solidcraft_kernel::form_maths::translation_measure(delta, snapshot.basis);
             let components = components.map(length);
-            locale.format(
-                "forms.feedback.move",
-                &[("distance", &length(magnitude)), ("x", &components[0]), ("y", &components[1]), ("z", &components[2])],
-            )
+            tr!(locale, "forms.feedback.move", distance = &length(magnitude), x = &components[0], y = &components[1], z = &components[2])
         }
         Value::Rotate { axis, angle } => {
             let angle = format!("{:.*}°", usize::from(app.preferences.angle_decimals), angle.to_degrees());
-            locale.format("forms.feedback.rotate", &[("axis", ["X", "Y", "Z"][axis.min(2)]), ("angle", &angle)])
+            tr!(locale, "forms.feedback.rotate", axis = ["X", "Y", "Z"][axis.min(2)], angle = &angle)
         }
         Value::Scale(factors) => {
             let factors = factors.map(|factor| format!("{factor:.4}"));
-            locale.format("forms.feedback.scale", &[("x", &factors[0]), ("y", &factors[1]), ("z", &factors[2])])
+            tr!(locale, "forms.feedback.scale", x = &factors[0], y = &factors[1], z = &factors[2])
         }
     };
-    let value = if snapshot.soft { locale.format("forms.feedback.soft", &[("value", &value)]) } else { value };
+    let value = if snapshot.soft { tr!(locale, "forms.feedback.soft", value = &value) } else { value };
     locale.format(
         match snapshot.phase {
             Phase::Requested => "forms.feedback.requested",

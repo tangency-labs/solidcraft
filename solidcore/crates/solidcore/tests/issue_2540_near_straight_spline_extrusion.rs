@@ -10,7 +10,7 @@
 //!
 //! The entry `kernel_cases/sweeps/2540-extrude-near-straight-spline-recognised-as-a-huge-cylinder.json`
 //! carries the same case as data, and
-//! `plan/findings/sweep.api_brep--2540-near-straight-spline-is-not-a-cylinder.md`
+//! finding `sweep.api_brep--2540-near-straight-spline-is-not-a-cylinder`
 //! records what was measured.
 
 #![allow(
@@ -172,6 +172,110 @@ fn near_straight_spline_extrudes_to_the_prism_its_profile_describes() {
         "volume {volume:.15} against the closed form {DERIVED_VOLUME_MM3:.15}, \
          {relative:.3e} relative"
     );
+}
+
+/// The span where SolidCraft's sketch of it lies (tangency-labs/solidcraft#11394): the same
+/// four control points in the plane z = 0, the profile closed by three segments down to
+/// y = -5, extruded 10 along +Z.
+const Q: [[f64; 3]; 4] = [
+    [-69.446366, 2.808157, 0.0],
+    [-69.743002617, 2.828967043, 0.0],
+    [-70.039639304, 2.849776091, 0.0],
+    [-70.336276, 2.870585, 0.0],
+];
+const Q4: [f64; 3] = [-70.336276, -5.0, 0.0];
+const Q5: [f64; 3] = [-69.446366, -5.0, 0.0];
+
+/// That prism's volume, `10 * A`, with `A` by Green's theorem as for [`DERIVED_VOLUME_MM3`]
+/// and one more segment: `A = B(q0..q3) + T(q3,q4) + T(q4,q5) + T(q5,q0)`, exactly
+/// `5581067920105950431 / 800000000000000000` mm², recomputed in exact rationals.
+const DERIVED_VOLUME_IN_Z0_MM3: f64 = 69.763_349_001_324_39;
+
+/// tangency-labs/solidcraft#11394: with arcs swept as cylinders
+/// (`linear_sweep_arc_is_cylinder`, which SolidCraft runs with) the sweep took this span for
+/// an arc and made its wall a cylinder of radius 216985.56, the circle through the span's
+/// points at 0, 0.45 and 0.9 of its parameter. The span is 4.7e-8 off that circle, inside
+/// the arc zero here (`1e-9 * (1 + 70.34)`, 7.1e-8), and drawn the other way round it fits a
+/// circle of radius 252422.80 as well; in the plane x = -22 of the test above the same span
+/// was no arc (the zero there is 2.7e-8). The body was the cylinder's, 3.9e-10 of its volume
+/// off the profile's and another one each way round, and SolidCraft could not read it back.
+///
+/// A polynomial curve lies on no circle, so the span is swept as itself wherever it lies and
+/// whichever way round its loop is drawn: one surface of extrusion and five planes on the
+/// prism's 12 edges and 8 vertices, with the profile's own volume.
+#[test]
+fn with_arcs_swept_as_cylinders_the_span_is_swept_as_itself() {
+    let cubic = |points: [[f64; 3]; 4]| {
+        let points = points
+            .into_iter()
+            .map(|p| CPoint::from_point(point(p)))
+            .collect();
+        let nurb = NurbCurve::new(points, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        Curve::from(BSplineCurve::from_nurb(nurb, 3, false))
+    };
+    let as_drawn = vec![
+        cubic(Q),
+        segment(Q[3], Q4),
+        segment(Q4, Q5),
+        segment(Q5, Q[0]),
+    ];
+    let other_way_round = vec![
+        segment(Q[0], Q5),
+        segment(Q5, Q4),
+        segment(Q4, Q[3]),
+        cubic([Q[3], Q[2], Q[1], Q[0]]),
+    ];
+    for (way, curves) in [
+        ("as drawn", as_drawn),
+        ("the other way round", other_way_round),
+    ] {
+        let mut k = Kernel::default();
+        k.fixes.linear_sweep_arc_is_cylinder = true;
+        let profile: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let mut body = create_linear_sweep(&mut k, &profile, Vec3::Z, 10.0, true)
+            .unwrap_or_else(|e| panic!("{way}: the profile extrudes: {e:?}"));
+        assert_eq!(body.face_list().len(), 6, "{way}: faces");
+        assert_eq!(body.edge_list().len(), 12, "{way}: edges");
+        assert_eq!(body.vertex_list().len(), 8, "{way}: vertices");
+        let mut kinds: Vec<&str> = body
+            .face_list()
+            .iter()
+            .map(|fid| {
+                let surface = body.face(*fid).unwrap().surface.as_ref().unwrap();
+                let failed = failed_surface_tests(&k, surface);
+                assert!(
+                    failed.is_empty(),
+                    "{way}: a face failed its surface tests: {failed:?}"
+                );
+                kind_name(surface)
+            })
+            .collect();
+        kinds.sort_unstable();
+        assert_eq!(
+            kinds,
+            vec![
+                "Plane",
+                "Plane",
+                "Plane",
+                "Plane",
+                "Plane",
+                "SurfOfExtrusion"
+            ],
+            "{way}: the span sweeps a surface of extrusion, no cylinder"
+        );
+        let store = AttributeStore::default();
+        let attributes = PropertyAttributes {
+            store: &store,
+            key_of: &|_| AttrKey(0),
+        };
+        let volume = brep_volume(&k, &mut body, 1e-9, &attributes).expect("the prism has a volume");
+        let relative = (volume - DERIVED_VOLUME_IN_Z0_MM3).abs() / DERIVED_VOLUME_IN_Z0_MM3;
+        assert!(
+            relative < VOLUME_TOLERANCE,
+            "{way}: volume {volume:.15} against the closed form \
+             {DERIVED_VOLUME_IN_Z0_MM3:.15}, {relative:.3e} relative"
+        );
+    }
 }
 
 /// The swept face of the spline span as `add_analytics` sees it: the extrusion net of the

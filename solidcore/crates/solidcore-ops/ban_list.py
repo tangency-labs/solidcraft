@@ -18,11 +18,12 @@ FLOATS = ["sqrt", "cbrt", "hypot", "sin", "cos", "tan", "sin_cos", "asin", "acos
 # kernel's certified queries on a transform (`is_regular`, `row_lengths`, `of_placement`), and the
 # kernel's maps built from an application's numbers and their composition (`rotation`,
 # `uniform_scaling`, `reflection`, `into_plane_frame`, `concat`, `inverse`) and a box's reach
-# along a direction (`span_along`), which ops calls rather than computes.
+# along a direction (`span_along`), and the least turn between two directions (`least_turn_to`),
+# which ops calls rather than computes.
 TYPES = [
     ("geom/vector3d.rs", "Vec3", "solidcore::Vec3",
      {"new", "from_array", "to_array", "set_uninitialized", "is_initialized", "is_undef",
-      "component", "component_mut"}),
+      "component", "component_mut", "least_turn_to"}),
     ("geom/vector2d.rs", "Vec2", "solidcore::Vec2",
      {"new", "from_array", "to_array", "from_xy", "swap_xy", "set_uninitialized", "is_initialized",
       "component", "component_mut"}),
@@ -44,7 +45,7 @@ TYPES = [
       "u_min", "u_max", "v_min", "v_max", "w_min", "w_max", "u_interval", "v_interval",
       "w_interval", "set_u_interval", "set_v_interval", "set_min_max", "set_min_max_coords",
       "set_u_min", "set_u_max", "set_v_min", "set_v_max", "boundary_types", "is_bounded",
-      "span_along", "meets_ray"}),
+      "span_along", "meets_ray", "ray_entry"}),
     ("geom/extent2d.rs", "Extent2d", "solidcore::geom::extent2d::Extent2d",
      {"new", "from_bounds", "init", "is_init", "set_min_max", "set_min_max_coords",
       "set_u_interval", "set_v_interval", "set_u_min", "set_u_max", "set_v_min", "set_v_max",

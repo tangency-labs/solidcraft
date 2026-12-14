@@ -7,6 +7,7 @@
 //! refused.
 
 use super::*;
+use cad_geom::det::DetMath;
 
 /// The pick of `faces` on `plate`, its outer face the one facing `outer`.
 fn picked<'a>(plate: &'a Body, faces: &'a [usize], outer: [f64; 3]) -> GroovePick<'a> {
@@ -169,7 +170,7 @@ fn a_convex_fillet_over_a_t_joints_groove_adds_its_crest() {
     // the crest 1 high over the chord 8√2 between the toes: a circular segment of radius r
     let (c, h) = (128.0_f64.sqrt(), 1.0);
     let r = (c * c / 4.0 + h * h) / (2.0 * h);
-    let crest = r * r * (1.0 - h / r).acos() - (r - h) * (h * (2.0 * r - h)).sqrt();
+    let crest = r * r * (1.0 - h / r).det_acos() - (r - h) * (h * (2.0 * r - h)).sqrt();
     let convex = FillOptions { face: Contour::Convex { height: h }, ..flat() };
     for picks in [[&s, &t], [&t, &s]] {
         let volume = groove_fillet_weld(picks, &convex, legs(8.0, 8.0)).unwrap().body.volume_at(1e-9).unwrap();
@@ -290,5 +291,34 @@ fn a_fillet_leg_that_leaves_the_through_face_only_at_its_end_is_refused() {
     let [t, s] = t_picks(&through, &stem, &top, &bevel);
     for (picks, part) in [([&s, &t], JointPart::Right), ([&t, &s], JointPart::Left)] {
         assert_eq!(groove_fillet_weld(picks, &flat(), legs(4.0, 8.0)).unwrap_err(), GrooveRefusal::LegPastFace { part });
+    }
+}
+
+/// CodeRabbit on #24129: a stem whose bevel drifts about 4 mm over the 120 (it runs
+/// `x + y = 8 / cos a + z tan a`, `tan a = -1/30`), its side and the through plate straight: the
+/// joint's direction comes from the side and the plate, the bevel is read as drifting past
+/// [`DRIFT`], and both the groove and a fillet over it are refused naming the bevel.
+#[test]
+fn a_stem_bevel_drifting_past_the_tolerance_is_refused_with_or_without_a_fillet() {
+    let from = Plane { origin: Vec3::new(0.0, 0.0, -40.0), ..Plane::XY };
+    let through = swept_by(&from, &[(-40.0, -8.0), (40.0, -8.0), (40.0, 0.0), (-40.0, 0.0)], 200.0);
+    let block = plate(&[(0.0, 0.0), (10.0, 0.0), (10.0, 60.0), (0.0, 60.0)]);
+    let a = -(1.0_f64 / 30.0).det_atan();
+    let (c, s) = (a.det_cos(), a.det_sin());
+    let tilted = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(c, 0.0, -s), y: Vec3::new(0.0, 1.0, 0.0) };
+    let wedge = Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(13.0, -5.0), Vec2::new(-5.0, 13.0)]);
+    let wedge = extrude_planar_regions(&tilted, &[Region2 { outer: wedge, holes: Vec::new() }], -10.0, 140.0).unwrap();
+    let stem = boolean(&block, &wedge, BoolOp::Cut).unwrap().unwrap();
+    let bevel: Vec<usize> = (0..stem.record().faces.len())
+        .filter(|&f| stem.face_plane_normal(f).unwrap().is_some_and(|n| n.value[0] < -0.5 && n.value[1] < -0.5))
+        .collect();
+    assert_eq!(bevel.len(), 1, "{bevel:?}");
+    let top = facing(&through, UP);
+    let [t, s] = t_picks(&through, &stem, &top, &bevel);
+    for picks in [[&s, &t], [&t, &s]] {
+        let got = groove_weld(picks, &flat()).unwrap_err();
+        assert!(matches!(got, GrooveRefusal::GrooveFaceNotStraight { face, .. } if face == bevel[0]), "{got:?}");
+        let got = groove_fillet_weld(picks, &flat(), legs(8.0, 8.0)).unwrap_err();
+        assert!(matches!(got, GrooveRefusal::GrooveFaceNotStraight { face, .. } if face == bevel[0]), "{got:?}");
     }
 }

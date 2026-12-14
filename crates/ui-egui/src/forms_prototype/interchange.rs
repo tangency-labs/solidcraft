@@ -80,7 +80,7 @@ fn start_command(app: &mut SolveApp, import: bool, params: serde_json::Value) {
         // Closing the editor drops the receiver while its import or export may
         // still be computing. The worker owns the shared slot until it finishes.
         let Some(permit) = worker_permit() else {
-            app.set_status(app.tr("forms.prototype.command_worker_busy").to_owned(), true);
+            app.set_status(tr!(app, "forms.prototype.command_worker_busy").to_owned(), true);
             return;
         };
         let mut copy = app.session.scratch();
@@ -128,7 +128,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             ctx.request_repaint_after(std::time::Duration::from_millis(40));
             return;
         }
-        Err(_) => Outcome::Imported(Err(app.tr("forms.prototype.interchange_stopped").to_owned())),
+        Err(_) => Outcome::Imported(Err(tr!(app, "forms.prototype.interchange_stopped").to_owned())),
     };
     app.forms_prototype.interchange = None;
     match outcome {
@@ -146,17 +146,19 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 }
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut evaluated = surface(app);
-    let r = crate::ui_kit::checkbox(ui, app.tr("forms.prototype.blend_surface_mesh"), &mut evaluated);
+    let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.prototype.blend_surface_mesh"), &mut evaluated);
     crate::scenario::publish_handle("forms_blend_surface_mesh", r.rect.center());
     if r.changed() {
         app.forms_prototype.blend_surface = Some(evaluated);
     }
-    ui.add(egui::Label::new(app.tr(if evaluated { "forms.prototype.blend_surface_help" } else { "forms.prototype.blend_cage_help" })).wrap());
+    ui.add(
+        egui::Label::new(if evaluated { tr!(app, "forms.prototype.blend_surface_help") } else { tr!(app, "forms.prototype.blend_cage_help") }).wrap(),
+    );
     ui.horizontal_wrapped(|ui| {
         for (import, key, handle) in
             [(true, "forms.prototype.blend_import", "forms_blend_import"), (false, "forms.prototype.blend_export", "forms_blend_export")]
         {
-            let r = crate::ui_kit::button(ui, app.tr(key), crate::ui_kit::Button::Normal);
+            let r = crate::ui_kit::button(ui, app.tr_by_id(key), crate::ui_kit::Button::Normal);
             crate::scenario::publish_handle(handle, r.rect.center());
             if r.clicked() {
                 pick(app, import);
@@ -183,7 +185,7 @@ mod tests {
         for import in [false, true] {
             start_command(&mut app, import, json!({"path":"unused.blend"}));
             assert!(app.forms_prototype.interchange.is_none());
-            assert_eq!(app.status.as_ref().unwrap().0, app.tr("forms.prototype.command_worker_busy"));
+            assert_eq!(app.status.as_ref().unwrap().0, tr!(app, "forms.prototype.command_worker_busy"));
         }
         drop(permit);
         assert!(worker_permit().is_some());
@@ -193,8 +195,8 @@ mod tests {
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.session.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1]})).unwrap();
         let original = app.session.forms_prototype.as_ref().unwrap().cage.clone();
-        app.services.pick_open = Some(Box::new(|ext| {
-            assert_eq!(ext, ["blend"]);
+        app.services.pick_open = Some(Box::new(|groups| {
+            assert_eq!(crate::OpenFilter::every(groups), ["blend"]);
             Box::pin(std::future::ready(None))
         }));
         app.services.pick_save = Some(Box::new(|name, ext| {
@@ -215,9 +217,7 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
-        let cage = solidcraft_engine::geom::subdivision::primitives::Parameters { segments: [1; 3], dimensions: [6.; 3], ..Default::default() }
-            .build()
-            .unwrap();
+        let cage = solidcraft_feature_forms::primitives::Parameters { segments: [1; 3], dimensions: [6.; 3], ..Default::default() }.build().unwrap();
         std::fs::write(
             &source,
             solidcraft_engine::io::blend::write(&[solidcraft_engine::io::blend::Object { name: "Picked cage".into(), cage, levels: 2 }]).unwrap(),
@@ -255,16 +255,23 @@ mod tests {
     fn blender_buttons_route_picked_paths_through_real_workers_without_publishing_or_changing_exported_source() {
         use std::{cell::Cell, rc::Rc, task::Poll};
 
+        // Fit and curve preparation each change the height of the status rows above Interchange.
+        // Settle both for the current cage before locating a button and sending its pointer events.
+        let prepare_panel = |h: &mut crate::scenario::Harness| {
+            live_cad::install_for_test(&mut h.app);
+            let curves = solidcraft_engine::forms_prototype::insertion_curves(&h.app.session, controls::tolerance(&h.app).unwrap(), &[]).unwrap();
+            curves::install_for_test(&mut h.app, Ok(curves));
+            h.frame();
+        };
         let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":2000}));
         h.app.run("form.prototype.create", json!({"size":10,"segments":[1,1,1]})).unwrap();
-        h.frames(3);
+        prepare_panel(&mut h);
         let original = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         let document = h.app.session.execute("document.revision", &json!({})).unwrap();
         let input = h.dir.join("picked-input.blend");
         let output = h.dir.join("picked-output.blend");
-        let cage = solidcraft_engine::geom::subdivision::primitives::Parameters { segments: [1; 3], dimensions: [6.; 3], ..Default::default() }
-            .build()
-            .unwrap();
+        let cage = solidcraft_feature_forms::primitives::Parameters { segments: [1; 3], dimensions: [6.; 3], ..Default::default() }.build().unwrap();
         std::fs::write(
             &input,
             solidcraft_engine::io::blend::write(&[solidcraft_engine::io::blend::Object {
@@ -275,7 +282,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let assert_picked_cage = |actual: &solidcraft_engine::geom::subdivision::Cage| {
+        let assert_picked_cage = |actual: &solidcraft_feature_forms::Cage| {
             assert_eq!(actual.faces, cage.faces);
             assert_eq!(actual.edge_creases, cage.edge_creases);
             assert_eq!(actual.vertex_creases, cage.vertex_creases);
@@ -294,21 +301,15 @@ mod tests {
         h.app.services.pick_open = Some(Box::new({
             let answer = answer_open.clone();
             let calls = open_calls.clone();
-            move |extensions| {
-                assert_eq!(extensions, ["blend"]);
+            move |groups| {
+                assert_eq!(crate::OpenFilter::every(groups), ["blend"]);
                 calls.set(calls.get() + 1);
                 let answer = answer.clone();
                 let path = open_path.clone();
                 Box::pin(std::future::poll_fn(move |_| if answer.get() { Poll::Ready(Some(path.clone())) } else { Poll::Pending }))
             }
         }));
-        let section = crate::scenario::handle_at("forms.prototype.interchange").unwrap();
-        h.call("ui.scroll", json!({"x":section.x,"y":500,"delta":-1200,"unit":"point"}));
-        crate::test_support::play(&mut h);
         crate::test_support::click(&mut h, "forms.prototype.interchange");
-        // Expanding the last section adds content below the current scroll limit.
-        h.call("ui.scroll", json!({"x":section.x,"y":500,"delta":-1200,"unit":"point"}));
-        crate::test_support::play(&mut h);
         crate::test_support::click(&mut h, "forms_blend_import");
         assert_eq!(open_calls.get(), 1);
         assert!(h.app.file_picker_busy());
@@ -349,9 +350,7 @@ mod tests {
                 Box::pin(std::future::poll_fn(move |_| if answer.get() { Poll::Ready(Some(path.clone())) } else { Poll::Pending }))
             }
         }));
-        h.frames(3);
-        h.call("ui.scroll", json!({"x":section.x,"y":500,"delta":-1200,"unit":"point"}));
-        crate::test_support::play(&mut h);
+        prepare_panel(&mut h);
         crate::test_support::click(&mut h, "forms_blend_export");
         assert_eq!(save_calls.get(), 1);
         assert!(h.app.file_picker_busy());

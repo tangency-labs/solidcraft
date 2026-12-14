@@ -12,7 +12,7 @@
 //! unit's golden and verdicts never fail the run. A step that reaches unported code stops
 //! the case as `DEFERRED` on the unit returned in [`SolidError::Unported`]; a step whose
 //! `SM_API` entry point has no Rust function yet is deferred on the unit that owns that
-//! entry point (`harness/callgraph/units.json`), and one with no `SM_API` entry point at
+//! entry point, and one with no `SM_API` entry point at
 //! all says so. Nothing is skipped or faked.
 
 use std::collections::BTreeMap;
@@ -955,7 +955,7 @@ pub fn validate(case: &Case) -> Result<(), String> {
 /// What blocks a deferred case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deferral {
-    /// The plan unit that will port the missing code, or `no SM_API entry point`.
+    /// The registered unit that owns the missing code, or `no SM_API entry point`.
     pub blocked_by: String,
     /// The upstream symbol (or what is missing).
     pub symbol: String,
@@ -1677,7 +1677,7 @@ fn step_rust(k: &mut Kernel, bodies: &mut BTreeMap<String, Brep>, step: &Step) -
 /// Upstream's first `SmBSplineSurface::CalculateBoundingBox` makes it through the virtual
 /// `GetOrCreateGwNurbPointer`; the port's bounding box is a `const` method and returns
 /// `SM_ERR` instead, so the volume of such a body would fail here (recorded in
-/// plan/findings/query.brep--boolean-results-need-their-analytic-nurbs.md).
+/// finding `query.brep--boolean-results-need-their-analytic-nurbs`).
 fn make_missing_nurbs(k: &Kernel, b: &mut Brep) -> Result<(), SolidError> {
     for f in b.face_list().to_vec() {
         let Ok(face) = b.face_mut(f) else { continue };
@@ -2541,17 +2541,13 @@ mod tests {
 
     #[test]
     #[ignore = "nightly: runs the whole SolidCraft corpus (.github/workflows/nightly.yml)"]
-    fn deferrals_name_a_plan_unit() {
-        let units: Vec<String> = crate::plan::load(&crate::case::repo_root())
-            .unwrap()
-            .into_iter()
-            .map(|u| u.id)
-            .collect();
+    fn deferrals_name_a_registered_unit() {
+        let units: Vec<&str> = crate::registry().iter().map(|r| r.id()).collect();
         for l in all() {
             if let Run::Deferred(d) = run_rust(&l.case) {
                 assert!(
                     d.blocked_by == "no SM_API entry point"
-                        || units.contains(&d.blocked_by)
+                        || units.contains(&d.blocked_by.as_str())
                         || l.case.refused_by.as_ref().map(|r| &r.issue) == Some(&d.blocked_by),
                     "{}: {d:?}",
                     l.id

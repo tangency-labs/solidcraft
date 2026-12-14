@@ -24,7 +24,8 @@ that rule's thickness), `corner_relief_shape` (`notch`|`round`|`rectangular`|`te
 - `k_factor` is validated to 0…1, `bend_radius` to at least 0.
 - The default rule is Steel (mm), 2.5 mm thick, K 0.44, bend radius = thickness, relief width =
   thickness, relief depth = thickness × 0.5.
-- A flange refuses `thickness`, `k_factor` and `bend_radius`: they belong to the rule.
+- A flange refuses `thickness`, `k_factor` and `bend_radius`: they belong to the rule. An edge
+  flange is the exception for the K-factor: its own `k_factor` or `bend_allowance` (below).
 - `sheet.rules` lists the rules and the active one.
 
 ### `sheet.flange`
@@ -36,7 +37,10 @@ Contour: `sketch`, `curves` (an open chain of lines and tangent arcs), `distance
 Edge: `edges`, `height`, `angle?` (default 90°), `radius?` (default: the rule's), `height_from?`
 (`outer`|`inner`|`tangent`), `position?` (`inside`|`outside`|`middle`|`material_outside`|
 `tangent`), `offset?` (a length: the bend moves that far out past its position, in where negative),
-`flip?`, `body?`, `corner_relief_shape?`, `corner_relief?`, `then?`, `name?`, `body_name?`.
+`start_setback?`, `end_setback?` (lengths: the flange and its bend stop that far short of each end
+of the edge), `start_extension?`, `end_extension?` (lengths: the flange's flat runs that far past
+its bend's ends), `flip?`, `body?`, `corner_relief_shape?`, `corner_relief?`, `then?`, `name?`,
+`body_name?`.
 
 An `edges` entry is `[x,y,z]` on a top or bottom edge, `{x,y,z}`, or
 `{point:[x,y,z], angle?, height?, segments?}` for an edge with its own values. `then` lists up to
@@ -62,8 +66,15 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
 ### `sheet.unfold`, `sheet.refold`, `sheet.convert`, `sheet.perforate`
 - `sheet.unfold {"body":"..."}` unfolds every bend; `sheet.refold` folds it back.
 - `sheet.convert`: `body`, `face` (a point on the large flat face or its name), `rule?`, `bends?`.
+  Walls round an opening that meet at its corners (a collar modelled as a solid) convert, and so
+  does `sheet.recognize`, with each corner cut on its diagonal: the walls' ends give up a triangle
+  each, and a note says how much. Two walls standing apart by the sheet's thickness at a corner
+  that is square (each its own box, as long as its edge) are cut the same way; one ending further
+  short is refused.
 - `sheet.perforate`: `diameter`, `pitch`, `margin?`, `pattern?` (`staggered`|`square`), `body?`,
-  `sketch?`+`profiles?`; holes go in the flat pattern, the DXF and the volume, not the B-rep.
+  `sketch?`+`profiles?`, `cut?`; holes go in the flat pattern, the DXF and the volume, and with
+  `cut: "model"` (margin at least 0.01) into the B-rep too, each hole on a flat panel clear of every
+  bend (a bend made later keeps the holes it runs through out of the B-rep).
 
 ### `sheet.hardware`
 - `sheet.hardware {"kind":"nut","thread":"M3","position":[x,y,z]}` (or `sketch`+`points?`, `single?`): the
@@ -248,15 +259,44 @@ one thickness and radius, so make one rule per chart line. A library pick (`mate
 `gauge`) changes the thickness, so it takes such a rule back to `k_factor`, said in `notes`,
 unless the same call gives `unfold_method` or `unfold_value`.
 
+A bend made at another angle or with another tool than the rest of the part can unfold by its own
+K-factor: give the edge flange `k_factor` (0…1), or `bend_allowance`, the flat length of the bend
+at its own angle θ, which gives it K = (BA/θ − R)/T (θ in radians). A measured allowance may give a
+K outside 0…1, and that is taken: `{"type":"edge","edges":[[50,0,2]],"height":20,"angle":30,
+"bend_allowance":"2.5 mm"}` on a 2 mm sheet with a 2 mm radius unfolds by K 1.387. Not both, and
+not on a base or contour flange. The folded part is the same; the flat, the bend table's
+`allowance` and its row's `k_factor` follow the bend's own, and the table's top `k_factor` stays the
+rule's. A converted part whose bends were laid out by a bend deduction at several angles needs
+this: a deduction at each angle is another K (BA = 2·(R + T)·tan(θ/2) − BD).
+
 ## Corners and relief
 
-- Bends of one feature that meet at a corner of the base are closed toward each other, with the
-  rule's `gap` between them, and the corner relief the rule (or the feature's
-  `corner_relief_shape`/`corner_relief`) gives.
+- Bends that meet at a corner of the base are closed toward each other (mitred), whether one
+  feature or separate features made them, with the rule's `gap` between them, and the corner
+  relief the rule (or the feature's `corner_relief_shape`/`corner_relief`) gives; between two
+  features, the relief of the later one that sets either parameter (a later feature that sets
+  neither keeps the earlier one's).
 - Two bends of one split edge never close toward each other at a junction.
-- Bends of separate features do not close toward each other.
+- `start_setback`/`end_setback` keep a flange off a corner: it stops that far short of the corner,
+  and the flange already there keeps its end.
 - A bend that ends beside more of the base gets the rule's bend relief there; a bend narrower than
   the relief width gets none, with a warning.
+- A flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
+  the edge by the rule's `relief_width` at each corner of the hole: its bend reliefs lie there,
+  inside the hole, so the hole keeps its sides as drawn, and under the bend they notch the plate
+  to `relief_depth` past where the bend starts. A hem on a hole's edge is narrowed alike. An edge
+  no longer than two relief widths is refused (`… gives up the bend relief's width, X mm, at each
+  corner of the hole: this edge, Y mm long, leaves it no width`). Its flat must lie clear in the
+  hole, or the build is refused, saying why:
+  - `a flange on a hole's edge runs X mm past the hole's edge when laid flat: …` (shorten it by
+    more than X, or make the hole longer);
+  - `a flange on a hole's edge ends on the hole's edge when laid flat, …`;
+  - `a flange on a hole's edge has no bend relief: …` (the rule's `relief_width` is 0, so the
+    tongue keeps the edge's whole width and lies along the hole's sides);
+  - `a hem on a hole's edge lies along the hole's sides when laid flat, …`, and the same for `a
+    flange on a flange in a hole`: with no relief width nothing parts them from the hole's sides;
+  - `two flanges at a corner of a hole run into each other when laid flat: …`;
+  - `two flanges on opposite edges of a hole run X mm into each other when laid flat: …`.
 
 ## Flat pattern and exports
 

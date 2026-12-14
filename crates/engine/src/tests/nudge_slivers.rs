@@ -4,7 +4,7 @@
 //! later round on the body was then refused for it ("the rounds would leave openings"), even
 //! one 36 mm away. A round is now refused only for crossed faces it makes.
 
-use serde_json::json;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::Session;

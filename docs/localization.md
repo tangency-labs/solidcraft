@@ -1,6 +1,6 @@
 # UI localization
 
-SolidCraft embeds its translations and works offline. English, Arabic, Bosnian, Czech, Danish, German, English (UK), Spanish, Basque, Finnish, French, Galician, Hebrew, Croatian, Italian,
+SolidCraft embeds its translations and works offline. English, Arabic, Bosnian, Czech, Danish, German, English (UK), Spanish, Basque, Finnish, French, Galician, Hebrew, Hindi, Croatian, Italian,
 Japanese, Georgian, Korean, Latvian, Malay, Norwegian Bokmål, Dutch, Polish, Brazilian Portuguese, European Portuguese, Russian, Serbian (Cyrillic and Latin script), Turkish, Ukrainian and Chinese are currently registered in `crates/ui-egui/src/i18n.rs`. Adding a language requires an
 embedded catalog and one registration there; the preferences selector and validation use the same
 registry.
@@ -17,10 +17,41 @@ words on every PC.
 
 `assets/locales/en.json` defines stable message IDs and English fallback text.
 Keep IDs when changing wording. Other catalogs use the same IDs; missing messages fall back
-to English. Use `app.tr("ui.preferences")` for static messages and
-`Locale::format` for full sentences with named placeholders. Translate the entire sentence,
-including punctuation, so a translator can reorder its arguments. Placeholder values are
-inserted literally, even if a document name contains braces.
+to English. Translate the entire sentence, including punctuation, so a translator can reorder
+its arguments. Placeholder values are inserted literally, even if a document name contains braces.
+
+A message is read with `tr!`, which takes its id as written in the catalog:
+
+| | |
+|---|---|
+| `tr!("ui.preferences")` | the text, in the language of the thread that draws |
+| `tr!(app, "ui.preferences")` | the text, in the app's language (or a `Locale`'s) |
+| `tr!("recovery.days_ago", count = &days)` | the text with its placeholders filled; with `app` first, in the app's language |
+| `template!("prefs.export_name_hint")` | the text unfilled, for the few places that want the template itself |
+| `msg!("ui.visible")` | the message, to keep and read later with `tr(msg)` |
+
+The id is checked when the crate compiles, against the English catalog (`en.json`, the shared
+`crates/ui-text/locales/en.json` and the pending files). An id no catalog has, a placeholder
+left without a value and a name the message does not have all stop the build at the call, the
+first with the nearest id. Only English is read then: another language lacking the message is
+still found by `cargo xtask i18n` and the catalogs' tests.
+
+The UI kit (`crates/ui-kit`) is the exception: a shared crate cannot be checked against one
+app's catalog, so its few literal ids are read with `tr_by_id` and checked by the catalogs'
+tests.
+
+`tr` itself takes only what `msg!` made, so `app.tr("ui.preferences")` does not compile. An
+id that is built at run time (a command's label, a row of a table) is read with `tr_by_id`
+(`Locale::text`), and with `Locale::format` for its placeholders; nothing checks such an id
+until it runs, so keep it for ids that cannot be written out.
+
+What the macros put in the program is not the id but its place among the English catalog's
+sorted ids (`solidcraft_ui_text::numbered`). The build packs each catalog as a table of its
+texts in that order, and every catalog but English is embedded as its table alone, without its
+JSON: an id is in the program at most twice (the English catalog's, and the macro's beside its
+place), not once per language. The macro's copy names a message no catalog has, before any
+catalog is installed too, so it never reads as nothing. The tests read every catalog's JSON, and one compares each table with
+it, message by message.
 
 The English-label adapter (`app.tr_label`) supports existing engine and UI tables. It maps
 display text to a message ID, then uses the same catalog lookup. New UI messages should use
@@ -142,6 +173,8 @@ have no plural selection, so a count follows a label (`Bryły: {count}`) or a un
 (`{count} min temu`) rather than an inflected noun. Typography: „…” quotes, an en dash with spaces
 ( – ) and the ellipsis character (…). Command IDs, shortcuts, file formats, units and user-provided
 names stay unchanged.
+
+The Hindi catalog (`hi`, shown as हिन्दी) uses स्केच (Sketch), बॉडी (Body), कॉम्पोनेंट (Component), फ़ीचर (timeline Feature), कंस्ट्रेंट (Constraint), डायमेंशन (Dimension), एक्सट्रूड (Extrude), रिवॉल्व (Revolve), फ़िलेट (Fillet), शैम्फ़र (Chamfer), पैटर्न (Pattern), शेल (Shell) and जॉइंट (Joint); a design is a डिज़ाइन and the Browser panel is ब्राउज़र. The desktop host installs a system Devanagari font (`Nirmala UI` or `Mangal` on Windows, `Kohinoor Devanagari` or `Devanagari Sangam MN` on macOS, `Noto Sans Devanagari` or `Lohit Devanagari` on Linux, or `NotoSansDevanagari-Regular.ttf` in `CRAFT_FONTS_DIR`), placed first among script fallbacks for `hi` so `egui`'s `harfrust` shaper shapes conjuncts and matras in one run while IBM Plex Sans keeps Latin letters, digits and CAD symbols. The web build does not bundle a Devanagari font yet, so browsers stay on English for `hi` and `hi-IN` until one is added (`NO_WEB_FONT` in `crates/ui-text/src/lib.rs`). Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
 
 One immutable `Locale` type handles all translations. Table widgets without an app reference
 use a render scope that restores the previous locale when it exits, including nested renders.

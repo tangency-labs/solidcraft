@@ -32,7 +32,7 @@ pub(super) fn permit(_app: &SolveApp) -> Option<WorkerPermit> {
 pub(super) struct Pending {
     command: &'static str,
     revision: u64,
-    cage: solidcraft_engine::geom::subdivision::Cage,
+    cage: solidcraft_feature_forms::Cage,
     feature: Option<u64>,
     done: std::sync::mpsc::Receiver<Result<solidcraft_engine::ComputedCommands, String>>,
 }
@@ -66,7 +66,7 @@ pub(super) fn command(app: &mut SolveApp, ctx: &egui::Context, id: &'static str,
         // The worker owns this permit. Editor cancellation may discard its
         // receiver, but cannot release capacity or trigger another scratch copy.
         let Some(permit) = permit(app) else {
-            app.set_status(app.tr("forms.prototype.command_worker_busy").to_owned(), true);
+            app.set_status(tr!(app, "forms.prototype.command_worker_busy").to_owned(), true);
             return;
         };
         let revision = form.revision;
@@ -139,7 +139,7 @@ pub(super) fn tick(app: &mut SolveApp) {
         .is_some_and(|f| f.revision == pending.revision && f.cage == pending.cage && f.editing_feature == pending.feature);
     app.forms_prototype.pending = None;
     if !current {
-        app.set_status(app.tr("forms.prototype.changed_during_fit").to_owned(), true);
+        app.set_status(tr!(app, "forms.prototype.changed_during_fit").to_owned(), true);
         return;
     }
     let result = result.and_then(|prepared| app.session.accept_commands(prepared).map_err(|e| e.to_string()));
@@ -209,7 +209,7 @@ mod tests {
             assert!(app.forms_prototype.pending.is_none());
             assert_eq!(
                 app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)),
-                Some((app.tr("forms.prototype.command_worker_busy"), true))
+                Some((tr!(app, "forms.prototype.command_worker_busy"), true))
             );
             assert_eq!(solidcraft_engine::recovery::capture_bytes(&app.session).unwrap(), before);
             assert_eq!(app.forms_prototype.elements, elements);
@@ -347,6 +347,30 @@ mod tests {
         app.session.execute("form.prototype.undo", &json!({})).unwrap();
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), before);
         assert!(app.session.doc.features.is_empty() && app.session.undo.is_empty());
+    }
+
+    #[test]
+    fn finish_with_new_component_reopens_on_it_and_can_leave() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("form.prototype.create", &json!({"segments":[1,1,1],"size":10})).unwrap();
+        opened(&mut app);
+        app.session.execute("form.prototype.finish_options", &json!({"operation":"new_component"})).unwrap();
+        controls::load(&mut app);
+        assert_eq!(controls::operation(&app), 0, "previews take New Component as New Body");
+        let params = controls::finish_params(&mut app).unwrap();
+        assert_eq!(params["operation"], "new_component");
+        let feature = app.session.execute("form.prototype.commit", &params).unwrap()["feature"].as_u64().unwrap();
+        assert!(app.session.doc.component_started_by(feature).is_some());
+
+        app.session.execute("form.edit", &json!({"feature":feature})).unwrap();
+        controls::load(&mut app);
+        assert_eq!(controls::finish_params(&mut app).unwrap()["operation"], "new_component");
+        app.session.execute("form.prototype.finish_options", &json!({"operation":"new"})).unwrap();
+        controls::load(&mut app);
+        let params = controls::finish_params(&mut app).unwrap();
+        assert_eq!(params["new_component"], false);
+        app.session.execute("form.prototype.commit", &params).unwrap();
+        assert_eq!(app.session.doc.feature(feature).unwrap().component, 0);
     }
 
     #[test]

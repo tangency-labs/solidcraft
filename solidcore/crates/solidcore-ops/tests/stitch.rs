@@ -165,3 +165,113 @@ fn a_tube_closed_by_a_union_of_caps_stitches_to_a_solid() {
     let made = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
     assert!((made.volume(1e-6).unwrap() - v).abs() < 1e-9);
 }
+
+/// Sheets sewn across a gap near the stitch tolerance (#17295: `surface.stitch` at 0.05 and
+/// 0.1), a body at the default tolerance of 1e-5 (a limit of 0.01): the seam edge carries about
+/// the gap, which is past 1000 times the body's tolerance, and the check refused it (`SmBrep`
+/// Test #59, "Edge tolerance relative to brep tolerance"). The sewn body's tolerance is raised
+/// to cover its widest edge's, and the check, as a stitch is held to it, finds the body valid.
+#[test]
+fn sheets_sewn_across_a_wide_gap_pass_the_check_on_their_edge_tolerances() {
+    all_fixes();
+    let side = 2.0;
+    for tol in [0.02, 0.05, 0.1] {
+        let gap = 0.95 * tol;
+        let (a, b) = (square(0.0, side), square(side + gap, side));
+        let sewn = sew(&[&a, &b], tol).unwrap();
+        assert_eq!(sewn.body.counts().unwrap()[..2], [2, 7], "tolerance {tol}");
+        let check = sewn
+            .body
+            .check_scoped(
+                solidcore_ops::check::CheckLevel::All,
+                solidcore_ops::check::ValidityScope::Stitched,
+            )
+            .unwrap();
+        assert!(check.is_valid(), "tolerance {tol}: {check}");
+        let (before, after) = (a.tolerance().unwrap(), sewn.body.tolerance().unwrap());
+        if tol > 0.04 {
+            assert!(after > before, "tolerance {tol}: {before} -> {after}");
+        } else {
+            assert!(after >= before, "tolerance {tol}: {before} -> {after}");
+        }
+    }
+}
+
+/// The unit square [x0, x0 + 1] x [0, 1] in z = 0 as the plane trimmed by its model-space sides
+/// (`trim_surface_with_3d_curves`), a sheet whose tolerance is that call's 0.01.
+fn trimmed_square(x0: f64) -> Body {
+    use solidcore::curve::curve::Curve as KernelCurve;
+    use solidcore::curve::line::Line;
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::vector2d::Vec2;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::surface::plane::Plane;
+    use solidcore::surface::surface::Surface;
+    let mut k = solidcore::Kernel::default();
+    let domain = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+    let plane = Plane::new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::X,
+        Vec3::Y,
+        Vec2::new(1.0, 1.0),
+        &domain,
+    );
+    let corners = [[x0, 0.0], [x0 + 1.0, 0.0], [x0 + 1.0, 1.0], [x0, 1.0]];
+    let unit = Extent1d::from_min_max(0.0, 1.0);
+    let at = |c: [f64; 2]| Point3::new(c[0], c[1], 0.0);
+    let next = corners.iter().cycle().skip(1);
+    let sides = corners
+        .iter()
+        .zip(next)
+        .map(|(&from, &to)| {
+            let line = Line::create_line_segment(3, at(from), at(to), Some(&unit));
+            KernelCurve::from(line.unwrap())
+        })
+        .collect();
+    let brep = solidcore::primitive::api_trim_ops::trim_surface_with_3d_curves(
+        &mut k,
+        Surface::from(plane),
+        &[4],
+        sides,
+    )
+    .unwrap();
+    Body::from_kernel(brep)
+}
+
+/// #31023: a modelled unit square (tolerance 1e-5) and a trimmed one beside it (0.01) sew into
+/// the same body, with the same face, edge and vertex tolerances, whichever comes first, and it
+/// passes the check. With the trimmed sheet first the sewn body took its 0.01, which left the
+/// modelled square's items far under it, and the check refused them (`SmBrep` Tests #6, #60,
+/// #83).
+#[test]
+fn a_tight_and_a_loose_sheet_sew_the_same_in_either_order() {
+    all_fixes();
+    let (tight, loose) = (square(0.0, 1.0), trimmed_square(1.0));
+    assert!(tight.tolerance().unwrap() < loose.tolerance().unwrap());
+    // The sewn body's tolerance, and its faces', edges' and vertices' in order of size.
+    let tolerances_of = |b: &Body| {
+        let g = b.lock();
+        let mut items: Vec<f64> = g.faces().iter().map(|(_, f)| f.tolerance).collect();
+        items.extend(g.edges().iter().map(|(_, e)| e.tolerance));
+        items.extend(g.vertices().iter().map(|(_, v)| v.tolerance));
+        items.sort_by(f64::total_cmp);
+        (g.tolerance(), items)
+    };
+    let mut tolerances = Vec::new();
+    for (order, bodies) in [
+        ("modelled first", [&tight, &loose]),
+        ("trimmed first", [&loose, &tight]),
+    ] {
+        let sewn = sew(&bodies, 1e-6).unwrap();
+        assert_eq!(sewn.body.counts().unwrap(), [2, 7, 6], "{order}");
+        let check = sewn
+            .body
+            .check(solidcore_ops::check::CheckLevel::All)
+            .unwrap();
+        assert!(check.is_valid(), "{order}: {check}");
+        tolerances.push(tolerances_of(&sewn.body));
+    }
+    assert_eq!(tolerances[0], tolerances[1]);
+    assert!(tolerances[0].0 < 1e-4, "{tolerances:?}");
+}

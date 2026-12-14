@@ -20,7 +20,7 @@ fn fail(app: &mut SolveApp, message: String) {
 pub(super) fn point(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pos: Pos2, clicked: bool) -> Option<([usize; 2], f64, Vec3)> {
     if clicked {
         if app.forms_prototype.tools.curve.clicks.len() + app.forms_prototype.tools.chain.len() >= 32 {
-            app.set_status(app.tr("forms.prototype.insert_point_limit").to_owned(), true);
+            app.set_status(tr!(app, "forms.prototype.insert_point_limit").to_owned(), true);
             return None;
         }
         if let Some(source) = curves::source(app) {
@@ -40,7 +40,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     while let Some(click) = app.forms_prototype.tools.curve.clicks.pop_front() {
         if Some(&click.source) != current.as_ref() {
-            fail(app, app.tr("forms.prototype.changed_during_fit").to_owned());
+            fail(app, tr!(app, "forms.prototype.changed_during_fit").to_owned());
             break;
         }
         match curves::ready(app) {
@@ -56,7 +56,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             Some(Ok(_)) => {}
         }
         let Some(point) = curves::nearest(app, &click.projection, click.position) else {
-            fail(app, app.tr("forms.prototype.insert_curve_miss").to_owned());
+            fail(app, tr!(app, "forms.prototype.insert_curve_miss").to_owned());
             break;
         };
         app.forms_prototype.tools.curve.chain_source = Some(click.source);
@@ -70,7 +70,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 pub(super) fn defer_commit(app: &mut SolveApp) -> bool {
     if app.forms_prototype.tools.curve.chain_source.as_ref().is_some_and(|given| curves::source(app).as_ref() != Some(given)) {
         app.forms_prototype.tools.chain.clear();
-        fail(app, app.tr("forms.prototype.changed_during_fit").to_owned());
+        fail(app, tr!(app, "forms.prototype.changed_during_fit").to_owned());
         return true;
     }
     if app.forms_prototype.tools.curve.clicks.is_empty() {
@@ -80,6 +80,27 @@ pub(super) fn defer_commit(app: &mut SolveApp) -> bool {
         true
     }
 }
+pub(crate) fn can_undo_insert_point(app: &SolveApp) -> bool {
+    app.session.forms_prototype.is_some() && app.forms_prototype.tools.mode == Mode::Points && app.forms_prototype.pending.is_none() && !empty(app)
+}
+
+pub(crate) fn undo_insert_point(app: &mut SolveApp) -> bool {
+    if !can_undo_insert_point(app) {
+        return false;
+    }
+    let tools = &mut app.forms_prototype.tools;
+    // Unresolved picks follow every resolved point. A deferred Enter belongs to
+    // the old chain and must not apply the shortened one when the fit finishes.
+    tools.curve.commit = false;
+    if tools.curve.clicks.pop_back().is_none() {
+        tools.chain.pop();
+        if tools.chain.is_empty() {
+            tools.curve.chain_source = None;
+        }
+    }
+    true
+}
+
 pub(super) fn empty(app: &SolveApp) -> bool {
     app.forms_prototype.tools.chain.is_empty() && app.forms_prototype.tools.curve.clicks.is_empty()
 }

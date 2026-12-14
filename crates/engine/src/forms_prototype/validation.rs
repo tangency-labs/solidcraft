@@ -262,6 +262,7 @@ fn initial_reply(tolerance: f64, staged: usize) -> params::ValidationReply {
         conversion: check_result(params::CheckStatus::NotRun, None),
         record: check_result(params::CheckStatus::NotRun, None),
         smlib: check_result(params::CheckStatus::NotRun, None),
+        seams: None,
     }
 }
 fn check_fit(mut reply: params::ValidationReply, definition: &doc::forms::Definition, state: Option<&doc::ModelState>) -> params::ValidationReply {
@@ -277,20 +278,19 @@ fn check_fit(mut reply: params::ValidationReply, definition: &doc::forms::Defini
                 patches: fit.patch.face_count(),
                 subdivision_level: None,
             };
-            return Ok((fit.solid, summary));
+            // The seams are the fitted patch's own, not those of the source solid it is sewn into.
+            return Ok((fit.solid, summary, Some(fit.patch), fit.patch_roots));
         }
         let (body, fit) = doc::forms::convert(definition, tolerance)?;
-        Ok((
-            body,
-            params::SampledFit {
-                sampled_deviation_mm: fit.sampled_deviation_mm,
-                basis: params::FitBasis::SubdivisionSamples,
-                patches: fit.patches,
-                subdivision_level: Some(fit.subdivision_level),
-            },
-        ))
+        let summary = params::SampledFit {
+            sampled_deviation_mm: fit.sampled_deviation_mm,
+            basis: params::FitBasis::SubdivisionSamples,
+            patches: fit.patches,
+            subdivision_level: Some(fit.subdivision_level),
+        };
+        Ok((body, summary, None, Some(fit.patch_roots)))
     })();
-    let (body, fit) = match converted {
+    let (body, fit, patch, roots) = match converted {
         Ok(converted) => converted,
         Err(error) => {
             reply.conversion = check_result(params::CheckStatus::Failed, Some(error.to_string()));
@@ -305,8 +305,43 @@ fn check_fit(mut reply: params::ValidationReply, definition: &doc::forms::Defini
     reply.fit = Some(fit);
     reply.conversion = check_result(params::CheckStatus::Passed, None);
     (reply.record, reply.smlib) = validity_checks(doc::kernel::validity(&body));
+    reply.seams = Some(seam_continuity(definition, patch.as_ref().unwrap_or(&body), roots.as_deref()));
     reply.stage = params::CheckStage::Complete;
     reply
+}
+/// The seams of the fitted patches by kind, or why they could not be measured.
+fn seam_continuity(definition: &doc::forms::Definition, body: &doc::kernel::Body, roots: Option<&[usize]>) -> params::SeamContinuity {
+    use doc::forms::seams::{self, SeamKind};
+    let (angle, curvature) = seams::thresholds();
+    let mut out = params::SeamContinuity {
+        stations: seams::STATIONS,
+        angle_threshold_deg: angle,
+        curvature_threshold_per_mm: curvature,
+        kinds: Vec::new(),
+        message: None,
+    };
+    match seams::seam_continuity(definition, body, roots) {
+        Ok(rows) => {
+            out.kinds = rows
+                .into_iter()
+                .map(|row| params::SeamRow {
+                    kind: match row.kind {
+                        SeamKind::Regular => params::SeamKind::Regular,
+                        SeamKind::BesideStarPoint => params::SeamKind::BesideStarPoint,
+                        SeamKind::EndingAtStarPoint => params::SeamKind::EndingAtStarPoint,
+                        SeamKind::Crease => params::SeamKind::Crease,
+                    },
+                    seams: row.seams,
+                    max_normal_angle_deg: row.max_normal_angle_deg,
+                    max_curvature_jump_per_mm: row.max_curvature_jump_per_mm,
+                    over_threshold: row.over_threshold,
+                    unmeasured: row.unmeasured,
+                })
+                .collect();
+        }
+        Err(error) => out.message = Some(error.to_string()),
+    }
+    out
 }
 fn error(message: &str) -> EngineError {
     EngineError::Other(message.into())

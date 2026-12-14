@@ -8,7 +8,9 @@
 //! do the rest; a failure leaves the installed version.
 //!
 //! The requests carry nothing but the repository names. The app's update check setting (and the
-//! organization's policy over it) turns the checks off, as for the app's own update.
+//! organization's policy over it) turns the checks off, as for the app's own update. The Mac App
+//! Store build never checks or offers plugin updates: it installs plugins from a file only
+//! ([`crate::plugin_install::from_addresses`]).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,7 +19,6 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use serde_json::Value;
 use solidcraft_engine::plugin::github::fetch;
 pub use solidcraft_engine::plugin::github::{Offer, latest_url, parse_release};
-use solidcraft_ui_text::format;
 
 use crate::SolveApp;
 use crate::plugins::Plugin;
@@ -77,6 +78,9 @@ fn subscribed(plugins: &[Plugin]) -> Vec<(String, String)> {
 
 /// The Update button shows on `plugin`'s card: a newer release was found and nothing is updating it.
 pub(crate) fn offered<'a>(app: &'a SolveApp, plugin: &Plugin) -> Option<&'a Offer> {
+    if !crate::plugin_install::from_addresses() {
+        return None;
+    }
     let state = &app.plugin_updates;
     let busy = state.download.as_ref().is_some_and(|d| d.id == plugin.id) || state.pending.as_ref().is_some_and(|p| p.id == plugin.id);
     let offer = state.offers.get(&plugin.id)?;
@@ -86,6 +90,7 @@ pub(crate) fn offered<'a>(app: &'a SolveApp, plugin: &Plugin) -> Option<&'a Offe
 
 fn checks_allowed(app: &SolveApp) -> bool {
     crate::plugin_install::available()
+        && crate::plugin_install::from_addresses()
         && app.services.http_get.is_some()
         && crate::policy::check_updates(app)
         && !std::env::var("SOLIDCRAFT_UPDATE_CHECK").is_ok_and(|v| v == "0")
@@ -141,7 +146,7 @@ pub(crate) fn start(app: &mut SolveApp, ctx: &egui::Context, plugin: &Plugin) {
     let Some(offer) = offered(app, plugin).cloned() else { return };
     let Some(repository) = plugin.updates.clone() else { return };
     if app.plugin_updates.download.is_some() || app.plugin_updates.pending.is_some() || crate::plugins::busy(app) {
-        app.set_status(app.tr("prefs.plugin_busy").to_owned(), true);
+        app.set_status(tr!(app, "prefs.plugin_busy").to_owned(), true);
         return;
     }
     let (Some(download), Some(dir)) = (app.services.http_download.clone(), app.session.plugin_state.plugins_dir()) else { return };
@@ -154,7 +159,7 @@ pub(crate) fn start(app: &mut SolveApp, ctx: &egui::Context, plugin: &Plugin) {
         ctx.request_repaint();
     });
     if spawned.is_ok() {
-        app.set_status(format("plugin_update.downloading", &[("plugin", &plugin.name), ("version", &version)]), false);
+        app.set_status(tr!("plugin_update.downloading", plugin = &plugin.name, version = &version), false);
         app.plugin_updates.download = Some(Download { id: plugin.id.clone(), name: plugin.name.clone(), repository, version, done });
     }
 }
@@ -173,7 +178,7 @@ fn poll_download(app: &mut SolveApp) {
                 Some(Pending { id: download.id, repository: download.repository, version: download.version, path: path.clone() });
             crate::plugin_install::review(app, path.to_string_lossy().into_owned());
         }
-        Err(error) => app.set_status(format("plugin_update.failed", &[("plugin", &download.name), ("error", &error)]), true),
+        Err(error) => app.set_status(tr!("plugin_update.failed", plugin = &download.name, error = &error), true),
     }
 }
 

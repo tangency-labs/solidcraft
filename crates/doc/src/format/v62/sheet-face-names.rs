@@ -7,7 +7,12 @@
 //! `base:bottom` is `F<b>:bottom`, and its rim along the base sketch's line `l1`, `base:rim.l1`,
 //! is `F<b>:side:l1`. The panel of a sheet converted with bend edges by `F<c>` is the face it
 //! fixed, which the conversion keeps by the model's name for it, `<face>`: `base:bottom` is that
-//! face, `<face>`, and `base:top`, a thickness into the material, `F<c>:bottom:<face>`. Every other
+//! face, `<face>`, and `base:top`, a thickness into the material, `F<c>:bottom:<face>`. A design
+//! saved before features kept their bodies' names (#5306) says what made a sheet too where one
+//! base flange, keeping no name, makes its one sheet from the one profile it picked (by index, by
+//! curve loop or by a point; not every profile of its sketch, which may be several sheets) and
+//! nothing copies it: a name on a body no feature keeps or converts is that base flange's
+//! panel's. Every other
 //! name is left, and what is attached by one reports a lost attachment, to be picked again: a
 //! flange's panel (`F<f>.<k>`, the `k`th the feature made) or an untagged one (`#<i>`), a rim
 //! named by its place in the outline (`rim.edge<k>`) and a contour flange's first panel are named
@@ -50,6 +55,31 @@ enum Conversion<'a> {
 struct Bases {
     bodies: HashMap<String, Base>,
     sketch_lines: HashMap<u64, HashSet<String>>,
+    /// The base flange that makes the design's one sheet, keeping no name for it, and the names
+    /// other features keep or convert: a design saved before features kept their bodies' names.
+    sole: Option<(Base, HashSet<String>)>,
+}
+
+/// The features that make a sheet.
+const MAKERS: [&str; 5] = ["sheet_base", "sheet_contour", "sheet_convert", "sheet_recognize", "sheet_surface_convert"];
+
+/// Whether feature `f` may copy a body, and a sheet body's sheet with it: a pattern, a mirror, a
+/// move that copies.
+fn copies(f: &Value) -> bool {
+    matches!(kind(f), Some("pattern" | "mirror")) || (kind(f) == Some("move") && f.get("copy").and_then(Value::as_bool) == Some(true))
+}
+
+/// Whether base flange `f` picked one profile, and makes one sheet: one profile by its index, by
+/// its curve loop or by a point in it. It makes a sheet of each profile it picked, and every
+/// profile of its sketch (`all`) may be several, which the saved design does not say.
+fn one_profile(f: &Value) -> bool {
+    let picked = |key: &str| f.pointer(&format!("/profiles/{key}")).and_then(Value::as_array);
+    match f.pointer("/profiles/type").and_then(Value::as_str) {
+        Some("indices") => picked("indices").is_some_and(|i| i.first().is_some_and(|first| i.iter().all(|x| x == first))),
+        Some("curves") => picked("loops").is_some_and(|loops| loops.len() == 1),
+        Some("points") => picked("points").is_some_and(|points| points.len() == 1),
+        _ => false,
+    }
 }
 
 fn kind(f: &Value) -> Option<&str> {
@@ -164,7 +194,35 @@ fn bases(v: &Value) -> Result<Bases> {
             bodies.insert(body.to_string(), Base::Converted { feature, face: face.to_string() });
         }
     }
-    Ok(Bases { bodies, sketch_lines })
+    // A design whose one sheet a base flange makes from the one profile it picked, keeping no
+    // name for it, nothing copying it:
+    // the sheet's name for a face on a body no feature keeps is on that sheet.
+    let mut makers = features.iter().filter(|f| kind(f).is_some_and(|k| MAKERS.contains(&k)));
+    let sole = match (makers.next(), makers.next()) {
+        (Some(f), None)
+            if kind(f) == Some("sheet_base")
+                && one_profile(f)
+                && !features.iter().any(copies)
+                && f.get("body_names").and_then(Value::as_array).is_none_or(|names| names.iter().all(|n| n.as_str().is_some_and(str::is_empty))) =>
+        {
+            match (id(f), f.get("sketch").and_then(Value::as_u64)) {
+                (Some(feature), Some(sketch)) => {
+                    if let Entry::Vacant(entry) = sketch_lines.entry(sketch) {
+                        let set = lines_of(sketches.get(&sketch).copied())?;
+                        if total_lines.saturating_add(set.len()) > MAX_TOTAL_SKETCH_LINES {
+                            return Err(DocError::Invalid("too many base sketch lines during format upgrade".into()));
+                        }
+                        entry.insert(set);
+                    }
+                    let named = keepers.keys().chain(conversions.keys()).map(|n| n.to_string()).collect();
+                    Some((Base::Flange { feature, sketch }, named))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    Ok(Bases { bodies, sketch_lines, sole })
 }
 
 /// The body, panel and side of a sheet's own name for a face, `sheet:<body>:<panel>:<side>`: a
@@ -180,7 +238,8 @@ fn parts(name: &str) -> Option<(&str, &str, &str)> {
 /// says what made its panel (see the note above); none for any other name.
 fn renamed(name: &str, bases: &Bases) -> Option<String> {
     let (body, "base", side) = parts(name)? else { return None };
-    match bases.bodies.get(body)? {
+    let sole = bases.sole.as_ref().filter(|(_, named)| !named.contains(body)).map(|(base, _)| base);
+    match bases.bodies.get(body).or(sole)? {
         Base::Flange { feature, sketch } => match side.strip_prefix("rim.") {
             None if matches!(side, "top" | "bottom") => Some(format!("F{feature}:{side}")),
             Some(line) if bases.sketch_lines.get(sketch).is_some_and(|lines| lines.contains(line)) => Some(format!("F{feature}:side:{line}")),
@@ -237,7 +296,7 @@ fn faces(v: &mut Value, rename: &dyn Fn(&str) -> Option<String>, depth: usize) -
 
 pub fn step(v: &mut Value) -> Result<()> {
     let made = bases(v)?;
-    if !made.bodies.is_empty() {
+    if !made.bodies.is_empty() || made.sole.is_some() {
         faces(v, &|name| renamed(name, &made), 0)?;
     }
     Ok(())
@@ -294,6 +353,51 @@ mod tests {
         // name for.
         assert_eq!(f[13]["plane"]["name"], json!("sheet:Twice:base:top"));
         assert_eq!(f[14]["plane"]["name"], json!("sheet:Slab:base:top"));
+    }
+
+    #[test]
+    fn a_design_saved_before_bodies_kept_names_takes_its_one_base_flanges_names() {
+        let face = |name: &str| -> Value { json!({"type": "face", "plane": {}, "at": [0, 0, 2.5], "name": name}) };
+        let design = |base: Value, last: Value| -> Value {
+            json!({"features": [
+                {"id": 1, "name": "Sketch1", "type": "sketch", "plane": {"type": "origin", "name": "XY"}, "sketch": {"curves": [{"id": "l1", "type": "line", "a": 1, "b": 2}]}},
+                base,
+                {"id": 3, "name": "Box1", "type": "box", "body_names": ["Block"]},
+                {"id": 4, "name": "Sketch2", "type": "sketch", "plane": face("sheet:Body1:base:top")},
+                {"id": 5, "name": "Hole1", "type": "hole", "face_names": ["sheet:Body1:base:rim.l1", "sheet:Block:base:top"]},
+                last,
+            ]})
+        };
+        let picking = |profiles: Value| json!({"id": 2, "name": "BaseFlange1", "type": "sheet_base", "sketch": 1, "profiles": profiles});
+        let base = picking(json!({"type": "curves", "loops": [["l1"]]}));
+        let extrude = json!({"id": 6, "name": "Extrude1", "type": "extrude"});
+        let mut v = design(base.clone(), extrude.clone());
+        super::step(&mut v).unwrap();
+        assert_eq!(v["features"][3]["plane"]["name"], json!("F2:top"));
+        assert_eq!(v["features"][4]["face_names"], json!(["F2:side:l1", "sheet:Block:base:top"]), "a name another feature keeps is no sheet's");
+        // One profile picked by its index (twice is once) or by a point in it is one sheet too.
+        for profiles in [json!({"type": "indices", "indices": [0, 0]}), json!({"type": "points", "points": [[1, 1]]})] {
+            let mut v = design(picking(profiles), extrude.clone());
+            super::step(&mut v).unwrap();
+            assert_eq!(v["features"][3]["plane"]["name"], json!("F2:top"));
+        }
+        // Left: a sheet the design could have copied, a second sheet, a base flange keeping another
+        // name, and one making a sheet of each of several profiles, or of every profile of its
+        // sketch, as many as the sketch has.
+        let named = json!({"id": 2, "name": "BaseFlange1", "type": "sheet_base", "sketch": 1, "body_names": ["Plate"]});
+        for (base, last) in [
+            (base.clone(), json!({"id": 6, "name": "Mirror1", "type": "mirror"})),
+            (base, json!({"id": 6, "name": "BaseFlange2", "type": "sheet_base", "sketch": 1})),
+            (named, extrude.clone()),
+            (picking(json!({"type": "curves", "loops": [["l1"], ["l2"]]})), extrude.clone()),
+            (picking(json!({"type": "indices", "indices": [0, 1]})), extrude.clone()),
+            (picking(json!({"type": "points", "points": [[1, 1], [9, 9]]})), extrude.clone()),
+            (picking(json!({"type": "all"})), extrude.clone()),
+        ] {
+            let mut v = design(base, last);
+            super::step(&mut v).unwrap();
+            assert_eq!(v["features"][3]["plane"]["name"], json!("sheet:Body1:base:top"));
+        }
     }
 
     #[test]

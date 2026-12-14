@@ -35,11 +35,18 @@ impl Refinement {
     }
 }
 
+/// Limits for the final refinement pass.
+pub(crate) struct RefineLimits {
+    pub(crate) points: usize,
+    /// The mesh export path must keep distinct chart edges distinct when it welds the seam.
+    pub(crate) seam_periods: [Option<f64>; 2],
+}
+
 /// Split triangles whose curvature takes them farther than `tol` from the surface, adding
-/// at most `max_points` points. For this comparison use the surface point at each corner's
+/// at most the point limit. For the curvature comparison use the surface point at each corner's
 /// parameters where it evaluates. Held positions still determine side lengths and shape.
-pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec3], uv: &mut Vec<[f64; 2]>, tris: &mut Vec<[u32; 3]>, max_points: usize) -> Refinement {
-    let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map_or(Vec3::ZERO, |d| d.0);
+pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec3], uv: &mut Vec<[f64; 2]>, tris: &mut Vec<[u32; 3]>, limits: RefineLimits) -> Refinement {
+    let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).map_or(Vec3::ZERO, |d| d.0);
     if !(tol.is_finite() && tol > 0.0) || tris.is_empty() {
         let pos = uv.iter().enumerate().map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| at(*q))).collect();
         return Refinement { capped: false, pos, displaced: Vec::new() };
@@ -58,7 +65,7 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
     // point of the same parameters: those parameters need not be the nearest (a straight line in
     // the parameters is no geodesic near a pole), and only the departure across the surface
     // counts. Where the normal is undefined (a pole), the whole distance.
-    let off = |q: [f64; 2], c: Vec3| match s.derivs(q[0], q[1]) {
+    let off = |q: [f64; 2], c: Vec3| match s.derivs(q[0], q[1]).map(crate::vec::k3) {
         Some((p, su, sv)) => su.cross(sv).normalized().map_or_else(|| p.dist(c), |n| (p - c).dot(n).abs()),
         None => Vec3::ZERO.dist(c),
     };
@@ -73,7 +80,21 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
         }
     }
     let mut sag_of: BitsMap<(u32, u32), f64> = BitsMap::default();
-    let limit = uv.len().saturating_add(max_points);
+    let limit = uv.len().saturating_add(limits.points);
+    for edge in overlapping_seam_edges(uv, fixed, &sides, poles, limits.seam_periods) {
+        let Some((a, b)) = uv.get(edge.0 as usize).zip(uv.get(edge.1 as usize)) else { continue };
+        // Sample the midpoint of this lift in the chart. The short route around the seam
+        // can have the same endpoints, so the straight 3D chord does not choose the route.
+        let middle = [a[0].midpoint(b[0]), a[1].midpoint(b[1])];
+        let Some(point) = point_at(s, middle) else { continue };
+        let Ok(vertex) = u32::try_from(uv.len()) else { return Refinement { capped: true, pos, displaced } };
+        if uv.len() >= limit {
+            return Refinement { capped: true, pos, displaced };
+        }
+        uv.push(middle);
+        pos.push(point);
+        split_side(tris, &mut sides, edge, vertex);
+    }
     let mut queue: Vec<u32> = (0..tris.len() as u32).rev().collect();
     while let Some(ti) = queue.pop() {
         if uv.len() >= limit {
@@ -152,9 +173,88 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
     Refinement { capped: false, pos, displaced }
 }
 
+/// Chart edges that become an interior edge with extra triangle uses when the seam is welded.
+fn overlapping_seam_edges(
+    uv: &[[f64; 2]],
+    fixed: &[Vec3],
+    sides: &BitsMap<(u32, u32), Vec<u32>>,
+    poles: &Poles<'_>,
+    periods: [Option<f64>; 2],
+) -> Vec<(u32, u32)> {
+    if periods.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    let mut by_point = BitsMap::default();
+    let mut copies = BitsMap::default();
+    let mut shared = crate::hash::BitsSet::default();
+    let span = |a: [f64; 2], b: [f64; 2]| {
+        [(a[0] - b[0]).abs(), (a[1] - b[1]).abs()]
+    };
+    let same_seam = |a: [f64; 2], b: [f64; 2]| {
+        let turns = span(a, b).into_iter().zip(periods).map(|(delta, period)| match period {
+            Some(period) => (delta / period, true),
+            None => (delta, false),
+        });
+        let mut wrapped = false;
+        for (axis, (gap, periodic)) in turns.enumerate() {
+            if gap <= 1e-7 {
+                continue;
+            }
+            if !periodic || (gap - gap.round()).abs() > 1e-7
+                || poles.at(a).get(axis) != Some(&false) || poles.at(b).get(axis) != Some(&false)
+            {
+                return false;
+            }
+            wrapped = true;
+        }
+        wrapped
+    };
+    for (i, (&p, &q)) in fixed.iter().zip(uv).enumerate() {
+        let Ok(i) = u32::try_from(i) else { break };
+        let point = [p.x, p.y, p.z].map(|x| (x + 0.0).to_bits());
+        let (first, at) = *by_point.entry(point).or_insert((i, q));
+        if i != first && same_seam(q, at) {
+            copies.insert(i, first);
+            shared.insert(first);
+        }
+    }
+    if shared.is_empty() {
+        return Vec::new();
+    }
+    let mut by_ends = std::collections::BTreeMap::<_, (bool, Vec<_>)>::new();
+    for (&(a, b), on) in sides {
+        let (pa, pb) = (copies.get(&a).copied().unwrap_or(a), copies.get(&b).copied().unwrap_or(b));
+        if pa == pb || !(shared.contains(&pa) || shared.contains(&pb)) {
+            continue;
+        }
+        let (boundary, interior) = by_ends.entry(key(pa, pb)).or_default();
+        if on.len() == 2 {
+            interior.push((a, b));
+        } else {
+            *boundary = true;
+        }
+    }
+    let turns = |(a, b): (u32, u32)| {
+        uv.get(a as usize).zip(uv.get(b as usize)).map_or(0.0, |(&a, &b)| {
+            span(a, b).into_iter().zip(periods).filter_map(|(delta, period)| Some(delta / period?)).sum::<f64>()
+        })
+    };
+    let mut split = Vec::new();
+    for (boundary, mut inner) in by_ends.into_values() {
+        // Leave boundary edges shared by their neighbouring face or the other seam copy.
+        // When all lifts are interior, keep the shortest lift and split the others.
+        let keep = usize::from(!boundary);
+        if inner.len() > keep {
+            inner.sort_unstable_by(|&a, &b| turns(a).total_cmp(&turns(b)).then_with(|| a.cmp(&b)));
+            split.extend(inner.into_iter().skip(keep));
+        }
+    }
+    split
+}
+
 /// Finite surface point at `q`, which may lack a regular normal at a pole.
 fn point_at(s: &super::poles::Face, q: [f64; 2]) -> Option<Vec3> {
-    s.derivs(q[0], q[1]).map(|(p, _, _)| p).filter(|p| p.is_finite())
+    s.derivs(q[0], q[1]).map(crate::vec::k3).map(|(p, _, _)| p).filter(|p| p.is_finite())
 }
 
 /// The farthest the finished triangles lie from the surface (mm) at their middles and their
@@ -179,7 +279,7 @@ fn triangle_sag(s: &super::poles::Face, poles: &Poles, uv: &[[f64; 2]], t: &[u32
     let corner = |i: u32| Some((at(i)?, *uv.get(i as usize)?));
     let [Some((a, qa)), Some((b, qb)), Some((c, qc))] = t.map(corner) else { return [None; 4] };
     let off = |q: [f64; 2], x: Vec3| {
-        let (p, su, sv) = s.derivs(q[0], q[1])?;
+        let (p, su, sv) = s.derivs(q[0], q[1]).map(crate::vec::k3)?;
         let d = su.cross(sv).normalized().map_or_else(|| p.dist(x), |n| (p - x).dot(n).abs());
         d.is_finite().then_some(d)
     };
@@ -324,7 +424,7 @@ pub(crate) fn flip(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec
     let pos: Vec<Vec3> = uv
         .iter()
         .enumerate()
-        .map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| s.derivs(q[0], q[1]).map_or(Vec3::ZERO, |d| d.0)))
+        .map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| s.derivs(q[0], q[1]).map(crate::vec::k3).map_or(Vec3::ZERO, |d| d.0)))
         .collect();
     flip_with_pos(s, tol, poles, &pos, uv, tris);
 }
@@ -337,7 +437,7 @@ pub(crate) fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos
     let mean = |qs: &[[f64; 2]]| poles.mean(qs);
     let p = |i: u32| pos.get(i as usize).copied();
     let q = |i: u32| uv.get(i as usize).copied();
-    let off = |m: [f64; 2], c: Vec3| match s.derivs(m[0], m[1]) {
+    let off = |m: [f64; 2], c: Vec3| match s.derivs(m[0], m[1]).map(crate::vec::k3) {
         Some((x, su, sv)) => su.cross(sv).normalized().map_or_else(|| x.dist(c), |n| (x - c).dot(n).abs()),
         None => Vec3::ZERO.dist(c),
     };
@@ -370,7 +470,7 @@ pub(crate) fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos
         let m = mean(&[qa, qb, qc]);
         let cross_f = (b - a).cross(c - a);
         let center = (a + b + c) * (1.0 / 3.0);
-        match s.derivs(m[0], m[1]) {
+        match s.derivs(m[0], m[1]).map(crate::vec::k3) {
             Some((x, su, sv)) => {
                 let sn = su.cross(sv);
                 let dot_n = Some(cross_f.dot(sn));
@@ -491,8 +591,8 @@ mod tests {
         use solidcore::eval::plan::EvalCurve;
         let s = EvalSurface::Revolved {
             profile: EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[3.0, 0.0, 0.0, 1.0], [3.0, 0.0, 4.0, 1.0]] },
-            origin: Vec3::ZERO,
-            axis: Vec3::Z,
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
             transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
             swap: false,
         };
@@ -515,7 +615,7 @@ mod tests {
         let s = super::super::poles::Face::new(s, 0.0);
         let poles = Poles::new(&s, 1e-9);
         let start = uv.len();
-        refine(&s, 5e-2, &poles, &[], &mut uv, &mut tris, 300);
+        refine(&s, 5e-2, &poles, &[], &mut uv, &mut tris, RefineLimits { points: 300, seam_periods: [None; 2] });
         flip(&s, 5e-2, &poles, &[], &uv, &mut tris);
         assert!(uv.len() > 2 * start, "{} nodes: not refined", uv.len());
         assert!(poles.asked.get() > 0);

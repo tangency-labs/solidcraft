@@ -370,9 +370,9 @@ pub(crate) fn export_slots(app: &SolveApp) -> Vec<(String, String)> {
             let label = if entry.label.is_empty() { plugin.name.as_str() } else { entry.label.as_str() };
             let extensions = entry.extensions.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ");
             let label = if entry.output == solidcraft_engine::plugin::ExportOutput::Files {
-                solidcraft_ui_text::format("plugin_export.files_menu", &[("format", label)])
+                tr!("plugin_export.files_menu", format = label)
             } else {
-                solidcraft_ui_text::format("plugin_export.menu", &[("format", label), ("extensions", &extensions)])
+                tr!("plugin_export.menu", format = label, extensions = &extensions)
             };
             rows.push((format!("{}.{}", plugin.id, entry.name), label));
         }
@@ -528,6 +528,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A test's harness reads plugins from a folder of its own, empty until the test fills it:
+    /// a plugin the developer has installed must not join a test's menu, ribbon or panels.
+    #[test]
+    fn a_new_harness_lists_plugins_from_its_own_empty_folder_not_the_users() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.app.session.plugin_state.plugins_dir().unwrap();
+        assert!(dir.starts_with(&h.dir), "{} is outside the harness's folder {}", dir.display(), h.dir.display());
+        refresh(&mut h.app);
+        wait_for_discovery(&mut h.app);
+        crate::plugin_menu::ensure_listed(&mut h.app);
+        assert!(h.app.plugin_menu.listed.is_empty(), "{:?}", h.app.plugin_menu.listed.iter().map(|p| &p.id).collect::<Vec<_>>());
+        assert!(h.app.plugin_slots.items.is_empty());
+    }
+
     #[test]
     fn export_menu_names_folder_and_zip_targets_for_a_files_slot() {
         let mut h = crate::scenario::Harness::new();
@@ -545,6 +559,9 @@ mod tests {
             swatches: Default::default(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
             entries: serde_json::from_value(json!([
                 {"name":"sheets","kind":"exporter","extensions":["dxf"],"output":"files","label":"Cut sheets"},
                 {"name":"list","kind":"exporter","extensions":["csv"]}
@@ -556,6 +573,7 @@ mod tests {
             shader_settings: Default::default(),
             pictures: Vec::new(),
             declarations: Default::default(),
+            panel_entries: Default::default(),
         };
         h.app.plugin_slots.inventory = Some(Inventory { root: None, plugins: vec![plugin], skipped: vec![] });
         let rows = export_slots(&h.app);
@@ -570,6 +588,7 @@ mod tests {
 
     #[test]
     fn plugin_unknown_menus_and_ribbons_have_no_second_placement_beside_the_model_plugins_group() {
+        solidcraft_engine_app::install();
         let plugin = plugins::Plugin {
             id: "helper".into(),
             name: "Helper".into(),
@@ -580,11 +599,15 @@ mod tests {
             disabled: false,
             groups: Default::default(),
             ribbon_groups: Vec::new(),
+            panel_entries: Default::default(),
             images: Default::default(),
             declarations: Default::default(),
             swatches: Default::default(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
             entries: serde_json::from_value(json!([
                 {"name":"report","effect":"read","slots":[
                     {"kind":"menu","name":"Manufacturing"}, {"kind":"menu","name":"Plugins"},

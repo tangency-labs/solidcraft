@@ -19,7 +19,7 @@ body. For example, a rectangle extruded 20 mm becomes a rectangular block.
 | Distance | Sets how far the shape extends. Values can include units, such as **20 mm**, or a named design parameter. | Make a part to a known size. |
 | Reverse Direction | Sends the extrusion to the other side of the sketch. | The preview points away from the intended body. |
 | Symmetric | Splits the entered total distance equally across the sketch plane. **10 mm** extends **5 mm on each side**. | Keep the sketch at the middle of a part. |
-| Two Sides | Sets a separate distance on each side. | The sketch is between two unequal extensions. |
+| Two Sides | Sets a separate end on each side. The second side takes a distance, Through All or To Object; its To Object takes a vertex, a point or a face parallel to the sketch, not yet a curved or slanted face. | The sketch is between two unequal extensions. |
 | Through All | Reaches through the target body. | Cut a hole that must stay open when the body becomes thicker. |
 | To Object | Stops at a selected target face, vertex or point. An offset can stop before or beyond that target. | Let the end follow another part of the design. |
 | Start | Starts at the sketch, at an offset from it, or from a selected object. | Leave a gap before the extrusion begins. |
@@ -36,6 +36,21 @@ body. For example, a rectangle extruded 20 mm becomes a rectangular block.
    **New Body**.
 4. Check the preview's direction and confirm. You should have one solid block.
 5. Edit the extrusion in the timeline to change its distance later.
+
+#### Several extrusions from one sketch
+
+One sketch can drive several features, each with its own distance:
+
+1. Right-click the sketch in the browser and choose **Extrude**. The window
+   opens with the sketch's regions picked and the sketch shown, even when an earlier feature
+   uses it and has hidden it.
+2. Click the regions you don't want this time to unpick them, set the distance, and choose
+   **Apply**. The extrusion is made, and the window stays open with the sketch still shown.
+3. Pick the next region, set its distance, and **Apply** again. Choose **OK** for the last one,
+   or press Esc when you're done: what you applied stays.
+
+Each Apply is its own step in the timeline and in Undo. When the window closes, the sketch
+is hidden again unless you showed it yourself. **Revolve** on the same menu works the same way.
 
 #### Tips and common mistakes
 

@@ -5,12 +5,12 @@
 //! agent gets them as a block of text. One implementation, for the chat, the app's control channel
 //! and the headless session.
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
-use crate::pick_pieces::grouped_selection;
 use crate::{Sel, Session};
 
 /// Model picks retain an on-surface point, but their identity is the body and topology index.
@@ -22,6 +22,14 @@ pub fn same_item(a: &Sel, b: &Sel) -> bool {
         // naming its sketch, #3726) or a chain or box did (`ExternalSketchCurve`).
         (Sel::SketchCurve { id: a, sketch: Some(s) }, Sel::ExternalSketchCurve { sketch: t, id: b })
         | (Sel::ExternalSketchCurve { sketch: t, id: b }, Sel::SketchCurve { id: a, sketch: Some(s) }) => a == b && s == t,
+        // A construction plane, axis or point: by its feature id when both carry one, else by
+        // name, since a selection typed by name carries no id (#28984).
+        (Sel::Plane { name: a, feature: f }, Sel::Plane { name: b, feature: g })
+        | (Sel::Axis { name: a, feature: f }, Sel::Axis { name: b, feature: g })
+        | (Sel::ConstructionPoint { name: a, feature: f }, Sel::ConstructionPoint { name: b, feature: g }) => match (f, g) {
+            (Some(f), Some(g)) => f == g,
+            _ => a == b,
+        },
         _ => a == b,
     }
 }
@@ -415,13 +423,19 @@ pub fn selection_count(session: &Session, selection: &[Sel]) -> usize {
 pub fn clicked(session: &Session, selection: &[Sel]) -> Vec<Vec<Sel>> {
     let mut groups: Vec<Vec<Sel>> = Vec::new();
     let mut taken = vec![false; selection.len()];
+    // one world and each body's whole-edge table for the whole selection, not per item, the
+    // world taken only when an item needs grouping (#30729 review): an empty, bodies-only or
+    // very long selection places nothing
+    let mut world = None;
+    let mut grouping = crate::pick_pieces::Grouping::default();
     for (i, sel) in selection.iter().enumerate() {
         if taken[i] {
             continue;
         }
         let mut group = vec![sel.clone()];
         if selection.len() <= MAX_GROUPING && matches!(sel, Sel::Edge { .. } | Sel::Face { .. }) {
-            for piece in grouped_selection(session, sel) {
+            let world = world.get_or_insert_with(|| session.world_state().unwrap_or_default());
+            for piece in grouping.group(world, sel) {
                 if let Some(j) = selection.iter().enumerate().position(|(j, x)| j != i && !taken[j] && same_item(x, &piece)) {
                     taken[j] = true;
                     group.push(selection[j].clone());
@@ -626,7 +640,7 @@ fn listed_edge(session: &mut Session, listings: &mut HashMap<(&'static str, Stri
     let near = |e: &Value| -> Option<f64> {
         let mid = e["mid"].as_array()?;
         let p = |i: usize| mid.get(i).and_then(Value::as_f64);
-        let dist = ((p(0)? - point.x).powi(2) + (p(1)? - point.y).powi(2) + (p(2)? - point.z).powi(2)).sqrt();
+        let dist = ((p(0)? - point.x).det_powi(2) + (p(1)? - point.y).det_powi(2) + (p(2)? - point.z).det_powi(2)).sqrt();
         dist.is_finite().then_some(dist)
     };
     let tolerance = |e: &Value| (0.02 * e["length"].as_f64().unwrap_or(0.0)).max(0.05);

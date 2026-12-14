@@ -93,8 +93,8 @@ mod tests {
     use crate::Sel;
     use crate::render::*;
     use serde_json::json;
-    use solidcore_record::Vec3;
     use solidcraft_geom::Vec3Geom;
+    use solidcraft_kernel::api::record::Vec3;
     use solidcraft_viewport::{Camera, UpAxis};
     use std::sync::Arc;
 
@@ -262,6 +262,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )

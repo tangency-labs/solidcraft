@@ -62,13 +62,7 @@ impl WeldType {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Face {
-    Flat,
-    #[default]
-    Convex,
-    Concave,
-}
+pub use solidcraft_ui_intent::form::weld::Face;
 
 #[derive(Clone, Debug, Default)]
 pub struct Picks {
@@ -80,6 +74,10 @@ pub struct Picks {
     pub area: Vec<String>,
 }
 
+/// A half's face height when none is typed, with "Different shape per half" on (design owner,
+/// #29353).
+pub const HALF_HEIGHT: &str = "0.5";
+
 #[derive(Clone, Debug)]
 pub struct SizeValues {
     pub a: String,
@@ -87,6 +85,12 @@ pub struct SizeValues {
     pub z1: String,
     pub z2: String,
     pub h: String,
+    /// The first half's face height (fillet, "Different shape per half"), as typed in this panel:
+    /// empty is [`HALF_HEIGHT`].
+    pub h1: String,
+    /// The second half's face height (fillet, "Different shape per half"), as typed: empty takes
+    /// the first half's.
+    pub h2: String,
     pub s: String,
     pub d: String,
     pub n: String,
@@ -103,6 +107,8 @@ impl Default for SizeValues {
             z1: String::new(),
             z2: String::new(),
             h: "1.0".into(),
+            h1: String::new(),
+            h2: String::new(),
             s: String::new(),
             d: "5.0".into(),
             n: "4".into(),
@@ -135,38 +141,53 @@ pub struct WeldNotice {
     pub kind: NoticeKind,
     /// A catalog id, never an untranslated sentence.
     pub message: &'static str,
+    /// `message` already worded with its numbers in the app's language (a built weld's notice,
+    /// #24180 W19); none: `message`'s own words.
+    pub text: Option<String>,
     pub action: Option<NoticeAction>,
 }
 
 impl WeldNotice {
     pub fn fillet_samples() -> Vec<Self> {
         vec![
-            Self { kind: NoticeKind::Warn, message: "ui.weld.notice.tight", action: None },
-            Self { kind: NoticeKind::Refusal, message: "ui.weld.notice.fit", action: Some(NoticeAction::UseFit("6.2".into())) },
+            Self { kind: NoticeKind::Warn, message: "ui.weld.notice.tight", text: None, action: None },
+            Self { kind: NoticeKind::Refusal, message: "ui.weld.notice.fit", text: None, action: Some(NoticeAction::UseFit("6.2".into())) },
         ]
     }
     pub fn all_samples() -> Vec<Self> {
         let mut items = Self::fillet_samples();
         items.extend([
-            Self { kind: NoticeKind::Clash, message: "ui.weld.notice.clash", action: None },
+            Self { kind: NoticeKind::Clash, message: "ui.weld.notice.clash", text: None, action: None },
             Self {
                 kind: NoticeKind::Refusal,
                 message: "ui.weld.notice.section",
+                text: None,
                 action: Some(NoticeAction::Stretches(vec!["ui.weld.stretch.first".into(), "ui.weld.stretch.second".into()])),
             },
-            Self { kind: NoticeKind::Warn, message: "ui.weld.notice.iso", action: None },
-            Self { kind: NoticeKind::Lost, message: "ui.weld.notice.lost", action: Some(NoticeAction::PickAgain) },
-            Self { kind: NoticeKind::Info, message: "ui.weld.notice.depth", action: None },
+            Self { kind: NoticeKind::Warn, message: "ui.weld.notice.iso", text: None, action: None },
+            Self { kind: NoticeKind::Lost, message: "ui.weld.notice.lost", text: None, action: Some(NoticeAction::PickAgain) },
+            Self { kind: NoticeKind::Info, message: "ui.weld.notice.depth", text: None, action: None },
         ]);
         items
     }
 }
 
-/// All edits are local data; the future command adapter consumes the returned event.
+/// Dimensions with the same letter can mean different things for each weld type.
+#[derive(Clone, Debug)]
+pub struct WeldTypeDraft {
+    kind: WeldType,
+    size: SizeValues,
+    face: Face,
+    process: String,
+    overlap: String,
+}
+
+/// The command adapter consumes the active draft.
 #[derive(Clone, Debug)]
 pub struct WeldPanelState {
     pub number: String,
     pub weld_type: WeldType,
+    pub type_drafts: Vec<WeldTypeDraft>,
     pub symbol_standard: String,
     pub groove: usize,
     pub partial_penetration: bool,
@@ -175,10 +196,13 @@ pub struct WeldPanelState {
     pub add_fillet: bool,
     pub focus_dimension: Option<&'static str>,
     pub picks: Picks,
+    pub picks_expanded: bool,
     pub size: SizeValues,
     pub size_by_leg: bool,
     pub side: usize,
     pub face: Face,
+    /// The second half's face, with `different_halves` on a fillet.
+    pub face2: Face,
     pub blend_toes: bool,
     pub sheet_picked: bool,
     pub tangent_chain: bool,
@@ -190,6 +214,8 @@ pub struct WeldPanelState {
     pub staggered: bool,
     pub ends: usize,
     pub sharp_mitre: bool,
+    /// An edge weld's cap wrapped round its path's corners instead of following the material.
+    pub wrap_corners: bool,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -213,6 +239,7 @@ impl Default for WeldPanelState {
         Self {
             number: "W1".into(),
             weld_type: WeldType::Fillet,
+            type_drafts: Vec::new(),
             symbol_standard: "iso2553_2019_a".into(),
             groove: 1,
             partial_penetration: false,
@@ -221,10 +248,12 @@ impl Default for WeldPanelState {
             add_fillet: false,
             focus_dimension: None,
             picks: Picks::default(),
+            picks_expanded: false,
             size: SizeValues::default(),
             size_by_leg: false,
             side: 0,
             face: Face::Convex,
+            face2: Face::Convex,
             blend_toes: false,
             sheet_picked: false,
             tangent_chain: false,
@@ -236,6 +265,7 @@ impl Default for WeldPanelState {
             staggered: false,
             ends: 0,
             sharp_mitre: false,
+            wrap_corners: false,
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -260,9 +290,47 @@ impl WeldPanelState {
     pub fn where_kind(&self) -> WhereKind {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
     }
+    /// The first half's height: the one typed (the last used in this panel), else [`HALF_HEIGHT`].
+    pub fn first_height(&self) -> &str {
+        Some(self.size.h1.trim()).filter(|v| !v.is_empty()).unwrap_or(HALF_HEIGHT)
+    }
+    /// The second half's height: the one typed (the last used in this panel), else
+    /// [`Self::second_height_default`].
+    pub fn second_height(&self) -> &str {
+        Some(self.size.h2.trim()).filter(|v| !v.is_empty()).unwrap_or_else(|| self.second_height_default())
+    }
+    /// The second half's height before one is typed: the first half's where that half has a
+    /// height (not flat), else [`HALF_HEIGHT`], so a flat first half's leftover draft is not
+    /// carried over.
+    pub fn second_height_default(&self) -> &str {
+        if self.face == Face::Flat { HALF_HEIGHT } else { self.first_height() }
+    }
     pub fn pick_type(&mut self, weld_type: WeldType) {
+        if self.weld_type == weld_type {
+            return;
+        }
+        self.type_drafts.push(WeldTypeDraft {
+            kind: self.weld_type,
+            size: std::mem::take(&mut self.size),
+            face: self.face,
+            process: std::mem::take(&mut self.process),
+            overlap: std::mem::take(&mut self.overlap),
+        });
         self.weld_type = weld_type;
+        self.focus_dimension = None;
         self.process_search.clear();
+        if let Some(i) = self.type_drafts.iter().position(|draft| draft.kind == weld_type) {
+            let draft = self.type_drafts.swap_remove(i);
+            self.size = draft.size;
+            self.face = draft.face;
+            self.process = draft.process;
+            self.overlap = draft.overlap;
+            return;
+        }
+        // An edge weld's width is asked only when typed: left empty, the cap spans the stack.
+        if weld_type == WeldType::Edge {
+            self.size.w.clear();
+        }
         if weld_type == WeldType::Tack {
             if self.size.l.trim().is_empty() {
                 self.size.l = "5".into();
@@ -310,12 +378,15 @@ impl WeldPanelState {
                     WeldNotice {
                         kind: NoticeKind::Refusal,
                         message: "ui.weld.notice.section",
+                        text: None,
                         action: Some(NoticeAction::Stretches(vec!["ui.weld.stretch.first".into(), "ui.weld.stretch.second".into()])),
                     },
-                    WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.depth", action: None },
+                    WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.depth", text: None, action: None },
                 ];
             }
-            WeldType::Spot => state.notices.push(WeldNotice { kind: NoticeKind::Refusal, message: "ui.weld.notice.sheets", action: None }),
+            WeldType::Spot => {
+                state.notices.push(WeldNotice { kind: NoticeKind::Refusal, message: "ui.weld.notice.sheets", text: None, action: None })
+            }
             _ => {}
         }
         state
@@ -340,7 +411,7 @@ pub enum WeldPanelEvent {
 }
 
 pub(super) fn tr(id: &str) -> &str {
-    solidcraft_ui_text::tr(id)
+    solidcraft_ui_text::tr_by_id(id)
 }
 
 #[cfg(test)]
@@ -354,15 +425,22 @@ pub(super) struct ChoiceMeasurements {
 #[derive(Default)]
 pub(super) struct Measurements {
     pub card: Option<Rect>,
+    #[cfg(test)]
     pub sections: Vec<(&'static str, Rect)>,
+    #[cfg(test)]
     pub content: Option<Rect>,
+    #[cfg(test)]
     pub figure: Option<Rect>,
+    #[cfg(test)]
     pub fields: Vec<Rect>,
+    #[cfg(test)]
     pub field_column: Option<Rect>,
     pub widgets: Vec<Rect>,
+    #[cfg(test)]
     pub notice_actions: Vec<(usize, Rect)>,
     #[cfg(test)]
     pub type_choices: Vec<ChoiceMeasurements>,
+    #[cfg(test)]
     pub more_button: Option<Rect>,
     pub header: Option<Rect>,
     pub body: Option<Rect>,
@@ -375,8 +453,8 @@ pub(super) struct Measurements {
 }
 
 /// Scrollable content only; the host supplies the shared tool-panel chrome.
-pub fn show_body(ui: &mut Ui, state: &mut WeldPanelState, tokens: &Tokens) -> WeldPanelEvent {
-    sections::show_body_measured(ui, state, tokens).0
+pub(crate) fn show_body(host: &mut impl crate::dialogs::tool_body::ToolBody, state: &mut WeldPanelState) -> WeldPanelEvent {
+    sections::fields(host, state, false)
 }
 
 /// Bounded tool card, 344 points wide in the standard app metrics.
@@ -384,13 +462,11 @@ pub fn show(ui: &mut Ui, state: &mut WeldPanelState, tokens: &Tokens) -> WeldPan
     sections::show_measured(ui, state, tokens).0
 }
 
-/// Contents of a Panel already placed by the live dialog host.
-pub(crate) fn show_contents(
-    ui: &mut Ui,
-    state: &mut WeldPanelState,
-    tokens: &Tokens,
-    height: f32,
-    extra_body: impl FnOnce(&mut Ui),
-) -> WeldPanelEvent {
-    sections::show_contents_measured(ui, state, tokens, height, extra_body).0
+/// Height and renderer of the welding symbol shown by the feature panel's fixed diagram slot.
+pub(crate) fn diagram_height(t: &Tokens) -> f32 {
+    sections::chrome::symbol_band_height(t)
+}
+
+pub(crate) fn diagram(ui: &mut Ui, state: &WeldPanelState, t: &Tokens) -> bool {
+    sections::chrome::symbol_band(ui, diagram_height(t), state, t, &mut Measurements::default())
 }

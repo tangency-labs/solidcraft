@@ -1,0 +1,1 @@
+sketch: an include or offset link reading a captured source sketch's control-point spline or exact curve now reads the whole curve where it was captured, not only its points (#22800)

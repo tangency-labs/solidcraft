@@ -1,0 +1,66 @@
+{
+  "en": {
+    "ui.drawing_panel.dimension_numbers": "Dimension numbers",
+    "ui.drawing_panel.fraction_round": "Round to",
+    "ui.drawing_panel.length_decimal": "Decimal",
+    "ui.drawing_panel.length_format": "Length format",
+    "ui.drawing_panel.length_fraction": "Fractional inches",
+    "ui.drawing_settings.length_format_help": "Fractional inches apply to dimensions in inches. Dimensions in other units stay decimal."
+  },
+  "ar": {
+    "ui.drawing_panel.dimension_numbers": "أرقام الأبعاد",
+    "ui.drawing_panel.fraction_round": "التقريب إلى",
+    "ui.drawing_panel.length_decimal": "عشري",
+    "ui.drawing_panel.length_format": "تنسيق الطول",
+    "ui.drawing_panel.length_fraction": "بوصات كسرية",
+    "ui.drawing_settings.length_format_help": "تُطبَّق البوصات الكسرية على الأبعاد بالبوصة. تبقى الأبعاد بالوحدات الأخرى عشرية."
+  },
+  "de": {
+    "ui.drawing_panel.dimension_numbers": "Maßzahlen",
+    "ui.drawing_panel.fraction_round": "Runden auf",
+    "ui.drawing_panel.length_decimal": "Dezimal",
+    "ui.drawing_panel.length_format": "Längenformat",
+    "ui.drawing_panel.length_fraction": "Zoll als Bruch",
+    "ui.drawing_settings.length_format_help": "Zollbrüche gelten für Maße in Zoll. Maße in anderen Einheiten bleiben dezimal."
+  },
+  "he": {
+    "ui.drawing_panel.dimension_numbers": "מספרי מידות",
+    "ui.drawing_panel.fraction_round": "עיגול ל־",
+    "ui.drawing_panel.length_decimal": "עשרוני",
+    "ui.drawing_panel.length_format": "תבנית אורך",
+    "ui.drawing_panel.length_fraction": "אינצ׳ים שבריים",
+    "ui.drawing_settings.length_format_help": "אינצ׳ים שבריים חלים על מידות באינצ׳ים. מידות ביחידות אחרות נשארות עשרוניות."
+  },
+  "ja": {
+    "ui.drawing_panel.dimension_numbers": "寸法値",
+    "ui.drawing_panel.fraction_round": "丸め単位",
+    "ui.drawing_panel.length_decimal": "小数",
+    "ui.drawing_panel.length_format": "長さの形式",
+    "ui.drawing_panel.length_fraction": "分数インチ",
+    "ui.drawing_settings.length_format_help": "分数インチはインチの寸法に適用されます。他の単位の寸法は小数のままです。"
+  },
+  "ko": {
+    "ui.drawing_panel.dimension_numbers": "치수 숫자",
+    "ui.drawing_panel.fraction_round": "반올림 단위",
+    "ui.drawing_panel.length_decimal": "소수",
+    "ui.drawing_panel.length_format": "길이 형식",
+    "ui.drawing_panel.length_fraction": "분수 인치",
+    "ui.drawing_settings.length_format_help": "분수 인치는 인치 단위 치수에 적용됩니다. 다른 단위의 치수는 소수로 유지됩니다."
+  },
+  "vi": {
+    "ui.drawing_panel.dimension_numbers": "Số kích thước",
+    "ui.drawing_panel.fraction_round": "Làm tròn đến",
+    "ui.drawing_panel.length_decimal": "Thập phân",
+    "ui.drawing_panel.length_format": "Định dạng độ dài",
+    "ui.drawing_panel.length_fraction": "Inch phân số",
+    "ui.drawing_settings.length_format_help": "Inch phân số áp dụng cho kích thước tính bằng inch. Kích thước ở đơn vị khác vẫn là số thập phân."
+  },
+  "zh": {
+    "ui.drawing_panel.dimension_numbers": "尺寸数字",
+    "ui.drawing_panel.fraction_round": "舍入到",
+    "ui.drawing_panel.length_decimal": "小数",
+    "ui.drawing_panel.length_format": "长度格式",
+    "ui.drawing_panel.length_fraction": "分数英寸",
+    "ui.drawing_settings.length_format_help": "分数英寸适用于以英寸为单位的尺寸。其他单位的尺寸保持小数。"
+  }
+}

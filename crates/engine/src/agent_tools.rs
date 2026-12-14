@@ -20,6 +20,12 @@ pub const TOOL_COMMANDS: &[(&str, &str)] = &[
 /// Tools that are no command: each has a message `ui.agent_tool.<tool>`.
 pub const MESSAGE_TOOLS: &[&str] = &[
     "agent_cursor",
+    "assistant_list",
+    "assistant_read",
+    "assistant_reset",
+    "assistant_send",
+    "assistant_stop",
+    "assistant_wait",
     "batch",
     "body_topology",
     "call_command",

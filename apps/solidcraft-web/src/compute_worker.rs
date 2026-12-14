@@ -1,15 +1,20 @@
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+//! The Forms compute worker: the app's own wasm, run in a dedicated worker.
+//!
+//! `compute-worker.js` loads the page's wasm-bindgen script and instantiates the page's compiled
+//! wasm in a worker (`form_check_worker.rs` starts it), so the browser downloads and compiles the
+//! app once. Its `main` comes here first: in a worker this answers the page's Form CAD checks,
+//! combined previews and transforms, and never builds the UI or asks for a GPU.
 
-#[cfg(target_arch = "wasm32")]
-fn main() {
-    use solidcraft_engine::forms_prototype::BrowserTransform;
-    use solidcraft_engine::forms_prototype::validation::BrowserCheck;
-    use solidcraft_ui_egui::forms_prototype::BrowserPreview;
-    use solidcraft_web::{Kind, frame, frame_bytes, read};
-    use wasm_bindgen::{JsCast, closure::Closure};
-    use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
+use solidcraft_engine::forms_prototype::BrowserTransform;
+use solidcraft_engine::forms_prototype::validation::BrowserCheck;
+use solidcraft_ui_egui::forms_prototype::BrowserPreview;
+use solidcraft_web::{Kind, frame, frame_bytes, read};
+use wasm_bindgen::{JsCast, closure::Closure};
+use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
 
-    let Ok(scope) = js_sys::global().dyn_into::<DedicatedWorkerGlobalScope>() else { return };
+/// Run as the compute worker when this wasm was started in a dedicated worker; false in a page.
+pub(crate) fn start() -> bool {
+    let Ok(scope) = js_sys::global().dyn_into::<DedicatedWorkerGlobalScope>() else { return false };
     let reply = scope.clone();
     let receive = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
         let handled = (|| -> Result<Vec<u8>, String> {
@@ -36,10 +41,8 @@ fn main() {
     if let Ok(ready) = frame(Kind::Ready, 0, &[])
         && scope.post_message(&js_sys::Uint8Array::from(ready.as_slice())).is_ok()
     {
-        return;
+        return true;
     }
     scope.close();
+    true
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-fn main() {}

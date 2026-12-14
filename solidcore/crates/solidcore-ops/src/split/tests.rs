@@ -206,18 +206,26 @@ fn bad_asks_are_refused() {
         Some(Error::Argument),
         "too many faces"
     );
-    // a tool the kernel refuses: a box not increasing, axes not square
+    // a tool the kernel refuses: a box not increasing, axes parallel
     let flat = plane([5.0, 0.0, 0.0], Y, Z, [1.0, 1.0], [0.0, 1.0]);
     let refused = split_body(&b, &flat).err();
     assert!(
         matches!(refused, Some(Error::Refused { reason, .. }) if !reason.is_empty()),
         "{refused:?}"
     );
-    let skew = plane([5.0, 0.0, 0.0], Y, [0.0, 1.0, 1.0], [0.0, 1.0], [0.0, 1.0]);
-    let refused = split_faces(&b, &o, &[0], &[skew]).err();
+    let parallel = plane([5.0, 0.0, 0.0], Y, Y, [0.0, 1.0], [0.0, 1.0]);
+    let refused = split_faces(&b, &o, &[0], &[parallel]).err();
     assert!(
         matches!(refused, Some(Error::Refused { reason, .. }) if !reason.is_empty()),
         "{refused:?}"
+    );
+    // axes not square: read as the plane's bilinear spline (solidcore-kernel from_parameters),
+    // a unit parallelogram at x = 5, y and y + z in [0, 1], which ends inside the face it meets
+    let skew = plane([5.0, 0.0, 0.0], Y, [0.0, 1.0, 1.0], [0.0, 1.0], [0.0, 1.0]);
+    assert_eq!(
+        split_faces(&b, &o, &[0], &[skew]).err(),
+        Some(Error::ToolStopsShort),
+        "a skew tool that stops short"
     );
 }
 
@@ -242,6 +250,145 @@ fn body_by_a_tool_ending_inside_is_refused() {
     assert!(split_body(&b, &ends_inside).unwrap().is_none());
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
     assert!(rel(volume(&b), 1000.0) < 1e-12);
+}
+
+/// A tool that ends in a face of the body cuts it through all the same: the plane x = 3 with
+/// one edge in the cube's bottom, its top, its side y = 0 or its side y = 10 and reaching over
+/// the cube elsewhere, then with all four edges in those faces (the cube's own section). An
+/// edge of the tool lying in a face is a lamina edge of the slicing sheet, with the face on
+/// both sides of it.
+#[test]
+fn body_by_a_tool_ending_in_a_face() {
+    let (b, _) = cube();
+    for (u, v) in [
+        ([-1.0, 11.0], [0.0, 11.0]),
+        ([-1.0, 11.0], [-1.0, 10.0]),
+        ([0.0, 11.0], [-1.0, 11.0]),
+        ([-1.0, 10.0], [-1.0, 11.0]),
+        ([0.0, 10.0], [0.0, 10.0]),
+    ] {
+        let tool = plane([3.0, 0.0, 0.0], Y, Z, u, v);
+        let (back, front) = split_body(&b, &tool)
+            .unwrap()
+            .unwrap_or_else(|| panic!("y in {u:?}, z in {v:?}: the tool cuts the cube through"));
+        valid("back", &back);
+        valid("front", &front);
+        // the plane's normal is +x: behind it x < 3
+        let (vb, vf) = (volume(&back), volume(&front));
+        assert!(
+            rel(vb, 300.0) < 1e-9 && rel(vf, 700.0) < 1e-9,
+            "y in {u:?}, z in {v:?}: {vb} + {vf}"
+        );
+        assert_eq!(back.counts().unwrap(), [6, 12, 8]);
+        assert_eq!(front.counts().unwrap(), [6, 12, 8]);
+    }
+}
+
+/// A tool that ends on edges of the body: the plane through two opposite upright edges of the
+/// 3 x 4 x 10 box, as wide as its diagonal (5). Each half is a prism on a 3-4-5 triangle, 60.
+#[test]
+fn body_by_a_tool_ending_on_edges() {
+    let b = make_box([0.0; 3], [3.0, 4.0, 10.0]).unwrap();
+    let diagonal = plane([0.0; 3], [0.6, 0.8, 0.0], Z, [0.0, 5.0], [-1.0, 11.0]);
+    let (back, front) = split_body(&b, &diagonal)
+        .unwrap()
+        .expect("the diagonal cuts the box through");
+    for part in [&back, &front] {
+        valid("half", part);
+        assert!(rel(volume(part), 60.0) < 1e-9, "{}", volume(part));
+        assert_eq!(part.counts().unwrap(), [5, 9, 6]);
+    }
+}
+
+/// A tool leaning 60 degrees on the cube's bottom and ending in it, at x = 3 leaning towards
+/// +x and at x = 7 leaning towards -x. It leaves through the top 10/√3 further on, so the
+/// cube's section on the side of the foot is a trapezium of area 30 + 50/√3.
+#[test]
+fn body_by_a_leaning_tool_ending_in_a_face() {
+    let (b, _) = cube();
+    let h = 3.0_f64.sqrt() / 2.0;
+    let foot_side = 300.0 + 500.0 / 3.0_f64.sqrt();
+    for (at, lean, behind) in [(3.0, 0.5, foot_side), (7.0, -0.5, 1000.0 - foot_side)] {
+        let tool = plane([at, 0.0, 0.0], Y, [lean, 0.0, h], [-1.0, 11.0], [0.0, 12.0]);
+        let (back, front) = split_body(&b, &tool)
+            .unwrap()
+            .unwrap_or_else(|| panic!("the tool from x = {at} cuts the cube through"));
+        valid("back", &back);
+        valid("front", &front);
+        let (vb, vf) = (volume(&back), volume(&front));
+        assert!(
+            rel(vb, behind) < 1e-9 && rel(vf, 1000.0 - behind) < 1e-9,
+            "from x = {at}: {vb} + {vf}"
+        );
+        assert_eq!(back.counts().unwrap(), [6, 12, 8]);
+        assert_eq!(front.counts().unwrap(), [6, 12, 8]);
+    }
+}
+
+/// A tool that ends in a curved face: a plane as wide as the chord it cuts in the cylinder of
+/// radius 5 and height 10, ending in the wall on both sides. Through the axis each half is
+/// 125 π; at x = 3 (the chord from y = -4 to 4) the segment in front is 10 (25 acos(3/5) - 12).
+#[test]
+fn body_by_a_tool_ending_in_a_curved_face() {
+    let c = crate::make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    let whole = 250.0 * std::f64::consts::PI;
+    let segment = 10.0 * (25.0 * 0.6_f64.acos() - 12.0);
+    for (at, half_width, in_front) in [(0.0, 5.0, whole / 2.0), (3.0, 4.0, segment)] {
+        let tool = plane(
+            [at, 0.0, 0.0],
+            Y,
+            Z,
+            [-half_width, half_width],
+            [-1.0, 11.0],
+        );
+        let (back, front) = split_body(&c, &tool)
+            .unwrap()
+            .unwrap_or_else(|| panic!("the chord at x = {at} cuts the cylinder through"));
+        valid("back", &back);
+        valid("front", &front);
+        let (vb, vf) = (volume(&back), volume(&front));
+        assert!(
+            rel(vb, whole - in_front) < 1e-9 && rel(vf, in_front) < 1e-9,
+            "at x = {at}: {vb} + {vf}"
+        );
+        // behind the plane: the piece of the wall, the cut and two caps; two arcs, two chords
+        // and the cut's two lines on the wall
+        assert_eq!(back.counts().unwrap(), [4, 6, 4]);
+        // in front the wall holds the cylinder's seam, an edge between two faces
+        // now that the wall is open: one face, three edges (the seam and an arc split in two
+        // on either cap) and two vertices more
+        assert_eq!(front.counts().unwrap(), [5, 9, 6]);
+    }
+}
+
+/// A tool that only touches a face of the body from outside is no cut: the plane x = 3 below
+/// the cube with its edge in the bottom (right across it, or over a part of it) or above the
+/// cube with its edge in the top. Nor is one that cuts a part of the body through and ends
+/// at another it only touches from outside: a slab, a roof over it and a pillar between them,
+/// the plane x = 7 through the slab and the pillar up to the roof's underside. The roof
+/// still joins the two sides.
+#[test]
+fn body_touched_by_a_tool_from_outside_is_refused() {
+    let (b, _) = cube();
+    for (u, v) in [
+        ([-1.0, 11.0], [-5.0, 0.0]),
+        ([2.0, 8.0], [-5.0, 0.0]),
+        ([-1.0, 11.0], [10.0, 15.0]),
+    ] {
+        let tool = plane([3.0, 0.0, 0.0], Y, Z, u, v);
+        assert!(
+            split_body(&b, &tool).unwrap().is_none(),
+            "y in {u:?}, z in {v:?}"
+        );
+    }
+    let roofed = crate::boolean::union_all(vec![
+        make_box([0.0; 3], [10.0, 10.0, 4.0]).unwrap(),
+        make_box([5.0, 0.0, 4.0], [5.0, 2.0, 2.0]).unwrap(),
+        make_box([0.0, 0.0, 6.0], [10.0, 10.0, 2.0]).unwrap(),
+    ])
+    .unwrap();
+    let tool = plane([7.0, 0.0, 0.0], Y, Z, [-1.0, 11.0], [-1.0, 6.0]);
+    assert!(split_body(&roofed, &tool).unwrap().is_none());
 }
 
 /// The body split is never changed.
@@ -638,4 +785,121 @@ fn a_face_list_out_of_id_order_splits_the_faces_asked() {
             .map_or(0, |(_, made)| made[0]);
         assert_eq!(made, usize::from(crosses), "record face {i}: {bx:?}");
     }
+}
+
+/// The canopy the tests below split: `[x, y, z]` at `s` in `[-1, 1]` across it and `t` in
+/// `[0, 1]` along it, mm.
+fn canopy_point(s: f64, t: f64) -> [f64; 3] {
+    let t5 = t * t * t * t * t;
+    [
+        550.0 * s * (1.0 - 0.05 * t),
+        1780.0 * t,
+        1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t5,
+    ]
+}
+
+/// The clamped uniform cubic knots of `n` control points over `[0, 1]`.
+fn cubic_knots(n: usize) -> Vec<f64> {
+    let spans = n - 3;
+    let mut k = vec![0.0; 4];
+    k.extend((1..spans).map(|i| i as f64 / spans as f64));
+    k.extend([1.0; 4]);
+    k
+}
+
+/// A one-face sheet on a cubic B-spline surface of `nu` by `nv` control points, each the
+/// canopy's point at its Greville parameters.
+fn canopy(nu: usize, nv: usize) -> (Body, Order) {
+    let greville = |knots: &[f64], i: usize| (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+    let (ku, kv) = (cubic_knots(nu), cubic_knots(nv));
+    let points: Vec<Vec<[f64; 3]>> = (0..nu)
+        .map(|i| {
+            (0..nv)
+                .map(|j| canopy_point(2.0 * greville(&ku, i) - 1.0, greville(&kv, j)))
+                .collect()
+        })
+        .collect();
+    let spline = RecordSurface::Spline {
+        u_knots: ku,
+        v_knots: kv,
+        points,
+    };
+    let sheet = crate::session::run("sheet", |k| {
+        let (s, _) = from_parameters(
+            k,
+            &solidcore_convert::surface(&spline).unwrap(),
+            [[0.0, 1.0], [0.0, 1.0]],
+        )?;
+        Ok(sheet_on(k, s, 1e-6)?.0)
+    })
+    .map(Body::new)
+    .unwrap();
+    let o = kernel_order(&sheet);
+    (sheet, o)
+}
+
+/// A closed curve of `n` cubic pieces in the plane y = 1900 (a rounded rectangle 760 by 180
+/// about (0, 950)), each piece swept along y from -200 to 2200: `n` strips, each sharing its
+/// two end rulings with its neighbours.
+fn window(n: usize) -> Vec<Tool> {
+    let at = |i: usize| {
+        let a = std::f64::consts::TAU * (i % n) as f64 / n as f64;
+        let (c, s) = (det::cos(a), det::sin(a));
+        [
+            380.0 * c.abs().sqrt().copysign(c),
+            950.0 + 90.0 * s.abs().sqrt().copysign(s),
+        ]
+    };
+    (0..n)
+        .map(|i| {
+            let (before, p0, p1, after) = (at(i + n - 1), at(i), at(i + 1), at(i + 2));
+            let ctrl = [
+                p0,
+                [
+                    p0[0] + (p1[0] - before[0]) / 6.0,
+                    p0[1] + (p1[1] - before[1]) / 6.0,
+                ],
+                [
+                    p1[0] - (after[0] - p0[0]) / 6.0,
+                    p1[1] - (after[1] - p0[1]) / 6.0,
+                ],
+                p1,
+            ];
+            let row = |y: f64| {
+                ctrl.iter()
+                    .map(|[x, z]| [*x, y, *z, 1.0])
+                    .collect::<Vec<_>>()
+            };
+            Tool {
+                surface: RecordSurface::RationalSpline {
+                    u_knots: vec![0.0, 0.0, 1.0, 1.0],
+                    v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    homogeneous: vec![row(-200.0), row(2200.0)],
+                },
+                domain: [[0.0, 1.0], [0.0, 1.0]],
+            }
+        })
+        .collect()
+}
+
+/// A sheet split by a closed curve of six cubic pieces, each swept into a strip (#26359).
+/// Each strip is cut against the whole face, and the search for the cut's start points
+/// solves the strip's two end rulings against the face's surface cache. Each solve took two
+/// copies of that cache, each a pass over the face's whole decomposition: four for a strip.
+/// The solves of one strip now read one copy. The loop cuts the sheet in two, and the two
+/// faces keep its area.
+#[test]
+fn a_strip_of_a_closed_curve_copies_the_faces_cache_once_for_its_start_points() {
+    let (b, o) = canopy(20, 30);
+    let whole = area(&b);
+    let tools = window(6);
+    let (r, copies) = crate::session::counted(
+        solidcore::kernel::WorkCounters::boundary_solve_cache_copies,
+        || split_faces(&b, &o, &[0], &tools),
+    );
+    let (cut, made) = r.unwrap().expect("the strips cut the sheet");
+    valid("canopy", &cut);
+    assert_eq!(made, [1]);
+    assert!(rel(area(&cut), whole) < 1e-9);
+    assert_eq!(copies, 6, "one copy of the face's cache for each strip");
 }

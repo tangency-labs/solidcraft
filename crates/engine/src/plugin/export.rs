@@ -55,7 +55,13 @@ pub(super) fn refuse_unreadable(runtime: &RuntimeManifest) -> Result<()> {
 /// that was there (or no file) as it was. The design is never changed.
 pub fn export_file(session: &mut Session, exporter: &FormatSlot, path: &str, options: &Value, overwrite: bool) -> Result<ExportedFile> {
     let file = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.into());
-    convert(session, exporter, path, options, overwrite).map_err(super::messages::named_export(&exporter.name, &file))
+    let requested_limits = super::messages::format_limits(session, &exporter.folder);
+    convert(session, exporter, path, options, overwrite).map_err(super::messages::named_with_limits(
+        &exporter.name,
+        Some(&file),
+        true,
+        requested_limits,
+    ))
 }
 
 fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &Value, overwrite: bool) -> Result<ExportedFile> {
@@ -101,6 +107,7 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
             forms: Vec::new(),
             form_source: None,
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         // The guest's stack is on this thread's: run it on a thread with room for the stack the
@@ -115,7 +122,9 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
                     // No command an exporter runs reaches a file, not even a font or a linked design.
                     let export = || {
                         solidcraft_io::vfs::scoped(Some(Default::default()), || {
-                            craft_plugin_wasm::run_export(host, &package.manifest, &package.component, &exporter.entry, options).1
+                            let (host, exported) =
+                                craft_plugin_wasm::run_export(host, &package.manifest, &package.component, &exporter.entry, options);
+                            exported.map_err(|error| super::messages::with_log(error, host.messages))
                         })
                     };
                     match progress {
@@ -144,6 +153,7 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
             format: exporter.id.clone(),
             plugin: package.manifest.name.clone(),
             warnings,
+            modelled_threads: None,
             param_warnings: Vec::new(),
         })
     }

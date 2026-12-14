@@ -3,8 +3,9 @@
 //! round the profiles is outlined where it is built. On a cylinder the marker is held to what OK
 //! builds.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;
@@ -56,13 +57,18 @@ fn plate_emboss(height: f64) -> Harness {
 /// along -X, and the rectangle's middle is at (8, 0) in it: 8 mm across the axis from the line of
 /// the wall that faces the sketch. The view looks at the wall from between X and Y.
 fn wall(off: f64, pick: f64) -> Harness {
+    wall_drawn(off, pick, [[0, 1, 0], [0, 0, 1]], [[2, -3], [14, 3]])
+}
+
+/// [`wall`] with the sketch's x and y as given, and the rectangle between two of its points.
+fn wall_drawn(off: f64, pick: f64, [x_dir, y_dir]: [[i32; 3]; 2], [p0, p1]: [[i32; 2]; 2]) -> Harness {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.app.preferences.placement_handles = true;
     h.app.run("solid.cylinder", json!({"radius": RADIUS, "height": 60})).unwrap();
-    let plane = json!({"origin": [RADIUS + off, 0, 30], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    let plane = json!({"origin": [RADIUS + off, 0, 30], "x_dir": x_dir, "y_dir": y_dir});
     let sketch = h.app.run("sketch.create", json!({"plane": plane, "name": "Badge"})).unwrap()["sketch"].as_u64().unwrap();
-    h.app.run("sketch.rectangle.two_point", json!({"p0": [2, -3], "p1": [14, 3]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": p0, "p1": p1})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.cam = h.app.cam.looking_from(Vec3::new(0.82, 0.57, 0.2));
     h.app.cam.target = Vec3::new(17.0, 9.0, 30.0);
@@ -75,16 +81,16 @@ fn wall(off: f64, pick: f64) -> Harness {
 /// The point of a wall of that radius about the world's Z, `degrees` round from the world's X at
 /// the height `z`.
 fn on_wall(degrees: f64, z: f64) -> [f64; 3] {
-    [RADIUS * degrees.to_radians().cos(), RADIUS * degrees.to_radians().sin(), z]
+    [RADIUS * degrees.to_radians().det_cos(), RADIUS * degrees.to_radians().det_sin(), z]
 }
 
 /// How far from the world's Z the first body reaches, `degrees` round it at the height `z`.
 fn reach_at(h: &Harness, degrees: f64, z: f64) -> f64 {
-    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (sin, cos) = degrees.to_radians().det_sin_cos();
     let st = h.app.session.model.state();
     let body = &st.bodies.first().expect("a body").body;
     let hit = body.fire_ray(Vec3::new(100.0 * cos, 100.0 * sin, z), Vec3::new(-cos, -sin, 0.0)).unwrap().expect("the body is there");
-    hit.point.x.hypot(hit.point.y)
+    hit.point.x.det_hypot(hit.point.y)
 }
 
 /// Emboss open on the sketch's first profile; with `target`, that point of the model is clicked
@@ -144,15 +150,22 @@ fn drag_marker(h: &mut Harness, to: [f64; 3]) {
     h.settle();
 }
 
+/// The marker pressed and let go where it stands.
+fn press_marker(h: &mut Harness) {
+    let marker = h.at(&json!({"handle": "emboss:position"})).unwrap();
+    h.step(&json!({"drag": [marker, marker], "steps": 2})).unwrap();
+    h.settle();
+}
+
 /// Where the grip is on screen, and where it is once turned about the marker by `degrees`,
 /// counter-clockwise as the view shows it.
 fn grip_turned(h: &mut Harness, degrees: f64) -> ([f64; 2], [f64; 2]) {
     let ball = h.at(&json!({"handle": "emboss:position"})).unwrap();
     let grip = h.at(&json!({"handle": "emboss:rotate"})).unwrap();
     let (dx, dy) = (grip[0] - ball[0], grip[1] - ball[1]);
-    assert!(dx.hypot(dy) > 20.0, "the grip stands off the marker: {grip:?} {ball:?}");
+    assert!(dx.det_hypot(dy) > 20.0, "the grip stands off the marker: {grip:?} {ball:?}");
     // The screen's y runs down, so counter-clockwise there is clockwise in these numbers.
-    let (s, c) = degrees.to_radians().sin_cos();
+    let (s, c) = degrees.to_radians().det_sin_cos();
     (grip, [ball[0] + dx * c + dy * s, ball[1] - dx * s + dy * c])
 }
 
@@ -190,7 +203,7 @@ fn let_go(h: &mut Harness, at: egui::Pos2) {
 /// is now?
 fn outlined(h: &mut Harness) -> bool {
     let on_screen: Vec<[f64; 2]> = outline(h).iter().map(|c| h.at(&json!({"world": [c.x, c.y, c.z]})).unwrap()).collect();
-    let near = |v: &egui::epaint::Vertex, p: &[f64; 2]| (f64::from(v.pos.x) - p[0]).hypot(f64::from(v.pos.y) - p[1]) < 1.0;
+    let near = |v: &egui::epaint::Vertex, p: &[f64; 2]| (f64::from(v.pos.x) - p[0]).det_hypot(f64::from(v.pos.y) - p[1]) < 1.0;
     let boxed = |m: &egui::Mesh| m.vertices.len() == on_screen.len() && m.vertices.iter().zip(&on_screen).all(|(v, p)| near(v, p));
     h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if boxed(m)))
 }
@@ -210,7 +223,7 @@ fn the_marker_stands_where_the_profiles_land_on_the_target_face() {
     assert!(n.dist(Vec3::Z) < 1e-9, "the way the face faces, so the ring lies on it: {n:?}");
     let marker = h.at(&json!({"handle": "emboss:position"})).expect("the marker is published");
     let landed = h.at(&json!({"world": [20, 14, 10]})).unwrap();
-    assert!((marker[0] - landed[0]).hypot(marker[1] - landed[1]) < 1.5, "drawn there: {marker:?} {landed:?}");
+    assert!((marker[0] - landed[0]).det_hypot(marker[1] - landed[1]) < 1.5, "drawn there: {marker:?} {landed:?}");
     assert!(h.at(&json!({"handle": "emboss:rotate"})).is_ok(), "with the grip that turns the profiles");
 }
 
@@ -535,17 +548,81 @@ fn the_grip_stands_where_it_is_turned_past_half_the_way_round_a_cylinder() {
 }
 
 #[test]
+fn the_grip_stands_where_it_is_turned_on_the_half_turn_round_a_cylinder() {
+    let mut h = wall(20.0, 50.0);
+    // The middle half a nudge short of the half turn, 62.83 mm round this wall: a step along the
+    // wall from it is read back from the other side of that line.
+    let short = std::f64::consts::PI * RADIUS - 8.0 - 5e-4;
+    set_fields(&mut h, [&format!("{short} mm"), "", ""]);
+    let (_, n) = place(&h);
+    let round = Vec3::new(-n.y, n.x, 0.0);
+    turned_freely_the_grip_stands_where_asked(&mut h, n, |a| angle_of(round, n) + a);
+}
+
+/// A turn round this wall, 125.66 mm.
+const TURN: f64 = std::f64::consts::TAU * RADIUS;
+
+#[test]
+fn a_press_on_the_marker_leaves_an_offset_typed_a_turn_round_a_cylinder() {
+    let mut h = wall(20.0, 50.0);
+    // The middle is 128 mm round the wall, which is built 2.34 mm round it: in view, with a whole
+    // turn between the field and the short way there.
+    let typed = ["120 mm", "", ""];
+    set_fields(&mut h, typed);
+    press_marker(&mut h);
+    assert_eq!(fields(&h), typed.map(str::to_owned), "the marker was not moved");
+}
+
+#[test]
+fn a_press_leaves_an_offset_typed_a_turn_round_in_a_sketch_whose_x_runs_along_the_axis() {
+    // The same rectangle in a sketch turned a quarter: its y runs back round the wall, so the
+    // turn is in Offset Y, the other way.
+    let mut h = wall_drawn(20.0, 50.0, [[0, 0, 1], [0, -1, 0]], [[-3, -14], [3, -2]]);
+    let typed = ["", "-120 mm", ""];
+    set_fields(&mut h, typed);
+    let built = Vec3::from(on_wall(((128.0 - TURN) / RADIUS).to_degrees(), 30.0));
+    assert!(place(&h).0.dist(built) < 1e-6, "128 mm round the wall is 2.34 mm round it: {:?}", place(&h).0);
+    press_marker(&mut h);
+    assert_eq!(fields(&h), typed.map(str::to_owned), "the marker was not moved");
+}
+
+#[test]
+fn a_drag_keeps_the_offset_on_the_turn_round_a_cylinder_it_was_typed_on() {
+    let mut h = wall(20.0, 50.0);
+    set_fields(&mut h, ["120 mm", "", ""]);
+    // Dropped 18 mm round the wall: Offset X 10 mm the short way, which is 135.66 mm on the turn
+    // of 120 mm.
+    let dropped = on_wall((18.0 / RADIUS).to_degrees(), 30.0);
+    drag_marker(&mut h, dropped);
+    let (x, step) = (number(&fields(&h)[0], "mm"), crate::canvas::snap_step(h.app.cam.half_height()));
+    assert!((x - (10.0 + TURN)).abs() <= step / 2.0 + 1e-9, "the nearest step to 135.66 mm, not 10 mm: {x}");
+    assert!(place(&h).0.dist(Vec3::from(dropped)) <= step / 2.0 + 1e-6, "which is built within half a step of the pointer: {:?}", place(&h).0);
+}
+
+#[test]
+fn a_drag_brings_back_an_offset_typed_past_the_turns_the_build_takes() {
+    let mut h = wall(20.0, 50.0);
+    // Two turns round: the build takes an offset one turn either way, and refuses this one.
+    set_fields(&mut h, ["250 mm", "", ""]);
+    let dropped = on_wall((18.0 / RADIUS).to_degrees(), 30.0);
+    drag_marker(&mut h, dropped);
+    let [x, ..] = fields(&h);
+    assert_eq!(number(&x, "mm"), 10.0, "the short way round, which is built: '{x}'");
+    ok(&mut h);
+}
+
+#[test]
 fn the_grip_points_the_way_the_profiles_run_on_a_face_tilted_to_the_sketch() {
     // A sketch tilted 30° about the world's X over the plate: its y climbs as it goes.
     let mut h = plate();
-    let (sin, cos) = 30.0f64.to_radians().sin_cos();
+    let (sin, cos) = 30.0f64.to_radians().det_sin_cos();
     let sketch = badge(&mut h, json!({"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, cos, sin]}));
     emboss(&mut h, sketch, Some(ON_THE_PLATE));
     let (base, n) = place(&h);
     assert!((base.z - 10.0).abs() < 1e-9 && n.dist(Vec3::Z) < 1e-9, "on the plate's top: {base:?} {n:?}");
     // Projected along the sketch's normal onto the plate, the sketch's x stays the world's X and
     // its y is stretched by 1 / cos 30° along the world's Y.
-    turned_freely_the_grip_stands_where_asked(&mut h, n, |a| angle_of(Vec3::X, n) + a.sin().atan2(a.cos() * cos));
+    turned_freely_the_grip_stands_where_asked(&mut h, n, |a| angle_of(Vec3::X, n) + a.det_sin().det_atan2(a.det_cos() * cos));
 }
 
 /// Turned freely to an angle about `n`, the grip must stand at that angle and the Angle written

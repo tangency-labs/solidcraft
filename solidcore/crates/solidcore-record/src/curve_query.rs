@@ -110,6 +110,28 @@ pub struct FitSplineBounds {
     pub bulge: f64,
 }
 
+/// Maximum number of active control points per planar B-spline span (`MAX_BEZIER_DEGREE + 1`).
+pub const MAX_BSPLINE_COLS: usize = crate::MAX_BEZIER_DEGREE + 1;
+
+/// Exact closest-point result on a non-rational planar B-spline, including the active control
+/// point indices, basis weights, and unit left normal for envelope-theorem derivatives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanarBsplineClosest {
+    /// Signed distance to the curve (positive on the left of its tangent).
+    pub signed_dist: f64,
+    /// Unit left normal at the closest point, or zero when the tangent is degenerate.
+    pub normal: Vec2,
+    /// Effective spline degree (`1..=MAX_BEZIER_DEGREE`).
+    pub degree: usize,
+    /// Control-point indices active on the winning knot span (`0..=degree` are populated).
+    pub cp_indices: [usize; MAX_BSPLINE_COLS],
+    /// Cox–de Boor basis weights for `cp_indices` at the closest parameter (`0..=degree`).
+    pub basis: [f64; MAX_BSPLINE_COLS],
+    /// Whether the closest point is interior, C1-smooth, orthogonal, non-degenerate, and
+    /// unambiguous so the envelope-theorem gradient applies directly.
+    pub analytic_grad_ok: bool,
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -133,4 +155,69 @@ mod tests {
             "\"in_plane\""
         );
     }
+}
+
+/// What an ellipse is measured against ([`EllipseClosest`], solidcore-ops'
+/// `curve::ellipse_closest`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EllipseTarget {
+    /// A point.
+    Point {
+        /// The point.
+        point: [f64; 3],
+    },
+    /// The segment between two points.
+    Segment {
+        /// One end.
+        start: [f64; 3],
+        /// The other end.
+        end: [f64; 3],
+    },
+    /// A circle (`angle` a full turn) or a circular arc: from `center + radius * start`,
+    /// `angle` radians round `normal` by the right hand.
+    Arc {
+        /// Its centre.
+        center: [f64; 3],
+        /// The normal of its plane.
+        normal: [f64; 3],
+        /// The direction from the centre to its start, perpendicular to `normal`.
+        start: [f64; 3],
+        /// Its radius.
+        radius: f64,
+        /// How far round it runs, in radians, in `(0, 2π]`.
+        angle: f64,
+    },
+    /// A plane that runs on for ever.
+    Plane {
+        /// A point on it.
+        point: [f64; 3],
+        /// Its normal.
+        normal: [f64; 3],
+    },
+    /// Another whole ellipse (or circle) record.
+    Ellipse {
+        /// The ellipse.
+        curve: crate::brep::Curve,
+    },
+}
+
+/// The closest points of an ellipse, over a range of its parameter, and an [`EllipseTarget`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EllipseClosest {
+    /// The ellipse's parameter at `on_ellipse`, the record's (radians), within the range asked.
+    pub parameter: f64,
+    /// The point on the ellipse.
+    pub on_ellipse: [f64; 3],
+    /// The point on the target.
+    pub on_target: [f64; 3],
+    /// The distance between the two.
+    pub distance: f64,
+    /// Whether the answer is proved closest: by a closed form, or by a search whose certified
+    /// lower bound closed to within its tolerance (1e-9 of the ellipse's size). False where the
+    /// search stopped at its split limit first.
+    pub certified: bool,
+    /// How much lower than `distance` the true closest distance could be: 0 for a closed form,
+    /// within the tolerance where certified, the bound left open where not.
+    pub gap: f64,
 }

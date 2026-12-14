@@ -2,6 +2,7 @@
 //! are refused atomically rather than silently filling the hole (#1184).
 
 use super::*;
+use solidcraft_derive::json;
 
 /// A sketch `name` at height `z` with circles of radius 20 and 12 about the origin.
 fn ring(s: &mut Session, name: &str, z: f64) {
@@ -37,7 +38,9 @@ fn a_ring_section_keeps_its_hole_and_rejects_a_disc() {
     for face in 0..body.body.face_count() {
         assert!(solidcraft_doc::naming::face_name_exact(body, face), "face {face} lost its sketch-curve provenance");
     }
-    assert!(!body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.001)).unwrap().contains(solidcore_record::Vec3::new(0.0, 0.0, 10.0)));
+    assert!(
+        !body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.001)).unwrap().contains(solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 10.0))
+    );
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.state().bodies.is_empty());
     run(&mut s, "edit.redo", json!({}));
