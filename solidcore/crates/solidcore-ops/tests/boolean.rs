@@ -14325,6 +14325,80 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         PI * PI * big_r * small_r * small_r + 2.0 * PI * small_r * small_r * g
     };
 
+    let apply_pt = |m: &[[f64; 4]; 4], p: [f64; 3]| -> [f64; 3] {
+        [
+            m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+            m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+            m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+        ]
+    };
+    let apply_dir = |m: &[[f64; 4]; 4], d: [f64; 3]| -> [f64; 3] {
+        [
+            m[0][0] * d[0] + m[1][0] * d[1] + m[2][0] * d[2],
+            m[0][1] * d[0] + m[1][1] * d[1] + m[2][1] * d[2],
+            m[0][2] * d[0] + m[1][2] * d[1] + m[2][2] * d[2],
+        ]
+    };
+
+    // Verify the cut actually lies at local plane `y = g` (and was not collapsed onto `y = 0`):
+    // both planar cut faces and all of their loop vertices must sit on `y_local = g` within
+    // `1e-6`, with vertex tolerances staying at normal intersection tolerance (`<= 2.5e-5`,
+    // not bloated onto the seam vertex).
+    let check_cut_plane =
+        |res: &Body, origin: [f64; 3], y_axis: [f64; 3], g: f64| -> Result<(), String> {
+            use solidcore_record::brep::{Loop, Surface};
+            let (rec, _) = res.to_record().unwrap();
+            let y_local = |p: [f64; 3]| -> f64 {
+                (p[0] - origin[0]) * y_axis[0]
+                    + (p[1] - origin[1]) * y_axis[1]
+                    + (p[2] - origin[2]) * y_axis[2]
+            };
+            let mut planar_faces = 0usize;
+            for face in &rec.faces {
+                let (Surface::Plane {
+                    origin: plane_origin,
+                    ..
+                }
+                | Surface::PlaneThrough {
+                    origin: plane_origin,
+                    ..
+                }) = face.surface
+                else {
+                    continue;
+                };
+                planar_faces += 1;
+                let py = y_local(plane_origin);
+                if (py - g).abs() > 1e-6 {
+                    return Err(format!("planar cut face at y_local={py:.9} vs g={g}"));
+                }
+                for lp in &face.loops {
+                    let Loop::Edges { edges } = lp else {
+                        continue;
+                    };
+                    for oe in edges {
+                        let edge = &rec.edges[oe.edge as usize];
+                        for &vi in &edge.vertices {
+                            let v = &rec.vertices[vi as usize];
+                            let vy = y_local(v.point);
+                            if (vy - g).abs() > 1e-6 {
+                                return Err(format!("cut vertex {vi} at y_local={vy:.9} vs g={g}"));
+                            }
+                            if v.tolerance > 2.5e-5 {
+                                return Err(format!(
+                                    "cut vertex {vi} tolerance bloated to {:e}",
+                                    v.tolerance
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if planar_faces != 2 {
+                return Err(format!("expected 2 planar cut faces, got {planar_faces}"));
+            }
+            Ok(())
+        };
+
     let mut failures = Vec::new();
     let big_r = 30_000.0_f64;
     let small_r = 8_000.0_f64;
@@ -14354,6 +14428,9 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
                     if !got.is_finite() || (got - want).abs() > 1e-7 * want {
                         failures.push(format!("origin g={g}: vol={got:.6} vs want={want:.6}"));
                     }
+                    if let Err(msg) = check_cut_plane(&res, [0.0; 3], [0.0, 1.0, 0.0], g) {
+                        failures.push(format!("origin g={g}: {msg}"));
+                    }
                 } else {
                     failures.push(format!("origin g={g}: invalid: {}", report.text));
                 }
@@ -14372,6 +14449,15 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         ("far", false, true),
         ("turned+far", true, true),
     ] {
+        let mut pose_origin = [0.0_f64; 3];
+        let mut pose_y = [0.0_f64, 1.0, 0.0];
+        if do_turn {
+            pose_origin = apply_pt(&rot_b, apply_pt(&rot_a, pose_origin));
+            pose_y = apply_dir(&rot_b, apply_dir(&rot_a, pose_y));
+        }
+        if do_shift {
+            pose_origin = apply_pt(&shift, pose_origin);
+        }
         for &g in &[-0.00002_f64, 0.00002, 0.0001] {
             let torus = make_torus([0.0, 0.0, 0.0], big_r, small_r).unwrap();
             let cutter = make_box([-half, g, -half], [2.0 * half, half - g, 2.0 * half]).unwrap();
@@ -14394,6 +14480,9 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
                         let want = exact_vol(big_r, small_r, g);
                         if !got.is_finite() || (got - want).abs() > 1e-7 * want {
                             failures.push(format!("{pose} g={g}: vol={got:.6} vs want={want:.6}"));
+                        }
+                        if let Err(msg) = check_cut_plane(&res, pose_origin, pose_y, g) {
+                            failures.push(format!("{pose} g={g}: {msg}"));
                         }
                     } else {
                         failures.push(format!("{pose} g={g}: invalid: {}", report.text));
@@ -14427,6 +14516,9 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
                 (got - want).abs() <= 1e-7 * want,
                 "{scale_name} g={g}: vol={got} vs want={want}"
             );
+            if let Err(msg) = check_cut_plane(&res, [0.0; 3], [0.0, 1.0, 0.0], g) {
+                failures.push(format!("{scale_name} g={g}: {msg}"));
+            }
         }
     }
 

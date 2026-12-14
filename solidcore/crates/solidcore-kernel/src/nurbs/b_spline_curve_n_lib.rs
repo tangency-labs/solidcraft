@@ -2765,10 +2765,16 @@ impl BSplineCurve {
         // On a 3D curve with large speed (e.g. a scale-1000 circle parameterised on [0, 1]),
         // `100 * scaled_zero` in parameter space can exceed `zone_tol_3d` in 3D and silently
         // pull an interior split back onto an end knot. Cap knot snapping so it never shifts
-        // a 3D endpoint beyond a small fraction of `zone_tol_3d`, floored at `scaled_zero`.
+        // a 3D endpoint beyond a small fraction of `zone_tol_3d`, while staying at or above
+        // `BSplineCurve::copy`'s `scaled_zero2(nat_min, nat_max)` knot-merge threshold so a
+        // subsequent copy never merges a retained short span without moving control points.
+        let copy_floor = crate::geom::tol::scaled_zero2(&nat_ivl.min(), &nat_ivl.max());
         let knot_snap_tol = |d: f64, legacy: f64, zone_tol_1d: f64| -> f64 {
             if self.dim == 3 && zone_tol_1d.is_finite() && zone_tol_1d > 0.0 {
-                legacy.min(zone_tol_1d / 100.0).max(d.scaled_zero())
+                legacy
+                    .min(zone_tol_1d / 100.0)
+                    .max(d.scaled_zero())
+                    .max(copy_floor)
             } else {
                 legacy
             }
@@ -4493,5 +4499,43 @@ mod tests {
             .trim_with_zone_tol(&mut small_ivl, TrimMode::Silent, zone)
             .unwrap();
         assert_eq!(small_hi.natural_interval().min(), 0.0);
+    }
+
+    #[test]
+    fn trim_3d_knot_snap_floor_matches_copy_merge_threshold() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::default();
+        let zone = zone_tol_3d(&k, SmallTopoType::NormalSize);
+        let nl = NlCurve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, 1.0),
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(2.0, 0.0, 0.0, 1.0),
+                CPoint::new(10.0, 0.0, 0.0, 1.0),
+            ],
+            1,
+            vec![0.0, 0.0, 0.5 - 1e-8, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        let mut trimmed = BSplineCurve::from_nurb(nl, 3, false);
+        let mut ivl = Extent1d::from_min_max(0.5 - 1.75e-12, 1.0);
+        trimmed
+            .trim_with_zone_tol(&mut ivl, TrimMode::Silent, zone)
+            .unwrap();
+
+        let copied = trimmed.copy();
+        let nat = trimmed.natural_interval();
+        assert_eq!(copied.natural_interval(), nat);
+        for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let t = nat.evaluate(frac);
+            let p_trim = trimmed.evaluate_point(t).unwrap();
+            let p_copy = copied.evaluate_point(t).unwrap();
+            assert!(
+                p_trim.distance(p_copy) < zone,
+                "copy drifted from trim at frac={frac} (t={t}): {p_trim:?} vs {p_copy:?}"
+            );
+        }
     }
 }

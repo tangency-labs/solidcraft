@@ -1253,13 +1253,30 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         if !interval.contains_value(parameter, scaled_zero) {
             return Ok(out);
         }
-        // A split strictly inside the interval (beyond `BSplineCurve::trim`'s `scaled_zero`
-        // floor) may lie within `EFF_ZERO_PARAM` (1e-8) of an end while sitting many
-        // tolerances away in 3D on a large edge parameterised on `[0, 1]` (e.g. a 2e-5
-        // split on an R = 38_000 torus seam is at `t = 8.4e-11`). Check 3D arc length
-        // against the end vertex's tolerance before collapsing onto the end vertex; keep
-        // the parameter-zero snap when the end vertex carries no positive tolerance.
-        let min_param_gap = crate::math::EFF_ZERO * (1.0 + parameter.abs());
+        // A split strictly inside the interval (beyond the curve's trim knot-snap floor)
+        // may lie within `EFF_ZERO_PARAM` (1e-8) of an end while sitting many tolerances
+        // away in 3D on a large edge parameterised on `[0, 1]` (e.g. a 2e-5 split on an
+        // R = 38_000 torus seam is at `t = 8.4e-11`). Check 3D arc length against the end
+        // vertex's tolerance before collapsing onto the end vertex; keep the parameter-zero
+        // snap when the end vertex carries no positive tolerance. Curves whose trim
+        // delegates to a 2D curve (such as `CrvOnSurf`) still use the 2D `100 * scaled_zero`
+        // snap band, so gate them at that band so both split pieces meet at the new vertex.
+        let has_3d_trim_floor = matches!(
+            b.edge(edge_id)?.curve.as_ref().map(Curve::kind),
+            Some(
+                crate::curve::curve::CurveKind::BSpline(_)
+                    | crate::curve::curve::CurveKind::Ellipse(_)
+                    | crate::curve::curve::CurveKind::Hyperbola(_)
+                    | crate::curve::curve::CurveKind::Parabola(_)
+                    | crate::curve::curve::CurveKind::Line(_)
+            )
+        );
+        let min_param_gap = if has_3d_trim_floor {
+            crate::geom::tol::scaled_zero2(&interval.min(), &interval.max())
+                .max(crate::math::EFF_ZERO * (1.0 + parameter.abs()))
+        } else {
+            100.0 * crate::math::EFF_ZERO * (1.0 + parameter.abs())
+        };
         let mut near_start = parameter < interval.min() + min_param_gap;
         let mut near_end = parameter > interval.max() - min_param_gap;
         if !near_start && !near_end {
@@ -4986,6 +5003,128 @@ mod tests {
                     "UV trim curve on {e:?} missed split point {split_pt:?}: ends {p_lo:?}, {p_hi:?}"
                 );
             }
+        }
+    }
+
+    /// A `CrvOnSurf` edge trims its underlying 2D curve with the 2D `100 * scaled_zero`
+    /// end-knot snap band. Near-end splits inside that band (`t = 5e-11`) must collapse
+    /// cleanly onto the existing end vertex for both primary edgeuse orientations (`Same`
+    /// and `Opposite`) so the edge never splits with a mismatched half-trimmed curve.
+    #[test]
+    fn split_near_end_on_crv_on_surf_preserves_boundary_for_both_orientations() {
+        use crate::curve::crv_on_surf::CrvOnSurf;
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+
+        let curve_ref = |e: EdgeId, kind: i64| crate::geom::object::ObjectRef {
+            type_code: kind,
+            key: crate::geom::attribute::ObjectKey(u64::from(e.index())),
+        };
+
+        for flip_primary in [false, true] {
+            let mut k = Kernel::default();
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::ZERO,
+                10.0,
+                10.0,
+                10.0,
+            )
+            .unwrap();
+            b.set_editing_enabled(true);
+            let edge_id = b
+                .edges()
+                .ids()
+                .find(|&e| {
+                    let sv = edge::start_vertex(&b, e).unwrap().unwrap();
+                    let ev = edge::other_vertex(&b, e, Some(sv)).unwrap().unwrap();
+                    let sp = b.vertex(sv).unwrap().point;
+                    let ep = b.vertex(ev).unwrap().point;
+                    sp.distance(Point3::new(0.0, 0.0, 0.0)) < 1e-9
+                        && ep.distance(Point3::new(10.0, 0.0, 0.0)) < 1e-9
+                })
+                .unwrap();
+            let primary = edge::primary_edgeuse(&b, edge_id).unwrap().unwrap();
+            let face_id = crate::topology::edgeuse::p1::face(&b, primary)
+                .unwrap()
+                .unwrap();
+            let surf = b
+                .face(face_id)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .clone_for_evaluation()
+                .unwrap();
+            let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+            let drop = |p: Point3| {
+                surf.drop_point::<crate::surface::surface::p4::NoObject>(
+                    &k,
+                    p,
+                    &dom,
+                    &crate::surface::surface::p5::DropPointOptions::default(),
+                )
+                .unwrap()
+                .result_uv
+            };
+            let uv0 = drop(Point3::new(0.0, 0.0, 0.0));
+            let uv1 = drop(Point3::new(1.0, 0.0, 0.0));
+            let uv2 = drop(Point3::new(10.0, 0.0, 0.0));
+            let nl2 = NlCurve::new(
+                vec![
+                    CPoint::new(uv0.x, uv0.y, 0.0, 1.0),
+                    CPoint::new(uv1.x, uv1.y, 0.0, 1.0),
+                    CPoint::new(uv2.x, uv2.y, 0.0, 1.0),
+                ],
+                1,
+                vec![0.0, 0.0, 1e-8, 1.0, 1.0],
+            )
+            .unwrap();
+            let cos = CrvOnSurf::new(
+                &k,
+                Curve::from(BSplineCurve::from_nurb(nl2, 2, false)),
+                surf,
+                Some(dom),
+                0,
+            )
+            .unwrap();
+            b.edge_mut(edge_id).unwrap().curve = Some(Curve::from(cos));
+            b.edge_mut(edge_id).unwrap().interval = Extent1d::from_min_max(0.0, 1.0);
+            if flip_primary {
+                let eu_orient = b.edgeuse(primary).unwrap().orientation;
+                b.edgeuse_mut(primary).unwrap().orientation = match eu_orient {
+                    OrientType::Same => OrientType::Opposite,
+                    OrientType::Opposite => OrientType::Same,
+                    OrientType::Unknown => OrientType::Unknown,
+                };
+            }
+            let expected_start = edge::start_vertex(&b, edge_id).unwrap().unwrap();
+            let expected_end = edge::end_vertex(&b, edge_id).unwrap().unwrap();
+
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attributes = crate::geom::attribute::AttributeStore::default();
+            let mut env = edge::NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                key_of: &crate::topology::loopuse::notify_ref,
+            };
+            let out = make_vertex_split_edge(&mut k, &mut b, edge_id, 5e-11, &mut env, &curve_ref)
+                .unwrap();
+            assert!(!out.split, "flip_primary={flip_primary}: expected collapse");
+            assert_eq!(out.edges, None);
+            assert_eq!(out.vertex, Some(expected_start));
+            let out_end =
+                make_vertex_split_edge(&mut k, &mut b, edge_id, 1.0 - 5e-11, &mut env, &curve_ref)
+                    .unwrap();
+            assert!(
+                !out_end.split,
+                "flip_primary={flip_primary}: expected end collapse"
+            );
+            assert_eq!(out_end.edges, None);
+            assert_eq!(out_end.vertex, Some(expected_end));
         }
     }
 }
