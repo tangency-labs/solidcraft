@@ -162,7 +162,8 @@ pub fn flare_bead(frame: &Plane, length: f64, walls: [&Seg2; 2], up: Vec2, optio
 /// sunk into the plate or tilted to it; [`FlareRefusal::SideUnclear`] for a rod point on its top or
 /// bottom; [`FlareRefusal::PlateShort`] for a plate missing under the bead anywhere along it;
 /// [`flare_bead`]'s refusals; the kernel's errors otherwise.
-pub fn rod_on_plate(rod: &Body, rod_at: [f64; 3], plate: &Body, plate_at: [f64; 3], options: &FillOptions) -> Result<FlareBead> {
+/// `other`: the channel on the far side of the rod from `rod_at` (a weld on both sides).
+pub fn rod_on_plate(rod: &Body, rod_at: [f64; 3], plate: &Body, plate_at: [f64; 3], options: &FillOptions, other: bool) -> Result<FlareBead> {
     let zone = zone()?;
     let cylinder = round_at(rod, rod_at, zone, "rod")?;
     let plate_face = plate.face_within(Vec3::from(plate_at), zone)?.ok_or(FlareRefusal::NoFace("plate"))?;
@@ -189,7 +190,7 @@ pub fn rod_on_plate(rod: &Body, rod_at: [f64; 3], plate: &Body, plate_at: [f64; 
     let [x, y] = affine::frame_axes(a, n)?;
     let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(x), y: Vec3::from(y) };
     // the side picked: where the rod's point lies across the line of contact
-    let s = side_of(affine::distance_along(origin, x, rod_at), zone)?;
+    let s = side_of(affine::distance_along(origin, x, rod_at), zone)? * if other { -1.0 } else { 1.0 };
     // the plate under the whole strip from the line of contact to the toe, all along the rod: a
     // skin under that strip, `SKIN` of the rod's radius deep below the plate's face, less the
     // plate (the kernel's exact boolean) leaves nothing up at the plate's face only where nothing
@@ -233,7 +234,8 @@ pub fn rod_on_plate(rod: &Body, rod_at: [f64; 3], plate: &Body, plate_at: [f64; 
 /// side; [`FlareRefusal::NotSideBySide`] for axes not parallel or bars sharing no length;
 /// [`FlareRefusal::Overlap`] for bars that overlap; [`FlareRefusal::SideUnclear`] for points on
 /// the line between the channels; [`flare_bead`]'s refusals; the kernel's errors otherwise.
-pub fn rounds_side_by_side(rods: [&Body; 2], at: [[f64; 3]; 2], options: &FillOptions) -> Result<FlareV> {
+/// `other`: the channel on the far side of the line between the axes from `at` (both sides).
+pub fn rounds_side_by_side(rods: [&Body; 2], at: [[f64; 3]; 2], options: &FillOptions, other: bool) -> Result<FlareV> {
     let zone = zone()?;
     let (first, second) = (round_at(rods[0], at[0], zone, "first rod")?, round_at(rods[1], at[1], zone, "second rod")?);
     let (o, a, r) = (xyz(first.axis_point), xyz(first.axis.vec()), first.radius);
@@ -269,6 +271,7 @@ pub fn rounds_side_by_side(rods: [&Body; 2], at: [[f64; 3]; 2], options: &FillOp
     if side_of(affine::distance_along(origin, x, at[1]), zone)? != s {
         return Err(FlareRefusal::SideUnclear);
     }
+    let s = if other { -s } else { s };
     // in the section the first rod is the circle about (0, 0), the second about (0, apart);
     // looking out along `up` the second is on the left on the side x > 0, the first on the other
     let near = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: r, start: 0.0, sweep: TAU };
@@ -392,7 +395,7 @@ mod tests {
         let before = (rod.record().clone(), plate.record().clone());
         let want = 25.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 80.0;
         for (at, ys) in [(PLUS_Y, [30.0, 35.0]), (MINUS_Y, [25.0, 30.0])] {
-            let bead = rod_on_plate(&rod, at, &plate, ON_PLATE, &FLUSH).unwrap();
+            let bead = rod_on_plate(&rod, at, &plate, ON_PLATE, &FLUSH, false).unwrap();
             close(bead.body.volume_at(1e-9).unwrap(), want, "volume");
             let b = bead.body.exact_bounds().unwrap();
             assert!((b.min.x - 10.0).abs() < 1e-6 && (b.max.x - 90.0).abs() < 1e-6, "{b:?}");
@@ -408,7 +411,7 @@ mod tests {
     #[test]
     fn a_rod_standing_off_the_plate_is_filled_across_the_gap() {
         let (lifted, plate) = rod_and_plate(1.0, 60.0);
-        let bead = rod_on_plate(&lifted, [50.0, 35.0, 16.0], &plate, ON_PLATE, &FLUSH).unwrap();
+        let bead = rod_on_plate(&lifted, [50.0, 35.0, 16.0], &plate, ON_PLATE, &FLUSH, false).unwrap();
         close(bead.gap, 1.0, "gap");
         close(bead.body.volume_at(1e-9).unwrap(), (5.0 * 6.0 - 25.0 * std::f64::consts::FRAC_PI_4) * 80.0, "volume");
         let b = bead.body.exact_bounds().unwrap();
@@ -422,20 +425,20 @@ mod tests {
     #[test]
     fn a_rod_off_the_plate_a_plate_too_narrow_an_unclear_side_and_faces_of_another_shape_are_refused() {
         let (sunk, plate) = rod_and_plate(-1.0, 60.0);
-        let got = rod_on_plate(&sunk, [50.0, 35.0, 14.0], &plate, ON_PLATE, &FLUSH).unwrap_err();
+        let got = rod_on_plate(&sunk, [50.0, 35.0, 14.0], &plate, ON_PLATE, &FLUSH, false).unwrap_err();
         assert!(matches!(got, FlareRefusal::NotLyingOn { off } if (off - 1.0).abs() < 1e-6), "{got:?}");
         // one end on the plate, the other 2 mm up over the 80
         let long = (80.0f64 * 80.0 + 4.0).sqrt();
         let tilted = cylinder(Vec3::new(10.0, 30.0, 15.0), Vec3::new(80.0 / long, 0.0, 2.0 / long), 5.0, long).unwrap();
-        let got = rod_on_plate(&tilted, [50.0, 35.0, 16.0], &plate, ON_PLATE, &FLUSH).unwrap_err();
+        let got = rod_on_plate(&tilted, [50.0, 35.0, 16.0], &plate, ON_PLATE, &FLUSH, false).unwrap_err();
         assert!(matches!(got, FlareRefusal::NotLyingOn { off } if off > 1.9), "{got:?}");
         let (rod, narrow) = rod_and_plate(0.0, 33.0);
-        assert_eq!(rod_on_plate(&rod, PLUS_Y, &narrow, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::PlateShort);
+        assert_eq!(rod_on_plate(&rod, PLUS_Y, &narrow, ON_PLATE, &FLUSH, false).unwrap_err(), FlareRefusal::PlateShort);
         let (rod, plate) = rod_and_plate(0.0, 60.0);
-        assert_eq!(rod_on_plate(&rod, TOP, &plate, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::SideUnclear);
-        assert_eq!(rod_on_plate(&plate, ON_PLATE, &plate, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::NotRound);
-        assert_eq!(rod_on_plate(&rod, PLUS_Y, &rod, PLUS_Y, &FLUSH).unwrap_err(), FlareRefusal::NotFlat);
-        assert_eq!(rod_on_plate(&rod, [50.0, 30.0, 40.0], &plate, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::NoFace("rod"));
+        assert_eq!(rod_on_plate(&rod, TOP, &plate, ON_PLATE, &FLUSH, false).unwrap_err(), FlareRefusal::SideUnclear);
+        assert_eq!(rod_on_plate(&plate, ON_PLATE, &plate, ON_PLATE, &FLUSH, false).unwrap_err(), FlareRefusal::NotRound);
+        assert_eq!(rod_on_plate(&rod, PLUS_Y, &rod, PLUS_Y, &FLUSH, false).unwrap_err(), FlareRefusal::NotFlat);
+        assert_eq!(rod_on_plate(&rod, [50.0, 30.0, 40.0], &plate, ON_PLATE, &FLUSH, false).unwrap_err(), FlareRefusal::NoFace("rod"));
     }
 
     /// CodeRabbit on #27469: a hole through the plate under the bead's strip between the rod's
@@ -450,14 +453,14 @@ mod tests {
         let (rod, plate) = rod_and_plate(0.0, 60.0);
         let hole = cylinder(Vec3::new(30.0, 32.5, -1.0), Vec3::new(0.0, 0.0, 1.0), 2.0, 12.0).unwrap();
         let holed = boolean(&plate, &hole, BoolOp::Cut).unwrap().unwrap();
-        assert_eq!(rod_on_plate(&rod, PLUS_Y, &holed, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::PlateShort);
-        rod_on_plate(&rod, MINUS_Y, &holed, ON_PLATE, &FLUSH).unwrap();
+        assert_eq!(rod_on_plate(&rod, PLUS_Y, &holed, ON_PLATE, &FLUSH, false).unwrap_err(), FlareRefusal::PlateShort);
+        rod_on_plate(&rod, MINUS_Y, &holed, ON_PLATE, &FLUSH, false).unwrap();
         // a pinhole of radius 0.1 on the toe line (x = 30, y = 35): no part of the strip may be
         // missing, however small
         let pin = cylinder(Vec3::new(30.0, 35.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 0.1, 12.0).unwrap();
         let pinholed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
-        assert_eq!(rod_on_plate(&rod, PLUS_Y, &pinholed, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::PlateShort);
-        rod_on_plate(&rod, MINUS_Y, &pinholed, ON_PLATE, &FLUSH).unwrap();
+        assert_eq!(rod_on_plate(&rod, PLUS_Y, &pinholed, ON_PLATE, &FLUSH, false).unwrap_err(), FlareRefusal::PlateShort);
+        rod_on_plate(&rod, MINUS_Y, &pinholed, ON_PLATE, &FLUSH, false).unwrap();
         // a plate edge slanting from (10, 30) to (20, 35): the toe at y = 35 has no plate under it
         // from x = 10 to 20, though the strip's box and face count would match
         let corner = [(10.0, 30.0), (22.0, 36.0), (0.0, 36.0), (0.0, 30.0)].map(|(x, y)| Vec2::new(x, y));
@@ -465,31 +468,31 @@ mod tests {
         let below = Plane { origin: Vec3::new(0.0, 0.0, -1.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
         let cutter = extrude_planar_regions(&below, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, 12.0).unwrap();
         let slanted = boolean(&plate, &cutter, BoolOp::Cut).unwrap().unwrap();
-        assert_eq!(rod_on_plate(&rod, PLUS_Y, &slanted, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::PlateShort);
-        rod_on_plate(&rod, MINUS_Y, &slanted, ON_PLATE, &FLUSH).unwrap();
+        assert_eq!(rod_on_plate(&rod, PLUS_Y, &slanted, ON_PLATE, &FLUSH, false).unwrap_err(), FlareRefusal::PlateShort);
+        rod_on_plate(&rod, MINUS_Y, &slanted, ON_PLATE, &FLUSH, false).unwrap();
         // a whole plate thinner than the skin (0.03 mm against 0.05): supported, both sides build
         let thin = box_solid(Vec3::new(0.0, 0.0, 9.97), Vec3::new(100.0, 60.0, 10.0)).unwrap();
         for at in [PLUS_Y, MINUS_Y] {
-            rod_on_plate(&rod, at, &thin, ON_PLATE, &FLUSH).unwrap_or_else(|e| panic!("thin plate, {at:?}: {e}"));
+            rod_on_plate(&rod, at, &thin, ON_PLATE, &FLUSH, false).unwrap_or_else(|e| panic!("thin plate, {at:?}: {e}"));
         }
         // a rod standing off a whole plate by 4 zone tolerances (within the allowance): it lies on
         // it, and the plate is read at its own face, so both sides build
         let lift = 4.0 * profiles::zone_tolerance().unwrap();
         let (lifted, plate) = rod_and_plate(lift, 60.0);
         for y in [35.0, 25.0] {
-            rod_on_plate(&lifted, [50.0, y, 15.0 + lift], &plate, ON_PLATE, &FLUSH).unwrap_or_else(|e| panic!("lifted {lift}, y {y}: {e}"));
+            rod_on_plate(&lifted, [50.0, y, 15.0 + lift], &plate, ON_PLATE, &FLUSH, false).unwrap_or_else(|e| panic!("lifted {lift}, y {y}: {e}"));
         }
-        let rim = rod_on_plate(&rod, [10.0, 35.0, 15.0], &plate, ON_PLATE, &FLUSH).unwrap();
+        let rim = rod_on_plate(&rod, [10.0, 35.0, 15.0], &plate, ON_PLATE, &FLUSH, false).unwrap();
         close(rim.body.volume_at(1e-9).unwrap(), 25.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 80.0, "picked on the rim");
         let top_half = box_solid(Vec3::new(0.0, 0.0, 15.0), Vec3::new(100.0, 60.0, 30.0)).unwrap();
         let half = boolean(&rod, &top_half, BoolOp::Intersect).unwrap().unwrap();
         let side = [50.0, 30.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 15.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2];
-        assert_eq!(rod_on_plate(&half, side, &plate, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::NotRound);
+        assert_eq!(rod_on_plate(&half, side, &plate, ON_PLATE, &FLUSH, false).unwrap_err(), FlareRefusal::NotRound);
         // a pocket in the rod's side between its ends (x 40 to 60, from y = 33 out): both rims
         // whole, the side still one face, but not a whole side
         let pocket = box_solid(Vec3::new(40.0, 33.0, 13.0), Vec3::new(60.0, 40.0, 17.0)).unwrap();
         let notched = boolean(&rod, &pocket, BoolOp::Cut).unwrap().unwrap();
-        assert_eq!(rod_on_plate(&notched, MINUS_Y, &plate, ON_PLATE, &FLUSH).unwrap_err(), FlareRefusal::NotRound);
+        assert_eq!(rod_on_plate(&notched, MINUS_Y, &plate, ON_PLATE, &FLUSH, false).unwrap_err(), FlareRefusal::NotRound);
     }
 
     /// Two rods of radius 5, 80 long along x, axes at z = 0 and y = ∓(5 + gap / 2).
@@ -507,7 +510,7 @@ mod tests {
         let rods = two_rods(1.0);
         let want = (11.0 * 5.0 - 2.0 * 25.0 * std::f64::consts::FRAC_PI_4) * 80.0;
         for (z, below) in [(5.0, false), (-5.0, true)] {
-            let v = rounds_side_by_side([&rods[0], &rods[1]], [[50.0, -5.5, z], [50.0, 5.5, z]], &FLUSH).unwrap();
+            let v = rounds_side_by_side([&rods[0], &rods[1]], [[50.0, -5.5, z], [50.0, 5.5, z]], &FLUSH, false).unwrap();
             close(v.bead.body.volume_at(1e-9).unwrap(), want, "volume");
             assert!((v.gap - 1.0).abs() < 1e-9 && v.radii == [5.0, 5.0], "{v:?}");
             let b = v.bead.body.exact_bounds().unwrap();
@@ -516,7 +519,7 @@ mod tests {
             assert!((b.min.y + 5.5).abs() < 1e-6 && (b.max.y - 5.5).abs() < 1e-6, "{z}: {b:?}");
         }
         let touching = two_rods(0.0);
-        let v = rounds_side_by_side([&touching[0], &touching[1]], [[50.0, -5.0, 5.0], [50.0, 5.0, 5.0]], &FLUSH).unwrap();
+        let v = rounds_side_by_side([&touching[0], &touching[1]], [[50.0, -5.0, 5.0], [50.0, 5.0, 5.0]], &FLUSH, false).unwrap();
         assert!(v.gap.abs() < 1e-9, "{}", v.gap);
         close(v.bead.body.volume_at(1e-9).unwrap(), (50.0 - 2.0 * 25.0 * std::f64::consts::FRAC_PI_4) * 80.0, "touching");
     }
@@ -527,15 +530,15 @@ mod tests {
     #[test]
     fn rods_with_no_side_not_side_by_side_or_overlapping_are_refused() {
         let rods = two_rods(1.0);
-        let level = rounds_side_by_side([&rods[0], &rods[1]], [[50.0, -10.5, 0.0], [50.0, 10.5, 0.0]], &FLUSH).unwrap_err();
+        let level = rounds_side_by_side([&rods[0], &rods[1]], [[50.0, -10.5, 0.0], [50.0, 10.5, 0.0]], &FLUSH, false).unwrap_err();
         assert_eq!(level, FlareRefusal::SideUnclear);
-        let split = rounds_side_by_side([&rods[0], &rods[1]], [[50.0, -5.5, 5.0], [50.0, 5.5, -5.0]], &FLUSH).unwrap_err();
+        let split = rounds_side_by_side([&rods[0], &rods[1]], [[50.0, -5.5, 5.0], [50.0, 5.5, -5.0]], &FLUSH, false).unwrap_err();
         assert_eq!(split, FlareRefusal::SideUnclear);
         let across = cylinder(Vec3::new(50.0, -40.0, 11.0), Vec3::new(0.0, 1.0, 0.0), 5.0, 80.0).unwrap();
-        let got = rounds_side_by_side([&rods[0], &across], [[50.0, -5.5, 5.0], [50.0, 0.0, 16.0]], &FLUSH).unwrap_err();
+        let got = rounds_side_by_side([&rods[0], &across], [[50.0, -5.5, 5.0], [50.0, 0.0, 16.0]], &FLUSH, false).unwrap_err();
         assert!(matches!(got, FlareRefusal::NotSideBySide { .. }), "{got:?}");
         let overlapping = two_rods(-1.0);
-        let got = rounds_side_by_side([&overlapping[0], &overlapping[1]], [[50.0, -4.5, 5.0], [50.0, 4.5, 5.0]], &FLUSH).unwrap_err();
+        let got = rounds_side_by_side([&overlapping[0], &overlapping[1]], [[50.0, -4.5, 5.0], [50.0, 4.5, 5.0]], &FLUSH, false).unwrap_err();
         assert!(matches!(got, FlareRefusal::Overlap { by } if (by - 1.0).abs() < 1e-9), "{got:?}");
     }
 }

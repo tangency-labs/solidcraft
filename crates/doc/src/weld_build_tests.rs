@@ -1545,7 +1545,7 @@ fn an_intermittent_fillet_all_around_is_laid_over_the_corners() {
     // start on the foot, built again the record keeps it; a start saved half way along the web's
     // x = 4 side lays the first length from there
     let parts = [("web", &web), ("base", &base)];
-    let mut here = WeldRecord { id: 1, number: 1, label: None, settings: s.clone(), symbol: None, symbol_place: None };
+    let mut here = WeldRecord { id: 1, number: 1, label: None, settings: s.clone(), symbol: None, symbol_place: None, suppressed: false, symbol_deleted: false };
     super::build_record(&mut here, &parts).unwrap_or_else(|e| panic!("{e}"));
     let start = here.settings.picks.get("start").cloned().unwrap_or_else(|| panic!("no start saved: {:?}", here.settings.picks));
     assert!(matches!(start.as_slice(), [one] if one.face.is_some_and(|p| (p[2] - 8.0).abs() < 1e-6)), "on the foot: {start:?}");

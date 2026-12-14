@@ -786,40 +786,51 @@ fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         Some(limit) if gap > limit.mm + GAP_SLACK => Some(WeldBuildRefusal::TooFarApart { gap, max: limit.mm, what, standard: limit.source }),
         _ => None,
     };
-    let mut notices = Vec::new();
-    let body = if s.groove == "flare_v" {
-        let v = rounds_side_by_side([bp, bq], [at(&p)?, at(&q)?], &options)?;
-        if let Some(refused) = too_far(v.gap, "a flare-V groove weld") {
-            return Err(refused);
-        }
-        let sizes = Sizes { t: 2.0 * v.radii[0].min(v.radii[1]), ..Sizes::default() };
-        let zone = solidcraft_kernel::profiles::zone_tolerance().map_err(|e| KernelError::Failed(format!("zone tolerance: {e}")))?;
-        if let Some(band) = s.tolerance(Joint::Butt, Deviation::Gap, sizes, level(s))
-            && v.gap > band.silent.max(zone)
-        {
-            let past = if band.outside.is_some_and(|o| v.gap > o) { format!(", outside {}", band.source) } else { String::new() };
-            let text = format!(
-                "the rounds stand {:.2} mm apart, past {:.2} mm{past}: filled to where they come nearest and closed flat across the gap",
-                v.gap, band.silent
-            );
-            notices.push(WeldNotice::Groove(WeldNote { text, warning: false }));
-        }
-        v.bead.body
-    } else {
-        // the round is either pick: the plate's face is not a bar's side
-        let bead = match rod_on_plate(bp, at(&p)?, bq, at(&q)?, &options) {
-            Err(FlareRefusal::NotRound) => rod_on_plate(bq, at(&q)?, bp, at(&p)?, &options)?,
-            got => got?,
+    // one channel's bead and its gap notice; `other`: the channel away from the picks
+    let side = |other: bool| -> Result<(Body, Vec<WeldNotice>)> {
+        let mut notices = Vec::new();
+        let body = if s.groove == "flare_v" {
+            let v = rounds_side_by_side([bp, bq], [at(&p)?, at(&q)?], &options, other)?;
+            if let Some(refused) = too_far(v.gap, "a flare-V groove weld") {
+                return Err(refused);
+            }
+            let sizes = Sizes { t: 2.0 * v.radii[0].min(v.radii[1]), ..Sizes::default() };
+            let zone = solidcraft_kernel::profiles::zone_tolerance().map_err(|e| KernelError::Failed(format!("zone tolerance: {e}")))?;
+            if let Some(band) = s.tolerance(Joint::Butt, Deviation::Gap, sizes, level(s))
+                && v.gap > band.silent.max(zone)
+            {
+                let past = if band.outside.is_some_and(|o| v.gap > o) { format!(", outside {}", band.source) } else { String::new() };
+                let text = format!(
+                    "the rounds stand {:.2} mm apart, past {:.2} mm{past}: filled to where they come nearest and closed flat across the gap",
+                    v.gap, band.silent
+                );
+                notices.push(WeldNotice::Groove(WeldNote { text, warning: false }));
+            }
+            v.bead.body
+        } else {
+            // the round is either pick: the plate's face is not a bar's side
+            let bead = match rod_on_plate(bp, at(&p)?, bq, at(&q)?, &options, other) {
+                Err(FlareRefusal::NotRound) => rod_on_plate(bq, at(&q)?, bp, at(&p)?, &options, other)?,
+                got => got?,
+            };
+            if let Some(refused) = too_far(bead.gap, "a flare-bevel groove weld") {
+                return Err(refused);
+            }
+            bead.body
         };
-        if let Some(refused) = too_far(bead.gap, "a flare-bevel groove weld") {
-            return Err(refused);
-        }
-        bead.body
+        Ok((body, notices))
     };
-    if wants_passes(s) {
-        notices.push(WeldNotice::PassesNotShown);
+    let (body, notices) = side(false)?;
+    let mut built = BuiltWeld { bodies: vec![body], notices };
+    // both sides (a double flare-V or flare-bevel): the channel across too, cut back where the
+    // two meet under a gap; its gap notice is this side's again
+    if s.both_sides {
+        other_side_added(&mut built, side(true).map(|(body, _)| BuiltWeld { bodies: vec![body], notices: Vec::new() }), true);
     }
-    Ok(BuiltWeld { bodies: vec![body], notices })
+    if wants_passes(s) {
+        built.notices.push(WeldNotice::PassesNotShown);
+    }
+    Ok(built)
 }
 
 /// A fillet on the side asked for: the arrow side (the joint picked), the other side (the corner
