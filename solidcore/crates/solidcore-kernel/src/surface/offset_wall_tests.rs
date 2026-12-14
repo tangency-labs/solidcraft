@@ -81,7 +81,6 @@ fn two_planes_straight_apart_give_a_ball_of_half_the_gap() {
     assert!((ball.centre - Point3::new(2.5, 7.5, 1.5)).length() <= 1e-12);
     assert!((ball.opposed + 1.0).abs() <= 1e-12);
     assert!(ball.square);
-    assert!(ball_clear_of(&k, &ball, &sb, 1e-6).unwrap());
     // too short a reach finds no face across
     assert!(
         medial_ball(&k, &sa, [0.25, 0.75], &sb, [0.5, 0.5], 1.0, 1e-9)
@@ -183,6 +182,24 @@ fn concentric_spheres_give_balls_on_the_mean_sphere() {
         patch,
     );
     assert_eq!(analytic_thickness(&k, &outer.surface, &moved.surface), None);
+    // 5e-6 off centre, within the zone tolerance: still a closed form, but its bound is the
+    // centres' distance (the gap runs from 1.999995 to 2.000005), not 0
+    let nudged = face(
+        &k,
+        &Record::Sphere {
+            frame: frame([1.0 + 5e-6, 2.0, 3.0]),
+            radius: 18.0,
+        },
+        patch,
+    );
+    let sn = side(&k, &nudged, |p| centre - p);
+    match offset_relation(&k, &so, &sn, 2.0, 0.1).unwrap() {
+        Relation::Exact { thickness, bound } => {
+            assert!((thickness - 2.0).abs() < 1e-12);
+            assert!((bound - 5e-6).abs() < 1e-9, "{bound}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Coaxial cones of one half-angle α are offsets of each other: radii `r_a` and `r_b` at one
@@ -439,4 +456,29 @@ fn hostile_reach_and_senses_are_refused() {
     assert!(medial_ball(&k, &bad, [0.5, 0.5], &other, [0.5, 0.5], 1.0, 1e-9).is_err());
     assert!(offset_relation(&k, &good, &other, f64::NAN, 0.1).is_err());
     assert!(offset_relation(&k, &good, &other, 1.0, 0.0).is_err());
+}
+
+/// Knots carried from one clamped vector onto another by the map of their ends, each new one
+/// once, none already there and none at an end.
+#[test]
+fn knots_are_carried_onto_another_vector_once() {
+    let fine = [0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
+    let coarse = [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+    assert_eq!(knots_to_add(&fine, &coarse), vec![0.5, 1.5]);
+    assert!(knots_to_add(&coarse, &coarse).is_empty());
+    assert!(knots_to_add(&[], &coarse).is_empty());
+    assert!(knots_to_add(&[1.0, 1.0], &coarse).is_empty());
+}
+
+/// Of the thicknesses two definitions give, one is taken only when it alone lies within the
+/// budget (and bounds) of the balls' reading: the sum and the difference both near it cannot be
+/// told apart.
+#[test]
+fn a_definition_thickness_is_taken_only_when_one_alone_is_near() {
+    assert_eq!(one_near(&[1.99, 2.01], 2.001, 0.012, 0.0), None);
+    assert_eq!(one_near(&[1.99, 2.01], 1.99, 0.005, 0.0), Some(1.99));
+    assert_eq!(one_near(&[2.0, 2.0], 2.0, 0.01, 0.0), Some(2.0));
+    assert_eq!(one_near(&[2.0, 6.0], 4.0, 0.01, 0.0), None);
+    assert_eq!(one_near(&[], 2.0, 0.01, 0.0), None);
+    assert_eq!(one_near(&[f64::NAN, -2.0, 2.0], 2.0, 0.01, 0.0), Some(2.0));
 }

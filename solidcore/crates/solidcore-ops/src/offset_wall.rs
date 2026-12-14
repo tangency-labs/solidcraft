@@ -13,7 +13,7 @@ use solidcore::{FaceId, Point3};
 
 use crate::body::Body;
 use crate::order::{self, Order};
-use crate::session::{read_body, with_body, Answer};
+use crate::session::{with_body, Answer};
 use crate::{Error, Result};
 
 /// What a wall may be ([`solidcore::query::offset_wall::WallLimits`]).
@@ -220,6 +220,8 @@ pub fn offset_walls(
         tolerance_share: limits.tolerance_share,
     };
     with_body("offset_wall::offset_walls", body, |k, b| {
+        // limits the kernel refuses are the call's error, not every pair's
+        kl.check()?;
         let mut out = Vec::new();
         for [i, j] in wall_candidates(k, b, &ids, kl.max_thickness)? {
             let (Some(&fa), Some(&fb), Some(&ia), Some(&ib)) =
@@ -230,7 +232,12 @@ pub fn offset_walls(
             if !any_of.is_empty() && !any_of.contains(&ia) && !any_of.contains(&ib) {
                 continue;
             }
-            let faces = [ia.min(ib), ia.max(ib)];
+            // read in the order of the faces' indices, so each side's reading is its face's
+            let (faces, fa, fb) = if ia <= ib {
+                ([ia, ib], fa, fb)
+            } else {
+                ([ib, ia], fb, fa)
+            };
             // one pair the kernel refuses is said, and the others still read
             match read_wall(k, b, fa, fb, &kl) {
                 Ok(Some(r)) => out.push(wall(faces, &r, order)),
@@ -239,7 +246,7 @@ pub fn offset_walls(
                 Err(e) => out.push(refused(faces, e.to_string())),
             }
         }
-        out.sort_by(|p, q| p.faces.cmp(&q.faces));
+        out.sort_by_key(|p| p.faces);
         Ok(out)
     })
 }
@@ -265,7 +272,7 @@ pub fn offset_wall_holds(
         .iter()
         .map(|&[x, y, z]| Point3::new(x, y, z))
         .collect();
-    read_body("offset_wall::offset_wall_holds", body, |k, br| {
+    with_body("offset_wall::offset_wall_holds", body, |k, br| {
         kernel_wall_holds(k, br, ids, thickness, &points, slack)
     })
 }

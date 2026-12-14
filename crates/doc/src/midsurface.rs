@@ -1211,6 +1211,11 @@ enum FreeRead {
     Refused(String),
 }
 
+/// The least share of a face's points read that must meet the other face, on one face of the two
+/// at least, for a freeform pair that is not whole to be listed for review: one cell of the
+/// kernel's first, coarse reading (3 × 3), below which it does not read a pair further either.
+const FREE_LEAST_SHARE: f64 = 1.0 / 9.0;
+
 /// The limits the freeform pass reads walls with: the analysis's thicknesses, the largest draft
 /// and slack, and the mid-surface tolerance asked for or each wall's default ([`free_tolerance`]).
 fn free_limits(opts: &Options, tol: f64) -> WallLimits {
@@ -1255,6 +1260,12 @@ fn free_pair(look: &Look, w: &OffsetWall) -> FreeRead {
         };
     };
     let whole = w.whole();
+    // Points of each face met on less than a coarse cell's share (a ninth) of both faces: a touch
+    // between two faces (a void's face near a wall's face), not a wall to review.
+    let share = |m: usize, of: usize| if of == 0 { 0.0 } else { m as f64 / of as f64 };
+    if !whole && share(sa.met, sa.interior).max(share(sb.met, sb.interior)) < FREE_LEAST_SHARE {
+        return FreeRead::NoWall;
+    }
     let (relation, exact) = match w.relation {
         WallRelation::Exact { thickness, bound } => (Some((thickness, bound)), true),
         WallRelation::Certified { thickness, bound } => (Some((thickness, bound)), false),
@@ -1266,7 +1277,8 @@ fn free_pair(look: &Look, w: &OffsetWall) -> FreeRead {
     // (`face_surface` gives a face's analytic surface, and nothing for any other)
     let analytic = faces.iter().all(|f| face_surface(body, *f).is_some());
     let fit = if exact && analytic { 0.0 } else { free_fit(w.tolerance) };
-    let deviation = relation.map(|(_, bound)| 0.5 * bound + fit).filter(|d| *d <= w.tolerance + fit);
+    // Built only when the sheet, fit included, is proved within the tolerance itself.
+    let deviation = relation.map(|(_, bound)| 0.5 * bound + fit).filter(|d| *d <= w.tolerance);
     let mut notes = Vec::new();
     let [ha, hb] = w.holes;
     if ha != hb {
@@ -1288,8 +1300,7 @@ fn free_pair(look: &Look, w: &OffsetWall) -> FreeRead {
     }
     if whole && deviation.is_none() {
         notes.push(format!(
-            "varying: the wall runs from {least:.4} to {most:.4} mm thick where it was read, and one face is not proved the other's offset within {:.4} mm (twice the tolerance, {:.4} mm); a sheet of one thickness is not built (see its thickness field)",
-            2.0 * w.tolerance,
+            "varying: the wall runs from {least:.4} to {most:.4} mm thick where it was read, and one face is not proved the other's offset closely enough for a sheet of one thickness to lie within the tolerance ({:.4} mm) of the true mid-surface; it is not built (see its thickness field)",
             w.tolerance
         ));
     }
@@ -1536,7 +1547,16 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
                     let [f, g] = w.faces;
                     match free_pair(&look, w) {
                         FreeRead::Pair(p) => pairs.push(*p),
-                        FreeRead::Missed { gap, steep } => missed(f, g, gap, steep, steep.is_none()),
+                        // A plane or a cylinder has its own reason from its own pass: the miss is
+                        // the freeform face's (both, when both are).
+                        FreeRead::Missed { gap, steep } => {
+                            let (x, y) = match (freeform.contains(&f), freeform.contains(&g)) {
+                                (true, false) => (f, f),
+                                (false, true) => (g, g),
+                                _ => (f, g),
+                            };
+                            missed(x, y, gap, steep, steep.is_none());
+                        }
                         FreeRead::NoWall => {}
                         FreeRead::Refused(why) => {
                             for slot in [f, g] {
@@ -4263,7 +4283,7 @@ mod tests {
     }
 
     fn opts(max: f64) -> Options {
-        Options { min_thickness: 0.0, max_thickness: max, min_aspect: 5.0, tolerance: 0.0 }
+        Options { min_thickness: 0.0, max_thickness: max, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0 }
     }
 
     fn rims(a: &Analysis) -> usize {
@@ -5391,7 +5411,7 @@ mod tests {
         // limit: between them is the web under one strip and air beside it. One ray down the
         // web's middle meets nothing; the inner flange faces' and the web's edges lie between.
         let beam = i_beam();
-        let a = analyze(&beam, &Options { min_thickness: 50.0, max_thickness: 65.0, min_aspect: 0.0, tolerance: 0.0 }).unwrap();
+        let a = analyze(&beam, &Options { min_thickness: 50.0, max_thickness: 65.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0 }).unwrap();
         assert_eq!(a.pairs.len(), 1, "{:?}", a.pairs);
         assert_eq!(a.pairs[0].confidence, Confidence::Review, "{:?}", a.pairs[0]);
         assert!(a.pairs[0].notes.iter().any(|n| n.starts_with("blocked")), "{:?}", a.pairs[0]);
@@ -5598,7 +5618,7 @@ mod tests {
         // ring's faces misses a band 2 tall along the axis, and round a radius of 3 or 5 leaves
         // the cylinder by far more than half of it. The ring is still one round wall 2 thick.
         let part = union(&cuboid([-10.0, -10.0, 0.0], [9990.0, 10.0, 2.0]), &tube(3.0, 5.0, 2.0, 4.0));
-        let loose = Options { min_thickness: 0.0, max_thickness: 2.5, min_aspect: 0.0, tolerance: 0.0 };
+        let loose = Options { min_thickness: 0.0, max_thickness: 2.5, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0 };
         let a = analyze(&part, &loose).unwrap();
         let round: Vec<&Pair> = a.pairs.iter().filter(|p| p.is_round()).collect();
         assert_eq!(round.len(), 1, "{:?}", a.pairs);
@@ -5619,7 +5639,7 @@ mod tests {
         // (14) face each other 6 apart over the same length, but the faces at 10 and 12 lie
         // between them over it: air between two walls, not one wall 6 thick.
         let part = union(&union(&tube(8.0, 10.0, 0.0, 50.0), &tube(12.0, 14.0, 0.0, 50.0)), &tube(8.0, 14.0, 50.0, 52.0));
-        let loose = Options { min_thickness: 0.0, max_thickness: 7.0, min_aspect: 0.0, tolerance: 0.0 };
+        let loose = Options { min_thickness: 0.0, max_thickness: 7.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0 };
         let a = analyze(&part, &loose).unwrap();
         let across: Vec<&Pair> = a.pairs.iter().filter(|p| p.is_round() && (p.thickness - 6.0).abs() < 1e-9).collect();
         assert!(!across.is_empty(), "{:?}", a.pairs);
@@ -5647,7 +5667,7 @@ mod tests {
         let round =
             extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::new(0.0, 0.0), 14.0), holes: vec![] }], 10.0, 20.0).unwrap().pop().unwrap();
         let part = union(&tube(8.0, 20.0, 0.0, 10.0), &round);
-        let loose = Options { min_thickness: 0.0, max_thickness: 7.0, min_aspect: 0.0, tolerance: 0.0 };
+        let loose = Options { min_thickness: 0.0, max_thickness: 7.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0 };
         let a = analyze(&part, &loose).unwrap();
         assert!(!a.pairs.iter().any(Pair::is_round), "{:?}", a.pairs);
         let apart = a.leftovers.iter().filter(|l| matches!(l.reason, Reason::NoOverlap { gap } if (gap - 6.0).abs() < 1e-9)).count();

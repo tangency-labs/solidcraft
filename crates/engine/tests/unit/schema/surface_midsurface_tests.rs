@@ -691,10 +691,16 @@ fn leftovers_with(a: &Value, reason: &str) -> usize {
 
 /// The one freeform pair of `pairs`, checked exact, confident and `t` thick within `within`.
 fn one_exact_wall(pairs: &[Value], t: f64, within: f64) -> Value {
+    one_wall(pairs, t, within, true)
+}
+
+/// The one freeform pair of `pairs`, checked confident, `t` thick within `within`, its sheet
+/// within the tolerance, and `exact` or proved.
+fn one_wall(pairs: &[Value], t: f64, within: f64, exact: bool) -> Value {
     assert_eq!(pairs.len(), 1, "{pairs:?}");
     let p = pairs[0].clone();
     assert_eq!(p.get("wall").and_then(Value::as_str), Some("freeform"), "{p}");
-    assert_eq!(p.get("exact").and_then(Value::as_bool), Some(true), "{p}");
+    assert_eq!(p.get("exact").and_then(Value::as_bool), Some(exact), "{p}");
     assert_eq!(p.get("confidence").and_then(Value::as_str), Some("high"), "{p}");
     assert!((num(&p, "thickness") - t).abs() <= within, "{p}");
     assert!(num(&p, "deviation") <= num(&p, "tolerance"), "{p}");
@@ -708,13 +714,18 @@ fn one_exact_wall(pairs: &[Value], t: f64, within: f64) -> Value {
 #[test]
 fn a_hollow_sphere_and_torus_give_their_exact_mid_surfaces() {
     use std::f64::consts::PI;
-    for (make, want) in [
-        (("solid.sphere", json!({"radius": 20, "body_name": "P"})), 4.0 * PI * 19.0 * 19.0),
-        (("solid.torus", json!({"major": 30, "minor": 8, "body_name": "P"})), 4.0 * PI * PI * 30.0 * 7.0),
+    // The pair's `area` is the mean of its faces' areas, the sheet's plus (t/2)^2 times the total
+    // Gaussian curvature (Steiner): 4 pi more for the sphere, the same for the torus (whose total
+    // curvature is 0).
+    for (make, want, curvature) in [
+        (("solid.sphere", json!({"radius": 20, "body_name": "P"})), 4.0 * PI * 19.0 * 19.0, 4.0 * PI),
+        (("solid.torus", json!({"major": 30, "minor": 8, "body_name": "P"})), 4.0 * PI * PI * 30.0 * 7.0, 0.0),
     ] {
         let mut s = design(&[make, ("solid.shell", json!({"body": "P", "faces": [], "thickness": 2}))]);
         let (pairs, _) = analysed(&mut s, "P", json!({}));
-        one_exact_wall(&pairs, 2.0, 1e-9);
+        let p = one_exact_wall(&pairs, 2.0, 1e-9);
+        let estimate = want + curvature;
+        assert!((num(&p, "area") - estimate).abs() <= 1e-6 * estimate, "{p} against {estimate}");
         let (area, _) = midsurface_area(&mut s, "P", json!({}));
         assert!((area - want).abs() <= 1e-6 * want, "{area} against {want}");
     }
@@ -753,15 +764,16 @@ fn a_shelled_frustum_gives_the_cone_halfway_between() {
 }
 
 /// The loft of two cubic splines, thickened 2 (#24360's case): the wall between the loft and its
-/// thickened offset is an offset wall by definition, its four side strips its rims, and the sheet
-/// is built. A ruled surface's Gauss curvature is at most 0, so by Steiner's formula the sheet
+/// thickened offset is proved an offset wall within the tolerance (the thickened face's offset
+/// definition is not kept in the body's record, so the proof is the certified one), its four side
+/// strips its rims, and the sheet is built. A ruled surface's Gauss curvature is at most 0, so by Steiner's formula the sheet
 /// halfway (A(1) = (A(0) + A(2)) / 2 - integral of K) is no smaller than the mean of the two
 /// faces' areas (the pair's `area`) and, the loft twisting little, within a percent of it.
 #[test]
 fn a_thickened_spline_loft_gives_its_mid_sheet() {
     let mut s = design(&spline_loft([[0, 6], [10, -9], [20, 12], [30, 3]]));
     let (pairs, a) = analysed(&mut s, "Body1", json!({}));
-    let p = one_exact_wall(&pairs, 2.0, 1e-6);
+    let p = one_wall(&pairs, 2.0, 1e-5, false);
     assert_eq!(leftovers_with(&a, "rim"), 4, "{a}");
     let (area, warning) = midsurface_area(&mut s, "Body1", json!({}));
     let mean = num(&p, "area");
@@ -775,7 +787,7 @@ fn a_thickened_spline_loft_gives_its_mid_sheet() {
 fn a_thickened_extruded_spline_gives_the_mean_area() {
     let mut s = design(&spline_loft([[0, 0], [10, 15], [20, -15], [30, 0]]));
     let (pairs, _) = analysed(&mut s, "Body1", json!({}));
-    let p = one_exact_wall(&pairs, 2.0, 1e-6);
+    let p = one_wall(&pairs, 2.0, 1e-5, false);
     let (area, _) = midsurface_area(&mut s, "Body1", json!({}));
     let mean = num(&p, "area");
     assert!((area - mean).abs() <= 1e-4 * mean, "{area} against {mean}");

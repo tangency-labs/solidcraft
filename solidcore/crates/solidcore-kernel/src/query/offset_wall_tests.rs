@@ -230,12 +230,19 @@ fn a_plates_top_and_bottom_are_candidates_and_far_faces_are_not() {
 #[test]
 fn points_inside_a_plate_lie_in_its_wall_and_points_outside_do_not() {
     let mut k = kernel();
-    let (b, top, bottom) = plate(&mut k);
+    let (mut b, top, bottom) = plate(&mut k);
+    let faces = [top, bottom];
     let inside = [Point3::new(10.0, 10.0, 1.0), Point3::new(3.0, 17.0, 0.5)];
-    assert!(wall_holds(&k, &b, [top, bottom], 2.0, &inside, 1e-6).unwrap());
+    assert!(wall_holds(&k, &mut b, faces, 2.0, &inside, 1e-6).unwrap());
     let above = [Point3::new(10.0, 10.0, 1.0), Point3::new(10.0, 10.0, 5.0)];
-    assert!(!wall_holds(&k, &b, [top, bottom], 2.0, &above, 1e-6).unwrap());
-    assert!(wall_holds(&k, &b, [top, bottom], 2.0, &[], 1e-6).unwrap());
+    assert!(!wall_holds(&k, &mut b, faces, 2.0, &above, 1e-6).unwrap());
+    // beside the plate, between its planes: 5 past its side, more than a wall's thickness
+    let beside = [Point3::new(25.0, 10.0, 1.0)];
+    assert!(!wall_holds(&k, &mut b, faces, 2.0, &beside, 1e-6).unwrap());
+    // on its side face, at the rim: in the wall
+    let rim = [Point3::new(20.0, 10.0, 1.0)];
+    assert!(wall_holds(&k, &mut b, faces, 2.0, &rim, 1e-6).unwrap());
+    assert!(wall_holds(&k, &mut b, faces, 2.0, &[], 1e-6).unwrap());
     for (t, s) in [
         (0.0, 1e-6),
         (f64::NAN, 1e-6),
@@ -243,10 +250,61 @@ fn points_inside_a_plate_lie_in_its_wall_and_points_outside_do_not() {
         (2.0, f64::INFINITY),
     ] {
         assert!(
-            wall_holds(&k, &b, [top, bottom], t, &inside, s).is_err(),
+            wall_holds(&k, &mut b, faces, t, &inside, s).is_err(),
             "{t} {s}"
         );
     }
+}
+
+/// A plate 2 thick with a hole 8 across: the hole's centre, halfway up, lies between the plate's
+/// planes but over the opening, 4 from the material, so not in the wall.
+#[test]
+fn a_point_over_an_opening_wider_than_the_wall_is_not_in_it() {
+    let mut k = kernel();
+    let slab = make_box(&mut k, [0.0, 0.0, 0.0], [20.0, 20.0, 2.0]);
+    let bore = create_cylinder(&mut k, Point3::new(10.0, 10.0, -1.0), 4.0, 4.0).unwrap();
+    let mut b = boolean_difference(&mut k, slab, bore).unwrap();
+    let top = flat_at(&k, &b, 2.0, 0.0, 20.0);
+    let bottom = flat_at(&k, &b, 0.0, 0.0, 20.0);
+    let faces = [top, bottom];
+    assert!(!wall_holds(
+        &k,
+        &mut b,
+        faces,
+        2.0,
+        &[Point3::new(10.0, 10.0, 1.0)],
+        1e-6
+    )
+    .unwrap());
+    assert!(wall_holds(&k, &mut b, faces, 2.0, &[Point3::new(2.0, 2.0, 1.0)], 1e-6).unwrap());
+    // the plate's wall is whole: each face's hole lies across from the other's
+    let r = read_wall(&k, &mut b, top, bottom, &LIMITS)
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.holes, [1, 1]);
+    assert!(r.whole(), "{r:?}");
+}
+
+/// The same plate with the hole through the top face only, 1 deep, and another through the
+/// bottom only, 1 deep, elsewhere: one hole each, but not across from each other, so the hole
+/// edges meet the other face's material and the wall is not whole.
+#[test]
+fn openings_that_do_not_lie_across_from_each_other_are_not_one_wall() {
+    let mut k = kernel();
+    let slab = make_box(&mut k, [0.0, 0.0, 0.0], [20.0, 20.0, 2.0]);
+    let up = create_cylinder(&mut k, Point3::new(6.0, 6.0, 1.0), 2.0, 2.0).unwrap();
+    let down = create_cylinder(&mut k, Point3::new(14.0, 14.0, -1.0), 2.0, 2.0).unwrap();
+    let once = boolean_difference(&mut k, slab, up).unwrap();
+    let mut b = boolean_difference(&mut k, once, down).unwrap();
+    let top = flat_at(&k, &b, 2.0, 0.0, 20.0);
+    let bottom = flat_at(&k, &b, 0.0, 0.0, 20.0);
+    let r = read_wall(&k, &mut b, top, bottom, &LIMITS)
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.holes, [1, 1]);
+    assert!(!r.whole(), "{r:?}");
+    let [a, c] = r.sides;
+    assert!(a.edges_met < a.edges && c.edges_met < c.edges, "{r:?}");
 }
 
 #[test]
@@ -290,4 +348,35 @@ fn hostile_limits_and_one_face_twice_are_refused() {
             "{limits:?}"
         );
     }
+}
+
+/// The ball halfway through a plate is proved clear of the face across; the same centre with a
+/// radius past the gap is not.
+#[test]
+fn a_ball_in_a_plate_is_proved_clear_of_the_face_across() {
+    let mut k = kernel();
+    let (b, top, bottom) = plate(&mut k);
+    let (ft, ot) = wall_face(&k, &b, top).unwrap().unwrap();
+    let (fb, ob) = wall_face(&k, &b, bottom).unwrap().unwrap();
+    let (st, sb) = (
+        Side {
+            face: &ft,
+            outward: ot,
+        },
+        Side {
+            face: &fb,
+            outward: ob,
+        },
+    );
+    let mid = ft.uv_domain.mid();
+    let ball = medial_ball(&k, &st, [mid.x, mid.y], &sb, [0.0, 0.0], 10.0, 1e-9)
+        .unwrap()
+        .unwrap();
+    assert!((ball.radius - 1.0).abs() < 1e-9 && ball.square, "{ball:?}");
+    assert!(ball_clear_of(&k, &ball, &sb, 1e-6).unwrap());
+    let too_big = Ball {
+        radius: 1.5,
+        ..ball
+    };
+    assert!(!ball_clear_of(&k, &too_big, &sb, 1e-6).unwrap());
 }

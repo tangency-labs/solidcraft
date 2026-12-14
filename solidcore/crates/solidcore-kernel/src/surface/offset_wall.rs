@@ -22,11 +22,13 @@
 //! `docs/offset-and-shell.md` §4). Parallel planes, coaxial cylinders, concentric spheres, coaxial
 //! cones of one half-angle and tori of one centre, axis and major radius are such walls, and so is
 //! every sheet a thicken or a shell makes. [`offset_relation`] decides whether a wall is one:
-//! - in closed form for two analytic faces ([`analytic_thickness`]): exact;
+//! - in closed form for two analytic faces ([`analytic_thickness`]): exact, with a bound from how
+//!   far the two lie from exactly aligned over the wall (0 when they are);
 //! - by definition, when one face carries an [`OffsetDefinition`] whose base is the other face's
 //!   surface, or both carry one on one base (a thicken's or a shell's sheet): exact, within the
 //!   definitions' own certified bounds;
-//! - otherwise by a proof: `G`, the certified offset of `A` by the wall's thickness `t`
+//! - otherwise by a proof (`A` the face without a definition, where one has one): `G`, the
+//!   certified offset of `A` by the wall's thickness `t`
 //!   ([`certified_offset`]: within `e_G` of `A - t n`), lies within `e_P` of `B`
 //!   ([`certify_nurbs_within_tolerance`]: a Bernstein convex-hull bound in both directions, no
 //!   sampling). `B` then lies within `e = e_G + e_P` (with each face's own certified bound) of
@@ -47,10 +49,9 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::nurbs::geom::Rectangle;
-use crate::nurbs::srf_basic::Surface as Nurb;
-use crate::nurbs::srf_tool::p1::extract_patch;
+use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
+use crate::nurbs::srf_tool::p1::{extract_patch, insert_knots};
 use crate::offset::construction::sheets::certified_offset;
-use crate::query::distance_bound::surface_distance_lower_bound;
 use crate::surface::bspline_coincide::{
     certify_nurbs_full_coincidence, certify_nurbs_within_tolerance,
 };
@@ -114,29 +115,6 @@ pub struct Ball {
 /// search's own convergence, far below any angle a surface's end makes.
 pub const SQUARE_SINE: f64 = 1e-6;
 
-/// Whether no point of `b`'s surface over its parameter box comes nearer `ball`'s centre than its
-/// radius less `margin`: a certified lower bound of the distance ([`surface_distance_lower_bound`],
-/// Bézier pieces subdivided until the bound reaches that or its budget runs out). The ball's
-/// contact is the nearest point a local search found; this proves no other part of the surface
-/// lies inside the ball by more than `margin`. `false` where the bound falls short or is refused.
-///
-/// # Errors
-/// The kernel's cancellation.
-pub fn ball_clear_of(k: &Kernel, ball: &Ball, b: &Side<'_>, margin: f64) -> Result<bool> {
-    let want = (ball.radius - margin).max(0.0);
-    match surface_distance_lower_bound(
-        k,
-        &b.face.surface,
-        Some(&b.face.uv_domain),
-        ball.centre,
-        want,
-    ) {
-        Ok(lower) => Ok(lower >= want),
-        Err(e) if e.is_cancelled() => Err(e),
-        Err(_) => Ok(false),
-    }
-}
-
 /// Whether the ball of centre `c` touches the surface at `contact`, whose unit normal is `n`,
 /// square ([`Ball::square`]).
 fn touches_square(c: Point3, contact: Point3, n: Vec3) -> bool {
@@ -150,7 +128,7 @@ fn touches_square(c: Point3, contact: Point3, n: Vec3) -> bool {
 /// Newton steps kept inside a bracket that every step narrows (a bisection where Newton would
 /// leave it), from `guess` on `b`. The distance to `b` is the nearest point of `b`'s surface over
 /// its parameter box ([`fe::nearest`]), each search seeded from the last foot: a local search,
-/// which [`ball_clear_of`] proves where it matters.
+/// which [`crate::query::offset_wall::ball_clear_of`] proves where it matters.
 ///
 /// `Ok(None)` is an answer: `p` already lies on `b` (no wall), or no ball of radius up to `reach`
 /// touches `b` (no face across within `2 reach`).
@@ -215,9 +193,10 @@ pub fn medial_ball(
                 square: touches_square(c, foot.point, contact_n),
             }));
         }
-        // g' = -(e . inward) - 1, e the unit vector from the foot to the centre
+        // g' = e . inward - 1, e the unit vector from the foot to the centre (the centre moves
+        // along `inward`, and the distance grows at the rate it moves away from the foot)
         let slope = if foot.distance > 0.0 {
-            -((c - foot.point) * (1.0 / foot.distance)).dot(inward) - 1.0
+            ((c - foot.point) * (1.0 / foot.distance)).dot(inward) - 1.0
         } else {
             -1.0
         };
@@ -243,7 +222,8 @@ pub fn medial_ball(
 pub enum Relation {
     /// The second face is the first's offset by `thickness` into the material, by closed form or
     /// by definition: the wall is `thickness ± bound` thick everywhere, `bound` the faces'
-    /// certified bounds against their definitions (0 for analytic faces).
+    /// certified bounds against their definitions, or for analytic faces how far from exactly
+    /// aligned they lie over the wall (0 for faces aligned exactly).
     Exact {
         /// The wall's thickness.
         thickness: f64,
@@ -285,6 +265,15 @@ impl Relation {
 /// cylinders. `None` for two surfaces that are not, or not both analytic, or one on the other.
 #[must_use]
 pub fn analytic_thickness(k: &Kernel, a: &Surface, b: &Surface) -> Option<f64> {
+    analytic_wall(k, a, b).map(|(t, _)| t)
+}
+
+/// [`analytic_thickness`], with how far the two surfaces are from exactly aligned, as the terms
+/// of a bound on how far the wall's thickness departs from it over a span `s` (mm):
+/// `offset + slope s`. `offset` is how far the centres or lines lie apart (and the tori's ring
+/// radii differ), `slope` the sine of the angle between the normals or axes (and the cones'
+/// tangents' difference). Both are 0 for surfaces aligned exactly.
+fn analytic_wall(k: &Kernel, a: &Surface, b: &Surface) -> Option<(f64, [f64; 2])> {
     let (ia, ib) = (
         AnalyticSupport::of(a)?.implicit(),
         AnalyticSupport::of(b)?.implicit(),
@@ -293,7 +282,7 @@ pub fn analytic_thickness(k: &Kernel, a: &Surface, b: &Surface) -> Option<f64> {
     let sin_tol = det::sin(tol.ang_tol_rad());
     let zone = tol.zone_tol_3d;
     let parallel = |x: Vec3, y: Vec3| x.cross(y).length() <= sin_tol;
-    let thickness = match (ia, ib) {
+    let thickness: (f64, [f64; 2]) = match (ia, ib) {
         (
             Implicit::Plane {
                 origin: oa,
@@ -303,7 +292,7 @@ pub fn analytic_thickness(k: &Kernel, a: &Surface, b: &Surface) -> Option<f64> {
                 normal: nb,
                 origin: ob,
             },
-        ) if parallel(na, nb) => (ob - oa).dot(na).abs(),
+        ) if parallel(na, nb) => ((ob - oa).dot(na).abs(), [0.0, na.cross(nb).length()]),
         (
             Implicit::Cone {
                 origin: oa,
@@ -324,7 +313,13 @@ pub fn analytic_thickness(k: &Kernel, a: &Surface, b: &Surface) -> Option<f64> {
                 return None;
             }
             let rb_at_oa = rb + tb * (oa - ob).dot(ab);
-            (rb_at_oa - ra).abs() / (1.0 + ta * ta).sqrt()
+            (
+                (rb_at_oa - ra).abs() / (1.0 + ta * ta).sqrt(),
+                [
+                    (ob - oa).cross(aa).length(),
+                    aa.cross(ab).length() + (s * tb - ta).abs(),
+                ],
+            )
         }
         (
             Implicit::Sphere {
@@ -335,7 +330,7 @@ pub fn analytic_thickness(k: &Kernel, a: &Surface, b: &Surface) -> Option<f64> {
                 centre: cb,
                 radius: rb,
             },
-        ) if (ca - cb).length() <= zone => (ra - rb).abs(),
+        ) if (ca - cb).length() <= zone => ((ra - rb).abs(), [(ca - cb).length(), 0.0]),
         (
             Implicit::Torus {
                 centre: ca,
@@ -349,12 +344,29 @@ pub fn analytic_thickness(k: &Kernel, a: &Surface, b: &Surface) -> Option<f64> {
                 major: mb,
                 minor: nb,
             },
-        ) if (ca - cb).length() <= zone && parallel(aa, ab) && (ma - mb).abs() <= zone => {
-            (na - nb).abs()
-        }
+        ) if (ca - cb).length() <= zone && parallel(aa, ab) && (ma - mb).abs() <= zone => (
+            (na - nb).abs(),
+            [(ca - cb).length() + (ma - mb).abs(), aa.cross(ab).length()],
+        ),
         _ => return None,
     };
-    (thickness.is_finite() && thickness > zone).then_some(thickness)
+    let (t, terms) = thickness;
+    (t.is_finite() && t > zone).then_some((t, terms))
+}
+
+/// The diagonal of the box that holds both sides' surfaces over their parameter boxes (certified
+/// boxes): a span no two points of the wall lie farther apart than. `None` where a box is refused.
+fn span(k: &Kernel, a: &Side<'_>, b: &Side<'_>) -> Option<f64> {
+    let boxed = |s: &Side<'_>| {
+        s.face
+            .surface
+            .certified_bounding_box(k, &s.face.uv_domain)
+            .ok()
+            .flatten()
+    };
+    let both = boxed(a)?.union(&boxed(b)?);
+    let d = (both.max - both.min).length();
+    d.is_finite().then_some(d)
 }
 
 /// `s`'s NURBS form over `box_`, its own patch cut out by knot insertion ([`extract_patch`]);
@@ -390,12 +402,61 @@ fn patch(k: &Kernel, s: &Surface, box_: &Extent2d) -> Option<Nurb> {
     .ok()
 }
 
+/// The distinct knots strictly inside `knots` (a clamped knot vector), carried by the affine map
+/// of its ends onto `to`, that `to` (another clamped vector) does not already have: what refines
+/// `to`'s surface to break wherever `knots`' does.
+fn knots_to_add(knots: &[f64], to: &[f64]) -> Vec<f64> {
+    let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) =
+        (knots.first(), knots.last(), to.first(), to.last())
+    else {
+        return Vec::new();
+    };
+    if !(a1 > a0 && b1 > b0) {
+        return Vec::new();
+    }
+    let near = 1e-12 * (b1 - b0);
+    let mut out: Vec<f64> = Vec::new();
+    for &t in knots {
+        let x = b0 + (t - a0) / (a1 - a0) * (b1 - b0);
+        let inside = x > b0 + near && x < b1 - near;
+        let new = !to.iter().chain(&out).any(|y| (x - y).abs() <= near);
+        if inside && new {
+            out.push(x);
+        }
+    }
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+/// `s` refined, by knot insertion (the same surface, exactly), to break wherever `other` does in
+/// its parameters carried onto `s`'s: two nets with a piece for each other's piece, which the
+/// proximity proof ([`certify_nurbs_within_tolerance`]) needs where one is far finer than the
+/// other (it splits a piece at each of the other's knots, to a set depth). `s` as it is where an
+/// insertion is refused.
+fn with_knots_of(s: &Nurb, other: &Nurb) -> Nurb {
+    let mut out = s.clone();
+    for (dir, x) in [
+        (Direction::U, knots_to_add(other.u_knots(), s.u_knots())),
+        (Direction::V, knots_to_add(other.v_knots(), s.v_knots())),
+    ] {
+        if x.is_empty() {
+            continue;
+        }
+        if let Ok(refined) = insert_knots(&out, &x, dir) {
+            out = refined;
+        }
+    }
+    out
+}
+
 /// Whether `x` and `y` are one surface: their NURBS forms over their whole natural domains are
 /// proved identical, exactly ([`certify_nurbs_full_coincidence`], an affine parameter map and a
 /// rational identity of their Bernstein coefficients, no tolerance).
 fn same_surface(k: &Kernel, x: &Surface, y: &Surface) -> bool {
-    let form = |s: &Surface| as_b_spline(k, s).ok().flatten();
-    let (Some(fx), Some(fy)) = (form(x), form(y)) else {
+    let (Some(fx), Some(fy)) = (
+        as_b_spline(k, x).ok().flatten(),
+        as_b_spline(k, y).ok().flatten(),
+    ) else {
         return false;
     };
     let (Some(nx), Some(ny)) = (fx.gw_nurb(), fy.gw_nurb()) else {
@@ -412,9 +473,18 @@ fn definition(s: &Surface) -> Option<&OffsetDefinition> {
 /// The thickness `x` and `y`'s definitions give, when one is the other's offset by definition: a
 /// sheet defined as an offset of the other face's surface, or two sheets defined on one base
 /// (their distances along the base's normal differ by the thickness, or add to it where the base's
-/// normal turned with the parameters of one). The candidate nearest `estimate`, with the two
-/// faces' certified bounds.
-fn defined_thickness(k: &Kernel, x: &Surface, y: &Surface, estimate: f64) -> Option<(f64, f64)> {
+/// normal turned with the parameters of one): the one candidate within `budget` and the two
+/// faces' certified bounds of `estimate`, with those bounds. `None` where none is, or more than
+/// one is: the definitions do not say which way the bases' normals run, and the estimate (the
+/// balls' reading) must then tell the sum from the difference, which it cannot when both lie
+/// within the budget of it.
+fn defined_thickness(
+    k: &Kernel,
+    x: &Surface,
+    y: &Surface,
+    estimate: f64,
+    budget: f64,
+) -> Option<(f64, f64)> {
     let bounds = x.certified_bound() + y.certified_bound();
     let mut candidates: Vec<f64> = Vec::new();
     if let Some(d) = definition(y) {
@@ -433,11 +503,21 @@ fn defined_thickness(k: &Kernel, x: &Surface, y: &Surface, estimate: f64) -> Opt
             candidates.push((dx.distance() + dy.distance()).abs());
         }
     }
-    candidates
-        .into_iter()
-        .filter(|t| t.is_finite() && *t > 0.0)
-        .min_by(|p, q| (p - estimate).abs().total_cmp(&(q - estimate).abs()))
-        .map(|t| (t, bounds))
+    one_near(&candidates, estimate, budget, bounds).map(|t| (t, bounds))
+}
+
+/// The one of `candidates` (finite and positive) within `budget + bounds` of `estimate`; `None`
+/// with none, or with two that differ by more than `bounds` (the same value found twice is one).
+fn one_near(candidates: &[f64], estimate: f64, budget: f64, bounds: f64) -> Option<f64> {
+    let mut near = candidates
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite() && *t > 0.0 && (t - estimate).abs() <= budget + bounds);
+    let first = near.next()?;
+    if near.any(|t| (t - first).abs() > bounds) {
+        return None;
+    }
+    Some(first)
 }
 
 /// Whether the wall between `a` and `b` is an offset wall, and how that is known (module docs):
@@ -470,24 +550,39 @@ pub fn offset_relation(
     }
     k.check_cancelled(OP_RELATION)?;
     let (sa, sb) = (&a.face.surface, &b.face.surface);
-    if let Some(t) = analytic_thickness(k, sa, sb) {
-        return Ok(if (t - thickness).abs() <= budget {
-            Relation::Exact {
-                thickness: t,
-                bound: 0.0,
-            }
+    if let Some((t, [offset, slope])) = analytic_wall(k, sa, sb) {
+        // exactly aligned: bound 0; aligned within the tolerances: their effect over the wall
+        let bound = if slope == 0.0 {
+            Some(offset)
         } else {
-            Relation::Unproved
-        });
-    }
-    if let Some((t, bound)) = defined_thickness(k, sa, sb, thickness) {
-        if (t - thickness).abs() <= budget + bound {
-            return Ok(Relation::Exact {
+            span(k, a, b).map(|d| offset + slope * d)
+        };
+        return Ok(match bound {
+            Some(bound) if (t - thickness).abs() <= budget && bound <= budget => Relation::Exact {
                 thickness: t,
                 bound,
-            });
-        }
+            },
+            _ => Relation::Unproved,
+        });
     }
+    if let Some((t, bound)) = defined_thickness(k, sa, sb, thickness, budget) {
+        return Ok(Relation::Exact {
+            thickness: t,
+            bound,
+        });
+    }
+    // The proof offsets one face's net. A face kept with a definition has a net within its bound
+    // of it in position, but not in normal, so its offset could stray past that: the face without
+    // a definition is the one offset, and with both kept, there is no proof.
+    let (a, b) = match (
+        sa.offset_definition().is_some(),
+        sb.offset_definition().is_some(),
+    ) {
+        (false, _) => (a, b),
+        (true, false) => (b, a),
+        (true, true) => return Ok(Relation::Unproved),
+    };
+    let (sa, sb) = (&a.face.surface, &b.face.surface);
     let (Some(pa), Some(pb)) = (
         patch(k, sa, &a.face.uv_domain),
         patch(k, sb, &b.face.uv_domain),
@@ -507,7 +602,12 @@ pub fn offset_relation(
         return Ok(Relation::Unproved);
     }
     Ok(
-        match certify_nurbs_within_tolerance(&g.surface, &pb, left, true) {
+        match certify_nurbs_within_tolerance(
+            &with_knots_of(&g.surface, &pb),
+            &with_knots_of(&pb, &g.surface),
+            left,
+            true,
+        ) {
             Some(e) => Relation::Certified {
                 thickness,
                 bound: g.bound + e + own,

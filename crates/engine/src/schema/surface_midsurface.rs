@@ -206,11 +206,15 @@ pub struct MidsurfacePair {
     /// grid of points of both faces: a sample, not a bound); `draft` the largest angle its faces'
     /// normals lean from straight apart; `thickness_origin` a point of its mid-surface; `area` the
     /// mean of its faces' areas, times `coverage`, the share of the points read that met the other
-    /// face.
+    /// face. That mean is an estimate for the aspect, read before the sheet is made: it differs
+    /// from the sheet's own area by `t² / 4` times the wall's total Gaussian curvature (Steiner's
+    /// formula; 0 on a developable wall, 4π on a whole sphere, so 1448π against the sheet's 1444π
+    /// mm² for radii 20 and 18).
     pub wall: String,
     /// For a freeform wall: whether one face is the other's offset exactly (concentric spheres,
-    /// coaxial cones of one angle, tori of one ring, or a thickened or shelled sheet and its base),
-    /// rather than proved within `deviation` (a fitted or exchanged face).
+    /// coaxial cones of one angle, tori of one ring, or a sheet whose offset definition the body
+    /// still carries), rather than proved within `deviation` (a fitted or exchanged face, and a
+    /// thickened or shelled spline sheet read back from the design, which keeps its net only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact: Option<bool>,
     /// For a freeform wall one face of which is proved the other's offset: the proved bound on how
