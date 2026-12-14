@@ -361,6 +361,7 @@ In the export dialog the setting shows as set by the organization. The person's 
       <string id="Theme_gruvbox-light">Gruvbox Light</string>
       <string id="Theme_high-contrast">High Contrast</string>
       <string id="Theme_nord">Nord</string>
+      <string id="Theme_nord-light">Nord Light</string>
       <string id="Theme_nosferatu">Nosferatu</string>
       <string id="Theme_okibi">Okibi</string>
       <string id="Theme_one-dark">One Dark</string>
