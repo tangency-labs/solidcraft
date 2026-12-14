@@ -202,6 +202,43 @@ impl Body {
         Some(&*self.held)
     }
 
+    /// For tests: whether another kernel holds this body and its record was made, and how many
+    /// times the record was read. The stub's body is always another kernel's, and the stub makes
+    /// no record of it ([`Body::try_record`] refuses), so: held, not made, never read.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn held_record_reads(&self) -> Option<(bool, u64)> {
+        Some((false, 0))
+    }
+
+    /// For tests: whether the body keeps a kernel form now. The stub makes none.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn holds_kernel_form(&self) -> bool {
+        false
+    }
+
+    /// Whether this body's lazily placed record has been moved. The stub places no record lazily.
+    #[must_use]
+    pub fn lazy_move_made(&self) -> bool {
+        false
+    }
+
+    /// For tests: this body with a ready record. The stub's body holds no record of its own, so
+    /// a clone, as the solidcore build's would be of a body another kernel holds.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_ready_for_tests(&self) -> Body {
+        self.clone()
+    }
+
+    /// A copy of this body that keeps its display plan for reuse: the stub makes no plan, and the
+    /// solidcore build gives a body another kernel holds back as it is, so a clone.
+    #[must_use]
+    pub fn keeping_plans(&self) -> Body {
+        self.clone()
+    }
+
     /// Its faces, as its kernel counts them.
     #[must_use]
     pub fn face_count(&self) -> usize {
@@ -1152,6 +1189,19 @@ impl Body {
         unanswered("Body::face_boxes", None)
     }
 
+    /// Which faces' boxes lie within `tol` of `p`: none in the stub build.
+    #[must_use]
+    pub fn faces_near(&self, _p: Vec3, _tol: f64) -> Option<Vec<bool>> {
+        unanswered("Body::faces_near", None)
+    }
+
+    /// Whether blends made in one call on `before` kept to their copies: never in the stub
+    /// build, so the copies are blended one by one.
+    #[must_use]
+    pub fn blends_kept_apart_from(&self, _before: &Body, _copies: &[Vec<Vec3>]) -> bool {
+        unanswered("Body::blends_kept_apart_from", false)
+    }
+
     /// The face within `tol` of `p`: none in the stub build.
     #[must_use]
     pub fn face_at(&self, _p: Vec3, _tol: f64) -> Option<usize> {
@@ -1385,6 +1435,14 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it plans no face.
     pub fn mesh_plan_shared(&self, _t: &MeshTolerance) -> Result<Arc<solidcraft_kernel_api::TessPlan>> {
+        refused("a tessellation plan")
+    }
+
+    /// The body's tessellation plan at `t`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it plans no face.
+    pub fn mesh_plan(&self, _t: &MeshTolerance) -> Result<solidcraft_kernel_api::TessPlan> {
         refused("a tessellation plan")
     }
 
@@ -1916,6 +1974,22 @@ pub fn mesh_body(_positions: &[Vec3], _triangles: &[[u32; 3]]) -> Result<Body> {
     refused("mesh body")
 }
 
+/// A mesh body from triangles with independent shading normals per triangle corner.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mesh_body_with_normals(_positions: &[Vec3], _triangles: &[[u32; 3]], _normals: &[[Vec3; 3]]) -> Result<Body> {
+    refused("mesh body")
+}
+
+/// The tolerance a body of size `size` is displayed at: a chord of a thousandth of it, at least a
+/// micron, and [`solidcraft_kernel_api::DISPLAY_ANGLE`] ([`MeshTolerance::display_of`], as the
+/// solidcore build's).
+#[must_use]
+pub fn display_tolerance(size: f64) -> MeshTolerance {
+    MeshTolerance::display_of(size)
+}
+
 /// A mesh body from triangles with their corner normals and the fan diagonals a reader marked.
 ///
 /// # Errors
@@ -2076,7 +2150,8 @@ pub fn guard<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
 
 /// The stub build's face offsets, as `solidcraft_kernel::surfaces` in the solidcore build.
 pub mod surfaces {
-    use super::{Body, Result, refused};
+    use super::{Body, Plane, Region2, Result, Vec3, refused};
+    use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
     /// Faces `picked` of `body` offset by `distance`, stitched within `tolerance`.
     ///
@@ -2084,6 +2159,22 @@ pub mod surfaces {
     /// Always, in the stub build.
     pub fn offset_faces(_body: &Body, _picked: &[usize], _distance: f64, _tolerance: f64) -> Result<Body> {
         refused("offset")
+    }
+
+    /// The slab between offsets `lo` and `hi` of the part of face `face` under the profiles.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn emboss_slab_under(
+        _body: &Body,
+        _face: usize,
+        _at: Vec3,
+        _plane: &Plane,
+        _regions: &[Region2],
+        _lo: f64,
+        _hi: f64,
+    ) -> Result<std::result::Result<Body, NoCroppedSlab>> {
+        refused("emboss")
     }
 }
 
@@ -2586,5 +2677,38 @@ mod tests {
 
     fn export_mesh_refuses(body: &Body) -> bool {
         body.export_mesh(&MeshSpec::chord(0.01)).is_err() && body.export_mesh_with(&MeshSpec::chord(0.01), PlanarFaces::Compact).is_err()
+    }
+
+    /// The names the solidcore build's tests read a body by answer as the stub's body is: held by
+    /// another kernel, with no record made or read, no kernel form, no lazy move and no plan;
+    /// its STEP and split are refused, and the display tolerance and the shared STEP files'
+    /// paths are the solidcore build's.
+    #[test]
+    fn test_reads_answer_for_a_held_body_with_no_record() {
+        let body = Body::held(std::sync::Arc::new(Held));
+        assert_eq!(body.held_record_reads(), Some((false, 0)));
+        assert!(body.try_record().is_err());
+        assert_eq!(body.held_record_reads(), Some((false, 0)), "a refused record is not a read");
+        assert!(!body.holds_kernel_form());
+        assert!(!body.lazy_move_made());
+        assert_eq!(body.into_ready_for_tests().face_count(), 6);
+        assert_eq!(body.keeping_plans().face_count(), 6);
+        assert!(body.mesh_plan(&MeshTolerance::chord(0.1)).is_err());
+        assert!(crate::step_export(&[&body], "test").is_err());
+        let tool = crate::SplitTool::Plane(Plane::XY);
+        assert!(crate::split_faces(&body, &[0], &tool).is_err());
+        assert!(crate::split_faces_with_map(&body, &[0], &tool).is_err());
+        assert!(crate::mesh_body_with_normals(&[], &[], &[]).is_err());
+        assert_eq!(crate::step_with_memory_to_spare(1, || 7), 7);
+        crate::forget_recent_step_imports();
+
+        let t = crate::display_tolerance(2500.0);
+        assert_eq!((t.chord, t.angle), (2.5, Some(solidcraft_kernel_api::DISPLAY_ANGLE)));
+        assert_eq!(crate::display_tolerance(0.1).chord, 1e-3, "a micron at least");
+        for path in
+            [crate::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH, crate::STEP_CYLINDER_SEAM_PATH, crate::STEP_PLATE_100_HOLES_PATH, crate::STEP_WASHER_PATH]
+        {
+            assert!(std::path::Path::new(path).is_file(), "{path}");
+        }
     }
 }

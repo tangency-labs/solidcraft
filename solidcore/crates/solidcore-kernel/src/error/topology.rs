@@ -91,6 +91,7 @@
 //! | [`TopologyFailure::LoopMatesDisagree`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopNotOnFace`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopOrientationUndecided`] | `SM_ERR` |
+//! | [`TopologyFailure::LoopPointOffSurface`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::LoopRecordWithoutEdgeuse`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopSplitFaceEarly`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopSplitNoFace`] | `SM_ERR` |
@@ -560,6 +561,15 @@ pub enum TopologyFailure {
     /// The orientation of a face's loop is undecided: its area is zero or unresolved, or
     /// the walk that measures it failed. Class `failed`.
     LoopOrientationUndecided,
+    /// A vertex loop's point the caller gave lies on none of the pieces (with a loop, so a
+    /// face) a creased surface is split into at its creases: `gap` from the nearest, past the
+    /// tolerance (not upstream, solidcraft#31818). [`ErrorKind::InvalidInput`].
+    LoopPointOffSurface {
+        /// The point.
+        at: [f64; 3],
+        /// Its distance from the nearest piece.
+        gap: f64,
+    },
     /// A loop record of the caller's data names no edge use that was built.
     /// [`ErrorKind::InvalidInput`].
     LoopRecordWithoutEdgeuse,
@@ -1318,6 +1328,7 @@ impl TopologyFailure {
             | Self::EdgeuseWithoutEdge
             | Self::InvalidValue(_)
             | Self::LoopIndexOutOfRange { .. }
+            | Self::LoopPointOffSurface { .. }
             | Self::NearSingularTrialInvalid
             | Self::NewPrimaryNotOnEdge
             | Self::NoBrepGiven
@@ -1468,6 +1479,7 @@ impl TopologyFailure {
             | Self::LoopJumpsInUv
             | Self::LoopMatesDisagree
             | Self::LoopNotOnFace
+            | Self::LoopPointOffSurface { .. }
             | Self::LoopRecordWithoutEdgeuse
             | Self::LoopWithoutNormal
             | Self::LoopsMisoriented
@@ -1762,6 +1774,11 @@ impl core::fmt::Display for TopologyFailure {
             Self::LoopOrientationUndecided => {
                 f.write_str("a loop's orientation on the face is undecided")
             }
+            Self::LoopPointOffSurface { at: [x, y, z], gap } => write!(
+                f,
+                "the vertex loop's point ({x}, {y}, {z}) lies on no piece of the creased surface \
+                 that bounds a face: it is {gap} from the nearest"
+            ),
             Self::LoopRecordWithoutEdgeuse => f.write_str("a loop record names no built edge use"),
             Self::LoopSplitFaceEarly => f.write_str("a face was split off before its loop closed"),
             Self::LoopSplitNoFace => f.write_str("the closed loop split off no new face"),

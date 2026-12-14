@@ -57,6 +57,20 @@ pub use solidcraft_kernel_solidcore::*;
 // The geometry-making operations the line above would re-export unmarked: each marks its family.
 #[cfg(feature = "solidcore")]
 mod unrouted;
+/// The stub build's paths of the STEP files the tests share, as the solidcore build names them:
+/// the same files (this crate sits beside crates/kernel-solidcore). Their texts, which the
+/// solidcore build stages as package inputs, are left to it: the stub reads no STEP.
+#[cfg(not(feature = "solidcore"))]
+pub const STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/block_edge_off_its_face.step");
+#[cfg(not(feature = "solidcore"))]
+#[doc = "As [`STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH`]: `tests/step-conformance/cylinder_seam.step`."]
+pub const STEP_CYLINDER_SEAM_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/cylinder_seam.step");
+#[cfg(not(feature = "solidcore"))]
+#[doc = "As [`STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH`]: `tests/step-conformance/plate_100_holes.step`."]
+pub const STEP_PLATE_100_HOLES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/plate_100_holes.step");
+#[cfg(not(feature = "solidcore"))]
+#[doc = "As [`STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH`]: `tests/step-conformance/washer.step`."]
+pub const STEP_WASHER_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/washer.step");
 /// The stub build's bodies built face by face, as `solidcraft_kernel::assemble`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::assemble;
@@ -75,7 +89,7 @@ pub use stub::edge_turn::{angle_between_deg, coaxial_overlap, cone_radius, dista
 pub use stub::eval_geometry::{CurveGeometry, FaceGeometry, edge_geometry, face_geometry};
 #[cfg(not(feature = "solidcore"))]
 pub use stub::export::{
-    ExportBody, ExportProduct, iges_export_bodies, iges_to_step_bytes, like_features, step_export_bodies, step_export_bodies_with_pmi,
+    ExportBody, ExportProduct, iges_export_bodies, iges_to_step_bytes, like_features, step_export, step_export_bodies, step_export_bodies_with_pmi,
     step_export_products, step_export_with_face_ids,
 };
 /// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
@@ -84,10 +98,11 @@ pub use stub::hlr;
 /// The stub build's check of an import's parts and its heals, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::import::{
-    HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, StepReading, finish_kept_imports, iges_native_system_bytes, import_trims,
-    records_digest, records_from_bodies, records_import, records_import_shared, records_import_shared_with_workers, records_noted, records_text,
-    set_iges_max_bytes, set_import_store, set_step_max_bytes, step_check_memory, step_import, step_import_selection_shared, step_import_shared,
-    step_import_shared_with_workers, step_import_unchecked, step_read_pmi, wait_for_kept_imports, with_import_store,
+    HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, StepReading, finish_kept_imports, forget_recent_step_imports,
+    iges_native_system, iges_native_system_bytes, import_trims, records_digest, records_from_bodies, records_import, records_import_shared,
+    records_import_shared_with_workers, records_noted, records_text, set_iges_max_bytes, set_import_store, set_step_max_bytes, step_check_memory,
+    step_import, step_import_selection_shared, step_import_shared, step_import_shared_with_workers, step_import_unchecked, step_read_pmi,
+    step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]

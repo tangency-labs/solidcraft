@@ -71,6 +71,14 @@ pub fn like_features(b: &Body) -> Result<Vec<Vec<RoundFeature>>> {
     refused("like features")
 }
 
+/// STEP text for the given bodies as one part, written as `system`.
+///
+/// # Errors
+/// Always, in the stub build: it writes no STEP.
+pub fn step_export(bodies: &[&Body], system: &str) -> Result<String> {
+    refused("STEP export")
+}
+
 /// A STEP export of `bodies` whose faces carry their ids, written as `system`.
 ///
 /// # Errors
