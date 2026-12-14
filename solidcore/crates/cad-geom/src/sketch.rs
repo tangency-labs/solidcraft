@@ -5,8 +5,7 @@
 //! One implementation: the applications' maths crate calls these for the same operations, and the
 //! code moved here unchanged, operation for operation, so results are bit-identical.
 
-use crate::vec_geom::Vec2Geom;
-use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE};
 
 /// Below this length a vector has no direction (the applications' shared `EPS`, 1e-9 mm).
 pub const DIRECTION_EPS: f64 = 1e-9;
@@ -446,7 +445,11 @@ fn edge_dir(first: Vec2, edge: Vec2) -> Vec2 {
 
 /// The side of the edge line a value sits on: `-1.0` where it is below, `1.0` on it or above.
 fn sign(x: f64) -> f64 {
-    if x < 0.0 { -1.0 } else { 1.0 }
+    if x < 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
 }
 
 /// The third corner of a three-point rectangle whose Width box holds a typed value (#29733):
@@ -605,7 +608,11 @@ pub fn loop_ends_onto_line(
                 (Seg2::Arc { .. }, Seg2::Arc { .. }) => return None,
                 (Seg2::Arc { center, radius, .. }, _) | (_, Seg2::Arc { center, radius, .. }) => {
                     let [q0, q1] = line_meets_circle(origin, d, center, radius)?;
-                    if q0.dist(p) <= q1.dist(p) { q0 } else { q1 }
+                    if q0.dist(p) <= q1.dist(p) {
+                        q0
+                    } else {
+                        q1
+                    }
                 }
                 _ => origin + d * d.dot(p - origin),
             };
@@ -788,7 +795,7 @@ pub fn same_closed_arc_circle(old: &[(Vec2, Vec2, Vec2)], fresh: &[(Vec2, Vec2, 
         return false;
     };
     let tol = 1e-8 * (1.0 + radius);
-    center.dist(new_center) <= tol && (radius - new_radius).abs() <= tol
+    len2d(center - new_center) <= tol && (radius - new_radius).abs() <= tol
 }
 
 /// Certify that counter-clockwise arcs partition one whole circle exactly once.
@@ -799,7 +806,7 @@ pub fn closed_arc_circle(arcs: &[(Vec2, Vec2, Vec2)]) -> Option<(Vec2, f64)> {
         return None;
     }
     let &(center, start, _) = arcs.first()?;
-    let radius = center.dist(start);
+    let radius = len2d(center - start);
     let tol = 1e-8 * (1.0 + radius);
     if !center.is_finite() || !radius.is_finite() || radius <= tol {
         return None;
@@ -809,24 +816,26 @@ pub fn closed_arc_circle(arcs: &[(Vec2, Vec2, Vec2)]) -> Option<(Vec2, f64)> {
         if !c.is_finite()
             || !a.is_finite()
             || !b.is_finite()
-            || c.dist(center) > tol
-            || (a.dist(center) - radius).abs() > tol
-            || (b.dist(center) - radius).abs() > tol
-            || a.dist(b) <= tol
+            || len2d(c - center) > tol
+            || (len2d(a - center) - radius).abs() > tol
+            || (len2d(b - center) - radius).abs() > tol
+            || len2d(a - b) <= tol
             || arcs
                 .iter()
-                .filter(|(_, next, _)| b.dist(*next) <= tol)
+                .filter(|(_, next, _)| len2d(b - *next) <= tol)
                 .count()
                 != 1
             || arcs
                 .iter()
-                .filter(|(_, _, prev)| a.dist(*prev) <= tol)
+                .filter(|(_, _, prev)| len2d(a - *prev) <= tol)
                 .count()
                 != 1
         {
             return None;
         }
-        sweep += ((b - center).angle() - (a - center).angle()).rem_euclid(std::f64::consts::TAU);
+        sweep += (crate::det::atan2(b.y - center.y, b.x - center.x)
+            - crate::det::atan2(a.y - center.y, a.x - center.x))
+        .rem_euclid(std::f64::consts::TAU);
     }
     ((sweep - std::f64::consts::TAU).abs() <= 1e-8).then_some((center, radius))
 }

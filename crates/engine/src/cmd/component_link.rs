@@ -4895,6 +4895,19 @@ pub(crate) fn kept_component_refusal(s: &Session, component: u64) -> Option<Stri
     ))
 }
 
+/// Why the feature called `feature` can't be made in component `component`, in the words
+/// [`kept_changed`] refuses it with once made: the component is one a link keeps. Lets a command
+/// refuse before it makes and evaluates the feature. `None` for any other component.
+pub(crate) fn kept_feature_refusal(s: &Session, feature: &str, component: u64) -> Option<String> {
+    let top = s.doc.link_keeping_component(component)?;
+    let name = |id: u64| s.doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
+    Some(format!(
+        "{feature} would be in {}, a component of the linked subassembly {}: change it in that design (Open Linked Design), or use Break Link (component.break_link) first",
+        name(component),
+        name(top)
+    ))
+}
+
 /// What a command put inside what a link keeps for its linked design, as the words to refuse it
 /// with: a feature in a component the link keeps (a sketch moved there, a body copied there, a
 /// part activated by a sketch on its face), a body taken from or given to one, or a component
