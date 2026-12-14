@@ -2722,7 +2722,8 @@ mod tests {
         if installed {
             write(&dir, "test-glass", GLASS);
         }
-        h.app.session.plugin_state.plugins_dir = Some(dir);
+        // Frames already ran: this also drops whatever they read of the folder while it was empty.
+        h.use_plugins_dir(dir);
         set(&mut h.app.preferences);
         h.call("ui.resize", serde_json::json!({"width":1600,"height":1100}));
         h.call("ui.prefs", serde_json::json!({"language":"en","open":"Appearance"}));
