@@ -458,8 +458,8 @@ fn overlapping_views_are_checked_as_the_deferred_sheet_shows_them() {
     assert_eq!(of_kind(&reply, "overlapping_views"), expected, "{reply}");
 }
 
-/// A view of a design with nothing to draw shows nothing: its one box, drawn, then suppressed (a
-/// drawing of an empty design isn't made at all).
+/// A view of a design with nothing to draw shows nothing: its one box, drawn first, then
+/// suppressed.
 #[test]
 fn a_view_with_nothing_to_measure_is_listed() {
     let mut s = Session::default();

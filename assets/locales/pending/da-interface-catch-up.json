@@ -3639,7 +3639,6 @@
     "ui.drawing_first.choose_sheet": "Opsæt tomt ark",
     "ui.drawing_first.choose_template": "Gennemse skabeloner",
     "ui.drawing_first.defaults": "{paper} · tredjevinkelprojektion · følger modellens enheder",
-    "ui.drawing_first.empty_model": "Tilføj noget til designet, før du opretter en tegning.",
     "ui.drawing_first.landscape": "Liggende",
     "ui.drawing_first.long_side": "Lang side (mm)",
     "ui.drawing_first.make": "Opret standardvisninger",
