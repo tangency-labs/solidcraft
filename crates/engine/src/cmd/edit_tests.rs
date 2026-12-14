@@ -5661,3 +5661,43 @@ fn timeline_rename_renames_the_sketch_in_the_cached_states_after_it() {
     fresh.refresh();
     assert_eq!(live, errors(&fresh));
 }
+
+/// A sheet metal body keeps the name of the feature that changed it outside its sheet features,
+/// for the flat pattern's refusal: a rename of that feature reaches it, at once and after undo.
+#[test]
+fn timeline_rename_renames_the_feature_in_the_flat_pattern_refusal() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2.5, "name": "Block"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 20], "p1": [60, 35]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Block", "distance": 10, "operation": "join", "name": "Pad"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [200, 0, 0], "name": "Aside"}));
+    let refusal = |s: &mut Session| s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
+    let check = |s: &mut Session, name: &str| {
+        let live = refusal(s);
+        assert!(live.contains(&format!("can't include {name},")), "{live}");
+        let mut fresh = Session::new((*s.doc).clone());
+        fresh.refresh();
+        assert_eq!(live, refusal(&mut fresh));
+    };
+
+    check(&mut s, "Pad");
+    run(&mut s, "timeline.rename", json!({"feature": "Pad", "name": "Lug"}));
+    check(&mut s, "Lug");
+    run(&mut s, "timeline.suppress", json!({"feature": "Aside"}));
+    check(&mut s, "Lug");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, "Pad");
+
+    // Renamed while it is suppressed, so no result shows its name then: the states cached
+    // before must not bring the old one back.
+    run(&mut s, "timeline.suppress", json!({"feature": "Pad"}));
+    run(&mut s, "timeline.rename", json!({"feature": "Pad", "name": "Lug"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Lug", "suppressed": false}));
+    check(&mut s, "Lug");
+}
