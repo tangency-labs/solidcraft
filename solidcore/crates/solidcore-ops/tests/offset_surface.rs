@@ -504,7 +504,7 @@ fn issue_32347_shell_chamfered_cylinder_far_from_origin() {
             "s=0.01 far",
             far,
             0.01,
-            &[0.05999, 0.0599998, 0.06, 0.0600002, 0.065],
+            &[0.0599, 0.05999, 0.0599998, 0.06, 0.0600002, 0.065],
         ),
         (
             "s=1000 far",
@@ -538,6 +538,18 @@ fn issue_32347_shell_chamfered_cylinder_far_from_origin() {
                     let body = rt(&body);
                     let report = body.check(CheckLevel::All).unwrap();
                     if report.is_valid() {
+                        let [got_faces, _, _] = body.counts().unwrap();
+                        let d1_in = 0.5 * (6.0 * s - t);
+                        let face_ok = if t >= 6.0 * s {
+                            got_faces == 6
+                        } else if d1_in > 2e-5 * s.max(1.0) {
+                            got_faces == 7
+                        } else {
+                            got_faces == 6 || got_faces == 7
+                        };
+                        if !face_ok {
+                            failures.push(format!("{label} t={t}: unexpected faces={got_faces}"));
+                        }
                         let got = body.volume(1e-7).unwrap();
                         if !got.is_finite() || (got - want).abs() > 1e-6 * want {
                             failures.push(format!("{label} t={t}: vol={got:.9} vs want={want:.9}"));
