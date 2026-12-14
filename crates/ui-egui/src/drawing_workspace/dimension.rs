@@ -329,8 +329,11 @@ fn on_centre(
             }
             // `run` puts a refusal's reason in the status bar itself.
             None => match draft.params(app, point) {
-                Some(params) if app.run(COMMAND, params).is_ok() => return None,
-                Some(_) => {}
+                Some(params) => {
+                    if app.run(COMMAND, params).is_ok() {
+                        return None;
+                    }
+                }
                 None => app.set_status(tr!("ui.drawing_dimension_tool.second"), true),
             },
         }
