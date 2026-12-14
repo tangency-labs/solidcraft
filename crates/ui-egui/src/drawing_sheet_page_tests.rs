@@ -5202,6 +5202,139 @@ fn a_drag_picture_leaves_the_still_sheets_meshes_as_they_were() {
     assert!(textured(&after).is_empty(), "no picture on the still sheet");
     assert_eq!(still(&after), still(&before), "the same kept meshes after the drag");
 }
+
+/// A view at 0 to 30 mm and a parts list at 40 to 70 mm, each a ring half a millimetre wide and
+/// filled, for the lit highlight tests below: a fill's mesh is shared, so its address tells the
+/// kept ink from ink stroked again.
+fn filled_view_and_parts_list() -> Marks {
+    let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
+    let items = |x: f64| {
+        vec![
+            Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None },
+            Item::Fill { region: Region2 { outer: ring(x), holes: vec![] } },
+        ]
+    };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![
+            Group { object: 1, kind: ObjectKind::View, items: items(0.0) },
+            Group { object: 2, kind: ObjectKind::PartsList, items: items(40.0) },
+        ],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    marks
+}
+
+/// The fill meshes of the lit highlight's kept ink, held, so a mesh made later can't take one's
+/// address.
+fn kept_lit(marks: &Marks) -> Vec<std::sync::Arc<egui::Mesh>> {
+    let kept = marks.lit.lock().unwrap();
+    let shapes = kept.as_ref().map_or(&[][..], |ink| ink.meshes.as_slice());
+    shapes.iter().filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(mesh.clone()) } else { None }).collect()
+}
+
+/// The meshes painted in `shapes`.
+fn painted_meshes(shapes: &[egui::epaint::ClippedShape]) -> Vec<std::sync::Arc<egui::Mesh>> {
+    shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None }).collect()
+}
+
+/// Whether `a` and `b` are the very same meshes, in order (not equal copies).
+fn same_meshes(a: &[std::sync::Arc<egui::Mesh>], b: &[std::sync::Arc<egui::Mesh>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+}
+
+/// What a selected or hovered object's highlight paints is stroked once and kept (#30733): the
+/// frames after paint the same kept ink, moved as far as the sheet has moved, and it is what
+/// stroking its marks each frame painted. The same object named twice (selected and hovered) is
+/// the same highlight.
+#[test]
+fn a_lit_objects_marks_are_stroked_once_and_shown_again_each_frame() {
+    let marks = filled_view_and_parts_list();
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let lit = |at: &OnScreen, objects: &[u64]| run(&|painter| marks.paint_lit(painter, at, visible, 1.0, &pictures, &[], objects, Color32::RED));
+    // Stroked each frame, as the highlight was painted before it was kept.
+    let stroked = |at: &OnScreen| {
+        run(&|painter| {
+            marks.paint_some(painter, at, visible, [Color32::RED; 5], 1.0, &pictures, &[], Some(Only { owners: &[2], labels: &[] }), false)
+        })
+    };
+    // Each shape tessellated the same way: every vertex's place and colour.
+    let vertices = |shapes: Vec<egui::epaint::ClippedShape>| -> Vec<([f32; 2], Color32)> {
+        let options = ctx.tessellation_options(|o| *o);
+        let primitives = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new()).tessellate_shapes(shapes);
+        let meshes = primitives.iter().filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive { Some(mesh) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| ([v.pos.x, v.pos.y], v.color))).collect()
+    };
+    let first = lit(&at, &[2]);
+    let kept = kept_lit(&marks);
+    assert!(!kept.is_empty(), "the parts list's highlight is kept");
+    assert!(same_meshes(&painted_meshes(&first), &kept), "and painted from what is kept");
+    assert!(!paths(&first).is_empty() && paths(&first).iter().flatten().all(|p| p.x > 390.0), "only the parts list's marks, from x 40 mm");
+    for objects in [&[2][..], &[2, 2]] {
+        let again = lit(&at, objects);
+        assert!(same_meshes(&kept_lit(&marks), &kept), "{objects:?}: the same kept ink, not stroked again");
+        assert!(same_meshes(&painted_meshes(&again), &kept), "{objects:?}: painted from it");
+        assert_eq!(paths(&again), paths(&first), "{objects:?}: the same lines");
+    }
+    let painted = vertices(first);
+    assert!(!painted.is_empty());
+    assert_eq!(painted, vertices(stroked(&at)), "what stroking the marks each frame paints");
+    // Panned 5 mm, 50 whole points: the kept ink moved there, as stroking it there paints it.
+    let panned = OnScreen { target: Vec2::new(-5.0, 0.0), ..at };
+    let moved = vertices(lit(&panned, &[2]));
+    assert!(same_meshes(&kept_lit(&marks), &kept), "a pan moves the kept ink, it doesn't stroke it again");
+    let there = vertices(stroked(&panned));
+    assert_eq!(moved.len(), there.len());
+    for ((a, a_colour), (b, b_colour)) in moved.iter().zip(&there) {
+        assert!((a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3 && a_colour == b_colour, "{a:?} {a_colour:?} against {b:?} {b_colour:?}");
+    }
+}
+
+/// A highlight is stroked again only when what it shows changes (#30733): a zoom, other objects
+/// lit, or another accent colour (a theme's), each stroke it anew, and it is kept again after.
+/// The same objects in another order are the same highlight.
+#[test]
+fn a_lit_highlight_is_stroked_again_for_a_zoom_another_selection_or_another_colour() {
+    let marks = filled_view_and_parts_list();
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 600.0), target: Vec2::ZERO, scale: 10.0 };
+    let lit = |at: &OnScreen, objects: &[u64], accent: Color32| {
+        frame_on(&ctx, egui::RawInput::default(), |ui| marks.paint_lit(ui.painter(), at, visible, 1.0, &pictures, &[], objects, accent)).shapes
+    };
+    let shares =
+        |a: &[std::sync::Arc<egui::Mesh>], b: &[std::sync::Arc<egui::Mesh>]| a.iter().any(|a| b.iter().any(|b| std::sync::Arc::ptr_eq(a, b)));
+    lit(&at, &[2], Color32::RED);
+    let first = kept_lit(&marks);
+    assert!(!first.is_empty());
+    // Zoomed in.
+    let zoomed = OnScreen { scale: 20.0, ..at };
+    lit(&zoomed, &[2], Color32::RED);
+    let after_zoom = kept_lit(&marks);
+    assert!(!after_zoom.is_empty() && !shares(&after_zoom, &first), "a zoom strokes it again");
+    lit(&zoomed, &[2], Color32::RED);
+    assert!(same_meshes(&kept_lit(&marks), &after_zoom), "then kept at that zoom");
+    // The view selected too.
+    let both = lit(&zoomed, &[1, 2], Color32::RED);
+    let with_view = kept_lit(&marks);
+    assert!(!shares(&with_view, &after_zoom), "other objects lit stroke it again");
+    assert!(paths(&both).iter().flatten().any(|p| p.x < 700.0), "with the view's marks, 0 to 600 points: {:?}", paths(&both));
+    lit(&zoomed, &[2, 1], Color32::RED);
+    assert!(same_meshes(&kept_lit(&marks), &with_view), "the same objects in another order: the same highlight");
+    // Another accent, as another theme gives.
+    let blue = lit(&zoomed, &[1, 2], Color32::BLUE);
+    assert!(!shares(&kept_lit(&marks), &with_view), "another colour strokes it again");
+    let colours = painted_colours(&blue);
+    assert!(!colours.is_empty() && colours.iter().all(|c| *c == Color32::BLUE), "all in the new accent: {colours:?}");
+}
 /// A sheet frame paints only the runs of marks that show, a run across the canvas's edge with
 /// them, and tessellates a run off the canvas only once a pan brings it on (#30733): a long table
 /// half off the canvas isn't sent every frame.

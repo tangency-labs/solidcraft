@@ -1326,12 +1326,16 @@ pub(crate) struct Marks {
     /// What a sheet drag moves, kept the same way ([`Marks::paint_dragged`]): the frames after the
     /// first move the same meshes as far as the drag has gone (#30731).
     dragged: std::sync::Mutex<Option<KeptInk>>,
+    /// What is hovered or selected, drawn again in the accent and kept the same way
+    /// ([`Marks::paint_lit`]): stroked once for the objects lit, then shown again each frame, so a
+    /// selected table isn't stroked again every frame of a drag (#30733).
+    lit: std::sync::Mutex<Option<KeptInk>>,
 }
 
-/// What kept marks were tessellated for: which marks (every one, or the groups of some objects and
+/// What kept marks were made for: which marks (every one, or the groups of some objects and
 /// labels, as [`Only`] picks them), at what scale, in which colours, at how many pixels a point,
-/// with which tessellation options. Where the sheet is on screen isn't part of it: a pan or a drag
-/// moves the kept meshes.
+/// with which tessellation options, and whether they were tessellated at all. Where the sheet is
+/// on screen isn't part of it: a pan or a drag moves the kept meshes.
 #[derive(Clone, PartialEq)]
 struct InkKey {
     only: Option<(Vec<u64>, Vec<u64>)>,
@@ -1339,6 +1343,19 @@ struct InkKey {
     colours: [Color32; 5],
     ppp: u32,
     options: egui::epaint::TessellationOptions,
+    tessellated: bool,
+}
+
+/// How [`Marks::paint_kept`] keeps and paints its runs.
+#[derive(Clone, Copy, PartialEq)]
+enum KeptAs {
+    /// Tessellated once within the painter's clip, as the still sheet is.
+    Meshes,
+    /// Tessellated, then painted as one picture when it fits ([`Marks::paint_picture`]), as a drag is.
+    Picture,
+    /// The shapes as stroked, left for egui to tessellate, as the highlight is: what it paints is
+    /// what stroking its marks each frame painted, shape for shape.
+    Shapes,
 }
 
 /// Marks tessellated for an [`InkKey`] and kept between frames (#30733). The marks are in runs that
@@ -1349,7 +1366,8 @@ struct KeptInk {
     key: InkKey,
     made_at: OnScreen,
     runs: Vec<InkRun>,
-    /// The meshes of the runs made so far, as [`InkRun::lines`] and [`InkRun::fills`] index them.
+    /// The meshes of the runs made so far, as [`MadeRun::lines`] and [`MadeRun::fills`] index them:
+    /// for a key not [`InkKey::tessellated`], the shapes as stroked, fills already meshes.
     meshes: Vec<egui::Shape>,
     /// A drag's marks drawn as one picture ([`Marks::paint_picture`]).
     picture: Option<InkPicture>,
@@ -1484,6 +1502,7 @@ impl Marks {
             error: None,
             ink: Default::default(),
             dragged: Default::default(),
+            lit: Default::default(),
         };
         let mut tol = tolerance;
         for _ in 0..8 {
@@ -1518,24 +1537,24 @@ impl Marks {
     /// tessellated once for where the sheet is on screen, then the same meshes each frame until it
     /// moves, zooms or changes ([`Marks::ink`]).
     fn paint(&self, painter: &egui::Painter, at: &OnScreen, visible: Aabb2, colours: [Color32; 5], ppp: f32, pictures: &PictureTextures) {
-        let has_pictures = self.groups.iter().flat_map(|group| &group.marks).any(|mark| matches!(mark, Mark::Picture { .. }));
-        if has_pictures {
-            self.paint_some(painter, at, visible, colours, ppp, pictures, &[], None, false);
-            return;
-        }
-        let Ok(mut kept) = self.ink.lock() else {
+        let Some(mut kept) = (!self.pictured(None)).then(|| self.ink.lock().ok()).flatten() else {
             self.paint_some(painter, at, visible, colours, ppp, pictures, &[], None, false);
             return;
         };
-        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, false, false);
+        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, false, KeptAs::Meshes);
+    }
+
+    /// Whether any group `only` picks (any group without it) holds a picture. Pictures are painted
+    /// from their textures in their place among the marks, so those marks aren't kept.
+    fn pictured(&self, only: Option<Only<'_>>) -> bool {
+        self.picked(only, false).flat_map(|(_, group)| &group.marks).any(|mark| matches!(mark, Mark::Picture { .. }))
     }
 
     /// Paints the marks `only` picks (every mark without it) from `kept`, made anew when it was kept
     /// for other marks, another scale, colours, pixels a point or tessellation options: the runs that
-    /// meet `visible`, each tessellated the first time it shows, moved as far as the sheet has moved
-    /// since. Every run's lines go before every run's fills, the order [`Marks::paint_some`] paints
-    /// them in.
-    /// With `as_picture`, the runs are painted as one picture when it fits ([`Self::paint_picture`]).
+    /// meet `visible`, each made the first time it shows, moved as far as the sheet has moved since.
+    /// Every run's lines go before every run's fills, the order [`Marks::paint_some`] paints them in.
+    /// `kept_as` says whether the runs are kept tessellated, and painted as one picture ([`KeptAs`]).
     #[allow(clippy::too_many_arguments)]
     fn paint_kept(
         &self,
@@ -1547,7 +1566,7 @@ impl Marks {
         ppp: f32,
         only: Option<Only<'_>>,
         skip_callouts: bool,
-        as_picture: bool,
+        kept_as: KeptAs,
     ) {
         let options = painter.ctx().tessellation_options(|options| *options);
         let key = InkKey {
@@ -1556,6 +1575,7 @@ impl Marks {
             colours,
             ppp: ppp.to_bits(),
             options,
+            tessellated: kept_as != KeptAs::Shapes,
         };
         if kept.as_ref().is_none_or(|ink| ink.key != key) {
             *kept = Some(KeptInk { runs: self.ink_runs(at, ppp, only, skip_callouts), key, made_at: *at, meshes: Vec::new(), picture: None });
@@ -1565,7 +1585,7 @@ impl Marks {
         // Whole physical pixels, so lines the tessellator put on pixels stay on them.
         let by = ((at.screen(Vec2::ZERO) - ink.made_at.screen(Vec2::ZERO)) * ppp).round() / ppp;
         let clip = painter.clip_rect().translate(-by);
-        if as_picture {
+        if kept_as == KeptAs::Picture {
             if self.paint_picture(ink, painter, clip, by, colours, ppp, options) {
                 return;
             }
@@ -1585,7 +1605,8 @@ impl Marks {
 
     /// The runs of `ink` that meet `area`, each tessellated within `clip` the first time it shows, or
     /// again when its meshes were made within another clip that cut it (both on the screen as at
-    /// [`KeptInk::made_at`]).
+    /// [`KeptInk::made_at`]). A key not [`InkKey::tessellated`] keeps the shapes as stroked, which
+    /// no clip cuts, so they serve every clip.
     fn made_runs(
         &self,
         ink: &mut KeptInk,
@@ -1596,6 +1617,7 @@ impl Marks {
         options: egui::epaint::TessellationOptions,
     ) -> Vec<MadeRun> {
         let hair = 1.0 / ppp.max(0.1);
+        let tessellate = ink.key.tessellated;
         let mut shown = Vec::new();
         for run in &mut ink.runs {
             if !run.area.intersects(area) {
@@ -1606,11 +1628,16 @@ impl Marks {
                 _ => {
                     let (shapes, mesh) = self.shapes_of(&run.marks, &ink.made_at, ALL_PAPER, colours, hair);
                     let first = ink.meshes.len();
-                    ink.meshes.extend(tessellated(shapes, clip, ppp, options));
+                    if tessellate {
+                        ink.meshes.extend(tessellated(shapes, clip, ppp, options));
+                    } else {
+                        ink.meshes.extend(shapes);
+                    }
                     let lines = first..ink.meshes.len();
                     if !mesh.is_empty() {
                         ink.meshes.push(egui::Shape::mesh(mesh));
                     }
+                    let clip = if tessellate { clip } else { Rect::EVERYTHING };
                     let made = MadeRun { fills: lines.end..ink.meshes.len(), lines, clip };
                     run.made = Some(made.clone());
                     made
@@ -1734,7 +1761,8 @@ impl Marks {
 
     /// The marks of the objects in `lit` again, over the sheet, in `accent`: a hovered or selected
     /// object, as a sketch shows its hovered and selected dimensions and curves, with no box round it
-    /// unless it has no marks of its own (one of `objects`).
+    /// unless it has no marks of its own (one of `objects`). They are stroked once for the objects
+    /// lit, the zoom and the accent, and the same shapes shown again each frame after ([`Marks::lit`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_lit(
         &self,
@@ -1747,7 +1775,19 @@ impl Marks {
         lit: &[u64],
         accent: Color32,
     ) {
-        self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(Only { owners: lit, labels: &[] }), false);
+        // An object both selected and hovered is named twice; in any order, the same objects are
+        // the same highlight.
+        let mut owners = lit.to_vec();
+        owners.sort_unstable();
+        owners.dedup();
+        let only = Only { owners: &owners, labels: &[] };
+        let Some(mut kept) = (!self.pictured(Some(only))).then(|| self.lit.lock().ok()).flatten() else {
+            self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), false);
+            return;
+        };
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), false, KeptAs::Shapes);
+        drop(kept);
+        self.paint_boxes(painter, at, objects, only, accent);
     }
 
     /// The marks of the objects in `moving` in `accent`, as a drag shows them where they go: a detail
@@ -1784,13 +1824,11 @@ impl Marks {
     ) {
         let only = Only { owners, labels };
         // Pictures are painted from their textures in their place among the marks, as the sheet's are.
-        let pictured =
-            self.groups.iter().filter(|group| only.keeps(group)).flat_map(|group| &group.marks).any(|mark| matches!(mark, Mark::Picture { .. }));
-        let Some(mut kept) = (!pictured).then(|| self.dragged.lock().ok()).flatten() else {
+        let Some(mut kept) = (!self.pictured(Some(only))).then(|| self.dragged.lock().ok()).flatten() else {
             self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), true);
             return;
         };
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true, true);
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true, KeptAs::Picture);
     }
 
     /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`
@@ -1858,11 +1896,17 @@ impl Marks {
         }
         flush(&mut shapes, &mut mesh);
         painter.extend(shapes);
-        // A view with no lines of its own (not drawn yet, nothing to draw, or can't be drawn) shows its
-        // box instead, so a click, a hover or a drag on it still shows. Only a view is on the sheet
-        // with nothing drawn: anything else that draws nothing isn't an object.
-        let Some(only) = only else { return };
-        let stroke = Stroke::new(Tokens::get().space_2 * 0.75, colours[0]);
+        if let Some(only) = only {
+            self.paint_boxes(painter, at, objects, only, colours[0]);
+        }
+    }
+
+    /// The box of each object in `only` with no lines of its own, in `ink`. A view with no lines
+    /// (not drawn yet, nothing to draw, or can't be drawn) shows its box instead, so a click, a hover
+    /// or a drag on it still shows. Only a view is on the sheet with nothing drawn: anything else
+    /// that draws nothing isn't an object.
+    fn paint_boxes(&self, painter: &egui::Painter, at: &OnScreen, objects: &[SheetObject], only: Only<'_>, ink: Color32) {
+        let stroke = Stroke::new(Tokens::get().space_2 * 0.75, ink);
         let bare = |o: &&SheetObject| o.kind == ObjectKind::View && only.owners.contains(&o.object) && !self.draws(o.object, o.kind);
         for object in objects.iter().filter(bare) {
             painter.rect_stroke(at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm)), 0.0, stroke, egui::StrokeKind::Middle);
