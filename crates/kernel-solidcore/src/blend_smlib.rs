@@ -837,8 +837,8 @@ mod imp {
                     // the largest that fits, or none where that estimate was built and refused (0).
                     let fits = match kind {
                         _ if !(size > 0.0) => below.filter(|v| v.is_finite() && *v > 0.0).map(|limit| format!(
-                            "; the geometry limits the {} to {} mm; a smaller size may still fail at corners",
-                            kind.word(), crate::blend::trimmed_mm(limit)
+                            "; {}; a smaller size may still fail at corners",
+                            crate::blend::largest_fit_note(kind.word(), limit)
                         )).unwrap_or_default(),
                         solidcraft_smlib::FitKind::Scale => format!("; {}", crate::blend::scale_fit_note(size)),
                         kind if builds => format!("; {}", crate::blend::built_fit_note(kind.word(), size)),
