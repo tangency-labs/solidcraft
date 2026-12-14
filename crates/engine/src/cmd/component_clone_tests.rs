@@ -770,6 +770,7 @@ fn frozen_bore_boundary_copy_preserves_stock_void_and_reopen() {
     check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn frozen_r6_bore_copy_uses_current_geometry_despite_mesh_measure_bias() {
     use cad_values::Vec3;
