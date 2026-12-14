@@ -1,0 +1,38 @@
+{
+  "en": {
+    "cmd.drawing.auto_center_mark.defaults": "Set Automatic Center Mark Defaults",
+    "cmd.drawing.auto_center_mark.hide": "Hide Automatic Center Mark"
+  },
+  "ar": {
+    "cmd.drawing.auto_center_mark.defaults": "ضبط الإعدادات الافتراضية لعلامات المركز التلقائية",
+    "cmd.drawing.auto_center_mark.hide": "إخفاء علامة المركز التلقائية"
+  },
+  "he": {
+    "cmd.drawing.auto_center_mark.defaults": "הגדרת ברירות מחדל לסימוני מרכז אוטומטיים",
+    "cmd.drawing.auto_center_mark.hide": "הסתרת סימון מרכז אוטומטי"
+  },
+  "ja": {
+    "cmd.drawing.auto_center_mark.defaults": "自動中心マークの既定値を設定",
+    "cmd.drawing.auto_center_mark.hide": "自動中心マークを非表示"
+  },
+  "vi": {
+    "cmd.drawing.auto_center_mark.defaults": "Thiết lập mặc định dấu tâm tự động",
+    "cmd.drawing.auto_center_mark.hide": "Ẩn dấu tâm tự động"
+  },
+  "zh": {
+    "cmd.drawing.auto_center_mark.defaults": "设置自动中心标记默认值",
+    "cmd.drawing.auto_center_mark.hide": "隐藏自动中心标记"
+  },
+  "en-GB": {
+    "cmd.drawing.auto_center_mark.defaults": "Set Automatic Centre Mark Defaults",
+    "cmd.drawing.auto_center_mark.hide": "Hide Automatic Centre Mark"
+  },
+  "de": {
+    "cmd.drawing.auto_center_mark.defaults": "Standards für automatische Mittelpunktmarkierungen festlegen",
+    "cmd.drawing.auto_center_mark.hide": "Automatische Mittelpunktmarkierung ausblenden"
+  },
+  "ko": {
+    "cmd.drawing.auto_center_mark.defaults": "자동 중심 마크 기본값 설정",
+    "cmd.drawing.auto_center_mark.hide": "자동 중심 마크 숨기기"
+  }
+}
