@@ -8,8 +8,9 @@
 //! ends, held square to its first part; a half line turns away from its arrows, so the turn gives
 //! them. Esc, like every tool's, puts the tool away; nothing is made until the last click.
 
-use egui::Stroke;
+use egui::{Color32, Stroke};
 use serde_json::json;
+use solidcraft_engine::doc::DocError;
 use solidcraft_engine::doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::SheetObject;
@@ -66,7 +67,7 @@ fn view_near(objects: &[SheetObject], point: Vec2) -> Option<u64> {
 }
 
 /// The line's end for the pointer at `point`: with `axis` (Shift), along the paper axis nearer it.
-fn end_at(start: Vec2, point: Vec2, axis: bool) -> Vec2 {
+pub(crate) fn end_at(start: Vec2, point: Vec2, axis: bool) -> Vec2 {
     let d = point - start;
     match (axis, d.x.abs() >= d.y.abs()) {
         (false, _) => point,
@@ -109,22 +110,48 @@ pub(crate) fn params(parent: u64, kind: &str, points: &[Vec2], arrows: &str) -> 
     json!({"parent": ids::encode(parent), "line_mm": {"kind": kind, "points": points, "arrows": arrows}})
 }
 
-/// Draws the line through `points` in the preview colour, with arrows at its ends on `arrows`' side
-/// when given.
-fn preview(painter: &egui::Painter, at: OnScreen, kind: SectionKind, points: &[Vec2], arrows: Option<&str>) {
-    let stroke = Stroke::new(1.5, Tokens::get().accent);
+/// The arrows' side named as the commands name it.
+fn side(arrows: &str) -> ArrowSide {
+    if arrows == "left" { ArrowSide::Left } else { ArrowSide::Right }
+}
+
+/// Draws the line through `points` on the sheet in `colour`, with arrows at its ends on `arrows`' side
+/// when given: the tool's preview, and a cutting line's while its grips drag it.
+pub(crate) fn preview(painter: &egui::Painter, at: OnScreen, kind: SectionKind, points: &[Vec2], arrows: Option<ArrowSide>, colour: Color32) {
+    let stroke = Stroke::new(1.5, colour);
     for pair in points.windows(2) {
         painter.line_segment([at.screen(pair[0]), at.screen(pair[1])], stroke);
     }
-    let Some(arrows) = arrows else { return };
+    let Some(side) = arrows else { return };
     // The arrows' way as the command reads `line_mm`: the cutting line's own rule, so the preview
     // points where the section will look. A line too short to be one has no arrows yet.
-    let side = if arrows == "left" { ArrowSide::Left } else { ArrowSide::Right };
     let Ok(line) = CuttingLine::new(kind, points.to_vec(), side) else { return };
     let towards = line.first_way().1 * ARROW_MM;
-    for end in [points.first(), points.last()].into_iter().flatten() {
+    // As the sheet draws them: a half line's last end runs along the arrows' way and has none.
+    let last = points.last().filter(|_| line.last_end_arrowed());
+    for end in [points.first(), last].into_iter().flatten() {
         let from = at.screen(*end);
         painter.arrow(from, at.screen(*end + towards) - from, stroke);
+    }
+}
+
+/// The `drawing.view.edit` that gives section view `view` the cutting line `line`, on its parent's plane.
+pub(crate) fn line_edit(view: u64, line: &CuttingLine) -> serde_json::Value {
+    let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
+    json!({"view": ids::encode(view), "set": {"line": {"kind": line.kind(), "points": points, "arrows": line.arrows()}}})
+}
+
+/// Sends section view `view`'s new cutting line as one `drawing.view.edit`, one undo step (#32740):
+/// Edit View's Flip and Kind, the section's menu's Flip and its line's grips. A line the drawing's
+/// rule refuses sends nothing: the status line gives the rule's words.
+pub(crate) fn recut(app: &mut SolveApp, view: u64, line: Result<CuttingLine, DocError>) {
+    match line {
+        Ok(line) => {
+            if let Err(error) = app.run("drawing.view.edit", line_edit(view, &line)) {
+                app.set_status(error, true);
+            }
+        }
+        Err(why) => app.set_status(crate::friendly_error("drawing.view.edit", &why.to_string()), true),
     }
 }
 
@@ -152,7 +179,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         }
         (Some((_, a)), None) => {
             let b = end_at(a, point, painter.ctx().input(|i| i.modifiers.shift));
-            preview(painter, at, SectionKind::Full, &[a, b], None);
+            preview(painter, at, SectionKind::Full, &[a, b], None, Tokens::get().accent);
             if clicked && a.dist(b) >= LEAST_MM {
                 draft.end = Some(b);
             }
@@ -167,7 +194,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             };
             // A half line's last part of no length isn't ended, as its first part isn't.
             let long_enough = points.windows(2).all(|pair| pair[0].dist(pair[1]) >= LEAST_MM);
-            preview(painter, at, kind, &points, long_enough.then_some(arrows));
+            preview(painter, at, kind, &points, long_enough.then_some(side(arrows)), Tokens::get().accent);
             if clicked && long_enough {
                 let kind_name = if draft.half { "half" } else { "full" };
                 match app.run("drawing.view.section", params(parent, kind_name, &points, arrows)) {

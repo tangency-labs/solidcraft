@@ -1,9 +1,8 @@
 use serde_json::{Value, json};
-use solidcraft_engine::doc::DocError;
 use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
-    cutting_line::{CuttingLine, SectionKind},
+    cutting_line::SectionKind,
     dimension::DimensionKind,
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
@@ -622,7 +621,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         return false;
     }
     if let Some(line) = recut {
-        recut_section(app, view, line);
+        super::section::recut(app, view, line);
         app.drawing_workspace.view_edit = Some(edit);
         return false;
     }
@@ -689,23 +688,6 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             app.set_status(error, true);
             false
         }
-    }
-}
-
-/// Sends section view `view`'s new cutting line as one `drawing.view.edit` (#32740). A line the
-/// drawing's rule refuses sends nothing: the status line gives the rule's words.
-fn recut_section(app: &mut SolveApp, view: u64, line: Result<CuttingLine, DocError>) {
-    let line = match line {
-        Ok(line) => line,
-        Err(why) => {
-            app.set_status(crate::friendly_error("drawing.view.edit", &why.to_string()), true);
-            return;
-        }
-    };
-    let points: Vec<[f64; 2]> = line.points().iter().map(|p| [p.x, p.y]).collect();
-    let set = json!({"line": {"kind": line.kind(), "points": points, "arrows": line.arrows()}});
-    if let Err(error) = app.run("drawing.view.edit", json!({"view": ids::encode(view), "set": set})) {
-        app.set_status(error, true);
     }
 }
 

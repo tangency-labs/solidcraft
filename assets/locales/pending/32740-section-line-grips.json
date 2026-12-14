@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.drawing_section.refused": "Not kept: {why}"
+  },
+  "ar": {
+    "ui.drawing_section.refused": "لن يُحفظ: {why}"
+  },
+  "de": {
+    "ui.drawing_section.refused": "Nicht übernommen: {why}"
+  },
+  "he": {
+    "ui.drawing_section.refused": "לא יישמר: {why}"
+  },
+  "ja": {
+    "ui.drawing_section.refused": "保持されません: {why}"
+  },
+  "ko": {
+    "ui.drawing_section.refused": "유지되지 않음: {why}"
+  },
+  "vi": {
+    "ui.drawing_section.refused": "Không được giữ: {why}"
+  },
+  "zh": {
+    "ui.drawing_section.refused": "不会保留：{why}"
+  }
+}
