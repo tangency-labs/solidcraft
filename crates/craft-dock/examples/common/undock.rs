@@ -3,11 +3,13 @@
 
 use craft_dock::app::AppEnv;
 
-/// "Dock in `host`" while the host has the app in a window of its own; nothing docked or run alone
+/// "Dock in <host>" while the host has the app in a window of its own; nothing docked or run alone
 /// (the host's own control moves it out). The host decides on the ask (docs/docking-protocol.md,
 /// Undocking).
-pub fn controls(ui: &mut egui::Ui, host: &str) {
-    if craft_dock::undock::undocked(ui.ctx()) && ui.button(format!("Dock in {host}")).clicked() {
+pub fn controls(ui: &mut egui::Ui) {
+    if let Some(host) = craft_dock::undock::host(ui.ctx())
+        && ui.button(format!("Dock in {host}")).clicked()
+    {
         craft_dock::undock::ask(ui.ctx(), true);
     }
 }
