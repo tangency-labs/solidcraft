@@ -3985,6 +3985,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
         "hole-seats-meet".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SurfaceBlend { .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
+        // Saved blends in a design with placed components found a rim on a body of another, moved
+        // component where it is modelled rather than where it is shown (#31349): they rebuild once.
+        "blend-rims-shown-31349".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Stitch { form_seam: None, .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
         // Saved stitches in a design with placed bodies, which sewed a body of another, moved
         // component where it is modelled rather than where it is shown, rebuild once.
@@ -8742,6 +8747,11 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                     None => reads.placed_body(st, tool),
                 }
             }
+        }
+        // A blend finds each rim where its body is shown from this feature's component.
+        FeatureKind::SurfaceBlend { from, to, .. } => {
+            reads.placed_body(st, &from.body);
+            reads.placed_body(st, &to.body);
         }
         // A mutual trim, and a fillet or chamfer of two surfaces, cut the second body where it is
         // shown from the first.
