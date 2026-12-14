@@ -46,6 +46,8 @@ const RACK_PINION_CONTRACT: TypedContract<RackPinionParams> = TypedContract::new
 const SCREW_CONTRACT: TypedContract<ScrewParams> = TypedContract::new();
 const CAM_CONTRACT: TypedContract<CamParams> = TypedContract::new();
 
+#[path = "joints_drive_kept.rs"]
+mod drive_kept;
 #[path = "joints_filter.rs"]
 mod filter;
 #[path = "joints_inspect.rs"]
@@ -2746,7 +2748,13 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, RigidGroupResult { joints: made, param_warnings: Vec::new() })
 }
 
+/// `joint.drive`: on the window's run of an agent's request, the drive a copy of the session
+/// computed ahead from the same start, if it did ([`drive_kept`], #32462); else solved here.
 fn drive(s: &mut Session, p: &Value) -> Result<Value> {
+    drive_kept::drive(s, p, solve_drive)
+}
+
+fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.drive";
     let id = joint_id(s, p.get("joint"), cmd)?;
     let joint = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
@@ -2945,7 +2953,7 @@ fn links_at_limits(s: &Session) -> Vec<String> {
 
 /// What a motion link is, as the replies say it after "motion link": " (gears)", " (screw)"...,
 /// or nothing for a plain link.
-fn coupling_words(l: &MotionLink) -> &'static str {
+pub(super) fn coupling_words(l: &MotionLink) -> &'static str {
     match &l.coupling {
         Some(joints::Coupling::Gear { .. }) => " (gears)",
         Some(joints::Coupling::RackPinion { .. }) => " (rack and pinion)",

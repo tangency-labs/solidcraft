@@ -436,10 +436,12 @@ drawing.view.edit .set<ViewSet>.boundary<DetailBoundaryParam>.rectangle.min Poin
 drawing.view.edit .set<ViewSet>.boundary_mm<DetailBoundaryParam>.circle.centre Point2
 drawing.view.edit .set<ViewSet>.boundary_mm<DetailBoundaryParam>.rectangle.max Point2
 drawing.view.edit .set<ViewSet>.boundary_mm<DetailBoundaryParam>.rectangle.min Point2
+drawing.view.edit .set<ViewSet>.line<CuttingLineParam>.points[] Point2
 drawing.view.flat .position_mm Point2
 drawing.view.move .to_mm Point2
 drawing.view.move_to_sheet .position_mm Point2
 drawing.view.section .line<CuttingLineParam>.points[] Point2
+drawing.view.section .line_mm<CuttingLineParam>.points[] Point2
 drawing.view.snapshot .measure[]<MeasureParam>.aligned.from Point3
 drawing.view.snapshot .measure[]<MeasureParam>.aligned.to Point3
 drawing.view.snapshot .measure[]<MeasureParam>.angle.edge[] Point3
@@ -1571,8 +1573,10 @@ surface.midsurface .max_thickness LengthExpr
 surface.midsurface .min_thickness LengthExpr
 surface.midsurface .pairs[][] Point3
 surface.midsurface .suppress_holes_below LengthExpr
+surface.midsurface .tolerance LengthExpr
 surface.midsurface_analyze .max_thickness LengthExpr
 surface.midsurface_analyze .min_thickness LengthExpr
+surface.midsurface_analyze .tolerance LengthExpr
 surface.morph .base_face Point3
 surface.morph .control_face Point3
 surface.morph .faces[] Point3
