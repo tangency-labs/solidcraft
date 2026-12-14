@@ -418,6 +418,9 @@ fn snapshot_of(session: &solidcraft_engine::Session, name: &str) -> Result<Shape
 /// `view.navigator`, after the engine checked its parameters: set what it names, then reply with
 /// the whole navigator. A refused body changes nothing.
 pub(crate) fn command(app: &mut SolveApp, v: &Value) -> Result<Value, String> {
+    if crate::managed_navigator::locked(app) {
+        return Err(solidcraft_ui_text::tr_by_id("policy.managed").to_string());
+    }
     let field = |key: &str| v.get(key).filter(|x| !x.is_null()).cloned();
     let style: Option<NavigatorStyle> = field("style").map(serde_json::from_value).transpose().map_err(|e| e.to_string())?;
     let texture: Option<NavigatorTexture> = field("texture").map(serde_json::from_value).transpose().map_err(|e| e.to_string())?;
@@ -970,5 +973,52 @@ mod tests {
         assert_eq!(h.app.run("view.navigator", json!({"body": null})).unwrap()["body"], Value::Null);
         other.app.load_prefs(&json!({"view_gizmo": {"name": "x", "v": "broken"}}).to_string());
         assert!(other.app.view_gizmo.shape.is_none());
+    }
+}
+
+#[cfg(test)]
+mod managed_asset_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn design() -> (Vec<u8>, String) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let name = h.app.session.world_state().unwrap().bodies[0].name.clone();
+        (solidcraft_engine::io::write_design(&h.app.session.doc).unwrap(), name)
+    }
+
+    #[test]
+    fn managed_navigator_good_design_uses_preference_snapshot_and_locks() {
+        let (bytes, name) = design();
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        crate::managed_fetch::verify(&bytes, &hash, crate::policy::document::MAX_DOCUMENT_BYTES).unwrap();
+        let snapshot = crate::managed_navigator::snapshot(&bytes, &name).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.managed_navigator.pending_for_test(rx);
+        tx.send(Ok((snapshot.clone(), NavigatorTexture::Modeled, None))).unwrap();
+        crate::managed_navigator::poll(&mut h.app, &egui::Context::default());
+        assert_eq!(h.app.view_gizmo.stored(), snapshot);
+        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Custom);
+        assert!(h.app.policy.locks("navigator_style"));
+        assert!(command(&mut h.app, &json!({"body":null})).is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.managed_navigator.pending_for_test(rx);
+        tx.send(Err("unreachable".into())).unwrap();
+        crate::managed_navigator::poll(&mut h.app, &egui::Context::default());
+        assert_eq!(h.app.view_gizmo.stored(), snapshot);
+        assert!(h.app.status.is_some());
+    }
+
+    #[test]
+    fn managed_navigator_rejects_bad_hash_oversized_and_hostile_design() {
+        let (bytes, name) = design();
+        assert!(crate::managed_fetch::verify(&bytes, &"0".repeat(64), usize::MAX).is_err());
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        assert!(crate::managed_fetch::verify(&bytes, &hash, 1).is_err());
+        assert!(crate::managed_navigator::snapshot(b"hostile design", &name).is_err());
+        assert!(crate::managed_navigator::snapshot(&bytes, "missing body").is_err());
+        assert!(crate::managed_fetch::cache_path("../escape", &hash).is_none());
     }
 }

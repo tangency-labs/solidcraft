@@ -334,6 +334,8 @@ pub mod navigation_slots;
 mod new_linked;
 pub mod new_window;
 pub use navigation::WebWheelGestures;
+pub mod managed_fetch;
+pub mod managed_navigator;
 pub mod network_prompt;
 mod notice_host;
 pub mod op_auto;
@@ -1198,6 +1200,7 @@ pub struct SolveApp {
     /// When Esc was last pressed (input time): a second press soon after finishes the sketch.
     pub last_escape: Option<f64>,
     pub status: Option<(String, f64, bool)>,
+    managed_navigator: managed_navigator::State,
     /// Interactive tool guidance is presented only where the tool receives input.
     pub(crate) status_is_tool_hint: bool,
     /// The status message offers Undo (a click on it undoes the last step), as after an automatic stand-up.
@@ -1673,6 +1676,7 @@ impl SolveApp {
             escape_owner: None,
             last_escape: None,
             status: None,
+            managed_navigator: Default::default(),
             status_is_tool_hint: false,
             status_undo: false,
             status_save_sc: false,
@@ -5931,6 +5935,7 @@ impl SolveApp {
         // An agent's requests: a step of their own, which a frame stuck in them names (#29140).
         frame_watch::step(self, "background ticks");
         frame_watch::enters(self, "control jobs");
+        managed_navigator::poll(self, ctx);
         self.poll_control_jobs(ctx);
         self.drain_control(ctx);
         frame_watch::step(self, "control jobs");

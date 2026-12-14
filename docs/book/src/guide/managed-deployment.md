@@ -259,3 +259,36 @@ read it, for example `C:\ProgramData\ACME\solidcraft-profile.json`,
 [Managed by a launcher](updates.md#managed-by-a-launcher) is about a program that installs and
 updates SolidCraft for one person. A policy is an organization's setting. The two do not affect
 each other.
+
+## Managed custom view navigator
+
+A configuration document can supply a pinned custom navigator. Use the shared
+configuration document keys (including capitalization):
+
+```json
+{
+  "ViewNavigator": {
+    "Url": "https://raw.githubusercontent.com/raykholo/sc-view-cube/main/Viewcube-navigator.sc",
+    "Sha256": "REPLACE_WITH_LOWERCASE_SHA256_FROM_SHA256SUM",
+    "Body": "Viewcube",
+    "Texture": "Modeled"
+  }
+}
+```
+
+Download the design and run `sha256sum Viewcube-navigator.sc`; replace the
+placeholder with its 64-character lowercase hash. Update the hash whenever the
+published design changes. `Texture` accepts `Modeled` (the body's appearance)
+or `Themed` (the navigator colors).
+
+SolidCraft downloads and evaluates the design away from the window thread,
+requires HTTPS for the URL and every redirect, checks the hash, and caches the
+validated design under `managed/view-navigator/<sha256>` in the app's
+configuration directory. Downloads are limited to 256 KiB. The named body must
+meet the same size and shape limits as a navigator chosen in Preferences.
+
+The result uses Navigation > View navigator > Custom and the existing stored
+navigator snapshot. While managed, its choices are locked with the organization
+notice. A failed update reports the reason and retains the last good navigator;
+a verified cached copy of the requested hash can also be used offline. The open
+design is never replaced by the navigator design.

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}; using the last good copy"
+  },
+  "ar": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}; using the last good copy"
+  },
+  "he": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}; using the last good copy"
+  },
+  "ja": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}; using the last good copy"
+  },
+  "vi": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}; using the last good copy"
+  },
+  "zh": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}; using the last good copy"
+  },
+  "de": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}; using the last good copy"
+  },
+  "ko": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}; using the last good copy"
+  }
+}

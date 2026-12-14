@@ -498,6 +498,10 @@ fn get(p: &crate::prefs::Prefs, pref: &str) -> Option<Setting> {
         "default_units" => Setting::Text(p.default_units.clone()),
         "language" => Setting::Text(p.language.clone()),
         "layout" => Setting::Text(layout_id(p.layout).into()),
+        "navigator_style" => Setting::Text(if p.navigator_style == crate::prefs::NavigatorStyle::Custom { "custom" } else { "axes" }.into()),
+        "navigator_texture" => {
+            Setting::Text(if p.navigator_texture == crate::prefs::NavigatorTexture::Modeled { "modeled" } else { "themed" }.into())
+        }
         "reopen_designs" => Setting::Switch(p.reopen_designs),
         "ribbon_labels" => Setting::Switch(p.ribbon_labels),
         "save_mesh_format" => Setting::Text(p.save_mesh_format.clone()),
@@ -520,6 +524,12 @@ fn get(p: &crate::prefs::Prefs, pref: &str) -> Option<Setting> {
 /// Set the preference `pref` of `p` to `setting`; a setting of the other kind changes nothing.
 fn set(p: &mut crate::prefs::Prefs, pref: &str, setting: &Setting) {
     match (pref, setting) {
+        ("navigator_style", Setting::Text(v)) => {
+            p.navigator_style = if v == "custom" { crate::prefs::NavigatorStyle::Custom } else { crate::prefs::NavigatorStyle::Axes }
+        }
+        ("navigator_texture", Setting::Text(v)) => {
+            p.navigator_texture = if v == "modeled" { crate::prefs::NavigatorTexture::Modeled } else { crate::prefs::NavigatorTexture::Themed }
+        }
         ("agent_chat_turn_limit", Setting::Number(n)) => p.agent_chat_turn_limit = *n,
         ("agent_control", Setting::Switch(on)) => p.agent_control = *on,
         ("ai_features", Setting::Switch(on)) => p.ai_features = *on,
