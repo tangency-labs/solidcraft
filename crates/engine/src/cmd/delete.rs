@@ -467,6 +467,18 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     features.dedup();
+    // The placements to delete, each found before anything goes: one that goes with an earlier
+    // one's pattern below is then skipped, not taken for an unknown one.
+    selected_occurrences.extend(keys(p, "occurrences"));
+    selected_occurrences.sort();
+    selected_occurrences.dedup();
+    let mut placements: Vec<(u64, u64)> = Vec::with_capacity(selected_occurrences.len());
+    for k in &selected_occurrences {
+        let Some(o) = s.doc.occurrences.iter().find(|o| o.id.to_string() == *k || o.name == *k) else {
+            return Err(bad(cmd, format!("no occurrence `{k}`")));
+        };
+        placements.push((o.id, o.component));
+    }
     let mut done = false;
     for id in &joints {
         sub(s, "joint.delete", json!({"joint": id}))?;
@@ -524,28 +536,32 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // An occurrence goes alone while its component has others; the last one takes the component.
     let mut components: Vec<u64> = Vec::new();
-    selected_occurrences.extend(keys(p, "occurrences"));
-    selected_occurrences.sort();
-    selected_occurrences.dedup();
-    for k in selected_occurrences {
-        let Some(o) = s.doc.occurrences.iter().find(|o| o.id.to_string() == k || o.name == k).cloned() else {
-            return Err(bad(cmd, format!("no occurrence `{k}`")));
-        };
+    for (id, component) in placements {
+        // A copy of a pattern that went with an earlier placement, or with a deleted feature.
+        if s.doc.occurrences.iter().all(|o| o.id != id) {
+            continue;
+        }
         // A placement a linked design makes is that design's to remove: Update Links would
         // bring it back.
-        if let Some(why) = super::component_link::kept_occurrence_refusal(s, o.id) {
+        if let Some(why) = super::component_link::kept_occurrence_refusal(s, id) {
             return Err(bad(cmd, why));
         }
-        if s.doc.occurrences.iter().filter(|x| x.component == o.component).count() > 1 {
+        // A pattern copying its component from it loses that component first, as when the
+        // component is deleted: the copies that go with it are not other placements.
+        let placement = BTreeSet::from([id]);
+        let (_, copy_joints) = s.doc_mut().remove_pattern_seeds(&placement)?;
+        s.visibility.hidden_joints.retain(|h| !copy_joints.contains(h));
+        joints.extend(copy_joints);
+        if s.doc.occurrences.iter().filter(|x| x.component == component).count() > 1 {
             // The joints on it and the other assembly records naming it go with it: left behind,
             // a joint stays in the Browser joined to nothing (#7749).
-            let gone = s.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([o.id]));
+            let gone = s.doc_mut().remove_occurrences(&placement);
             s.visibility.hidden_joints.retain(|h| !gone.contains(h));
             joints.extend(gone);
-            s.clear_pending_move(o.id);
+            s.clear_pending_move(id);
             done = true;
         } else {
-            components.push(o.component);
+            components.push(component);
         }
     }
     for k in keys(p, "components") {

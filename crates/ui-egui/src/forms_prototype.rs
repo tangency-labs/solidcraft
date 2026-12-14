@@ -1584,7 +1584,7 @@ mod tests {
         live_cad::install_for_test(&mut h.app);
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| *owner == live_cad::ExactFaceOwner::Face(cap)).unwrap();
-        let face = &exact.body.record().faces[native];
+        let face = &exact.body.try_record().unwrap().faces[native];
         let [[a, b], [c, d]] = face.domain;
         let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let point = chart.point([(a + b) * 0.5, (c + d) * 0.5]).unwrap();
@@ -3198,7 +3198,7 @@ mod tests {
         let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(0))).unwrap();
-        let face = &exact.body.record().faces[native];
+        let face = &exact.body.try_record().unwrap().faces[native];
         let [[a, b], [c, d]] = face.domain;
         let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let point = chart.point([a + 0.37 * (b - a), c + 0.63 * (d - c)]).unwrap();
@@ -3266,7 +3266,7 @@ mod tests {
         let (mut h, first, projection) = exact_face_press_fixture_with_segments([2, 1, 1]);
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(1))).unwrap();
-        let face = &exact.body.record().faces[native];
+        let face = &exact.body.try_record().unwrap().faces[native];
         let [[a, b], [c, d]] = face.domain;
         let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let second = chart.point([a + 0.37 * (b - a), c + 0.63 * (d - c)]).unwrap();
