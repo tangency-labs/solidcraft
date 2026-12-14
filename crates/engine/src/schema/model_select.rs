@@ -97,10 +97,14 @@ pub struct SelectParams {
     #[serde(default)]
     pub axis: Option<Direction3>,
     /// Keep only what lies furthest along this direction (`[0, 0, 1]`: the highest; `[0, 0, -1]`:
-    /// the lowest): the candidates whose furthest point along it is greatest, and of those, the
-    /// ones whose nearest point is greatest too, so a box's top face and not the sides that meet
-    /// it at its top edge. Ties within what the measure can tell apart are all kept. Measured on
-    /// the exact boundary, so a face must be a plane, cylinder or cone (filter by `type` first).
+    /// the lowest): the candidates whose furthest point along it is greatest. Of faces tied
+    /// there, those whose outward normal at that point is this direction win where any does (a
+    /// box's top, not the sides that meet it at the top edge; a cylinder's side along a radial
+    /// direction, not its caps); of edges tied there, those whose nearest point is furthest too.
+    /// Ties that are left are all kept. A face is measured on its boundary, where a plane's,
+    /// cylinder's or cone's extremes lie, so it must be one of those (filter by `type` first).
+    /// Straight and circular edges are measured in closed form; other curves are sampled, and
+    /// `reach_slack` says by how much the reach may then be short.
     #[serde(default)]
     pub furthest: Option<Direction3>,
     /// Only faces this feature made (a pattern's or mirror's copy counts as the copy's), and the
@@ -171,6 +175,10 @@ pub struct Selected {
     /// With `furthest`: how far along that direction its nearest point lies (mm from the origin).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach_nearest: Option<f64>,
+    /// With `furthest`: how far `reach` may be short of the exact value (mm): 0 when every edge it
+    /// was measured on is straight or circular, else the sampling chord of the other curves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reach_slack: Option<f64>,
     /// The feature that made it (a face), as its name says; for an edge, the features that made
     /// the faces it bounds.
     pub made_by: Vec<MadeBy>,

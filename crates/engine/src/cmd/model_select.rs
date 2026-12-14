@@ -11,11 +11,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_geom::vector::{EFF_ZERO_SQ, angle_between, direction_between, reach_along, unit};
+use cad_geom::vector::{EFF_ZERO_SQ, angle_between, arc_reach_along, direction_between, reach_along, unit};
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::persistent_name::FaceName;
+use solidcraft_kernel::points::{ClassifiedPoint, PointNormalFace};
 use solidcraft_kernel::{EdgeCurveKind, FaceSurface};
 
 use super::CommandSpec;
@@ -48,11 +49,11 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("model.select", "Find F
         "kind: face|edge; body?: name (default every solid body); type?: plane|cylinder|cone|sphere|torus|spline|other (faces), \
          line|circle|ellipse|polyline|spline|other (edges); normal?: [x,y,z] (faces: planar faces facing this way); \
          axis?: [x,y,z] (faces: cylinders and cones about this axis; edges: straight edges along it, circles about it; either sense); \
-         furthest?: [x,y,z] (keep what reaches furthest along it, then of those what lies wholly furthest, ties kept: [0,0,1] = the highest face, a box's top and not its sides; faces must be plane, cylinder or cone); \
+         furthest?: [x,y,z] (keep what reaches furthest along it; of faces tied there, those facing it there; of edges, those whose nearest point is furthest too; ties kept: [0,0,1] = a box's top and not its sides; faces must be plane, cylinder or cone); \
          feature?: id|name (faces it made, a copy's by the copying feature; edges of those faces); area?: {min?, max?} (faces, mm²); \
          length?: {min?, max?} (edges, mm); adjacent_to?: [face names] (faces sharing an edge with each; edges bounding each); \
          angle_tolerance?: degrees (default 0.5); mode?: all|one (one: exactly one match, else refused naming every candidate) \
-         → {kind, count, matches: [{body, name (persistent), index, point (picks it), type, area|length, normal?, axis?, reach?, reach_nearest? (with furthest), \
+         → {kind, count, matches: [{body, name (persistent), index, point (picks it), type, area|length, normal?, axis?, reach?, reach_nearest?, reach_slack? (with furthest), \
          made_by: [{id, name}], name_exact?}]}. Every filter must hold; furthest applies last. Read-only",
     )];
 
@@ -160,13 +161,15 @@ impl Query {
     }
 }
 
-/// How far a face or an edge reaches along `furthest`: its furthest and its nearest point, and
-/// how far either may be off (mm): 0 where it is exact (straight edges, edges level across the
-/// direction), the sampling chord on curved edges.
+/// How far a face or an edge reaches along `furthest`: its furthest and its nearest point, a point
+/// where it is furthest, and how far the reach may be off (mm). Straight edges and circles or arcs
+/// are measured in closed form (`slack` 0), so the same shape gives the same numbers however it
+/// was built; ellipses, splines and other curves are sampled, and `slack` is the sampling chord.
 #[derive(Clone, Copy, Debug)]
 struct Reach {
     far: f64,
     near: f64,
+    at_far: [f64; 3],
     slack: f64,
 }
 
@@ -185,21 +188,36 @@ struct Reaches {
 
 impl Reaches {
     fn of(b: &ModelBody, d: [f64; 3]) -> Result<Reaches> {
-        // Sampled finer than `model.edges` lists them: the slack of a curved edge is this chord.
-        let chord = (b.body.size() * 1e-4).max(1e-4);
         let tolerance = b.body.tolerance();
-        let mut edges = Vec::new();
-        for e in b.body.edges(chord)?.iter() {
-            if edges.len() <= e.index {
-                edges.resize(e.index + 1, None);
+        // Where an arc's ends and middle must land for its orientation to count as read.
+        let landing = (b.body.size() * 1e-6).max(tolerance).max(1e-9);
+        let rows = edge_rows(b)?;
+        let mut edges: Vec<Option<Reach>> = vec![None; rows.iter().map(|r| r.index + 1).max().unwrap_or(0)];
+        let mut sampled = Vec::new();
+        for row in &rows {
+            let exact = match (b.body.edge_curve_kind(row.index), row.start, row.end) {
+                (EdgeCurveKind::Line, Some(a), Some(z)) => reach_along(&[a, z], d),
+                (EdgeCurveKind::Circle { center, axis, radius, span }, Some(a), Some(z)) => {
+                    arc_reach_along(center.into(), Vec3::from(axis).into(), radius, span, [a, z], row.mid, d, landing)
+                }
+                _ => None,
+            };
+            match (exact, edges.get_mut(row.index)) {
+                (Some(r), Some(slot)) => *slot = Some(Reach { far: r.far, near: r.near, at_far: r.at_far, slack: 0.0 }),
+                _ => sampled.push(row.index),
             }
-            let points: Vec<[f64; 3]> = e.points.iter().map(|&p| p.into()).collect();
-            let Some([lo, hi]) = reach_along(&points, d) else { continue };
-            // A straight edge reaches furthest at an end, which the polyline holds exactly; so
-            // does an edge every point of which lies level across the direction (a circle about it).
-            let exact = matches!(b.body.edge_curve_kind(e.index), EdgeCurveKind::Line) || hi - lo <= tolerance;
-            if let Some(slot) = edges.get_mut(e.index) {
-                *slot = Some(Reach { far: hi, near: lo, slack: if exact { 0.0 } else { chord } });
+        }
+        if !sampled.is_empty() {
+            // Sampled finer than `model.edges` lists them: the reach may be short by this chord.
+            let chord = (b.body.size() * 1e-4).max(1e-4);
+            for e in b.body.edges(chord)?.iter().filter(|e| sampled.contains(&e.index)) {
+                let points: Vec<[f64; 3]> = e.points.iter().map(|&p| p.into()).collect();
+                let Some(r) = reach_along(&points, d) else { continue };
+                // Every point level across the direction: nothing between the samples reaches further.
+                let slack = if r.far - r.near <= tolerance { 0.0 } else { chord };
+                if let Some(slot) = edges.get_mut(e.index) {
+                    *slot = Some(Reach { far: r.far, near: r.near, at_far: r.at_far, slack });
+                }
             }
         }
         Ok(Reaches { edges })
@@ -213,10 +231,10 @@ impl Reaches {
     /// and nearest points lie on its boundary), with the largest slack among its edges.
     fn face(&self, edges: &[usize]) -> Option<Reach> {
         let all: Vec<Reach> = edges.iter().filter_map(|&e| self.edge(e)).collect();
-        let far = all.iter().map(|r| r.far).reduce(f64::max)?;
+        let best = all.iter().copied().reduce(|a, b| if b.far > a.far { b } else { a })?;
         let near = all.iter().map(|r| r.near).reduce(f64::min)?;
         let slack = all.iter().map(|r| r.slack).fold(0.0, f64::max);
-        Some(Reach { far, near, slack })
+        Some(Reach { far: best.far, near, at_far: best.at_far, slack })
     }
 }
 
@@ -360,6 +378,7 @@ fn faces_of(b: &ModelBody, q: &Query, out: &mut Vec<Candidate>, adjacency_found:
                 axis,
                 reach: reach.map(|r| r.far),
                 reach_nearest: reach.map(|r| r.near),
+                reach_slack: reach.map(|r| r.slack),
                 made_by: made.map(|id| MadeBy { id, name: None }).into_iter().collect(),
                 name_exact: Some(row.exact),
             },
@@ -425,6 +444,7 @@ fn edges_of(b: &ModelBody, q: &Query, out: &mut Vec<Candidate>, adjacency_found:
                 axis,
                 reach: reach.map(|r| r.far),
                 reach_nearest: reach.map(|r| r.near),
+                reach_slack: reach.map(|r| r.slack),
                 made_by: makers.into_iter().map(|id| MadeBy { id, name: None }).collect(),
                 name_exact: None,
             },
@@ -435,18 +455,48 @@ fn edges_of(b: &ModelBody, q: &Query, out: &mut Vec<Candidate>, adjacency_found:
     Ok(())
 }
 
-/// The candidates that lie furthest along the direction: those whose furthest point reaches as
-/// far as the best's, and of those, the ones whose nearest point does too. So the top of a box
-/// is the highest face, not the sides that meet it at the top edge. "As far" is within both
-/// reaches' slack and the bodies' tolerance, so a tie the measure can't split keeps both.
-fn keep_furthest(found: Vec<Candidate>) -> Vec<Candidate> {
-    let keep_best = |found: Vec<Candidate>, at: fn(&Reach) -> f64| -> Vec<Candidate> {
-        let value = |c: &Candidate| c.reach.as_ref().map_or(f64::NEG_INFINITY, at);
-        let Some(best) = found.iter().max_by(|a, b| value(a).total_cmp(&value(b))) else { return found };
-        let (top, slack, tol) = (value(best), best.reach.map_or(0.0, |r| r.slack), best.tolerance);
-        found.into_iter().filter(|c| top - value(c) <= slack + c.reach.map_or(0.0, |r| r.slack) + tol.max(c.tolerance)).collect()
+/// Of `found`, those whose `value` is greatest, ties kept: every candidate within the largest
+/// slack and tolerance among them of the best. The threshold is taken over all of `found`, so the
+/// result does not depend on their order.
+fn keep_greatest(found: Vec<Candidate>, value: impl Fn(&Reach) -> f64) -> Vec<Candidate> {
+    let of = |c: &Candidate| c.reach.as_ref().map_or(f64::NEG_INFINITY, &value);
+    let top = found.iter().map(of).fold(f64::NEG_INFINITY, f64::max);
+    let slack = found.iter().filter_map(|c| c.reach.map(|r| r.slack)).fold(0.0, f64::max);
+    let tolerance = found.iter().map(|c| c.tolerance).fold(0.0, f64::max);
+    found.into_iter().filter(|c| top - of(c) <= 2.0 * slack + tolerance).collect()
+}
+
+/// Whether face `c` faces `d` where it reaches furthest: its outward normal there (a plane's own,
+/// a cylinder's or cone's from the kernel at that point) within the angle tolerance of `d`.
+fn faces_along(st: &solidcraft_doc::ModelState, c: &Candidate, q: &Query, d: [f64; 3]) -> bool {
+    if let Some(n) = c.selected.normal {
+        return q.along(Some(n), d, false);
+    }
+    let (Some(b), Some(r)) = (st.body(&c.selected.body), c.reach) else { return false };
+    let normal = match b.body.classify_points_with_normals(&[Vec3::from(r.at_far)], Some(PointNormalFace::Index(c.selected.index))) {
+        Ok(v) => match v.first() {
+            Some(ClassifiedPoint::On { normal, .. }) => Some(normal.value),
+            _ => None,
+        },
+        Err(_) => None,
     };
-    keep_best(keep_best(found, |r| r.far), |r| r.near)
+    q.along(normal, d, false)
+}
+
+/// The candidates that lie furthest along `d`: those whose furthest point reaches furthest. Of
+/// faces tied there, the ones that face `d` at that point win where any does: the top of a box
+/// along +Z, not the sides that meet it at the top edge; a cylinder's side along a radial
+/// direction, not the caps whose rims touch the same line. Edges tied there are narrowed by their
+/// nearest point instead (a box's top edges, not the upright ones). Ties that are left are kept.
+fn keep_furthest(st: &solidcraft_doc::ModelState, found: Vec<Candidate>, q: &Query, d: [f64; 3]) -> Vec<Candidate> {
+    let tied = keep_greatest(found, |r| r.far);
+    match q.kind {
+        SelectKind::Face => {
+            let facing: Vec<bool> = tied.iter().map(|c| faces_along(st, c, q, d)).collect();
+            if facing.iter().any(|f| *f) { tied.into_iter().zip(facing).filter(|(_, f)| *f).map(|(c, _)| c).collect() } else { tied }
+        }
+        SelectKind::Edge => keep_greatest(tied, |r| r.near),
+    }
 }
 
 /// A number for a message: up to four decimals, trailing zeros dropped.
@@ -517,8 +567,8 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
         let scope = body.as_deref().map_or_else(|| "any solid body".to_string(), |n| format!("`{n}`"));
         return Err(bad(CMD, format!("`adjacent_to`: no face of {scope} has all of the names {}", q.adjacent_to.join(", "))));
     }
-    if q.furthest.is_some() {
-        found = keep_furthest(found);
+    if let Some(d) = q.furthest {
+        found = keep_furthest(&st, found, &q, d);
     }
     let mut matches: Vec<Selected> = found.into_iter().map(|c| c.selected).collect();
     let names: BTreeMap<u64, String> = s.doc.features.iter().map(|f| (f.id, f.name.clone())).collect();

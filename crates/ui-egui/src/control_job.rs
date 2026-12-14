@@ -155,6 +155,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "model.mesh",
     "model.edges",
     "model.faces",
+    "model.select",
     "plugin.inspect",
     // Compiles the package's component to check it: tens of seconds for a large importer.
     "plugin.check",
@@ -340,7 +341,8 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
 fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
-    if matches!(id, "model.edges" | "model.faces" | "inspect.machinability" | "inspect.center_of_mass" | "assembly.mass_properties") {
+    if matches!(id, "model.edges" | "model.faces" | "model.select" | "inspect.machinability" | "inspect.center_of_mass" | "assembly.mass_properties")
+    {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
     }
@@ -381,6 +383,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "inspect.measure",
     "model.edges",
     "model.faces",
+    "model.select",
     "sketch.inspect",
 ];
 
@@ -1198,6 +1201,7 @@ fn answered_ahead(id: &str) -> bool {
                 | "plugin.check"
                 | "model.edges"
                 | "model.faces"
+                | "model.select"
                 | "inspect.machinability"
         )
 }
@@ -2851,7 +2855,7 @@ mod tests {
         pose[3][0] += 50.0;
         s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
         assert_ne!(placed(&s), at);
-        for read in ["model.edges", "model.faces", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
+        for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
         }
     }

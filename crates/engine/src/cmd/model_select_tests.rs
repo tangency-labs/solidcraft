@@ -194,3 +194,84 @@ fn inch_display_changes_no_number() {
     let inch = run(&mut s, "model.select", q);
     assert_eq!(mm, inch, "numbers in and out stay mm and mm² in every display unit");
 }
+
+/// A rod of radius 10 and height 20 standing on the origin, built two ways: a sketch circle
+/// extruded (its seam lies where the sketch starts the circle) and `solid.cylinder`.
+fn rods() -> Vec<(&'static str, Session)> {
+    let mut sketched = Session::default();
+    run(&mut sketched, "sketch.create", json!({"plane": "XY"}));
+    run(&mut sketched, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut sketched, "solid.extrude", json!({"distance": 20}));
+    let mut primitive = Session::default();
+    run(&mut primitive, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0]}));
+    vec![("extruded circle", sketched), ("solid.cylinder", primitive)]
+}
+
+/// The same rod gives the same reaches however it was built: a circle's extreme is measured in
+/// closed form (the centre plus the radius along the direction's part square to the axis), not on
+/// samples, so `furthest: [1, 0, 0]` reaches exactly 10 whether or not a vertex lies there.
+#[test]
+fn a_cylinder_reaches_the_same_however_it_was_built() {
+    let d45 = [0.5f64.sqrt(), 0.5f64.sqrt(), 0.0];
+    for (how, mut s) in rods() {
+        // Along +Z: the top cap, at 20, facing +Z.
+        let top = run(&mut s, "model.select", json!({"kind": "face", "furthest": [0, 0, 1], "mode": "one"}));
+        let top = &top["matches"][0];
+        assert_eq!(top["type"], "plane", "{how}: {top}");
+        assert!(near(top["reach"].as_f64().unwrap(), 20.0) && near(top["reach_nearest"].as_f64().unwrap(), 20.0), "{how}: {top}");
+        assert_eq!(top["reach_slack"], 0.0, "{how}");
+        // Along +X and along 45° in the plane: the curved side, which faces that way at its
+        // furthest line; the caps' rims reach as far but face ±Z. Reach exactly the radius.
+        for d in [[1.0, 0.0, 0.0], d45] {
+            let side = run(&mut s, "model.select", json!({"kind": "face", "furthest": d, "mode": "one"}));
+            let side = &side["matches"][0];
+            assert_eq!(side["type"], "cylinder", "{how} {d:?}: {side}");
+            assert!((side["reach"].as_f64().unwrap() - 10.0).abs() < 1e-9, "{how} {d:?}: {side}");
+            assert!((side["reach_nearest"].as_f64().unwrap() + 10.0).abs() < 1e-9, "{how} {d:?}: {side}");
+            assert_eq!(side["reach_slack"], 0.0, "{how}");
+        }
+        // The two rims reach 10 along +X; a seam line there would too, and its nearest point
+        // as well, so edges are compared by what lies there, not counted.
+        let rims = select(&mut s, json!({"kind": "edge", "type": "circle", "furthest": [1, 0, 0]}));
+        assert_eq!(rims.len(), 2, "{how}: {rims:?}");
+        assert!(rims.iter().all(|e| (e["reach"].as_f64().unwrap() - 10.0).abs() < 1e-9));
+        // The highest edge is the top rim, exact.
+        let rim = run(&mut s, "model.select", json!({"kind": "edge", "type": "circle", "furthest": [0, 0, 1], "mode": "one"}));
+        assert!(near(rim["matches"][0]["reach"].as_f64().unwrap(), 20.0), "{how}: {rim}");
+    }
+}
+
+/// A chamfer on the top rim: along +X the side still wins (it faces +X at its furthest line); the
+/// chamfer's cone reaches 10 too at its lower rim but faces up and out, and the bottom faces -Z.
+#[test]
+fn a_chamfered_rod_along_a_radius_gives_its_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "body_name": "Rod"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[10, 0, 20]], "distance": 1}));
+    assert_eq!(select(&mut s, json!({"kind": "face", "type": "cone"})).len(), 1, "the chamfer is a cone");
+    let side = run(&mut s, "model.select", json!({"kind": "face", "furthest": [1, 0, 0], "mode": "one"}));
+    assert_eq!(side["matches"][0]["type"], "cylinder", "{side}");
+    assert!((side["matches"][0]["reach"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+    // The top is now 9 in radius and still the highest face.
+    let top = run(&mut s, "model.select", json!({"kind": "face", "furthest": [0, 0, 1], "mode": "one"}));
+    assert!(near(top["matches"][0]["area"].as_f64().unwrap(), std::f64::consts::PI * 81.0), "{top}");
+}
+
+/// Ties don't depend on the order of the bodies: two equal plates side by side, added in either
+/// order, give both tops along +Z, in the model's body order.
+#[test]
+fn ties_do_not_depend_on_body_order() {
+    for order in [["A", "B"], ["B", "A"]] {
+        let mut s = Session::default();
+        for name in order {
+            let x = if name == "A" { 0 } else { 200 };
+            run(&mut s, "solid.box", json!({"body_name": name, "length": 100, "width": 60, "height": 8, "corner": [x, 0, 0], "operation": "new"}));
+        }
+        let tops = select(&mut s, json!({"kind": "face", "furthest": [0, 0, 1]}));
+        let mut bodies: Vec<&str> = tops.iter().map(|t| t["body"].as_str().unwrap()).collect();
+        assert_eq!(bodies, order, "in body order");
+        bodies.sort_unstable();
+        assert_eq!(bodies, ["A", "B"]);
+        assert!(tops.iter().all(|t| near(t["reach"].as_f64().unwrap(), 8.0) && t["normal"] == json!([0.0, 0.0, 1.0])));
+    }
+}
