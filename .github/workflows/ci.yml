@@ -947,15 +947,15 @@ jobs:
       # build without solidcore. Leaving the tests of solidcraft-doc, -io and -ui-egui out is
       # deliberate: they use solidcore as the reference kernel through shared test helpers, and
       # their libraries are still built by the step's first line. (Moving those helpers onto the
-      # kernel API is the later fix.) solidcraft-engine's tests come back to the list once its
-      # solidcore-only tests are gated on its `solidcore` feature (#32576). One more cargo
-      # pass in this job, on the same warm target/ disk (main's run seals the stub build's artifacts
+      # kernel API is the later fix.) solidcraft-engine's tests are in the list: its solidcore-only
+      # tests are gated on its `solidcore` feature (#32576). One more cargo pass in this job, on
+      # the same warm target/ disk (main's run seals the stub build's artifacts
       # with the rest). About 2 minutes warm; about 9 more on a cold disk, which the job's timeout
       # (40, was 30) allows for.
       - name: Stub kernel build
         run: |
           cargo xtask kernel-stub
-          cargo check -p solidcraft-kernel -p solidcraft-exchange -p solidcraft-cli -p solidcraft \
+          cargo check -p solidcraft-kernel -p solidcraft-exchange -p solidcraft-cli -p solidcraft -p solidcraft-engine \
             --no-default-features --features solidcraft-cli/kernel-stub,solidcraft/kernel-stub --tests --locked
       - name: Seal the build directory
         if: success() && github.ref == 'refs/heads/main'
