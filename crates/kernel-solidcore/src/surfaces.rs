@@ -23,6 +23,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
+use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
@@ -3235,20 +3236,23 @@ mod imp {
     }
 }
 
-/// Why an emboss is refused where the pick is as near two sides of the body under a profile.
-const AMBIGUOUS_SIDE: &str = "emboss: the picked point is as near two sides of the body under a profile; pick a point nearer the side to raise";
-/// Why an emboss is refused where its profiles cover a pole of a freeform face (#21347).
-const AT_POLE: &str = "emboss: not supported yet: the profiles cover a pole of the selected face, where it cannot be offset; move them off the pole";
-
 /// The slab between offsets `lo` and `hi` of the part of face `face` of `body` under the
 /// `regions`' boxes (on the sketch `plane`, run through the body) on the side picked at `at`, so
-/// a pole elsewhere on a freeform face is not offset (#21347). `None` where no piece of the face
-/// lies under the profiles.
+/// a pole elsewhere on a freeform face is not offset (#21347). The inner answer says why there is
+/// no such slab, for the emboss to refuse or to offset the whole face instead.
 ///
 /// # Errors
-/// A refusal, as an emboss's, where a profile cannot be boxed, the pick is as near two sides of
-/// the body, or the pieces under the profiles reach a pole; the kernel's, offsetting them.
-pub fn emboss_slab_under(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], lo: f64, hi: f64) -> Result<Option<Body>> {
+/// A refusal, as an emboss's, where a profile cannot be boxed; the kernel's, cutting out the part
+/// under the boxes or offsetting it.
+pub fn emboss_slab_under(
+    body: &Body,
+    face: usize,
+    at: Vec3,
+    plane: &Plane,
+    regions: &[Region2],
+    lo: f64,
+    hi: f64,
+) -> Result<std::result::Result<Body, NoCroppedSlab>> {
     use solidcore_record::Loop2;
     let reach = hi - lo;
     let mut outlines = Vec::new();
@@ -3265,7 +3269,7 @@ pub fn emboss_slab_under(body: &Body, face: usize, at: Vec3, plane: &Plane, regi
         .map(|p| cad_geom::vector::distance_along([p.x, p.y, p.z], [o.x, o.y, o.z], [n.x, n.y, n.z]));
     let (h0, h1) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
     let hull = crate::prism::extrude_planar_regions(plane, &boxes, h0 - reach, h1 + reach)?;
-    let Some(crop) = crate::ops::boolean(body, &hull, crate::BoolOp::Intersect)? else { return Ok(None) };
+    let Some(crop) = crate::ops::boolean(body, &hull, crate::BoolOp::Intersect)? else { return Ok(Err(NoCroppedSlab::NoPiece)) };
     let found = solidcore_ops::emboss::pieces_of(body.record(), face, crop.record()).map_err(|e| failed(format!("emboss: {e}")))?;
     let a3 = |v: Vec3| [v.x, v.y, v.z];
     let inside: Vec<[f64; 3]> = found.iter().map(|(_, p)| *p).collect();
@@ -3278,17 +3282,19 @@ pub fn emboss_slab_under(body: &Body, face: usize, at: Vec3, plane: &Plane, regi
     }
     let tol = body.record().tolerance.max(crop.record().tolerance);
     let frame = [a3(plane.origin), a3(plane.x), a3(plane.y)];
-    let picked = solidcore_ops::emboss::picked_pieces(frame, &outlines, &inside, &group, &distance, tol).ok_or_else(|| invalid(AMBIGUOUS_SIDE))?;
+    let Some(picked) = solidcore_ops::emboss::picked_pieces(frame, &outlines, &inside, &group, &distance, tol) else {
+        return Ok(Err(NoCroppedSlab::TwoSides));
+    };
     let pieces: Vec<usize> = picked.iter().filter_map(|&i| found.get(i).map(|(f, _)| *f)).collect();
     if pieces.is_empty() {
-        return Ok(None);
+        return Ok(Err(NoCroppedSlab::NoPiece));
     }
     if solidcore_ops::emboss::reaches_pole(crop.record(), &pieces).map_err(|e| failed(format!("emboss: {e}")))? {
-        return Err(invalid(AT_POLE));
+        return Ok(Err(NoCroppedSlab::Pole));
     }
     let sheet = offset_faces(&crop, &pieces, lo, (body.size() * 1e-7).max(1e-7))?;
     let slabs = sheet.lumps()?.iter().map(|s| thicken(s, hi - lo, false)).collect::<Result<Vec<_>>>()?;
-    crate::ops::join_pieces(slabs)
+    Ok(crate::ops::join_pieces(slabs)?.ok_or(NoCroppedSlab::NoPiece))
 }
 
 #[cfg(test)]

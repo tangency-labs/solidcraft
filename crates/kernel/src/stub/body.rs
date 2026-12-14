@@ -1315,6 +1315,7 @@ pub fn guard<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
 /// The stub build's face offsets, as `solidcraft_kernel::surfaces` in the solidcore build.
 pub mod surfaces {
     use super::{Body, Plane, Region2, Result, Vec3, refused};
+    use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
     /// Faces `picked` of `body` offset by `distance`, stitched within `tolerance`.
     ///
@@ -1336,7 +1337,7 @@ pub mod surfaces {
         _regions: &[Region2],
         _lo: f64,
         _hi: f64,
-    ) -> Result<Option<Body>> {
+    ) -> Result<std::result::Result<Body, NoCroppedSlab>> {
         refused("emboss")
     }
 }
