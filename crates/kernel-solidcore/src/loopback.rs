@@ -1333,6 +1333,33 @@ impl HeldBody for Loopback {
         Some(self.body.material_sides_at(v(point), v(normal)).map_err(BackendError::from))
     }
 
+    fn edge_datum(&self, edge: u64) -> Option<Result<solidcraft_kernel_api::EdgeDatum, BackendError>> {
+        // solidcore's datum reading of its own record's edge (ids are its record's indices): only
+        // "not straight" and "not a circle" say what the edge is not. Any other refusal (an edge
+        // with no length, say) is an error, so the record answers with solidcore's own refusal.
+        use solidcraft_kernel_api::datum::DatumRefusal;
+        use solidcraft_kernel_api::{DatumRefused, Datums as _};
+        let edge = usize::try_from(edge).ok()?;
+        let record = self.body.record();
+        let refused = |e: DatumRefused| BackendError::Invalid(e.to_string());
+        let line = match crate::backend::Solidcore.edge_line(record, edge) {
+            Ok(line) => Some(line),
+            Err(DatumRefused::Refused(DatumRefusal::NotStraight { .. })) => None,
+            Err(e) => return Some(Err(refused(e))),
+        };
+        let circle = match crate::backend::Solidcore.edge_circle(record, edge) {
+            Ok(circle) => Some(circle),
+            Err(DatumRefused::Refused(DatumRefusal::NotCircular { .. })) => None,
+            Err(e) => return Some(Err(refused(e))),
+        };
+        Some(Ok(solidcraft_kernel_api::EdgeDatum { line, circle }))
+    }
+
+    fn region_contacts(&self) -> Option<Result<Vec<solidcore_record::brep::part::RegionContact>, BackendError>> {
+        // solidcore's contacts of its own body's lumps.
+        Some(self.body.region_contacts().map_err(BackendError::from))
+    }
+
     fn parts(&self, groups: &[Vec<usize>]) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
         // solidcore's parts of its own body, each held by the loopback (history over it).
         Some(self.body.parts(groups).map(|parts| parts.into_iter().map(LoopbackKernel::hold_made).collect()).map_err(BackendError::from))
@@ -2020,6 +2047,7 @@ mod tests {
         let held = hold(body.clone());
         let groups = [vec![2, 0], vec![1]];
         let (got_lumps, got_parts) = (held.lumps().unwrap(), held.parts(&groups).unwrap());
+        assert_eq!(held.region_contacts().unwrap(), body.region_contacts().unwrap(), "solidcore's contacts of the lumps");
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
         let refused = held.parts(&[vec![3]]).expect_err("no lump 3");
         assert_eq!(refused.to_string(), body.parts(&[vec![3]]).expect_err("no lump 3").to_string());
@@ -2033,6 +2061,29 @@ mod tests {
             assert_eq!(got.face_sources(), want.face_sources(), "piece {what}: solidcore's construction sources");
             assert_eq!(got.regularization_protected, want.regularization_protected, "piece {what}");
         }
+    }
+
+    /// A held body's edge read as a datum by its kernel ([`HeldBody::edge_datum`]): the line of a
+    /// straight edge and the circle of a round one, solidcore's to the bit, and neither where the
+    /// edge is not one, with no record made.
+    #[test]
+    fn a_held_bodys_edge_datum_is_its_kernels_with_no_record() {
+        use solidcraft_kernel_api::Datums as _;
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let (mut lines, mut circles) = (0, 0);
+        for e in 0..drilled.edge_count() {
+            let got = held.held_edge_datum(e).unwrap();
+            let line = crate::backend::Solidcore.edge_line(drilled.record(), e).ok();
+            let circle = crate::backend::Solidcore.edge_circle(drilled.record(), e).ok();
+            assert_eq!((got.line, got.circle), (line, circle), "edge {e}");
+            lines += usize::from(line.is_some());
+            circles += usize::from(circle.is_some());
+        }
+        assert!(lines > 0 && circles > 0, "straight and round edges ({lines}, {circles})");
+        assert!(held.held_edge_datum(drilled.edge_count()).is_none(), "past the edges: the record answers");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and
