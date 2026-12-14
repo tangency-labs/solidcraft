@@ -559,9 +559,10 @@ impl From<&CentrePoint> for CentreEnd {
     }
 }
 
-/// The rule of a dimension between centres beyond a linear one's: to a line it is measured square to
-/// it as the view shows it, so `aligned` and `projected`.
+/// The rule of a dimension between centres beyond a linear one's: two ends, and to a line it is
+/// measured square to it as the view shows it, so `aligned` and `projected`.
 pub fn check_centres(a: &CentreEnd, b: &CentreEnd, direction: LinearDirection, reading: Reading) -> Result<()> {
+    require(a != b, || "it names one end twice".into())?;
     let square = direction == LinearDirection::Aligned && reading == Reading::Projected;
     require(square || !(a.is_line() || b.is_line()), || {
         "a distance to a line is measured square to it as the view shows it: `aligned` and `projected`".into()
@@ -721,7 +722,6 @@ impl Drawing {
             DimensionKind::Centres { a, b, direction, reading } => {
                 self.check_centre_end(a, d.view)?;
                 self.check_centre_end(b, d.view)?;
-                require(a != b, || "it names one end twice".into())?;
                 check_direction(*direction, *reading)?;
                 check_centres(a, b, *direction, *reading)?;
             }
