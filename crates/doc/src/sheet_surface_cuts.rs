@@ -44,6 +44,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::topology::TopoLoop;
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -186,7 +187,7 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
     let z_tol = tol * 10.0;
     let mut cone_groups: Vec<ConeGroup> = Vec::new();
     let mut cyl_groups: Vec<CylGroup> = Vec::new();
-    for f in 0..q.record().faces.len() {
+    for f in 0..q.face_count() {
         match face_surface(b, f) {
             Some(FaceSurface::Plane { normal, .. }) => {
                 // Parallel to the panel within the body's tolerance across it: a body built again can
@@ -241,14 +242,14 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                 if !(outer_radius.is_finite() && outer_radius > tol) {
                     continue;
                 }
-                let Some(face) = q.record().faces.get(f) else { continue };
+                let Some(face) = q.face_loops(f) else { continue };
                 let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
                 let mut pts_3d = Vec::new();
                 let mut pts_2d = Vec::new();
-                for l in &face.loops {
-                    let Bounds::Edges { edges } = l else { continue };
+                for l in &face {
+                    let TopoLoop::Edges(edges) = l else { continue };
                     for oe in edges {
-                        let Some(pts) = q.edge_points(oe.edge as usize, sag) else { continue };
+                        let Some(pts) = q.edge_points(oe.0 as usize, sag) else { continue };
                         for (_, p) in pts {
                             let loc = inv.point(p);
                             z_min = z_min.min(loc.z);
@@ -291,13 +292,13 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                 if Vec2::new(a.x, a.y).len() * size > tol || !(radius.is_finite() && radius > tol) {
                     continue;
                 }
-                let Some(face) = q.record().faces.get(f) else { continue };
+                let Some(face) = q.face_loops(f) else { continue };
                 let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
                 let mut pts_3d = Vec::new();
-                for l in &face.loops {
-                    let Bounds::Edges { edges } = l else { continue };
+                for l in &face {
+                    let TopoLoop::Edges(edges) = l else { continue };
                     for oe in edges {
-                        let Some(pts) = q.edge_points(oe.edge as usize, sag) else { continue };
+                        let Some(pts) = q.edge_points(oe.0 as usize, sag) else { continue };
                         for (_, p) in pts {
                             let loc = inv.point(p);
                             z_min = z_min.min(loc.z);
@@ -418,17 +419,17 @@ fn lean(b: &Body, f: usize, frame: &Rigid3, t: f64, tol: f64) -> Lean {
 fn through_flat_panel(body: &Body, q: &Query, walls: &[usize], frame: &Rigid3, t: f64, tol: f64) -> bool {
     let mut through = false;
     for &wall in walls {
-        let Some(face) = q.record().faces.get(wall) else { return false };
+        let Some(face) = q.face_loops(wall) else { return false };
         match lean(body, wall, frame, t, tol) {
             Lean::Parallel(depth) if depth.abs() <= tol || (depth - t).abs() <= tol => continue,
             Lean::Square => {}
             _ => return false,
         }
         let (mut near, mut far) = (false, false);
-        for bound in &face.loops {
-            let Bounds::Edges { edges } = bound else { return false };
+        for bound in &face {
+            let TopoLoop::Edges(edges) = bound else { return false };
             for edge in edges {
-                let Some(other) = q.edge_faces(edge.edge as usize).into_iter().find(|&f| f != wall) else { return false };
+                let Some(other) = q.edge_faces(edge.0 as usize).into_iter().find(|&f| f != wall) else { return false };
                 match lean(body, other, frame, t, tol) {
                     Lean::Parallel(depth) if depth.abs() <= tol => near = true,
                     Lean::Parallel(depth) if (depth - t).abs() <= tol => far = true,
@@ -628,11 +629,11 @@ fn lying(
         // its own walls.
         let (mut near, mut far, mut stray) = (false, false, false);
         for &f in &group {
-            let Some(face) = q.record().faces.get(f) else { continue };
-            for l in &face.loops {
-                let Bounds::Edges { edges } = l else { continue };
+            let Some(face) = q.face_loops(f) else { continue };
+            for l in &face {
+                let TopoLoop::Edges(edges) = l else { continue };
                 for oe in edges {
-                    for g in q.edge_faces(oe.edge as usize) {
+                    for g in q.edge_faces(oe.0 as usize) {
                         if g == f || group.contains(&g) {
                             continue;
                         }
@@ -2767,18 +2768,17 @@ fn outline_gap(g: &Region2, p: Vec2) -> f64 {
 /// body run round: the middle of an edge of theirs lies on its outline, within `near`.
 fn bounded(q: &Query, frame: &Rigid3, group: &[usize], gone: &[Region2], near: f64) -> Vec<usize> {
     let from = frame.inverse();
-    let rec = q.record();
     let middles: Vec<Vec2> = group
         .iter()
-        .filter_map(|f| rec.faces.get(*f))
-        .flat_map(|face| &face.loops)
+        .filter_map(|f| q.face_loops(*f))
+        .flatten()
         .filter_map(|l| match l {
-            Bounds::Edges { edges } => Some(edges),
-            _ => None,
+            TopoLoop::Edges(edges) => Some(edges),
+            TopoLoop::Vertex(_) => None,
         })
         .flatten()
-        .filter_map(|oe| {
-            let e = oe.edge as usize;
+        .filter_map(|(edge, _)| {
+            let e = edge as usize;
             let [t0, t1] = q.edge_interval(e)?;
             let (p, _) = q.edge_at(e, 0.5 * (t0 + t1))?;
             let c = from.point(p);
