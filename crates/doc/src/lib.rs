@@ -352,6 +352,7 @@ pub use eval::world_state_as_designed;
 pub use eval::world_state_moved_reusing;
 pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
+pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 pub use eval::{feature_operation, keeps_removed_material};
 pub use eval::{installation_now, solved_shape};
@@ -812,16 +813,6 @@ pub fn profile_fallback_parts(text: &str) -> Option<ProfileFallbackText<'_>> {
 
 pub type Result<T> = std::result::Result<T, DocError>;
 
-/// STEP files the tests import: repository fixtures, staged into OUT_DIR by the build like every
-/// package input, so the tests name no kernel's copy of them.
-#[cfg(test)]
-pub(crate) mod step_fixtures {
-    /// `tests/step-regressions/block_edge_off_its_face.step`.
-    pub const BLOCK_EDGE_OFF_ITS_FACE: &str =
-        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-regressions/block_edge_off_its_face.step"));
-    /// `tests/step-conformance/plate_100_holes.step`.
-    pub const PLATE_100_HOLES: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/tests/step-conformance/plate_100_holes.step"));
-}
 #[cfg(test)]
 mod coil_tests;
 #[cfg(test)]

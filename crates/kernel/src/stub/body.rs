@@ -1982,6 +1982,14 @@ pub fn mesh_body_with_normals(_positions: &[Vec3], _triangles: &[[u32; 3]], _nor
     refused("mesh body")
 }
 
+/// The tolerance a body of size `size` is displayed at: a chord of a thousandth of it, at least a
+/// micron, and [`solidcraft_kernel_api::DISPLAY_ANGLE`] ([`MeshTolerance::display_of`], as the
+/// solidcore build's).
+#[must_use]
+pub fn display_tolerance(size: f64) -> MeshTolerance {
+    MeshTolerance::display_of(size)
+}
+
 /// A mesh body from triangles with their corner normals and the fan diagonals a reader marked.
 ///
 /// # Errors

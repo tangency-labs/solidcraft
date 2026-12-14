@@ -18,8 +18,10 @@ use crate::look::Paint;
 
 /// Deepest assembly nesting an import follows.
 pub const MAX_ASSEMBLY_DEPTH: usize = 32;
-/// Most body instances in one import.
-pub const MAX_BODIES: usize = 10_000;
+/// Most body instances in one import: every placed copy counts, a mesh body as much as a solid.
+/// As many as a design places (the STEP reader's `MAX_VISITS`, and the document's own placement
+/// limit), so an assembly a design can hold is not cut short as it is read (#32276).
+pub const MAX_BODIES: usize = 100_000;
 /// Most product occurrences and mapped representations an import visits (a shared sub-assembly
 /// used twice at every level would otherwise grow exponentially).
 pub const MAX_VISITS: usize = 100_000;
