@@ -692,6 +692,20 @@ along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 ap
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
 
+Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
+points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
+`intersect/curve_class/p3.rs`) is a curve of its own even when it is shorter than the intersector's
+tolerance: it is kept when it lies inside both objects, and an end piece of that kind is cut off at
+the curve's end instead of moving the curve's end to its far side. A boundary one object finds two
+points from the other's interval end, with its own piece between them inside it, stays a boundary of
+its own instead of being snapped onto that end (`homogenize_boundaries`, `p6.rs`). When a face
+splits, a definition within the splitting edge's tolerance is on neither child's interior and
+follows the child its imprinted vertices are on (`final_vertices_child`, `proto_topology/p2.rs`). A
+plane on the flat top of a faceted body whose corner vertex lies 1.4e-5 below it crosses the two
+thin wall triangles at that corner in pieces 7e-7 long: each piece's ends are 7e-7 apart with
+tolerances of 5e-7, two points. Dropped as shorter than the 1e-6 tolerance, they left the cut's loop
+open (`solidcore-ops` `split/tests.rs`, `a_faceted_body_cut_on_its_flat_top_splits`).
+
 For a chart vertex on a smooth closed material edge, overlapping crossing regions can
 reach the old rim even when the new intersection lies on a different face. During lookup
 and coalescence the Boolean checks the fixed vertex and its whole material rim against
