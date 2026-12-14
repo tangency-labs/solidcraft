@@ -85,7 +85,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
 use super::coverage::{edge_makers, face_maker};
-use super::length_format::{LengthFormat, fractional_inches};
+use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
@@ -140,6 +140,26 @@ fn rounded_as_asked(value: f64, kind: expr::Kind, unit: &str, decimals: u8, conv
 }
 
 /// Fractional inches when the drawing asks for them, or a decimal in the resolved units.
+/// Where a length of `mm` reads on paper when `format` writes it as fractional inches in `units`,
+/// in model millimetres: the fraction [`length_in_format`] shows, read back. `None` when it is
+/// written as a decimal (another unit, the decimal format, or a length no fraction can show).
+fn fraction_shown_mm(mm: f64, units: &str, format: LengthFormat) -> Option<f64> {
+    let LengthFormat::FractionalInch { denominator } = format else { return None };
+    let (scale, _) = unit_scale(units);
+    let inch = unit_scale("in").0;
+    (scale == inch).then(|| rounded_to_fraction(mm * scale, denominator)).flatten().map(|inches| inches / inch)
+}
+
+/// Whether showing `shown` for `value` leaves `value` outside the shown nominal's tolerance
+/// (`lower` to `upper` from it, all in model millimetres), as [`DimensionWarning::RoundingOutsideTolerance`]
+/// says for a decimal. A nominal rounding doesn't move never warns.
+fn shown_leaves_tolerance(value: f64, shown: f64, upper: f64, lower: f64) -> bool {
+    // Reading the fraction back through the unit's scale puts an unmoved nominal a few
+    // floating-point steps away: allow for that, never a slack at the tolerance bounds.
+    let roundoff = 2.0 * f64::EPSILON * shown.abs().max(value.abs());
+    (shown - value).abs() > roundoff && !(shown + lower..=shown + upper).contains(&value)
+}
+
 fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat, number: NumberFormat) -> String {
     let (scale, unit) = unit_scale(units);
     let value = mm * scale;
@@ -1814,7 +1834,7 @@ impl<'a> Lookup<'a> {
         let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number);
         let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, number));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
-        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units);
+        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
         Resolved {
             status,
             text,
@@ -2808,6 +2828,7 @@ fn resolve_display(
     label: Option<LabelKind>,
     number: Option<&str>,
     units: &str,
+    format: LengthFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
     let plain_fallback = || d.override_text.as_deref().map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
     let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, d.tolerance.as_ref()) else {
@@ -2859,7 +2880,14 @@ fn resolve_display(
             let Ok(formatted) = format_dimension(&value, &style) else {
                 return (plain_fallback(), None, warnings);
             };
-            if formatted.warnings.contains(&DimensionWarning::RoundingOutsideTolerance) {
+            // A length written as a fraction is read from the fraction, not from the decimal the
+            // number formatter rounded (#27833): 3.937 in at sixteenths reads 3 15/16.
+            let fraction = if is_angle { None } else { fraction_shown_mm(m.value, units, format) };
+            let outside = match fraction {
+                Some(shown) => shown_leaves_tolerance(m.value, shown, *plus, -*minus),
+                None => formatted.warnings.contains(&DimensionWarning::RoundingOutsideTolerance),
+            };
+            if outside {
                 warnings.push("rounding the dimension value puts the unrounded measurement outside its tolerance".into());
             }
             match formatted.tolerance {

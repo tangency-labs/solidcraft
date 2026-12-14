@@ -240,6 +240,7 @@ crates/solidcore-blend/src/blend/feature_executive.rs	FeatureExecutive::take_off
 crates/solidcore-blend/src/blend/feature_executive.rs	collect_feature_loop_edges	Vec::remove	1	open	remove(kk)	
 crates/solidcore-blend/src/blend/feature_executive.rs	fix_edge_chain_list	Vec::remove	1	open	remove(id)	
 crates/solidcore-blend/src/blend/feature_executive.rs	fix_edge_chain_list	Vec::remove	2	open	remove(id)	
+crates/solidcore-blend/src/blend/fill_past_rim.rs	faces_profile	Vec::swap_remove	1	proven	swap_remove(i)	i comes from position() on the same Vec just before, so it is in bounds.
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	close_round_loop	Vec::remove	1	proven	remove(i)	i is from enumerate() over the same Vec, with no intervening mutation
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	close_round_loop	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	closing_face	windows	1	proven	windows(2)	constant non-zero size
@@ -376,6 +377,7 @@ crates/solidcore-kernel/src/blend/fillet_section/certificate.rs	gn_certify_span	
 crates/solidcore-kernel/src/blend/fillet_section/definition.rs	bern_taylor	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/definition.rs	evaluate_definition	int-rem	1	proven	(memo.next + 1) % STATION_MEMO	divisor is the non-zero constant STATION_MEMO
 crates/solidcore-kernel/src/blend/fillet_section/definition_box.rs	bern_taylor_over	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-kernel/src/blend/fillet_section/definition_box/rows.rs	RowFace::sharpen	Vec::insert	1	proven	insert(i + 1, leaf(m, hi, b))	list.get_mut(i) matched Some just above, so i < len and i + 1 <= len
 crates/solidcore-kernel/src/blend/fillet_section/form.rs	hermite_points_sided	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/form.rs	hermite_points_sided	windows	2	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/recertify.rs	pieces	swap	1	open	swap(0, 1)	
@@ -1293,8 +1295,8 @@ crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	i
 crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	int-div	2	proven	(found_index - 1) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	int-rem	1	proven	found_index % 2	constant non-zero divisor
 crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	int-rem	2	proven	found_index % 2	constant non-zero divisor
-crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	1	proven	insert(idx + 1, new_curve)	idx is position() in self.curves, so idx + 1 <= len()
-crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	2	proven	insert(idx + 1, o)	returns Err when idx + 1 > self.orients.len()
+crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	1	proven	insert(at, new_curve)	at is idx or idx + 1 with idx = position() in self.curves, so at <= len()
+crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	2	proven	insert(at, o)	returns Err when at > self.orients.len()
 crates/solidcore-local/src/vertex_chamfer.rs	ordered	Vec::remove	1	proven	remove(best?)	best is only ever set to an index i from left.iter().enumerate() in the loop just above, so best < left.len()
 crates/solidcore-step-export/src/brep_to_model.rs	brep_to_model	with_capacity	1	proven	Vec::with_capacity(65)	constant capacity
 crates/solidcore-step-export/src/brep_to_model.rs	bspline_surface	chunks	1	proven	chunks(v_count)	v_count is net.v_count.max(1)

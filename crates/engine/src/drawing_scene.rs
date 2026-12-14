@@ -978,6 +978,7 @@ fn built_sheet(
     };
     let dimensions = draw_dimensions(s, Some(&mut sessions), drawing, &wanted, |view| Some((*frames.get(&view)?, group(view)?)), shape, true);
     assembly.add_dimensions(dimensions.iter());
+    let datum_lines = dimension_lines(dimensions.iter());
     // Kept for recording through a view the sheet placed only: another's were read without a frame.
     let mut read: BTreeMap<u64, (Vec<Annotation>, Vec<DrawnDimension>)> = BTreeMap::new();
     for (record, lines) in wanted.into_iter().zip(dimensions).filter(|(record, _)| frames.contains_key(&record.view())) {
@@ -988,7 +989,7 @@ fn built_sheet(
     // Construct annotations in view-local paper coordinates, just as the provider does,
     // then translate them once. This keeps one-shot and accepted cached scenes identical.
     let mark_frames = assembly.placed.iter().map(|(id, (frame, _))| (*id, (*frame, Vec2::ZERO))).collect();
-    let mut marks = marks::groups(s, drawing, &mark_frames, shown.get(&Choice::default()));
+    let mut marks = marks::groups(s, drawing, &mark_frames, shown.get(&Choice::default()), &datum_lines);
     for state in &assembly.states {
         if !assembly.placed.contains_key(&state.view) {
             marks.extend(marks::unframed(drawing, state.view, &state.status));
@@ -1364,6 +1365,16 @@ struct DrawnDimension {
     /// The other views' boxes an ordinate set was laid out to keep off ([`ViewShape::neighbours`]): when
     /// they move or change, it is laid out again. None for anything else.
     neighbours: Vec<Aabb2>,
+}
+
+/// The dimension lines of each of `drawn` that is a dimension, by its id, as laid out in its view's
+/// paper millimetres: a datum feature on one puts its triangle on them ([`gdt::DimensionLines`]).
+fn dimension_lines<'a>(drawn: impl Iterator<Item = &'a DrawnDimension>) -> gdt::DimensionLines {
+    use crate::drawing_dimension_paper::LineRole;
+    drawn
+        .filter(|one| one.kind == ObjectKind::Dimension)
+        .map(|one| (one.dimension, one.layout.lines.iter().filter(|(role, _)| *role == LineRole::Dimension).map(|(_, line)| line.clone()).collect()))
+        .collect()
 }
 
 /// What a view's dimensions path reads: a dimension, a note that moves with the view (and the view),
@@ -2931,8 +2942,9 @@ impl Assembly {
     }
 
     /// Adds section view `view`'s `cut` on its parent, where the parent is drawn: the cutting line
-    /// through its points ([`cutting_line_strokes`]), an arrow at each end pointing the arrows' way
-    /// (the side the section keeps and sees), and its letter past each arrow. Nothing is drawn while
+    /// through its points ([`cutting_line_strokes`]), an arrow at each end that crosses the arrows' way
+    /// ([`CuttingLine::last_end_arrowed`]), pointing that way (the side the section keeps and sees),
+    /// and its letter past each arrow. Nothing is drawn while
     /// the parent isn't on the sheet.
     fn add_cut_mark(&mut self, view: u64, cut: &SectionCut) {
         let Some((frame, centre)) = self.placed.get(&cut.parent).copied() else { return };
@@ -2952,22 +2964,21 @@ impl Assembly {
             return;
         }
         let way = Vec2::new(delta.x / size, delta.y / size);
-        // An arrow at each end, its base on the line's end and its tip the arrows' way: both point
-        // the same way, to the side the section keeps and sees.
-        let arrow = |at: Vec2| {
-            crate::drawing_dimension_paper::ARROW
-                .place(at + way * crate::drawing_dimension_paper::ARROW_LEN_MM, at, width_mm)
-                .map(|(items, _)| items)
-                .unwrap_or_default()
-        };
-        items.extend(arrow(*first));
-        items.extend(arrow(*last));
-        // The letter past each arrow's tip, its middle a half its size further on, so its
-        // nearest corner meets the gap: the cutting line's arrows carry the section's letter at
-        // both ends, as its own label reads the letter twice about a dash.
+        // An arrow at each end that crosses the arrows' way (a half line's last end runs along it),
+        // its base on the line's end and its tip the arrows' way: all point the same way, to the side
+        // the section keeps and sees.
+        let ends: &[Vec2] = if cut.line.last_end_arrowed() { &[*first, *last] } else { &[*first] };
         let gap = crate::drawing_dimension_paper::ARROW_LEN_MM + CUT_GAP_MM;
-        for end in [*first, *last] {
-            let anchor = end + way * gap;
+        for end in ends {
+            items.extend(
+                crate::drawing_dimension_paper::ARROW
+                    .place(*end + way * crate::drawing_dimension_paper::ARROW_LEN_MM, *end, width_mm)
+                    .map(|(items, _)| items)
+                    .unwrap_or_default(),
+            );
+            // The letter past the arrow's tip, its middle a half its size further on, so its nearest
+            // corner meets the gap, as the section's own label reads the letter about a dash.
+            let anchor = *end + way * gap;
             items.extend(moved(&cut.letter, anchor + Vec2::new(way.x * cut.half.x, way.y * cut.half.y)).items);
         }
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
@@ -4434,7 +4445,8 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 let mut assembly = assemble(record, inputs.projection, inputs.symbol_line_group, &text, &inputs.images, &inputs.logos, drawn)?;
                 assembly.add_dimensions(inputs.dimensions.iter().filter_map(|(id, _)| cache.dimensions.get(id).map(|e| &e.drawn)));
                 // Resolve centre marks against the accepted view frames before sheet content joins.
-                let (mark_groups, fresh_marks) = provider_marks(s, &d, &on, &state, &assembly.placed, &assembly.states);
+                let datum_lines = dimension_lines(inputs.dimensions.iter().filter_map(|(id, _)| cache.dimensions.get(id).map(|e| &e.drawn)));
+                let (mark_groups, fresh_marks) = provider_marks(s, &d, &on, &state, &assembly.placed, &assembly.states, &datum_lines);
                 assembly.add_centre_annotations(mark_groups);
                 let cache = &mut s.drawing_scenes;
                 for (view, marks) in fresh_marks {
@@ -4532,6 +4544,7 @@ fn provider_marks(
     state: &Arc<ModelState>,
     placed: &BTreeMap<u64, (ViewFrame, Vec2)>,
     states: &[ViewState],
+    dimensions: &gdt::DimensionLines,
 ) -> (Vec<Mark>, BTreeMap<u64, Vec<Mark>>) {
     let fresh: BTreeSet<_> = on.iter().filter(|(id, view, _)| s.drawing_scenes.fresh(*id, state, view)).map(|(id, ..)| *id).collect();
     let frames: BTreeMap<_, _> = placed.iter().filter(|(id, _)| fresh.contains(id)).map(|(id, (frame, _))| (*id, (*frame, Vec2::ZERO))).collect();
@@ -4545,7 +4558,7 @@ fn provider_marks(
     } else {
         Err(Unmeasured::NoBodies)
     };
-    let resolved = marks::groups(s, d, &frames, automatic.then_some(&shown));
+    let resolved = marks::groups(s, d, &frames, automatic.then_some(&shown), dimensions);
     let owner = |object| {
         d.centre_mark(object)
             .map(|m| m.view)
@@ -4935,7 +4948,7 @@ impl ViewJob {
         let lines = draw_dimensions(from, None, &drawing, &dimensions, |_| frame, |_| drawn.shape(&neighbours), false);
         let frames = drawn.frame.map(|frame| BTreeMap::from([(ticket.view, (frame, Vec2::ZERO))])).unwrap_or_default();
         let marks = if drawn.frame.is_some() {
-            marks::groups(from, &drawing, &frames, Some(&shown))
+            marks::groups(from, &drawing, &frames, Some(&shown), &dimension_lines(lines.iter()))
         } else {
             marks::unframed(&drawing, ticket.view, &drawn.status)
         };

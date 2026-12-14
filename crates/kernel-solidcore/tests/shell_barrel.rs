@@ -107,3 +107,205 @@ fn barrel_shell_opens_either_or_both_caps_and_refuses_a_vanished_cavity() {
         assert!(shell(&barrel, &[Vec3::ZERO], thickness).is_err());
     }
 }
+
+/// Issue #32126: shelling an open box whose cavity is narrow relative to the box size
+/// must succeed across scales and placements with exact analytical volume.
+#[test]
+fn issue_32126_shell_open_narrow_cavity_on_large_block() {
+    let cases = [
+        ("60k far cavity 0.02", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.02),
+        ("60k origin cavity 0.02", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.02),
+        ("60k far cavity 0.03", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.03),
+        ("60k origin cavity 0.03", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.03),
+        ("60k far cavity 0.04", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.04),
+        ("60k origin cavity 0.04", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.04),
+        ("60k far cavity 0.05", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.05),
+        ("60k origin cavity 0.05", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.05),
+        ("4k far cavity 0.003", [100_000.0, -200_000.0, 50_000.0], [6_000.0, 4_000.0, 2_500.0], 0.003),
+        ("4k origin cavity 0.003", [0.0, 0.0, 0.0], [6_000.0, 4_000.0, 2_500.0], 0.003),
+    ];
+    let mut failures = Vec::new();
+    for (label, corner, size, cavity) in cases {
+        let [a, b, c] = size;
+        let t = 0.5 * (b - cavity);
+        let lo = Vec3::new(corner[0], corner[1], corner[2]);
+        let hi = Vec3::new(corner[0] + a, corner[1] + b, corner[2] + c);
+        let blk = box_solid(lo, hi).unwrap();
+        let top = Vec3::new(corner[0] + 0.5 * a, corner[1] + 0.5 * b, corner[2] + c);
+        let shelled = match shell(&blk, &[top], t) {
+            Ok(s) => s,
+            Err(e) => {
+                failures.push(format!("{label}: shell failed: {e}"));
+                continue;
+            }
+        };
+        let sb = smlib_body(&shelled).unwrap();
+        let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            failures.push(format!("{label}: check failed: {}", report.text));
+            continue;
+        }
+        let full_vol = a * b * c;
+        let want_cavity = (a - 2.0 * t) * (b - 2.0 * t) * (c - t);
+        let got = sb.volume(1e-7).unwrap();
+        let got_cavity = full_vol - got;
+        let tol = 1e-6 * want_cavity;
+        // Sanity check that an unchanged box cannot pass the cavity-volume bound.
+        assert!(want_cavity > tol, "{label}: tolerance {tol} exceeds cavity {want_cavity}");
+        if !got.is_finite() || (got_cavity - want_cavity).abs() > tol {
+            failures.push(format!("{label}: cavity={got_cavity:.6} vs want={want_cavity:.6} (tol={tol:.6})"));
+        }
+    }
+    assert!(failures.is_empty(), "#32126 failures:\n{}", failures.join("\n"));
+}
+
+/// Issue #32354: shelling a part with a large round at scale 1000 far from the origin
+/// (100000, -200000, 50000) must not fail `generatrix_on_circle` with
+/// "the generatrix is neither proved on its circle nor off it".
+#[test]
+fn issue_32354_shell_large_round_far_from_origin() {
+    // Closed-form volume of a frustum (r0 at z=0, r1 at z=h) whose top rim is rounded by `rho`.
+    let rounded_frustum_vol = |r0: f64, r1: f64, h: f64, rho: f64| -> f64 {
+        let s = (r0 - r1) / h;
+        let theta = s.det_atan();
+        let sin_t = theta.det_sin();
+        let cos_t = theta.det_cos();
+        let rc = r1 - rho * (1.0 - sin_t) / cos_t;
+        let zc = h - rho;
+        let rt = rc + rho * cos_t;
+        let zt = zc + rho * sin_t;
+        let frustum = PI * zt / 3.0 * (r0 * r0 + r0 * rt + rt * rt);
+        // Integral from theta to pi/2 of pi * (rc + rho * cos u)^2 * rho * cos u du:
+        //   int cos u du = 1 - sin_t
+        //   int cos^2 u du = (pi/2 - theta)/2 - sin_t*cos_t/2
+        //   int cos^3 u du = 2/3 - sin_t + sin_t^3 / 3
+        let i1 = 1.0 - sin_t;
+        let i2 = 0.5 * (0.5 * PI - theta - sin_t * cos_t);
+        let i3 = 2.0 / 3.0 - sin_t + sin_t * sin_t * sin_t / 3.0;
+        let cap = PI * rho * (rc * rc * i1 + 2.0 * rc * rho * i2 + rho * rho * i3);
+        frustum + cap
+    };
+
+    // Closed-form volume of a cylinder (R, h) with bottom rim rounded by `rho`.
+    let rounded_cup_vol = |r: f64, h: f64, rho: f64| -> f64 {
+        let area = rho * rho * (1.0 - PI / 4.0);
+        let moment = rho * rho * rho * (5.0 / 6.0 - PI / 4.0);
+        PI * r * r * h - 2.0 * PI * (r * area - moment)
+    };
+
+    // Closed-form volume of a box (a x b x c) with 4 upright edges + 4 top edges rounded by `r`.
+    let rounded_crown_vol = |a: f64, b: f64, c: f64, r: f64| -> f64 {
+        let lower = (a * b - (4.0 - PI) * r * r) * (c - r);
+        let upper = (a - 2.0 * r) * (b - 2.0 * r) * r + (a + b - 4.0 * r) * (0.5 * PI) * r * r + (2.0 * PI / 3.0) * r * r * r;
+        lower + upper
+    };
+
+    // Sanity-check cone_cap closed form against issue #32354's exact value.
+    let (r0, r1, h, rho, t) = (30_000.0_f64, 21_000.0_f64, 40_000.0_f64, 12_000.0_f64, 3_000.0_f64);
+    let cos_t = ((r0 - r1) / h).det_atan().det_cos();
+    let sin_t = ((r0 - r1) / h).det_atan().det_sin();
+    let cone_cap_want = rounded_frustum_vol(r0, r1, h, rho) - rounded_frustum_vol(r0 - t / cos_t, r1 - t * (1.0 - sin_t) / cos_t, h - t, rho - t);
+    assert!((cone_cap_want - 20_574_874_478_302.67).abs() < 1.0, "{cone_cap_want}");
+
+    let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+    let mut failures = Vec::new();
+
+    for (pose_name, base) in [("origin", Vec3::ZERO), ("far", far)] {
+        // 1. chain.cone_cap.f87c570f6d
+        {
+            let region = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(r0, 0.0), Vec2::new(r1, h), Vec2::new(0.0, h)]), holes: vec![] };
+            let plane = Plane::new(base, Vec3::X, Vec3::Z).unwrap();
+            let body = revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+            let edge_pt = base + Vec3::new(0.6 * r1, 0.8 * r1, h);
+            let rounded = fillet(&body, &[edge_pt], rho).unwrap();
+            match shell(&rounded, &[base], t) {
+                Ok(shelled) => {
+                    let sb = smlib_body(&shelled).unwrap();
+                    let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!("cone_cap {pose_name}: invalid: {}", report.text));
+                    } else {
+                        let got = sb.volume(1e-6).unwrap();
+                        if !got.is_finite() || (got - cone_cap_want).abs() > 1e-6 * cone_cap_want {
+                            failures.push(format!("cone_cap {pose_name}: vol={got:.6} vs want={cone_cap_want:.6}"));
+                        }
+                    }
+                }
+                Err(e) => failures.push(format!("cone_cap {pose_name}: shell failed: {e}")),
+            }
+        }
+
+        // 2 & 3. chain.cup.7783ac64c6 and chain.cup.aa9eef397b
+        for (tag, rc, hc, rhoc, tc) in [
+            ("cup_r12000", 20_000.0_f64, 30_000.0_f64, 12_000.0_f64, 2_000.0_f64),
+            ("cup_r8000", 20_000.0_f64, 30_000.0_f64, 8_000.0_f64, 3_000.0_f64),
+        ] {
+            let want = rounded_cup_vol(rc, hc, rhoc) - rounded_cup_vol(rc - tc, hc - tc, rhoc - tc);
+            let body = cylinder(base, Vec3::Z, rc, hc).unwrap();
+            let edge_pt = base + Vec3::new(0.6 * rc, 0.8 * rc, 0.0);
+            let rounded = fillet(&body, &[edge_pt], rhoc).unwrap();
+            let top = base + Vec3::new(0.0, 0.0, hc);
+            match shell(&rounded, &[top], tc) {
+                Ok(shelled) => {
+                    let sb = smlib_body(&shelled).unwrap();
+                    let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!("{tag} {pose_name}: invalid: {}", report.text));
+                    } else {
+                        let got = sb.volume(1e-6).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                            failures.push(format!("{tag} {pose_name}: vol={got:.6} vs want={want:.6}"));
+                        }
+                    }
+                }
+                Err(e) => failures.push(format!("{tag} {pose_name}: shell failed: {e}")),
+            }
+        }
+
+        // 4 & 5. chain.crown.6ff0ccc699 and chain.crown.f6100599ff
+        for (tag, a, b, c, r, tc) in [
+            ("crown_60x40x25", 60_000.0_f64, 40_000.0_f64, 25_000.0_f64, 8_000.0_f64, 2_000.0_f64),
+            ("crown_30x30x30", 30_000.0_f64, 30_000.0_f64, 30_000.0_f64, 10_000.0_f64, 4_000.0_f64),
+        ] {
+            let want = rounded_crown_vol(a, b, c, r) - rounded_crown_vol(a - 2.0 * tc, b - 2.0 * tc, c - tc, r - tc);
+            let body = box_solid(base, base + Vec3::new(a, b, c)).unwrap();
+            let uprights = [
+                base + Vec3::new(0.0, 0.0, 0.5 * c),
+                base + Vec3::new(a, 0.0, 0.5 * c),
+                base + Vec3::new(0.0, b, 0.5 * c),
+                base + Vec3::new(a, b, 0.5 * c),
+            ];
+            let step1 = fillet(&body, &uprights, r).unwrap();
+            let k = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+            let tops = [
+                base + Vec3::new(0.5 * a, 0.0, c),
+                base + Vec3::new(0.5 * a, b, c),
+                base + Vec3::new(0.0, 0.5 * b, c),
+                base + Vec3::new(a, 0.5 * b, c),
+                base + Vec3::new(k, k, c),
+                base + Vec3::new(a - k, k, c),
+                base + Vec3::new(k, b - k, c),
+                base + Vec3::new(a - k, b - k, c),
+            ];
+            let rounded = fillet(&step1, &tops, r).unwrap();
+            let bottom = base + Vec3::new(0.5 * a, 0.5 * b, 0.0);
+            match shell(&rounded, &[bottom], tc) {
+                Ok(shelled) => {
+                    let sb = smlib_body(&shelled).unwrap();
+                    let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!("{tag} {pose_name}: invalid: {}", report.text));
+                    } else {
+                        let got = sb.volume(1e-6).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                            failures.push(format!("{tag} {pose_name}: vol={got:.6} vs want={want:.6}"));
+                        }
+                    }
+                }
+                Err(e) => failures.push(format!("{tag} {pose_name}: shell failed: {e}")),
+            }
+        }
+    }
+
+    assert!(failures.is_empty(), "#32354 failures:\n{}", failures.join("\n"));
+}

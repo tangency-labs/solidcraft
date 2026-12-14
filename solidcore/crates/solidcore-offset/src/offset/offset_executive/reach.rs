@@ -2243,6 +2243,96 @@ fn radical_piece(
     found
 }
 
+/// (solidcore#3710) Whether two cylinders on parallel axes that met along the old edge through
+/// `at` (the faces' supports `before`) now cross (`after`) on two rulings proved to lie one on
+/// each side of that edge: farther than `tolerance` from it along `across`, a binormal at `at`
+/// (square to the axis). Two cylinders on one axis direction meet on the rulings through the
+/// points where their radical plane's trace in a section square to the axis meets either of
+/// them ([`cylinder_section`]); the section is the same at every point of the axis, so the
+/// one at `at` decides for the whole length of the edge. Before, the two are proved to meet
+/// in it nowhere farther than `tolerance` from `at`: they touched along the edge (two rounds
+/// across an S-bend), rather than crossing on it at a small angle with their second meeting
+/// beside it. `false` for any other pair, or where these are not decided in rounded interval
+/// arithmetic.
+pub(crate) fn cylinders_cross_apart(
+    k: &Kernel,
+    before: [&Surface; 2],
+    after: [&Surface; 2],
+    at: Vec3,
+    across: Vec3,
+    tolerance: f64,
+) -> Result<bool> {
+    let at = Dv::constant(at);
+    let Some((_, old, old_along)) = cylinder_section(k, before, at, tolerance)? else {
+        return Ok(false);
+    };
+    // the old meeting: its two roots `t = (−b ± √disc) / 2a` along the trace, whose point
+    // `x0` is `√foot2` from `at` (a disc below zero: no meeting, the nearest point at `−b / 2a`)
+    let two_a = Ivl::from(2.0) * old_along.a.v;
+    if !two_a.is_positive() {
+        return Ok(false);
+    }
+    let spread = Ivl::from(old_along.disc.v.hi.max(0.0)).sqrt() / two_a;
+    let middle = Ivl::from((old_along.b.v / two_a).mag());
+    let reach = old.foot2.v.sqrt() + (middle + spread) * old.u.dot(old.u).v.sqrt();
+    if reach.hi.is_nan() || reach.hi > tolerance {
+        return Ok(false);
+    }
+    let Some((axis, line, along)) = cylinder_section(k, after, at, tolerance)? else {
+        return Ok(false);
+    };
+    if !discriminant(&along).v.is_positive() {
+        return Ok(false);
+    }
+    let [Some(a), Some(b)] = roots(&along, None) else {
+        return Ok(false);
+    };
+    let across = Dv::constant(across);
+    // a root's height along `across` over `at`, square to the axis
+    let side = |t: Di| {
+        let d = line.x0.add(line.u.scale(t)).sub(at);
+        d.sub(axis.scale(d.dot(axis))).dot(across).v
+    };
+    let margin = (across.dot(across).v.sqrt() * Ivl::from(tolerance)).hi;
+    let (a, b) = (side(a), side(b));
+    Ok((a.lo > margin && b.hi < -margin) || (b.lo > margin && a.hi < -margin))
+}
+
+/// Of two supports proved on cylinders ([`exact_class`]) whose axes have one stored line
+/// direction ([`quadric::Radical::of`]) of unit length exactly (the cylinder's polynomial
+/// [`along_line`] takes): the axis, their radical plane's trace in the section square to it
+/// at `at`, and the first cylinder along that trace. `None` for any other pair, or a trace
+/// not certified (coaxial cylinders have no radical plane).
+fn cylinder_section(
+    k: &Kernel,
+    [first, second]: [&Surface; 2],
+    at: Dv,
+    tolerance: f64,
+) -> Result<Option<(Dv, Trace, AlongLine)>> {
+    let mut cylinders = Vec::new();
+    for surface in [first, second] {
+        match exact_class(k, surface, tolerance)? {
+            Some(Exact::Quadric(q @ Implicit::Cone { tan_angle: 0.0, .. })) => cylinders.push(q),
+            _ => return Ok(None),
+        }
+    }
+    let [first @ Implicit::Cone { axis, .. }, second] = cylinders.as_slice() else {
+        return Ok(None);
+    };
+    if !quadric::norm_defect(*axis).is_some_and(|d| d.lo == 0.0 && d.hi == 0.0) {
+        return Ok(None);
+    }
+    let Some(radical) = quadric::Radical::of(first, second) else {
+        return Ok(None);
+    };
+    let axis = Dv::constant(*axis);
+    let (normal, height) = radical.over(at);
+    let Some(line) = section_trace(at, axis, normal, height) else {
+        return Ok(None);
+    };
+    Ok(along_line(radical.quadric(), &line).map(|along| (axis, line, along)))
+}
+
 /// The certified upper bound of the reach over a piece where a plane `(o, ν)` and a bare
 /// net meet in the edge's normal sections ([`local_extension_reach`]): the plane's trace
 /// `x0(s) + τ u(s)` there meets the net (or its extension) at a `τ` proved for every section
@@ -4253,6 +4343,137 @@ fn corner_refusal(
     side_misses_face(b, [first, second], &[Some(vertex)], is_moved)
 }
 
+/// (not in the fork, solidcraft#29693) How far the plane `old` of a moved face could move towards
+/// its new plane `new` before the two kept cones `a` and `c` (a cylinder is one with
+/// `tan_angle = 0`), which cross in `old`, no longer meet in it, where `new` is at or past
+/// that: a notch in a cone's top rim ends in the cone's side at some height, and a top raised
+/// past it has no corner there.
+///
+/// With both axes square to the plane, each is a circle in it, about a fixed centre, whose
+/// radius changes linearly with the plane's height `s`: `r + m s`. The circles cross while
+/// `|r_a - r_c| < d < r_a + r_c`, `d` the distance between the axes, so they part at the
+/// nearest root of `r_a + r_c = d` or `r_a - r_c = ±d` on the side the plane moves to.
+/// Neither radius reaches zero before it, as circles one of which is a point do not cross.
+/// `None` for other surfaces, a plane that turns, an axis tilted by more than what moves a
+/// point by `tolerance` over the sizes in play, circles that do not cross in `old`, or a
+/// plane that stops short of where they part by more than `tolerance`.
+fn sections_part(
+    old: Tangent,
+    new: Tangent,
+    a: &Implicit,
+    c: &Implicit,
+    tolerance: f64,
+) -> Option<f64> {
+    let n = new.normal;
+    if old.normal.cross(n).length() > EFF_ZERO {
+        return None;
+    }
+    // the circle in the old plane: its centre, its radius, the radius's change per unit of height
+    let section = |q: &Implicit| match *q {
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } => {
+            let along = (old.point - origin).dot(n) / axis.dot(n);
+            let centre = origin + axis * along;
+            let scale = [origin, centre, old.point]
+                .iter()
+                .flat_map(|v| [v.x.abs(), v.y.abs(), v.z.abs()])
+                .fold(radius.abs(), f64::max);
+            let square = n.cross(axis).length() * scale <= tolerance;
+            let slope = tan_angle / axis.dot(n);
+            square.then_some((centre, radius + tan_angle * along, slope))
+        }
+        _ => None,
+    };
+    let (centre_a, ra, ma) = section(a)?;
+    let (centre_c, rc, mc) = section(c)?;
+    let between = centre_c - centre_a;
+    let d = (between - n * between.dot(n)).length();
+    let crossing = (ra - rc).abs() < d && d < ra + rc;
+    if !crossing {
+        return None;
+    }
+    let moved = n.dot(new.point) - n.dot(old.point);
+    let largest = [
+        (d - ra - rc) / (ma + mc),
+        (d - ra + rc) / (ma - mc),
+        (-d - ra + rc) / (ma - mc),
+    ]
+    .into_iter()
+    .filter(|s| s.is_finite() && s * moved > 0.0)
+    .map(f64::abs)
+    .min_by(f64::total_cmp)?;
+    // within the tolerance of where they part they touch: no corner to resolve there either
+    (moved.abs() >= largest - tolerance).then_some(largest)
+}
+
+/// (not in the fork, solidcraft#29693) The reason a corner of a plane and two quadrics, the
+/// `three` surfaces of `faces`, has no proved meeting, where the plane's face moves and the
+/// quadrics' stay, and the two no longer meet in the moved plane ([`sections_part`]):
+/// [`OffsetFailure::PastSide`], naming the quadric of the smaller section (the notch) and how
+/// far the plane could move. `None` otherwise.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the old plane's exact class.
+fn corner_sections_part(
+    k: &Kernel,
+    b: &Brep,
+    faces: [Option<FaceId>; 3],
+    three: [&Exact; 3],
+    is_moved: &dyn Fn(Option<FaceId>) -> bool,
+    tolerance: f64,
+) -> Result<Option<SolidError>> {
+    let mut plane = None;
+    let mut walls = Vec::new();
+    for (&f, c) in faces.iter().zip(three) {
+        let Some(f) = f else {
+            return Ok(None);
+        };
+        match c {
+            Exact::Plane(t) if is_moved(Some(f)) => plane = Some((f, *t)),
+            Exact::Quadric(q) if !is_moved(Some(f)) => walls.push((f, q)),
+            _ => return Ok(None),
+        }
+    }
+    let (Some((face, new)), &[(first, a), (second, c)]) = (plane, walls.as_slice()) else {
+        return Ok(None);
+    };
+    let old = match crate::topology::face::p2::surface(b, face)? {
+        Some(s) => exact_class(k, s, tolerance)?,
+        None => None,
+    };
+    let Some(Exact::Plane(old)) = old else {
+        return Ok(None);
+    };
+    let Some(largest) = sections_part(old, new, a, c, tolerance) else {
+        return Ok(None);
+    };
+    let radius = |q: &Implicit| match *q {
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } => radius + tan_angle * (old.point - origin).dot(axis),
+        _ => f64::INFINITY,
+    };
+    let side = if radius(a) <= radius(c) {
+        first
+    } else {
+        second
+    };
+    let why = OffsetFailure::PastSide {
+        face,
+        side,
+        largest,
+    };
+    Ok(Some(Failure::new(LOCAL_OP, why).into_error()))
+}
+
 /// (not in the fork, solidcraft#18252) The reason a corner of two planes and a cone or
 /// cylinder, the `three` surfaces of `faces` at `vertex` (`p`), whose planes' line is proved
 /// apart from the quadric ([`CornerMeeting::Nowhere`] on a line `line` says exists), has
@@ -4448,6 +4669,13 @@ fn corner(
             if !tori.is_empty() && (planes.len() != 1 || quadrics.len() != 1) {
                 return Err(refuse());
             }
+            // three surfaces that all stay meet at the vertex as it stands: they add nothing,
+            // as a corner of faces that all stay (#29698: a square pad's two kept sides, whose
+            // edge runs within tolerance of a kept cylinder and parallel to its axis, meet the
+            // cylinder along the whole edge, and their line with it has no certified plan)
+            if !(is_moved(at.own) || is_moved(Some(*fc)) || is_moved(Some(*fd))) {
+                continue;
+            }
             let reach = match (planes.as_slice(), quadrics.as_slice(), nets.as_slice()) {
                 (&[x, y, z], [], []) => corner_of(x, y, z, at.tangent_sine)
                     .map(|meeting| corner_distance(p, meeting, [x, y, z])),
@@ -4634,6 +4862,19 @@ fn corner(
                                     let Some(meeting) = meeting else {
                                         let named =
                                             corner_refusal(b, at.vertex, faces, three, is_moved)?;
+                                        // (solidcraft#29693) or the moved plane past where
+                                        // the two kept walls cross
+                                        let named = match named {
+                                            Some(named) => Some(named),
+                                            None => corner_sections_part(
+                                                k,
+                                                b,
+                                                faces,
+                                                three,
+                                                is_moved,
+                                                at.tolerance,
+                                            )?,
+                                        };
                                         return Err(named.unwrap_or_else(refuse));
                                     };
                                     Some(meeting.distance.hi)

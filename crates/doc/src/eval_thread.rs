@@ -791,7 +791,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
 /// are not bridged (#29561). Each piece's extent is read from its exact outline and mapped onto
 /// `cyl`'s axis by the kernel.
 fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, f64)> {
-    use kernel::services::face_pair::{CylinderFace, axial_range_in};
+    use kernel::midsurface::{CylinderFace, axial_range_in};
     if body.is_mesh() {
         return None;
     }
@@ -908,7 +908,7 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
 /// the thread's own axis count: a cross hole or a slot the groove opens into leaves the wall round
 /// it standing.
 fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, along: (f64, f64)) -> Option<f64> {
-    use kernel::services::face_pair::{CylinderFace, axial_range_in};
+    use kernel::midsurface::{CylinderFace, axial_range_in};
     if body.is_mesh() {
         return None;
     }
