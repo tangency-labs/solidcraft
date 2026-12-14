@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use cad_geom::circle_points::radial_through;
+use cad_geom::circle_points::{gapped_cross, radial_through};
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_math::prelude::*;
@@ -41,6 +41,26 @@ pub fn strokes_ends(centre_mm: Vec2, radius_mm: f64, overshoot_mm: [f64; 4]) -> 
     crate::ops::paper_gaps::centre_cross_ends([centre_mm.x, centre_mm.y], radius_mm, overshoot_mm)
         .map(|strokes| strokes.map(|[a, b]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) }))
         .ok_or(Invalid("the mark must have length and fit within the paper scene's coordinate limit"))
+}
+
+/// [`strokes_ends`] in a drawing's centre style. With no `gap_mm` it is the plain cross, the two
+/// strokes of [`strokes_ends`] to the bit. With a gap, the four arms come first, along +x, +y, -x
+/// and -y, each from its inner end out; then the small cross, `mark_mm` across, along x and then
+/// along y, unless `mark_mm` is 0 ([`gapped_cross`]). A circle too small for an arm to reach past the
+/// gap keeps the plain cross. Both lengths are paper millimetres, as the overshoot is.
+pub fn styled_strokes(centre_mm: Vec2, radius_mm: f64, overshoot_mm: [f64; 4], gap_mm: f64, mark_mm: f64) -> Result<Vec<Seg2>, Invalid> {
+    let plain = strokes_ends(centre_mm, radius_mm, overshoot_mm)?;
+    if ![gap_mm, mark_mm].iter().all(|v| v.is_finite() && (0.0..=MAX_SIDE_MM).contains(v)) {
+        return Err(Invalid("the centre style's gap and mark size must be finite and between zero and the maximum sheet side"));
+    }
+    if gap_mm <= 0.0 {
+        return Ok(plain.to_vec());
+    }
+    let line = |[a, b]: [Vec2; 2]| Seg2::Line { a, b };
+    Ok(match gapped_cross(centre_mm, radius_mm, overshoot_mm, mark_mm, gap_mm) {
+        Some((arms, small)) => arms.into_iter().chain(small.into_iter().filter(|_| mark_mm > 0.0)).map(line).collect(),
+        None => plain.to_vec(),
+    })
 }
 
 /// A centre line between two already projected paper points, extended by `overshoot_mm` at each

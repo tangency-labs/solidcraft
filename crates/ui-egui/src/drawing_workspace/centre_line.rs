@@ -46,11 +46,13 @@ pub(super) struct Draft {
     refused: Option<String>,
 }
 
-impl Default for Draft {
-    fn default() -> Self {
-        // A length on paper, so in millimetres whatever the design's unit: #16132's tests and
-        // ours draw the lines 2 mm past the rim.
-        Self { overshoot: "2 mm".into(), picks: None, refused: None }
+impl Draft {
+    /// A tool just taken up: its overshoot starts at the drawing's centre style's extension
+    /// ([`super::centre_mark::centre_style`]), 2 mm unless the drawing sets another. A length on
+    /// paper, so in millimetres whatever the design's unit.
+    fn new(app: &SolveApp) -> Self {
+        let overshoot = format!("{} mm", super::centre_mark::centre_style(app).extension_mm);
+        Self { overshoot, picks: None, refused: None }
     }
 }
 
@@ -108,7 +110,7 @@ pub(crate) fn on_sheet(
     clicked: bool,
 ) {
     let revision = app.session.revision;
-    let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_default();
+    let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_else(|| Draft::new(app));
     if draft.picks.as_ref().is_some_and(|picks| !current(picks, sheet, revision)) {
         draft.picks = None;
     }
@@ -411,7 +413,7 @@ fn result_line(draft: &Draft) -> String {
 /// away; the close button drops it and puts the tool away.
 pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
     drop_stale(app);
-    let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_default();
+    let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_else(|| Draft::new(app));
     let holes = draft.picks.as_ref().map_or(0, |picks| picks.picked.len());
     let edges = draft.picks.as_ref().is_some_and(|picks| picks.kind == SetOf::Edges);
     let result = result_line(&draft);
@@ -467,6 +469,12 @@ pub(crate) fn picked(app: &SolveApp) -> usize {
 #[cfg(test)]
 pub(crate) fn result(app: &SolveApp) -> Option<String> {
     app.drawing_workspace.centre_line.as_ref().map(result_line)
+}
+
+/// What the Overshoot field holds, for tests.
+#[cfg(test)]
+pub(crate) fn overshoot(app: &SolveApp) -> Option<String> {
+    app.drawing_workspace.centre_line.as_ref().map(|draft| draft.overshoot.clone())
 }
 
 /// Types `text` into the Overshoot field, for tests.

@@ -2682,6 +2682,28 @@ fn center_mark_tool_marks_a_clicked_circle_and_stays_in_hand() {
     assert!(!crate::drawing_workspace::placing_centre_mark(&h.app), "Esc leaves the tool");
 }
 
+/// The Center Mark and Center Line tools start from the drawing's centre style (#32487). With none
+/// of its own, the Center Line card starts at today's 2 mm. With the style's extension set to 4 mm,
+/// a clicked hole's mark runs 4 mm past it, and the Center Line card starts at 4 mm.
+#[test]
+fn center_mark_and_center_line_tools_start_from_the_drawings_centre_style() {
+    let (mut h, _) = holed_plate_dimensioning();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    assert_eq!(crate::drawing_workspace::centre_line::overshoot(&h.app).as_deref(), Some("2 mm"));
+    finish_leaves(&mut h, crate::drawing_workspace::placing_centre_line);
+
+    h.app.run("drawing.center_style.set", json!({"extension_mm": 4.0})).unwrap();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    click_paper(&mut h, 143.0, 180.0);
+    let marks: Vec<f64> = h.app.session.drawing("drawing.inspect").unwrap().centre_marks.iter().map(|m| m.overshoot_mm).collect();
+    assert_eq!(marks, [4.0], "the hole's mark runs the style's 4 mm past it");
+    finish_leaves(&mut h, crate::drawing_workspace::placing_centre_mark);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    assert_eq!(crate::drawing_workspace::centre_line::overshoot(&h.app).as_deref(), Some("4 mm"));
+}
 /// #25975's curve where two fillets meet is round as the front view draws it, but no circle in the
 /// model, so it has no centre to mark. Center Mark passes over it as it does a straight edge: the
 /// click says what to pick and marks nothing.

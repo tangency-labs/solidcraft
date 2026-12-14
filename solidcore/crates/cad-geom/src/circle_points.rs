@@ -3,7 +3,8 @@
 //! radial centre line through each hole) is built from. The circle through three points is the
 //! kernel's (`three_point_circle`); these choose the three and check the rest against it, or find
 //! the ends of points that lie on one line instead (a centre line through hole centres). A centre
-//! mark's arm or a centre line's end, dragged along its own line, is moved here too.
+//! mark's arm or a centre line's end, dragged along its own line, is moved here too, and a centre
+//! mark's cross with a gap is laid out here ([`gapped_cross`]).
 
 use crate::prelude::*;
 use cad_values::Vec2;
@@ -86,6 +87,52 @@ pub fn radial_through(centre: Vec2, at: Vec2, half: f64) -> Option<([Vec2; 2], f
     let unit = out * (1.0 / len);
     let reach = unit * half;
     Some(([at - reach, at + reach], unit.angle()))
+}
+
+/// A centre mark's cross with a gap between its small cross and its arms, as a drawing's centre
+/// style draws it about a circle of `radius` at `centre`. First the four arms, along +x, +y, -x and
+/// -y in that order, each from its inner end, `mark / 2 + gap` out from `centre`, to its outer end,
+/// `radius` plus its own `overshoot` out. Then the small cross, `mark` across: from -x to +x, then
+/// from -y to +y. `None` when an arm doesn't reach past the gap (a circle too small for it, so the
+/// caller keeps the plain cross), or when a value isn't finite, or `mark` or `gap` is negative.
+#[must_use]
+pub fn gapped_cross(
+    centre: Vec2,
+    radius: f64,
+    overshoot: [f64; 4],
+    mark: f64,
+    gap: f64,
+) -> Option<([[Vec2; 2]; 4], [[Vec2; 2]; 2])> {
+    let half = mark / 2.0;
+    let inner = half + gap;
+    // Written so a NaN fails each test: an arm reaches past the gap only when its end is beyond it.
+    let sound = centre.is_finite() && radius.is_finite() && half >= 0.0 && gap >= 0.0;
+    if !sound
+        || !inner.is_finite()
+        || !overshoot
+            .iter()
+            .all(|o| o.is_finite() && radius + o > inner)
+    {
+        return None;
+    }
+    let ways = [
+        Vec2::new(1.0, 0.0),
+        Vec2::new(0.0, 1.0),
+        Vec2::new(-1.0, 0.0),
+        Vec2::new(0.0, -1.0),
+    ];
+    let mut arms = [[centre; 2]; 4];
+    for ((arm, way), o) in arms.iter_mut().zip(ways).zip(overshoot) {
+        *arm = [centre + way * inner, centre + way * (radius + o)];
+    }
+    let (across, up) = (Vec2::new(half, 0.0), Vec2::new(0.0, half));
+    Some((
+        arms,
+        [
+            [centre - across, centre + across],
+            [centre - up, centre + up],
+        ],
+    ))
 }
 
 /// How far a pointer that went `by` takes the end of the straight stroke from `from` out through
@@ -271,6 +318,70 @@ mod tests {
             assert_eq!(radial_through(centre, Vec2::new(bad, 0.0), 1.0), None);
             assert_eq!(radial_through(Vec2::new(bad, 0.0), Vec2::ZERO, 1.0), None);
             assert_eq!(radial_through(centre, Vec2::ZERO, bad), None);
+        }
+    }
+
+    /// A cross with a gap about a circle of radius 3 at (10, 20): each arm starts the half mark plus
+    /// the gap out (1 + 0.5) and ends its own overshoot past the circle, in +x, +y, -x, -y order,
+    /// inner end first; the small cross is 2 across. An arm that ends at the gap or short of it, a
+    /// negative mark or gap, and a value that isn't finite give none.
+    #[test]
+    fn a_gapped_cross_starts_its_arms_past_the_small_cross_and_the_gap() {
+        let centre = Vec2::new(10.0, 20.0);
+        let (arms, small) = gapped_cross(centre, 3.0, [2.0, 1.0, 4.0, 0.0], 2.0, 0.5).unwrap();
+        let want = [
+            [(11.5, 20.0), (15.0, 20.0)],
+            [(10.0, 21.5), (10.0, 24.0)],
+            [(8.5, 20.0), (3.0, 20.0)],
+            [(10.0, 18.5), (10.0, 17.0)],
+        ];
+        for (arm, [inner, outer]) in arms.iter().zip(want) {
+            assert!(
+                arm[0].dist(Vec2::new(inner.0, inner.1)) < 1e-12
+                    && arm[1].dist(Vec2::new(outer.0, outer.1)) < 1e-12,
+                "{arm:?}"
+            );
+        }
+        let [across, up] = small;
+        assert!(
+            across[0].dist(Vec2::new(9.0, 20.0)) < 1e-12
+                && across[1].dist(Vec2::new(11.0, 20.0)) < 1e-12
+        );
+        assert!(
+            up[0].dist(Vec2::new(10.0, 19.0)) < 1e-12 && up[1].dist(Vec2::new(10.0, 21.0)) < 1e-12
+        );
+        // No small cross: the arms start at the gap.
+        let (arms, _) = gapped_cross(centre, 3.0, [2.0; 4], 0.0, 1.0).unwrap();
+        assert!(arms[0][0].dist(Vec2::new(11.0, 20.0)) < 1e-12, "{arms:?}");
+
+        assert_eq!(
+            gapped_cross(centre, 1.0, [0.5, 2.0, 2.0, 2.0], 2.0, 0.5),
+            None,
+            "+x ends at the gap"
+        );
+        assert_eq!(
+            gapped_cross(centre, 1.0, [0.4, 2.0, 2.0, 2.0], 2.0, 0.5),
+            None,
+            "+x ends short of it"
+        );
+        assert!(
+            gapped_cross(centre, 1.0, [0.6, 2.0, 2.0, 2.0], 2.0, 0.5).is_some(),
+            "just past it"
+        );
+        assert_eq!(gapped_cross(centre, 3.0, [2.0; 4], -1.0, 0.5), None);
+        assert_eq!(gapped_cross(centre, 3.0, [2.0; 4], 2.0, -0.5), None);
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                gapped_cross(Vec2::new(bad, 0.0), 3.0, [2.0; 4], 2.0, 0.5),
+                None
+            );
+            assert_eq!(gapped_cross(centre, bad, [2.0; 4], 2.0, 0.5), None);
+            assert_eq!(
+                gapped_cross(centre, 3.0, [2.0, bad, 2.0, 2.0], 2.0, 0.5),
+                None
+            );
+            assert_eq!(gapped_cross(centre, 3.0, [2.0; 4], bad, 0.5), None);
+            assert_eq!(gapped_cross(centre, 3.0, [2.0; 4], 2.0, bad), None);
         }
     }
 

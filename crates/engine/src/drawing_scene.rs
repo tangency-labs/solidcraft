@@ -3966,6 +3966,8 @@ struct Inputs {
     marks: Vec<Arc<solidcraft_doc::drawing::centre_mark::CentreMark>>,
     lines: Vec<Arc<solidcraft_doc::drawing::centre_line::CentreLine>>,
     circles: Vec<Arc<solidcraft_doc::drawing::centre_circle::CentreCircle>>,
+    /// The drawing's own centre style, if it has one: a change to it draws the marks again.
+    centre_style: Option<solidcraft_doc::drawing::centre_mark::CentreStyle>,
     /// The GD&T frames and datum features in the views, and the standard they are drawn in.
     frames: Vec<Arc<solidcraft_doc::drawing::gdt::FeatureFrame>>,
     datums: Vec<Arc<solidcraft_doc::drawing::gdt::DatumFeature>>,
@@ -4193,6 +4195,7 @@ impl Cache {
             marks,
             lines,
             circles,
+            centre_style: d.centre_style,
             frames,
             datums,
             gdt_standard: d.gdt_standard_in_use(),

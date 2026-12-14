@@ -1,11 +1,12 @@
 //! The Drawing workspace's Center Mark tool (#25430): a click on a circle or an arc in a view marks
-//! its centre with `drawing.center_mark.add`, one undo step, with the automatic marks' overshoot
-//! ([`CENTRE_MARK_OVERSHOOT_MM`]). It picks with the drawing tools' shared pick ([`edge_pick`]) and
-//! shades only what it can mark: a round edge, not a line, an outline or an ellipse. The tool stays
-//! in hand for the next hole; Esc leaves it.
+//! its centre with `drawing.center_mark.add`, one undo step, running the drawing's centre style's
+//! extension past it, as automatic marks do ([`centre_style`]). It picks with the drawing tools'
+//! shared pick ([`edge_pick`]) and shades only what it can mark: a round edge, not a line, an
+//! outline or an ellipse. The tool stays in hand for the next hole; Esc leaves it.
 use serde_json::json;
+use solidcraft_engine::doc::drawing::centre_mark::CentreStyle;
 use solidcraft_engine::doc::ids;
-use solidcraft_engine::drawing_scene::{self, CENTRE_MARK_OVERSHOOT_MM, SheetObject};
+use solidcraft_engine::drawing_scene::{self, SheetObject};
 use solidcraft_engine::geom::paper::ObjectKind;
 use solidcraft_engine::render::VisualStyle;
 use solidcraft_kernel::api::record::Vec2;
@@ -76,10 +77,16 @@ fn round(app: &SolveApp, edge: &Picked) -> bool {
     !edge.is_outline() && matches!(edge.shape, Shape::Round(_)) && edge.has_centre(app)
 }
 
+/// The centre style of the drawing open (`drawing.center_style.set`), which a new mark or line from
+/// the Center Mark and Center Line tools starts from; the default with no drawing open.
+pub(super) fn centre_style(app: &SolveApp) -> CentreStyle {
+    app.session.drawing("drawing.inspect").map_or(CentreStyle::DEFAULT, |drawing| drawing.centre_style())
+}
+
 /// Marks the centre of `edge` in view `view`, one undo step. A refusal (a part the view leaves
 /// out, an exploded view) goes on the status line in the engine's words.
 fn mark(app: &mut SolveApp, view: u64, edge: &Picked) {
-    let params = json!({"view": ids::encode(view), "edge": edge.edge(), "overshoot_mm": CENTRE_MARK_OVERSHOOT_MM});
+    let params = json!({"view": ids::encode(view), "edge": edge.edge(), "overshoot_mm": centre_style(app).extension_mm});
     if let Err(error) = app.run("drawing.center_mark.add", params) {
         app.set_status(error, true);
     }

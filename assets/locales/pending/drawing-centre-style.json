@@ -1,0 +1,29 @@
+{
+  "en": {
+    "cmd.drawing.center_style.set": "Set Center Mark Style"
+  },
+  "ar": {
+    "cmd.drawing.center_style.set": "ضبط نمط علامة المركز"
+  },
+  "he": {
+    "cmd.drawing.center_style.set": "הגדרת סגנון סימון מרכז"
+  },
+  "ja": {
+    "cmd.drawing.center_style.set": "中心マークのスタイルを設定"
+  },
+  "vi": {
+    "cmd.drawing.center_style.set": "Thiết lập kiểu dấu tâm"
+  },
+  "zh": {
+    "cmd.drawing.center_style.set": "设置中心标记样式"
+  },
+  "en-GB": {
+    "cmd.drawing.center_style.set": "Set Centre Mark Style"
+  },
+  "de": {
+    "cmd.drawing.center_style.set": "Stil der Mittelpunktmarkierung festlegen"
+  },
+  "ko": {
+    "cmd.drawing.center_style.set": "중심 마크 스타일 설정"
+  }
+}

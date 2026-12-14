@@ -9,7 +9,7 @@ use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
 };
 use solidcraft_doc::drawing::centre_line::ENDS;
-use solidcraft_doc::drawing::centre_mark::ARMS;
+use solidcraft_doc::drawing::centre_mark::{ARMS, CentreStyle};
 use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_feature_drawing::{detail_window, drawing_centre_mark};
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -23,8 +23,9 @@ use crate::params::bad;
 use crate::{Result, Session};
 
 /// How far a centre mark reaches beyond its circle, on paper (millimetres, independent of view
-/// scale): automatic marks' and the Center Mark tool's.
-pub const CENTRE_MARK_OVERSHOOT_MM: f64 = 2.0;
+/// scale), in a drawing with no centre style of its own: automatic marks' and the Center Mark tool's
+/// ([`CentreStyle::DEFAULT`]). A drawing's own style may set another ([`Drawing::centre_style`]).
+pub const CENTRE_MARK_OVERSHOOT_MM: f64 = CentreStyle::DEFAULT.extension_mm;
 
 fn view_line_group(drawing: &Drawing, view: u64) -> LineGroup {
     drawing.resolve_view(view).map(|resolved| resolved.line_group.value).unwrap_or_else(|_| {
@@ -78,6 +79,7 @@ pub(super) fn groups(
     {
         return gdt;
     }
+    let style = drawing.centre_style();
     let wanted: Vec<_> = marks.iter().map(|mark| mark.id).collect();
     let resolved = s.doc.resolve_centre_marks(&s.model, drawing, &wanted);
     let wanted_lines: Vec<_> = lines.iter().map(|line| line.id).collect();
@@ -102,7 +104,7 @@ pub(super) fn groups(
                 (Some((frame, at)), Ok(found)) => match found.get(i) {
                     Some(found) => match (found.centre, found.radius_mm) {
                         (Some(centre), Some(radius)) => {
-                            group_ends(mark.id, frame.to_paper(centre) + *at, radius * frame.scale().factor(), mark.ends(), line_group, iso)
+                            group_ends(mark.id, frame.to_paper(centre) + *at, radius * frame.scale().factor(), mark.ends(), line_group, iso, &style)
                                 .map_err(|e| e.to_string())
                         }
                         _ => Err(missing(found.status.clone())),
@@ -222,7 +224,8 @@ pub(super) fn groups(
                 .filter(|(_, dropped)| !**dropped)
                 .map(|(mark, _)| {
                     let centre = frame.to_paper(view.basis.to_world(mark.center)) + *at;
-                    let result = group(*id, centre, mark.radius * frame.scale().factor(), CENTRE_MARK_OVERSHOOT_MM, view.line_group.value, iso);
+                    let overshoot = [style.extension_mm; 4];
+                    let result = group_ends(*id, centre, mark.radius * frame.scale().factor(), overshoot, view.line_group.value, iso, &style);
                     automatic(*id, result.map_err(|e| e.to_string()))
                 })
                 .collect();
@@ -243,7 +246,7 @@ pub(super) fn groups(
             // its rims is excluded.
             for line in lines.iter().filter(|line| !is_excluded(&line.sources)) {
                 let [a, b] = line.ends.map(|end| frame.to_paper(end) + *at);
-                let drawn = drawing_centre_mark::centre_line(a, b, CENTRE_MARK_OVERSHOOT_MM).map(|segment| Group {
+                let drawn = drawing_centre_mark::centre_line(a, b, style.extension_mm).map(|segment| Group {
                     object: *id,
                     kind: ObjectKind::CentreMark,
                     items: vec![stroke(segment, view.line_group.value, iso)],
@@ -401,16 +404,20 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
     Ok((edges, marks, lines))
 }
 
-/// The common paper construction for manual marks and later automatic marks.
+/// The plain cross, as a drawing with no centre style of its own draws it: [`group_ends`] with every
+/// arm `overshoot` past the circle, for the tests that build a mark alone.
+#[cfg(test)]
 pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64, line_group: LineGroup, iso: bool) -> Result<Group> {
-    group_ends(id, centre, radius, [overshoot; 4], line_group, iso)
+    group_ends(id, centre, radius, [overshoot; 4], line_group, iso, &CentreStyle::DEFAULT)
 }
 
-/// [`group`] with each arm its own overshoot, in [`ARMS`] order: a manual mark's [`CentreMark::ends`].
+/// The common paper construction for manual and automatic marks: each arm its own overshoot, in
+/// [`ARMS`] order (a manual mark's [`CentreMark::ends`]), in the drawing's centre `style`
+/// ([`drawing_centre_mark::styled_strokes`]).
 ///
 /// [`CentreMark::ends`]: solidcraft_doc::drawing::centre_mark::CentreMark::ends
-fn group_ends(id: u64, centre: Vec2, radius: f64, overshoot: [f64; 4], line_group: LineGroup, iso: bool) -> Result<Group> {
-    let lines = drawing_centre_mark::strokes_ends(centre, radius, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
+fn group_ends(id: u64, centre: Vec2, radius: f64, overshoot: [f64; 4], line_group: LineGroup, iso: bool, style: &CentreStyle) -> Result<Group> {
+    let lines = drawing_centre_mark::styled_strokes(centre, radius, overshoot, style.gap_mm, style.mark_mm).map_err(|e| bad(CMD, e.to_string()))?;
     let items = lines.into_iter().map(|line| stroke(line, line_group, iso)).collect();
     Ok(Group { object: id, kind: ObjectKind::CentreMark, items })
 }
@@ -442,6 +449,12 @@ pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
         (ObjectKind::CentreMark, &[(nx, px), (ny, py)]) => {
             let [plus_x, plus_y, minus_x, minus_y] = ARMS;
             vec![end(plus_x, px, nx), end(plus_y, py, ny), end(minus_x, nx, px), end(minus_y, ny, py)]
+        }
+        // A cross with a gap: its four arms first, in [`ARMS`] order, each from its inner end out to
+        // the end a grip drags, then its small cross if it has one ([`drawing_centre_mark::styled_strokes`]).
+        (ObjectKind::CentreMark, &[(px_in, px), (py_in, py), (nx_in, nx), (ny_in, ny), ref small @ ..]) if matches!(small.len(), 0 | 2) => {
+            let [plus_x, plus_y, minus_x, minus_y] = ARMS;
+            vec![end(plus_x, px, px_in), end(plus_y, py, py_in), end(minus_x, nx, nx_in), end(minus_y, ny, ny_in)]
         }
         (ObjectKind::CentreLine, &[(a, b)]) => {
             let [past_a, past_b] = ENDS;
