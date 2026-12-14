@@ -262,6 +262,10 @@ target_point!(
     "must be a point [x, y, z] on the face, vertex or point to extrude to"
 );
 
+/// The saved reference types (`solidcraft_doc::construct::GeoRef`) an `object_target!`
+/// takes, as its reader does.
+const OBJECT_TARGET_SAVED_REFS: &[&str] = &["plane", "construct_point", "sketch_point", "origin"];
+
 /// Extrude's `to`, `from` and `to2` and Revolve's `to`: a [`Point3`], or a construction plane or
 /// point (#8527) or a sketch point (#29553) the feature follows, as `object_param` reads them.
 /// Kept as given, for the handler. The schema says what a plane, a construction point and a
@@ -318,7 +322,8 @@ macro_rules! object_target {
                         {"type": "object", "properties": {"plane": plane}, "required": ["plane"], "description": $plane},
                         {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "description": $point},
                         {"type": "object", "properties": {"sketch": {"type": ["integer", "string"]}, "point": {"type": "string"}}, "required": ["sketch", "point"], "description": $sketch},
-                        {"type": "string", "description": "A plane's name, as {plane: name}."}
+                        {"type": "string", "description": "A plane's name, as {plane: name}."},
+                        {"type": "object", "properties": {"type": {"enum": OBJECT_TARGET_SAVED_REFS}}, "required": ["type"], "description": "A target as saved ({\"type\": …}, as timeline.inspect gives it back in `to_ref`): a plane, a construction point, a sketch point or the origin."}
                     ]
                 })
             }
