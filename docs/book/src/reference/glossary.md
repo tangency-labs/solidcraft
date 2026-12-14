@@ -277,8 +277,8 @@ and lines run past their circle or ends (where the Center Mark and Center Line t
 the gap between a centre mark's small cross and its arms, with the small cross's size, and the break
 each side of a dimension that a centre mark or line crosses. It also says what breaks them: a
 dimension's lines and text (the default) or its text only, and whether every other annotation that
-carries text breaks them too (`break_at_text`: notes, balloons, GD&T, view labels, symbols' text and
-revision tags). A drawing without a style of its own draws the default.
+carries text breaks them too (`break_at_text`: notes, balloons, GD&T, view labels, detail and section
+letters, symbols' text and revision tags). A drawing without a style of its own draws the default.
 
 - **In SolidCraft:** `drawing.center_style.set`, and the drawing's `centre_style`.
 - **Elsewhere:** center mark style, centerline style.

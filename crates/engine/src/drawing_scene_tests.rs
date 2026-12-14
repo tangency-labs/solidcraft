@@ -6189,6 +6189,38 @@ fn every_text_breaks_a_centre_line_when_asked() {
     assert_eq!(bytes(&broken.scene), bytes(&built(&s, sheet).scene));
 }
 
+/// Breaking at text takes a detail's and a section's letters on their parent too (#32487). A section
+/// cut across the front view at z = 18 (paper y = 154), its arrows down, puts its first letter under
+/// the arrow on the post's centre line, its top 5 mm below the cut at y = 149. A detail circle on the
+/// top edge (paper y = 155) puts its letter up and to the right of it, the gap's point 5 mm from its
+/// centre at 45 degrees on the centre line, at y = 155 + 5 / sqrt 2. The line runs whole until the
+/// style asks, then breaks round each letter. The provider and a one-shot build agree.
+#[test]
+fn detail_and_section_letters_break_a_centre_line_when_asked() {
+    let (mut s, sheet, front, line) = post_with_centre_line();
+    let cut = json!({"kind": "full", "points": [[50.0, 18.0], [110.0, 18.0]], "arrows": "right"});
+    run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": cut, "place": {"at": [300.0, 60.0]}}));
+    // A 6 mm circle is 3 mm on the 1:2 front; its letter's gap point is 2 mm past it.
+    let x = 50.0 - 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let region = json!({"circle": {"centre": [x, 20.0], "radius": 6.0}});
+    run(&mut s, "drawing.view.detail", json!({"parent": ids::encode(front), "boundary": region, "place": {"at": [300.0, 110.0]}}));
+    let whole = settled(&mut s, sheet);
+    let pieces = pieces_along_y(group_of(&whole.scene, line));
+    assert!(same_pieces(&pieces, &[(115.0, 185.0)]), "off by default: {pieces:?}");
+    assert_eq!(bytes(&whole.scene), bytes(&built(&s, sheet).scene));
+
+    run(&mut s, "drawing.center_style.set", json!({"break_at_text": true}));
+    let broken = settled(&mut s, sheet);
+    let pieces = pieces_along_y(group_of(&broken.scene, line));
+    assert_eq!(pieces.len(), 3, "{pieces:?}");
+    assert!((pieces[0].0 - 115.0).abs() < 1e-7 && (pieces[2].1 - 185.0).abs() < 1e-7, "{pieces:?}");
+    let detail = 155.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    for (gap, (what, y)) in [("the section's letter", 149.0), ("the detail's letter", detail)].into_iter().enumerate() {
+        assert!(pieces[gap].1 < y && pieces[gap + 1].0 > y, "{what} at y = {y}: {pieces:?}");
+    }
+    assert_eq!(bytes(&broken.scene), bytes(&built(&s, sheet).scene));
+}
+
 /// A dimension never breaks the centre annotation it measures (#32487): a distance from the post's
 /// centre line to the block's corner, its text moved onto the line at y = 170, leaves the line
 /// whole. The top edge's dimension still breaks it where its line crosses at y = 165, by the
