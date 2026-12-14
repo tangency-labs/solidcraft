@@ -972,6 +972,15 @@ impl From<Vec2> for Vec3 {
     }
 }
 
+/// A point and two derivatives from the plan evaluator (`solidcore_nurbs::plan`, on the plain
+/// value vector) as the kernel's vectors, field by field.
+#[must_use]
+pub fn from_plain3(
+    (a, b, c): (cad_values::Vec3, cad_values::Vec3, cad_values::Vec3),
+) -> (Vec3, Vec3, Vec3) {
+    (a.into(), b.into(), c.into())
+}
+
 impl Neg for Vec3 {
     type Output = Self;
     fn neg(self) -> Self {

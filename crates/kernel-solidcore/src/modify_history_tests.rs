@@ -921,7 +921,7 @@ mod smlib {
         }
         for t in [4.0, 5.0] {
             let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
-            assert!(e.contains("a wall must be thinner than 1"), "{t}: {e}");
+            assert!(e.ends_with("a wall must be thinner than 1"), "{t}: {e}");
             assert!(!e.contains("largest wall that fits"), "{t}: {e}");
             assert!(!e.contains("curves") && !e.contains("not a manifold solid") && !e.contains("do not close into a solid"), "{t}: {e}");
         }
