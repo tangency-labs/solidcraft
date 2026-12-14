@@ -588,26 +588,75 @@ pub fn transformed_plan(plan: &solidcraft_kernel_api::TessPlan, m: &[[f64; 4]; 4
     solidcore_tess::TessPlan::transformed_data(plan, m)
 }
 
-/// Meshes a [`MeshMemo`] keeps at most (the oldest goes first).
-const MEMO_MESHES: usize = 4;
+/// Meshes a [`MeshMemo`] keeps at most (the finest other than the newest goes first): a display plan and the four
+/// finer ones view-dependent refinement makes of it (the application's `MAX_REFINE`), so a
+/// refinement never pushes out the plan every copy of a part is drawn from (#32123). Each step
+/// halves the chord, so a plan at most about doubles per step and the four refinements weigh at
+/// most about 30 display plans, which four places could hold before; the fifth adds one plan.
+const MEMO_MESHES: usize = 5;
 
-/// Meshes (or their plans) kept for reuse, by tolerance (see [`remembered`]).
-type Remembered<T = Mesh> = std::sync::Mutex<Vec<((u64, u64), std::sync::Arc<T>)>>;
+/// Meshes (or their plans) kept for reuse, by tolerance (see [`remembered`]). It reads as the
+/// list of those made, locked only to find or keep one, never while one is made.
+#[derive(Debug)]
+pub(crate) struct Remembered<T = Mesh> {
+    made: std::sync::Mutex<Vec<((u64, u64), std::sync::Arc<T>)>>,
+    /// A cell for each tolerance being made: its maker holds the cell while making it, and
+    /// threads asking for that tolerance wait on the cell, not on the list.
+    making: std::sync::Mutex<Vec<((u64, u64), std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<T>>>>)>>,
+}
 
-/// The mesh (or plan) at `t` from `kept`, made by `make` and kept (at most [`MEMO_MESHES`]) if
-/// it isn't there. The lock is held while meshing: threads asking for the same mesh wait for it
-/// rather than make it too.
+impl<T> Default for Remembered<T> {
+    fn default() -> Self {
+        Remembered { made: std::sync::Mutex::new(Vec::new()), making: std::sync::Mutex::new(Vec::new()) }
+    }
+}
+
+impl<T> std::ops::Deref for Remembered<T> {
+    type Target = std::sync::Mutex<Vec<((u64, u64), std::sync::Arc<T>)>>;
+    fn deref(&self) -> &Self::Target {
+        &self.made
+    }
+}
+
+/// The mesh (or plan) at `t` from `kept`, made by `make` and kept if it isn't there (at most
+/// [`MEMO_MESHES`], the finest other than the newest left out, so the next copy asking for it finds it). Threads asking for the same mesh wait for it rather
+/// than make it too; making it holds neither `kept`'s list nor another tolerance's making, so a
+/// thread asking for another tolerance (the window, for a copy's display plan, while a
+/// refinement plans the part finer) does not wait for it (#32123).
 fn remembered<T>(kept: &Remembered<T>, t: &MeshTolerance, make: impl FnOnce() -> Result<T>) -> Result<std::sync::Arc<T>> {
-    let Ok(mut made) = kept.lock() else { return make().map(std::sync::Arc::new) };
     let key = t.key();
-    if let Some((_, m)) = made.iter().find(|(k, _)| *k == key) {
+    let cell = {
+        let Ok(made) = kept.made.lock() else { return make().map(std::sync::Arc::new) };
+        if let Some((_, m)) = made.iter().find(|(k, _)| *k == key) {
+            return Ok(m.clone());
+        }
+        let Ok(mut making) = kept.making.lock() else { return make().map(std::sync::Arc::new) };
+        if let Some((_, cell)) = making.iter().find(|(k, _)| *k == key) {
+            cell.clone()
+        } else {
+            let cell = std::sync::Arc::default();
+            making.push((key, std::sync::Arc::clone(&cell)));
+            cell
+        }
+    };
+    // The first thread to take the cell makes it; one whose maker failed makes it in turn.
+    let mut slot = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(m) = slot.as_ref() {
         return Ok(m.clone());
     }
     let m = std::sync::Arc::new(make()?);
-    if made.len() >= MEMO_MESHES {
-        made.remove(0);
+    *slot = Some(m.clone());
+    if let Ok(mut made) = kept.made.lock() {
+        made.push((key, m.clone()));
+        if made.len() > MEMO_MESHES
+            && let Some(finest) = made.iter().enumerate().filter(|(_, (k, _))| *k != key).min_by_key(|(_, (k, _))| *k).map(|(i, _)| i)
+        {
+            made.remove(finest);
+        }
+        if let Ok(mut making) = kept.making.lock() {
+            making.retain(|(_, c)| !std::sync::Arc::ptr_eq(c, &cell));
+        }
     }
-    made.push((key, m.clone()));
     Ok(m)
 }
 
@@ -622,11 +671,7 @@ pub(crate) struct SharedDisplay {
 
 impl SharedDisplay {
     pub(crate) fn new(original: Body) -> Self {
-        SharedDisplay {
-            original: Body { display_of: None, meshes: None, ..original },
-            meshes: std::sync::Mutex::new(Vec::new()),
-            plans: std::sync::Mutex::new(Vec::new()),
-        }
+        SharedDisplay { original: Body { display_of: None, meshes: None, ..original }, meshes: Remembered::default(), plans: Remembered::default() }
     }
 
     /// The original's mesh at `t`. When its plan at `t` is made already (the viewport asks for
@@ -3722,12 +3767,7 @@ impl Body {
             return self.clone();
         }
         Body {
-            meshes: Some(std::sync::Arc::new(MeshMemo {
-                record: self.record.arc().clone(),
-                made: std::sync::Mutex::new(Vec::new()),
-                meshes: true,
-                plans: None,
-            })),
+            meshes: Some(std::sync::Arc::new(MeshMemo { record: self.record.arc().clone(), made: Remembered::default(), meshes: true, plans: None })),
             ..self.clone()
         }
     }
@@ -3743,9 +3783,9 @@ impl Body {
         Body {
             meshes: Some(std::sync::Arc::new(MeshMemo {
                 record: self.record.arc().clone(),
-                made: std::sync::Mutex::new(Vec::new()),
+                made: Remembered::default(),
                 meshes: false,
-                plans: Some(std::sync::Mutex::new(Vec::new())),
+                plans: Some(Remembered::default()),
             })),
             ..self.clone()
         }
@@ -4749,6 +4789,23 @@ impl Body {
             return Ok(None);
         }
         match body.face_normal_angle_interval(order, face_index, [direction.x, direction.y, direction.z]) {
+            Ok(interval) => Ok(interval),
+            Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) => Err(KernelError::Failed(format!("face normal angle: {e}"))),
+        }
+    }
+
+    /// [`Body::face_normal_angle_interval`] that also bounds a round that runs a whole turn (a
+    /// face on a ring torus, by its heights over the torus's major circle:
+    /// [`solidcore_ops::Body::face_normal_angle_interval_on_rounds`]). For the overhang report
+    /// (#31821); the other is left as it was for what else reads it.
+    pub fn face_normal_angle_interval_on_rounds(&self, face_index: usize, direction: Vec3) -> Result<Option<[f64; 2]>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.record.faces.len() {
+            return Ok(None);
+        }
+        match body.face_normal_angle_interval_on_rounds(order, face_index, [direction.x, direction.y, direction.z]) {
             Ok(interval) => Ok(interval),
             Err(solidcore_ops::Error::Argument) => Ok(None),
             Err(e) => Err(KernelError::Failed(format!("face normal angle: {e}"))),

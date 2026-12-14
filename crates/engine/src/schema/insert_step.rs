@@ -393,7 +393,8 @@ pub struct StepInserted {
     pub bodies: Vec<String>,
     /// The same names as `bodies`.
     pub created_bodies: Vec<String>,
-    /// What the file reader noticed and put right.
+    /// What the file reader noticed and put right, then each part SMLib's check of the parts
+    /// finds needs repair (when the session waits for that check).
     pub warnings: Vec<String>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its solids came in as one Import feature with its sketches beside them;

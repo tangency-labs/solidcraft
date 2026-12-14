@@ -1151,8 +1151,10 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     let made = crate::hole_place::holes_made(&replies);
     for (id, reply) in replies {
         let stop = (id == "joint.drive").then(|| crate::dialogs_assembly::drive_stop(&reply)).flatten();
+        // Offset Curve's deviation from the true offset (#22414): what the command measured.
+        let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
         app.command_completed(&id, Ok(reply))?;
-        if let Some(why) = stop {
+        if let Some(why) = stop.or(offset) {
             app.set_status(why, false);
         }
     }
@@ -5237,8 +5239,10 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
     let mut paths = occurrence_paths(s, sels(d, 0));
     if paths.is_empty() {
         let body = body_of(1).ok_or("select components first")?;
+        // In Assemble mode the placement a drag on it moves, under the Drag choice: on
+        // Subassembly or Local joint a part inside a free subassembly, not the subassembly.
         let path = if s.assembling() {
-            crate::occurrence_drag::assemble_placement_of(app, &body).ok().map(|(path, _)| path)
+            crate::occurrence_drag::scoped_placement_of(app, &body).ok().map(|(path, _)| path)
         } else {
             crate::occurrence_drag::placement_of(app, &body)
         };
@@ -8092,6 +8096,9 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::Surface(crate::dialogs_surface::Surf::Sweep(opts)), Kind::Surface(crate::dialogs_surface::Surf::Sweep(fresh))) => {
             opts.direction = fresh.direction;
         }
+        // The distance, tolerance and Flip come back; the link an Edit changed belonged to that
+        // curve, so a new Offset Curve adds one of its own.
+        (Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(o)), _) => o.link = None,
         // The Continuity row and Join come back; each curve's own continuity and strength were
         // kept on that dialog's picks, so a new one starts with its own (#24168 review).
         (
@@ -9769,6 +9776,14 @@ pub(crate) fn feature_frame(s: &Session, component: u64) -> solidcraft_engine::d
     if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
 }
 
+/// The dialog and command receive world geometry, while a saved rectangular or circular pattern
+/// is in its component's frame.
+fn pattern_to_world(s: &Session, f: &mut solidcraft_engine::doc::Feature) {
+    if f.component != 0 && matches!(f.kind, FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. } | PatternKind::Circular { .. }, .. }) {
+        f.kind.transform_geometry(&feature_frame(s, f.component));
+    }
+}
+
 /// The feature dialog's current operation name for a reviewed issue draft.
 pub(crate) fn report_title(d: &Dialog) -> String {
     title_of(d).to_string()
@@ -10571,7 +10586,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             need(0, "objects")?;
             let axis = match sels(d, 1).first() {
                 None if d.extra.contains_key("axis") => d.extra.get("axis").cloned().unwrap_or(Value::Null),
-                Some(x) => axis_param(app, x)?,
+                Some(x) => kept_straight_edge_axis(app, d, x).map_or_else(|| axis_param(app, x), Ok)?,
                 None => return Err("select an axis".into()),
             };
             let mut p = json!({"axis": axis, "count": count, "angle": angle});
@@ -12298,6 +12313,20 @@ pub(crate) fn axis_param(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
     Ok(json!({"origin": pt(o), "dir": pt(dir)}))
 }
 
+/// The straight edge a circular pattern was saved turning about, still the axis pick of its
+/// dialog: sent back as the reference to the edge, so OK on an unchanged form keeps the pattern
+/// following the edge. A straight edge picked new stays a fixed line (`axis_param`).
+fn kept_straight_edge_axis(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<Value> {
+    let (id, _) = d.editing?;
+    // In the world, as the form was filled: the pick is compared with where the form found it.
+    let mut f = app.session.doc.feature(id)?.clone();
+    pattern_to_world(&app.session, &mut f);
+    let FeatureKind::Pattern { pattern: PatternKind::Circular { axis_ref: Some(saved), .. }, .. } = &f.kind else {
+        return None;
+    };
+    (is_straight_edge(&app.session, sel) && model_axis_sel(&app.session, saved).as_ref() == Some(sel)).then(|| construct_ref(app, sel).ok()).flatten()
+}
+
 const AXIS_PICK: &str =
     "the axis must be an origin or construction axis, a sketch line, a straight or circular edge, or a cylinder, cone or torus face";
 
@@ -13248,10 +13277,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     let _refill = Refill::start();
     let s = &app.session;
     let mut f = s.doc.feature(id)?.clone();
-    if f.component != 0 && matches!(f.kind, FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. } | PatternKind::Circular { .. }, .. }) {
-        // The dialog and command receive world geometry, while the saved pattern is local.
-        f.kind.transform_geometry(&feature_frame(s, f.component));
-    }
+    pattern_to_world(s, &mut f);
     // A bare number a feature saved is millimetres, while one typed into a field (and sent by OK)
     // is in the design's unit. In a design whose unit has changed since the feature was made, every
     // saved bare length comes back with "mm" written, so an unchanged OK keeps its size whichever
@@ -14379,6 +14405,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     start_fraction,
                     skip,
                     skip_members,
+                    straight_spacing,
                     ..
                 } => {
                     let mut d = start("solid.pattern.path")?;
@@ -14395,6 +14422,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     }
                     d.extra.insert("flip".into(), json!(flip));
                     d.extra.insert("orientation".into(), json!(if *orient { "path" } else { "identical" }));
+                    d.extra.insert("spacing_measured".into(), json!(if *straight_spacing { "straight" } else { "along_path" }));
                     if *extent {
                         d.extra.insert("distance".into(), json!(spacing));
                     }
