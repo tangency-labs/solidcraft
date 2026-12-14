@@ -75,7 +75,12 @@ impl FeatureKind {
         };
         match self {
             FeatureKind::Extrude { sketch: s, thin: Some(thin), .. } => ids(s.0, &mut thin.curves),
-            FeatureKind::Loft { rails: r, .. } => rails(r),
+            FeatureKind::Loft { rails: r, centerline, .. } => {
+                rails(r);
+                if let Some(line) = centerline {
+                    entries(line.sketch, &mut line.curves);
+                }
+            }
             FeatureKind::Sweep { path_sketch, path, rails: r, .. } => {
                 entries(*path_sketch, path);
                 rails(r);
@@ -89,9 +94,17 @@ impl FeatureKind {
                 ids(path_sketch.0, path)
             }
             FeatureKind::Split { sketch: Some(s), line, curves, .. } => {
-                // The single `line` keeps its own id as one piece: the rest join its chain.
                 if s.0 == sketch && line.as_deref() == Some(curve) {
-                    curves.extend(pieces.iter().filter(|p| *p != curve).cloned());
+                    // `line` stays one of the pieces; the others join its chain.
+                    let mut rest = pieces.to_vec();
+                    if let Some(i) = rest.iter().position(|p| p == curve) {
+                        rest.remove(i);
+                    } else if !rest.is_empty() {
+                        *line = Some(rest.remove(0));
+                    } else if !curves.is_empty() {
+                        *line = Some(curves.remove(0));
+                    }
+                    curves.extend(rest);
                 } else {
                     ids(s.0, curves);
                 }
@@ -102,17 +115,6 @@ impl FeatureKind {
             | FeatureKind::SheetBead { sketch: s, curves, .. }
             | FeatureKind::SurfaceExtrude { sketch: s, curves, .. }
             | FeatureKind::SurfaceRevolve { sketch: s, curves, .. } => ids(s.0, curves),
-            FeatureKind::SurfaceBoundary { sketch: s, curves, orders, .. } => {
-                // Each piece keeps the continuity asked of the whole side.
-                if s.0 == sketch
-                    && orders.len() == curves.len()
-                    && let Some(i) = curves.iter().position(|c| c == curve)
-                    && let Some(order) = orders.get(i).copied()
-                {
-                    orders.splice(i..=i, pieces.iter().map(|_| order));
-                }
-                ids(s.0, curves);
-            }
             FeatureKind::SurfaceNetwork { u, v, .. } => {
                 for c in u.iter_mut().chain(v) {
                     if let Some(s) = c.sketch {

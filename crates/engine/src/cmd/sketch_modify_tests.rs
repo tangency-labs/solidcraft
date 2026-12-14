@@ -10404,6 +10404,16 @@ fn features_follow_pieces_of_reversed_free_form_closed_and_path_trimmed_curves()
             json!({"points": [[15, -2], [15, 2]]}),
             2.0 / 3.0,
         ),
+        // The second crossing takes away a piece the first one made.
+        (
+            "a trim stroke that crosses it twice",
+            "sketch.line",
+            json!({"points": [[0, 0], [30, 0]], "ids": ["a"]}),
+            "surface.extrude",
+            "sketch.trim.path",
+            json!({"points": [[15, -6], [15, 6], [25, 6], [25, -6]]}),
+            1.0 / 3.0,
+        ),
     ];
     for (name, draw, curve, feature, command, mut args, share) in cases {
         let mut s = Session::default();
@@ -10501,4 +10511,34 @@ fn a_saved_text_parameter_line_break_drawn_as_a_question_mark_says_it_came_out_d
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
     assert!((volume(&opened) - saved).abs() < 1e-6, "kept as saved");
+}
+
+/// A Split Body tool that is one spline: a break replaces the curve with two new ones, and the
+/// split still cuts along both.
+#[test]
+fn a_split_body_follows_both_pieces_of_a_broken_spline() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[15, -5], [12, 10], [15, 25]]}))["curves"][0].clone();
+    let sketch = s.active_sketch.unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_body", json!({"body": "B", "sketch": sketch, "line": spline}));
+    let volumes = |s: &Session| -> Vec<f64> {
+        let mut v: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let whole = volumes(&s);
+    assert_eq!(whole.len(), 2);
+    run(&mut s, "sketch.edit", json!({"sketch": "Cut"}));
+    run(&mut s, "sketch.break", json!({"curve": spline, "points": [[12, 10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let report = run(&mut s, "document.inspect", json!({"measure": false}));
+    assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{report}");
+    let now = volumes(&s);
+    assert!(now.len() == 2 && whole.iter().zip(&now).all(|(a, b)| (a - b).abs() < 1.0), "{whole:?} {now:?}");
 }

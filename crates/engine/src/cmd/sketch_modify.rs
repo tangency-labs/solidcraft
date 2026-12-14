@@ -1399,10 +1399,15 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
         let mut cuts = Vec::new();
+        let before_ids = curve_ids(sk);
         let trims = trim_along(sk, doc, &mut cuts, &path, cmd)?;
         if let Some(sketch) = sketch {
             for (curve, pieces) in &cuts {
                 doc.follow_split_curve(sketch, curve, pieces);
+            }
+            // A later crossing of the stroke can take away a piece an earlier one made.
+            for gone in cuts.iter().flat_map(|(_, pieces)| pieces).filter(|p| !before_ids.contains(*p) && sk.curve_index(p).is_none()) {
+                doc.follow_split_curve(sketch, gone, &[]);
             }
         }
         if model_edit {
