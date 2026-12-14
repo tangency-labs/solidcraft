@@ -4,9 +4,11 @@
 //! Center Mark tool's (#25430). A hole is a circle or an arc in the model seen face on, picked and
 //! shaded with the drawing tools' shared pick ([`edge_pick`]); a click on a picked hole drops it.
 //! Esc drops the picks, then leaves the tool, through the workspace's own Esc. The tool stays in
-//! hand after OK, for the next holes.
+//! hand after OK (Apply or Enter), for the next holes. Finish, on the card or as a right-click on
+//! the sheet, adds what the picks make too, then puts the tool away.
 use serde_json::json;
 use solidcraft_engine::doc::{Document, expr::Kind, ids};
+use solidcraft_engine::drawing_scene::SheetObject;
 use solidcraft_kernel::api::record::Vec2;
 use solidcraft_ui_text::tr;
 
@@ -45,7 +47,19 @@ struct Picks {
     holes: Vec<Picked>,
 }
 
-pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicked: bool) {
+/// The tool at paper point `point` of sheet `sheet`, whose objects the page drew are `objects`: a
+/// click within `band` millimetres of a hole picks it or drops it, and a click that picks nothing
+/// says why ([`super::centre_mark::say_why_nothing`]).
+pub(crate) fn on_sheet(
+    app: &mut SolveApp,
+    painter: &egui::Painter,
+    at: OnScreen,
+    objects: &[SheetObject],
+    sheet: u64,
+    point: Vec2,
+    band: f64,
+    clicked: bool,
+) {
     let revision = app.session.revision;
     let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_default();
     if draft.picks.as_ref().is_some_and(|picks| !current(picks, sheet, revision)) {
@@ -55,7 +69,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         match edge_pick::pick(app, sheet, point, band, true) {
             Ok(Some((view, hole))) if is_hole(app, &hole) => toggle(app, &mut draft, (sheet, revision, view), hole),
             Ok(Some(_)) => app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true),
-            Ok(None) => {}
+            Ok(None) => super::centre_mark::say_why_nothing(app, objects, point, band),
             Err(error) => app.set_status(error, true),
         }
     }
@@ -146,6 +160,15 @@ pub(crate) fn apply(app: &mut SolveApp) {
     }
 }
 
+/// Finish's first half ([`super::finish_tool`]): adds what the picks make, as Apply does (two or
+/// more holes; one makes nothing and is let go). Whether the tool may go: not when the engine
+/// refused the picks, which then stay in the card with the reason.
+pub(super) fn finish(app: &mut SolveApp) -> bool {
+    apply(app);
+    let refused = |draft: &Draft| draft.refused.is_some() && draft.picks.as_ref().is_some_and(|picks| picks.holes.len() >= 2);
+    !app.drawing_workspace.centre_line.as_ref().is_some_and(refused)
+}
+
 /// Enter with the sheet, not a field, taking keys: OK, when OK is on (two or more holes picked, as
 /// of this revision). Whether the tool took the key; otherwise Enter is left to the rest of the app,
 /// as the Dimension tool's Enter is ([`super::dimension::place_preview`]).
@@ -182,8 +205,9 @@ fn result_line(draft: &Draft) -> String {
 }
 
 /// The tool's card, drawn every frame while the tool is in hand ([`crate::drawing_center_line_tool_panel`]
-/// builds it). Apply adds what the picks make and keeps the tool; the Holes selector's × drops the
-/// picks; Escape drops them first, then, like Finish and the close button, puts the tool away.
+/// builds it). Apply adds what the picks make and keeps the tool; Finish adds it and puts the tool
+/// away; the Holes selector's × drops the picks; Escape drops them first, then, like the close
+/// button, puts the tool away.
 pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
     drop_stale(app);
     let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_default();
@@ -204,6 +228,10 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
     }
     match answer {
         Some(ui_kit::Action::Apply) => apply(app),
+        // Finish: what the picks make is added, then the tool goes.
+        Some(ui_kit::Action::Ok) => {
+            super::finish_tool(app);
+        }
         // The first Escape only drops the picks; the next puts the tool away.
         Some(ui_kit::Action::Cancel) if app.esc_handled && clear_picks(app) => {}
         Some(ui_kit::Action::Cancel) => {

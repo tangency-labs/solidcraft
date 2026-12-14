@@ -2,8 +2,8 @@
 //! The tool, its picks and what Apply adds live in `drawing_workspace::centre_line`; this builds only the
 //! card's fields and actions.
 //!
-//! It is a placing tool (D08): Finish puts it away, and Apply adds what the picked holes make and keeps
-//! the tool in hand for the next holes. The Holes selector is the shared `Control::Pick`: it shows how
+//! It is a placing tool (D08): Apply adds what the picked holes make and keeps the tool in hand for
+//! the next holes, and Finish adds it too, then puts the tool away. The Holes selector is the shared `Control::Pick`: it shows how
 //! many holes are picked, waits for picks while the tool is in hand, and its × drops them.
 
 use crate::SolveApp;
@@ -30,7 +30,8 @@ pub(crate) struct Rows<'a> {
 }
 
 /// The tool's card while it is in hand. Apply can be pressed with two or more holes picked. The
-/// answer: Apply, Cancel (Finish, Escape or the close button), or none while the card stays open.
+/// answer: Apply, Ok (Finish), Cancel (Escape or the close button), or none while the card stays
+/// open.
 pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -> Option<Action> {
     let Rows { holes, result, refused, overshoot, clear } = rows;
     // Labels are keys or English labels: the card's footer translates them, as a feature form's.

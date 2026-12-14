@@ -2573,6 +2573,165 @@ fn the_centre_mark_tool_passes_over_a_curve_with_no_model_centre() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+/// A plate 100 × 80 × 20 mm lying flat, as plates are usually drawn, with four Ø6 through holes
+/// along Z at (30, 40), (70, 40), (50, 20) and (50, 60). The 1:2 front view at (140, 180) shows no
+/// hole; the view projected above it shows each as a circle of radius 1.5 on paper, 10 mm left of,
+/// right of, below and above its centre, whichever side the drawing's projection shows there. In
+/// the Drawing workspace with no tool in hand. The harness, the projected view and its centre.
+fn flat_plate_with_through_holes() -> (Harness, u64, Vec2) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+    for (i, (x, y)) in [(30, 40), (70, 40), (50, 20), (50, 60)].into_iter().enumerate() {
+        let cut = json!({"radius": 3, "height": 40, "base": [x, y, -10], "axis": "Z", "operation": "cut", "targets": ["Plate"], "name": format!("Hole {i}")});
+        h.app.run("solid.cylinder", cut).unwrap();
+    }
+    h.app.run("drawing.create", json!({})).unwrap();
+    let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap()["view"].clone();
+    let top = h.app.run("drawing.view.projected", json!({"parent": front, "side": "above"})).unwrap();
+    let top = solidcraft_engine::doc::ids::decode(top["view"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let centre = h.app.session.drawing("drawing.inspect").unwrap().view_centre(top).unwrap();
+    (h, top, centre)
+}
+
+/// A point on a rim of [`flat_plate_with_through_holes`]'s projected view, on paper: the hole 10 mm
+/// right of its centre (`[1, 0]`), left (`[-1, 0]`), above (`[0, 1]`) or below (`[0, -1]`).
+fn rim(centre: Vec2, [x, y]: [f64; 2]) -> (f32, f32) {
+    ((centre.x + 11.5 * x) as f32, (centre.y + 11.5 * y) as f32)
+}
+
+/// Starts drawing tool `id` with a click on its ribbon button, as Cam did.
+fn from_the_ribbon(h: &mut Harness, id: &str) {
+    h.app.ui.tab = "DRAWING ANNOTATE".into();
+    h.frames(4);
+    h.step(&json!({"click": {"handle": format!("button:{id}")}})).unwrap();
+    h.frames(4);
+}
+
+/// A right-click on empty paper, below the views.
+fn right_click_paper(h: &mut Harness) {
+    h.step(&json!({"click": on_screen(100.0, 120.0), "button": "right"})).unwrap();
+    h.frames(2);
+}
+
+/// Cam's case (v0.64.0): Center Mark from the ribbon, on a plate lying flat whose through holes are
+/// circles only in the view projected from the front view. Each click on a hole's rim marks it at
+/// once, each mark its own undo step as each placed balloon or note is, and the tool stays in hand.
+/// A right-click is Finish: it keeps the marks, puts the tool away and opens no menu.
+#[test]
+fn center_mark_from_the_ribbon_marks_each_hole_clicked_in_a_projected_view_at_once() {
+    let (mut h, top, c) = flat_plate_with_through_holes();
+    from_the_ribbon(&mut h, "drawing.centre_mark");
+    assert!(crate::drawing_workspace::placing_centre_mark(&h.app), "the ribbon's Center Mark is in hand");
+    let undo = h.app.session.undo.len();
+    for (n, side) in [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0]].into_iter().enumerate() {
+        h.frames(30);
+        let (x, y) = rim(c, side);
+        click_paper(&mut h, x, y);
+        let marks = &h.app.session.drawing("drawing.inspect").unwrap().centre_marks;
+        assert_eq!(marks.len(), n + 1, "click {n} marks its hole at once ({:?})", status(&h));
+        assert!(marks.iter().all(|mark| mark.view == top), "on the projected view");
+        assert_eq!(h.app.session.undo.len(), undo + n + 1, "one undo step for each mark");
+        assert!(crate::drawing_workspace::placing_centre_mark(&h.app), "the tool stays in hand");
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(centre_records(&h), (2, 0, 0), "an undo takes back the last mark only");
+
+    right_click_paper(&mut h);
+    assert!(!crate::drawing_workspace::placing_centre_mark(&h.app), "a right-click puts the tool away");
+    assert!(menu_labels(&h).is_empty(), "and opens no menu: {:?}", menu_labels(&h));
+    assert_eq!(centre_records(&h), (2, 0, 0), "the marks made stay");
+}
+
+/// Center Line from the ribbon, in the flat plate's projected view: Finish keeps what the picks
+/// make and puts the tool away, two holes a mark on each and a centre line, three a pitch circle,
+/// each in one undo step. A right-click is the same Finish, and opens no menu. Cancel (Escape, the
+/// card has no Cancel button) is the only way to drop picks: it makes nothing.
+#[test]
+fn center_line_finish_and_a_right_click_keep_what_the_picks_make_and_escape_drops_them() {
+    use crate::drawing_workspace::{centre_line::picked, placing_centre_line};
+    let (mut h, _, c) = flat_plate_with_through_holes();
+    let pick = |h: &mut Harness, sides: &[[f64; 2]]| {
+        from_the_ribbon(h, "drawing.centre_line");
+        assert!(placing_centre_line(&h.app), "the ribbon's Center Line is in hand");
+        for side in sides {
+            h.frames(30);
+            let (x, y) = rim(c, *side);
+            click_paper(h, x, y);
+        }
+        assert_eq!(picked(&h.app), sides.len(), "each click picks a hole ({:?})", status(h));
+    };
+    let finish = |h: &mut Harness| {
+        let at = h.widget("Finish").expect("the card's Finish");
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(2);
+    };
+
+    pick(&mut h, &[[1.0, 0.0], [-1.0, 0.0]]);
+    let undo = h.app.session.undo.len();
+    finish(&mut h);
+    assert_eq!(centre_records(&h), (2, 1, 0), "Finish keeps two holes' marks and centre line");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert!(!placing_centre_line(&h.app), "and puts the tool away");
+
+    pick(&mut h, &[[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0]]);
+    finish(&mut h);
+    assert_eq!(centre_records(&h), (2, 1, 1), "Finish keeps three holes' pitch circle");
+    assert!(!placing_centre_line(&h.app));
+
+    pick(&mut h, &[[0.0, 1.0], [0.0, -1.0]]);
+    let undo = h.app.session.undo.len();
+    right_click_paper(&mut h);
+    assert_eq!(centre_records(&h), (4, 2, 1), "a right-click keeps two holes' marks and centre line");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert!(!placing_centre_line(&h.app), "and puts the tool away");
+    assert!(menu_labels(&h).is_empty(), "with no menu: {:?}", menu_labels(&h));
+
+    pick(&mut h, &[[1.0, 0.0], [-1.0, 0.0]]);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!placing_centre_line(&h.app), "Escape drops the picks, then the tool");
+    assert_eq!((centre_records(&h), h.app.session.undo.len()), ((4, 2, 1), undo), "and makes nothing");
+}
+
+/// A click with Center Mark or Center Line that picks nothing says why on the status line and
+/// changes nothing: no hole's edge there (empty paper, or a view's lines out of reach), a view
+/// shaded with no edges, and the tool's own card, which takes a click meant for the sheet under it.
+#[test]
+fn centre_tools_say_why_a_click_picked_nothing() {
+    let (mut h, top, c) = flat_plate_with_through_holes();
+    let view = solidcraft_engine::doc::ids::encode(top);
+    h.app.run("drawing.view.edit", json!({"view": view, "set": {"visual_style": "shaded"}})).unwrap();
+    settle(&mut h);
+    for tool in ["drawing.centre_mark", "drawing.centre_line"] {
+        from_the_ribbon(&mut h, tool);
+        let undo = h.app.session.undo.len();
+        let said = |h: &mut Harness, at: (f32, f32)| {
+            h.app.status = None;
+            h.frames(30);
+            click_paper(h, at.0, at.1);
+            status(h).map(str::to_owned)
+        };
+        assert_eq!(said(&mut h, rim(c, [1.0, 0.0])).as_deref(), Some(tr!("ui.drawing_hole_pick.shaded")), "{tool}: on the shaded view");
+        assert_eq!(said(&mut h, (140.0, 180.0)).as_deref(), Some(tr!("ui.drawing_hole_pick.no_hole")), "{tool}: inside the front view");
+        assert_eq!(said(&mut h, (100.0, 120.0)).as_deref(), Some(tr!("ui.drawing_hole_pick.no_hole")), "{tool}: on empty paper");
+        h.app.status = None;
+        h.step(&json!({"click": {"handle": "dialog:title"}})).unwrap();
+        h.frames(2);
+        assert_eq!(status(&h), Some(tr!("ui.drawing_tool_card.covers_sheet")), "{tool}: on the tool's card");
+        assert_eq!((centre_records(&h), h.app.session.undo.len()), ((0, 0, 0), undo), "{tool}: nothing changes");
+        assert_eq!(crate::drawing_workspace::centre_line::picked(&h.app), 0, "{tool}: nothing is picked");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+    }
+}
+
 /// Insert Image (#19031): the button asks for a picture, whose frame then follows the pointer at its
 /// own size, its pixels at the sheet's resolution. A click places it centred there in one undo step
 /// and ends the tool. Its panel's Finish leaves the tool and places nothing. The scenario's picture is

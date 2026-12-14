@@ -569,6 +569,17 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     open
 }
 
+/// Finish, from a placing tool's card or a right-click on the sheet (D08): the tool in hand keeps
+/// what it made and is put away. Center Line first adds what its picks make, and stays in hand,
+/// saying why, when the engine refuses them. Only Cancel (Escape, the card's close button) drops
+/// picks. Whether a panel closed.
+pub(crate) fn finish_tool(app: &mut SolveApp) -> bool {
+    if placing_centre_line(app) && !centre_line::finish(app) {
+        return false;
+    }
+    close_panel(app)
+}
+
 /// Esc with the panel open: a tool's or a double-click's panel closes (true), and the selection
 /// stays for the next Esc. The panel that shows the selected object's options is not a step of its
 /// own: Esc clears the selection, as in a sketch, and the panel goes with it. With no panel open,
