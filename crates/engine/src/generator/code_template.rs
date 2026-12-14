@@ -500,6 +500,14 @@ impl Template {
     /// What every code of this template starts with, for an index: the leading fixed text in
     /// capitals, with each value of a leading choice or letter map appended (at most 64).
     pub fn prefixes(&self) -> Vec<String> {
+        let mut out = self.all_prefixes();
+        out.truncate(64);
+        out
+    }
+
+    /// Complete set of leading prefixes for prefix matching (bounded by the manifest's 256-entry
+    /// choice/map limit rather than the 64-entry listing summary cap).
+    pub fn all_prefixes(&self) -> Vec<String> {
         let mut lit = String::new();
         let mut next = None;
         for n in &self.nodes {
@@ -512,8 +520,8 @@ impl Template {
             }
         }
         match next {
-            Some(Node::Field { kind: FieldKind::Choice(v), .. }) => v.iter().take(64).map(|x| format!("{lit}{}", x.to_ascii_uppercase())).collect(),
-            Some(Node::Field { kind: FieldKind::Map(p), .. }) => p.iter().take(64).map(|(c, _)| format!("{lit}{}", c.to_ascii_uppercase())).collect(),
+            Some(Node::Field { kind: FieldKind::Choice(v), .. }) => v.iter().map(|x| format!("{lit}{}", x.to_ascii_uppercase())).collect(),
+            Some(Node::Field { kind: FieldKind::Map(p), .. }) => p.iter().map(|(c, _)| format!("{lit}{}", c.to_ascii_uppercase())).collect(),
             _ => vec![lit],
         }
     }

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 use solidcraft_engine::Session;
@@ -11,9 +12,20 @@ use crate::Services;
 use crate::dialogs::{Dialog, apply_commands};
 use crate::test_support::run_all;
 
+struct TestDir(PathBuf);
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A small generator package in a folder of its own: a plate whose `length` the code gives.
-fn example() -> (PathBuf, Installed) {
-    let dir = std::env::temp_dir().join(format!("solidcraft-generator-dialog-{}", std::process::id()));
+fn example() -> (TestDir, Installed) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("solidcraft-generator-dialog-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut part = solidcraft_engine_app::session();
     part.execute("parameters.add", &json!({"name": "length", "expression": "40 mm"})).unwrap();
@@ -27,11 +39,11 @@ fn example() -> (PathBuf, Installed) {
     )
     .unwrap();
     let package = Arc::new(Package::load(&dir).unwrap());
-    (dir.clone(), Installed { path: dir, package })
+    (TestDir(dir.clone()), Installed { path: dir, package })
 }
 
 /// The dialog as the Insert tab opens it, with the example package installed.
-fn opened() -> (PathBuf, SolveApp, Dialog) {
+fn opened() -> (TestDir, SolveApp, Dialog) {
     let (dir, installed) = example();
     let mut app = SolveApp::new(Session::default(), Services::default());
     app.start("generator.insert");

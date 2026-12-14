@@ -75,7 +75,14 @@ pub fn matching_indices(packages: &[Installed], code: &str) -> Vec<usize> {
 pub fn find_by_code(base: Option<&Path>, code: &str) -> Result<Package, String> {
     let typed: String = code.trim().chars().take(MAX_CODE_CHARS).collect();
     let packages = match base.map(Path::to_path_buf).or_else(dir) {
-        Some(folder) => loaded_in(&folder).0,
+        Some(folder) => {
+            if let Ok(entries) = std::fs::read_dir(&folder)
+                && entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.join("generator.toml").is_file()).nth(MAX_LISTED).is_some()
+            {
+                return Err(format!("more than {MAX_LISTED} installed generators; pass `generator` explicitly for ordering code `{typed}`"));
+            }
+            loaded_in(&folder).0
+        }
         None => Vec::new(),
     };
     let matches = matching_indices(&packages, code);

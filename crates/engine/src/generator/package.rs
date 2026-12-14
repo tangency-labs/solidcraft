@@ -482,7 +482,7 @@ impl Package {
             return false;
         }
         for t in &self.templates {
-            for prefix in t.template.prefixes() {
+            for prefix in t.template.all_prefixes() {
                 let p = normalize_code_prefix(&prefix);
                 if p.is_empty() {
                     if t.template.match_code(trimmed).ok().flatten().is_some() {
