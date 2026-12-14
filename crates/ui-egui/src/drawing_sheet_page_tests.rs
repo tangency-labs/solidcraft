@@ -3312,13 +3312,128 @@ fn a_balloon_drags_like_a_note() {
     assert!((at(&h) - from).len() < 1e-9, "undo puts it back");
 }
 
+/// Symbol "Lot mark" defined in `h`'s drawing and placed on its first sheet, its insertion point at paper
+/// point (260, 240): a level 8 mm line from there, and with `prompted` a text above it that asks for
+/// `LOT`, answered by `answers`. The placement's id.
+fn placed_symbol(h: &mut Harness, prompted: bool, answers: Value) -> u64 {
+    let mut pieces = vec![json!({"stroke": {"path": [{"type": "line", "a": [0, 0], "b": [8, 0]}], "line": "visible"}})];
+    if prompted {
+        pieces.push(json!({"text": {"at": [0, 2], "content": [{"field": {"source": "prompt", "key": "LOT"}}]}}));
+    }
+    let symbol = h.app.run("drawing.symbol.define", json!({"name": "Lot mark", "pieces": pieces})).unwrap()["symbol"].clone();
+    let placed = json!({"symbol": symbol, "anchor": {"sheet": "Sheet 1"}, "at": [260, 240], "answers": answers});
+    let placed = h.app.run("drawing.symbol.place", placed).unwrap();
+    settle(h);
+    solidcraft_engine::doc::ids::decode(placed["placement"].as_str().unwrap()).unwrap()
+}
+
+/// Placement `id` of `h`'s drawing as it is now.
+fn placement(h: &Harness, id: u64) -> solidcraft_engine::doc::drawing::symbol::PlacedSymbol {
+    h.app.session.drawing("drawing.inspect").unwrap().placed_symbols.by_id(id).unwrap().clone()
+}
+
+/// A double-click on the middle of what the sheet draws for placement `id`; its card opens.
+fn open_placed_symbol(h: &mut Harness, id: u64) {
+    settle(h);
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+    let drawn = objects.iter().find(|one| one.object == id).unwrap().bounds_mm;
+    let middle = (drawn.min + drawn.max) * 0.5;
+    // Clear of the clicks before, so egui reads two clicks, not three.
+    h.frames(60);
+    h.step(&json!({"click": on_screen(middle.x, middle.y), "double": true})).unwrap();
+    h.frames(3);
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("ui.drawing_panel.placed_symbol"));
+}
+
+/// A placed symbol drags by itself as a note does (#32740): it lights up under the pointer, follows it
+/// in one undo step (`drawing.object.move`), and the undo puts it back.
+#[test]
+fn a_placed_symbol_drags_alone_in_one_undo_step() {
+    let (mut h, _) = plate_sheet();
+    let id = placed_symbol(&mut h, false, json!({}));
+    let at = |h: &Harness| Vec2::from(placement(h, id).at);
+    let (from, by) = (at(&h), Vec2::new(12.0, 8.0));
+    drag_placed(&mut h, id, ObjectKind::PlacedSymbol, by);
+    assert!((at(&h) - (from + by)).len() < 1.0, "the symbol followed the pointer: {from:?} -> {:?}", at(&h));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((at(&h) - from).len() < 1e-9, "undo puts it back");
+}
+
+/// A double-click on a placed symbol opens its card (#32740): its scale, its angle in degrees and the
+/// answer to its prompt. OK sends what was typed over as one `drawing.symbol.placed.edit`, one undo
+/// step; an untouched OK sends nothing; an answer emptied leaves the prompt unanswered. Each open after
+/// the first is the double-click's alone: the selection, which opens the card too, doesn't change.
+#[test]
+fn double_clicking_a_placed_symbol_opens_its_card() {
+    let (mut h, _) = plate_sheet();
+    let id = placed_symbol(&mut h, true, json!({"LOT": "A1"}));
+    let ok = |h: &mut Harness| {
+        h.step(&json!({"widget": tr!("ui.heading_ok")})).unwrap();
+        h.frames(2);
+    };
+    let steps = h.app.session.undo.len();
+    open_placed_symbol(&mut h, id);
+    retype(&mut h, "drawing:placed_symbol:scale", "2");
+    retype(&mut h, "drawing:placed_symbol:angle", "30");
+    retype(&mut h, "drawing:placed_symbol:answer:LOT", "B2");
+    ok(&mut h);
+    let edited = placement(&h, id);
+    assert_eq!((edited.scale, edited.angle, edited.answers.get("LOT").map(String::as_str)), (2.0, 30f64.to_radians(), Some("B2")));
+    assert_eq!((edited.at, h.app.session.undo.len()), ([260.0, 240.0], steps + 1), "its place stays; one undo step for all three");
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("cmd.drawing_sheet_set"), "OK closes the card");
+
+    open_placed_symbol(&mut h, id);
+    ok(&mut h);
+    assert_eq!((placement(&h, id), h.app.session.undo.len()), (edited, steps + 1), "an untouched OK sends nothing");
+
+    open_placed_symbol(&mut h, id);
+    h.step(&json!({"click": {"handle": "drawing:placed_symbol:answer:LOT"}})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"key": "Backspace"})).unwrap();
+    ok(&mut h);
+    assert!(placement(&h, id).answers.is_empty(), "the prompt is unanswered");
+    assert_eq!(h.app.session.undo.len(), steps + 2);
+}
+
+/// A scale or an angle that is no number is refused in a placed symbol's card, in the card's words,
+/// before anything is sent: OK waits and the card stays open. A number the drawing's rules refuse (a
+/// scale over 100) is sent, refused in the engine's words on the status line, and the card stays open
+/// with what was typed.
+#[test]
+fn a_placed_symbols_scale_or_angle_that_is_no_number_is_refused_in_its_card() {
+    let (mut h, _) = plate_sheet();
+    let id = placed_symbol(&mut h, false, json!({}));
+    let steps = h.app.session.undo.len();
+    open_placed_symbol(&mut h, id);
+    let why = format!("dialog:status:{}", solidcraft_ui_text::tr_label("Not a number"));
+    for (field, bad) in [("scale", "abc"), ("scale", "NaN"), ("scale", "inf"), ("scale", " "), ("angle", "30 deg"), ("angle", "1e400")] {
+        retype(&mut h, "drawing:placed_symbol:scale", "1");
+        retype(&mut h, "drawing:placed_symbol:angle", "0");
+        retype(&mut h, &format!("drawing:placed_symbol:{field}"), bad);
+        assert!(crate::scenario::rect_of(&why).is_some(), "{field} {bad:?}: the card says why");
+        h.step(&json!({"widget": tr!("ui.heading_ok")})).unwrap();
+        h.frames(2);
+        assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("ui.drawing_panel.placed_symbol"), "{field} {bad:?}: OK waits");
+        assert_eq!((placement(&h, id).scale, h.app.session.undo.len(), status(&h)), (1.0, steps, None), "{field} {bad:?}");
+    }
+    retype(&mut h, "drawing:placed_symbol:angle", "45°");
+    retype(&mut h, "drawing:placed_symbol:scale", "500");
+    h.step(&json!({"widget": tr!("ui.heading_ok")})).unwrap();
+    h.frames(2);
+    assert!(status(&h).is_some_and(|why| why.contains("0.01 to 100")), "the engine's words: {:?}", status(&h));
+    assert_eq!((placement(&h, id).angle, h.app.session.undo.len()), (0.0, steps), "nothing changed");
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("ui.drawing_panel.placed_symbol"), "the card stays open");
+}
+
 /// The workspace's one table of kinds answers as the lists it replaced did (#32740): for every kind of
 /// group the sheet draws, whether a press drags it by itself and whether a double-click opens its editor;
-/// and the page that edits one record of each kind that has one, and none for two kinds that have none.
+/// and the page that edits one record of each kind that has one, and none for a kind that has none. Only
+/// a placed symbol answers otherwise: it drags by itself and opens its own card now.
 #[test]
 fn the_kind_table_answers_as_before() {
     use crate::drawing_workspace::{kinds, page_for};
-    // (drags by itself, a double-click opens it), as before.
+    // (drags by itself, a double-click opens it), as before but for a placed symbol.
     let before = |kind: ObjectKind| match kind {
         ObjectKind::View => (false, true),
         ObjectKind::Dimension
@@ -3328,7 +3443,8 @@ fn the_kind_table_answers_as_before() {
         | ObjectKind::RevisionTable
         | ObjectKind::RevisionTag
         | ObjectKind::FeatureFrame
-        | ObjectKind::DatumFeature => (true, true),
+        | ObjectKind::DatumFeature
+        | ObjectKind::PlacedSymbol => (true, true),
         ObjectKind::SheetImage | ObjectKind::ViewLabel => (true, false),
         ObjectKind::SheetBorder
         | ObjectKind::DrawingBorder
@@ -3337,7 +3453,6 @@ fn the_kind_table_answers_as_before() {
         | ObjectKind::CentreLine
         | ObjectKind::Sketch
         | ObjectKind::Fill
-        | ObjectKind::PlacedSymbol
         | ObjectKind::Provenance => (false, false),
     };
     let every = [
@@ -3394,7 +3509,7 @@ fn the_kind_table_answers_as_before() {
         (decode(&frame, "frame"), Some("feature_frame")),
         (decode(&datum, "datum"), Some("datum_feature")),
         (decode(&line, "line"), None),
-        (decode(&placed, "placement"), None),
+        (decode(&placed, "placement"), Some("placed_symbol")),
         (drawing.sheets[0].id, None),
     ] {
         assert_eq!(page_for(&drawing, object), page, "{}", solidcraft_engine::doc::ids::encode(object));
@@ -3419,6 +3534,7 @@ fn the_browser_selection_and_title_cell_lists_answer_as_before() {
         (Editor::RevisionTag, "revision_tag", ("drawing.revision.tag.edit", "tag"), true),
         (Editor::FeatureFrame, "feature_frame", ("drawing.gdt.frame.edit", "frame"), true),
         (Editor::DatumFeature, "datum_feature", ("drawing.gdt.datum.edit", "datum"), true),
+        (Editor::PlacedSymbol, "placed_symbol", ("drawing.symbol.placed.edit", "placement"), true),
     ];
     for (editor, page, command, on_select) in editors {
         assert_eq!((editor.page(), editor.command(), editor.opens_on_select()), (page, command, on_select), "{editor:?}");
