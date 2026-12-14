@@ -1,0 +1,1 @@
+sketch: a profile picked by its curves that a change splits in two now keeps the piece on the same sides of the saved curves, instead of the one sharing most curves (a tie was refused, a sliver could win)

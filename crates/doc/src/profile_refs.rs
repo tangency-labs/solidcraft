@@ -247,7 +247,7 @@ fn quoted(ids: &[String]) -> String {
 /// [`same_curve_runs`]); a loop with no offset output that names its free curves once each
 /// (a pick whose curves alone named its profile, or a curve list given by command) falls back as
 /// an analytic one does.
-fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, String)> {
+fn fallback_loop(ss: &SolvedSketch, curves: &[String], want: Option<&std::collections::BTreeMap<&str, CurveSide>>) -> Option<(Vec<usize>, String)> {
     let sketch = &ss.sketch;
     let analytic_loop = is_analytic_loop(sketch, curves);
     let deduped: Vec<String> = if analytic_loop {
@@ -294,13 +294,28 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     let count = |profile: &solidcraft_sketch::Profile, inside: bool| {
         profile.outer_curves.iter().map(String::as_str).filter(|id| stored.contains(id) == inside).collect::<BTreeSet<_>>().len()
     };
-    let best = ss.profiles.iter().map(|profile| count(profile, true)).max()?;
+    // A region on the other side of a saved curve is not the one that was picked, however many
+    // curves it shares: a line that now crosses another splits off a sliver that lies on the other
+    // side of both. Dropped before counting. A region whose sides cannot be told stays.
+    let eligible: Vec<bool> = ss
+        .profiles
+        .iter()
+        .map(|profile| match (want, curve_sides(sketch, profile)) {
+            (Some(want), Some(found)) => !found.iter().any(|(id, side)| want.get(id.as_str()).is_some_and(|saved| saved != side)),
+            _ => true,
+        })
+        .collect();
+    let live = || ss.profiles.iter().zip(&eligible).filter(|(_, ok)| **ok).map(|(profile, _)| profile);
+    let best = live().map(|profile| count(profile, true)).max()?;
     if best == 0 || best.saturating_mul(2) < stored.len() {
         return None;
     }
-    let tied: Vec<&solidcraft_sketch::Profile> = ss.profiles.iter().filter(|profile| count(profile, true) == best).collect();
-    let fewest = tied.iter().map(|profile| count(profile, false)).min()?;
-    let mut chosen = ss.profiles.iter().enumerate().filter(|(_, profile)| count(profile, true) == best && count(profile, false) == fewest);
+    let fewest = live().filter(|profile| count(profile, true) == best).map(|profile| count(profile, false)).min()?;
+    let mut chosen = ss
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(index, profile)| eligible.get(*index) == Some(&true) && count(profile, true) == best && count(profile, false) == fewest);
     let (index, profile) = chosen.next()?;
     if chosen.next().is_some() {
         return None;
@@ -530,7 +545,8 @@ fn selection_indices_in(
                             };
                             let fallback = match (&error, notes.as_deref_mut()) {
                                 (solidcraft_sketch::CurvePick::Missing, Some(notes)) => {
-                                    fallback_loop(ss, curves).or_else(pieces).map(|found| (found, notes))
+                                    let want = saved.map(|sided| sided.iter().map(|s| (s.curve.as_str(), s.side)).collect());
+                                    fallback_loop(ss, curves, want.as_ref()).or_else(pieces).map(|found| (found, notes))
                                 }
                                 (solidcraft_sketch::CurvePick::Ambiguous(_), Some(notes)) => pieces().map(|found| (found, notes)),
                                 _ => None,

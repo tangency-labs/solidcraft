@@ -730,3 +730,73 @@ fn a_cut_leaves_out_a_circle_deleted_from_its_sketch() {
     let error = error.unwrap_or_default();
     assert!(error.contains("no profile of S2 is bounded by exactly the curves [\"c1\"]"), "{error}");
 }
+
+/// A quadrilateral `l1`-`l4` (bottom, right, left, sloped top) whose sloped side `l4` makes the angle `A`
+/// with the bottom `l1` and ends on the right side; extruded 5 mm, picked by index (saved by its curves and their sides). With
+/// `split` the right side is drawn as two lines, `l2` and `l5`, meeting halfway up, bent 0.5 mm out.
+fn sloped_quad(a: &str, split: bool) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": a}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "s"}));
+    let top = if split { 1.35 } else { 2.7 };
+    run(&mut s, "sketch.line", json!({"points": [[-20, 0], [0, 0]], "connect": false}));
+    let bend = if split { 0.5 } else { 0.0 };
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [bend, top]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 0], [-20, 10]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 10], [bend, 2.7]], "connect": false}));
+    let mut joins = vec![("l1.end", "l2.start"), ("l1.start", "l3.start"), ("l3.end", "l4.start"), ("origin", "l1.end")];
+    if split {
+        run(&mut s, "sketch.line", json!({"points": [[bend, 1.35], [bend, 2.7]], "connect": false}));
+        joins.extend([("l2.end", "l5.start"), ("l5.end", "l4.end")]);
+    } else {
+        joins.push(("l2.end", "l4.end"));
+    }
+    for (a, b) in joins {
+        run(&mut s, "sketch.constraint.coincident", json!({"a": a, "b": b}));
+    }
+    let rights: &[&str] = if split { &["l5", "l3"] } else { &["l2", "l3"] };
+    for line in rights {
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": "vertical"}));
+    }
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
+    if split {
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.end"], "type": "distance_x", "value": "0.5 mm"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l2.end"], "type": "distance_y", "value": "1.35 mm"}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "distance", "value": "20 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "type": "distance", "value": "10 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l4", "l1"], "type": "angle", "value": "A"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let inside = indices_at(&s, &[[-10.0, 2.0]]);
+    run(&mut s, "solid.extrude", json!({"sketch": "s", "distance": "5 mm", "profiles": inside, "name": "E1"}));
+    s
+}
+
+/// A steeper `l4` ends below `l1`, so it crosses `l1` and the region splits into a triangle that lies
+/// where the quadrilateral did and a sliver below `l1`. Each shares three of the four saved curves
+/// (with the right side drawn as two lines, the sliver can share as many as the triangle, or more),
+/// so the curves alone tie or pick the sliver; the saved sides do not: the sliver lies on the other
+/// side of `l1` and `l4`. The extrude takes the triangle, with a note, and goes back to the
+/// quadrilateral at the old angle.
+#[test]
+fn a_pick_whose_region_splits_off_a_sliver_keeps_the_piece_on_the_same_sides() {
+    // 30 degrees: the sliver is the smaller piece; 60: it is the larger one (area 71 against 29), and
+    // still loses, since neither size nor nearness decides it, the sides do.
+    for (degrees, cot, split) in [(30, 3f64.sqrt(), false), (30, 3f64.sqrt(), true), (60, 1.0 / 3f64.sqrt(), false), (60, 1.0 / 3f64.sqrt(), true)] {
+        let triangle = 0.5 * (10.0 * cot) * 10.0 * 5.0;
+        let mut s = sloped_quad("20 deg", split);
+        assert_eq!(result(&s, "E1"), (None, None), "split {split}, {degrees} deg");
+        let saved = serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap().to_string();
+        assert!(saved.contains("\"sides\""), "the pick is saved with its sides: {saved}");
+        let quad = volume(&s);
+        run(&mut s, "parameters.change", json!({"name": "A", "expression": format!("{degrees} deg")}));
+        let (error, warning) = result(&s, "E1");
+        assert_eq!(error, None, "the extrude keeps its body (split {split}, {degrees} deg)");
+        assert!(warning.unwrap_or_default().contains("no profile of s"), "a note says the profile changed (split {split}, {degrees} deg)");
+        let tolerance = if split { 5.0 } else { 0.05 };
+        assert!((volume(&s) - triangle).abs() < tolerance, "volume {} (expected {triangle}, split {split})", volume(&s));
+        run(&mut s, "parameters.change", json!({"name": "A", "expression": "20 deg"}));
+        assert_eq!(result(&s, "E1"), (None, None), "split {split}, {degrees} deg");
+        assert!((volume(&s) - quad).abs() < 1e-6, "split {split}, {degrees} deg");
+    }
+}
