@@ -215,6 +215,7 @@ pub(super) fn break_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, at:
         let plane = if w.space == WireSpace::Component { component } else { world };
         let pieces = sk.break_drawn_wire_over(wire, &plane, at).map_err(|e| bad(cmd, e.to_string()))?;
         join_in(sk, doc, id, &pieces)?;
+        doc.follow_split_curve(id, wire, &pieces);
         Ok(pieces)
     })
 }
@@ -247,7 +248,9 @@ pub(super) fn trim_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, pick
                 TrimOutcome::Trimmed { trimmed, offset_released: Vec::new(), follows: None }
             }
             WireTrimOutcome::Split { kept, created } => {
-                join_in(sk, doc, id, &[kept.clone(), created])?;
+                let pieces = [kept.clone(), created];
+                join_in(sk, doc, id, &pieces)?;
+                doc.follow_split_curve(id, wire, &pieces);
                 TrimOutcome::Trimmed { trimmed: kept, offset_released: Vec::new(), follows: None }
             }
         };

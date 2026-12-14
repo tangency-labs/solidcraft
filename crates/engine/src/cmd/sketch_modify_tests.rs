@@ -10542,3 +10542,57 @@ fn a_split_body_follows_both_pieces_of_a_broken_spline() {
     let now = volumes(&s);
     assert!(now.len() == 2 && whole.iter().zip(&now).all(|(a, b)| (a - b).abs() < 1.0), "{whole:?} {now:?}");
 }
+
+/// A patch of four sides keeps all of a side that a Break cut in two, and of a side of arcs.
+#[test]
+fn a_boundary_patch_keeps_a_broken_side_whole() {
+    let area = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum() };
+    for (name, curve, at) in [("a straight side", "a", [15.0, 0.0]), ("an arc side", "c", [15.0, 25.0])] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Loop"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20]], "ids": ["a", "b"]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [30, 20], "end": [0, 20], "through": [15, 25], "id": "c"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 0]], "ids": ["d"]}));
+        let sketch = s.active_sketch.unwrap();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.boundary", json!({"sketch": sketch, "curves": ["a", "b", "c", "d"], "body_name": "B"}));
+        let whole = area(&s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Loop"}));
+        run(&mut s, "sketch.break", json!({"curve": curve, "points": [at]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let report = run(&mut s, "document.inspect", json!({"measure": false}));
+        assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{name}: {report}");
+        let now = area(&s);
+        assert!((now - whole).abs() < 1e-3 * whole, "{name}: {now} of {whole}");
+    }
+}
+
+/// A pipe along a drawn 3D line keeps both halves of a Break, and both ends of a middle Trim.
+#[test]
+fn a_pipe_along_a_3d_line_follows_its_break_and_trim() {
+    for (how, command, pieces) in [("break", "sketch.break", 2), ("trim", "sketch.trim", 2)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let wire = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [30, 0, 0]]}))["curves"][0].clone();
+        for (x, id) in [(10, "m"), (20, "n")] {
+            run(&mut s, "sketch.line", json!({"points": [[x, -5], [x, 5]], "ids": [id], "construction": true}));
+        }
+        let sketch = s.active_sketch.unwrap();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.pipe", json!({"path_sketch": sketch, "path": [wire], "diameter": 2, "operation": "new", "body_name": "B"}));
+        let volume = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+        let whole = volume(&s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+        let args = if command == "sketch.break" { json!({"curve": wire, "points": [[15, 0]]}) } else { json!({"curve": wire, "at": [15, 0]}) };
+        run(&mut s, command, args);
+        run(&mut s, "sketch.finish", json!({}));
+        let kind = &s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Pipe { .. })).unwrap().kind;
+        let solidcraft_doc::FeatureKind::Pipe { path, .. } = kind else { panic!("{kind:?}") };
+        assert_eq!(path.len(), pieces, "{how}");
+        if how == "break" {
+            let now = volume(&s);
+            assert!((now - whole).abs() < 0.01 * whole, "{now} of {whole}");
+        }
+    }
+}

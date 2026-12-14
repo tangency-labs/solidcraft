@@ -115,6 +115,18 @@ impl FeatureKind {
             | FeatureKind::SheetBead { sketch: s, curves, .. }
             | FeatureKind::SurfaceExtrude { sketch: s, curves, .. }
             | FeatureKind::SurfaceRevolve { sketch: s, curves, .. } => ids(s.0, curves),
+            // A loop of three or four sides. A bridge between two curves can't take a side in
+            // pieces, so it is left as it is.
+            FeatureKind::SurfaceBoundary { sketch: s, curves, orders, .. } if curves.len() >= 3 => {
+                if s.0 == sketch
+                    && orders.len() == curves.len()
+                    && let Some(i) = curves.iter().position(|c| c == curve)
+                    && let Some(order) = orders.get(i).copied()
+                {
+                    orders.splice(i..=i, pieces.iter().map(|_| order));
+                }
+                ids(s.0, curves);
+            }
             FeatureKind::SurfaceNetwork { u, v, .. } => {
                 for c in u.iter_mut().chain(v) {
                     if let Some(s) = c.sketch {
