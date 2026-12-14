@@ -26230,6 +26230,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         // one plane (the cut face both halves of a split keep, #31138): either stands for where the
         // extrude ends, and the point on it for where the revolve turns to.
         let hit = match (hit, k, hole_axis) {
+            (None, ..) if f.kind.thread_face_slot(k) => crate::name_lookup::split_thread_face(input, n, from),
             // A hole's To face named on two bodies at its point, on one plane (#31138): either, as
             // only where the axis meets that plane counts. For a hole at sketch points it is the
             // first slot, as such a hole picks no start face.

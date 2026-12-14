@@ -5892,6 +5892,59 @@ fn literal_thread_size_ignores_an_errored_parameter_with_the_same_name() {
     assert_eq!(s.model.state().threads[0].designation, "M8");
 }
 
+/// Modelling the lower thread splits the cylinder into crests and an untouched upper wall.
+/// The saved pick at z = 50 still lies on that wall, 10 mm from the top of the shaft.
+#[test]
+fn modelling_one_end_of_a_shaft_keeps_the_thread_at_the_other_end() {
+    // A script picks the exact radius. A viewport pick on a chord can be 0.02 mm inside the wall.
+    for pick_x in [5.0, 4.98] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":5,"height":60,"body_name":"Rod","name":"Shaft"}));
+        for (name, pick, from) in [("Low", 10, 0), ("High", 50, 60)] {
+            run(&mut s, "solid.thread", json!({"face":[pick_x,0,pick],"from":[5,0,from],"designation":"M10","length":20,"name":name}));
+        }
+        let edit = run(&mut s, "timeline.edit", json!({"feature":"Low","set":{"modeled":true}}));
+        assert!(edit.get("failing").is_none(), "pick x={pick_x}: {edit}");
+        let state = s.model.state();
+        assert_eq!(state.threads.len(), 1, "{edit}");
+        let high = &state.threads[0];
+        assert_eq!(high.body, "Rod");
+        assert!((high.start - 40.0).abs() < 1e-8 && (high.end - 60.0).abs() < 1e-8, "{high:?}");
+
+        let edit = run(&mut s, "timeline.edit", json!({"feature":"High","set":{"modeled":true}}));
+        assert!(edit.get("failing").is_none(), "pick x={pick_x}: {edit}");
+        let state = s.model.state();
+        assert_eq!(state.modelled_threads.len(), 2, "{edit}");
+        assert!(state.threads.is_empty());
+
+        // The same name cannot carry a thread to a piece that no longer contains the pick.
+        let edit = run(&mut s, "timeline.edit", json!({"feature":"Shaft","set":{"height":45}}));
+        assert_eq!(edit["failing"][0]["feature"], "High", "{edit}");
+        assert!(edit["failing"][0]["error"].as_str().unwrap().contains("reselect"), "{edit}");
+    }
+}
+
+/// A pick on the shared rim cannot tell two pieces apart. A split 0.02 mm above it
+/// leaves only one piece under the pick, even though both are within display tolerance.
+#[test]
+fn a_thread_pick_on_a_chord_must_project_onto_just_one_piece() {
+    for split in [50.0, 50.02] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":5,"height":60,"body_name":"Rod"}));
+        run(&mut s, "solid.split_face", json!({"body":"Rod","faces":[[5,0,35]],"plane":{"origin":[0,0,split],"normal":[0,0,1]},"name":"Divide"}));
+        run(&mut s, "timeline.suppress", json!({"feature":"Divide","suppressed":true}));
+        run(&mut s, "solid.thread", json!({"face":[4.98,0,50],"from":[5,0,60],"designation":"M10","length":20,"name":"High"}));
+        let edit = run(&mut s, "timeline.suppress", json!({"feature":"Divide","suppressed":false}));
+        if split == 50.0 {
+            assert_eq!(edit["failing"][0]["feature"], "High", "{edit}");
+            assert!(edit["failing"][0]["error"].as_str().unwrap().contains("reselect"), "{edit}");
+        } else {
+            assert!(edit.get("failing").is_none(), "{edit}");
+            assert_eq!(s.model.state().threads.len(), 1, "{edit}");
+        }
+    }
+}
+
 /// A cosmetic thread in a bore that a cross hole cut before it runs its asked length across the
 /// cross hole, as it does when the thread comes first (#23507): the cut splits the bore's wall
 /// into two coaxial faces, 0 to 10 - sqrt(3.675^2 - 2.1^2) = 6.984 mm and from 13.016 mm on.
