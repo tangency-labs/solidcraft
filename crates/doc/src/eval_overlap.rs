@@ -861,7 +861,7 @@ mod tests {
     /// edge off its face (the block already fails the check).
     fn refused_join() -> crate::Document {
         let mut doc = crate::Document::new("refused join");
-        let step: Arc<str> = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+        let step: Arc<str> = crate::step_fixtures::BLOCK_EDGE_OFF_ITS_FACE.into();
         let kind =
             crate::FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
         doc.add_feature(kind, Some("Block")).unwrap();
@@ -1071,7 +1071,7 @@ mod tests {
 
         /// A block SMLib's check refuses.
         fn bad() -> Body {
-            kernel::step_import(kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap().bodies.remove(0).body
+            kernel::step_import(crate::step_fixtures::BLOCK_EDGE_OFF_ITS_FACE).unwrap().bodies.remove(0).body
         }
 
         fn named(bodies: &[(&str, &Body)]) -> Vec<(String, Body)> {
