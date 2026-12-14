@@ -162,6 +162,9 @@
       "inspect.socket_reach": {
         "text_only": "The selected fastener and socket dimensions define the clearance check."
       },
+      "inspect.surface_types": {
+        "text_only": "No illustration yet; the hint text explains the command."
+      },
       "inspect.thickness": {
         "text_only": "Explains the threshold and colours used to identify thin regions."
       },
@@ -176,6 +179,9 @@
       },
       "timeline.play": {
         "text_only": "A history playback workflow; a still model would omit the sequence."
+      },
+      "view.review": {
+        "text_only": "No illustration yet; the hint text explains the command."
       }
     },
     "MODEL": {
@@ -298,9 +304,6 @@
       },
       "sketch.blend_curve3d": {
         "text_only": "Explains which endpoints and continuity conditions define a spatial blend."
-      },
-      "sketch.brush_3d": {
-        "text_only": "Explains how the brush follows the visible surface as a 3D stroke."
       },
       "sketch.create": {
         "illustration": "new-sketch"
@@ -452,6 +455,9 @@
       "solid.web": {
         "illustration": "web"
       },
+      "solid.wedge": {
+        "text_only": "No illustration yet; the hint text explains the command."
+      },
       "timeline.delete": {
         "text_only": "Deletion and dependent features need written explanation and confirmation."
       }
@@ -554,9 +560,6 @@
       },
       "sketch.break": {
         "illustration": "sketch-break"
-      },
-      "sketch.brush_3d": {
-        "text_only": "Explains how the brush follows the visible surface as a 3D stroke."
       },
       "sketch.cancel": {
         "text_only": "Discarding edits needs explicit text about what is restored."
@@ -816,9 +819,6 @@
       "sketch.slot.overall": {
         "illustration": "sketch-slot-overall"
       },
-      "sketch.spline.control_knots": {
-        "text_only": "Explains how the control points and specified knots define the spline."
-      },
       "sketch.spline.control_point": {
         "illustration": "sketch-spline-control_point"
       },
@@ -827,9 +827,6 @@
       },
       "sketch.spline.fit_point": {
         "illustration": "sketch-spline-fit_point"
-      },
-      "sketch.spline.fit_tolerance": {
-        "text_only": "Explains the fit tolerance and the points the curve must approximate."
       },
       "sketch.spun_profile": {
         "illustration": "sketch-spun_profile"
@@ -919,6 +916,9 @@
       },
       "surface.offset": {
         "illustration": "surface-offset"
+      },
+      "surface.offset_curve": {
+        "text_only": "No illustration yet; the hint text explains the command."
       },
       "surface.patch": {
         "illustration": "surface-patch"
