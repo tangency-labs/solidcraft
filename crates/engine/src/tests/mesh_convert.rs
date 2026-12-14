@@ -1353,6 +1353,7 @@ fn a_second_placements_mesh_body_converts_by_the_name_the_world_shows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "solidcore")]
 /// Preserve perpendicular analytic bores and attached sketches through moves, undo and cache-free reopen.
 #[test]
 fn perpendicular_bores_survive_conversion_undo_and_cold_reopen() {

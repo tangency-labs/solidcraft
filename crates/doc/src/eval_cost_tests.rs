@@ -4126,6 +4126,7 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -4194,6 +4195,7 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -4298,6 +4300,7 @@ fn pattern_along_x(feature: u64) -> FeatureKind {
         placements: Vec::new(),
         components: Vec::new(),
         occurrences: Vec::new(),
+        seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
     }
@@ -4517,7 +4520,8 @@ fn a_grouped_modelled_thread_cuts_and_checks_each_target_once() {
         assert_eq!(state.bodies.len(), 1);
         let flanks = state.bodies[0]
             .body
-            .record()
+            .try_record()
+            .unwrap()
             .faces
             .iter()
             .filter(|f| {
@@ -5541,10 +5545,10 @@ fn more_profiles_apart_than_one_tool_holds_join_into_several_tools() {
     let bodies: Vec<kernel::Body> = tools.iter().map(|t| t.body.clone()).collect();
     // The kernel builds a body of all 1,100 apart shells: the cap of 1,024 shells holds a record
     // that comes from outside the kernel, not one the kernel builds itself (#23997).
-    let one = kernel::join_apart(&bodies).map(|joined| joined.map(|b| b.record().shells.len()));
+    let one = kernel::join_apart(&bodies).map(|joined| joined.map(|b| b.try_record().unwrap().shells.len()));
     assert_eq!(one, Ok(Some(1100)));
     let joined = super::join_apart_tools(tools).unwrap();
-    let shells: Vec<usize> = joined.iter().map(|t| t.body.record().shells.len()).collect();
+    let shells: Vec<usize> = joined.iter().map(|t| t.body.try_record().unwrap().shells.len()).collect();
     assert_eq!(shells, vec![550, 550]);
     assert_eq!(joined.iter().map(|t| t.body.face_count()).sum::<usize>(), 6 * 1100);
 }
@@ -7990,6 +7994,7 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -8238,6 +8243,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -8372,6 +8378,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
         placements: Vec::new(),
         components: Vec::new(),
         occurrences: Vec::new(),
+        seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
     };
@@ -11171,6 +11178,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -11723,6 +11731,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -11813,6 +11822,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -12886,6 +12896,7 @@ fn saved_named_body_pattern_without_marker_rebuilds() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: true,
                 body_name_template: None,
@@ -13546,6 +13557,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -13823,6 +13835,7 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     blend_copies_together: false,
                 },
@@ -14239,6 +14252,76 @@ fn kept_results_are_bounded_by_bytes() {
     assert_eq!((kept.len(), kept.bytes()), (1, 5), "a result kept again is charged anew");
     kept.put(2, &e, 1);
     assert_eq!((kept.len(), kept.bytes()), (2, 6));
+}
+
+/// The stores a batch's rebuilds keep their results in (`KeptResults::rebuilt`, one per
+/// `timeline.compute_all`) are charged against the one byte budget of the store they were rebuilt
+/// from: however many rebuilds, what they keep together stays within it. A result kept again is
+/// charged only what it grew by, and a store dropped gives its bytes back.
+#[test]
+fn rebuilt_kept_results_share_one_byte_budget() {
+    use super::CachedEval;
+    let e = CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 1.0,
+        state: Arc::new(ModelState::default()),
+        unchecked: None,
+        results: None,
+    };
+    let parent = KeptResults::with_budget(10);
+    let child = parent.rebuilt();
+    assert!(Arc::ptr_eq(&child, &parent.rebuilt()), "one store per rebuild");
+    let grandchild = child.rebuilt();
+    parent.put(1, &e, 4);
+    child.put(2, &e, 4);
+    grandchild.put(3, &e, 4);
+    assert_eq!((grandchild.len(), grandchild.held_bytes()), (0, 8), "past the shared budget, nothing more is kept");
+    grandchild.put(4, &e, 2);
+    assert_eq!((grandchild.len(), parent.held_bytes()), (1, 10), "what still fits is kept");
+    child.put(2, &e, 5);
+    assert_eq!((child.bytes(), child.held_bytes()), (4, 10), "kept again holding more than is left: the earlier one stays");
+    child.put(2, &e, 1);
+    assert_eq!((child.bytes(), child.held_bytes()), (1, 7), "kept again holding less: charged anew");
+    assert_eq!(parent.bytes() + child.bytes() + grandchild.bytes(), parent.held_bytes());
+    drop(parent);
+    assert_eq!(child.held_bytes(), 3, "a store dropped gives back what it held");
+}
+
+/// A rename forgets the kept results that quote the old name, and gives the bytes they held back
+/// to the budget the store shares with the stores rebuilt from it: a rename does not leave the
+/// rest of the batch less room to keep its results in.
+#[test]
+fn a_rename_gives_the_bytes_it_forgets_back_to_the_shared_budget() {
+    use super::CachedEval;
+    let result = |warning: Option<&str>| CachedEval {
+        error: None,
+        error_code: None,
+        warning: warning.map(str::to_string),
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        ms: 1.0,
+        state: Arc::new(ModelState::default()),
+        unchecked: None,
+        results: None,
+    };
+    let parent = KeptResults::with_budget(100);
+    let child = parent.rebuilt();
+    parent.put(1, &result(Some("`Pad` suppressed and not copied")), 30);
+    parent.put(2, &result(None), 20);
+    child.put(3, &result(None), 10);
+    assert_eq!(parent.held_bytes(), 60);
+    parent.forget_renamed(7, "Pad");
+    assert_eq!((parent.len(), parent.bytes()), (1, 20), "the result quoting the old name is forgotten");
+    assert_eq!(child.held_bytes(), 30, "its bytes go back to the shared budget");
+    child.put(4, &result(None), 70);
+    assert_eq!((child.len(), child.held_bytes()), (2, 100), "and a rebuilt store can keep them again");
+    assert_eq!(parent.bytes() + child.bytes(), parent.held_bytes());
 }
 
 /// Imported parts that together hold more than the byte budget of cached changes are not parsed
@@ -15480,7 +15563,7 @@ fn ok_refuses_its_previews_round_with_the_words_building_it_gives() {
         return;
     }
     let mut imported = Document::new("refused round");
-    let step: Arc<str> = kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+    let step: Arc<str> = std::fs::read_to_string(kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap().into();
     let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
     let block = imported.add_feature(kind, Some("Block")).unwrap();
     imported.feature_mut(block).unwrap().body_names = vec!["Block".into()];
@@ -16260,13 +16343,14 @@ fn a_patterns_copies_of_a_round_are_blended_together_as_one_by_one_would() {
     assert!(!together.0[0].3.iter().any(|n| n.contains(":face:")), "{:?}", together.0[0].3);
 }
 
-/// #27889: copies whose rounds sit on one shared face (a round on each hole's rim, all on the
-/// plate's top) are not blended together, and the shortcut finds that before it blends any copy,
-/// so no blend is made twice. It once blended the first copy, then saw the copies meet and left
-/// it to the one-by-one path, which blended that copy again: a chamfer pattern of 96 holes took
-/// 1.7 % longer than before.
+/// #27889, #6478: copies whose rounds sit on one shared face (a round on each hole's rim, all on
+/// the plate's top) are blended together once each copy's blend is seen to stay apart from the
+/// others' (`blends_kept_apart`), and the first copy is not blended twice. #27889 left them to the
+/// one-by-one path, after it once blended the first copy and then saw the copies meet (a chamfer
+/// pattern of 96 holes took 1.7 % longer); since #6478 the pattern's 4 copies are blended in one
+/// call, the reporter's case (a pegboard of hole rims on one plate).
 #[test]
-fn copies_of_a_round_on_one_shared_face_are_left_to_the_one_by_one_path_without_extra_work() {
+fn copies_of_a_round_on_one_shared_face_are_blended_together_without_extra_work() {
     let mut doc = plate_of_rounded_holes(5);
     let round = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Fillet { .. })).unwrap().id;
     if let FeatureKind::Fillet { edges, radius, .. } = &mut doc.feature_mut(round).unwrap().kind {
@@ -16279,7 +16363,7 @@ fn copies_of_a_round_on_one_shared_face_are_left_to_the_one_by_one_path_without_
     let mut model = Model::new();
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
-    assert_eq!(super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), 0);
+    assert_eq!(super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), 3, "the copies after the first copy, in one call with it");
     assert_eq!(super::FILLET_FIRST_COPIES_REDONE.with(Cell::get), 0);
     // every rim is rounded: the five holes' rims add a face each
     let faces = model.state().bodies[0].body.face_count();
@@ -16291,6 +16375,51 @@ fn copies_of_a_round_on_one_shared_face_are_left_to_the_one_by_one_path_without_
         m.state().bodies[0].body.face_count()
     };
     assert_eq!(faces, holes_only + 5);
+}
+
+/// #6478: rim rounds of copies on one shared face, blended together, give the body the one-by-one
+/// blends give: the same face count, the same volume within 1e-9 of it, and each copy's round
+/// named by its history, at its own hole. The one-by-one body is the same design with
+/// `blend_copies_together` off, which blends each copy on the body the last one left.
+#[test]
+fn copies_of_a_round_on_one_shared_face_blended_together_give_the_one_by_one_body() {
+    let made = |together: bool| {
+        let mut doc = plate_of_rounded_holes(5);
+        let round = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Fillet { .. })).unwrap().id;
+        if let FeatureKind::Fillet { edges, radius, .. } = &mut doc.feature_mut(round).unwrap().kind {
+            *edges = vec![Position(Vec3::new(13.0, 10.0, 10.0))];
+            *radius = "1".into();
+        }
+        let pattern = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Pattern { .. })).unwrap().id;
+        if let FeatureKind::Pattern { blend_copies_together, .. } = &mut doc.feature_mut(pattern).unwrap().kind {
+            *blend_copies_together = together;
+        }
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "together {together}: {:?}", m.results);
+        let joint = super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get);
+        let b = &m.state().bodies[0];
+        let names = (*crate::naming::face_names(b)).clone();
+        let centres = crate::naming::face_centres(b).unwrap();
+        (b.body.face_count(), b.body.volume_at(1e-3).unwrap(), joint, names, centres, pattern, round)
+    };
+    let (faces_one, volume_one, joint_one, ..) = made(false);
+    let (faces, volume, joint, names, centres, pattern, round) = made(true);
+    assert_eq!(joint_one, 0, "off, each copy is blended on its own");
+    assert_eq!(joint, 3, "on, the 3 copies after the first copy are blended in one call with it");
+    assert_eq!(faces, faces_one, "the same faces");
+    assert!((volume - volume_one).abs() <= 1e-9 * volume_one, "the same volume: {volume} against {volume_one}");
+    assert!(!names.iter().any(|n| n.contains(":face:")), "every round is named by its history: {names:?}");
+    for k in 1..5 {
+        let copy = format!("@F{pattern}.{k}");
+        let at = names.iter().position(|n| n.starts_with(&format!("F{pattern}:blend(")) && n.contains(&copy)).and_then(|i| centres.get(i).copied());
+        let rim = Vec3::new(10.0 + 12.0 * f64::from(k), 10.0, 10.0);
+        assert!(
+            at.is_some_and(|c| (Vec3::new(c.x, c.y, 10.0) - rim).length() < 4.5),
+            "copy {k}'s round (of {round}) at {at:?}, not at its rim: {names:?}"
+        );
+    }
 }
 
 /// #27889: copies whose joint call would pass the kernel more picks than one blend call takes

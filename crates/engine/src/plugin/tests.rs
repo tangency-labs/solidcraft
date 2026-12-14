@@ -6504,7 +6504,7 @@ mod install_zip {
             assert!(installed.contains(&expected), "{installed}");
             assert!(!installed.contains("too large"), "{installed}");
             let checked = s.execute("plugin.check", &json!({"path": path})).unwrap();
-            assert!(checked.to_string().contains(&expected), "{checked}");
+            assert_eq!(checked["problems"][0]["problem"], expected, "{checked}");
         }
         assert!(!root.join("plugins").exists(), "nothing was installed");
         // A package with a plugin.json is told its size against the limit.
