@@ -677,25 +677,22 @@ impl Proved {
             }
         }
         let mut local = self.over.clone();
-        let pairs: Vec<(&mut [Ivl; OVER], &[Ivl; AT])> = match (&mut local, &self.at) {
-            (Section::Arc(lo), Section::Arc(at)) => lo
-                .iter_mut()
-                .zip(at)
-                .flat_map(|(lj, aj)| lj.iter_mut().zip(aj))
-                .collect(),
-            (Section::Form(lo), Section::Form(at)) => lo
-                .iter_mut()
-                .zip(at)
-                .flat_map(|(lj, aj)| lj.iter_mut().zip(aj))
-                .collect(),
-            _ => return Ok(None),
+        let finite = match (&mut local, &self.at) {
+            (Section::Arc(lo), Section::Arc(at)) => all_over(
+                lo.iter_mut()
+                    .zip(at)
+                    .flat_map(|(lj, aj)| lj.iter_mut().zip(aj)),
+                ds,
+            )?,
+            (Section::Form(lo), Section::Form(at)) => all_over(
+                lo.iter_mut()
+                    .zip(at)
+                    .flat_map(|(lj, aj)| lj.iter_mut().zip(aj)),
+                ds,
+            )?,
+            _ => false,
         };
-        for (lq, aq) in pairs {
-            if taylor_over(lq, aq, ds)?.is_none() {
-                return Ok(None);
-            }
-        }
-        Ok(Some((centre, local)))
+        Ok(finite.then_some((centre, local)))
     }
 }
 
@@ -836,6 +833,24 @@ fn quotient(rows: &Rows<OVER>, t: Ivl, lk: usize) -> Option<[[[Ivl; 3]; OVER]; O
         *x = *x + cq;
     }
     Some(out)
+}
+
+/// [`taylor_over`] on every pair of coefficients over the leaf and at its middle: whether
+/// each is finite.
+///
+/// # Errors
+///
+/// As [`taylor_over`].
+fn all_over<'a>(
+    pairs: impl Iterator<Item = (&'a mut [Ivl; OVER], &'a [Ivl; AT])>,
+    ds: Ivl,
+) -> Result<bool> {
+    for (lq, aq) in pairs {
+        if taylor_over(lq, aq, ds)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The normalized Taylor coefficients of a G^n section about the ball's centre over the s
