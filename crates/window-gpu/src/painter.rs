@@ -6,13 +6,16 @@
 //! surface ([`crate::clamp_surface_extent`]). Left out of the copy: `set_window_unsafe`, and the
 //! macOS live-resize transaction presentation behind egui-wgpu's off-by-default
 //! `macos-window-resize-jitter-fix` feature; and its `expect`s are warnings instead. A frame that
-//! meets a driver reset is skipped instead of ending the app ([`survive_device_loss`], #14544).
+//! meets a driver reset is skipped instead of ending the app ([`survive_device_loss`], #14544), and
+//! a device that refuses egui's renderer is an error instead of a crash ([`OpenError`], #26819).
 
 use core::num::NonZeroU32;
 use egui::epaint;
 use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet};
 use egui_wgpu::capture::CaptureState;
-use egui_wgpu::{RenderState, RendererOptions, SurfaceConfig, SurfaceErrorAction, WgpuConfiguration};
+use egui_wgpu::{
+    RenderState, RendererOptions, SurfaceConfig, SurfaceErrorAction, WgpuConfiguration, WgpuError, WgpuSetup, WgpuSetupCreateNew, WgpuSetupExisting,
+};
 use std::sync::Arc;
 
 struct SurfaceState {
@@ -34,6 +37,93 @@ struct SurfaceState {
     /// size): no frame is taken from it until a configure succeeds, since taking one from a
     /// surface never configured panics in wgpu.
     config_failed: bool,
+}
+
+/// A window that can't be painted.
+#[derive(thiserror::Error, Debug)]
+pub enum OpenError {
+    #[error(transparent)]
+    Wgpu(#[from] WgpuError),
+    /// The device was made, but it refused a part of egui's renderer (#26819: a driver that gives
+    /// a Direct3D 12 device and then refuses the interface's pipeline).
+    #[error("the graphics device refused the interface's renderer: {0}")]
+    Renderer(wgpu::Error),
+}
+
+/// [`RenderState::create`], with an error the device raises while egui's renderer is made on it
+/// returned instead of raised.
+///
+/// egui-wgpu makes the device and the renderer in one call, so nothing can listen for the device's
+/// errors in between, and wgpu's default handler panics. The device is therefore made here, from
+/// the same request egui-wgpu makes, and handed to it.
+pub(crate) async fn open_render_state(
+    config: &WgpuConfiguration,
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'static>>,
+    options: RendererOptions,
+) -> Result<RenderState, OpenError> {
+    let existing = match &config.wgpu_setup {
+        WgpuSetup::CreateNew(setup) => request_device(setup, instance, surface).await?,
+        WgpuSetup::Existing(existing) => existing.clone(),
+    };
+    let device = existing.device.clone();
+    // Until the app installs its own: a GPU error is logged, not wgpu's default handler, which
+    // panics.
+    device.on_uncaptured_error(Arc::new(|e: wgpu::Error| log::error!("GPU: {e}")));
+    let config = WgpuConfiguration { wgpu_setup: WgpuSetup::Existing(existing), ..config.clone() };
+    let (made, refused) = catching(&device, RenderState::create(&config, instance, surface, options)).await;
+    match refused {
+        Some(error) => Err(OpenError::Renderer(error)),
+        None => Ok(made?),
+    }
+}
+
+/// The adapter and device egui-wgpu's [`RenderState::create`] would make from `setup`.
+async fn request_device(
+    setup: &WgpuSetupCreateNew,
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'static>>,
+) -> Result<WgpuSetupExisting, WgpuError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let selected = match &setup.native_adapter_selector {
+        Some(select) => {
+            let adapters = instance.enumerate_adapters(setup.instance_descriptor.backends).await;
+            Some(select(&adapters, surface).map_err(WgpuError::CustomNativeAdapterSelectionError)?)
+        }
+        None => None,
+    };
+    // A browser has no list of adapters to select from.
+    #[cfg(target_arch = "wasm32")]
+    let selected = None;
+    let adapter = match selected {
+        Some(adapter) => adapter,
+        None => {
+            let request = wgpu::RequestAdapterOptions {
+                power_preference: setup.power_preference,
+                compatible_surface: surface,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            };
+            instance.request_adapter(&request).await?
+        }
+    };
+    let (device, queue) = adapter.request_device(&(*setup.device_descriptor)(&adapter)).await?;
+    Ok(WgpuSetupExisting { instance: instance.clone(), adapter, device, queue })
+}
+
+/// What `work` gives, and the error `device` raised meanwhile, if any. Every kind is caught: which
+/// one a driver's refusal becomes is up to wgpu's backend.
+async fn catching<T>(device: &wgpu::Device, work: impl Future<Output = T>) -> (T, Option<wgpu::Error>) {
+    let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let made = work.await;
+    // Popped last-pushed first, as wgpu requires. Running out of memory or a driver's own error
+    // is the cause of any validation error beside it.
+    let validation = validation.pop().await;
+    let internal = internal.pop().await;
+    let out_of_memory = out_of_memory.pop().await;
+    (made, out_of_memory.or(internal).or(validation))
 }
 
 /// Everything you need to paint egui with [`wgpu`] on [`winit`].
@@ -203,12 +293,13 @@ impl Painter {
     /// valid [`winit::window::Window`].
     ///
     /// # Errors
-    /// If the provided wgpu configuration does not match an available device.
-    pub async fn set_window(&mut self, viewport_id: ViewportId, window: Option<Arc<winit::window::Window>>) -> Result<(), egui_wgpu::WgpuError> {
+    /// If the provided wgpu configuration does not match an available device, or the device refuses
+    /// egui's renderer.
+    pub async fn set_window(&mut self, viewport_id: ViewportId, window: Option<Arc<winit::window::Window>>) -> Result<(), OpenError> {
         if let Some(window) = window {
             let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
-                let surface = self.instance.create_surface(window)?;
+                let surface = self.instance.create_surface(window).map_err(WgpuError::from)?;
                 self.add_surface(surface, viewport_id, size).await?;
             }
         } else {
@@ -223,13 +314,9 @@ impl Painter {
         surface: wgpu::Surface<'static>,
         viewport_id: ViewportId,
         size: winit::dpi::PhysicalSize<u32>,
-    ) -> Result<(), egui_wgpu::WgpuError> {
+    ) -> Result<(), OpenError> {
         if self.render_state.is_none() {
-            let render_state = RenderState::create(&self.config, &self.instance, Some(&surface), self.options).await?;
-            // Until the app installs its own: a GPU error is logged, not wgpu's default handler,
-            // which panics.
-            render_state.device.on_uncaptured_error(Arc::new(|e: wgpu::Error| log::error!("GPU: {e}")));
-            self.render_state = Some(render_state);
+            self.render_state = Some(open_render_state(&self.config, &self.instance, Some(&surface), self.options).await?);
         }
         self.install_surface(surface, viewport_id, size.width, size.height, false);
         Ok(())

@@ -704,6 +704,7 @@ sheet.convert .skip[]<FaceRef> Point3
 sheet.convert .skip[]<FaceRef>.point Point3
 sheet.corner_join .gap LengthExpr
 sheet.corner_join .overlap LengthExpr
+sheet.flange .bend_allowance LengthExpr
 sheet.flange .corner_relief LengthExpr
 sheet.flange .corners[]<FlangeCornerParams>.gap LengthExpr
 sheet.flange .corners[]<FlangeCornerParams>.overlap LengthExpr
@@ -1420,6 +1421,7 @@ solid.revolve .axis<RevolveAxis>.origin<PointExpr3>[] LengthExpr
 solid.revolve .face Point3
 solid.revolve .profiles<Profiles>[].point Point2
 solid.revolve .to Point3
+solid.revolve .to.face Point3
 solid.revolve .to.plane<Plane>.origin PointExpr3
 solid.revolve .to.plane<Plane>.origin<PointExpr3>.x LengthExpr
 solid.revolve .to.plane<Plane>.origin<PointExpr3>.y LengthExpr
