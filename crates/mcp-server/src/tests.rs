@@ -512,12 +512,12 @@ fn progress_notifications_serialize_string_and_integer_tokens_and_omit_when_abse
         fn call(&mut self, _: &str, _: &Value) -> Value {
             text_result("done", false)
         }
-        fn call_with_progress(&mut self, _: &str, _: &Value, progress: Option<&ProgressReporter>) -> Value {
+        fn call_with_progress(&mut self, _: &str, _: &Value, progress: Option<&ProgressReporter>) -> Result<Value, crate::InvalidParams> {
             if let Some(p) = progress {
                 p.report(1.0, Some(2.0), Some("step 1/2"));
                 p.report(2.0, Some(2.0), None);
             }
-            text_result("done", false)
+            Ok(text_result("done", false))
         }
     }
 
