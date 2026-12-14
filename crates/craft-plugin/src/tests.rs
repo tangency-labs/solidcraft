@@ -2749,3 +2749,21 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
     assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
 }
+
+#[test]
+fn ribbon_groups_accept_design_tabs_and_refuse_unknown_tabs() {
+    let mut value = manifest();
+    for tab in DESIGN_RIBBON_TABS.iter().copied().chain(["ASSEMBLE"]) {
+        value["runtime"]["ribbon_groups"] = json!([{"label":"Gears","tab":tab,"entries":["make"]}]);
+        let runtime = parse(&value).unwrap().runtime.unwrap();
+        assert_eq!(runtime.ribbon_groups[0].tab.as_deref(), Some(tab));
+    }
+    value["runtime"]["ribbon_groups"][0]["tab"] = json!("Missing");
+    let error = parse(&value).unwrap_err();
+    assert!(matches!(&error, HostError::InvalidManifest { field, .. } if field == "runtime.ribbon_groups.0.tab"));
+    let message = error.to_string();
+    assert!(message.contains("Gears") && message.contains("Missing"), "{message}");
+    for tab in DESIGN_RIBBON_TABS {
+        assert!(message.contains(tab), "{message}");
+    }
+}

@@ -129,6 +129,9 @@ fn declared(plugin: &plugins::Plugin) -> Vec<Item> {
                     (Slot::Menu(name), label.as_deref())
                 }
                 UiSlot::Ribbon { name, label, .. } => {
+                    if plugin.ribbon_groups.iter().any(|group| group.tab.is_some() && group.entries.contains(&entry.name)) {
+                        continue;
+                    }
                     let Some(name) = ribbon_name(name) else { continue };
                     (Slot::Ribbon(name), label.as_deref())
                 }

@@ -64,6 +64,23 @@ or the `--plugin-limits` file. Changing a request changes the content hash: insp
 and obtain approval. Never treat an inspected hash as consent or retry automatically.
 One successful run is one undo step; any refusal discards the transaction, even if caught.
 
+## Group ribbon entries
+
+Declare `runtime.ribbon_groups` to place entries behind one drop-down button. An optional
+`tab` names a Design ribbon tab id or label, such as `"Assemble"`, `"Weldments"` or
+`"Sheet Metal"`. Omit `tab` to keep the existing Model tab behaviour.
+
+```json
+"ribbon_groups": [
+  {"label": "Gears", "tab": "Assemble", "entries": ["spur", "bevel", "worm"]}
+]
+```
+
+The named tab shows one group button without separate buttons for its entries. The Plugins
+menu still lists the entries in the group. An unknown tab refuses the plugin and reports
+the group, requested tab and valid tabs. See [grouping ribbon buttons](../../docs/plugins.md#grouping-ribbon-buttons)
+for labels, icons, entry limits and validation.
+
 ## Check, test and package
 
 Run `solidcraft-cli plugin check <package>` before execution. Put synthetic JSON cases in
