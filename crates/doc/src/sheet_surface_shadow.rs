@@ -402,15 +402,16 @@ pub(crate) fn walls(was: &Body, now: &Body, tol: f64) -> Vec<usize> {
             }
             let outline: Vec<usize> = under.iter().flat_map(|(_, loops)| edges_of(loops)).collect();
             // Each outline edge is sampled once, when first measured from, not once per edge of
-            // `face`: the points `edge_distance` would take, so the same distances.
-            let sampled: Vec<OnceCell<Option<Vec<(f64, Vec3)>>>> = outline.iter().map(|_| OnceCell::new()).collect();
-            let near = |o: usize, points: &OnceCell<Option<Vec<(f64, Vec3)>>>, p: Vec3| {
+            // the face: the points `edge_distance` would take, so the same distances. A body
+            // another kernel holds is asked of that kernel, as `edge_distance` asks it.
+            let sampled: Vec<OnceCell<Vec<(f64, Vec3)>>> = outline.iter().map(|_| OnceCell::new()).collect();
+            let near = |o: usize, points: &OnceCell<Vec<(f64, Vec3)>>, p: Vec3| {
                 let points = points.get_or_init(|| {
                     #[cfg(test)]
                     SAMPLED.with(|n| n.set(n.get() + 1));
-                    qa.edge_points(o, sag)
+                    qa.edge_points(o, sag).unwrap_or_default()
                 });
-                points.as_deref().and_then(|points| qa.edge_distance_from(o, points, p, sag)).is_some_and(|d| d <= sag)
+                qa.edge_distance_from(o, points, p, sag).is_some_and(|d| d <= sag)
             };
             edges_of(&qb.face_loops(*f).unwrap_or_default()).into_iter().any(|e| {
                 let Some([t0, t1]) = qb.edge_interval(e) else { return false };
@@ -1314,11 +1315,14 @@ mod tests {
     /// The walls a cut leaves, each outline edge sampled once per face, not once per edge of the
     /// face measured from it (#28830).
     mod sampled_once {
-        use super::super::{SAMPLED, same_surface, walls};
+        use super::super::{SAMPLED, walls};
         use cad_values::Vec3;
         use solidcraft_feature_sheet_metal::Query;
-        use solidcraft_kernel::api::record::brep::{Loop as Bounds, Surface};
-        use solidcraft_kernel::{Body, BoolOp, boolean, box_solid, cylinder, face_surface};
+        use solidcraft_kernel::api::query::{AxialExtent, OutlineStretch, QueryRefused};
+        use solidcraft_kernel::api::record::brep::{Brep, Surface};
+        use solidcraft_kernel::api::topology::TopoLoop;
+        use solidcraft_kernel::api::{BackendError, BackendId, Exported, HeldBody, HeldQueries, HeldTopology};
+        use solidcraft_kernel::{Body, BoolOp, FaceExact, FaceSurface, boolean, box_solid, cylinder, face_surface};
 
         /// [`walls`] before #28830, every distance sampling its outline edge again; with how many
         /// edges it sampled.
@@ -1327,20 +1331,32 @@ mod tests {
             let (sag, accept) = ((was.size() * 1e-4).max(1e-4), tol * 10.0);
             let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
             let region = bounds(was).union(&bounds(now));
-            let edges_of = |loops: &[Bounds]| -> Vec<usize> {
-                let edges = loops.iter().filter_map(|l| if let Bounds::Edges { edges } = l { Some(edges) } else { None });
-                edges.flatten().map(|oe| oe.edge as usize).collect()
+            let edges_of = |loops: &[TopoLoop]| -> Vec<usize> {
+                let edges = loops.iter().filter_map(|l| if let TopoLoop::Edges(edges) = l { Some(edges) } else { None });
+                edges.flatten().map(|&(e, _)| e as usize).collect()
             };
-            let old: Vec<_> = qa.record().faces.iter().enumerate().map(|(f, face)| (face_surface(was, f), face)).collect();
+            let surfaces = |b: &Body| -> Vec<(Option<FaceSurface>, Option<FaceExact>)> {
+                (0..b.face_count())
+                    .map(|f| match face_surface(b, f) {
+                        Some(s) => (Some(s), None),
+                        None => (None, b.face_exact(f)),
+                    })
+                    .collect()
+            };
+            let same = |a: &(Option<FaceSurface>, Option<FaceExact>), b: &(Option<FaceSurface>, Option<FaceExact>)| match (a, b) {
+                ((Some(x), _), (Some(y), _)) => solidcraft_kernel::same_surface(x, y, tol, &region),
+                ((None, Some(x)), (None, Some(y))) => solidcraft_kernel::same_exact_surface(x, y, tol),
+                _ => false,
+            };
+            let old: Vec<_> = surfaces(was).into_iter().enumerate().map(|(f, s)| (s, qa.face_loops(f).unwrap_or_default())).collect();
             let sampled = std::cell::Cell::new(0);
-            let made = qb.record().faces.iter().enumerate().filter(|(f, face)| {
-                let here = (face_surface(now, *f), *face);
-                let under: Vec<usize> = (0..old.len()).filter(|o| same_surface(here, old[*o], tol, &region)).collect();
+            let made = surfaces(now).into_iter().enumerate().filter(|(f, here)| {
+                let under: Vec<usize> = (0..old.len()).filter(|o| same(here, &old[*o].0)).collect();
                 if under.is_empty() {
                     return true;
                 }
-                let outline: Vec<usize> = under.iter().flat_map(|o| edges_of(&old[*o].1.loops)).collect();
-                edges_of(&face.loops).into_iter().any(|e| {
+                let outline: Vec<usize> = under.iter().flat_map(|o| edges_of(&old[*o].1)).collect();
+                edges_of(&qb.face_loops(*f).unwrap_or_default()).into_iter().any(|e| {
                     let Some([t0, t1]) = qb.edge_interval(e) else { return false };
                     let Some((middle, _)) = qb.edge_at(e, 0.5 * (t0 + t1)) else { return false };
                     let near = |o: &usize| {
@@ -1361,8 +1377,114 @@ mod tests {
             (made.map(|(f, _)| f).collect(), sampled.get())
         }
 
+        /// A body another kernel holds, in the record's own indices, answering each query as the
+        /// record does; with `points` false, it gives no edge points.
+        #[derive(Debug)]
+        struct Held {
+            record: Brep,
+            points: bool,
+        }
+
+        /// `b` held by [`Held`]: the router asks its queries, not its record.
+        fn hold(b: &Body, points: bool) -> Body {
+            Body::held(std::sync::Arc::new(Held { record: b.record().clone(), points }))
+        }
+
+        impl HeldBody for Held {
+            fn backend(&self) -> BackendId {
+                BackendId("held")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.record.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel::api::topology::of_record(&self.record)))
+            }
+            fn tolerance(&self) -> Option<f64> {
+                Some(self.record.tolerance)
+            }
+            fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
+                Some(Ok(Box::new(Asked(Query::new(&self.record), self.points))))
+            }
+        }
+
+        /// [`Held`]'s queries: the record's.
+        struct Asked<'a>(Query<'a>, bool);
+
+        fn ix(id: u64) -> Option<usize> {
+            usize::try_from(id).ok()
+        }
+
+        fn v(p: [f64; 3]) -> Vec3 {
+            Vec3::new(p[0], p[1], p[2])
+        }
+
+        fn arr(p: Vec3) -> [f64; 3] {
+            [p.x, p.y, p.z]
+        }
+
+        impl HeldQueries for Asked<'_> {
+            fn edge_at(&self, edge: u64, t: f64) -> Option<([f64; 3], [f64; 3])> {
+                self.0.edge_at(ix(edge)?, t).map(|(p, d)| (arr(p), arr(d)))
+            }
+            fn edge_interval(&self, edge: u64) -> Option<[f64; 2]> {
+                self.0.edge_interval(ix(edge)?)
+            }
+            fn edge_faces(&self, edge: u64) -> Vec<u64> {
+                ix(edge).map(|e| self.0.edge_faces(e).into_iter().map(|f| f as u64).collect()).unwrap_or_default()
+            }
+            fn edge_is_line(&self, edge: u64) -> bool {
+                ix(edge).is_some_and(|e| self.0.edge_is_line(e))
+            }
+            fn edge_points(&self, edge: u64, sag: f64) -> Option<Vec<(f64, [f64; 3])>> {
+                let points = self.0.edge_points(ix(edge)?, sag)?;
+                self.1.then(|| points.into_iter().map(|(t, p)| (t, arr(p))).collect())
+            }
+            fn outline_stretches(&self, view: [f64; 3], size: f64) -> Result<Vec<OutlineStretch>, QueryRefused> {
+                self.0.outline_stretches(v(view), size)
+            }
+            fn edge_distance(&self, edge: u64, point: [f64; 3], sag: f64) -> Option<f64> {
+                self.0.edge_distance(ix(edge)?, v(point), sag)
+            }
+            fn face_uv(&self, face: u64, point: [f64; 3], accept: f64) -> Option<[f64; 2]> {
+                self.0.face_uv(ix(face)?, v(point), accept)
+            }
+            fn face_normal(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]> {
+                self.0.face_normal(ix(face)?, uv).map(arr)
+            }
+            fn face_contains(&self, face: u64, point: [f64; 3], accept: f64) -> bool {
+                ix(face).is_some_and(|f| self.0.face_contains(f, v(point), accept))
+            }
+            fn faces_at(&self, point: [f64; 3], accept: f64) -> Vec<(f64, u64)> {
+                self.0.faces_at(v(point), accept).into_iter().map(|(d, f)| (d, f as u64)).collect()
+            }
+            fn faces_against(&self, normal: [f64; 3], samples: &[([f64; 3], [f64; 3])], accept: f64) -> Vec<u64> {
+                let samples: Vec<(Vec3, Vec3)> = samples.iter().map(|(p, d)| (v(*p), v(*d))).collect();
+                self.0.faces_against(v(normal), &samples, accept).into_iter().map(|f| f as u64).collect()
+            }
+            fn ray(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> Result<Vec<(f64, u64, [f64; 3])>, u64> {
+                let hits = self.0.ray(v(origin), v(direction), accept, reach).map_err(|f| f as u64)?;
+                Ok(hits.into_iter().map(|(t, f, p)| (t, f as u64, arr(p))).collect())
+            }
+            fn ray_known(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>) {
+                let (hits, untested) = self.0.ray_known(v(origin), v(direction), accept, reach);
+                (hits.into_iter().map(|(t, f, p)| (t, f as u64, arr(p))).collect(), untested.map(|f| f as u64))
+            }
+            fn cylinder_angle_in_v(&self, face: u64) -> Option<bool> {
+                self.0.cylinder_angle_in_v(ix(face)?)
+            }
+            fn cylinder_axial_extent(&self, face: u64, tolerance: f64) -> Option<AxialExtent> {
+                self.0.cylinder_axial_extent(ix(face)?, tolerance)
+            }
+        }
+
         /// A 2 mm plate with a row of eight holes, then eight more beside them: the walls found are
         /// the ones found before, the new holes' and no others, for a fraction of the samplings.
+        /// Bodies another kernel holds give the same walls, asked of that kernel, its edge points
+        /// or none.
         #[test]
         fn walls_sample_each_outline_edge_once() {
             let cut = |a: Body, x: f64, y: f64| {
@@ -1383,6 +1505,8 @@ mod tests {
             assert!(!found.is_empty() && !found.iter().any(plane), "{found:?}");
             println!("walls: {sampled} outline edges sampled, {sampled_before} before");
             assert!(sampled * 3 <= sampled_before, "sampled {sampled}, before {sampled_before}");
+            assert_eq!(walls(&hold(&was, true), &hold(&now, true), tol), found, "held");
+            assert_eq!(walls(&hold(&was, false), &now, tol), found, "held, with no edge points");
         }
     }
 }

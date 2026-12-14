@@ -790,13 +790,13 @@ fn a_tubes_outline_across_its_axis_is_its_rims_near_halves() {
 }
 
 /// A distance measured from an edge's points taken once is the one measured from scratch, bit for
-/// bit: the tube's circles and seam, from points around them, on them, past their ends, far off
-/// and not a number; an edge the record lacks has none either way.
+/// bit, at each sag the points are taken at: the tube's circles and seam, from points around
+/// them, on them, past their ends, far off and not a number; an edge the record lacks has none
+/// either way.
 #[test]
 fn a_distance_from_an_edges_points_taken_once_is_the_same() {
     let b = tube();
     let q = Query::new(&b);
-    let sag = 1e-4;
     let mut seed = 28_830u64;
     let mut next = || {
         seed = seed
@@ -815,19 +815,21 @@ fn a_distance_from_an_edges_points_taken_once_is_the_same() {
         Vec3::new(f64::NAN, 2., 3.),
         Vec3::new(f64::INFINITY, 2., 3.),
     ]);
-    for e in 0..3 {
-        let sampled = q.edge_points(e, sag).unwrap();
-        for &p in &points {
-            let from = q.edge_distance_from(e, &sampled, p).map(f64::to_bits);
-            assert_eq!(
-                from,
-                q.edge_distance(e, p, sag).map(f64::to_bits),
-                "edge {e} at {p:?}"
-            );
+    for sag in [1e-6, 1e-4, 1e-2, 0.5] {
+        for e in 0..3 {
+            let sampled = q.edge_points(e, sag).unwrap();
+            for &p in &points {
+                let from = q.edge_distance_from(e, &sampled, p).map(f64::to_bits);
+                assert_eq!(
+                    from,
+                    q.edge_distance(e, p, sag).map(f64::to_bits),
+                    "edge {e} at {p:?}, sag {sag}"
+                );
+            }
         }
+        assert_eq!(q.edge_distance(7, Vec3::new(1., 2., 3.), sag), None);
     }
     assert_eq!(q.edge_distance_from(7, &[], Vec3::new(1., 2., 3.)), None);
-    assert_eq!(q.edge_distance(7, Vec3::new(1., 2., 3.), sag), None);
 }
 
 /// On the tube's cylinder face (frame origin at z = 3, rims at z = 3 and z = 8, standard
