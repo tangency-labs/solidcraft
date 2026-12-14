@@ -2643,7 +2643,10 @@ impl SolveApp {
                 self.plugins.inspection_versions.insert((self.session.uid, id.to_owned()), control_job::next_plugin_inspection());
             }
             forms_prototype::command_completed(self, id);
-            if matches!(id, "form.prototype.create" | "form.edit" | "form.repair" | "form.surface" | "form.pipe" | "form.blend.import") {
+            if matches!(
+                id,
+                "form.prototype.create" | "form.edit" | "form.repair" | "form.surface" | "form.pipe" | "form.extrude" | "form.blend.import"
+            ) {
                 forms_prototype::opened(self);
             }
             if v.get("form_restored").and_then(Value::as_bool) == Some(true)
@@ -4199,8 +4202,8 @@ impl SolveApp {
         {
             self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
         }
-        if matches!(id, "form.pipe" | "form.surface") {
-            forms_prototype::start_source(self, id == "form.pipe");
+        if matches!(id, "form.pipe" | "form.extrude" | "form.surface") {
+            forms_prototype::start_source(self, id);
             return;
         }
         if id == "form.prototype.create" {
@@ -4417,7 +4420,7 @@ impl SolveApp {
 
     /// Does starting `id` open a tool or a dialog?
     pub(crate) fn interactive(&self, id: &str) -> bool {
-        matches!(id, "form.prototype.create" | "form.pipe" | "form.surface")
+        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.surface")
             || tools::Tool::for_command(id).is_some()
             || dialogs::Dialog::for_command(self, id).is_some()
     }

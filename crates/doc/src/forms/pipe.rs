@@ -1,10 +1,12 @@
-//! Persistent path references for a parametric pipe; the sculpted cage remains editable.
+//! Persistent curve references for a generated Form: a parametric pipe along them, or their
+//! closed profile extruded. The sculpted cage remains editable.
 use super::{NamedEdge, SupportRef, pipe_network::Network};
 use crate::{BodyName, DocError, ModelBody, ModelState, Result, SketchId, SolvedSketch, kernel};
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::{
     Cage,
     pipe_network::{BuiltPipe, PathEdge, PipeSettings},
+    profile_extrusion::ExtrudeSettings,
 };
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,23 +21,68 @@ pub enum PipeSource {
     Sketch { sketch: SketchId, curves: Vec<String> },
     Edges { body: BodyName, edges: Vec<NamedEdge> },
 }
+/// What a Form's source curves make when they are not the path of a round pipe. The source is
+/// then one closed profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Generator {
+    /// The profile extruded along the normal of its plane (Form Extrude).
+    Extrude(ExtrudeSettings),
+}
+/// The source of a Form generated from sketch curves or CAD edges. Saved by hand (its
+/// `Serialize`): a Form with a generator saves no pipe settings.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pipe {
     pub source: PipeSource,
+    /// The pipe's diameter, density and overrides. A generator does not read them and saves
+    /// none, so such a Form reads the defaults.
+    #[serde(default)]
     pub settings: PipeSettings,
     /// Regenerate from the source until the user sculpts this cage. The path
     /// association and overrides remain available for an explicit regeneration.
     pub follow_path: bool,
+    /// Absent for a pipe.
+    #[serde(default)]
+    pub generator: Option<Generator>,
+}
+impl Serialize for Pipe {
+    /// The source, the pipe settings unless a generator makes the cage, whether the cage follows
+    /// the source, and the generator when there is one.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("Pipe", 3)?;
+        out.serialize_field("source", &self.source)?;
+        match &self.generator {
+            None => out.serialize_field("settings", &self.settings)?,
+            Some(_) => out.skip_field("settings")?,
+        }
+        out.serialize_field("follow_path", &self.follow_path)?;
+        match &self.generator {
+            Some(generator) => out.serialize_field("generator", generator)?,
+            None => out.skip_field("generator")?,
+        }
+        out.end()
+    }
 }
 impl Pipe {
     pub fn validate(&self) -> Result<()> {
         self.source.validate()?;
-        self.settings.validate().map_err(|e| invalid(e.to_string()))
+        match &self.generator {
+            Some(Generator::Extrude(settings)) => settings.validate().map_err(|e| invalid(e.to_string())),
+            None => self.settings.validate().map_err(|e| invalid(e.to_string())),
+        }
     }
     pub fn rebuild(&self, state: &ModelState) -> Result<BuiltPipe> {
         self.validate()?;
-        self.source.network(state)?.build(&self.settings).map_err(|e| invalid(e.to_string()))
+        let network = self.source.network(state)?;
+        match &self.generator {
+            Some(Generator::Extrude(settings)) => {
+                let cage = settings.build(network.edges(), network.chains(), self.source.plane_normal(state)).map_err(|e| invalid(e.to_string()))?;
+                Ok(BuiltPipe { cage, segments: Vec::new() })
+            }
+            None => network.build(&self.settings).map_err(|e| invalid(e.to_string())),
+        }
     }
     pub fn recompute(&self, cage: &Cage, state: &ModelState) -> Result<Cage> {
         self.validate()?;
@@ -99,6 +146,13 @@ impl PipeSource {
                 }
                 SupportRef::Wire { body: body.clone(), edges: edges.clone() }.validate()
             }
+        }
+    }
+    /// The normal of the source sketch's plane in `state`. CAD edges have no plane of their own.
+    fn plane_normal(&self, state: &ModelState) -> Option<kernel::api::Vec3> {
+        match self {
+            Self::Sketch { sketch, .. } => state.sketches.iter().find(|s| s.feature == sketch.0).map(|solved| solved.plane.normal()),
+            Self::Edges { .. } => None,
         }
     }
     /// `state` is already in the Form author's component frame. WireSpace and

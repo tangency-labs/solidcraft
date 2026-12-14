@@ -11,7 +11,8 @@ with other workbenches or of general downstream kernel robustness.
 ## Try it
 
 In the **Surface** tab, choose **Forms** to create a primitive, **Form Pipe**
-for a sketch/edge path, or **Form Surface** for an existing CAD face. The
+for a sketch/edge path, **Form Extrude** for a closed sketch or edge profile,
+or **Form Surface** for an existing CAD face. The
 primitive selector offers Box, Cylinder, Quadball, Sphere, Pipe, Plane, Torus
 and Tube.
 
@@ -283,6 +284,30 @@ curves or CAD edges, with per-chain overrides, closed loops and supported
 junctions. Sculpting a pipe freezes its cage until explicit regeneration
 replaces it.
 
+Form Extrude starts a Form from one closed, flat profile of sketch curves or
+CAD edges and moves it along the normal of its plane: a sketch's own normal,
+or for CAD edges the normal the loop runs anticlockwise about. A negative
+distance goes the other way, and **Symmetric** splits the distance to both
+sides. **Segments around profile** points are set on the profile at equal
+lengths between its corners, and the cage is solved so that the Form's surface
+passes through them. A corner that turns by more than the **Corner angle**
+takes a point of its own and stays a sharp edge along the distance. **Close
+ends** fills each end with one grid of quads behind a sharp rim, so that the
+ends are flat and the Form finishes to a solid; it takes an even number of
+segments and raises an odd one by one. Like a pipe, the cage follows its
+source until it is sculpted, and regenerating replaces the sculpted cage.
+
+Form Extrude refuses a profile that is open, branches, has more than one loop
+(a hole inside an outline) or does not lie in one plane. In the panel the
+profile is every curve of the chosen sketch that is not construction geometry,
+or picked CAD edges; the command also takes a list of curves. Closed ends are
+refused for a profile with a sharp corner that turns inward, such as an L or a
+T, and where no grid of quads fills the outline without folding: clear **Close
+ends** and close the Form with Fill Hole. The grid's four corners go where the
+outline turns. On an outline of straight sides whose corners cannot all be
+corners of the grid, such as a triangle, one lies on a side; Finish is then
+slower and can ask for a larger CAD fit tolerance.
+
 Preferences on the Design page control greedy selection, mesh feedback while
 dragging, the interactive fit tolerance, adjacent-face matching and the
 editable Surface face grid. Saved features retain their own source data.
@@ -312,7 +337,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
 | `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
-| `form.surface`, `form.pipe` | Start source-driven Forms |
+| `form.surface`, `form.pipe`, `form.extrude` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
 | `form.edit` | Reopen a saved Form feature |

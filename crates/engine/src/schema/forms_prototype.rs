@@ -124,6 +124,29 @@ pub struct Pipe {
     #[serde(default)]
     pub regenerate: bool,
 }
+/// One closed, flat profile of sketch curves or CAD edges, extruded along the normal of its plane.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Extrude {
+    pub sketch: Option<u64>,
+    pub curves: Option<Vec<String>>,
+    pub body: Option<String>,
+    pub edges: Option<Vec<usize>>,
+    /// Distance in mm along the normal of the profile's plane, 0.001..10000 either way (20).
+    pub distance: Option<f64>,
+    /// Half of the distance to each side of the profile (false).
+    pub symmetric: Option<bool>,
+    /// Segments around the profile, 3..256 (16). Closed ends raise an odd number by one.
+    pub segments: Option<usize>,
+    /// Segments along the distance, 1..64 (2).
+    pub layers: Option<usize>,
+    /// The change of direction in degrees above which the profile has a sharp corner, 1..180 (30).
+    pub corner_angle: Option<f64>,
+    /// Close both ends (true).
+    pub caps: Option<bool>,
+    #[serde(default)]
+    pub regenerate: bool,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PipeOverride {
@@ -309,6 +332,7 @@ fn half() -> f64 {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolPreview {
+    pub extrude: Option<Extrude>,
     pub pipe: Option<Pipe>,
     pub surface: Option<Surface>,
     pub matching: Option<Match>,

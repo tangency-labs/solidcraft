@@ -14,6 +14,7 @@ pub(super) enum Mode {
     Bridge,
     Collapse,
     EraseFill,
+    Extrude,
     Fill,
     Flatten,
     MakeSymmetric,
@@ -31,6 +32,7 @@ impl Mode {
             Self::Bridge => "forms.prototype.bridge",
             Self::Collapse => "forms.prototype.collapse",
             Self::EraseFill => "forms.prototype.erase_and_fill",
+            Self::Extrude => "cmd.form.extrude",
             Self::Fill => "forms.prototype.fill_hole",
             Self::Flatten => "forms.prototype.flatten",
             Self::MakeSymmetric => "forms.symmetry.make_symmetric",
@@ -42,6 +44,10 @@ impl Mode {
             Self::Unweld => "forms.prototype.unweld",
             Self::Weld => "forms.prototype.weld",
         }
+    }
+    /// The tools whose source is sketch curves or picked CAD edges.
+    fn curve_source(self) -> bool {
+        matches!(self, Self::Pipe | Self::Extrude)
     }
 }
 struct Pending {
@@ -343,7 +349,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let mut support = 0;
     let mut support_face = 0;
     let mut support_world = None;
-    if matches!(mode, Mode::Match | Mode::Surface | Mode::Pipe) {
+    if matches!(mode, Mode::Match | Mode::Surface) || mode.curve_source() {
         let before = form.editing_feature.map_or_else(|| app.session.model.state(), |id| app.session.model.state_before(id));
         let world = match solidcraft_engine::doc::world_state(&app.session.doc, &before) {
             Ok(world) => world,
@@ -360,7 +366,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
             .take(512)
             .map(|b| (b.name.clone(), b.body.face_count()))
             .collect();
-        if (mode != Mode::Pipe && supports.is_empty()) || (mode == Mode::Match && first_openings.is_empty()) {
+        if (!mode.curve_source() && supports.is_empty()) || (mode == Mode::Match && first_openings.is_empty()) {
             app.set_status(
                 (if mode == Mode::Surface { tr!(app, "forms.prototype.surface_required") } else { tr!(app, "forms.prototype.match_required") })
                     .to_owned(),
@@ -432,7 +438,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let mut state = State {
         repair: form.repair.is_some(),
         surface_mapping: 0,
-        pipe: (mode == Mode::Pipe).then(|| pipe_panel::Inputs::new(app)),
+        pipe: mode.curve_source().then(|| pipe_panel::Inputs::new(app, mode == Mode::Extrude)),
         mirror: (mode == Mode::MakeSymmetric).then(|| mirror_panel::Inputs::new(app)),
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
@@ -447,7 +453,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         } else {
             form.matching.as_ref().map_or(0, |m| m.config.order)
         },
-        match_wire: mode == Mode::Pipe,
+        match_wire: mode.curve_source(),
         match_tolerances: ["0.001 mm".into(), "0.1".into(), "0.01".into()],
         other_forms,
         other: 0,
@@ -481,7 +487,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         pending: None,
         error: None,
     };
-    if mode == Mode::Pipe {
+    if mode.curve_source() {
         pipe_panel::select_source(app, &mut state, support_world.as_ref());
         if !pipe_panel::has_sources(&state) {
             app.set_status(tr!(app, "forms.prototype.pipe_source_required").to_owned(), true);
@@ -489,7 +495,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         }
     }
     if run(app, "form.prototype.tool.begin", json!({})) {
-        app.forms_prototype.matching_preview = matches!(mode, Mode::Match | Mode::Surface | Mode::Pipe);
+        app.forms_prototype.matching_preview = matches!(mode, Mode::Match | Mode::Surface) || mode.curve_source();
         app.forms_prototype.tools = Default::default();
         app.forms_prototype.elements.clear();
         app.forms_prototype.selected.clear();
@@ -498,7 +504,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     }
 }
 fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
-    if state.mode == Mode::Pipe {
+    if state.mode.curve_source() {
         return pipe_panel::params(app, state);
     }
     if state.mode == Mode::MakeSymmetric {
@@ -633,7 +639,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if state.mode == Mode::Collapse && app.session.forms_prototype.as_ref().is_some_and(|form| form.hierarchy.is_some()) {
         ui.add(egui::Label::new(tr!(app, "forms.collapse.help")).wrap());
     }
-    if state.mode == Mode::Pipe {
+    if state.mode.curve_source() {
         pipe_panel::show(app, ui, &mut state);
     }
     if state.mode == Mode::MakeSymmetric {
@@ -948,14 +954,14 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
-    if state.mode == Mode::Pipe {
+    if state.mode.curve_source() {
         pipe_panel::overlay(app, ui, proj, &state);
         if !pipe_panel::cad(&state) {
             app.forms_prototype.tool_panel = Some(state);
             return;
         }
     }
-    if !matches!(state.mode, Mode::Match | Mode::Surface | Mode::Pipe) {
+    if !(matches!(state.mode, Mode::Match | Mode::Surface) || state.mode.curve_source()) {
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
@@ -1004,9 +1010,9 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
         None
     };
     if input.primary_pressed
-        && let Some((_, source, face, edge)) = hit.filter(|(_, _, _, edge)| state.mode != Mode::Pipe || edge.is_some())
+        && let Some((_, source, face, edge)) = hit.filter(|(_, _, _, edge)| !state.mode.curve_source() || edge.is_some())
     {
-        if state.mode == Mode::Pipe {
+        if state.mode.curve_source() {
             pipe_panel::picked(&mut state);
         }
         if state.support != source {
@@ -1033,7 +1039,7 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
                 entry == i && if state.match_wire { e == Some(edge) } else { entry_faces(&app.forms_prototype.context.entries[i].mesh, edge, face) }
             });
             let highlight = selected
-                && if state.mode == Mode::Pipe {
+                && if state.mode.curve_source() {
                     pipe_panel::highlight(&state, edge)
                 } else if state.match_wire && !state.support_edges.is_empty() {
                     state.support_edges.contains(&edge)
@@ -1669,6 +1675,43 @@ mod tests {
         assert!(!matching(&app));
     }
     #[test]
+    fn extrude_ribbon_previews_a_sketch_profile_with_expression_fields_and_cancels_to_its_source() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
+        app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.start("form.extrude");
+        assert!(app.dialog.is_none());
+        assert!(matching(&app));
+        let original = app.session.forms_prototype.as_ref().unwrap().definition();
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        assert!(state.mode == Mode::Extrude);
+        pipe_panel::set_extrude_distance_for_test(&mut state, "5 mm + 5 mm");
+        let given = params(&app, &state).unwrap();
+        // The typed distance and the defaults of the other fields: an angle field's 30 is degrees.
+        let sketch = given["extrude"]["sketch"].as_u64().unwrap();
+        let expected =
+            json!({"sketch":sketch,"distance":10.0,"symmetric":false,"segments":16,"layers":2,"corner_angle":30.0,"caps":true,"regenerate":false});
+        assert_eq!(given, json!({"extrude":expected}));
+        app.forms_prototype.tool_panel = Some(state);
+        let revision = app.session.forms_prototype.as_ref().unwrap().revision;
+        let prepared = app.session.scratch().compute_commands(&[("form.prototype.tool.preview".into(), given.clone())], None).unwrap();
+        inject(&mut app, revision, given, prepared);
+        tick(&mut app);
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        assert!(form.pipe.as_ref().unwrap().generator.is_some());
+        // 40 x 30 in sixteen segments is 5, 3, 5 and 3: two layers of 16 side faces and two caps of 5 by 3.
+        assert_eq!(form.cage.faces.len(), 2 * 16 + 2 * 15);
+        assert!(form.pipe_segments.is_empty());
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        pipe_panel::set_extrude_distance_for_test(&mut state, "0");
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.prototype.invalid_number"));
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), original);
+        assert!(!matching(&app));
+    }
+    #[test]
     fn pipe_panel_requires_reselection_for_missing_saved_sketches_and_edges() {
         use solidcraft_engine::doc::forms::{NamedEdge, Pipe, PipeSource};
         use solidcraft_feature_forms::pipe_network::PipeSettings;
@@ -1682,7 +1725,7 @@ mod tests {
 
         let missing_sketch = PipeSource::Sketch { sketch: u64::MAX.into(), curves: vec!["missing".into()] };
         app.session.forms_prototype.as_mut().unwrap().pipe =
-            Some(Box::new(Pipe { source: missing_sketch, settings: PipeSettings::default(), follow_path: true }));
+            Some(Box::new(Pipe { source: missing_sketch, settings: PipeSettings::default(), follow_path: true, generator: None }));
         start(&mut app, Mode::Pipe);
         let source_required = tr!(app, "forms.prototype.pipe_source_required").to_owned();
         let state = app.forms_prototype.tool_panel.take().unwrap();
@@ -1696,14 +1739,14 @@ mod tests {
         edges.push(NamedEdge { name: "missing edge".into(), pick: Vec3::new(1000.0, 1000.0, 1000.0) });
         let missing_edge = PipeSource::Edges { body, edges };
         app.session.forms_prototype.as_mut().unwrap().pipe =
-            Some(Box::new(Pipe { source: missing_edge.clone(), settings: PipeSettings::default(), follow_path: true }));
+            Some(Box::new(Pipe { source: missing_edge.clone(), settings: PipeSettings::default(), follow_path: true, generator: None }));
         start(&mut app, Mode::Pipe);
         let state = app.forms_prototype.tool_panel.take().unwrap();
         assert_eq!(params(&app, &state).unwrap_err(), source_required);
         cancel(&mut app);
 
         app.session.forms_prototype.as_mut().unwrap().pipe =
-            Some(Box::new(Pipe { source: missing_edge, settings: PipeSettings::default(), follow_path: false }));
+            Some(Box::new(Pipe { source: missing_edge, settings: PipeSettings::default(), follow_path: false, generator: None }));
         start(&mut app, Mode::Pipe);
         let mut state = app.forms_prototype.tool_panel.take().unwrap();
         let values = params(&app, &state).unwrap();

@@ -38,9 +38,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui_kit::scope(&mut content, |ui| {
                 let profile = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
                 let pipe = app.session.forms_prototype.as_ref().is_some_and(|f| f.pipe.is_some());
+                let extrude = extruded(app);
                 let imported = app.session.forms_prototype.as_ref().is_some_and(|f| f.imported.is_some());
                 ui.heading(app.tr(if profile {
                     msg!("forms.prototype.surface_edit_title")
+                } else if extrude {
+                    msg!("forms.extrude.edit_title")
                 } else if pipe {
                     msg!("forms.prototype.pipe_edit_title")
                 } else if imported {
@@ -376,8 +379,18 @@ fn primitive(app: &mut SolveApp, ui: &mut egui::Ui) {
     if r.clicked() {
         tool_panel::start(app, tool_panel::Mode::Pipe);
     }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.extrude.create"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_create_extrude", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::Extrude);
+    }
+}
+/// Whether the open Form is an extruded profile (Form Extrude) and not a pipe along its source.
+fn extruded(app: &SolveApp) -> bool {
+    app.session.forms_prototype.as_ref().and_then(|f| f.pipe.as_ref()).is_some_and(|pipe| pipe.generator.is_some())
 }
 fn pipe_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let extrude = extruded(app);
     if let Some(pipe) = app.session.forms_prototype.as_ref().and_then(|f| f.pipe.as_ref()) {
         let source = match &pipe.source {
             solidcraft_engine::doc::forms::PipeSource::Sketch { sketch, .. } => app
@@ -388,16 +401,20 @@ fn pipe_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .unwrap_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned()),
             solidcraft_engine::doc::forms::PipeSource::Edges { body, .. } => body.0.clone(),
         };
-        ui.label(tr!("forms.prototype.pipe_summary", source = &source));
-        ui.add(
-            egui::Label::new(if pipe.follow_path { tr!(app, "forms.prototype.pipe_parametric") } else { tr!(app, "forms.prototype.pipe_sculpted") })
-                .wrap(),
-        );
+        ui.label(if extrude { tr!("forms.extrude.summary", source = &source) } else { tr!("forms.prototype.pipe_summary", source = &source) });
+        let status = match (pipe.follow_path, extrude) {
+            (true, false) => tr!(app, "forms.prototype.pipe_parametric"),
+            (true, true) => tr!(app, "forms.extrude.parametric"),
+            (false, false) => tr!(app, "forms.prototype.pipe_sculpted"),
+            (false, true) => tr!(app, "forms.extrude.sculpted"),
+        };
+        ui.add(egui::Label::new(status).wrap());
     }
-    let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.pipe_settings"), crate::ui_kit::Button::Normal);
+    let label = if extrude { tr!(app, "forms.extrude.settings") } else { tr!(app, "forms.prototype.pipe_settings") };
+    let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
     crate::scenario::publish_handle("forms_pipe_settings", r.rect.center());
     if r.clicked() {
-        tool_panel::start(app, tool_panel::Mode::Pipe);
+        tool_panel::start(app, if extrude { tool_panel::Mode::Extrude } else { tool_panel::Mode::Pipe });
     }
 }
 fn surface_settings(app: &mut SolveApp, ui: &mut egui::Ui) {

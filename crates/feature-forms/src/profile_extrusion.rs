@@ -1,0 +1,177 @@
+//! Form Extrude: one closed, flat profile of sketch curves or CAD edges extruded into an
+//! editable cage. The cage is cad-geom's (`cad_geom::cage_profile`); here are the settings a
+//! design saves and the words of a refusal.
+use super::pipe_network::{Chain, PathEdge};
+use super::{Cage, EdgeCrease, Result, bad};
+use cad_geom::cage_profile::{self, Extrusion, Refused};
+use cad_values::Vec3;
+use serde::{Deserialize, Serialize};
+
+/// The sharpness that keeps an edge sharp at every level.
+const SHARP: f64 = 10.0;
+
+/// How a profile is extruded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExtrudeSettings {
+    /// The distance along the normal of the profile's plane in mm, 0.001 to 10000 either way.
+    pub distance: f64,
+    /// Half of the distance to each side of the profile.
+    pub symmetric: bool,
+    /// Segments around the profile, 3 to 256. Closed ends raise an odd number by one.
+    pub segments: usize,
+    /// Segments along the distance, 1 to 64.
+    pub layers: usize,
+    /// The change of direction in degrees, 1 to 180, above which the profile has a sharp corner.
+    pub corner_angle: f64,
+    /// Close both ends.
+    pub caps: bool,
+}
+
+impl Default for ExtrudeSettings {
+    fn default() -> Self {
+        Self { distance: 20.0, symmetric: false, segments: 16, layers: 2, corner_angle: 30.0, caps: true }
+    }
+}
+
+impl ExtrudeSettings {
+    fn extrusion(&self) -> Extrusion {
+        Extrusion {
+            distance: self.distance,
+            symmetric: self.symmetric,
+            segments: self.segments,
+            layers: self.layers,
+            corner_angle: self.corner_angle,
+            caps: self.caps,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.extrusion().in_range() { Ok(()) } else { Err(refusal(Refused::Settings)) }
+    }
+
+    /// The cage of the profile that `chains` join from `edges`: a prepared source's edges and
+    /// its chains. The profile goes along the normal of its plane, the one of the two that
+    /// points along `toward` when that is given (a sketch plane's normal).
+    pub fn build(&self, edges: &[PathEdge], chains: &[Chain], toward: Option<Vec3>) -> Result<Cage> {
+        let [chain] = chains else {
+            return Err(bad(&format!("a Form Extrude profile is one closed loop, and these curves make {} separate runs", chains.len())));
+        };
+        let paths = chain
+            .edges
+            .iter()
+            .map(|&(edge, forward)| edges.get(edge).map(|edge| (edge.points.as_slice(), forward)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad("the profile lost a source curve"))?;
+        let built = cage_profile::extruded(&paths, toward, &self.extrusion()).map_err(refusal)?;
+        let edge_creases = built.creases.into_iter().map(|edge| EdgeCrease { edge, sharpness: SHARP }).collect();
+        let cage = Cage { points: built.points, faces: built.faces, edge_creases, vertex_creases: Vec::new() };
+        cage.validate()?;
+        Ok(cage)
+    }
+}
+
+fn refusal(refused: Refused) -> super::SubdivisionError {
+    match refused {
+        Refused::Settings => bad("Form Extrude takes a distance of 0.001 to 10000 mm either way, 3 to 256 segments around the profile, \
+             1 to 64 along the distance and a corner angle of 1 to 180 degrees"),
+        Refused::Source => bad("the profile has too many points for Form Extrude, or a point that is not finite or lies beyond 100000 mm"),
+        Refused::Open => bad("a Form Extrude profile is one closed loop: these curves leave it open"),
+        Refused::NotFlat => bad("a Form Extrude profile lies in one plane and encloses an area"),
+        Refused::Corners(corners) => bad(&format!(
+            "the profile has {corners} sharp corners and each takes a segment: use at least {corners} segments, or a larger corner angle"
+        )),
+        Refused::Crowded => bad("two neighbouring points of the extruded profile fall together: use fewer segments"),
+        Refused::InwardCorner => {
+            bad("closed ends need a profile without a sharp corner that turns inward: turn Close ends off and close the Form with Fill Hole")
+        }
+        Refused::Cap => bad("the ends of this profile cannot be closed with one grid of quads without folding: \
+             try another number of segments, or turn Close ends off and close them with Fill Hole"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(key: &str, points: &[[f64; 2]]) -> PathEdge {
+        PathEdge { key: key.into(), points: points.iter().map(|&[x, y]| Vec3::new(x, y, 0.0)).collect() }
+    }
+
+    fn chain(edges: &[(usize, bool)], closed: bool) -> Chain {
+        Chain { key: "profile".into(), edges: edges.to_vec(), nodes: [0, 0], closed }
+    }
+
+    /// A 40 by 30 rectangle: its bottom and right sides forward, its top and left sides stored
+    /// against the way the chain runs.
+    fn rectangle() -> (Vec<PathEdge>, Chain) {
+        let edges = vec![
+            edge("a", &[[0.0, 0.0], [40.0, 0.0]]),
+            edge("b", &[[40.0, 0.0], [40.0, 30.0]]),
+            edge("c", &[[0.0, 30.0], [40.0, 30.0]]),
+            edge("d", &[[0.0, 0.0], [0.0, 30.0]]),
+        ];
+        (edges, chain(&[(0, true), (1, true), (2, false), (3, false)], true))
+    }
+
+    #[test]
+    fn a_rectangle_becomes_a_valid_cage_with_sharp_corners_and_rims() {
+        let (edges, chain) = rectangle();
+        let settings = ExtrudeSettings { distance: 10.0, segments: 14, ..Default::default() };
+        let cage = settings.build(&edges, &[chain], Some(Vec3::Z)).unwrap();
+        // Three rings of 14 and two caps of 4 by 3 quads with 3 by 2 controls inside; four
+        // corner columns over two layers and two rims of 14 edges, all fully sharp.
+        assert_eq!((cage.points.len(), cage.faces.len()), (3 * 14 + 2 * 6, 2 * 14 + 2 * 12));
+        assert_eq!(cage.edge_creases.len(), 4 * 2 + 2 * 14);
+        assert!(cage.edge_creases.iter().all(|crease| crease.sharpness == 10.0));
+        assert!(cage.vertex_creases.is_empty());
+        // The third side is read backwards: the ring goes on from (40, 30) to (30, 30).
+        assert_eq!(cage.points[7], Vec3::new(40.0, 30.0, 0.0));
+        assert_eq!(cage.points[8], Vec3::new(30.0, 30.0, 0.0));
+        assert!(cage.points.iter().all(|point| (0.0..=10.0).contains(&point.z)));
+    }
+
+    #[test]
+    fn refusals_name_what_the_profile_or_the_settings_lack() {
+        let (edges, closed) = rectangle();
+        let settings = ExtrudeSettings::default();
+        let message = |result: Result<Cage>| result.unwrap_err().to_string();
+        let open = chain(&[(0, true), (1, true), (2, false)], false);
+        assert!(message(settings.build(&edges, std::slice::from_ref(&open), None)).contains("leave it open"));
+        assert!(message(settings.build(&edges, &[open, closed.clone()], None)).contains("2 separate runs"));
+        assert!(message(settings.build(&edges, &[], None)).contains("0 separate runs"));
+        let lost = chain(&[(0, true), (9, true)], true);
+        assert!(message(settings.build(&edges, &[lost], None)).contains("lost a source curve"));
+        let few = ExtrudeSettings { segments: 3, caps: false, ..Default::default() };
+        assert!(message(few.build(&edges, std::slice::from_ref(&closed), None)).contains("at least 4 segments"));
+        for wrong in [
+            ExtrudeSettings { distance: 0.0, ..Default::default() },
+            ExtrudeSettings { segments: 257, ..Default::default() },
+            ExtrudeSettings { layers: 0, ..Default::default() },
+            ExtrudeSettings { corner_angle: 181.0, ..Default::default() },
+        ] {
+            assert!(message(wrong.validate().map(|()| Cage::default())).contains("0.001 to 10000 mm"));
+            assert!(message(wrong.build(&edges, std::slice::from_ref(&closed), None)).contains("0.001 to 10000 mm"));
+        }
+        // An L has a sharp corner that turns inward. An arrowhead read without sharp corners is a
+        // ring of four controls, of which one lies inside the other three: its one quad folds.
+        let l_shape = edge("l", &[[0.0, 0.0], [40.0, 0.0], [40.0, 10.0], [10.0, 10.0], [10.0, 30.0], [0.0, 30.0], [0.0, 0.0]]);
+        let whole = chain(&[(0, true)], true);
+        assert!(message(settings.build(&[l_shape], std::slice::from_ref(&whole), None)).contains("corner that turns inward"));
+        let dart = edge("dart", &[[0.0, 0.0], [10.0, 5.0], [0.0, 10.0], [3.0, 5.0], [0.0, 0.0]]);
+        let smooth = ExtrudeSettings { segments: 4, corner_angle: 180.0, ..Default::default() };
+        assert!(message(smooth.build(&[dart], &[whole], None)).contains("without folding"));
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn settings_save_every_value_and_read_missing_ones_as_the_defaults() {
+        let settings = ExtrudeSettings { distance: -5.0, symmetric: true, segments: 8, layers: 1, corner_angle: 45.0, caps: false };
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved, serde_json::json!({"distance": -5.0, "symmetric": true, "segments": 8, "layers": 1, "corner_angle": 45.0, "caps": false}));
+        assert_eq!(serde_json::from_value::<ExtrudeSettings>(saved).unwrap(), settings);
+        let defaults: ExtrudeSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(defaults, ExtrudeSettings { distance: 20.0, symmetric: false, segments: 16, layers: 2, corner_angle: 30.0, caps: true });
+        assert!(serde_json::from_value::<ExtrudeSettings>(serde_json::json!({"spacing": "uniform"})).is_err());
+    }
+}
