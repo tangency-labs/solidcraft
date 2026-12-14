@@ -2993,6 +2993,74 @@ fn a_thin_plate_end_moves_inward_along_its_length() {
     assert_offset_plane(&b, &o, &record, [29.98, 0.004, 10.0], [1.0, 0.0, 0.0]);
 }
 
+/// An off-axis cut leaves two ends on a thin annulus. On one end, a straight
+/// inward ray can enter the bore before it reaches the requested depth.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_planar_cut_moves_inward_along_a_thin_ring() {
+    all_fixes();
+    let (outer, inner, height, cut) = (25.0, 23.0, 15.0, 15.0);
+    let ring = crate::boolean::boolean(
+        make_cylinder([0.0; 3], outer, height).unwrap(),
+        make_cylinder([0.0; 3], inner, height).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let tool = crate::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [cut, 0.0, 0.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [0.0, 0.0, 1.0],
+        },
+        domain: [[-outer, outer], [-height, 2.0 * height]],
+    };
+    let mid = |x: f64| 0.5 * (f64::sqrt(outer * outer - x * x) + f64::sqrt(inner * inner - x * x));
+    let ring_segment = |x| disc_segment(outer, x) - disc_segment(inner, x);
+    let outward = [1.0, 0.0, 0.0];
+    for (distance, moved) in [(3.5, 11.5), (4.0, 11.0), (6.0, 9.0), (10.0, 5.0)] {
+        let (body, _) = crate::split::split_body(&ring, &tool).unwrap().unwrap();
+        let o = order(&body);
+        let end = through(&body, &o, [cut, mid(cut), height / 2.0]);
+        offset_faces(&body, &o, &[end], -distance).unwrap();
+
+        let (record, o) = body.to_record().unwrap();
+        assert_eq!(record.shells.len(), 1);
+        assert_eq!(body.counts().unwrap(), [6, 12, 8]);
+        body.check_solid().unwrap();
+        assert_offset_plane(
+            &body,
+            &o,
+            &record,
+            [moved, mid(moved), height / 2.0],
+            outward,
+        );
+        assert_offset_plane(&body, &o, &record, [cut, -mid(cut), height / 2.0], outward);
+        // The two cuts each remove half of an annular circular segment.
+        let expected = height
+            * (PI * (outer * outer - inner * inner)
+                - 0.5 * (ring_segment(cut) + ring_segment(moved)));
+        assert!(rel(volume(&body), expected) < 1e-9);
+    }
+}
+
+#[test]
+fn a_planar_face_moves_past_the_middle_of_a_block() {
+    all_fixes();
+    let b = block();
+    // The bottom becomes the nearest boundary before the top reaches z = 2.
+    moved_to(
+        &b,
+        &[[15.0, 10.0, 10.0]],
+        -8.0,
+        30.0 * 20.0 * 2.0,
+        [6, 12, 8],
+    );
+    let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_offset_plane(&b, &o, &record, [15.0, 10.0, 2.0], [0.0, 0.0, 1.0]);
+}
+
 /// A split can leave a planar cap's UV domain much larger than its trim. Load the cap with
 /// wider plane parameters around its unchanged 30 by 20 mm rectangle.
 #[test]
