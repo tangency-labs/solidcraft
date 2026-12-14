@@ -1,0 +1,8 @@
+{
+  "en": {
+    "ui.weld.notice.stack_differs": "Spot {spot} goes through {sheets} ({count}T), the first spot through {first} ({first_count}T)."
+  },
+  "de": {
+    "ui.weld.notice.stack_differs": "Punkt {spot} geht durch {sheets} ({count}T), der erste Punkt durch {first} ({first_count}T)."
+  }
+}

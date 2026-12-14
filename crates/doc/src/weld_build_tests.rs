@@ -651,6 +651,39 @@ fn a_part_found_apart_under_a_one_click_spot_is_not_of_its_stack() {
     }
 }
 
+/// #24180 W49: two spots from one click each on the upper sheet's top, no sheet below named, over
+/// a third sheet flush under the lower one on the left half only (x from -20 to 0). The left spot
+/// goes through three sheets (3T), the right one through two (2T): both build, and the weld tells
+/// the right spot's stack against the first's, each by its parts' names, top sheet first. Spots
+/// that all go through the same sheets tell nothing.
+#[test]
+fn spots_through_different_sheet_stacks_say_so() {
+    let [lower, upper] = sheets(false);
+    let bottom = block([-20.0, -20.0, -1.0], [0.0, 20.0, 0.0]);
+    let parts = [("lower", &lower), ("upper", &upper), ("bottom", &bottom)];
+    let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
+    let weld = |points: &[[f64; 3]]| {
+        let picks = points.iter().map(|&p| face("upper", top, p)).collect();
+        build_weld(&saved("spot", &[("d", 5.0)], vec![("point", picks)], |_| {}), &parts).unwrap_or_else(|e| panic!("{points:?}: {e}"))
+    };
+    let mixed = weld(&[[-8.0, -6.0, 2.5], [8.0, 6.0, 2.5]]);
+    assert!(!mixed.bodies.is_empty());
+    let differs: Vec<_> = mixed.notices.iter().filter(|n| matches!(n, WeldNotice::StackDiffers { .. })).collect();
+    let names = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        differs,
+        vec![&WeldNotice::StackDiffers { spot: 2, sheets: names(&["upper", "lower"]), first: names(&["upper", "lower", "bottom"]) }],
+        "{:?}",
+        mixed.notices
+    );
+    let told = differs[0].told().expect("told");
+    assert_eq!((told.code, told.values.clone()), ("stack_differs", vec![("spot", 2.0), ("count", 2.0), ("first_count", 3.0)]));
+    for same in [[[-8.0, -6.0, 2.5], [-12.0, 6.0, 2.5]], [[8.0, -6.0, 2.5], [12.0, 6.0, 2.5]]] {
+        let got = weld(&same);
+        assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::StackDiffers { .. })), "{same:?}: {:?}", got.notices);
+    }
+}
+
 /// W24 wiring review: a spot under an upper sheet tilted 5° about y through the spot (touching
 /// it there), picked on the lower sheet's underside, is built exactly on the faces (the curved
 /// site's bodies, the pin cut by the tilted face) and tells both of the upper sheet's faces
