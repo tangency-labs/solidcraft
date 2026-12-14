@@ -1162,9 +1162,12 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
             let state = crate::open_meshing::session_world(&app.session);
             solidcraft_engine::doc::construct::sketch_point_position(&state, sketch, point)
         }
-        Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
-            .into_iter()
-            .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point)),
+        // A component's origin is no construction feature: its key names the placement (#32392).
+        Sel::ConstructionPoint { name, feature } => app.session.origin_point(name).or_else(|| {
+            solidcraft_engine::view::construction_points(&app.session)
+                .into_iter()
+                .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point))
+        }),
         _ => None,
     }
 }
