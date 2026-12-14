@@ -89,7 +89,7 @@ impl Protocol for SolidCraft {
 
     fn is_read_only(&self, method: &str, params: &Value) -> bool {
         match method {
-            "document.revision" | "document.selection" | "mcp.options" => true,
+            "document.revision" | "document.selection" | "mcp.options" | "mcp.docked.tools" => true,
             "engine.execute" | "command" => {
                 params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).is_some_and(|c| {
                     matches!(c, "document.list" | "document.revision" | "document.selection" | "engine.commands" | "engine.describe")
@@ -118,6 +118,7 @@ impl Protocol for SolidCraft {
             "joint_drive": true,
             "joint_pose": true,
             "assistant_bridge": true,
+            "docked_tools": true,
         })
     }
 }

@@ -398,7 +398,8 @@ fn is_in_command_list(command: &str, list: &[&str]) -> bool {
 /// behind a loading document (`doc.open new_tab`) or queued edit.
 pub(crate) fn is_read_only_request(req: &ControlRequest) -> bool {
     match req.method.as_str() {
-        "document.inspect" | "document.revision" | "document.selection" | "ui.help" | "mcp.options" | "engine.commands" | "engine.describe" => true,
+        "document.inspect" | "document.revision" | "document.selection" | "ui.help" | "mcp.options" | "mcp.docked.tools" | "engine.commands"
+        | "engine.describe" => true,
         "ui.documents" => req.params.get("action").is_none_or(|a| a.is_null() || a.as_str() == Some("list")),
         "engine.execute" | "command" => executed(&req.params).is_some_and(|(command, _)| {
             // Read-only commands match by name first: some (`body.list`) are not engine specs.

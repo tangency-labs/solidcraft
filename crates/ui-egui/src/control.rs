@@ -73,6 +73,9 @@ pub(crate) use solidcraft_control::{ControlRequest, ControlResponse, DOCUMENT_WA
 /// change made in either goes out in that frame.
 pub(crate) fn publish_design(app: &mut SolveApp, watch: &DocumentWatch) {
     app.finish_module_replies();
+    if app.docked_tools.take_change() {
+        watch.post(solidcraft_control::DOCKED_TOOLS_CHANGED, json!({}));
+    }
     if !watch.subscribed() {
         app.open_designs_seen = None;
         return;
@@ -991,13 +994,34 @@ fn save_off_thread(app: &SolveApp, req: &ControlRequest) -> Option<&'static str>
     (!waits).then_some(id)
 }
 
+/// The reply to a request answered after its frame: `result`, or its error.
+fn reply(result: Result<Value, String>) -> Value {
+    match wrap(result) {
+        Outcome::Done(reply) => reply,
+        Outcome::Screenshot { .. } | Outcome::Deferred => Value::Null,
+    }
+}
+
+/// `mcp.docked.call`: start the docked app's tool and answer when it does.
+fn docked_call(app: &mut SolveApp, req: &ControlRequest) -> Outcome {
+    let q: params::DockedCall = match params::parse(&req.params) {
+        Ok(q) => q,
+        Err(e) => return err(e),
+    };
+    let sender = req.reply.clone();
+    let answer: crate::docked_tools::Answer = Box::new(move |result| {
+        let _ = sender.send(reply(result));
+    });
+    match app.docked_tools.call(&q.app, &q.name, q.arguments, answer) {
+        Ok(()) => Outcome::Deferred,
+        Err(e) => err(e),
+    }
+}
+
 /// The reply to an agent's save written off the window thread, as `dispatch` and
 /// `dispatch_checked` give it for one written here.
 pub(crate) fn save_reply(result: Result<Value, String>, level: Option<ParamCheck>) -> Value {
-    let mut reply = match wrap(result) {
-        Outcome::Done(reply) => reply,
-        Outcome::Screenshot { .. } | Outcome::Deferred => Value::Null,
-    };
+    let mut reply = reply(result);
     if let (Some(level), Value::Object(o)) = (level, &mut reply) {
         o.insert("param_check".into(), json!(level.name()));
     }
@@ -1111,6 +1135,9 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
     };
     if let Some(id) = docked_command(req) {
         return dock_request(app, req, id, scope, level);
+    }
+    if req.method == "mcp.docked.call" {
+        return docked_call(app, req);
     }
     if matches!(req.method.as_str(), "assistant.wait" | "ui.intent") {
         let mut p = req.params.clone();
@@ -1337,6 +1364,8 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "control.joint_pose" => ok(crate::control_joint_pose::snapshot(app)),
         // What the MCP server bridged to this app shapes its output with (Preferences › AI).
         "mcp.options" => ok(json!({"compact": app.preferences.mcp_compact})),
+        // The tools of the apps docked in this window, for the MCP server to offer its agents.
+        "mcp.docked.tools" => ok(app.docked_tools.listing()),
         "ui.messages" => ok(crate::messages::control(app, p)),
         "ui.inspect" => ui_inspect(app),
         "ui.describe" => with(p, |q| wrap(app.describe_modules(ctx, q))),
