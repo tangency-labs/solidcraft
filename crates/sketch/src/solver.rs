@@ -6325,7 +6325,13 @@ fn solve_inner(
             }
             report_flips = true;
         }
-        // A line that came out turned round (kept from the one-jump solve, or turned by the walk),
+        let (its, kept) = keep_symmetry_lengths(sk, &lay, &sub, vars, &mut x, &x0, &col, edit.as_ref(), budget, give_up);
+        iterations += its;
+        if let Some(r) = kept {
+            residual = r;
+        }
+        // After the symmetry lengths are kept, so what is named is the state that is returned:
+        // a line that came out turned round (kept from the one-jump solve, or turned by the walk),
         // and the line that came nearest to zero where the walk was asked for and did not arrive,
         // are named: the edit is not refused, but the sketch should be looked at.
         if let Some(edit) = &edit
@@ -6356,11 +6362,6 @@ fn solve_inner(
                     turned.push(text);
                 }
             }
-        }
-        let (its, kept) = keep_symmetry_lengths(sk, &lay, &sub, vars, &mut x, &x0, &col, edit.as_ref(), budget, give_up);
-        iterations += its;
-        if let Some(r) = kept {
-            residual = r;
         }
         if report_flips
             && residual < ACCEPT
@@ -6799,7 +6800,8 @@ fn solve_inner(
         failing,
         folded,
         continuations,
-        turned,
+        // A failed solve names no turn: its warning is its failure.
+        turned: if status == SolveStatus::Solved { turned } else { Vec::new() },
         point_determined,
         curve_determined,
         redundant,

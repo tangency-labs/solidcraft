@@ -2400,6 +2400,12 @@ fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
 /// parameter `X`), and a point R held 20 from Q and 4 from the line, with no side given.
 /// Returns the session and the sketch feature.
 fn turning_line_session() -> (Session, u64) {
+    turning_line_session_with(false)
+}
+
+/// The same, with (`apart`) a triangle of three more points in the same sketch, its sides 10, 10
+/// and `Y`: its second part fails to solve when `Y` is made longer than the other two together.
+fn turning_line_session_with(apart: bool) -> (Session, u64) {
     let mut s = Session::default();
     let k = |name: &str| format!("sketch.constraint.{name}");
     run(&mut s, "parameters.add", json!({"name": "X", "expression": "116 mm"}));
@@ -2418,6 +2424,16 @@ fn turning_line_session() -> (Session, u64) {
     run(&mut s, "sketch.dimension", json!({"entities": ["p2", "p3"], "type": "distance", "value": "20 mm"}));
     run(&mut s, "sketch.dimension", json!({"entities": ["p3", "l2"], "type": "distance", "value": "4 mm"}));
     run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "X"}));
+    if apart {
+        run(&mut s, "parameters.add", json!({"name": "Y", "expression": "10 mm"}));
+        run(&mut s, "sketch.point", json!({"point": [-50.0, -50.0]}));
+        run(&mut s, &k("fix"), json!({"entity": "p4", "fixed": true}));
+        run(&mut s, "sketch.point", json!({"point": [-40.0, -50.0]}));
+        run(&mut s, "sketch.point", json!({"point": [-45.0, -41.34]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["p4", "p5"], "type": "distance", "value": "10 mm"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["p5", "p6"], "type": "distance", "value": "10 mm"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["p4", "p6"], "type": "distance", "value": "Y"}));
+    }
     run(&mut s, "sketch.finish", json!({}));
     let feature = s.doc.find_feature("Turning").map(|f| f.id).unwrap_or_default();
     (s, feature)
@@ -2437,4 +2453,25 @@ fn a_size_that_turns_a_line_round_warns_with_its_name_and_a_size_that_does_not_s
     let (mut s, feature) = turning_line_session();
     run(&mut s, "parameters.change", json!({"name": "X", "expression": "110 mm"}));
     assert_eq!(warning(&s, feature), None);
+}
+
+#[test]
+fn a_sketch_that_fails_to_solve_gets_no_turned_line_warning() {
+    let warning = |s: &Session, feature: u64| s.model.result(feature).and_then(|r| r.warning.clone());
+    let (mut s, feature) = turning_line_session_with(true);
+    assert_eq!(warning(&s, feature), None);
+    run(&mut s, "config.configure", json!({"params": ["X", "Y"]}));
+    // One part of the sketch cannot close (its sides are 10, 10 and 25); in the second row the
+    // other part also turns a line round.
+    run(&mut s, "config.row", json!({"name": "Open", "values": {"param:Y": "25 mm"}}));
+    run(&mut s, "config.row", json!({"name": "OpenTurned", "values": {"param:Y": "25 mm", "param:X": "95 mm"}}));
+    run(&mut s, "config.activate", json!({"row": "Open"}));
+    let failed = warning(&s, feature);
+    assert!(failed.is_some(), "the open triangle is a failure");
+    // The strict switch compares the failure texts before and after: the turn must not change
+    // them, or a switch that works today is refused.
+    run(&mut s, "config.activate", json!({"row": "OpenTurned", "refuse_failures": true}));
+    let after = warning(&s, feature);
+    assert!(after.as_deref().is_some_and(|w| !w.contains("turned round")), "{after:?}");
+    assert_eq!(after, failed);
 }
