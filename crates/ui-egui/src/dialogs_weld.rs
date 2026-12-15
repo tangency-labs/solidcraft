@@ -374,7 +374,14 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             Err(why) => show_preview(state, Err(why)),
         }
     }
+    // (read before the result: a thread that has ended leaves its slot to this panel alone)
+    let ended = state.jobs.build.as_ref().is_some_and(|(_, slot)| Arc::strong_count(slot) == 1);
     let built = state.jobs.build.as_ref().and_then(|(key, slot)| take(slot).map(|b| (key.clone(), b)));
+    if ended && built.is_none() {
+        // the build broke off with no answer: said, and the next change is previewed again
+        state.jobs.build = None;
+        show_preview(state, Err("the weld could not be built: change a setting to try again".into()));
+    }
     if let Some((key, built)) = built {
         state.jobs.build = None;
         if key == state.previewed {
@@ -1312,7 +1319,8 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     }
     if follow_picks(app, d) {
         // look again for the type or the preview's beads worked out off the window thread
-        host.request_frame_after(std::time::Duration::from_millis(30));
+        // (soon: a preview is often ready within a few milliseconds)
+        host.request_frame_after(std::time::Duration::from_millis(5));
     }
     chips(d, false);
     if let Kind::Weld(state) = &mut d.kind {

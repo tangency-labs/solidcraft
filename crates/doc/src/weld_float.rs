@@ -42,6 +42,11 @@
 //! arcs, which the kernel would not unite piece by piece). The kernel's sweep along the curve itself is fitted,
 //! not proved, so it is not used.
 //!
+//! A run of many such pieces is swept as one smooth solid, a face for each side of the section
+//! along all of it ([`sweep_smooth`]), within [`SMOOTH_TOL`] of the pieces' own sweep: the exact
+//! sweep makes a face a side for every piece, and along a long spline's hundreds of arcs took
+//! seconds and drew a line across the bead at each.
+//!
 //! A 3D sketch's spline that lies in a plane is the same sketch curve on it ([`PathSeg::flat`]) and
 //! is followed as one; one that does not is followed by arcs in space, proved the same way
 //! ([`cad_geom::arc_fit::fit_arcs`]). Along them the section turns only as the path does (it is
@@ -49,9 +54,9 @@
 //!
 //! # Not covered
 //!
-//! A smooth closed 3D path that leaves its plane comes back to its start with the section turned
-//! about the path, and the weld's two ends do not match there: shortcut: no check, turn the section
-//! back evenly along the path if such a path turns up. An overlap at a corner longer than the pieces beside it is united like any other,
+//! A smooth closed 3D path of few pieces that leaves its plane comes back to its start with the
+//! section turned about the path, and the weld's two ends do not match there (one of many pieces has
+//! that turn taken back evenly along it): shortcut: no check. An overlap at a corner longer than the pieces beside it is united like any other,
 //! with no notice (Q199 asks for one): shortcut: no check of a piece's length against its
 //! corners' overlap, add one if such a path turns up.
 
@@ -59,8 +64,8 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{
-    Body, BoolOp, ChannelFill, FillFailure, FillOptions, KernelError, PathSeg, affine, boolean, extrude_planar_regions, fill_channel, half_space,
-    planar_regions_boolean, profiles, revolve_whole, sweep, union_all,
+    Body, BoolOp, ChannelFill, FillFailure, FillOptions, KernelError, PathEnd, PathSeg, affine, boolean, extrude_planar_regions, fill_channel,
+    half_space, planar_regions_boolean, profiles, revolve_whole, sweep, sweep_smooth, union_all,
 };
 
 /// A floating weld's section, in the plane square to the path at its start (`x` left of the path,
@@ -113,7 +118,9 @@ pub enum FloatRefusal {
     FreeCurve { piece: usize },
     /// Arc `piece` turns tighter than the section reaches toward its centre: its `radius` is no
     /// more than `reach`, so the section would cross the arc's axis.
-    #[error("arc {piece} of the path (radius {radius:.2}) turns tighter than the weld reaches toward its centre ({reach:.2})")]
+    #[error(
+        "the path has a bend of radius {radius:.2} mm, tighter than the weld reaches toward its centre ({reach:.2} mm): make the weld smaller or the bend wider"
+    )]
     ArcTighterThanSection { piece: usize, radius: f64, reach: f64 },
     /// The section cannot be filled as asked ([`FillFailure`]); `fit` is the nearest size that
     /// builds, where there is one.
@@ -131,6 +138,14 @@ pub enum FloatRefusal {
 }
 
 type Result<T> = std::result::Result<T, FloatRefusal>;
+
+/// How far (mm) a run of many pieces swept smoothly may stray from the pieces' exact sweep: the
+/// kernel's fit tolerance, as the pieces themselves may from their curve.
+const SMOOTH_TOL: f64 = FREE_CURVE_TOL;
+
+/// The fewest pieces a run is swept smoothly for: a few drawn lines and arcs keep their own exact
+/// faces (planes, cylinders, cones).
+const SMOOTH_PIECES: usize = 8;
 
 /// How closely a floating weld follows a sketch's spline or conic, flat or 3D (mm): the lines and arcs it is
 /// carried along are proved to lie within this of the curve, both ways. The planar fit's
@@ -654,7 +669,9 @@ pub fn sub_path(path: &[PathSeg], [from, to]: [f64; 2]) -> Result<Vec<PathSeg>> 
 /// [`float_weld`] with its start's and its last end's shapes `ends`, as a fillet's on parts are
 /// ([`End`]): tapered, a 45-degree ramp down to the path as long as the bead is high; rounded, down
 /// to the path within one bead reach. An end shorter than that (half the weld, or the path's last
-/// piece) is shaped within what there is. A path that closes has no ends.
+/// piece) is shaped within what there is. A path that closes has no ends. A fillet along a smooth
+/// path of many pieces (a spline) shrinks whole toward the path over the same lengths, however short
+/// the pieces, built into its one solid ([`sweep_smooth`]): no cut and no union.
 ///
 /// # Errors
 /// As [`float_weld`]'s.
@@ -672,6 +689,19 @@ pub fn float_weld_ended(path: &[PathSeg], up: [f64; 3], section: &FloatSection, 
     }
     let fill = fill_section(section, options)?;
     let shape = EndShape::of(section, &fill.region)?;
+    if path.len() >= SMOOTH_PIECES && matches!(section, FloatSection::Fillet { .. }) {
+        let smooth = |end: End| match end {
+            End::Square => PathEnd::Square,
+            End::Taper => PathEnd::Taper((shape.high - shape.low).min(length / 2.0)),
+            _ => PathEnd::Round(shape.reach.min(length / 2.0)),
+        };
+        let (start, along) = station(&path, 0.0)?;
+        let [t, n] = affine::orthonormal_axes(along.into(), up)?;
+        let plane = Plane { origin: start, x: left_of(t.into(), n.into())?, y: n.into() };
+        if let Ok(Some(weld)) = sweep_smooth(&plane, &fill.region, &path, SMOOTH_TOL, ends.map(smooth)) {
+            return Ok(FloatWeld { welds: vec![weld], fill, notes: Vec::new() });
+        }
+    }
     let long = |end: End, piece: &PathSeg| -> Result<f64> {
         let wanted = match end {
             End::Square => 0.0,
@@ -993,12 +1023,26 @@ fn lines_and_arcs(path: &[PathSeg]) -> Result<(Vec<PathSeg>, Vec<usize>)> {
     Ok((out, from))
 }
 
-/// The bodies of `run`, pieces that carry on one another tangent, each with its section's plane:
-/// one piece extruded (a line) or turned (an arc), as exact as it is; several swept as one body
+/// The bodies of `run`, pieces that carry on one another tangent, each with its section's plane: a
+/// run of many, a spline's fitted arcs, as one smooth solid of few faces ([`sweep_smooth`]); else, or
+/// where it cannot be swept so, its exact sweep ([`exact_bodies`]).
+fn run_bodies(region: &Region2, run: &[(PathSeg, Plane)]) -> Result<Vec<Body>> {
+    if run.len() >= SMOOTH_PIECES
+        && let Some((_, plane)) = run.first()
+    {
+        let pieces: Vec<PathSeg> = run.iter().map(|(piece, _)| *piece).collect();
+        if let Ok(Some(body)) = sweep_smooth(plane, region, &pieces, SMOOTH_TOL, [PathEnd::Square; 2]) {
+            return Ok(vec![body]);
+        }
+    }
+    exact_bodies(region, run)
+}
+
+/// The exact sweep of `run`: one piece extruded (a line) or turned (an arc), as exact as it is; several swept as one body
 /// (the kernel's sweep along lines and arcs end to end, exact, with the section kept square to
 /// the path as each piece turns it), so a spline's many fitted arcs are one body, not hundreds to
 /// unite; piece by piece where the kernel does not sweep them.
-fn run_bodies(region: &Region2, run: &[(PathSeg, Plane)]) -> Result<Vec<Body>> {
+fn exact_bodies(region: &Region2, run: &[(PathSeg, Plane)]) -> Result<Vec<Body>> {
     if let [_, _, ..] = run
         && let Some((_, plane)) = run.first()
     {
