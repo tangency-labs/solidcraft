@@ -1869,10 +1869,11 @@ pub fn trim_curve_between_points(
 ) -> Result<(Curve, Extent1d)> {
     // Exact straight segment projected onto the source line (never off the source branch).
     if matches!(curve.kind(), CurveKind::Line(_)) {
-        let (t0, q0, _) = closest_param_on_curve(k, curve, ivl, p_start, tol)?;
-        let (t1, q1, _) = closest_param_on_curve(k, curve, ivl, p_end, tol)?;
-        let param_tol = EFF_ZERO_SQRT * (1.0 + ivl.length());
-        if (t1 - t0).abs() <= param_tol || q0.distance(q1) <= tol {
+        // Collapse is judged in model units: a parameter bound would scale with the line's
+        // length (a `[0, 1]` line 80 long would reject a span of 1.6e-4, far above `tol`).
+        let (_, q0, _) = closest_param_on_curve(k, curve, ivl, p_start, tol)?;
+        let (_, q1, _) = closest_param_on_curve(k, curve, ivl, p_end, tol)?;
+        if q0.distance(q1) <= tol {
             return Err(failed(OffsetFailure::Defect {
                 why: "trim_curve_between_points collapsed a line onto a zero-length span",
             }));
@@ -2162,7 +2163,8 @@ pub enum CornerStepRail {
     Apex(Point3),
 }
 
-/// The surface of a lamina corner step (#32027): the ruled surface between its two sides (to
+/// The surface of a lamina corner step (#32027): the plane of a straight segment and an apex
+/// (made directly, [`straight_step_plane`]), else the ruled surface between its two sides (to
 /// the apex where one side is a single corner), adopting a `Plane` by the same proof as a step
 /// wall ([`build_step_wall_surface`]). A plane proved on the boundary rulings holds along each
 /// ruling within the proof's `tol` (the distance is affine along a line), which the step
@@ -2194,6 +2196,9 @@ pub fn build_corner_step_surface(
         ),
         (CornerStepRail::Segment { curve, interval }, CornerStepRail::Apex(apex))
         | (CornerStepRail::Apex(apex), CornerStepRail::Segment { curve, interval }) => {
+            if let Some(plane) = straight_step_plane(k, curve, *interval, *apex, tol)? {
+                return Ok(plane);
+            }
             let rail = curve_to_bspline_rail(k, curve, *interval)?;
             let collapsed = collapsed_rail(&rail, *apex)?;
             return ruled_with_proved_analytic(k, rail, collapsed, Some(*apex), false, tol);
@@ -2205,6 +2210,53 @@ pub fn build_corner_step_surface(
         }
     };
     ruled_with_proved_analytic(k, r1, r2, None, false, tol)
+}
+
+/// The plane of a corner step from a straight segment (a `Line`) to `apex` off its line: the
+/// triangle is exactly planar, so the plane is made through the segment's ends and the apex
+/// rather than recognised from the ruled net (whose rail collapsed onto the apex has no
+/// tangent there, which the recogniser needs). Its frame is the segment's direction and the
+/// apex's offset square to it, and its domain is the triangle's box widened by `tol`, so it
+/// covers the step's trims. `None` for a curved segment, a segment no longer than `tol`, or an
+/// apex within `tol` of the segment's line (the ruled surface is kept).
+///
+/// # Errors
+///
+/// Propagates curve evaluation errors.
+fn straight_step_plane(
+    k: &Kernel,
+    curve: &Curve,
+    interval: Extent1d,
+    apex: Point3,
+    tol: f64,
+) -> Result<Option<Surface>> {
+    if !matches!(curve.kind(), CurveKind::Line(_)) {
+        return Ok(None);
+    }
+    let p0 = curve.evaluate_point(k, interval.min())?;
+    let p1 = curve.evaluate_point(k, interval.max())?;
+    let along = p1 - p0;
+    let len = along.length();
+    if !len.is_finite() || len <= tol {
+        return Ok(None);
+    }
+    let x = along * (1.0 / len);
+    let to_apex = apex - p0;
+    let ax = to_apex.dot(x);
+    let square = to_apex - x * ax;
+    let h = square.length();
+    if !h.is_finite() || h <= tol {
+        return Ok(None);
+    }
+    let y = square * (1.0 / h);
+    let domain = Extent2d::from_bounds(ax.min(0.0) - tol, -tol, ax.max(len) + tol, h + tol);
+    Ok(Some(Surface::from(Plane::new(
+        p0,
+        x,
+        y,
+        Vec2::new(1.0, 1.0),
+        &domain,
+    ))))
 }
 
 /// `rail` collapsed onto `apex`: the same degree, knots and weights, every control point at
