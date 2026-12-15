@@ -298,7 +298,6 @@ impl Prepared {
     pub fn new(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
         let mut faces = Vec::new();
         for &f in b.face_list() {
-            k.check_cancelled(OP)?;
             let face = b.face(f)?;
             let surface = face
                 .surface
@@ -432,22 +431,10 @@ fn nearest_edge_point(k: &Kernel, b: &Brep, f: FaceId, x: Point3) -> Result<Opti
     Ok(best.map(|(_, p)| p))
 }
 
-/// The distance of two points rounded up, including error in their coordinates.
+/// The distance of two points rounded up: `|p - q|` within `gamma_5` of the terms' size.
 fn distance_up(p: Point3, q: Point3) -> f64 {
-    let distance = p.distance(q);
-    // Scale before squaring when the unscaled norm can underflow or overflow.
-    let distance = if distance < f64::MIN_POSITIVE.sqrt() || !distance.is_finite() {
-        let d = p - q;
-        cad_geom::interval::norm3_upper([d.x, d.y, d.z])
-    } else {
-        distance
-    };
-    let rounding = gamma(8);
-    let slack = [p.x, p.y, p.z, q.x, q.y, q.z]
-        .into_iter()
-        .map(|x| rounding * x.abs())
-        .sum::<f64>();
-    distance * (1.0 + rounding) + slack
+    let size = p.x.abs() + p.y.abs() + p.z.abs() + q.x.abs() + q.y.abs() + q.z.abs();
+    p.distance(q) * (1.0 + gamma(5)) + gamma(5) * size
 }
 
 /// The closest point of `fp`'s surface to `x`, kept when its face classifies it decisively
@@ -970,6 +957,24 @@ fn point_trim_lower(
     Ok(f64::INFINITY)
 }
 
+/// The distance of two points rounded up, including error in their coordinates.
+fn depth_distance_up(p: Point3, q: Point3) -> f64 {
+    let distance = p.distance(q);
+    // Scale before squaring when the unscaled norm can underflow or overflow.
+    let distance = if distance < f64::MIN_POSITIVE.sqrt() || !distance.is_finite() {
+        let d = p - q;
+        cad_geom::interval::norm3_upper([d.x, d.y, d.z])
+    } else {
+        distance
+    };
+    let rounding = gamma(8);
+    let slack = [p.x, p.y, p.z, q.x, q.y, q.z]
+        .into_iter()
+        .map(|x| rounding * x.abs())
+        .sum::<f64>();
+    distance * (1.0 + rounding) + slack
+}
+
 /// Signed distance bracket at a point. Only certified face-distance lower bounds
 /// can prove the size of an interior ball. A closest-point candidate on the target
 /// supplies an upper bound even if another point on the boundary is nearer.
@@ -996,7 +1001,7 @@ fn signed_depth_at(
     for face in &prepared.faces {
         k.check_cancelled("query::contact::penetration")?;
         if let Some((near, _)) = closest_on(k, target, face, point, false)? {
-            upper = upper.min(distance_up(point, near));
+            upper = upper.min(depth_distance_up(point, near));
         }
     }
     let Some(interior) = interior else {
@@ -1274,12 +1279,12 @@ fn planar_face_normals(k: Option<&Kernel>, a: &Brep, b: &Brep) -> Result<Vec<Vec
 }
 
 /// Certified range `[lo, hi]` of `(x - origin) · n` over all pieces of `prepared`.
-fn prepared_extent_along(k: &Kernel, prepared: &Prepared, n: Vec3) -> Result<Option<(f64, f64)>> {
+fn prepared_extent_along(k: Option<&Kernel>, prepared: &Prepared, n: Vec3) -> Result<Option<(f64, f64)>> {
     let u = [n.x, n.y, n.z];
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for fp in &prepared.faces {
         for piece in &fp.pieces {
-            k.check_cancelled("query::contact::prepared_extent_along")?;
+            if let Some(k) = k { k.check_cancelled("query::contact::penetration")?; }
             let (p0, p1) = piece.extent_along(u)?;
             lo = lo.min(p0 - fp.slack);
             hi = hi.max(p1 + fp.slack);
@@ -1306,7 +1311,7 @@ fn depth_extent_along(
         .iter()
         .any(|f| !matches!(f.surface.kind(), SurfaceKind::Plane(_)))
     {
-        return prepared_extent_along(k, prep, n);
+        return prepared_extent_along(Some(k), prep, n);
     }
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut face_tol: f64 = 0.0;
@@ -1314,7 +1319,7 @@ fn depth_extent_along(
         k.check_cancelled("query::contact::penetration")?;
         let tol = crate::topology::face::p2::tolerance(body, face.face)?;
         if !tol.is_finite() {
-            return prepared_extent_along(k, prep, n);
+            return prepared_extent_along(Some(k), prep, n);
         }
         face_tol = face_tol.max(tol.abs());
     }
@@ -1322,18 +1327,18 @@ fn depth_extent_along(
         k.check_cancelled("query::contact::penetration")?;
         let edge = body.edge(id)?;
         let Some(CurveKind::Line(_)) = edge.curve.as_ref().map(|curve| curve.kind()) else {
-            return prepared_extent_along(k, prep, n);
+            return prepared_extent_along(Some(k), prep, n);
         };
         for vertex in [edge::start_vertex(body, id)?, edge::end_vertex(body, id)?] {
             let Some(vertex) = vertex else {
-                return prepared_extent_along(k, prep, n);
+                return prepared_extent_along(Some(k), prep, n);
             };
             let vertex = body.vertex(vertex)?;
             let v = vertex.point - prep.origin;
             let d = v.dot(n);
             let pad = face_tol + vertex.tolerance.abs() + 2.0 * edge.tolerance.abs() + gamma(12) * v.length();
             if !d.is_finite() || !pad.is_finite() {
-                return prepared_extent_along(k, prep, n);
+                return prepared_extent_along(Some(k), prep, n);
             }
             lo = lo.min(cad_geom::interval::round_down(d - pad));
             hi = hi.max(cad_geom::interval::round_up(d + pad));
@@ -1342,7 +1347,7 @@ fn depth_extent_along(
     if lo <= hi && lo.is_finite() && hi.is_finite() {
         Ok(Some((lo, hi)))
     } else {
-        prepared_extent_along(k, prep, n)
+        prepared_extent_along(Some(k), prep, n)
     }
 }
 
@@ -1359,8 +1364,8 @@ fn separating_plane_certifies_disjoint(
     for n in normals {
         k.check_cancelled(OP)?;
         let (Some((a0, a1)), Some((b0, b1))) = (
-            prepared_extent_along(k, pa, n)?,
-            prepared_extent_along(k, pb, n)?,
+            prepared_extent_along(None, pa, n)?,
+            prepared_extent_along(None, pb, n)?,
         ) else {
             continue;
         };
