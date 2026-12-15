@@ -1,13 +1,15 @@
 //! The host's requests an app takes through its egui context and answers there: its look (feature
 //! `look`) and its keys (feature `keys`). Whatever runs the session, the desktop's
-//! [`crate::eframe_guest`] or a page's session on the web, hands each request to the app with
-//! [`give`] and sends what [`answers`] returns; the app takes and answers through [`crate::look`]
-//! and [`crate::keys`]. A newer request of a feature replaces one the app has not taken yet.
+//! [`crate::eframe_guest`] or a page's session on the web ([`hand`], [`cancel`], [`pump`]), hands
+//! each request to the app with [`give`] and sends what [`answers`] returns; the app takes and
+//! answers through [`crate::look`] and [`crate::keys`]. A newer request of a feature replaces one
+//! the app has not taken yet.
 
 use serde_json::Value;
 
 use crate::envelope::Failure;
-use crate::protocol::{Bindings, HostRequest, KeysSet, Look, LookSet, codes};
+use crate::protocol::{Bindings, GuestNote, HostRequest, KeyPressed, KeysSet, Look, LookSet, codes};
+use crate::session::Message as _;
 use crate::session::Peer;
 use crate::transport::MessageSender;
 
@@ -84,6 +86,46 @@ impl Sent {
         *last = Some(value.clone());
         Some(req)
     }
+}
+
+/// A session that is not the desktop runner's (a page's): hand host request `req` to the app through
+/// `ctx`, answering through `peer` the one it replaced, and wake the app. A request the app does not
+/// take through its context is answered as a method this side does not serve.
+pub fn hand<S: MessageSender, K>(ctx: &egui::Context, peer: &mut Peer<S, K>, req: u64, request: HostRequest) -> crate::Result<()> {
+    match ToApp::of(request) {
+        Ok(request) => {
+            if let Some((replaced, failure)) = give(ctx, req, request) {
+                peer.answer(replaced, Err(failure))?;
+            }
+            ctx.request_repaint();
+        }
+        Err(other) => {
+            peer.answer(req, Err(Failure::unknown_method(other.name())))?;
+        }
+    }
+    Ok(())
+}
+
+/// The same session: the host withdrew request `req`. Returns whether it was one handed to the app
+/// and not yet taken, which is then answered cancelled.
+pub fn cancel<S: MessageSender, K>(ctx: &egui::Context, peer: &mut Peer<S, K>, req: u64) -> crate::Result<bool> {
+    if !withdraw(ctx, req) {
+        return Ok(false);
+    }
+    peer.answer(req, Err(Failure::cancelled()))?;
+    Ok(true)
+}
+
+/// The same session, after the app's pass: its answers, and the keys of the host's actions pressed
+/// in it (`keys.pressed`), go to the host.
+pub fn pump<S: MessageSender, K>(ctx: &egui::Context, peer: &mut Peer<S, K>) -> crate::Result<()> {
+    for (req, outcome) in answers(ctx) {
+        peer.answer(req, outcome)?;
+    }
+    for action in crate::keys::pressed(ctx) {
+        peer.note(&GuestNote::KeyPressed(KeyPressed { action }), Vec::new())?;
+    }
+    Ok(())
 }
 
 /// The newest request of one feature the app has not taken.

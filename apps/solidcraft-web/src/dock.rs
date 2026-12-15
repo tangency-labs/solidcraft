@@ -7,8 +7,11 @@ use std::rc::Rc;
 
 use craft_dock::commands::{self, Run, Taken};
 use craft_dock::envelope::Expired;
+use craft_dock::handoff::Sent;
 use craft_dock::iframe::{GuestFrame, PageRect};
-use craft_dock::protocol::{AnyGuestNote, AnyGuestRequest, COMMANDS, Display, IFRAME, Size, WelcomeFields, fields_of};
+use craft_dock::protocol::{
+    AnyGuestNote, AnyGuestRequest, Bindings, COMMANDS, Display, GuestNote, IFRAME, KEYS, KeyPressed, LOOK, Look, Size, WelcomeFields, fields_of,
+};
 use craft_dock::session::web::Token;
 use craft_dock::session::web::bootstrap::{Halves, HostBootstrap, random_token};
 use craft_dock::session::web::page::{Event, PageSession};
@@ -26,9 +29,9 @@ const FIELDCRAFT_URL: &str = match option_env!("SOLIDCRAFT_WEB_FIELDCRAFT_URL") 
 /// The `iframe`'s name for assistive technology.
 const TITLE: &str = "FieldCraft";
 
-/// What this host speaks on the web: the session, the `iframe` presentation, and running the
-/// guest's commands.
-const FEATURES: &[(&str, u32)] = &[CORE, IFRAME, COMMANDS];
+/// What this host speaks on the web: the session, the `iframe` presentation, running the guest's
+/// commands, and SolidCraft's look and keys for it.
+const FEATURES: &[(&str, u32)] = &[CORE, IFRAME, COMMANDS, LOOK, KEYS];
 
 /// How many times one `iframe` is docked: once, and once again after its page loaded again
 /// (docs/docking-protocol.md, "Session › Web token").
@@ -40,6 +43,8 @@ enum Asked {
     Close,
     Run,
     List,
+    Look,
+    Keys,
 }
 
 type Session = PageSession<AnyGuestRequest, AnyGuestNote, Asked>;
@@ -91,6 +96,9 @@ struct Docked {
     frame: GuestFrame,
     _bootstrap: HostBootstrap,
     session: Rc<RefCell<Option<Session>>>,
+    /// The look and keys this session was given (features `look`, `keys`); a page loaded again
+    /// starts a session that is given them again.
+    sent: Rc<RefCell<Sent>>,
     /// `session.close` was sent: the `iframe` goes at the answer, the session's end or the grace.
     closing: bool,
 }
@@ -136,6 +144,20 @@ fn hosted(halves: Halves, token: Token, shared: Rc<Shared>) -> Option<Session> {
                 shared.say(Said::Ended(reason));
             }
         },
+        Event::Inbound(Inbound::Response { kind: Asked::Look, outcome: Err(failure), .. }) => {
+            log::warn!("dock: {TITLE} kept its own look: {failure}")
+        }
+        Event::Inbound(Inbound::Response { kind: Asked::Keys, outcome, .. }) => match outcome {
+            Ok(taken) => log::info!("dock: {TITLE} follows SolidCraft's keys: {taken}"),
+            Err(failure) => log::warn!("dock: {TITLE} kept its own keys: {failure}"),
+        },
+        Event::Inbound(Inbound::Response { kind: Asked::Look, outcome: Ok(_), .. }) => {}
+        Event::Expired(Expired { kind: kind @ (Asked::Look | Asked::Keys), failure, .. }) => {
+            log::warn!("dock: {TITLE} did not answer {kind:?}: {failure}")
+        }
+        Event::Inbound(Inbound::Note(AnyGuestNote::Base(GuestNote::KeyPressed(KeyPressed { action })), _)) => {
+            shared.hear(WebHeard::KeyPressed(action))
+        }
         Event::Expired(Expired { req, kind: Asked::Run, failure, .. }) => shared.hear(WebHeard::Ran { req, result: Err(failure) }),
         Event::Expired(Expired { req, kind: Asked::List, failure, .. }) => shared.hear(WebHeard::Catalogue { req, result: Err(failure) }),
         Event::Inbound(Inbound::Progress(progress)) => {
@@ -220,6 +242,19 @@ impl Dock {
 }
 
 impl solidcraft_ui_egui::dock_workspace::WebDock for Dock {
+    fn share(&self, look: &Look, bindings: &Bindings) {
+        let docked = self.docked.borrow();
+        let Some(docked) = docked.as_ref() else { return };
+        let session = docked.session.borrow();
+        let Some(session) = session.as_ref() else { return };
+        let mut sent = docked.sent.borrow_mut();
+        // Before the welcome the session has no peer to send through; the next frame tries again.
+        session.with_peer(|peer| {
+            sent.give_look(peer, Asked::Look, look);
+            sent.give_keys(peer, Asked::Keys, bindings);
+        });
+    }
+
     fn open(&self) -> Result<(), String> {
         self.settle();
         if self.docked.borrow().is_some() {
@@ -231,16 +266,20 @@ impl solidcraft_ui_egui::dock_workspace::WebDock for Dock {
         let frame = GuestFrame::open(&body, FIELDCRAFT_URL, TITLE).map_err(|e| e.to_string())?;
         let session = Rc::new(RefCell::new(None));
         let held = Rc::clone(&session);
+        let sent = Rc::new(RefCell::new(Sent::default()));
+        let given = Rc::clone(&sent);
         let shared = Rc::clone(&self.shared);
         let guest_window = frame.window().map_err(|e| e.to_string())?;
         let bootstrap = HostBootstrap::listen(guest_window, frame.origin().clone(), DOCKINGS, move |halves, token| {
             shared.dockings.set(shared.dockings.get() + 1);
             log::info!("dock: {TITLE}'s page holds the docking's port (docking {} of {DOCKINGS})", shared.dockings.get());
-            // A page loaded again replaces the session of the one before.
+            // A page loaded again replaces the session of the one before, which is given the look
+            // and keys afresh.
+            *given.borrow_mut() = Sent::default();
             *held.borrow_mut() = hosted(halves, token, Rc::clone(&shared));
         })
         .map_err(|e| e.to_string())?;
-        *self.docked.borrow_mut() = Some(Docked { frame, _bootstrap: bootstrap, session, closing: false });
+        *self.docked.borrow_mut() = Some(Docked { frame, _bootstrap: bootstrap, session, sent, closing: false });
         Ok(())
     }
 

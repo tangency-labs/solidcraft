@@ -291,7 +291,6 @@ pub(crate) fn canonical_key(text: &str) -> Option<String> {
 
 /// A shortcut name (`Ctrl+Z`, `Delete`) as the egui shortcut it stands for; `Ctrl` is the command
 /// key, as everywhere in the keymap.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn shortcut(text: &str) -> Option<egui::KeyboardShortcut> {
     chord(text)
 }
@@ -481,7 +480,6 @@ fn keys_with(keymap: &Keymap, preferences: &crate::prefs::Prefs, id: &str) -> Ve
 }
 
 /// Where SolidCraft's keys for an action both docked apps have come from.
-#[cfg(not(target_arch = "wasm32"))]
 enum ActionKeys {
     /// The keys of a command, as the user, the keyboard profile or the defaults give them.
     Command(&'static str),
@@ -490,7 +488,6 @@ enum ActionKeys {
 }
 
 /// SolidCraft's keys for each action an app docked in it follows (docs/docking-protocol.md, Keys).
-#[cfg(not(target_arch = "wasm32"))]
 const ACTION_KEYS: &[(&str, ActionKeys)] = {
     use craft_dock::keys::actions::*;
     &[
@@ -520,7 +517,6 @@ const ACTION_KEYS: &[(&str, ActionKeys)] = {
 
 /// The actions whose commands SolidCraft owns while an app is docked in it (docs/docking-protocol.md,
 /// Commands the host owns): its Save saves the docked app's work too, and it gives the design.
-#[cfg(not(target_arch = "wasm32"))]
 const OWNED_WHILE_DOCKED: &[&str] = {
     use craft_dock::keys::actions::*;
     &[SAVE, SAVE_AS, OPEN, NEW]
@@ -542,7 +538,6 @@ pub(crate) fn kept_while_docked(app: &SolveApp) -> Vec<egui::KeyboardShortcut> {
 /// The key SolidCraft runs `action` from, when its command is one SolidCraft owns while an app is
 /// docked in it: what a key of the action pressed in the app runs (`keys.pressed`). Its modifiers
 /// are the platform's command key as a key event carries it.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn owned_key(app: &SolveApp, action: &str) -> Option<egui::KeyboardShortcut> {
     let (_, keys) = action_keys(app).find(|(owned, _)| *owned == action && OWNED_WHILE_DOCKED.contains(owned))?;
     let shortcut = shortcut(keys.first()?)?;
@@ -550,7 +545,6 @@ pub(crate) fn owned_key(app: &SolveApp, action: &str) -> Option<egui::KeyboardSh
 }
 
 /// Every action an app docked in SolidCraft follows, with the keys SolidCraft runs it from now.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn action_keys(app: &SolveApp) -> impl Iterator<Item = (&'static str, Vec<String>)> + '_ {
     ACTION_KEYS.iter().map(|(action, source)| {
         let keys = match source {
