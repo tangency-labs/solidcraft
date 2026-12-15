@@ -248,6 +248,10 @@ pub struct Count<'a> {
 /// follow. Returns accepted Enter.
 /// Tokens: field tokens, `control_border`, `selected_bg`, `form_ink`, `form_dim`.
 pub fn count_field(ui: &mut Ui, value: &mut String, limits: &Count<'_>) -> bool {
+    if crate::touch::active(ui.ctx()) {
+        let title = label(ui).to_owned();
+        return crate::touch::stepper(ui, ui.make_persistent_id(("count", &title)), value, &title, |text, delta| step_count(text, delta, limits)).0;
+    }
     // Remember the editor id across frames, so the key is handled before TextEdit sees it.
     // At a limit, keep ordinary text editing; only the focused field steps.
     let focus_id = ui.scope_id().with(("count_field", label(ui)));
@@ -277,6 +281,10 @@ pub fn count_field(ui: &mut Ui, value: &mut String, limits: &Count<'_>) -> bool 
 /// amount the arrows add, for their accessible name. Returns accepted Enter. Tokens: field
 /// tokens, `control_border`, `selected_bg`, `form_ink`, `form_dim`.
 pub fn stepped_field(ui: &mut Ui, value: &mut String, hint: &str, step: &str, next: impl Fn(&str, i64) -> Option<String>) -> bool {
+    if crate::touch::active(ui.ctx()) {
+        let title = label(ui).to_owned();
+        return crate::touch::stepper(ui, ui.make_persistent_id(("step", &title)), value, &title, next).0;
+    }
     let t = Tokens::get();
     let reserve = (t.control_height * 0.75).round();
     let (enter, _, response) = editor_reserving(ui, value, hint, true, reserve);
@@ -835,6 +843,7 @@ fn searchable_dropdown_with(
                 .hint_text(solidcraft_ui_text::tr_label("Search"))
                 .desired_width(f32::INFINITY),
         );
+        super::text_menu::keep_clipped_mobile_ime(ui, &search, true, false);
         if !ui.data(|data| data.get_temp::<bool>(state.with("focused"))).unwrap_or(false) {
             if search.has_focus() {
                 ui.data_mut(|data| data.insert_temp(state.with("focused"), true));
@@ -1089,6 +1098,7 @@ fn search_picker_popup(ui: &mut Ui, p: &SearchPicker<'_>, state: egui::Id) -> Op
             .background_color(t.input_fill())
             .desired_width(f32::INFINITY),
     );
+    super::text_menu::keep_clipped_mobile_ime(ui, &search, true, false);
     t.input_bevel(ui, &search);
     solidcraft_ui_registry::publish_target(&format!("{}:search", p.handles), search.rect);
     // Asked until it has it: over a modal window egui drops the request of the opening's first frame.
@@ -2482,6 +2492,7 @@ pub fn menu_filter(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) ->
             )
         })
         .inner;
+    super::text_menu::keep_clipped_mobile_ime(ui, &response, true, false);
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), hint_text);
         info.current_text_value = Some(value.clone());
@@ -2983,6 +2994,16 @@ fn bounded_number_field<T: egui::emath::Numeric>(
 /// by the arrows' column, so its text keeps its room. Tokens: `control_height`, number_field and
 /// step arrow tokens.
 pub fn whole_number_field<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, suffix: &str) -> Response {
+    whole_number_field_with_step(ui, value, range, suffix).0
+}
+
+/// Also report an accepted arrow activation, which need not have pointer input or editor focus.
+pub(crate) fn whole_number_field_with_step<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    suffix: &str,
+) -> (Response, bool) {
     let reserve = (Tokens::get().control_height * 0.75).round();
     let mut response = ui
         .scope(|ui| {
@@ -2992,11 +3013,14 @@ pub fn whole_number_field<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, r
         .inner;
     let row = label(ui).to_owned();
     let (now, lo, hi) = (value.to_f64(), range.start().to_f64(), range.end().to_f64());
-    if let Some(next) = step_arrows(ui, response.rect, reserve, &row, "1", |delta| step_whole(now, lo, hi, delta)) {
+    let stepped = if let Some(next) = step_arrows(ui, response.rect, reserve, &row, "1", |delta| step_whole(now, lo, hi, delta)) {
         *value = T::from_f64(next);
         response.mark_changed();
-    }
-    response
+        true
+    } else {
+        false
+    };
+    (response, stepped)
 }
 
 /// `now` stepped by `delta` whole numbers within `lo..=hi`, or None when that does not move it the

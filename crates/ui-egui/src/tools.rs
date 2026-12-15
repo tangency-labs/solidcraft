@@ -1667,6 +1667,13 @@ pub(crate) fn curve_operands(cmd: &str, hits: Vec<Hit>) -> Vec<Hit> {
     hits.into_iter().filter(|h| !matches!(h, Hit::Vertex { .. }) && (points || !matches!(h, Hit::SketchPoint { .. }))).collect()
 }
 
+/// Whether Undo can remove an uncommitted spline point without changing the sketch.
+pub(crate) fn has_pending_spline_point(app: &SolveApp) -> bool {
+    app.tool.as_ref().is_some_and(|tool| {
+        matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5") && !tool.pts.is_empty()
+    })
+}
+
 /// The Dimension tool measures a body's full circle wherever on it the click is: the point where
 /// the circle starts and ends is no corner of the body, so there the circle is picked, not a
 /// vertex. A vertex another edge ends at stays one.
@@ -1704,10 +1711,10 @@ pub(crate) fn circles_whole(app: &SolveApp, tool: Option<&Tool>, mut hits: Vec<H
 
 /// Take back a pending spline point before undo or Backspace reaches the sketch.
 pub fn undo_spline_point(app: &mut SolveApp) -> bool {
-    let Some(t) = app.tool.as_mut() else { return false };
-    if !matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5") || t.pts.is_empty() {
+    if !has_pending_spline_point(app) {
         return false;
     }
+    let Some(t) = app.tool.as_mut() else { return false };
     t.pts.pop();
     crate::sketch_dims::reset(t);
     true

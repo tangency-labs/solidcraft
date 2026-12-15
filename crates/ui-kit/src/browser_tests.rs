@@ -11,6 +11,55 @@ const BODIES: [(NodeId, &str); 3] = [(2, "A"), (3, "B"), (4, "C")];
 const GROUP: NodeId = 5;
 const SETTINGS: NodeId = 6;
 
+#[test]
+fn tablet_browser_rows_keep_their_full_accessible_name_and_activate_without_a_pointer() {
+    use egui::accesskit::{Action, ActionRequest, Role, Toggled, TreeId};
+
+    for compact in [false, true] {
+        for width in [140.0, 320.0] {
+            let ctx = crate::test_support::context();
+            ctx.enable_accesskit();
+            let selected = Cell::new(false);
+            let id = egui::Id::unique("accessible sketch row");
+            let label = "Sketch1 (editing)";
+            let run = |events| {
+                crate::test_support::raw_frame(&ctx, RawInput { events, focused: true, ..Default::default() }, |ui| {
+                    ui.set_width(width);
+                    let out = crate::tree_row(
+                        ui,
+                        id,
+                        &Row { compact, label, name: true, selected: selected.get(), tip: Some("No geometry yet"), ..Default::default() },
+                    );
+                    if out.clicked {
+                        selected.set(true);
+                    }
+                })
+            };
+            run(vec![]);
+            let output = run(vec![]);
+            let tree = output.platform_output.accesskit_update.expect("native accessibility tree");
+            let (node_id, node) =
+                tree.nodes.iter().find(|(_, node)| node.label() == Some(label)).expect("the full visible name must identify the row");
+            assert_eq!(node.role(), Role::TreeItem);
+            assert_eq!(node.toggled(), Some(Toggled::False));
+            assert!(node.description().is_some_and(|description| description.contains("No geometry yet")), "status is a description, not the name");
+            assert!(node.supports_action(Action::Click));
+            run(vec![Input::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: *node_id,
+                data: None,
+            })]);
+            assert!(selected.get(), "VoiceOver activation reaches the same row action without a mouse position");
+            let output = run(vec![]);
+            let tree = output.platform_output.accesskit_update.expect("selected accessibility tree");
+            let node = &tree.nodes.iter().find(|(target, _)| target == node_id).expect("the row keeps its identity").1;
+            assert_eq!(node.label(), Some(label));
+            assert_eq!(node.toggled(), Some(Toggled::True));
+        }
+    }
+}
+
 fn group_menu() -> Vec<Item> {
     vec![Item::action("ui.rename", "Rename", "rename"), Item::sep(), Item::action("ui.ungroup", "Ungroup", "folder").with(json!({ "group": 5 }))]
 }

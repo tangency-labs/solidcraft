@@ -29,7 +29,7 @@ impl PartialEq for Client {
         Arc::ptr_eq(&self.get, &other.get) && Arc::ptr_eq(&self.download, &other.download)
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl Default for Client {
     fn default() -> Self {
         Self { get: Arc::new(super::github_http::get), download: Arc::new(super::github_http::download) }
