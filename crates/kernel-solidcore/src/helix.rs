@@ -2,7 +2,6 @@
 
 use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
-use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
@@ -176,14 +175,6 @@ fn check_turns_clear(plane: &Plane, lp: &Loop2, axis_origin: Vec3, k: Vec3, pitc
     Ok(())
 }
 
-/// A screw sweep of a convex polygon (in `plane`'s coordinates) as a closed triangle mesh,
-/// wound outward: `stations` sections per turn, flat end caps. Watertight by construction, for
-/// faceted booleans (modelled threads).
-pub fn sweep_helix_mesh(plane: &Plane, polygon: &[Vec2], axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64, stations: usize) -> Result<Mesh> {
-    let _span = solidcraft_profile::span("kernel", "sweep_helix_mesh");
-    cad_geom::helix::sweep_helix_mesh(plane, polygon, axis_origin, axis, pitch, turns, stations).map_err(|why| KernelError::Invalid(why.into()))
-}
-
 /// Which side of the section's `plane` a loft to a point's `apex` lies on, `true` along its
 /// normal: solidcore's proof, refused within its distance of the plane.
 fn apex_above(plane: &Plane, apex: Vec3) -> Result<bool> {
@@ -275,7 +266,7 @@ mod tests {
         // The exact circular section instead sweeps to one smooth wall and two
         // caps, exactly three faces, irrespective of that reference tessellation.
         for (stations, triangles) in [(8, 196), (16, 388)] {
-            let reference = sweep_helix_mesh(&plane, &section, Vec3::ZERO, Vec3::Z, 8.0, 3.0, stations).unwrap();
+            let reference = cad_geom::helix::sweep_helix_mesh(&plane, &section, Vec3::ZERO, Vec3::Z, 8.0, 3.0, stations).unwrap();
             assert_eq!(reference.triangles.len(), triangles);
             let region = Region2 { outer: Loop2::circle(Vec2::new(20.0, 0.0), 2.0), holes: vec![] };
             let exact = sweep_helix(&plane, &region, Vec3::ZERO, Vec3::Z, 8.0, 3.0).unwrap();
