@@ -1156,6 +1156,14 @@ fn demote_singularity(p: &mut TsectPnt) {
     }
 }
 
+/// Whether `surface` (peeling any offset wrapper) is an analytic plane.
+fn is_planar_support(mut surface: &Surface) -> bool {
+    while let SurfaceKind::OffsetSurface(offset) = surface.kind() {
+        surface = offset.base_surface();
+    }
+    matches!(surface.kind(), SurfaceKind::Plane(_))
+}
+
 /// `sm_FlushCrv`: the piecewise cubic, C0 B-spline of `cntrl_poly` over the unique
 /// `knots` (end multiplicity 4, interior 3), appended to `curves`; nothing when there
 /// are no knots.
@@ -1878,11 +1886,17 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             return Ok(out);
         }
 
-        // On an extension of a variable-radius trace, stop once the extrapolated radius
-        // pinches to zero (below tolerance after having been above it, or non-positive):
-        // stepping past `r = 0` either stalls near the pinch or flips the rails across
-        // each other.
-        let tsect_radius = if si.on_extension() && solver.offset_radii_can_change()? {
+        // On an extension of a variable-radius trace where at least one support face is
+        // curved, stop once the extrapolated radius pinches to zero (below tolerance
+        // after having been above it, or non-positive): offsetting a curved surface past
+        // `r = 0` switches the offset onto the opposite side and flips the rails across
+        // the intersection edge, blowing up skinning. Two planar faces form a straight
+        // double cone through `r = 0` and keep their existing continuation.
+        let check_curved_pinch = si.on_extension()
+            && !(is_planar_support(si.surface(SrfIndex::First))
+                && is_planar_support(si.surface(SrfIndex::Second)))
+            && solver.offset_radii_can_change()?;
+        let tsect_radius = if check_curved_pinch {
             solver.offset_radius_at(tsect)?
         } else {
             None
@@ -1950,10 +1964,11 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             return Ok(out);
         }
 
-        // On an extension of a variable-radius trace, never step across `r = 0`:
-        // treat a non-positive or pinched next radius like a boundary hit so the
-        // step-shrinking loop approaches the pinch cleanly and stops before crossing it.
-        if si.on_extension() && solver.offset_radii_can_change()? {
+        // On an extension of a variable-radius trace with a curved support face, never
+        // step across `r = 0`: treat a non-positive or pinched next radius like a
+        // boundary hit so the step-shrinking loop approaches the pinch cleanly and stops
+        // before flipping the rails across each other.
+        if check_curved_pinch {
             if let Some(next_r) = solver.offset_radius_at(next_tsp)? {
                 let pinched = !next_r.is_finite()
                     || next_r <= 0.0

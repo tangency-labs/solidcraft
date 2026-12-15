@@ -3444,6 +3444,7 @@ impl CircularCrossSectionFsg {
         let mut radius = 0.0;
         let mut law_curves: Option<(BSplineCurve, BSplineCurve, Vec<TsectPnt>, Option<Extent1d>)> =
             None;
+        let mut constant_law_radius: Option<f64> = None;
         match (solver_type, ball.radii, ball.law.as_ref()) {
             (FilletSolverType::ConstRadius, Some([r0, r1]), _) => {
                 let above_tol = r0 > approx_tol_3d;
@@ -3542,34 +3543,30 @@ impl CircularCrossSectionFsg {
                             .unwrap_or(false)
                 };
                 if lb.span.is_none() {
-                    // A variable-radius law whose control points all share one positive
-                    // radius defines a constant-radius rolling ball independent of the
-                    // edge curve: parameterize it along the ball centre line rather than
-                    // normal planes of the edge curve, avoiding evolute singularities on
-                    // tightly curved continuation edges.
+                    // a whole round, the fork's (0d43b4c): its law above the tolerance over
+                    // all the solver's stations
+                    let (Some(&a), Some(&b)) = (by_t.first(), by_t.last()) else {
+                        return Ok(None);
+                    };
+                    let (t0, t1) = (t_of(a), t_of(b));
+                    let whole = t1 > t0 && stays(t0, t1);
+                    if !whole {
+                        return Ok(None);
+                    }
+                    // Record when the law is identically one positive radius so that if
+                    // normal-plane certification along the edge curve fails to certify
+                    // (e.g. near an evolute of a tightly curved continuation edge), we can
+                    // retry with the rolling-ball centre-line parameterization while
+                    // keeping the law-parameterized definition everywhere it certifies.
                     let c = law.canonical()?;
-                    let constant_r = c.control_points.first().map(|p| p.x).filter(|&r0| {
+                    constant_law_radius = c.control_points.first().map(|p| p.x).filter(|&r0| {
                         r0.is_finite()
                             && r0 > approx_tol_3d
                             && c.control_points.iter().all(|p| p.x == r0)
                             && (c.weights.is_empty()
                                 || c.weights.iter().all(|&w| w.is_finite() && w > 0.0))
                     });
-                    if let Some(r0) = constant_r {
-                        radius = r0;
-                    } else {
-                        // a whole round, the fork's (0d43b4c): its law above the tolerance over
-                        // all the solver's stations
-                        let (Some(&a), Some(&b)) = (by_t.first(), by_t.last()) else {
-                            return Ok(None);
-                        };
-                        let (t0, t1) = (t_of(a), t_of(b));
-                        let whole = t1 > t0 && stays(t0, t1);
-                        if !whole {
-                            return Ok(None);
-                        }
-                        law_curves = Some((leader, law, points.to_vec(), None));
-                    }
+                    law_curves = Some((leader, law, points.to_vec(), None));
                 } else {
                     let positive = |a: &TsectPnt, b: &TsectPnt| stays(t_of(a), t_of(b));
                     let on_edge = |p: &&TsectPnt| own.contains_value(t_of(p), 0.0);
@@ -3695,7 +3692,6 @@ impl CircularCrossSectionFsg {
                 Ok(None) | Err(_) => {}
             }
         }
-        let uv = [uv_a, uv_b];
         let mut gn = GnSectionFsg::circle(arcs);
         let law_round = law_curves
             .as_ref()
@@ -3705,16 +3701,36 @@ impl CircularCrossSectionFsg {
                 points: kept,
                 range: *range,
             });
-        gn.build_given_ball(
+        let first = gn.build_given_ball(
             k,
             center_line,
-            [rail1, rail2],
+            [&mut *rail1, &mut *rail2],
             approx_tol_3d,
             bases,
-            uv,
+            [&mut *uv_a, &mut *uv_b],
             radius,
             law_round.as_ref(),
-        )
+        );
+        match first {
+            Err(ref e) if matches!(e.blend_failure(), Some(BlendFailure::NotCertified { .. })) => {
+                if let Some(r0) = constant_law_radius {
+                    let mut gn_const = GnSectionFsg::circle(arcs);
+                    gn_const.build_given_ball(
+                        k,
+                        center_line,
+                        [rail1, rail2],
+                        approx_tol_3d,
+                        bases,
+                        [uv_a, uv_b],
+                        r0,
+                        None,
+                    )
+                } else {
+                    first
+                }
+            }
+            other => other,
+        }
     }
 }
 
