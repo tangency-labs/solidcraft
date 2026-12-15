@@ -636,7 +636,7 @@ fn selection_indices_in(
                                             }
                                             continue;
                                         }
-                                        Some(Turned::TwoParts) => return Err(two_parts_error(ss, curves)),
+                                        Some(Turned::TwoParts(parts)) => return Err(two_parts_error(ss, curves, &parts)),
                                         None => {}
                                     }
                                     // The rules that read the saved sides come first, then the pieces on them; only
@@ -1188,8 +1188,8 @@ fn sided_pieces(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, Curve
 enum Turned {
     /// One part of the region is left: its pieces, and the note that says what left it.
     Kept { pieces: Vec<usize>, note: String },
-    /// Two or more parts are left: no part is the one that was picked.
-    TwoParts,
+    /// Two or more parts are left: no part is the one that was picked. The curves of each part's outline.
+    TwoParts(Vec<Vec<String>>),
 }
 
 /// The regions the saved curves alone bound, told apart by the sides saved with the pick.
@@ -1273,7 +1273,7 @@ fn turned_region(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, Curv
     let chosen = match parts.kept.as_slice() {
         [] => return None,
         [one] => one,
-        _ if !before_two_parts => return Some(Turned::TwoParts),
+        _ if !before_two_parts => return Some(Turned::TwoParts(parts.kept.iter().map(|(_, curves)| curves.iter().cloned().collect()).collect())),
         many => {
             let mut near = many.iter().filter(|(_, curves)| curves.len() + 1 >= want.len());
             match (near.next(), near.next()) {
@@ -1301,12 +1301,15 @@ fn turned_region(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, Curv
     Some(Turned::Kept { pieces, note })
 }
 
-/// The refusal of a pick that two parts of its region are left of.
-fn two_parts_error(ss: &SolvedSketch, curves: &[String]) -> DocError {
+/// The refusal of a pick that two parts of its region are left of: the pick's curves, and the
+/// curves that bound each part.
+fn two_parts_error(ss: &SolvedSketch, curves: &[String], parts: &[Vec<String>]) -> DocError {
+    let parts: Vec<String> = parts.iter().map(|part| quoted(part)).collect();
     DocError::Invalid(format!(
-        "two parts of the region of {} bounded by {} are left after the change; pick again",
+        "two parts of the region of {} bounded by {} are left after the change, one bounded by {}; pick again",
         ss.name,
-        quoted(&solidcraft_sketch::distinct_curves(curves))
+        quoted(&solidcraft_sketch::distinct_curves(curves)),
+        parts.join(", the other by ")
     ))
 }
 
@@ -1409,7 +1412,9 @@ fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], before_two_parts:
                         }
                         continue;
                     }
-                    Some(Turned::TwoParts) => return Err(two_parts_error(ss, &want.keys().map(|id| (*id).to_string()).collect::<Vec<_>>())),
+                    Some(Turned::TwoParts(parts)) => {
+                        return Err(two_parts_error(ss, &want.keys().map(|id| (*id).to_string()).collect::<Vec<_>>(), &parts));
+                    }
                     None => {}
                 }
                 let (index, shared) = sided_fallback(&sides, &want).ok_or_else(lost)?;

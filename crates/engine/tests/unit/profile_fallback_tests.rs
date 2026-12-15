@@ -981,13 +981,75 @@ fn a_strip_pick_made_now_is_refused_when_two_parts_are_left() {
     let (error, _) = result(&s, "E1");
     let error = error.unwrap_or_default();
     assert!(error.contains("two parts") && error.contains("pick again"), "{error:?}");
-    for part in ["c1", "l1", "l2", "l3", "a1"] {
-        assert!(error.contains(part), "the error names {part}: {error:?}");
-    }
+    // Each part is named by its own outline: the strip, and the rest of the disc.
+    let (strip, rest) = ("`c1`, `l1`, `l2`, `l3`", "`a1`, `l3`");
+    assert!(
+        error.ends_with(&format!("one bounded by {strip}, the other by {rest}; pick again"))
+            || error.ends_with(&format!("one bounded by {rest}, the other by {strip}; pick again")),
+        "{error:?}"
+    );
     assert!(s.model.state().bodies.is_empty(), "a body was built");
     run(&mut s, "parameters.change", json!({"name": "H", "expression": "6 mm"}));
     assert_eq!(result(&s, "E1").0, None);
     assert!((volume(&s) - 507.2).abs() < 1.0, "{}", volume(&s));
+}
+
+/// The strip as a design file of the last release, which has no `before_two_parts` on its pick:
+/// opened by this build it is marked as an older pick, builds the strip (41.8) after the edit, and
+/// saved and opened again in the current format it still does. A pick made now saves nothing of
+/// the kind and is refused for the same edit, also after it is saved and opened again.
+#[test]
+fn a_strip_saved_by_the_last_release_opens_and_keeps_its_choice() {
+    let edit = |s: &mut Session| run(s, "parameters.change", json!({"name": "H", "expression": "9 mm"}));
+    let mut older = strip_cut_by_a_rising_line();
+    from_an_older_file(&mut older);
+    let mut again = crate::session_new(solidcraft_doc::Document::from_json(&older.doc.to_json()).unwrap());
+    for s in [&mut older, &mut again] {
+        edit(s);
+        assert_eq!(result(s, "E1").0, None);
+        assert!((volume(s) - 41.8).abs() < 0.5, "{}", volume(s));
+    }
+    let made_now = strip_cut_by_a_rising_line();
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&made_now.doc.to_json()).unwrap());
+    edit(&mut reopened);
+    let error = result(&reopened, "E1").0.unwrap_or_default();
+    assert!(error.contains("two parts") && error.contains("pick again"), "{error:?}");
+}
+
+/// The strip's pick saved in the other form that tells sides, `sided_curves` (the curves and sides
+/// of its loop in one list), as a file of the last release holds it.
+fn strip_picked_by_sides(s: &mut Session) {
+    let id = s.doc.find_feature("E1").unwrap().id;
+    let mut kind = serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap();
+    let pick = &mut kind["profiles"];
+    assert_eq!(pick["type"], "curves", "{pick}");
+    let sides = pick["sides"].take();
+    assert!(sides.as_array().is_some_and(|loops| !loops.is_empty()), "the pick saves its sides: {pick}");
+    *pick = json!({"type": "sided_curves", "loops": sides});
+    s.doc_mut().feature_mut(id).unwrap().kind = serde_json::from_value(kind).unwrap();
+}
+
+/// The same for a pick that is saved as `sided_curves`: opened from a design of the last release
+/// the strip builds the strip after the edit (41.8), and saved and opened again it still does; the
+/// pick made now is refused for the same edit.
+#[test]
+fn a_sided_pick_saved_by_the_last_release_opens_and_keeps_its_choice() {
+    let edit = |s: &mut Session| run(s, "parameters.change", json!({"name": "H", "expression": "9 mm"}));
+    let mut older = strip_cut_by_a_rising_line();
+    strip_picked_by_sides(&mut older);
+    from_an_older_file(&mut older);
+    let mut again = crate::session_new(solidcraft_doc::Document::from_json(&older.doc.to_json()).unwrap());
+    for s in [&mut older, &mut again] {
+        edit(s);
+        assert_eq!(result(s, "E1").0, None);
+        assert!((volume(s) - 41.8).abs() < 0.5, "{}", volume(s));
+    }
+    let mut made_now = strip_cut_by_a_rising_line();
+    strip_picked_by_sides(&mut made_now);
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&made_now.doc.to_json()).unwrap());
+    edit(&mut reopened);
+    let error = result(&reopened, "E1").0.unwrap_or_default();
+    assert!(error.contains("two parts") && error.contains("pick again"), "{error:?}");
 }
 
 /// A 20 × 10 outline of loose lines `l1`..`l4` (`l1` along the bottom), the inside picked by a
@@ -1192,28 +1254,35 @@ fn sided(n: usize) -> Value {
     json!({"type": "sided_curves", "loops": [(1..=n).map(|i| json!({"curve": format!("l{i}"), "side": "left"})).collect::<Vec<_>>()]})
 }
 
-/// Make every pick of the design one saved before the two-parts rule: the saved value that says the
-/// pick comes from an older file (as the format step does when such a design is opened).
+/// The design as the last release saved it, and opened again by this build: its file has no
+/// `before_two_parts` on any pick and does not list the format step that adds it, so opening it
+/// runs that step. Every pick of the opened design that saves its sides comes back marked as one
+/// from an older file.
 fn from_an_older_file(s: &mut Session) {
-    fn mark(value: &mut Value) -> usize {
+    fn strip(value: &mut Value) -> usize {
         match value {
-            Value::Object(map) => {
-                let has_sides = matches!(map.get("type").and_then(Value::as_str), Some("curves" | "sided_curves"));
-                let mut marked = 0;
-                if has_sides {
-                    map.insert("before_two_parts".into(), Value::Bool(true));
-                    marked += 1;
-                }
-                marked + map.values_mut().map(mark).sum::<usize>()
-            }
-            Value::Array(items) => items.iter_mut().map(mark).sum(),
+            Value::Object(map) => usize::from(map.remove("before_two_parts").is_some()) + map.values_mut().map(strip).sum::<usize>(),
+            Value::Array(items) => items.iter_mut().map(strip).sum(),
             _ => 0,
         }
     }
-    let id = s.doc.find_feature("E1").unwrap().id;
-    let mut kind = serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap();
-    assert!(mark(&mut kind) > 0, "the pick has a curve form to mark: {kind}");
-    s.doc_mut().feature_mut(id).unwrap().kind = serde_json::from_value(kind).unwrap();
+    fn marked(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => usize::from(map.get("before_two_parts") == Some(&Value::Bool(true))) + map.values().map(marked).sum::<usize>(),
+            Value::Array(items) => items.iter().map(marked).sum(),
+            _ => 0,
+        }
+    }
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(strip(&mut file), 0, "a pick made now saves no before_two_parts");
+    let pending = file["format_pending"].as_array_mut().expect("the design lists its pending format changes");
+    let listed = pending.len();
+    pending.retain(|name| !name.as_str().is_some_and(|name| name.contains("pick-two-parts-left")));
+    assert_eq!(pending.len() + 1, listed, "the design lists the step that marks older picks");
+    let opened = solidcraft_doc::Document::from_json(&file.to_string()).expect("an older design with a sided pick opens");
+    let kind = serde_json::to_value(&opened.find_feature("E1").unwrap().kind).unwrap();
+    assert!(marked(&kind) > 0, "opening it marks the pick as one from an older file: {kind}");
+    *s = crate::session_new(opened);
 }
 
 /// A size change leaves the pick with no region the new rules can tell: the program builds the
