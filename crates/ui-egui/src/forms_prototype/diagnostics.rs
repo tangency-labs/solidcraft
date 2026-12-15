@@ -258,11 +258,11 @@ fn compute(input: Arc<Input>, params: &serde_json::Value, level: solidcraft_engi
     serde_json::from_value(value).map_err(|error| error.to_string())
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn start(app: &mut SolveApp, ctx: &egui::Context) {
+pub(super) fn start(app: &mut SolveApp, ctx: &egui::Context) {
     let _ = start_with_gate(app, ctx, worker_gate(), || {});
 }
 #[cfg(target_arch = "wasm32")]
-fn start(app: &mut SolveApp, ctx: &egui::Context) {
+pub(super) fn start(app: &mut SolveApp, ctx: &egui::Context) {
     use solidcraft_engine::forms_prototype::validation::BrowserCheck;
     let Some(key) = key(app) else { return };
     let Some(host) = &app.browser_form_check else { return };

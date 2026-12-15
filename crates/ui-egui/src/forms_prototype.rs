@@ -165,6 +165,8 @@ pub struct State {
     pending: Option<finish::Pending>,
     /// Finish pressed in the header: started on the next frame, which has the window context.
     finish_requested: bool,
+    /// Check Form CAD pressed in the header: started on the next frame, which has the window context.
+    check_requested: bool,
     /// The timeline strip as last measured (before this frame's shell is drawn): the Form panel
     /// ends above it.
     history: Option<egui::Rect>,
@@ -222,6 +224,7 @@ impl Default for State {
             controls: Default::default(),
             pending: None,
             finish_requested: false,
+            check_requested: false,
             history: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             finish_worker_gate: Default::default(),
@@ -279,6 +282,7 @@ pub(crate) fn start_from_header(app: &mut SolveApp, id: &str) -> bool {
         "form.prototype.weld" => tool_panel::start(app, tool_panel::Mode::Weld),
         "form.prototype.unweld" => tool_panel::start(app, tool_panel::Mode::Unweld),
         "form.prototype.make_symmetric" => tool_panel::start(app, tool_panel::Mode::MakeSymmetric),
+        "form.prototype.validate" => app.forms_prototype.check_requested = true,
         _ => return false,
     }
     true
@@ -358,6 +362,11 @@ pub(crate) fn opened(app: &mut SolveApp) {
         controls::load(app);
         app.home.open = false;
         home(app);
+        // The Form being edited is picked out in the browser and the timeline, as an open
+        // sketch is: its feature is the selection while Form mode is open.
+        if let Some(id) = app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature) {
+            app.session.selection = vec![solidcraft_engine::Sel::Feature { id }];
+        }
     }
 }
 pub fn inspect(app: &SolveApp) -> serde_json::Value {
@@ -414,6 +423,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
         controls::load(app);
     }
     if matches!(id, "form.prototype.close" | "form.prototype.commit") {
+        app.session.selection.retain(|s| !matches!(s, solidcraft_engine::Sel::Feature { .. }));
         *app.forms_prototype = State::default();
         app.viewport.invalidate_view_uploads();
     }
@@ -601,6 +611,9 @@ fn repair_entry_error(app: &mut SolveApp, feature: u64, error: String) {
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if std::mem::take(&mut app.forms_prototype.finish_requested) && app.session.forms_prototype.is_some() && !finish_waits(app) {
         finish::start(app, ui.ctx());
+    }
+    if std::mem::take(&mut app.forms_prototype.check_requested) && app.session.forms_prototype.is_some() {
+        diagnostics::start(app, ui.ctx());
     }
     finish::tick(app);
     if app.session.forms_prototype.is_none() {
