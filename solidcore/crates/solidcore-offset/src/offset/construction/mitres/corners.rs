@@ -257,16 +257,21 @@ fn rail_of(sw: &PendingStepWall, a_side: bool) -> (&Curve, Extent1d, f64) {
 /// differ, the corner's split (module docs).
 ///
 /// Returns [`CornerMeet::Joined`] where the two crossings are within `2 tol` of each other,
-/// and `None` where the geometry has no such corner (a rail does not reach the other sheet
-/// within its extension, or no one mitre branch holds both crossings): the corner is then
-/// solved by the vertex graph as before. The crossings are ordered along the branch from the input
+/// else [`CornerMeet::Split`]. The crossings are ordered along the branch from the input
 /// vertex's projection towards the mitre's interior (its offset midpoint's side); the one
-/// further in is the near point.
+/// further in is the near point. A corner the topology names a lamina corner is solved here
+/// or refused with a named cause, never passed to the vertex graph.
 ///
 /// # Errors
 ///
-/// Propagates kernel cancellation and the solves' errors: a corner the topology names a
-/// lamina corner is solved here or refused, never retried by the vertex graph.
+/// - [`OffsetFailure::FacesApart`] naming the other face where a face's rail does not meet
+///   that face's offset within its extension (no crossing, or the one found is not on the
+///   offset within tolerance);
+/// - [`OffsetFailure::NotCertified`] naming the first face where no one mitre branch holds both
+///   crossings, or the crossings cannot be ordered along it (the mitre's midpoint projects onto
+///   the vertex's own projection);
+/// - [`OffsetFailure::Defect`] where the corner's sheets, walls or mitre are missing;
+/// - kernel cancellation and the solves' errors.
 pub(super) fn split_lamina_corner(
     k: &Kernel,
     corner: &LaminaCorner,
@@ -275,7 +280,7 @@ pub(super) fn split_lamina_corner(
     shared_edges: &[PendingSharedEdge],
     orig_pt: Point3,
     tol: f64,
-) -> Result<Option<CornerMeet>> {
+) -> Result<CornerMeet> {
     k.check_cancelled(OP)?;
     let [rf, rg] = corner.rails;
     let (Some(sheet_f), Some(sheet_g), Some(wall_f), Some(wall_g), Some(se)) = (
@@ -285,7 +290,13 @@ pub(super) fn split_lamina_corner(
         step_walls.get(rg.wall),
         shared_edges.get(corner.shared_edge),
     ) else {
-        return Ok(None);
+        return Err(defect("a lamina corner's sheet, wall or mitre is missing"));
+    };
+    let not_certified = || {
+        failed(OffsetFailure::NotCertified {
+            face: sheet_f.source_face,
+            distance: sheet_f.displacement,
+        })
     };
 
     // A seed for the rails' crossings: the original vertex's nearest point on the mitre.
@@ -297,16 +308,20 @@ pub(super) fn split_lamina_corner(
         }
     }
     let Some((guess, _)) = seed else {
-        return Ok(None);
+        return Err(defect("a lamina corner's mitre has no curve"));
     };
 
     let (rail_f, rail_f_ivl, rail_f_tol) = rail_of(wall_f, rf.a_side);
     let (rail_g, rail_g_ivl, rail_g_tol) = rail_of(wall_g, rg.a_side);
     let Some(p_f) = intersect_curve_with_sheet(k, rail_f, rail_f_ivl, sheet_g, guess, tol)? else {
-        return Ok(None);
+        return Err(failed(OffsetFailure::FacesApart {
+            face: sheet_g.source_face,
+        }));
     };
     let Some(p_g) = intersect_curve_with_sheet(k, rail_g, rail_g_ivl, sheet_f, guess, tol)? else {
-        return Ok(None);
+        return Err(failed(OffsetFailure::FacesApart {
+            face: sheet_f.source_face,
+        }));
     };
 
     // Crossings within `2 tol` join at their middle: it is then within `tol` of each, so each
@@ -325,11 +340,11 @@ pub(super) fn split_lamina_corner(
             (p_f.y + p_g.y) / 2.0,
             (p_f.z + p_g.z) / 2.0,
         );
-        return Ok(Some(CornerMeet::Joined {
+        return Ok(CornerMeet::Joined {
             sheets: [rf.sheet, rg.sheet],
             point: mid,
             tolerance: tolerance.max(gap / 2.0 + tol),
-        }));
+        });
     }
 
     // The branch holding both crossings (nearest the offset midpoint among several).
@@ -343,7 +358,7 @@ pub(super) fn split_lamina_corner(
         on_mitre / 10.0,
     )?
     else {
-        return Ok(None);
+        return Err(not_certified());
     };
     let mitre_ivl = *mitre_ivl;
     // Order the crossings from the input vertex's projection towards the interior.
@@ -353,7 +368,7 @@ pub(super) fn split_lamina_corner(
     let (t_mid, _, _) = closest_param_on_curve(k, mitre_c, mitre_ivl, se.expected_mid, tol)?;
     let inward = t_mid - t_0;
     if inward.abs() <= f64::EPSILON {
-        return Ok(None);
+        return Err(not_certified());
     }
     let (in_f, in_g) = ((t_f - t_0) * inward, (t_g - t_0) * inward);
     let (near, far, near_point, far_point) = if in_f > in_g {
@@ -371,7 +386,7 @@ pub(super) fn split_lamina_corner(
         None,
         se.edge_tol.max(tol),
     )?;
-    Ok(Some(CornerMeet::Split(CornerSplit {
+    Ok(CornerMeet::Split(CornerSplit {
         near,
         far,
         near_point,
@@ -380,7 +395,7 @@ pub(super) fn split_lamina_corner(
         segment,
         segment_ivl,
         segment_tol: se.edge_tol.max(tol),
-    })))
+    }))
 }
 
 /// A free mitre segment allocated for a split corner.
