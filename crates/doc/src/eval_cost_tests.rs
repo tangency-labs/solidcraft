@@ -12818,6 +12818,46 @@ fn a_mirror_of_a_torus_cut_is_salted_and_one_of_a_box_cut_is_not() {
     assert_eq!(now, old);
 }
 
+/// A Mirror of a Combine reflects the Combine's tool bodies, which hold a torus the Combine's own
+/// result does not name: a Ring cut out of a plate is mirrored with the groove, and is salted.
+#[test]
+fn a_mirror_of_a_combine_with_a_torus_tool_is_salted() {
+    let mut doc = Document::new("mirror of a combine");
+    block(&mut doc, "Plate", Vec3::new(-40.0, -40.0, 0.0), [80.0, 80.0, 10.0]);
+    let torus = FeatureKind::Torus {
+        center: point_expr(Vec3::new(15.0, 0.0, 5.0)),
+        major: "10".into(),
+        minor: "3".into(),
+        operation: Operation::NewBody,
+    };
+    doc.add_feature(torus, None).unwrap();
+    let st = built(&doc).state();
+    let (plate, ring) = (st.bodies[0].name.clone(), st.bodies[1].name.clone());
+    let combine = FeatureKind::Combine {
+        target: plate.into(),
+        tools: vec![ring.into()],
+        operation: Operation::Cut,
+        keep_tools: true,
+        offset: None,
+        offset_edges: OffsetEdges::Sharp,
+        offset_faces: Vec::new(),
+        offset_radius: None,
+        placement: Vec::new(),
+    };
+    let combine = doc.add_feature(combine, None).unwrap();
+    let kind = FeatureKind::Mirror {
+        features: vec![crate::FeatureId(combine)],
+        plane: PlaneRef::Origin { name: "YZ".into() },
+        bodies: Vec::new(),
+        combine: false,
+        placements: Vec::new(),
+    };
+    let id = doc.add_feature(kind, None).unwrap();
+    let model = built(&doc);
+    let now = model.result(id).unwrap().fingerprint;
+    assert_eq!(now, mirror_fingerprint_before_salt(&doc, id, &model) ^ super::mirror_torus_salt());
+}
+
 // Reproduce the previous hash without the tapped hole's thread marker.
 fn fingerprint_before_hole_thread_note(
     doc: &Document,

@@ -5331,8 +5331,9 @@ pub fn mirror_torus_salt() -> u64 {
 
 /// Whether `f` is a Mirror one of whose sources holds or builds a torus face: a body it names or
 /// one the features it replays made, as the model stands before it, or (a Mirror of features
-/// reflects each source's tool, not a body) a replayed Revolve, Torus, Sweep or Pipe, which can
-/// build a torus tool for a cut or a join. Read from the faces' kinds
+/// reflects each source's tool, not a body) a replayed Revolve, Torus, Sweep, Pipe, Combine or
+/// Form, which can build or carry a torus tool for a cut or a join (a Combine reflects the tools
+/// it combines; over-salting only costs one rebuild). Read from the faces' kinds
 /// without sampling any surface; a placed revolution counts too, since a revolved circle may be
 /// held as one.
 fn mirror_source_holds_torus(doc: &Document, f: &Feature, st: &ModelState) -> bool {
@@ -5341,7 +5342,13 @@ fn mirror_source_holds_torus(doc: &Document, f: &Feature, st: &ModelState) -> bo
     let (made, tools): (Vec<u64>, bool) = if bodies.is_empty() {
         let sources = replayed_sources(doc, features);
         let tools = sources.iter().any(|g| {
-            matches!(g.kind, FeatureKind::Revolve { .. } | FeatureKind::Torus { .. } | FeatureKind::Sweep { .. } | FeatureKind::Pipe { .. })
+            matches!(g.kind, FeatureKind::Revolve { .. }
+                    | FeatureKind::Torus { .. }
+                    | FeatureKind::Sweep { .. }
+                    | FeatureKind::Pipe { .. }
+                    | FeatureKind::Combine { .. }
+                    | FeatureKind::Form { .. }
+            )
         });
         (sources.iter().map(|g| g.id).collect(), tools)
     } else {

@@ -1767,7 +1767,9 @@ fn a_mirrored_bend_is_drawn_exact() {
 
 /// A design with a mirrored bend saved under the fingerprint its Mirror had before a mirror kept a
 /// torus face a torus is opened: the Mirror is evaluated again (#26246), so its drawing comes out
-/// exact. The same design saved under the current fingerprint keeps its saved result.
+/// exact. The same design saved under the current fingerprint keeps its saved result. This passes
+/// with or without the salt (any other fingerprint is refused): it checks the rebuild path and the
+/// exact drawing only. The doc tests prove the salt; no file saved by 0.64.0 is checked in.
 #[test]
 fn a_saved_mirrored_bend_is_drawn_exact_once_opened() {
     let mut s = Session::default();
