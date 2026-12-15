@@ -6056,7 +6056,7 @@ fn a_bridged_server_at_strict_refuses_an_unconfirmed_reply() {
     }
 }
 
-/// Plain `mcp` with no app running: the session is headless, says so on every result, and bridges
+/// Plain `mcp` with no control channel: the session is headless, says so on every result, and bridges
 /// to the app once one runs, but only while it holds no work of its own.
 #[test]
 fn auto_session_bridges_to_a_late_app_only_while_empty() {
@@ -6069,14 +6069,16 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     let text = |r: &Value| r["result"]["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
 
     let r = raw_tool(&mut s, "list_commands", json!({}));
-    assert!(text(&r).contains("headless session because the SolidCraft app was not found"), "{r}");
+    let notice = text(&r);
+    assert!(notice.contains("headless session") && notice.contains("control channel"), "{r}");
+    assert!(notice.contains("enable Preferences > Assistant > Agents through MCP > Let AI agents connect"), "{r}");
     let init = call(&mut s, 1, "initialize", json!({}));
-    assert!(init["result"]["instructions"].as_str().unwrap().contains("was not running when this server started"));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("control channel"));
 
     // The app appears while the session is empty: the next call goes to it.
     port.set(Some(1));
     let r = raw_tool(&mut s, "inspect_design", json!({}));
-    assert!(!text(&r).contains("headless session because"), "{r}");
+    assert!(!text(&r).contains("headless session"), "{r}");
     assert!(s.backend().has_ui());
     assert!(s.backend().describe().contains("connected to the SolidCraft app"));
     // The headless session's `--param-check` level goes on checking the bridged calls.
@@ -6086,6 +6088,13 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     raw_tool(&mut strict, "inspect_design", json!({}));
     assert!(strict.backend().has_ui());
     assert_eq!(strict.backend().param_check(), solidcraft_engine::schema::ParamCheck::Strict);
+
+    // A batch runs directly on the headless backend. Its own reply must already say it stays there.
+    let mut batch = Server::new(Box::new(crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(|| None), None)));
+    let step = json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}});
+    let reply = raw_tool(&mut batch, "batch", json!({"commands": [step]}));
+    assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
+    assert!(text(&reply).contains("stays headless"), "{reply}");
 
     // With work in the headless session, the app showing up changes nothing.
     port.set(None);
@@ -6101,7 +6110,7 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     assert_ne!(r["result"]["isError"], json!(true), "{r}");
     port.set(Some(1));
     let r = raw_tool(&mut s, "inspect_design", json!({}));
-    assert!(text(&r).contains("headless session because the SolidCraft app was not found"), "{r}");
+    assert!(text(&r).contains("stays headless"), "{r}");
     assert!(!s.backend().has_ui());
 }
 
@@ -6127,7 +6136,7 @@ fn auto_session_stays_headless_after_new_design() {
     port.set(Some(1));
     let r = raw_tool(&mut s, "inspect_design", json!({}));
     assert!(!s.backend().has_ui());
-    assert!(text(&r).contains("headless session because the SolidCraft app was not found"), "{r}");
+    assert!(text(&r).contains("stays headless"), "{r}");
 
     // 2) Calling `new_design` directly from a fresh headless session also commits the session to headless.
     let port = Rc::new(Cell::new(None::<u16>));
@@ -6138,7 +6147,7 @@ fn auto_session_stays_headless_after_new_design() {
     port.set(Some(1));
     let r = raw_tool(&mut s, "inspect_design", json!({}));
     assert!(!s.backend().has_ui());
-    assert!(text(&r).contains("headless session because the SolidCraft app was not found"), "{r}");
+    assert!(text(&r).contains("stays headless"), "{r}");
 
     // 3) A failing `engine.script` that already ran `file.new` before a later step failed
     // still commits the session to headless (its `file.new` effect was kept on the session).
@@ -7978,6 +7987,60 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
     assert_eq!((&body["dry_run"], &body["rolled_back"]), (&json!(true), &json!(false)), "{body}");
     assert!(body["restore_error"].as_str().unwrap().contains("still running"), "{body}");
     assert!(body["note"].as_str().unwrap().contains("STILL HOLD"), "{body}");
+}
+
+/// A bridged dry run that reads nothing of the simulated design afterwards asks the app to run
+/// its batch on a copy (`discard: true`). An app that did so (`discarded: true`) never changed the
+/// design: the checkpoint is dropped, not restored, whether the batch went through or failed. An
+/// app that does not know the field ran it on the design, which the checkpoint restores as before.
+/// With `expect` or `report` the batch is sent without `discard`.
+#[test]
+fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
+    solidcraft_engine_app::install();
+    let steps = json!([{"command": "solid.box"}, {"command": "inspect.measure"}]);
+    let forget = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3, "forget": true}});
+    let restore = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}});
+    let batch_params = |b: &Recorder| b.calls.iter().find(|(m, _)| m == "engine.batch").map(|(_, p)| p.clone()).unwrap();
+
+    let copied = json!({"completed": 2, "results": [{"feature": 1}, {"body_count": 1}], "undone": 0, "discarded": true});
+    let (b, body, is_error) = recorded_batch(Ok(copied), json!({"dry_run": true, "commands": steps}));
+    assert!(!is_error, "{body}");
+    assert_eq!(
+        (&body["ok"], &body["dry_run"], &body["rolled_back"], &body["completed"]),
+        (&json!(true), &json!(true), &json!(true), &json!(2)),
+        "{body}"
+    );
+    assert!(body.get("discarded").is_none(), "{body}");
+    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute"]);
+    assert_eq!(batch_params(&b)["discard"], true);
+    assert_eq!(b.calls[2].1, forget);
+
+    let failed = json!({
+        "completed": 1, "results": [{"feature": 1}], "undone": 1, "rolled_back": true, "discarded": true,
+        "failed": {"index": 1, "command": "inspect.measure", "error": "no body"},
+    });
+    let (b, body, is_error) = recorded_batch(Ok(failed), json!({"dry_run": true, "commands": steps}));
+    assert!(is_error, "{body}");
+    assert_eq!((&body["dry_run"], &body["rolled_back"], &body["applied"]), (&json!(true), &json!(true), &json!([])), "{body}");
+    assert_eq!(b.calls[2].1, forget);
+
+    // An app from before `discard`: no `discarded`, the checkpoint is restored.
+    let plain = json!({"completed": 2, "results": [{"feature": 1}, {"body_count": 1}], "undone": 0});
+    let (b, body, is_error) = recorded_batch(Ok(plain.clone()), json!({"dry_run": true, "commands": steps}));
+    assert!(!is_error, "{body}");
+    assert_eq!((&body["dry_run"], &body["rolled_back"]), (&json!(true), &json!(true)), "{body}");
+    assert_eq!(batch_params(&b)["discard"], true);
+    assert_eq!(b.calls[2].1, restore);
+
+    // `expect` and `report` read the simulated design after the batch: no `discard`.
+    let (b, _, _) = recorded_batch(Ok(plain.clone()), json!({"dry_run": true, "commands": steps, "expect": {"bodies": 0}}));
+    assert!(batch_params(&b).get("discard").is_none(), "{:?}", b.calls);
+    assert_eq!(b.calls.last().unwrap().1, restore);
+    let (b, _, _) = recorded_batch(Ok(plain.clone()), json!({"dry_run": true, "commands": steps, "report": true}));
+    assert!(batch_params(&b).get("discard").is_none(), "{:?}", b.calls);
+    // Nor a batch that is no dry run.
+    let (b, _, _) = recorded_batch(Ok(plain), json!({"commands": steps}));
+    assert!(batch_params(&b).get("discard").is_none(), "{:?}", b.calls);
 }
 
 /// Standard MCP `notifications/progress` during `batch` steps for string and integer
@@ -9889,4 +9952,119 @@ fn inspect_design_and_measure_count_and_page() {
             assert!(r["results"][0]["bodies"].as_array().map(Vec::len) == Some(12) && r["results"][0].get("offset").is_none(), "{r}");
         }
     }
+}
+
+/// #32652: `Remote` surfaces the connected client PIDs, names and idle durations returned in a
+/// `too many connections` refusal so the caller knows which processes hold the slots.
+#[test]
+fn too_many_connections_error_names_holding_clients() {
+    use std::io::{BufRead, BufReader, Write};
+
+    use crate::backend::Backend;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["client"]["name"], "solidcraft-mcp");
+        assert_eq!(req["client"]["pid"], std::process::id());
+        let reply = json!({
+            "ok": false,
+            "error": "too many connections",
+            "limit": 16,
+            "clients": [
+                {"pid": 32430, "client": "solidcraft-mcp", "subscribed": true, "idle_s": 3720},
+                {"pid": 50470, "client": "solidcraft-mcp", "idle_s": 82},
+            ],
+        });
+        writeln!(&stream, "{reply}").unwrap();
+    });
+    let mut remote = crate::Remote::new(&addr, Some("0123456789abcdef0123456789abcdef"));
+    let err = remote.call("engine.execute", json!({"command": "solid.box"})).unwrap_err();
+    assert!(err.contains("refused this call without running it"), "{err}");
+    assert!(err.contains("Holding connections (2):"), "{err}");
+    assert!(err.contains("solidcraft-mcp (PID 32430, subscribed, idle 1h 2m)"), "{err}");
+    assert!(err.contains("solidcraft-mcp (PID 50470, idle 1m 22s)"), "{err}");
+    app.join().unwrap();
+}
+
+/// #32652: if an MCP client closes stdout while leaving stdin open, `serve_stdio` exits promptly
+/// instead of blocking forever on stdin, and releases both its subscribe and request connections.
+#[test]
+fn serve_stdio_exits_and_disconnects_when_stdout_closes_with_stdin_open() {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct TrackedBackend {
+        disconnected: Arc<AtomicBool>,
+        sub_dropped: Arc<AtomicBool>,
+        push_tx: std::sync::mpsc::Sender<Box<dyn FnMut(crate::ChangeEvent) + Send>>,
+    }
+
+    struct SubGuard(Arc<AtomicBool>);
+    impl Drop for SubGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl crate::backend::Backend for TrackedBackend {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn describe(&self) -> String {
+            "tracked".into()
+        }
+        fn in_process(&self) -> bool {
+            false
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(crate::ChangeEvent) + Send>) -> crate::SubscribeOutcome {
+            let _ = self.push_tx.send(on_event);
+            crate::SubscribeOutcome::Subscribed {
+                initial: Some(crate::DesignState { document_id: "doc-1".into(), revision: 1, structure: None }),
+                guard: Box::new(SubGuard(Arc::clone(&self.sub_dropped))),
+            }
+        }
+        fn disconnect(&mut self) {
+            self.disconnected.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let sub_dropped = Arc::new(AtomicBool::new(false));
+    let (push_tx, push_rx) = std::sync::mpsc::channel();
+    let backend = TrackedBackend { disconnected: Arc::clone(&disconnected), sub_dropped: Arc::clone(&sub_dropped), push_tx };
+
+    let (stdin_r, mut stdin_w) = std::io::pipe().unwrap();
+    let (stdout_r, stdout_w) = std::io::pipe().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut server = crate::Server::new(Box::new(backend)).with_poll_interval(Duration::from_millis(10));
+        server.serve_stdio(std::io::BufReader::new(stdin_r), stdout_w)
+    });
+
+    writeln!(stdin_w, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
+    writeln!(stdin_w, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
+    stdin_w.flush().unwrap();
+    let mut on_event = push_rx.recv_timeout(Duration::from_secs(5)).expect("subscribed");
+
+    // Client drops its stdout reader while keeping stdin open (the stale-process pattern).
+    drop(stdout_r);
+    on_event(crate::ChangeEvent::Changed(crate::DesignState { document_id: "doc-1".into(), revision: 2, structure: None }));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(handle.is_finished(), "serve_stdio must exit when stdout breaks even if stdin stays open");
+    let _ = handle.join().unwrap();
+    assert!(sub_dropped.load(Ordering::SeqCst), "control.subscribe guard must be dropped");
+    assert!(disconnected.load(Ordering::SeqCst), "backend control connection must be disconnected");
+    drop(stdin_w);
 }

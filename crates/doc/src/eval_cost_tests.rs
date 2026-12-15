@@ -2230,11 +2230,11 @@ fn a_cams_profile_is_meshed_once() {
     let work = counted(|| {
         crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
     });
-    assert_eq!(work.cam_meshes, 1, "the cam's body is meshed once: {work:?}");
+    assert_eq!(work.cam_meshes, 1, "the retained curves are sampled once: {work:?}");
     let work = counted(|| {
         crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
     });
-    assert_eq!(work.cam_meshes, 0, "the mesh of the cam's body is kept: {work:?}");
+    assert_eq!(work.cam_meshes, 0, "the retained curve samples are kept: {work:?}");
 }
 
 #[test]
@@ -7368,6 +7368,73 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
     assert_eq!(work.fit_searches, 0, "{work:?}");
 }
 
+/// A refused fillet keeping its edges (#30466) is built again rolling past them only where
+/// keeping them changed what the kernel did. A round r 6 of every edge of a 10 mm box is one
+/// blend of twelve edges, which rolls past whatever is asked: asked to keep its edges it is one
+/// refused blend with the refusal rolling past gives, as rolling past is, not built again. The
+/// R7 round of the hollowed case's outer top edge
+/// ([`a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits`]) is a blend of
+/// one edge, which keeps the edges asked to: refused keeping them, then built again rolling
+/// past, one blend more than rolling past alone, and refused as rolling past refuses it.
+#[test]
+fn a_refused_fillet_keeping_its_edges_is_built_again_only_where_it_kept_edges() {
+    let every_edge_r6 = |overflow| {
+        let mut doc = Document::new("a box");
+        block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let body = model.state().bodies[0].body.clone();
+        let fillet = round_of_every_edge(&mut doc, &body, "6");
+        if let FeatureKind::Fillet { overflow: o, .. } = &mut doc.feature_mut(fillet).unwrap().kind {
+            *o = overflow;
+        }
+        let work = counted(|| model.evaluate(&doc));
+        let error = model.result(fillet).and_then(|r| r.error.clone());
+        assert!(error.as_deref().is_some_and(|e| e.contains("larger than the faces beside its edges allow")), "{error:?}");
+        (work.blends, error)
+    };
+    let hollow_rim_r7 = |overflow| {
+        let mut doc = Document::new("thin wall");
+        block(&mut doc, "Case", Vec3::new(-52.0, -32.0, 0.0), [104.0, 64.0, 42.0]);
+        let hollow = FeatureKind::Box {
+            corner: point_expr(Vec3::new(-50.0, -30.0, -1.0)),
+            length: "100".into(),
+            width: "60".into(),
+            height: "41".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(hollow, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: vec![Position(Vec3::new(0.0, 32.0, 42.0))],
+            radius: "7".into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow,
+        };
+        let fillet = doc.add_feature(kind, None).unwrap();
+        let work = counted(|| model.evaluate(&doc));
+        let error = model.result(fillet).and_then(|r| r.error.clone());
+        assert!(error.as_deref().is_some_and(|e| e.contains("into the hollow behind it")), "{error:?}");
+        (work.blends, error)
+    };
+    let (kept, rolled) = (every_edge_r6(crate::FilletOverflow::KeepEdges), every_edge_r6(crate::FilletOverflow::RollPast));
+    assert_eq!(kept, rolled, "twelve edges: the blend rolling past, once");
+    let (kept, rolled) = (hollow_rim_r7(crate::FilletOverflow::KeepEdges), hollow_rim_r7(crate::FilletOverflow::RollPast));
+    assert_eq!(kept.0, rolled.0 + 1, "one edge: refused keeping it, then built rolling past");
+    assert_eq!(kept.1, rolled.1, "one edge: refused as rolling past refuses it");
+}
+
 /// Whether a pattern's copies take material is read from the cut's own history first (#18396):
 /// a copy whose tool leaves a wall in the body, on a surface the body did not have, took
 /// material, and is neither probed with the kernel's point classifications (#11257) nor
@@ -9298,6 +9365,21 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
         assert!(super::replaced(before, after).is_empty());
         assert_eq!(after.added_bytes(before), 0);
     }
+}
+
+/// A Rebuild Surface's report is held by every state after it, each a copy of its own (the map
+/// is cloned, sharing nothing), so the cache's estimates count it, and count it in full in what
+/// a state adds over the one before it, even when that one holds the same report.
+#[test]
+fn rebuild_reports_are_counted_in_the_cache_budget() {
+    let plain = super::ModelState::default();
+    let mut reported = super::ModelState::default();
+    let edge = kernel::nets::EdgeEdited { edge: 0, kind: kernel::nets::EdgeEdit::Free, moved_at_most: 0.0, angle_after_deg: None };
+    reported.net_edits.insert(7, kernel::nets::NetEdited { faces: Vec::new(), edges: vec![edge; 1000] });
+    let at_least = 1000 * std::mem::size_of::<kernel::nets::EdgeEdited>();
+    assert!(reported.retained_bytes() >= plain.retained_bytes() + at_least);
+    assert!(reported.added_bytes(&plain) >= at_least);
+    assert!(reported.added_bytes(&reported.clone()) >= at_least, "each state's copy of the map is its own");
 }
 
 /// Fast-path model renames (`rename_body`, `rename_feature`, `rename_param`) update results
@@ -14860,8 +14942,10 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         slow_cut: None,
         grown: None,
         tab_slot: None,
+        living_hinge: None,
         mating: None,
         pattern_left_out: None,
+        moved: None,
         pattern_body_layout: None,
         member_ends: None,
         named_faces: None,
@@ -18578,4 +18662,61 @@ fn a_capture_step_looks_for_a_missing_face_once_per_model_state() {
     assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&lost)));
     let solved = joints::solve(&lost, &model.state());
     assert!(solved.errors.iter().any(|(id, _, _)| *id == 102), "{:?}", solved.errors);
+}
+
+#[test]
+fn cam_profile_uses_retained_curves() {
+    use crate::joints::cam::CamProfile;
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new("cam");
+    let comp = doc.add_component(Some("Cam"), 0).unwrap();
+    // A 10 by 10 by 10 box has four retained edges in its top loop.
+    let kind = FeatureKind::Box {
+        corner: point_expr(Vec3::ZERO),
+        length: "10".into(),
+        width: "10".into(),
+        height: "10".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let id = doc.add_feature(kind, None).unwrap();
+    doc.feature_mut(id).unwrap().component = comp;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let st = model.state();
+    let occurrence = doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+    // The joint that turns the cam, and the profile picked on the cam's body.
+    let origin = |occ: u64| JointOrigin::new(occ, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let joint = Joint {
+        id: 1,
+        name: "Cam".into(),
+        kind: JointKind::Revolute,
+        a: origin(0),
+        b: origin(occurrence),
+        values: Vec::new(),
+        limits: Vec::new(),
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        offset_xy: [0.0; 2],
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+    };
+    let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
+    let (points, placed, _) = crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
+    // Intersecting z = 10 with [0, 10]^3 gives precisely these four vertices.
+    // Subdividing the reference mesh's straight edges would add intermediate
+    // points to the old mesh-derived loop, changing this exact list and its length.
+    assert_eq!(placed, occurrence);
+    let mut points = points;
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    assert_eq!(points, vec![Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0),]);
 }
