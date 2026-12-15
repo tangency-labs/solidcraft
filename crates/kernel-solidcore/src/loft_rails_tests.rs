@@ -1340,7 +1340,8 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
         let b = loft_sheet_space_with_rails(&[v(0.0), v(30.0)], &[], fit).unwrap();
         assert!(b.is_surface());
         let m = measure(&b).unwrap();
-        let want = 2.0 * 30.0 * 200f64.sqrt();
+        // 2 · 30 · √200.
+        let want = 848.528_137_423_857_1;
         assert!(close(m.area, want, 1e-9), "{fit:?}: area {} vs {want}", m.area);
         // Never past the sections: the corner line stays at (10, 10) and nothing leaves x ∈ [0, 20], y ≥ 0.
         assert!(m.bbox.min.x.abs() < 1e-6 && (m.bbox.max.x - 20.0).abs() < 1e-6 && m.bbox.min.y.abs() < 1e-6, "{:?}", m.bbox);
