@@ -1,6 +1,7 @@
 //! [`Body::mesh_shared`] (#27955): the mesh [`Body::mesh`] gives, as the kept `Arc<Mesh>` itself
 //! instead of a copy, for a caller that only reads it ([`crate::topo::cylinder_face_at`]).
 
+use cad_geom::det::DetMath;
 use std::sync::Arc;
 
 use solidcore_record::Vec3;
@@ -26,7 +27,7 @@ fn drilled_plate() -> Body {
 /// `plate` turned and moved, showing `plate`'s display placed (a part's placed copy).
 fn placed_copy(plate: &Body) -> Body {
     let (angle, shift) = (0.7f64, Vec3::new(50.0, -20.0, 5.0));
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (angle.det_cos(), angle.det_sin());
     let t = [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [shift.x, shift.y, shift.z, 1.]];
     crate::transform(plate, shift, Vec3::ZERO, Vec3::Z, angle).unwrap().with_display_share(&DisplayShare::new(plate.clone()), t)
 }
