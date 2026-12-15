@@ -510,6 +510,32 @@ fn applying_a_state_keeps_a_face_painted_after_it_was_saved() {
     assert_eq!(faces[1].look.color, [0, 255, 0], "the face painted since keeps its paint");
 }
 
+/// A face can hold several strokes of paint, one over another, at different points of the same
+/// named face. Applying a state brings them all back, in their order: none is taken for another.
+#[test]
+fn a_state_keeps_every_stroke_of_paint_on_one_named_face() {
+    use solidcraft_doc::appearance::FaceLook;
+    let (mut s, n) = session();
+    let stroke = |point: [f64; 3], color: [u8; 3]| -> FaceLook {
+        serde_json::from_value(json!({"body": &n[0], "name": "F1:face:7", "point": point, "look": {"name": "Paint", "color": color, "opacity": 1.0}}))
+            .unwrap()
+    };
+    let strokes = vec![stroke([1.0, 2.0, 3.0], [184, 115, 72]), stroke([4.0, 5.0, 6.0], [34, 34, 36])];
+    std::sync::Arc::make_mut(&mut s.doc).appearances.faces = strokes.clone();
+    s.execute("display.save", &json!({"name": "Two strokes"})).unwrap();
+    // The first stroke is repainted after saving, so applying has something to put back.
+    std::sync::Arc::make_mut(&mut s.doc).appearances.faces[0].look.color = [0, 0, 255];
+    s.execute("display.apply", &json!({"state": "Two strokes"})).unwrap();
+    assert_eq!(s.doc.appearances.faces, strokes, "both strokes, in order");
+    assert_eq!(s.active_display_state(), Some("Two strokes"), "the state is the active one");
+
+    // A stroke made since follows them, over them.
+    let later = stroke([7.0, 8.0, 9.0], [255, 0, 0]);
+    std::sync::Arc::make_mut(&mut s.doc).appearances.faces.push(later.clone());
+    s.execute("display.apply", &json!({"state": "Two strokes"})).unwrap();
+    assert_eq!(s.doc.appearances.faces, [strokes[0].clone(), strokes[1].clone(), later]);
+}
+
 /// A saved state that held a stale entry under the name a body is renamed to does not hold the
 /// name twice, so the view it shows still matches it.
 #[test]
