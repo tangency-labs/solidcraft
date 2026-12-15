@@ -10439,6 +10439,40 @@ fn mirror_sheet_fold_makes_symmetric_bends_and_unfolds() {
     }
 }
 
+/// A mirrored Fold of 180° lays the plate's other end back over it too: both ends fold back by
+/// half a turn, their legs parallel to the plate, and the flat pattern is the 100 x 60 blank with
+/// two bends of 180°. Default rule: T 2.5, R 2.5, K 0.44.
+#[test]
+fn mirror_sheet_fold_of_180_degrees_folds_both_ends_back() {
+    let (t, r, k) = (2.5, 2.5, 0.44);
+    let ba = PI * (r + k * t);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -30], "p1": [50, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
+    run(&mut s, "sheet.fold", json!({"points": [[30, -30, 0], [30, 30, 0]], "angle": "180 deg", "fixed": [0, 0, 0], "name": "Fold1"}));
+    let mir = run(&mut s, "solid.mirror", json!({"features": ["Fold1"], "plane": "YZ"}));
+    assert!(mir["warning"].is_null(), "{mir}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    // Each end: the zone starts BA/2 short of x = ±30 and the bend's outside reaches R + T past
+    // that; the leg lies 2R above the plate.
+    let bb = &m["bodies"][0]["bbox"];
+    let at = |end: &str, i: usize| bb[end][i].as_f64().unwrap_or(f64::NAN);
+    let reach = 30.0 - ba / 2.0 + r + t;
+    assert!((at("max", 0) - reach).abs() < 1e-6 && (at("min", 0) + reach).abs() < 1e-6, "{bb}");
+    assert!((at("max", 2) - at("min", 2) - (2.0 * t + 2.0 * r)).abs() < 1e-6, "{bb}");
+    // Each bend turns its zone's flat BA·T·60 into π·T·(R + T/2)·60.
+    let want = 15000.0 + 2.0 * 60.0 * (PI * t * (r + t / 2.0) - ba * t);
+    assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
+    let flat = run(&mut s, "sheet.flat_pattern", json!({}));
+    let bends = flat["bends"].as_array().cloned().unwrap_or_default();
+    assert!(bends.len() == 2 && bends.iter().all(|b| (b["angle_deg"].as_f64().unwrap_or(0.0) - 180.0).abs() < 1e-9), "{flat}");
+    assert!((flat["blank_size_mm"][0].as_f64().unwrap_or(0.0) - 100.0).abs() < 1e-6, "{flat}");
+    assert!((flat["blank_size_mm"][1].as_f64().unwrap_or(0.0) - 60.0).abs() < 1e-6, "{flat}");
+}
+
 /// Circularly patterning a sheet-metal Fold folds every petal along its rotated bend line,
 /// assigns distinct persistent panel names to every copy, and unfolds all bends (#25429).
 #[test]

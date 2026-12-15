@@ -1445,7 +1445,8 @@ fn revolve_replies_match_the_output_schema_and_forms_are_accepted() {
     }
     // Warn reports what the contract refuses and runs the call anyway.
     let typo = s.execute("solid.revolve", &json!({"axis": "y", "angel": 10})).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(typo["param_warnings"], json!(["unknown key `angel`"]));
+    // `angel` is `angle` with two neighbours swapped: one edit, so the check names it.
+    assert_eq!(typo["param_warnings"], json!(["unknown key `angel`; did you mean `angle`?"]));
     assert!(conforms(schema, schema, &typo), "{typo}");
 }
 

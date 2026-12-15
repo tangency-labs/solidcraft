@@ -1510,7 +1510,9 @@ pub fn dropdown_with_keyboard_close(ui: &mut Ui, id: &str, selected: &mut usize,
 /// [`super::Panel::choice_shortfall_key`]; a card whose host does not read it keeps its width.
 /// Tokens: the dropdown's.
 fn note_choice_width<'a>(ui: &Ui, trigger: &Response, options: impl Iterator<Item = &'a str>, lead: f32) {
-    if ui.is_sizing_pass() || !ui.is_visible() {
+    // A pass that egui draws again hides what follows the request, but lays it out at its real
+    // width: the second pass needs the note as much as the next frame does (#32575).
+    if ui.is_sizing_pass() || !(ui.is_visible() || ui.ctx().will_discard()) {
         return;
     }
     let Some(&key) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)) else {
