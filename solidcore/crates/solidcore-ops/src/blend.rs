@@ -4040,7 +4040,7 @@ fn pinched_wall_in_turns(
             return Ok(Ok(Some((plan, false))));
         }
         Ok(Ok(
-            run_on_step_plan(k, b, &picked, TURN_OVER_ANGLE)?.map(|plan| (plan, true))
+            run_on_step_plan(k, b, &picked, each, TURN_OVER_ANGLE)?.map(|plan| (plan, true))
         ))
     });
     let Some((PinchedWall { pinches, turn_of }, run_on)) = planned?? else {
@@ -4050,7 +4050,10 @@ fn pinched_wall_in_turns(
         return Ok(None);
     };
     let turn_of: Vec<Option<usize>> = turn_of.into_iter().map(Some).collect();
-    for sequence in [[0, 1], [1, 0]] {
+    // a run-on's order is the plan's, decided from the geometry (turn 0 first); a pinched
+    // wall's turns are tried in the plan's order, then the other way round
+    let sequences: &[[usize; 2]] = if run_on { &[[0, 1]] } else { &[[0, 1], [1, 0]] };
+    for &sequence in sequences {
         let turned = Turned {
             places: &places,
             turn_of: &turn_of,

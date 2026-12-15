@@ -47,7 +47,10 @@ use crate::blend::fillet_overflow::{outward_plane, plane_of};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::Result;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3};
+use crate::query::api_queries::edge_inward;
+use crate::query::continuity::principal_curvatures;
 use crate::query::edge_turn::leaving;
 use crate::topology::face::p2 as face2;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -76,7 +79,7 @@ pub struct PinchedWall {
 
 /// The angle between unit vectors, radians.
 fn angle(a: Vec3, b: Vec3) -> f64 {
-    crate::math::det::atan2(a.cross(b).length(), a.dot(b))
+    det::atan2(a.cross(b).length(), a.dot(b))
 }
 
 /// The two faces of a manifold open edge; `None` for any other edge.
@@ -242,9 +245,63 @@ pub fn plan(
 /// picked edge is built in: the same two turns as [`plan`]'s, split at those vertices. Each
 /// side alone ends there as the End of one edge does, on the face across the vertex.
 ///
+/// The order is decided here, from the geometry, and turn 0 is the one built first: at each
+/// planned vertex, the side whose round reaches farther onto the shared face F
+/// ([`rail_reach`], the round of radius `each[i]` of picked edge `i`). That round's end on the
+/// end face then holds the other side's narrower round, which ends against it. `None` where
+/// a reach cannot be worked out, or the vertices do not agree on which turn reaches farther:
+/// the order is then not known, and nothing is planned.
+///
 /// # Errors
-/// Cancellation, and failures reading the B-rep or classifying an edge's convexity.
+/// Cancellation, and failures reading the B-rep, classifying an edge's convexity or reading a
+/// face's curvature.
 pub fn plan_run_on(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    each: &[f64],
+    tangent: f64,
+) -> Result<Option<PinchedWall>> {
+    let Some(mut planned) = plan_run_on_turns(k, b, picked, tangent)? else {
+        return Ok(None);
+    };
+    let mut first: Option<usize> = None;
+    for pinch in &planned.pinches {
+        let [i, j] = pinch.edges;
+        let (Some(&ei), Some(&ej), Some(&ri), Some(&rj)) =
+            (picked.get(i), picked.get(j), each.get(i), each.get(j))
+        else {
+            return Ok(None);
+        };
+        let (Some(a), Some(z)) = (
+            rail_reach(k, b, pinch.vertex, ei, ej, ri)?,
+            rail_reach(k, b, pinch.vertex, ej, ei, rj)?,
+        ) else {
+            return Ok(None);
+        };
+        let farther = match a.partial_cmp(&z) {
+            Some(std::cmp::Ordering::Greater) => i,
+            Some(std::cmp::Ordering::Less) => j,
+            _ => return Ok(None),
+        };
+        let Some(&turn) = planned.turn_of.get(farther) else {
+            return Ok(None);
+        };
+        match first {
+            Some(t) if t != turn => return Ok(None),
+            _ => first = Some(turn),
+        }
+    }
+    if first == Some(1) {
+        for t in &mut planned.turn_of {
+            *t = 1 - *t;
+        }
+    }
+    Ok(Some(planned))
+}
+
+/// The vertices and turns of [`plan_run_on`], before its order.
+fn plan_run_on_turns(
     k: &Kernel,
     b: &mut Brep,
     picked: &[EdgeId],
@@ -266,6 +323,75 @@ pub fn plan_run_on(
             |_| false,
         )
     })
+}
+
+/// How far from edge `e` the rail of its round of radius `r` lies on the face F that `e` shares
+/// with `other` (the two picked edges that run on into each other at `v`): the distance along F,
+/// square to `e`, from `e` to where a ball of radius `r` in the material touches F while it
+/// touches `e`'s other face W. Worked out in the section square to `e` at `v`: F a line, W the
+/// circle of its normal curvature across `e` there (Euler's formula over its principal
+/// curvatures; a line where it is flat). A plane W at material angle `a` gives `r cot(a / 2)`.
+/// `None` where the section has no such ball (a W that bends back within the ball) or a
+/// direction or curvature cannot be read.
+///
+/// # Errors
+/// Those of reading the faces' directions and W's curvature.
+fn rail_reach(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    e: EdgeId,
+    other: EdgeId,
+    r: f64,
+) -> Result<Option<f64>> {
+    let (Some(fe), Some(fo)) = (two_faces(b, e)?, two_faces(b, other)?) else {
+        return Ok(None);
+    };
+    let Some(&shared) = fe.iter().find(|f| fo.contains(f)) else {
+        return Ok(None);
+    };
+    let wall = if fe[0] == shared { fe[1] } else { fe[0] };
+    let along_f = edge_inward(k, b, e, shared)?;
+    let along_w = edge_inward(k, b, e, wall)?;
+    let (Ok(x), Ok(w)) = (along_f.unitize(), along_w.unitize()) else {
+        return Ok(None);
+    };
+    // the section's frame: x along F into it, y the rest of W's direction (into the material)
+    let (cos_a, y) = (x.dot(w), w - x * x.dot(w));
+    let Ok(y) = y.unitize() else {
+        return Ok(None);
+    };
+    let sin_a = w.dot(y);
+    let Some(principal) = principal_curvatures(k, b, wall, vertex::point(b, v)?)? else {
+        return Ok(None);
+    };
+    let (c1, c2) = (w.dot(principal.d1), w.dot(principal.d2));
+    let bend = principal.k1 * c1 * c1 + principal.k2 * c2 * c2;
+    let half = det::atan2(sin_a, cos_a) / 2.0;
+    let flat = r * det::cos(half) / det::sin(half);
+    if !(bend.is_finite() && flat.is_finite() && r > 0.0) {
+        return Ok(None);
+    }
+    if bend.abs() * r < 1e-9 {
+        return Ok(Some(flat));
+    }
+    // W's circle: radius `rho` (convex positive), its centre `rho` along W's inner normal
+    // (sin a, -cos a); the ball's centre (s, r) lies `|rho - r|` from it
+    let rho = 1.0 / bend;
+    let (ox, oy) = (rho * sin_a, -rho * cos_a);
+    let room = (rho - r) * (rho - r) - (r - oy) * (r - oy);
+    if room.is_nan() || room < 0.0 {
+        return Ok(None);
+    }
+    let root = room.sqrt();
+    let (lo, hi) = (ox - root, ox + root);
+    // the root that runs on into the plane's as W flattens
+    let s = if (lo - flat).abs() <= (hi - flat).abs() {
+        lo
+    } else {
+        hi
+    };
+    Ok((s.is_finite() && s > 0.0).then_some(s))
 }
 
 /// Whether `v` is a vertex of four edges where the picked edges `first` and `second` run on
