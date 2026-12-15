@@ -93,6 +93,10 @@ in the **Browser** and choose **Export DXF…** (`sketch.export_dxf`). These bec
 splines, are written as short straight `LINE` segments, and construction curves are left out.
 A sketch with nothing else to write is not saved: the export says so instead of making an
 empty file.
+To export one flat face of a body, for laser cutting for example, right-click the face in the
+canvas and choose **Export Face as DXF…** (`file.export_face_dxf`). The file holds the face's
+outline and its holes at real size in millimetres, seen from outside the body, and no sketch is
+added to the design. Curved faces, surface bodies and mesh bodies do not offer it.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
 segments, so circles and arcs become segmented curves. See
 [view DXF export](https://github.com/tangency-labs/solidcraft/blob/main/docs/view-dxf.md)

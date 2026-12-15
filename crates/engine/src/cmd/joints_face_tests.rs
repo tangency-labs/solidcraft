@@ -1654,6 +1654,48 @@ fn between_faces_on_a_cylinders_ends_sits_on_its_axis() {
     assert!(near(origin, Vec3::new(20.0, 6.0, 4.0)), "{origin:?}");
 }
 
+/// Between two faces on the two flat ends of an extruded profile that is not round puts the
+/// origin at their centre, halfway along, wherever on the ends the picks land (#32214); a plate's
+/// two faces around a hole keep the picks' midpoint.
+#[test]
+fn between_faces_on_a_prisms_ends_sits_at_their_centre() {
+    let mut s = slot();
+    run(&mut s, "component.create", json!({"name": "Bar"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    // A D: three lines and a half circle, 40 long and 20 wide with the round end at x = 240.
+    run(&mut s, "sketch.line", json!({"points": [[240, 20], [200, 20], [200, 0], [240, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [240, 10], "start": [240, 0], "end": [240, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "distance": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let frame = |s: &Session, p: Value| {
+        let origin = s.joint_origin_for_alignment(&p).expect("origin");
+        (origin.snap.clone(), s.doc.origin_world(&s.model.state(), &origin).expect("frame"))
+    };
+    // The centre a face-centre pick on the D's end gives, halfway up the extrusion.
+    let (_, centre) = frame(&s, json!({"occurrence": "Bar:1", "face": [205, 3, 0]}));
+    let centre = Vec3::new(centre[3][0], centre[3][1], 5.0);
+    assert!(centre.x > 221.0 && near(Vec3::new(0.0, centre.y, 0.0), Vec3::new(0.0, 10.0, 0.0)), "{centre:?}");
+    let picks = [json!([205, 3, 0]), json!([245, 15, 10])];
+    let (snap, forward) = frame(&s, json!({"occurrence": "Bar:1", "faces": [picks[0], picks[1]]}));
+    assert!(matches!(snap, Snap::BetweenFaces { snap: Some(_), .. }), "{snap:?}");
+    let origin = Vec3::new(forward[3][0], forward[3][1], forward[3][2]);
+    assert!(near(origin, centre), "{origin:?}, the ends' centre {centre:?}");
+    assert!((forward[2][2].abs() - 1.0).abs() < 1e-9, "z along the extrusion: {forward:?}");
+    let (_, reversed) = frame(&s, json!({"occurrence": "Bar:1", "faces": [picks[1], picks[0]]}));
+    for (f, r) in forward.iter().flatten().zip(reversed.iter().flatten()) {
+        assert!((f - r).abs() < 1e-9, "{forward:?} != {reversed:?}");
+    }
+
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 4, "corner": [300, 0, 0]}));
+    run(&mut s, "solid.hole", json!({"position": [310, 10, 4], "direction": [0, 0, -1], "diameter": 4, "depth": 4}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (snap, m) = frame(&s, json!({"occurrence": "Plate:1", "faces": [[312, 12, 0], [316, 12, 4]]}));
+    assert!(matches!(snap, Snap::BetweenFaces { snap: None, .. }), "{snap:?}");
+    assert!(near(Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(314.0, 12.0, 2.0)), "{m:?}");
+}
+
 /// What the rule does not take is refused, with the design left as it was.
 #[test]
 fn center_rule_refuses_what_it_does_not_take() {

@@ -2184,6 +2184,33 @@ fn linked_configurations_do_not_follow_a_row_made_again_after_undo() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A source that deletes the row a link selected is told apart from one that made the row again
+/// (a recycled id): Update Links used to call both "replaced". The link keeps its row and values.
+#[test]
+fn update_links_says_a_row_the_source_deleted_was_deleted() {
+    let dir = folder("configuration-deleted");
+    let file = dir.join("family.sc");
+    let (mut source, _, long) = configured_part(&file);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": file, "configuration": long}));
+    let component = inserted["component"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    assert_variant_length(&mut s, occurrence, 30.0);
+    run(&mut source, "config.row", json!({"name": "Long", "delete": true}));
+    run(&mut source, "file.save", json!({"path": file}));
+    let before = s.doc.clone();
+    let error = s.execute("component.update_links", &json!({"component": component})).unwrap_err().to_string();
+    assert!(error.contains("was deleted from the source design"), "{error}");
+    assert!(!error.contains("replaced"), "{error}");
+    assert_eq!(s.doc, before, "the link keeps its row and values");
+    assert_variant_length(&mut s, occurrence, 30.0);
+    // Break Link keeps the bodies and says the same in its warning about the history.
+    let broken = run(&mut s, "component.break_link", json!({"component": component}));
+    let warnings = broken["warnings"].to_string();
+    assert!(warnings.contains("was deleted from the source design") && !warnings.contains("replaced"), "{warnings}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn linked_configurations_reject_row_ids_recycled_after_source_undo() {
     for legacy in [false, true] {
@@ -2645,6 +2672,60 @@ fn update_links_keeps_each_body_its_name_when_the_design_lists_its_bodies_in_ano
     std::fs::copy(&v2, &v1).unwrap();
     run(&mut s, "component.update_links", json!({}));
     assert_reordered(&s, component, "update links");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two versions of one design with two steel boxes named `Pin` and `Pin (2)`. In the second,
+/// the boxes hold each other's numbered name, so each name is on the other box.
+fn swapped_pin_versions(dir: &Path) -> (PathBuf, PathBuf) {
+    let (v1, v2) = (dir.join("pins_v1.sc"), dir.join("pins_v2.sc"));
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Pin", "corner": [0, 0, 0]}));
+    run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Pin (2)", "corner": [50, 0, 0]}));
+    run(&mut part, "material.assign", json!({"bodies": ["Pin", "Pin (2)"], "material": "Steel"}));
+    run(&mut part, "file.save", json!({"path": v1}));
+    run(&mut part, "body.rename", json!({"body": "Pin", "name": "Spare"}));
+    run(&mut part, "body.rename", json!({"body": "Pin (2)", "name": "Pin"}));
+    run(&mut part, "body.rename", json!({"body": "Spare", "name": "Pin (2)"}));
+    run(&mut part, "file.save", json!({"path": v2}));
+    (v1, v2)
+}
+
+/// The assembly links the first version and makes its small box aluminium.
+fn pin_assembly(v1: &Path) -> (Session, u64) {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": v1, "name": "Pins"}))["component"].as_u64().unwrap();
+    run(&mut s, "material.assign", json!({"bodies": ["Pin"], "material": "Aluminum"}));
+    assert_pins(&s, component, "before");
+    (s, component)
+}
+
+/// Each box keeps its assembly name, and the aluminium stays on the small box: a numbered name
+/// passed to the other box in the design, but each box is the same body.
+fn assert_pins(s: &Session, component: u64, what: &str) {
+    let want = [("Pin", (1000, "Aluminum")), ("Pin (2)", (8000, "Steel"))];
+    assert_eq!(linked_bodies(s, component), std::collections::BTreeMap::from(want.map(|(n, (v, m))| (n.to_string(), (v, m.to_string())))), "{what}");
+}
+
+#[test]
+fn update_links_keeps_each_body_its_name_and_material_when_numbered_names_change_bodies() {
+    let dir = folder("swapped-pins-update");
+    let (v1, v2) = swapped_pin_versions(&dir);
+    let (mut s, component) = pin_assembly(&v1);
+    // The design saved over in place.
+    std::fs::copy(&v2, &v1).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    assert_pins(&s, component, "update links");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn relink_keeps_each_body_its_name_and_material_when_numbered_names_change_bodies() {
+    let dir = folder("swapped-pins-relink");
+    let (v1, v2) = swapped_pin_versions(&dir);
+    let (mut s, component) = pin_assembly(&v1);
+    run(&mut s, "component.relink", json!({"component": component, "path": v2}));
+    assert_pins(&s, component, "relink");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -4856,4 +4937,109 @@ fn relink_sync_names_batch_updates_placed_combine_tool_after_freeing_label() {
     assert!(res.error.is_none(), "Combine should stay valid: {:?}", res.error);
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A body the linked design renamed is another body to the link, and what was set on it here
+/// goes with the old one. Update Links, Relink and opening a design saved without link bodies say
+/// so, naming the body and what was lost, and say nothing about a body nothing was set on.
+#[test]
+fn update_and_relink_say_which_overrides_a_renamed_linked_body_took_with_it() {
+    for how in ["update", "relink", "open"] {
+        let relink = how == "relink";
+        let dir = folder(&format!("lost-overrides-{how}"));
+        let file = dir.join("src.sc");
+        let mut source = Session::default();
+        for (i, name) in ["Pin", "Cap", "Nut"].into_iter().enumerate() {
+            run(&mut source, "solid.box", json!({"length": 10 + i, "width": 10, "height": 10, "corner": [i * 100, 0, 0], "body_name": name}));
+        }
+        run(&mut source, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let component = run(&mut s, "component.insert_design", json!({"path": file}))["component"].clone();
+        run(&mut s, "material.assign", json!({"bodies": ["Pin"], "material": "Brass"}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Pin"], "color": "#010203"}));
+
+        let host = dir.join("host.sc");
+        if how == "open" {
+            run(&mut s, "file.save", json!({"path": host, "linked_bodies": false}));
+        }
+        run(&mut source, "body.rename", json!({"body": "Pin", "name": "Stud"}));
+        run(&mut source, "body.rename", json!({"body": "Cap", "name": "Lid"}));
+        let changed = dir.join(if relink { "changed.sc" } else { "src.sc" });
+        run(&mut source, "file.save", json!({"path": changed}));
+        let reply = match how {
+            "relink" => run(&mut s, "component.relink", json!({"component": component, "path": changed})),
+            "open" => run(&mut Session::default(), "doc.open", json!({"path": host})),
+            _ => run(&mut s, "component.update_links", json!({})),
+        };
+        let warnings: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let lost: Vec<&&str> = warnings.iter().filter(|w| w.contains("set on it here")).collect();
+        assert_eq!(lost.len(), 1, "{how}: {warnings:?}");
+        assert!(
+            lost[0].contains("no body called `Pin` now") && lost[0].contains("material and appearance set on it here were removed"),
+            "{how}: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A linked custom material whose definition was edited here is a local override though its name
+/// is the one the link brought; one left alone is not.
+#[test]
+fn update_links_says_an_edited_custom_material_went_with_a_renamed_linked_body() {
+    for edited in [true, false] {
+        let dir = folder(&format!("lost-custom-{edited}"));
+        let file = dir.join("src.sc");
+        let mut source = properties_part(&file, "Alloy", Some(3.0), [12, 34, 56]);
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": file}));
+        if edited {
+            s.doc_mut().user_materials.iter_mut().find(|m| m.name == "Alloy").unwrap().density = 4.0;
+        }
+        run(&mut source, "body.rename", json!({"body": "Cube", "name": "Block"}));
+        run(&mut source, "file.save", json!({}));
+        let warnings = run(&mut s, "component.update_links", json!({}))["warnings"].to_string();
+        assert_eq!(warnings.contains("the material set on it here was removed"), edited, "edited {edited}: {warnings}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Bodies the design left unnamed take the file's name, numbered in build order (`src`,
+/// `src (2)`). Deleting one in the design passes its number on, so the numbers say nothing about
+/// which body is which: the host's references must stay on the bodies their faces and design
+/// names show, and one to the deleted body must fail instead of taking its neighbour.
+#[test]
+fn update_links_keeps_references_off_the_body_that_took_a_deleted_bodys_number() {
+    for deleted in [0, 1] {
+        let dir = folder(&format!("renumbered-{deleted}"));
+        let src = dir.join("src.sc");
+        let mut source = Session::default();
+        for i in 0..3 {
+            run(&mut source, "solid.box", json!({"length": 10 + i, "width": 10, "height": 10, "corner": [i * 100, 0, 0], "operation": "new"}));
+        }
+        run(&mut source, "file.save", json!({"path": src}));
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": src, "name": "L"}));
+        run(&mut s, "component.activate", json!({"component": linked["component"]}));
+        let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&s), ["src", "src (2)", "src (3)"]);
+        let picked = names(&s)[deleted].clone();
+        run(&mut s, "solid.move", json!({"bodies": [picked], "translate": [0, 0, 50]}));
+
+        let first = source.doc.features[deleted].id;
+        run(&mut source, "timeline.delete", json!({"features": [first.to_string()]}));
+        run(&mut source, "file.save", json!({"path": src}));
+        let updated = run(&mut s, "component.update_links", json!({}));
+
+        let mut left = vec!["src", "src (2)", "src (3)"];
+        let gone = left.remove(deleted);
+        assert_eq!(names(&s), left, "deleted {deleted}");
+        let warnings = updated["warnings"].to_string();
+        assert!(warnings.contains(&format!("unknown body `{gone}`")), "deleted {deleted}: {warnings}");
+        // Neither surviving body was moved in the deleted one's place.
+        for b in s.model.state().bodies.iter() {
+            let z = solidcraft_kernel::measure(&b.body).unwrap().centroid.z;
+            assert!((z - 5.0).abs() < 1e-6, "deleted {deleted}: {} at z {z}", b.name);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
