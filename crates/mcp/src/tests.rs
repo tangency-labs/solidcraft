@@ -9765,3 +9765,80 @@ fn document_scoped_batch_preserves_explicit_app_refusal() {
     assert!(!text.contains("did not answer") && !text.contains("may have run"), "{r}");
     let _log = seen.lock().unwrap();
 }
+
+/// #31762: `measure` counts (`count_only`) and pages (`limit`/`offset`) bodies, `inspect_design`
+/// pages bodies and timeline, in tools and `batch` steps; without them the replies are as before.
+#[test]
+fn inspect_design_and_measure_count_and_page() {
+    let build = |s: &mut Server| {
+        let boxes: Vec<Value> = (0..12)
+            .map(|i| {
+                let corner = json!([(i % 4) * 10, (i / 4) * 10, 0]);
+                let p = json!({"length": 4, "width": 4, "height": 4, "corner": corner, "operation": "new", "body_name": format!("Box{i}")});
+                json!({"command": "solid.box", "params": p})
+            })
+            .collect();
+        tool(s, "batch", json!({"commands": boxes, "rollback": false, "verbose": false}));
+    };
+    let error = |s: &mut Server, name: &str, args: Value| {
+        let r = raw_tool(s, name, args);
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string()
+    };
+    let mut s = server();
+    build(&mut s);
+    let plain = tool(&mut s, "measure", json!({}));
+    assert!(plain["body_count"] == 12 && plain.get("offset").is_none() && plain.get("truncated").is_none(), "{plain}");
+    assert_eq!(tool(&mut s, "measure", json!({"count_only": true})), json!({"body_count": 12}));
+    let region = json!({"min": [0, 0, 0], "max": [24, 14, 5]});
+    let inside = tool(&mut s, "measure", json!({"count_only": true, "within": region, "mode": "inside", "summary": true}));
+    assert_eq!(inside, json!({"body_count": 6}));
+    let summary = tool(&mut s, "measure", json!({"summary": true, "limit": 5, "offset": 10}));
+    assert!(summary["body_count"] == 12 && summary["offset"] == 10 && summary["truncated"] == false, "{summary}");
+    assert_eq!(summary["bodies"].as_array().map(Vec::len), Some(2), "{summary}");
+    let item = json!([{"type": "face", "body": "Box0", "index": 0}]);
+    assert!(error(&mut s, "measure", json!({"items": item, "count_only": true})).contains("cannot be combined with `items`"));
+    assert!(error(&mut s, "measure", json!({"limit": 0})).contains("`limit` must be a whole number of at least 1"));
+    assert_eq!(raw_tool(&mut s, "inspect_design", json!({"limit": "5"}))["error"]["code"], -32602);
+
+    let names = json!({"measure": false, "timeline": "summary", "bodies": "names", "limit": 5, "offset": 5});
+    let steps =
+        [json!({"command": "measure", "params": {"count_only": true, "within": region}}), json!({"command": "inspect_design", "params": names})];
+    let r = tool(&mut s, "batch", json!({"commands": steps}));
+    assert_eq!(r["results"][0], json!({"body_count": 6}), "{r}");
+    assert_eq!(r["results"][1]["bodies"], json!(["Box5", "Box6", "Box7", "Box8", "Box9"]), "{r}");
+    assert!(r["results"][1]["bodies_total"] == 12 && r["results"][1]["truncated"] == true, "{r}");
+
+    for compact in [false, true] {
+        let mut s =
+            Server::new(Box::new(Headless::new(solidcraft_engine_app::session()))).with_options(crate::Options { compact, ..Default::default() });
+        build(&mut s);
+        let quiet = json!({"measure": false, "sketches": false, "joints": false});
+        let plain = tool(&mut s, "inspect_design", quiet.clone());
+        assert!(plain.get("offset").is_none() && plain.get("bodies_total").is_none(), "{compact}: {plain}");
+        let mut paged = quiet;
+        paged["timeline"] = json!("summary");
+        paged["bodies"] = json!("names");
+        paged["limit"] = json!(5);
+        paged["offset"] = json!(10);
+        let r = tool(&mut s, "inspect_design", paged);
+        assert_eq!(r["bodies"], json!(["Box10", "Box11"]), "{compact}: {r}");
+        assert!(r["timeline"].as_array().map(Vec::len) == Some(2) && r["timeline_total"] == 12 && r["truncated"] == false, "{compact}: {r}");
+        if compact {
+            // Compact output pages inside a `bodies` list and measures only that page.
+            let list: Vec<String> = (0..6).map(|i| format!("Box{i}")).collect();
+            let r = tool(
+                &mut s,
+                "inspect_design",
+                json!({"sketches": false, "joints": false, "timeline": false, "bodies": list, "limit": 4, "offset": 4}),
+            );
+            let names: Vec<_> = r["bodies"].as_array().into_iter().flatten().map(|b| b["name"].clone()).collect();
+            assert_eq!(names, [json!("Box4"), json!("Box5")], "{r}");
+            assert!(r["bodies"][0]["volume_mm3"].is_number() && r["bodies_total"] == 6 && r["bodies_truncated"] == false, "{r}");
+            // A batch step leaves a `bodies` list out, and the paging inside it with it.
+            let listed = json!({"measure": false, "timeline": "summary", "bodies": ["Box0"], "limit": 5});
+            let r = tool(&mut s, "batch", json!({"commands": [{"command": "inspect_design", "params": listed}]}));
+            assert!(r["results"][0]["bodies"].as_array().map(Vec::len) == Some(12) && r["results"][0].get("offset").is_none(), "{r}");
+        }
+    }
+}

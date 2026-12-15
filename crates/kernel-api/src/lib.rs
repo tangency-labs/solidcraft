@@ -82,6 +82,8 @@ pub mod measure;
 pub mod mesh_fit;
 pub mod modelling;
 pub mod nets;
+/// The values of the operations kernel-api's families do not hold yet, in every build.
+pub mod op_values;
 pub mod picks;
 pub mod pipe;
 pub mod planar;
@@ -141,7 +143,10 @@ pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Po
 pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery, WallRun, WallScan, WallVerdict};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
-pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
+pub use query::{
+    FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace, WallLimits,
+    WallRelation, WallSide,
+};
 pub use refusals::{CallError, CheckFailure, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, RepairRefusal};
 pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};

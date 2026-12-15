@@ -85,6 +85,124 @@ pub struct FaceHit {
     pub distance: f64,
 }
 
+/// What a wall between two faces may be (the router's `Body::offset_walls`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WallLimits {
+    /// The thinnest wall (mm).
+    pub min_thickness: f64,
+    /// The thickest wall (mm).
+    pub max_thickness: f64,
+    /// The largest angle between the two faces' normals, from straight apart (degrees).
+    pub max_draft_degrees: f64,
+    /// How far apart two points may be and be one (mm).
+    pub slack: f64,
+    /// How far a mid-surface may lie from the true one (mm), or with `tolerance_share` the most it
+    /// may: an offset wall is proved within twice its tolerance, so its halfway offset is within it.
+    pub tolerance: f64,
+    /// A wall's tolerance as a share of its thickness, at most `tolerance`; 0 for `tolerance` itself.
+    pub tolerance_share: f64,
+}
+
+/// How one face of a wall read against the other ([`OffsetWall::sides`]).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct WallSide {
+    /// Grid points inside the face.
+    pub interior: usize,
+    /// Of them, those whose ball touched the other face square, within the limits.
+    pub met: usize,
+    /// Of them, those whose ball found no face across within reach.
+    pub missed: usize,
+    /// Of them, those whose ball touched the other face's surface outside the face.
+    pub off: usize,
+    /// Of them, those whose two normals lean further apart than the largest draft.
+    pub steep: usize,
+    /// Of them, those where the wall is thinner than the least thickness.
+    pub too_thin: usize,
+    /// Of them, those where the wall is thicker than the largest thickness.
+    pub too_thick: usize,
+    /// Points along the face's edges read.
+    pub edges: usize,
+    /// Of them, those whose ball touched the other face (or its surface within one wall past its
+    /// edge).
+    pub edges_met: usize,
+    /// The largest angle between the two normals over the points read, from straight apart
+    /// (degrees).
+    pub draft_degrees: f64,
+}
+
+impl WallSide {
+    /// Whether every point read met the other face.
+    #[must_use]
+    pub const fn whole(&self) -> bool {
+        self.interior > 0 && self.met == self.interior && self.edges_met == self.edges
+    }
+}
+
+impl OffsetWall {
+    /// Whether the two faces met everywhere they were read, have as many holes, and nothing lies
+    /// between them.
+    #[must_use]
+    pub fn whole(&self) -> bool {
+        let [a, b] = &self.sides;
+        let [ha, hb] = self.holes;
+        a.whole() && b.whole() && ha == hb && self.blocked.is_none()
+    }
+}
+
+/// Whether one face of a wall is the other's offset ([`OffsetWall::relation`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WallRelation {
+    /// By closed form or by definition: the wall is `thickness ± bound` thick everywhere, `bound`
+    /// the faces' own certified bounds (0 for analytic faces).
+    Exact {
+        /// The wall's thickness.
+        thickness: f64,
+        /// The certified bound on how far it departs from that.
+        bound: f64,
+    },
+    /// Proved: the wall is `thickness ± bound` thick everywhere.
+    Certified {
+        /// The thickness the proof is about.
+        thickness: f64,
+        /// The proved bound.
+        bound: f64,
+    },
+    /// Not shown to be an offset wall within the tolerance.
+    Unproved,
+}
+
+/// What the kernel read between two faces of a body (the router's `Body::offset_walls`): the
+/// balls that touch both faces at a grid of points of each, and whether one face is the other's
+/// offset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffsetWall {
+    /// The two record faces, the lower first.
+    pub faces: [usize; 2],
+    /// The first face read against the second, and the second against the first.
+    pub sides: [WallSide; 2],
+    /// The mean, least and greatest thickness at points that met.
+    pub thickness: Option<[f64; 3]>,
+    /// How far the first face across was from the first face, met or not.
+    pub nearest: Option<f64>,
+    /// A record face between the two, and where.
+    pub blocked: Option<(usize, [f64; 3])>,
+    /// Of the balls checked for a blockage, those not proved clear of the other face (their contact
+    /// may not be its nearest point).
+    pub unproved_balls: usize,
+    /// A point inside each face that met the other.
+    pub inside: [Option<[f64; 3]>; 2],
+    /// The holes (inner loops) of each face.
+    pub holes: [usize; 2],
+    /// The wall's thickness at points of its mid-surface: a point and the thickness there.
+    pub field: Vec<([f64; 3], f64)>,
+    /// The wall's tolerance (mm): its relation was proved within twice this.
+    pub tolerance: f64,
+    /// Whether it is an offset wall.
+    pub relation: WallRelation,
+    /// The kernel's refusal of the pair, in its words: then nothing else was read.
+    pub refused: Option<String>,
+}
+
 /// The closest points of a curve or point and a body's chosen faces and edges, by the kernel's
 /// minimum-distance solve on the exact geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]

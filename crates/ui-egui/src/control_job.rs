@@ -126,6 +126,29 @@ const AHEAD_AREAS: &[&str] = &[
 /// Parameters that name a file or folder: a command given one runs here, as before.
 const NAMES_A_FILE: &[&str] = &["path", "paths", "file", "files", "dir", "folder", "url", "out"];
 
+/// Whether the command `id` (as registered) only reads the file its `params` name: a saved design
+/// Insert Design or Relink Source links, which saves no file and runs no importer plugin. Its
+/// `path` does not keep it here: an agent's batch that inserted a part and checked its clearances
+/// ran whole on the window thread, which measured every pair there and froze for up to a minute
+/// and a half. A file an importer plugin reads (another extension, or a `format`) still runs
+/// here. The copy has no file of its own (`Session::scratch`): a design linked into itself is
+/// refused by the window's run, as before, not by the copy.
+fn only_reads_a_design(id: &str, params: &Value) -> bool {
+    let Some(given) = params.as_object() else { return false };
+    let path = given.get("path").and_then(Value::as_str).unwrap_or_default();
+    // The extensions Insert Design reads itself, without an importer.
+    let design = std::path::Path::new(path)
+        .extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| ["sc", "solidcraft", "json"].iter().any(|d| x.eq_ignore_ascii_case(d)));
+    let reads = match id {
+        "component.insert_design" => design && given.get("format").is_none_or(Value::is_null),
+        "component.relink" => solidcraft_engine::io::is_design_path(path),
+        _ => false,
+    };
+    reads && given.keys().all(|k| k == "path" || !NAMES_A_FILE.contains(&k.as_str()))
+}
+
 /// Commands that change nothing in the design and write a file: they run on a copy.
 const ANSWERED_ON_A_COPY: &[&str] = &[
     // Opens, updates and saves the designs above a design, each in a session of its own, never
@@ -155,6 +178,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "model.mesh",
     "model.edges",
     "model.faces",
+    "model.select",
     "plugin.inspect",
     // Compiles the package's component to check it: tens of seconds for a large importer.
     "plugin.check",
@@ -304,7 +328,9 @@ pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
         return true;
     }
     let area = id.split('.').next().unwrap_or_default();
-    AHEAD_AREAS.contains(&area) && !["export", "import", "save", "library"].iter().any(|w| id.contains(w)) && !names_a_file(params)
+    AHEAD_AREAS.contains(&area)
+        && !["export", "import", "save", "library"].iter().any(|w| id.contains(w))
+        && (!names_a_file(params) || only_reads_a_design(id, params))
 }
 
 /// The command an `engine.execute` request (its `params`) runs and its parameters.
@@ -340,7 +366,8 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
 fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
-    if matches!(id, "model.edges" | "model.faces" | "inspect.machinability" | "inspect.center_of_mass" | "assembly.mass_properties") {
+    if matches!(id, "model.edges" | "model.faces" | "model.select" | "inspect.machinability" | "inspect.center_of_mass" | "assembly.mass_properties")
+    {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
     }
@@ -381,6 +408,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "inspect.measure",
     "model.edges",
     "model.faces",
+    "model.select",
     "sketch.inspect",
 ];
 
@@ -721,7 +749,9 @@ impl Steps {
         let computed = reads + commands.len();
         // A batch counts all its steps, also those after the ones computed ahead.
         let total = request_steps(request).map_or(computed, Vec::len).max(computed);
-        let at: Vec<usize> = (0..reads).chain(batch_ahead(request).into_iter().map(|(i, _)| i).filter(|i| *i >= reads)).collect();
+        // Only as many as it computes ahead: a batch with `timings` computes none after its readings.
+        let ahead = batch_ahead(request).into_iter().map(|(i, _)| i).filter(|i| *i >= reads).take(commands.len());
+        let at: Vec<usize> = (0..reads).chain(ahead).collect();
         let (labels, at) = if !at.is_empty() && at.len() == computed {
             (batch_runs(request).into_iter().flatten().map(|(c, _)| label_for(language, &c)).collect(), at)
         } else {
@@ -784,7 +814,7 @@ fn evaluate_ahead_for(
     let kept = ahead.kept();
     let steps = Steps::new_for(language, request, &commands, reads.len());
     let counting = steps.clone();
-    let answers = (!reads.is_empty()).then(|| Arc::new(ReadAnswers::new(session)));
+    let answers = (!reads.is_empty()).then(|| Arc::new(ReadAnswers::new(session, batch_timed(request))));
     // As a reading sent alone is answered (`answer_on_a_copy_into`): on a copy, checked at the
     // request's own level.
     let reading = answers.clone().map(|answers| {
@@ -862,6 +892,19 @@ impl SolveApp {
             self.answered(job, reply);
         }
         Ok(())
+    }
+
+    /// Wait for the worker of the agent's request computing off the window thread, so the next
+    /// [`SolveApp::poll_control_jobs`] finds it done, as a frame after it would.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn wait_control_job_for_test(&mut self) {
+        if let Some(job) = self.control_job.as_mut() {
+            let (tx, done) = std::sync::mpsc::channel();
+            if let Ok(result) = job.done.recv() {
+                let _ = tx.send(result);
+            }
+            job.done = done;
+        }
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1131,15 +1174,23 @@ fn ahead_commands(method: &str, p: &Value) -> Vec<(String, Value)> {
     }
 }
 
-/// Whether anything of a batch's or a script's steps is computed ahead.
+/// Whether the design changes of a batch's or a script's steps are computed ahead.
 fn batch_computes_ahead(p: &Value) -> bool {
-    // Timings measure the run here: it must do the work.
-    if ["timings", "profile"].iter().any(|k| p.get(*k).and_then(Value::as_bool) == Some(true)) {
-        return false;
-    }
-    // Refused before any step runs (a step loads a file, runs a plugin or goes to another
-    // design): nothing to compute, the refusal comes at once.
-    !request_steps(p).is_some_and(|steps| crate::control::batch_refusal(steps).is_some())
+    !batch_timed(p) && !batch_refused(p)
+}
+
+/// Whether a batch asks for its steps' times (`timings`, `profile`): its design changes are not
+/// computed ahead then, as a design change's time is the window's run of it. Its readings
+/// answered on a copy are, as without them ([`reads_ahead`]): their time is the copy's, which
+/// their timing row reports, and the other steps run only on the window ([`ReadAnswers::compute`]).
+fn batch_timed(p: &Value) -> bool {
+    ["timings", "profile"].iter().any(|k| p.get(*k).and_then(Value::as_bool) == Some(true))
+}
+
+/// Whether a batch is refused before any step runs (a step loads a file, runs a plugin or goes
+/// to another design): nothing to compute, the refusal comes at once.
+fn batch_refused(p: &Value) -> bool {
+    request_steps(p).is_some_and(|steps| crate::control::batch_refusal(steps).is_some())
 }
 
 /// What a request computes ahead for the window's own design: the readings a batch starts with
@@ -1149,6 +1200,9 @@ fn ahead_here(method: &str, p: &Value) -> (Vec<(String, Value)>, Vec<(String, Va
     let reads = reads_ahead(method, p);
     if reads.is_empty() {
         return (reads, ahead_commands(method, p));
+    }
+    if !batch_computes_ahead(p) {
+        return (reads, Vec::new());
     }
     let after = batch_ahead(p).into_iter().filter(|(i, _)| *i >= reads.len()).map(|(_, c)| c).collect();
     (reads, after)
@@ -1161,9 +1215,10 @@ fn ahead_here(method: &str, p: &Value) -> (Vec<(String, Value)>, Vec<(String, Va
 /// the same reading sent alone ran on a copy. These steps run on a copy, in their order, before
 /// the batch runs here; each of those readings then takes its answer from the copy
 /// ([`ReadAnswers`]). Nothing before them changes the session, so they read there what they
-/// would read here. Empty: none.
+/// would read here. A batch with `timings` or `profile` has them answered ahead too: such a
+/// batch with one `inspect.sweep_clearance` held the window for ten minutes (#32483). Empty: none.
 fn reads_ahead(method: &str, p: &Value) -> Vec<(String, Value)> {
-    if !matches!(method, "engine.batch" | "engine.script") || !batch_computes_ahead(p) {
+    if !matches!(method, "engine.batch" | "engine.script") || batch_refused(p) {
         return Vec::new();
     }
     let reads: Vec<(String, Value)> = batch_runs(p).into_iter().map_while(|run| run.filter(|(c, params)| steady(c, params))).collect();
@@ -1198,6 +1253,7 @@ fn answered_ahead(id: &str) -> bool {
                 | "plugin.check"
                 | "model.edges"
                 | "model.faces"
+                | "model.select"
                 | "inspect.machinability"
         )
 }
@@ -1209,27 +1265,41 @@ pub(crate) struct ReadAnswers {
     doc: Arc<solidcraft_engine::doc::Document>,
     /// The design's revision then, which a tab switch moves on ([`ControlJob::view_changed`]).
     revision: std::sync::atomic::AtomicU64,
-    /// Each reading's command id, its parameters and its answer.
-    answers: std::sync::Mutex<std::collections::VecDeque<(String, Value, Value)>>,
+    /// Each reading's command id, its parameters, its answer and the time it took on the copy
+    /// (its kernel share too).
+    answers: std::sync::Mutex<std::collections::VecDeque<(String, Value, Value, solidcraft_engine::timing::Step)>>,
+    /// The copy's time of the answer taken last, for the timing row of its step ([`Self::took_ahead`]).
+    taken: std::sync::Mutex<Option<solidcraft_engine::timing::Step>>,
+    /// The batch asks for its steps' times ([`batch_timed`]).
+    timed: bool,
 }
 
 impl ReadAnswers {
-    fn new(session: &solidcraft_engine::Session) -> Self {
-        ReadAnswers { doc: session.doc.clone(), revision: session.revision.into(), answers: Default::default() }
+    fn new(session: &solidcraft_engine::Session, timed: bool) -> Self {
+        ReadAnswers { doc: session.doc.clone(), revision: session.revision.into(), answers: Default::default(), taken: Default::default(), timed }
     }
 
     /// Run `reads` on `copy` in turn (`step`: the one running, from 1), keeping the answers of
     /// those answered ahead. Stops at the first reading that fails, returning `false` so the
-    /// remaining steps and any ahead evaluation after them stay for the window.
+    /// remaining steps and any ahead evaluation after them stay for the window. In a timed batch
+    /// the other steps are passed over: they leave the session as they find it, so the readings
+    /// after them answer the same, and the window runs them, timing the work they do (a measure
+    /// run on the copy would leave the window's run of it a measure already taken, #3340).
     fn compute(&self, copy: &mut solidcraft_engine::Session, reads: &[(String, Value)], step: &AtomicUsize) -> bool {
         for (i, (command, params)) in reads.iter().enumerate() {
             step.store(i + 1, Ordering::Relaxed);
-            match copy.execute(command, params) {
+            let answered = spec_id(command).filter(|id| answered_ahead(id));
+            if self.timed && answered.is_none() {
+                continue;
+            }
+            // Timed, with its kernel share in a timed batch: its timing row is the copy's.
+            let (r, took) = solidcraft_engine::timing::time(self.timed, || copy.execute(command, params));
+            match r {
                 Ok(answer) => {
-                    if let Some(id) = spec_id(command).filter(|id| answered_ahead(id))
+                    if let Some(id) = answered
                         && let Ok(mut answers) = self.answers.lock()
                     {
-                        answers.push_back((id.to_string(), params.clone(), answer));
+                        answers.push_back((id.to_string(), params.clone(), answer, took));
                     }
                 }
                 Err(_) => return false,
@@ -1251,13 +1321,39 @@ impl ReadAnswers {
             && session.revision == self.revision.load(Ordering::Relaxed)
             && session.pending_poses.is_none()
             && session.drag_preview.is_none();
-        let next = answers.front().is_some_and(|(next, given, _)| next == id && given == params);
+        let next = answers.front().is_some_and(|(next, given, ..)| next == id && given == params);
         if same && next {
-            answers.pop_front().map(|(_, _, answer)| answer)
+            let (_, _, answer, took) = answers.pop_front()?;
+            if let Ok(mut taken) = self.taken.lock() {
+                *taken = Some(took);
+            }
+            Some(answer)
         } else {
             answers.clear();
             None
         }
+    }
+
+    /// The time the answer taken last ([`Self::take`]) took on the copy, once: the step that took
+    /// it reports that time in its timing row rather than the take's.
+    pub(crate) fn took_ahead(&self) -> Option<solidcraft_engine::timing::Step> {
+        self.taken.lock().ok()?.take()
+    }
+}
+
+/// A batch step's timing row (`timings`, `profile`): `took`, its run here, or for a reading that
+/// took its answer from the copy that computed it ahead ([`ReadAnswers`]), the copy's time (the
+/// batch's `total_ms` counts it too).
+pub(crate) fn step_timing(
+    took: solidcraft_engine::timing::Step,
+    ahead: Option<solidcraft_engine::timing::Step>,
+    profile: bool,
+    index: usize,
+    command: &str,
+) -> Value {
+    match ahead {
+        Some(ahead) => solidcraft_engine::timing::Step { kernel: ahead.kernel.filter(|_| profile), ..ahead }.to_json(index, command),
+        None => took.to_json(index, command),
     }
 }
 
@@ -2851,7 +2947,7 @@ mod tests {
         pose[3][0] += 50.0;
         s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
         assert_ne!(placed(&s), at);
-        for read in ["model.edges", "model.faces", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
+        for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
         }
     }
@@ -3494,6 +3590,146 @@ mod tests {
         assert_eq!(untimed(&beside), untimed(&here));
         assert!(*doc == *twin.app.session.doc, "the same design");
         assert_eq!(history, twin.app.session.undo.len(), "the same history");
+    }
+
+    /// #32463: an agent searches the Browser in the middle of its batch. `browser.find` only reads
+    /// the design, so the evaluation ahead passes over it as it passes over a measure: the cut and
+    /// the measure after it are computed beside the window too, and the window's run of the batch
+    /// computes no feature again. The evaluation ahead stopped at the search, and every step after
+    /// it ran on the window thread. The reply, the design and its history are those of the batch
+    /// run at once on the window thread.
+    #[test]
+    fn a_batch_computes_ahead_past_a_search_of_the_browser() {
+        let mut h = plate_with_holes(4);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let cut = |x: f64| json!({"command": "solid.cylinder", "params": {"base": [x, 150, -1], "axis": [0, 0, 1], "radius": 3, "height": 12, "operation": "cut"}});
+        let find = json!({"command": "browser.find", "params": {"kinds": ["body", "feature"]}});
+        let measure = json!({"command": "inspect.measure", "params": {}});
+        let ids = |request: &Value| ahead_commands("engine.batch", request).into_iter().map(|(c, _)| c).collect::<Vec<_>>();
+        let request = json!({"commands": [cut(20.0), find.clone(), cut(40.0), measure.clone()]});
+        assert_eq!(ids(&request), ["solid.cylinder", "solid.cylinder", "inspect.measure"], "the steps after the search are computed ahead");
+        // A batch that starts with the search has its steps computed ahead too.
+        assert_eq!(ids(&json!({"commands": [find, cut(20.0), measure]})), ["solid.cylinder", "inspect.measure"]);
+
+        let base = h.app.session.doc.clone();
+        let undo = h.app.session.undo.len();
+        let (left, reply) = offload(&mut h, &request);
+        assert!(left.is_none(), "the batch leaves the window thread");
+        worker_done(&mut h.app);
+        let kept = match h.app.control_job.as_ref().map(|job| &job.work) {
+            Some(Work::Ahead { commands, kept, .. }) => {
+                assert_eq!(commands.len(), 3, "both cuts and the measure: {commands:?}");
+                kept.clone()
+            }
+            _ => panic!("computed ahead"),
+        };
+        // The design the measure reads, as the window's run will find it: measured already.
+        let mut probe = h.app.session.scratch();
+        probe.model.keep(Some(kept));
+        for step in [cut(20.0), cut(40.0)] {
+            probe.execute("solid.cylinder", &step["params"]).unwrap();
+        }
+        assert!(probe.world_state().unwrap().bodies.iter().all(|body| body.has_cached_measure()), "measured beside the window");
+        assert!(Arc::ptr_eq(&base, &h.app.session.doc), "nothing applied while it computes");
+        assert!(reply.try_recv().is_err());
+        let recomputed = h.app.session.model.recomputed;
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once its evaluation is in");
+        assert_eq!(beside["ok"], true, "{beside}");
+        assert_eq!(beside["result"]["completed"], 4, "{beside}");
+        assert_eq!(h.app.session.model.recomputed, recomputed, "the window computed no feature again");
+        let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        assert!(history > undo);
+
+        let (twin, here) = again_at_once(4, &base, &request);
+        assert_eq!(untimed(&beside), untimed(&here));
+        assert!(*doc == *twin.app.session.doc, "the same design");
+        assert_eq!(history, twin.app.session.undo.len(), "the same history");
+    }
+
+    /// #32463: every engine command the control channel answers as a read at once
+    /// ([`READ_ONLY_COMMANDS`]) only reads for the evaluation ahead too, so a batch passes over it
+    /// and the readings it starts with are answered on a copy. `browser.find` and
+    /// `component.links` were said to change the design, and the evaluation ahead stopped there.
+    #[test]
+    fn a_batch_passes_over_every_read_only_command() {
+        let none = json!({});
+        let mut engine = 0;
+        for command in READ_ONLY_COMMANDS.iter().copied().chain(["browser.find"]) {
+            let Some(id) = spec_id(command) else { continue };
+            engine += 1;
+            assert_eq!(solidcraft_engine::control_pending::command_effect(id, &none), solidcraft_control::Effect::ReadsOnly, "{id}");
+            assert!(leaves_the_design(id, &none), "{id}");
+            assert!(steady(id, &none), "{id}");
+        }
+        assert!(engine > 10, "the list names engine commands");
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        for first in [step("browser.find", json!({"text": "Plate"})), step("component.links", json!({}))] {
+            let request = json!({"commands": [first, step("inspect.clearance", json!({}))]});
+            assert_eq!(reads_ahead("engine.batch", &request).len(), 2, "{request}");
+        }
+    }
+
+    /// #32483: a batch with `timings` has the readings it starts with answered on a copy, but a
+    /// measure among them is left to the window: taken on the copy, it would leave the window's
+    /// run of it a measure already taken, and its timing row the time of no work (#3340). Without
+    /// times the copy takes it, as before. Either way the reply, the design and its history are
+    /// those of the batch run at once on the window thread, and `total_ms` counts every row.
+    #[test]
+    fn a_timed_batch_leaves_its_measures_to_the_window() {
+        let step = |command: &str| json!({"command": command, "params": {}});
+        let measured = |app: &SolveApp| app.session.world_state().unwrap().bodies.iter().any(|body| body.has_cached_measure());
+        for timed in [true, false] {
+            let mut h = plate_with_holes(4);
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            h.app.preferences.agent_off_thread = true;
+            let mut request = json!({"commands": [step("inspect.measure"), step("inspect.holes")]});
+            if timed {
+                request["timings"] = json!(true);
+            }
+            assert!(!measured(&h.app), "nothing measured yet");
+            let base = h.app.session.doc.clone();
+            let (left, reply) = offload(&mut h, &request);
+            assert!(left.is_none(), "timed {timed}: the batch leaves the window thread");
+            worker_done(&mut h.app);
+            assert_eq!(measured(&h.app), !timed, "timed {timed}: the copy measures the bodies only in a batch without times");
+            h.app.poll_control_jobs(&h.ctx);
+            let beside = reply.try_recv().expect("answered once its readings are in");
+            assert_eq!(beside["result"]["completed"], 2, "timed {timed}: {beside}");
+            if timed {
+                let rows = beside["result"]["timings"].as_array().cloned().unwrap_or_default();
+                assert_eq!(rows.len(), 2, "{beside}");
+                let sum: f64 = rows.iter().filter_map(|row| row["ms"].as_f64()).sum();
+                let total = beside["result"]["total_ms"].as_f64().unwrap_or_default();
+                assert!(total + 0.01 >= sum, "total_ms counts every row, the copy's too: {beside}");
+            }
+            let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+            let (twin, here) = again_at_once(4, &base, &request);
+            assert_eq!(untimed(&beside), untimed(&here), "timed {timed}");
+            assert!(*doc == *twin.app.session.doc, "timed {timed}: the same design");
+            assert_eq!(history, twin.app.session.undo.len(), "timed {timed}: the same history");
+        }
+    }
+
+    /// #32483: the chip of a timed batch names the reading the copy answers. Such a batch computes
+    /// no design change ahead, so the steps the copy runs are its readings alone; the chip read a
+    /// cut after them as computed ahead too, and said `1/3 · ` with no name.
+    #[test]
+    fn a_timed_batch_names_the_reading_it_answers() {
+        let h = crate::scenario::Harness::new();
+        let language = &h.app.preferences.language;
+        let step = |command: &str| json!({"command": command, "params": {}});
+        let cut =
+            json!({"command": "solid.cylinder", "params": {"base": [20, 20, -1], "axis": [0, 0, 1], "radius": 3, "height": 12, "operation": "cut"}});
+        let request = json!({"commands": [step("inspect.clearance"), step("inspect.measure"), cut], "timings": true});
+        let (reads, commands) = ahead_here("engine.batch", &request);
+        assert_eq!((reads.len(), commands.len()), (2, 0), "the readings alone: {reads:?} {commands:?}");
+        let steps = Steps::new_for(language, &request, &commands, reads.len());
+        steps.now.store(1, Ordering::Relaxed);
+        assert_eq!(steps.shown(), format!("1/3 · {}", label_for(language, "inspect.clearance")));
+        steps.now.store(2, Ordering::Relaxed);
+        assert_eq!(steps.shown(), format!("2/3 · {}", label_for(language, "inspect.measure")));
     }
 
     /// An agent exploring a mechanism sends a checkpoint, drives a joint and checks the clearance
