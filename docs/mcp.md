@@ -81,6 +81,9 @@ persistent warm SolidCraft session in RAM without reloading a large `.sc` assemb
 # (stderr logs the ready URL and info-file path; generated tokens are never printed to stderr).
 solidcraft-cli mcp --http 127.0.0.1:8765 --http-info-file ~/.cache/solidcraft-mcp.json --in assembly.sc --render-gpu
 
+# Separate blank designs for independent clients:
+solidcraft-cli mcp --headless --http 127.0.0.1:0 --http-session-designs --http-info-file ~/.cache/solidcraft-mcp.json
+
 # Ephemeral loopback port + connection metadata file:
 # writes {"url": "http://127.0.0.1:<port>/mcp", "token": "...", "pid": ...}.
 solidcraft-cli mcp --http 127.0.0.1:0 --http-info-file ~/.cache/solidcraft-mcp.json --in assembly.sc
@@ -115,7 +118,7 @@ Endpoints and multi-client serialization:
 
 - `POST /mcp` accepts JSON-RPC requests and notifications (up to 16 MiB). `initialize` creates a
   new per-client `Mcp-Session-Id` returned in the response header; subsequent requests must send
-  that `Mcp-Session-Id`. The server keeps at most 256 sessions. A session ends on `DELETE`, or
+  that `Mcp-Session-Id`. By default the server keeps at most 256 sessions. A session ends on `DELETE`, or
   when the 256 seats are taken and a new client initializes: sessions unused for a day end then,
   and when there are none, the session unused the longest gives its seat. A request that still
   carries an ended session's id gets `404 Not Found`, on which the client initializes again.
@@ -125,7 +128,14 @@ Endpoints and multi-client serialization:
   shutting down the shared SolidCraft server or disrupting other connected clients.
 - `GET /mcp` returns `405 Method Not Allowed` (`Allow: POST, DELETE`) because this server does not
   push unsolicited server-initiated SSE streams.
-- **Serialized shared session & atomic `batch` guidance:** all connected clients share the same
+- With `--http-session-designs`, each successful `initialize` starts a blank headless design.
+  Keep sending the same session ID to keep the design, undo history and save path. Use this flag
+  with `--headless --http ADDR`. It cannot be combined with `--in` or `--connect`. All clients
+  still use the server's allowed folders, so give different designs different filenames.
+  Save before closing the session. Deleting it, leaving it idle for one hour or stopping the
+  server discards its unsaved work. Eight designs can be open at once. A ninth client gets
+  `503 Service Unavailable` until a session ends. Calls still run one at a time.
+- By default all connected clients share the same
   in-memory design session, and concurrent HTTP requests are dispatched serially in strict FIFO
   order so the session is never corrupted. When multiple clients edit the same design, wrap
   multi-step edits (such as sketch creation, geometry, `sketch.finish` and `solid.extrude`) in a

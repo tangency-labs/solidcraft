@@ -5495,6 +5495,95 @@ fn an_offsets_distance_turns_driven_and_other_constraints_set_it() {
     assert!(e.contains("over-constrain"), "{e}");
 }
 
+/// The same rectangle with its height free and a free point above it, dimensioned 40 from the
+/// offset's top side (review of #32877): the point moves and the rectangle stays as drawn, 94
+/// high, as before #32863's fix. Only a dimension of the offset's own geometry moves its source.
+#[test]
+fn a_point_dimensioned_to_an_offset_side_moves_and_the_source_keeps_its_size() {
+    let len = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        let c = sk.curves.iter().find(|c| c.id == id).unwrap();
+        let solidcraft_sketch::CurveKind::Line { a, b } = c.kind else { panic!("{id} is a line") };
+        sk.point(a).unwrap().dist(sk.point(b).unwrap())
+    };
+    // the offset's horizontal sides: the point is 40 from the one dimensioned afterwards
+    for side in ["l7", "l9"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [32.5, 47]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 65}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 4, "side": "inside"}));
+        let p = run(&mut s, "sketch.point", json!({"point": [0, 80]}))["point"].as_str().unwrap().to_owned();
+        let at = |s: &Session| {
+            let sk = sketch(s);
+            sk.point(sk.point_index(&p).unwrap()).unwrap()
+        };
+        let before = at(&s);
+        let d = s.execute("sketch.dimension", &json!({"entities": [p, side], "value": 40}));
+        assert!(d.is_ok(), "{side}: {d:?}");
+        assert!(close(len(&s, "l2"), 94.0) && close(len(&s, "l8"), 86.0), "{side}: {} {}", len(&s, "l2"), len(&s, "l8"));
+        assert!(close(len(&s, "l1"), 65.0) && close(len(&s, "l7"), 57.0), "{side}");
+        assert!(at(&s).dist(before) > 1.0, "{side}: the point moved, from {before:?} to {:?}", at(&s));
+    }
+}
+
+/// A 65 by 94 rectangle with its outline offset 4 inward, and the 94 deleted: one freedom, the
+/// height. The offset's upright side takes a driving dimension of 80, and the rectangle follows
+/// it to 88 high, the offset still 4 inside it (#32863). The offset's lines are held in place
+/// while a sketch solves, so the dimension was refused as over-constraining. A reference
+/// dimension there turns driving too, and with the dimension deleted the height is free again.
+#[test]
+fn an_offset_side_takes_a_driving_dimension_and_its_source_follows() {
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [32.5, 47]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 65}));
+        let height = run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 94}));
+        let o = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 4, "side": "inside"}));
+        assert_eq!(o["sketch"]["dof"], 0, "{o}");
+        let d = run(&mut s, "sketch.delete", json!({"entities": [height["created"]["dimensions"][0]]}));
+        assert_eq!(d["sketch"]["dof"], 1, "{d}");
+        s
+    };
+    let len = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        let c = sk.curves.iter().find(|c| c.id == id).unwrap();
+        let solidcraft_sketch::CurveKind::Line { a, b } = c.kind else { panic!("{id} is a line") };
+        sk.point(a).unwrap().dist(sk.point(b).unwrap())
+    };
+    let follows = |s: &Session, inner: f64| {
+        assert!(close(len(s, "l8"), inner) && close(len(s, "l2"), inner + 8.0), "{} {}", len(s, "l8"), len(s, "l2"));
+        assert!(close(len(s, "l1"), 65.0) && close(len(s, "l7"), 57.0), "{} {}", len(s, "l1"), len(s, "l7"));
+        assert!(close(sketch(s).offset_distance("l7").unwrap().abs(), 4.0));
+    };
+    let mut s = start();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["l8"], "value": 80}));
+    assert_eq!(d["sketch"]["dof"], 0, "{d}");
+    follows(&s, 80.0);
+    run(&mut s, "parameters.change", json!({"name": d["param"], "expression": "70 mm"}));
+    follows(&s, 70.0);
+    // Saved and opened, it is as it was.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.active_sketch = s.active_sketch;
+    follows(&reopened, 70.0);
+    // A second height is one too many.
+    let e = s.execute("sketch.dimension", &json!({"entities": ["l2"], "value": 90})).unwrap_err().to_string();
+    assert!(e.contains("over-constrain"), "{e}");
+    // Without the dimension the height is free again and the offset is held as before.
+    let gone = run(&mut s, "sketch.delete", json!({"entities": [d["created"]["dimensions"][0]]}));
+    assert_eq!(gone["sketch"]["dof"], 1, "{gone}");
+    follows(&s, 70.0);
+
+    // A reference dimension there measures 86 and turns driving.
+    let mut s = start();
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["l8"], "driven": true}));
+    assert!(close(driven_value(&sketch(&s), r["created"]["dimensions"][0].as_str().unwrap()), 86.0), "{r}");
+    let t = run(&mut s, "sketch.toggle_driven", json!({"constraint": r["created"]["dimensions"][0], "driven": false}));
+    assert_eq!(t["sketch"]["dof"], 0, "{t}");
+    follows(&s, 86.0);
+}
+
 #[test]
 fn a_projected_outlines_offset_takes_its_distance_from_a_dimension_across_it() {
     let mut s = Session::default();
@@ -10655,6 +10744,90 @@ fn a_saved_text_parameter_line_break_drawn_as_a_question_mark_says_it_came_out_d
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
     assert!((volume(&opened) - saved).abs() < 1e-6, "kept as saved");
+}
+
+/// Break kept one piece under the old curve's id, and a loft connector named that id with a
+/// fraction of it: the connector slid along the section, and the loft twisted to another shape.
+#[test]
+fn a_loft_connector_stays_at_its_point_when_its_curve_is_broken() {
+    let lofted = |cmd: &str| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+        let corners = [[-10, -10], [10, -10], [10, 10], [-10, 10]];
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true, "ids": ["s1", "s2", "s3", "s4"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Circle"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = if cmd == "surface.loft" {
+            json!([{"sketch": "Square", "curves": ["s1", "s2", "s3", "s4"]}, {"sketch": "Circle", "curves": ["c"]}])
+        } else {
+            json!([{"sketch": "Square"}, {"sketch": "Circle"}])
+        };
+        run(&mut s, cmd, json!({"sections": sections, "connectors": [[{"curve": "s1", "at": 0.5}, {"curve": "c", "at": 0.875}]]}));
+        s
+    };
+    // The connector's point on section `section`: its curve, its fraction and where that is.
+    let connector = |s: &Session, sketch_name: &str, section: usize| {
+        let point = s
+            .doc
+            .features
+            .iter()
+            .find_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Loft { connectors, .. } | solidcraft_doc::FeatureKind::SurfaceLoft { connectors, .. } => {
+                    connectors.first().and_then(|c| c.points.get(section)).cloned()
+                }
+                _ => None,
+            })
+            .unwrap();
+        let feature = s.doc.features.iter().find(|f| f.name == sketch_name).unwrap().id;
+        let sk = s.doc.sketch(feature).unwrap();
+        let ci = sk.curve_index(&point.curve).unwrap();
+        let pieces = sk.exact_segs(ci).unwrap_or_else(|| sk.segs(ci));
+        (point.curve.clone(), point.at, solidcraft_kernel::profile_curve_point(&pieces, point.at).unwrap())
+    };
+    let builds = |s: &Session, what: &str| {
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty() && !s.model.state().bodies.is_empty(), "{what}: {errors:?}");
+    };
+    for cmd in ["solid.loft", "surface.loft"] {
+        // The kept piece holds the point, then the new piece does.
+        for (cut, kept, at) in [(6, true, 0.625), (-6, false, 0.375)] {
+            let mut s = lofted(cmd);
+            run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+            let made = ids(&run(&mut s, "sketch.break", json!({"curve": "s1", "points": [[cut, -10]]}))["curves"]);
+            run(&mut s, "sketch.finish", json!({}));
+            let (curve, fraction, p) = connector(&s, "Square", 0);
+            assert_eq!(&curve, &made[usize::from(!kept)], "{cmd} {cut}");
+            assert!(close(fraction, at) && p.dist(Vec2::new(0.0, -10.0)) < 1e-6, "{cmd} {cut}: {fraction} at {p:?}");
+            builds(&s, &format!("{cmd} break at {cut}"));
+        }
+        // A circle broken in two.
+        let mut s = lofted(cmd);
+        let (.., before) = connector(&s, "Circle", 1);
+        run(&mut s, "sketch.edit", json!({"sketch": "Circle"}));
+        run(&mut s, "sketch.break", json!({"curve": "c", "points": [[10, 0], [-10, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let (.., after) = connector(&s, "Circle", 1);
+        assert!(before.dist(after) < 1e-6, "{cmd}: {before:?} became {after:?}");
+        builds(&s, &format!("{cmd} broken circle"));
+        // A Trim of one end shortens the curve: the point has another fraction of it.
+        let mut s = lofted(cmd);
+        run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+        run(&mut s, "sketch.line", json!({"points": [[6, -12], [6, -8]]}));
+        run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [8, -10]}));
+        let (curve, fraction, p) = connector(&s, "Square", 0);
+        assert!(curve == "s1" && close(fraction, 0.625) && p.dist(Vec2::new(0.0, -10.0)) < 1e-6, "{cmd} end trim: {fraction} at {p:?}");
+        // A middle Trim leaves the point on the far piece.
+        let mut s = lofted(cmd);
+        run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+        for x in [-6, -3] {
+            run(&mut s, "sketch.line", json!({"points": [[x, -12], [x, -8]]}));
+        }
+        run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [-4.5, -10]}));
+        let (curve, _, p) = connector(&s, "Square", 0);
+        assert!(curve != "s1" && p.dist(Vec2::new(0.0, -10.0)) < 1e-6, "{cmd} trim: {curve} at {p:?}");
+    }
 }
 
 /// A Split Body tool that is one spline: a break replaces the curve with two new ones, and the
