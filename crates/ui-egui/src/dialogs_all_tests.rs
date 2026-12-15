@@ -6615,6 +6615,12 @@ fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
     h.frames(2);
     assert_eq!(tie(&h), None);
     assert!(hidden(&h), "the tie before is out of date");
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(d.active_input().is_none(), "a click fills no hidden row");
+    let picks = |d: &Dialog| d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>();
+    let before = picks(d);
+    d.pick(&h.app.session, face(Vec3::new(0.0, 1.0, 0.0), Vec3::new(20.0, 30.0, 10.0)));
+    assert_eq!(picks(d), before);
     drop(stop);
     let Kind::Extremum(e) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Extremum form") };
     e.min = false;
@@ -6624,6 +6630,8 @@ fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
         h.frames(1);
     }
     assert_eq!(tie(&h), Some((2, 0)));
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 4, "the tie asks for it again");
     // Without its centre the form asks nothing, so the tie and the third row go with it.
     let centre = std::mem::take(&mut h.app.dialog.as_mut().unwrap().inputs[1].items);
     // A thread that finished for other picks is not waited for, though this form asks nothing.

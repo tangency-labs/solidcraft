@@ -276,6 +276,10 @@ pub fn body_rows(d: &mut Dialog, host: &mut impl ToolBody, s: &solidcraft_engine
     {
         d.active = THIRD;
     }
+    // While it is hidden a click in the view is no pick for it, nor for the rows above.
+    if !third && d.active == THIRD {
+        d.active = d.inputs.len();
+    }
     for (row, id) in ["extremum_then_end_1", "extremum_then_end_2", "extremum_then_end_3"].into_iter().enumerate() {
         let input = 2 + row;
         if input >= d.inputs.len() || hidden_input(d, input) {
