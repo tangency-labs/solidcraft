@@ -82,6 +82,12 @@ pub struct Colors {
     /// behind it stays in sight to align with. A part a joint poses is drawn in the style
     /// whatever it is ([`build_motion`]), as the view draws it before and after (#32861).
     pub style: u8,
+    /// A posed part's edges in wireframe, and its edges behind the model in shaded with hidden
+    /// edges: the colours the view draws bodies' edges in for those styles
+    /// (`viewport::body_scene`). Read from the theme here, on the window's thread: the preview is
+    /// built on a worker thread, which has the theme's defaults, not the user's theme.
+    pub wire_edge: [u8; 4],
+    pub hidden_edge: [u8; 4],
 }
 
 impl Colors {
@@ -108,6 +114,8 @@ impl Colors {
             replaced_ghost: true,
             glass_new: false,
             style: 0,
+            wire_edge: c(t.text),
+            hidden_edge: c(t.text.gamma_multiply(0.35)),
         }
     }
 
@@ -2277,10 +2285,8 @@ fn build_scene(
     let cut_face = sc.color([c.removed[0], c.removed[1], c.removed[2], 255]);
     let selected = sc.color(c.selected);
     let edge = sc.color(c.edge);
-    // A posed part's edges in wireframe, and behind the model in shaded with hidden edges: the
-    // colours the view draws bodies' edges in for those styles (`viewport::body_scene`).
-    let wire_edge = sc.color(crate::viewport::c4(Tokens::get().text));
-    let hidden_edge = sc.color(crate::viewport::c4(Tokens::get().text.gamma_multiply(0.35)));
+    let wire_edge = sc.color(c.wire_edge);
+    let hidden_edge = sc.color(c.hidden_edge);
     let tint_new = c.tint_new && combine.is_none();
     // Graphics' Show removed material in red leaves a combine alone: its tools' ghosts are all
     // it shows of what it does, so they always show.
@@ -2950,6 +2956,8 @@ mod tests {
             replaced_ghost: true,
             glass_new: false,
             style: 0,
+            wire_edge: [8, 8, 8, 255],
+            hidden_edge: [9, 9, 9, 255],
         }
     }
 
@@ -4121,8 +4129,8 @@ mod tests {
         b.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]})).unwrap();
         let (before, after) = (a.model.state(), b.model.state());
         let c = colors();
-        let wire = crate::viewport::c4(Tokens::get().text);
-        let behind = crate::viewport::c4(Tokens::get().text.gamma_multiply(0.35));
+        // The colours the window's theme gave, not the worker thread's (#32934 review).
+        let (wire, behind) = (c.wire_edge, c.hidden_edge);
         let drawn = |b: &Built| {
             (
                 // A feature's preview tints the faces it moves as new surface.

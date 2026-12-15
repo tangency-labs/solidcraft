@@ -3830,6 +3830,8 @@ fn press_in_hardware_preview_says_what_the_sheet_cannot_hold() {
         selected: [7; 4],
         mirrored: [6; 4],
         style: 0,
+        wire_edge: [0, 0, 0, 255],
+        hidden_edge: [0, 0, 0, 255],
         edge: [5; 4],
         ghost: false,
         glass_new: false,
