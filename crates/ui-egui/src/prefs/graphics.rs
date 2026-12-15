@@ -79,6 +79,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            let response = setting::adaptive_mesh_detail(app, ui).backing_on_hover_text(tr!(app, "prefs.graphics_page.adaptive_mesh_detail_help"));
+            crate::scenario::publish_target("prefs:adaptive_mesh_detail", response.rect);
         });
         ui_kit::settings_section(ui, "edges", tr!(app, "prefs.edges"), |ui| {
             ui.horizontal_wrapped(|ui| {
