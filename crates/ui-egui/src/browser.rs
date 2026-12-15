@@ -363,7 +363,7 @@ mod change_perf_tests;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
-use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::ids::ObjectId;
@@ -433,7 +433,7 @@ pub struct TreeState {
     /// The saved view whose row was clicked last, for F2; it lasts as a folder pick does.
     picked_view: Option<String>,
     /// Canvases picked in the tree.
-    pub picked_canvases: Vec<u64>,
+    pub picked_canvases: Vec<ObjectId>,
     /// Joints picked in the tree (a hidden one shows highlighted while it is picked).
     pub picked_joints: Vec<u64>,
     /// Motion links picked in the tree, as `joint.list` numbers them (#6825).
@@ -1465,7 +1465,12 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
     } else {
         app.tree.picked_components.clear();
         app.tree.picked_joints.clear();
-        let _ = app.run("select.set", json!({ "items": [sel] }));
+        let _ = app.run("select.set", json!({ "items": [sel.clone()] }));
+        // A sketch's or a feature's row shows its dimensions on the model, as a click on it
+        // there does (#6642).
+        if let Sel::Feature { .. } = sel {
+            crate::feature_dims::clicked(app, Some(&sel), None);
+        }
     }
 }
 
@@ -2650,12 +2655,24 @@ fn occurrence_rows_inner(
     count_placement_row(|work| work.rows += 1);
     let (appearance, colour_bar, cut) =
         placement_paint(app, path, placement.component, &mut placement.hover_bodies, on_screen, rows.searching().is_some());
+    // A catalogue part adds its configuration after the placement name. Keep the instance
+    // number visible even when the Browser is too narrow for the name itself (#32770).
+    let keep_name_end = app.session.doc.parts.get(&placement.component).and_then(|part| {
+        let name = placement.name.as_str();
+        let (base, number) = name.rsplit_once(':')?;
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let start = base.rfind(part.size.trim()).unwrap_or(base.len());
+        Some((name, name.get(start..)?))
+    });
     let row = Row {
         depth,
         fold: folds.then_some(open),
         eye: Some(own_visible),
         icon: "component",
         label: &placement.label,
+        keep_name_end,
         swatch: appearance.swatch,
         colour_bar,
         secondary: &appearance.name,
@@ -3388,7 +3405,6 @@ pub fn set_saved_section_shown(app: &mut SolveApp, name: &str, shown: bool) {
 
 /// Delete a saved section, and take its planes out of the section.
 pub fn delete_saved_section(app: &mut SolveApp, name: &str) {
-    set_saved_section_shown(app, name, false);
     if let Err(why) = app.run("inspect.section.delete", json!({ "section": name })) {
         app.set_status(why, true);
     }
@@ -3471,7 +3487,8 @@ pub const CANVASES: &str = "c0/canvases";
 
 /// The Canvases folder (reference images) with an eye per canvas.
 fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let mut canvases: Vec<(u64, String, bool, bool)> = app.session.doc.canvases.iter().map(|c| (c.id, c.name.clone(), c.visible, c.locked)).collect();
+    let mut canvases: Vec<(ObjectId, String, bool, bool)> =
+        app.session.doc.canvases.iter().map(|c| (c.id, c.name.clone(), c.visible, c.locked)).collect();
     let searching = app.tree.search.on();
     if let Some(hits) = app.tree.search.hits() {
         canvases.retain(|c| hits.canvas(c.0));
@@ -3568,7 +3585,7 @@ pub fn point_cloud_items(app: &SolveApp, id: u64) -> Vec<Item> {
 }
 
 /// The menu of a canvas.
-pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub fn canvas_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     let canvas = app.session.doc.canvases.iter().find(|c| c.id == id);
     // A locked canvas (#12310) is not moved, calibrated or deleted until it is unlocked.
     let locked = canvas.is_some_and(|c| c.locked);
@@ -3588,7 +3605,7 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // Show/Hide and Lock take the same canvases, locked ones with them.
     let set: Vec<_> = app.session.doc.canvases.iter().filter(|c| c.id == id || picked.contains(&id) && picked.contains(&c.id)).collect();
     let (show, lock) = (!set.iter().any(|c| c.visible), !set.iter().all(|c| c.locked));
-    let set: Vec<u64> = set.iter().map(|c| c.id).collect();
+    let set: Vec<ObjectId> = set.iter().map(|c| c.id).collect();
     vec![
         Item::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
         Item::action("ui.calibrateCanvas", "Calibrate", "measure").with(json!({ "canvas": id })).off_because(placed.clone()),
@@ -3611,7 +3628,7 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
 /// undo step. Tracing a region (#20798) takes one click on the image and a colour tolerance.
 #[derive(Clone, Debug)]
 pub struct CanvasPanel {
-    pub canvas: u64,
+    pub canvas: ObjectId,
     pub calibrate: bool,
     pub straighten: bool,
     /// Trace Region: a click on the image picks the region (`points`), then Trace runs
@@ -3641,7 +3658,7 @@ pub struct CanvasPanel {
 }
 
 impl CanvasPanel {
-    pub fn new(app: &SolveApp, canvas: u64, calibrate: bool) -> Self {
+    pub fn new(app: &SolveApp, canvas: ObjectId, calibrate: bool) -> Self {
         // Calibration starts from the image's left and right edge midpoints.
         let (a, b, d) = app
             .session
@@ -3671,12 +3688,12 @@ impl CanvasPanel {
     }
 
     /// The Straighten card: pick two points along an edge of the image, then the direction.
-    pub fn straighten(app: &SolveApp, canvas: u64) -> Self {
+    pub fn straighten(app: &SolveApp, canvas: ObjectId) -> Self {
         CanvasPanel { straighten: true, ..CanvasPanel::new(app, canvas, false) }
     }
 
     /// The Trace Region card: click the shape to trace, set the tolerance, then Trace.
-    pub fn trace(app: &SolveApp, canvas: u64) -> Self {
+    pub fn trace(app: &SolveApp, canvas: ObjectId) -> Self {
         CanvasPanel { trace: true, ..CanvasPanel::new(app, canvas, false) }
     }
 
@@ -4849,6 +4866,11 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         .filter(|id| app.session.active_sketch != Some(*id))
     {
         let Some(ss) = st.sketch(id) else { continue };
+        // A sketch picked itself (not a feature or its face, whose values show instead), used up
+        // and so hidden: its lines under its dimensions, faint.
+        if Some(id) == edit && app.viewport.edit_feature.is_none() && !sketch_visible(app, id) {
+            sketch_shadow(app, painter, proj, &ss.sketch, &ss.plane);
+        }
         sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, false, &mut drawn);
     }
     // A model annotation plane's dimensions (RFC 0025) are sketch dimensions: drawn the same way.
@@ -4856,6 +4878,29 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         crate::model_annotations::draw_dims(app, painter, proj, &mut drawn);
     }
     crate::dim_view::set_model_drawn(drawn);
+}
+
+/// A hidden sketch's lines (`sk`, on `plane`) under the dimensions Edit Dimensions shows for it
+/// (#6642): its geometry in the dimension colour, faint like a shadow so the model stays in front,
+/// and its construction, centre and projected lines fainter still, in the construction colour.
+fn sketch_shadow(
+    app: &SolveApp,
+    painter: &egui::Painter,
+    proj: &crate::viewport::Proj,
+    sk: &solidcraft_engine::sketch::Sketch,
+    plane: &cad_values::Plane,
+) {
+    let tk = Tokens::get();
+    let normal = Stroke::new(1.5, crate::prefs::dimension_colour(&app.preferences, false).gamma_multiply(0.4));
+    let reference = Stroke::new(1.0, tk.sketch_construction.gamma_multiply(0.3));
+    for (index, curve) in sk.curves.iter().enumerate() {
+        let points: Vec<egui::Pos2> = sk.polyline(index).into_iter().filter_map(|p| proj.to_screen(plane.to_world(p))).collect();
+        if points.len() < 2 {
+            continue;
+        }
+        let stroke = if curve.construction || curve.centerline || curve.link.is_some() { reference } else { normal };
+        painter.add(egui::Shape::line(points, stroke));
+    }
 }
 
 /// The dimensions of sketch `id` (`sk`, on `plane`), drawn over the model as a finished sketch's
@@ -4921,14 +4966,14 @@ pub(crate) fn sketch_dims(
             crate::dim_view::count_prefix(c.count, asme)
                 + crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit).as_str()
                 + tolerance.as_str(),
-            FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)),
+            crate::dim_view::model_value_font(app),
             col,
         );
-        let size = galley.size() + vec2(6.0, 2.0);
+        let size = crate::dim_view::model_value_size(&galley);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
         let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, &c.kind));
         for line in &lay.lines {
-            painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(1.0, col)));
+            painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(crate::dim_view::MODEL_LINE_PX, col)));
         }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
@@ -4936,15 +4981,14 @@ pub(crate) fn sketch_dims(
             }
         }
         let Some(tc) = to(lay.text) else { continue };
-        let back = tk.viewport_top.gamma_multiply(0.85 * fade);
+        let back = tk.viewport_top.gamma_multiply(crate::dim_view::MODEL_VALUE_BACK * fade);
         let angle = if annotation { along_plane(to, lay.text, px) } else { 0.0 };
         let r = if angle == 0.0 {
             let r = Rect::from_center_size(tc, size);
-            painter.rect_filled(r, tk.radius_sm / 2, back);
+            crate::dim_view::paint_model_value(painter, r, galley, col, fade);
             if basic {
                 painter.rect_stroke(r, 0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
             }
-            painter.galley(r.min + vec2(3.0, 1.0), galley, col);
             r
         } else {
             let turn = egui::emath::Rot2::from_angle(angle);

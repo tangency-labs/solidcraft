@@ -698,6 +698,39 @@ fn body_names_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": params::MAX_STRING_LIST}, {"type": "null"}]})
 }
 
+/// `inspect.measure` counts and pages bodies, not `items`.
+pub(crate) const MEASURE_ITEMS_NO_PAGING: &str = "`count_only`, `limit` and `offset` cannot be combined with `items`";
+
+/// `limit`: a positive whole number (at least 1); absent or `null` means all entries.
+pub(crate) fn read_limit(v: Option<&Value>) -> std::result::Result<Option<usize>, &'static str> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            n.as_u64().filter(|&k| k >= 1).and_then(|k| usize::try_from(k).ok()).map(Some).ok_or("`limit` must be a whole number of at least 1")
+        }
+        Some(_) => Err("`limit` must be a whole number of at least 1"),
+    }
+}
+
+/// `offset`: a non-negative whole number (at least 0); absent or `null` means 0.
+pub(crate) fn read_offset(v: Option<&Value>) -> std::result::Result<Option<usize>, &'static str> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_u64().and_then(|k| usize::try_from(k).ok()).map(Some).ok_or("`offset` must be a whole number of at least 0"),
+        Some(_) => Err("`offset` must be a whole number of at least 0"),
+    }
+}
+
+fn page_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    let v = Value::deserialize(d)?;
+    read_limit(Some(&v)).map_err(|e| D::Error::custom(whole(e)))
+}
+
+fn page_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    let v = Value::deserialize(d)?;
+    read_offset(Some(&v)).map_err(|e| D::Error::custom(whole(e)))
+}
+
 /// Read the design: its name, units, properties, parameters, timeline, bodies and sketches, the
 /// selection and the undo and redo depth. Read-only.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -720,6 +753,14 @@ pub struct DocumentInspectParams {
     /// names, nothing measured; false leaves `bodies` out.
     #[serde(default)]
     pub bodies: Option<BodiesDetail>,
+    /// At most this many entries in `bodies` and in `timeline`. Default: all.
+    #[serde(default, deserialize_with = "page_limit")]
+    #[schemars(range(min = 1))]
+    pub limit: Option<usize>,
+    /// Skip this many entries first in `bodies` and in `timeline` (default 0). With `limit` or
+    /// `offset`, the reply adds totals and truncation flags for the included lists.
+    #[serde(default, deserialize_with = "page_offset")]
+    pub offset: Option<usize>,
 }
 
 /// `document.inspect`'s `timeline`: the whole timeline, a summary of it, or none.
@@ -829,12 +870,36 @@ pub struct DocumentInspectResult {
     /// `timeline: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline: Option<Vec<TimelineRow>>,
+    /// Total features in the timeline; present only when `limit` or `offset` is given and
+    /// `timeline` is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_total: Option<usize>,
+    /// Whether more timeline features follow this page; present only when `limit` or `offset` is
+    /// given and `timeline` is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_truncated: Option<bool>,
     /// Its timeline folders, including empty folders. Left out with `timeline: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline_folders: Option<Vec<TimelineFolder>>,
     /// Its bodies (only their names with `bodies: "names"`); left out with `bodies: false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bodies: Option<DocumentBodies>,
+    /// Total bodies in the design; present only when `limit` or `offset` is given and `bodies` is
+    /// included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bodies_total: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given and
+    /// `bodies` is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bodies_truncated: Option<bool>,
+    /// Starting index applied to `bodies` and `timeline`; present only when `limit` or `offset`
+    /// is given and at least one of those lists is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether either `bodies` or `timeline` has more entries after this page; present only when
+    /// `limit` or `offset` is given and at least one of those lists is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     /// Its sketches.
     pub sketches: Vec<DocumentSketch>,
     /// What is selected, each as the selection commands take it.
@@ -1232,6 +1297,20 @@ pub struct MeasureKeys {
     /// with `items`.
     #[serde(default)]
     pub names_only: Option<bool>,
+    /// Return only `body_count` (matching `bodies` and `within`/`mode`), without listing or
+    /// measuring bodies. Default: false. Refused with `items`.
+    #[serde(default)]
+    pub count_only: Option<bool>,
+    /// At most this many bodies in the reply; adds `offset` and `truncated`, while `body_count`
+    /// keeps the total matching count and `total` sums the returned page. Default: all. Refused
+    /// with `items`, not read with `count_only`.
+    #[serde(default, deserialize_with = "page_limit")]
+    #[schemars(range(min = 1))]
+    pub limit: Option<usize>,
+    /// Skip this many matching bodies first (default 0); adds `offset` and `truncated`. Refused
+    /// with `items`, not read with `count_only`.
+    #[serde(default, deserialize_with = "page_offset")]
+    pub offset: Option<usize>,
     /// Limit the bodies to a world-coordinate box (mm), inclusive of its boundary.
     #[serde(default, deserialize_with = "super::types::present")]
     #[schemars(with = "MeasureRegion")]
@@ -1279,7 +1358,19 @@ impl<'de> Deserialize<'de> for MeasureParams {
             if value.get("within").is_some() || value.get("mode").is_some() {
                 return Err(D::Error::custom(whole("`within` and `mode` cannot be combined with `items`")));
             }
-            return Ok(MeasureParams(MeasureKeys { bodies: None, names_only: None, within: None, mode: None, items: Some(list.clone()) }));
+            if ["count_only", "limit", "offset"].iter().any(|k| value.get(k).is_some()) {
+                return Err(D::Error::custom(whole(MEASURE_ITEMS_NO_PAGING)));
+            }
+            return Ok(MeasureParams(MeasureKeys {
+                bodies: None,
+                names_only: None,
+                count_only: None,
+                limit: None,
+                offset: None,
+                within: None,
+                mode: None,
+                items: Some(list.clone()),
+            }));
         }
         serde_path_to_error::deserialize(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
     }
@@ -1310,10 +1401,18 @@ pub struct MeasureResult {
 pub enum Measured {
     /// With `items`.
     Items(Box<MeasuredItems>),
+    /// With `count_only`.
+    Count(BodyCount),
     /// With `names_only`.
     Names(BodyNames),
     /// Bodies.
     Bodies(MeasuredBodies),
+}
+
+/// How many world bodies matched (`count_only: true`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyCount {
+    pub body_count: usize,
 }
 
 /// Each world body's name and its definition's.
@@ -1321,6 +1420,12 @@ pub enum Measured {
 pub struct BodyNames {
     pub body_count: usize,
     pub bodies: Vec<BodyName>,
+    /// Starting index applied to `bodies`; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 /// A body by its name and its definition's.
@@ -1335,6 +1440,12 @@ pub struct BodyName {
 pub struct MeasuredBodies {
     pub body_count: usize,
     pub bodies: Vec<MeasuredBody>,
+    /// Starting index applied to `bodies`; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     pub total: MeasureTotal,
     /// The bodies that could not be measured at all, with why. They are in none of the totals
     /// (not in `open_bodies_skipped` either, which counts bodies that enclose no volume).
