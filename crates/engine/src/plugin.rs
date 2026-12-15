@@ -471,7 +471,8 @@ fn input_only_command(id: &str) -> bool {
     )
 }
 
-/// Whether a plugin changed the design, sketch being edited, pending moves or visibility.
+/// Whether a plugin changed the design, sketch being edited, pending moves, visibility, the
+/// active component or the open drawing.
 fn changed_by(live: &Session, computed: &Session) -> bool {
     !std::sync::Arc::ptr_eq(&live.doc, &computed.doc)
         || live.active_sketch != computed.active_sketch
@@ -480,6 +481,9 @@ fn changed_by(live: &Session, computed: &Session) -> bool {
         || computed.edit_start_sequence != 0
         || live.pending_moves != computed.pending_moves
         || live.visibility != computed.visibility
+        || live.active_component != computed.active_component
+        || live.active_occurrence_path != computed.active_occurrence_path
+        || live.open_drawing != computed.open_drawing
 }
 
 /// The first feature of `after` that fails and did not fail the same way in `before`, or that the

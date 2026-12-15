@@ -4765,14 +4765,16 @@ fn sheet_batch_blend_tangent_arc_centerlines_and_infinite_are_local() {
     assert!(tangent["curves"].as_array().is_some_and(|v| !v.is_empty()), "{tangent}");
     let before_centerline = s.doc.clone();
     let history = (s.undo.len(), s.redo.len(), s.evaluations);
-    refused(&mut s, "sketch.centerline", json!({"curves":[a],"value":true}));
+    refused(&mut s, "sketch.centerline", json!({"curves":[a,tangent["curves"][0]],"value":true}));
     assert!(Arc::ptr_eq(&s.doc, &before_centerline));
     assert_eq!((s.undo.len(), s.redo.len(), s.evaluations), history);
+    let centerline = run(&mut s, "sketch.centerline", json!({"curves":[a],"value":true}));
+    assert_eq!(centerline["changed"], 1);
     let infinite = run(&mut s, "sketch.infinite", json!({"curves":[a],"value":true}));
     assert_eq!(infinite["changed"], 1);
     let stored = s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch.clone();
     let ci = stored.curve_index(&a).unwrap();
-    assert!(stored.curves[ci].infinite && stored.curves[ci].construction);
+    assert!(stored.curves[ci].infinite && stored.curves[ci].construction && !stored.curves[ci].centerline);
     assert_eq!((&s.doc.features, &s.doc.params), (&source.features, &source.params));
     assert!(Arc::ptr_eq(&s.model.state(), &model));
     assert_eq!(s.evaluations, evaluations);
@@ -5703,6 +5705,24 @@ fn a_drawing_file_opens_on_the_design_it_draws_and_saves_back_to_its_file() {
     // Opened again on the same design, the drawing is the one already there.
     let again = run(&mut opened, "drawing.open_file", json!({"path": file}));
     assert_eq!((opened.doc.drawings.len(), &again["drawing"]), (1, &made["id"]));
+}
+
+/// The web app renames a stored drawing file: the design that keeps its drawing there saves to
+/// the new file from then on, not to the old name again.
+#[test]
+fn a_renamed_drawing_file_is_the_one_saved() {
+    let folder = Folder::new("drawing-file-renamed");
+    let (part, file, renamed) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("sheet.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    std::fs::rename(&file, &renamed).unwrap();
+    s.follow_file_rename(&file, &renamed);
+    run(&mut s, "drawing.set", json!({"name": "After the rename"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&renamed).unwrap().name, "After the rename");
+    assert!(!std::path::Path::new(&file).exists(), "the old name does not come back");
 }
 
 /// A design recovered after a crash still keeps its drawing in the drawing file: saving writes it

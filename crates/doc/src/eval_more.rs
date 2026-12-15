@@ -502,10 +502,13 @@ fn rib_tool(
     let chord = (b - a).normalized().ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
     let tol = 1e-7 * (1.0 + reach);
     let normal = ss.plane.normal();
-    // Whether `q`, moved `off` along the sketch normal (across the wall's thickness), is in a body.
+    // Whether `q`, moved `off` along the sketch normal (across the wall's thickness), is in a body:
+    // the bodies' meshes' own answer, each ray testing only the triangles whose boxes it may meet,
+    // not every triangle of every body for every point (#28136).
+    let insides: Vec<_> = meshes.iter().map(|m| m.inside_index()).collect();
     let inside = |q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
-        meshes.iter().any(|m| m.contains(w))
+        insides.iter().any(|m| m.contains(w))
     };
     // Where the body begins and ends again from `q` along `d` (a unit direction in the plane),
     // up to `limit`: the ray's crossings of the bodies' surfaces, with the first beyond `limit`,
@@ -2454,7 +2457,22 @@ pub(super) fn sheet_eval(
                 found.push((edge, before.hole_corners(&whole, &edge)));
             }
             let n0 = sk.sheet.panels.len();
-            for (edge, corners) in found {
+            for ((edge, corners), p) in found.into_iter().zip(edges) {
+                // An end at a bend across the edge: the hem stops where the bend starts (#29606).
+                let back = sk.bend_setbacks_at_ends(&edge);
+                if back.iter().any(|&s| s > 1e-9) {
+                    append_warning(
+                        warning,
+                        format!(
+                            "the hem on the edge at ({:.3}, {:.3}, {:.3}) {} ({:.3} mm short of the edge's end)",
+                            p.0.x,
+                            p.0.y,
+                            p.0.z,
+                            crate::HEM_STOPS_AT_BEND,
+                            back[0].max(back[1])
+                        ),
+                    );
+                }
                 sk.add_hem_on(edge, corners, l, g, *flip)?;
             }
             tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], 0.0));
