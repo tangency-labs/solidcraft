@@ -37,7 +37,7 @@ use crate::schema::sketch_shapes::{
     RectSides, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams, SlotOverallParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
-use crate::{EngineError, Result, Session, SketchEntry, Snapshot};
+use crate::{EngineError, Result, Sel, Session, SketchEntry, Snapshot};
 use solidcraft_sketch::DimensionRole;
 use solidcraft_sketch::tolerance::check_annotation;
 
@@ -2077,6 +2077,8 @@ pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> R
             }
         }
         s.selection.clear();
+    } else if let Some(sketch) = id {
+        qualify_selected_sketch_points(s, sketch);
     }
     // Only a sketch a person entered from the UI goes when nothing was drawn in it; one a script or an
     // agent made stays, so a command that creates it and edits it later still finds it.
@@ -2089,6 +2091,30 @@ pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> R
     }
     s.revision += 1;
     Ok(json!({"sketch": id, "profiles": profiles}))
+}
+
+/// Bare `SketchPoint` selections that belong to the sketch just finished keep their sketch id
+/// (`<sketch>:<point>`) when the edit ends without clearing the selection, so later reads
+/// (`selection.get`, Measure) still resolve to this sketch rather than a later sketch with the
+/// same point id (#32101).
+pub(super) fn qualify_selected_sketch_points(s: &mut Session, sketch: u64) {
+    if !s.selection.iter().any(|item| matches!(item, Sel::SketchPoint { id } if Sel::point_sketch(id).is_none())) {
+        return;
+    }
+    let Ok(sk) = sketch_store::read(&s.doc, sketch) else { return };
+    let mut out = Vec::with_capacity(s.selection.len());
+    for mut item in std::mem::take(&mut s.selection) {
+        if let Sel::SketchPoint { id } = &mut item
+            && Sel::point_sketch(id).is_none()
+            && sk.point_index(id).is_some()
+        {
+            *id = format!("{sketch}:{id}");
+        }
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    s.selection = out;
 }
 
 /// Where the steps of this sketch's edit begin in the history: the step after the one that held

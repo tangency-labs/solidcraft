@@ -3253,6 +3253,37 @@ fn a_sketch_point_selected_with_its_sketch_is_that_sketchs_point() {
     assert!(!has(&s, "corner1"));
 }
 
+/// A point selected with its `sketch` while editing that sketch in place keeps its sketch id
+/// after `sketch.finish` instead of staying bare and resolving to a later sketch's point of the
+/// same id (#32101).
+#[test]
+fn a_sketch_point_selected_during_in_place_edit_stays_that_sketchs_point_after_finish() {
+    let mut s = Session::default();
+    let (first, second) = crate::measure_centre_tests::two_sketches_sharing_a_point_id(&mut s);
+    let named = format!("{first}:corner5");
+
+    run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": first, "id": "corner5"}]}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: "corner5".into() }]);
+    run(&mut s, "sketch.finish", json!({}));
+
+    let it = run(&mut s, "selection.get", json!({}))["items"][0].clone();
+    assert_eq!((&it["id"], &it["sketch"]), (&json!(named), &json!(first)), "{it}");
+    assert!(close3(&it["position"], [30.0, 40.0, 0.0]), "the first sketch's corner5, not the second's: {it}");
+    assert_eq!(s.selection, [Sel::SketchPoint { id: named }]);
+
+    let measured = s.measure_items(&s.selection);
+    assert!(close3(&measured["items"][0]["position"], [30.0, 40.0, 0.0]), "measured selection must be the first sketch's corner5: {measured}");
+    let measured_cmd = run(&mut s, "inspect.measure", json!({"items": [it]}));
+    assert!(close3(&measured_cmd["items"][0]["position"], [30.0, 40.0, 0.0]), "inspect.measure must be the first sketch's corner5: {measured_cmd}");
+
+    // A point already naming another sketch stays qualified for that sketch across finish.
+    run(&mut s, "sketch.edit", json!({"sketch": first, "restore_marker": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "sketch_point", "sketch": second, "id": "corner5"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.selection, [Sel::SketchPoint { id: format!("{second}:corner5") }]);
+}
+
 /// #18233: Select All takes every shown body; in an open sketch, every curve of the sketch
 /// (construction ones too) and its points on no curve, not projected geometry or the origin.
 /// It replaces the selection and is no undo step.

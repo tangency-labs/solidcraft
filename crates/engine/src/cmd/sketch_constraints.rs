@@ -371,6 +371,9 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.active_sketch = None;
     s.sketching_view = None;
+    if let Some(sketch) = id {
+        super::sketch::qualify_selected_sketch_points(s, sketch);
+    }
     s.revision += 1;
     Ok(r)
 }
