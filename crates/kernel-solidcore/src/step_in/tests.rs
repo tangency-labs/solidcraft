@@ -4512,11 +4512,7 @@ fn a_shell_the_sewing_closes_has_no_incomplete_import_note() {
     assert_eq!(m.faces, 6);
     // Sewing coincident edges changes no geometry: the unit cube has volume 1 mm³.
     assert!(rel(m.volume, 1.0) < 1e-9, "volume {}", m.volume);
-    assert!(
-        m.notes.iter().all(|n| !n.contains("imported as surfaces") && !n.contains("faces left out")),
-        "{:?}",
-        m.notes
-    );
+    assert!(m.notes.iter().all(|n| !n.contains("imported as surfaces") && !n.contains("faces left out")), "{:?}", m.notes);
 }
 
 /// A solid whose shell the file leaves open (a unit cube written without its top face, as a
