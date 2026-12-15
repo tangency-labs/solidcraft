@@ -629,6 +629,42 @@ fn short_labels_keep_the_designs_label_column_and_long_ones_widen_it_for_every_r
     assert!(a > t.form_label_width && a <= t.form_label_width * 1.6, "{a}");
 }
 
+/// #32529: a form whose widest label comes below shorter ones (Move's X Distance under Object,
+/// Selection and Move Type, in a wide font) lines its rows up on the very frame it opens. The
+/// rows above the long label were laid out with the narrower column and drawn so for a frame,
+/// their boxes wider than the rest. A settled form takes one pass a frame again.
+#[test]
+fn a_new_form_lines_its_rows_up_on_its_first_frame() {
+    let ctx = crate::test_support::context();
+    let labels = ["Object", "Selection", "Counterbore depth", "Radius"];
+    let mut value = String::new();
+    let mut frame_once = || {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(300.0);
+            scope(ui, |ui| {
+                for label in labels {
+                    row(ui, label, |ui| {
+                        field(ui, &mut value);
+                    });
+                }
+            });
+        });
+        output.textures_delta.clear();
+    };
+    frame_once();
+    let column = |label: &str| registry::rect_of(&format!("dialog:label:{label}")).unwrap().width();
+    let control = |label: &str| registry::rect_of(&format!("dialog:control:{label}")).unwrap().left();
+    let t = Tokens::get();
+    assert!(column("Counterbore depth") > t.form_label_width, "the long label widens the column: {}", column("Counterbore depth"));
+    for label in labels {
+        assert_eq!(column(label), column("Counterbore depth"), "{label}: one column on the first frame");
+        assert_eq!(control(label), control("Counterbore depth"), "{label}: its box starts where the others do");
+    }
+    let before = ctx.cumulative_pass_nr();
+    frame_once();
+    assert_eq!(ctx.cumulative_pass_nr() - before, 1, "a settled form is not laid out twice");
+}
+
 /// An action row is a button across the control column, lined up with the field rows above it,
 /// and says when it is clicked; only then.
 #[test]
