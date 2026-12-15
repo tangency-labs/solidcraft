@@ -1,7 +1,7 @@
 {
   "en": {
     "ui.insert_keep_z": "Keep Z (3D sketch)",
-    "ui.insert_keep_z_tip": "Reads the DXF in 3D: lines, points and polylines keep their Z and come in as 3D lines in a 3D sketch, one sketch per layer. Arcs, circles, splines and text are left out. Off flattens the drawing onto the sketch plane."
+    "ui.insert_keep_z_tip": "Imports the DXF file in three dimensions: lines, points, and polylines retain their Z-coordinates. Lines and polylines are imported as 3D line segments; points are imported as individual points. If no sketch is currently being edited, a separate 3D sketch is created for each layer. If a sketch is already being edited, all layers are imported into it and the sketch is converted to 3D. Arcs, circles, splines, and text are not imported. If this option is disabled, the drawing is projected onto the sketch plane."
   },
   "ar": {
     "ui.insert_keep_z": "الاحتفاظ بالإحداثي Z (رسم ثلاثي الأبعاد)",

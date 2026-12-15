@@ -1238,6 +1238,30 @@ jobs:
             cp "$junit" "target/nextest/ci/junit.xml"
           fi
           cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
+      # The kernel's tests of a registered kernel's path (`#[cfg(feature = "backend-loopback")]`, the
+      # router's and the adapter's) build only with that feature, so the step above never runs them.
+      # Only when a kernel crate is tested: other pull requests pay nothing. `-p` with the feature
+      # builds these two libraries again, not the workspace. Its own nextest profile (`ci-features`,
+      # the `ci` filter) keeps the step above's junit report, which the timings upload reads.
+      - name: Run the kernel's loopback tests
+        if: needs.changes.outputs.warm != 'true'
+        env:
+          FULL: ${{ needs.changes.outputs.full }}
+          PACKAGES: ${{ needs.changes.outputs.packages }}
+        run: |
+          if [ "$FULL" != true ]; then
+            case " $PACKAGES " in
+              *" solidcraft-kernel "*|*" solidcraft-kernel-solidcore "*) ;;
+              *) echo "No kernel crate is tested."; exit 0 ;;
+            esac
+          fi
+          junit=target/nextest/ci-features/junit.xml
+          rm -f "$junit"
+          status=0
+          cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore --features backend-loopback --lib \
+            --cargo-profile ci --locked --profile ci-features --no-tests=pass || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
+          cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
       # Every command label needs an English catalog entry (#8542). The label table is the CLI's
       # command registry, so this reads it from the CLI the test build made: the tests build the
       # whole workspace, and the CLI's integration tests (CARGO_BIN_EXE) build its binary.
@@ -2512,6 +2536,20 @@ jobs:
 
       - name: Doctests (goldens profile)
         run: cargo test --workspace --exclude goldens --profile goldens --doc
+      # The tests of the `profile` feature (the profiler's own, and the ones that count a kernel's
+      # calls through it) build only with it, so the archive the shards run leaves them out. Only
+      # the test targets that hold them, so the rest of the workspace's tests are not built twice:
+      # ops' check_cost, proof_reuse, profile_hook and prism modules (all in its `ops` binary) and
+      # the kernel library's profiler tests.
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest@0.9.150
+      - name: Tests of the profile feature
+        run: |
+          cargo nextest run --cargo-profile goldens --no-tests=fail -p solidcore-ops --features profile --test ops \
+            -E 'test(/^(check_cost|proof_reuse|profile_hook|prism)::/)'
+          cargo nextest run --cargo-profile goldens --no-tests=fail -p solidcore-kernel --features profile --lib \
+            -E 'test(/^profile::/) | test(/::the_memo_off_switch_runs_every_search$/)'
       # The solids report exits 1 while any primitive fails, so only a crash or a missing JSON fails.
       - name: Solids report (primitives example)
         run: |
