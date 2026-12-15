@@ -2882,6 +2882,7 @@ impl<'target> FilletSession<'target> {
                             .ok_or_else(|| invalid("corner solver is not live"))
                     },
                     roll_over_classify.then_some(&mut *roll_overs),
+                    executive.chain_turn,
                 )?;
                 // Not upstream (#16404): a face beside a blended edge that closes to a point at
                 // the vertex (between that edge and one of the other convexity not blended
@@ -3787,6 +3788,14 @@ impl<'target> FilletSession<'target> {
     /// [`Self::create_corners`], which decides it.
     pub fn set_keep_edges(&mut self, keep: bool) {
         self.executive.keep_edges = keep;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#9451): the turn the caller's tangent chain
+    /// follows, in radians. A blend ending at a smooth vertex takes an edge there as a
+    /// tangent run-on within it, and never past the tangency tolerance. `None` (the
+    /// default): within the tangency tolerance. Set it before [`Self::create_corners`].
+    pub fn set_chain_turn(&mut self, turn: Option<f64>) {
+        self.executive.chain_turn = turn;
     }
 
     /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]

@@ -717,12 +717,12 @@ fn a_cancel_during_the_run_on_check_comes_back() {
         .into_iter()
         .map(|e| edge::edgeuses(&b, e, None, None).unwrap()[0])
         .collect();
-    let smooth = end_at_smooth_vertex(&k, &mut b, v, fil_eu, &all_eus, 0.01, &[]);
+    let smooth = end_at_smooth_vertex(&k, &mut b, v, fil_eu, &all_eus, 0.01, 0.01, &[]);
     assert!(matches!(smooth, Ok(false)), "{smooth:?}");
     let token = CancelToken::new();
     token.cancel();
     k.set_cancel_token(token);
-    let cancelled = end_at_smooth_vertex(&k, &mut b, v, fil_eu, &all_eus, 0.01, &[]);
+    let cancelled = end_at_smooth_vertex(&k, &mut b, v, fil_eu, &all_eus, 0.01, 0.01, &[]);
     assert!(
         matches!(
             cancelled,

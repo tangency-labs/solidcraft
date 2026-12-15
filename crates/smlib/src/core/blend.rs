@@ -504,6 +504,8 @@ fn blend_call(
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
             crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
         },
+        // the end of a blend takes a turn as tangent exactly where tangent propagation does
+        chain_turn: Some(solidcraft_geom::TANGENT_CHAIN),
         ..solidcore_ops::BlendOptions::default()
     };
     let corners_made = match open {

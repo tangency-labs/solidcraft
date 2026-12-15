@@ -383,7 +383,7 @@ pub enum ChamferCorner {
 
 /// How [`blend_ordered`]'s blends close where they meet; the default is what ops builds without
 /// asking.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BlendOptions {
     /// How two rounds turn where they meet at a sharp side edge on a face they share.
     pub turn: Turn,
@@ -400,6 +400,10 @@ pub struct BlendOptions {
     /// What a round bigger than a face beside its edge does at that face's far edge
     /// ([`EdgeOverflow::KeepEdges`] unless asked).
     pub edge_overflow: EdgeOverflow,
+    /// The turn the caller's tangent chain follows ([`crate::ChainAngles::join`], radians):
+    /// a blend ending at a smooth vertex takes an edge there as a tangent run-on only within
+    /// it. `None` (the default): within the blend's tangency tolerance.
+    pub chain_turn: Option<f64>,
 }
 
 /// What a lone constant round bigger than a face beside its edge does at that face's far
@@ -1310,6 +1314,8 @@ struct ConcaveTrim {
     auto_turn_asked: std::cell::Cell<bool>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: bool,
+    /// [`BlendOptions::chain_turn`].
+    chain_turn: Option<f64>,
 }
 
 impl ConcaveTrim {
@@ -1325,7 +1331,14 @@ impl ConcaveTrim {
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
             keep_edges: true,
+            chain_turn: None,
         }
+    }
+
+    /// This trim, its blends ending as a chain of `turn` runs ([`BlendOptions::chain_turn`]).
+    fn chaining(mut self, turn: Option<f64>) -> Self {
+        self.chain_turn = turn;
+        self
     }
 
     /// This trim, its rounds keeping edges as `overflow` says.
@@ -1557,6 +1570,7 @@ fn pass_on(
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made: a lone round's rims (#30466)
         s.set_keep_edges(p.trim.keep_edges);
+        s.set_chain_turn(p.trim.chain_turn);
         // read as the corners are made
         s.set_turns(match p.turn {
             // (`MitreFirst` is made Mitre or Auto before a pass: see `blend_impl_in`)
@@ -4772,7 +4786,9 @@ fn blend_session(
     } else {
         EdgeOverflow::RollPast
     };
-    let trim = ConcaveTrim::on().overflowing(overflow);
+    let trim = ConcaveTrim::on()
+        .overflowing(overflow)
+        .chaining(options.chain_turn);
     match run(crossing, &trim) {
         // A concave round trimmed by the walls past its face's convex rims (keep-surface
         // overflow, as a session reported taking it) that then failed: the blend without that
@@ -4780,7 +4796,10 @@ fn blend_session(
         // named size, not a bare failure).
         Err(e) if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
             crossing.clear();
-            run(crossing, &ConcaveTrim::with(false).overflowing(overflow))
+            let retry = ConcaveTrim::with(false)
+                .overflowing(overflow)
+                .chaining(options.chain_turn);
+            run(crossing, &retry)
         }
         other => other,
     }

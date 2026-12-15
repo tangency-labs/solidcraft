@@ -205,6 +205,11 @@ impl FilletExecutiveData {
     }
 }
 
+/// The tangency tolerance narrowed to the caller's chain turn, when it has one (radians).
+fn narrowed_turn(tangency: f64, chain: Option<f64>) -> f64 {
+    chain.map_or(tangency, |turn| turn.min(tangency))
+}
+
 /// A fillet corner (`SmFilletCorner` and its derived classes).
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // upstream's independent SmBoolean members
@@ -259,6 +264,9 @@ pub struct FilletCorner {
     pub approx_tol_3d: f64,
     /// `m_dTangencyTolRadians`.
     pub tangency_tol_radians: f64,
+    /// Not upstream: the turn the caller's tangent chain follows, in radians
+    /// ([`Self::turn_tol_radians`]); `None` for a caller with none.
+    pub chain_turn_radians: Option<f64>,
     /// `m_eStatus` (not initialised upstream).
     pub status: FilStatus,
     /// `m_bG1Case` of `SmFilletNx2Corner`.
@@ -661,6 +669,13 @@ impl FilletCorner {
         Ok(())
     }
 
+    /// The most two edges may turn at this corner's vertex for one to run on into the
+    /// other, in radians: the tangency tolerance, and no more than the caller's chain turn.
+    #[must_use]
+    pub fn turn_tol_radians(&self) -> f64 {
+        narrowed_turn(self.tangency_tol_radians, self.chain_turn_radians)
+    }
+
     /// `SmFilletCorner(crContext, cpVertex, pSolverEUs, pAllEUs, pExec, dApproxTol3d,
     /// dTangencyTolRadians)` and the derived constructors (CO-PORTED, module docs):
     /// no fillet vertices, edges or surfaces, every flag off except
@@ -698,6 +713,7 @@ impl FilletCorner {
             ease_dist: 0.0,
             approx_tol_3d,
             tangency_tol_radians,
+            chain_turn_radians: None,
             status: FilStatus::Unprocessed,
             // SmFilletNx2Corner: m_bG1Case = FALSE until MakeCornerTopology
             g1_case: false,
@@ -906,6 +922,7 @@ impl FilletCorner {
             constant_offsets,
             solver_of,
             None,
+            None,
         )
     }
 
@@ -928,6 +945,7 @@ impl FilletCorner {
         constant_offsets: impl Fn(EdgeuseId) -> bool,
         solver_of: impl Fn(EdgeuseId) -> Result<&'solver FilletSolver>,
         mut roll_overs: Option<&mut Vec<crate::blend::blend_corner::rollover::RollOver>>,
+        chain_turn_radians: Option<f64>,
     ) -> Result<Option<Self>> {
         // get number of edgeuses connected to this vertex to be filleted
         let total_solver_eus = solver_eus.len();
@@ -1047,14 +1065,16 @@ impl FilletCorner {
 
         let tan_tol_deg = rad_to_deg(tangency_tol_radians);
         let make = |kind| {
-            Self::new(
+            let mut corner = Self::new(
                 kind,
                 Some(vertex),
                 Some(solver_eus.to_vec()),
                 Some(all_eus.clone()),
                 approx_tol_3d,
                 tangency_tol_radians,
-            )
+            );
+            corner.chain_turn_radians = chain_turn_radians;
+            corner
         };
 
         // the fork's SmBlendCorner(..., eEvent, SM_BT_MITRE), its End's kind set (SetEnd)
@@ -1140,6 +1160,7 @@ impl FilletCorner {
                         eu0,
                         &all_eus,
                         tan_tol_deg,
+                        rad_to_deg(narrowed_turn(tangency_tol_radians, chain_turn_radians)),
                         earlier_pass_faces,
                     )? {
                         // The fork's (41a39ec): a blended edge running on tangentially into
