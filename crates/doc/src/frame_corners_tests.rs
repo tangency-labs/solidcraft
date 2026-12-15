@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::collections::HashSet;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
@@ -164,7 +165,7 @@ fn none_in_line_and_too_sharp() {
     );
 
     let p = (12.5, -0.001);
-    let (s, co) = (3f64.to_radians().sin(), 3f64.to_radians().cos());
+    let (s, co) = (3f64.to_radians().det_sin(), 3f64.to_radians().det_cos());
     let sharp = vec![seg("a", p, (p.0 + 100.0, p.1)), seg("b", p, (p.0 + 100.0 * co, p.1 + 100.0 * s))];
     let c = find_corners(&sharp).into_iter().next().unwrap();
     let place = placer(&sharp, Vec2::ZERO);
@@ -205,10 +206,10 @@ fn extension_reaches_every_point_of_each_cut() {
     assert!(e.iter().all(|e| (e - 21.0).abs() < 1e-9), "{e:?}");
     // A butt at 150°: T (along +x) runs back to U's outer face, 20 (1 + cos 30°) / sin 150° =
     // 74.641 at its far side. U is cut short of the corner and needs only the 1 mm.
-    let (c, s) = (150f64.to_radians().cos(), 150f64.to_radians().sin());
+    let (c, s) = (150f64.to_radians().det_cos(), 150f64.to_radians().det_sin());
     let wide = vec![seg("t", (0.0, 0.0), (400.0, 0.0)), seg("u", (0.0, 0.0), (300.0 * c, 300.0 * s))];
     let e = built(&wide, CornerType::Butt);
-    let t = 20.0 * (1.0 + 30f64.to_radians().cos()) / s + 1.0;
+    let t = 20.0 * (1.0 + 30f64.to_radians().det_cos()) / s + 1.0;
     assert!(e.len() == 2 && (e[0] - t).abs() < 1e-9 && (e[1] - 1.0).abs() < 1e-9, "{e:?} vs {t}");
 }
 

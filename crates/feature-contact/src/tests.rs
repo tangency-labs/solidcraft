@@ -1,4 +1,5 @@
 //! Outlines against values worked out by hand, and against the solids' intersection.
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cad_values::{Loop2, Vec2};
@@ -18,7 +19,7 @@ fn shift(x: f64, y: f64, z: f64) -> Mat {
 
 /// Turned by `roll` about x, then by `turn` about z, then moved by `by`.
 fn turned(by: Vec3, roll: f64, turn: f64) -> Mat {
-    let ((s, c), (sr, cr)) = (turn.sin_cos(), roll.sin_cos());
+    let ((s, c), (sr, cr)) = (turn.det_sin_cos(), roll.det_sin_cos());
     [[c, s, 0.0, 0.0], [-s * cr, c * cr, sr, 0.0], [s * sr, -c * sr, cr, 0.0], [by.x, by.y, by.z, 1.0]]
 }
 
@@ -368,7 +369,7 @@ fn a_stepped_part_is_read_as_layers() {
     assert_layers(&bored, &[(7.0, 10.0, 600.0 - 36.0 * PI), (0.0, 7.0, 600.0 - 9.0 * PI)]);
     // Forty walls that face forty ways: an area of 40 r^2 / 2 sin(2 pi / 40).
     let many: Vec<Vec2> = (0..40).map(|k| Vec2::from_angle(TAU * f64::from(k) / 40.0) * 10.0).collect();
-    assert_layers(&plate(Loop2::polygon(&many), Vec::new(), 0.0, 5.0), &[(0.0, 5.0, 2000.0 * (TAU / 40.0).sin())]);
+    assert_layers(&plate(Loop2::polygon(&many), Vec::new(), 0.0, 5.0), &[(0.0, 5.0, 2000.0 * (TAU / 40.0).det_sin())]);
     // A closed cavity.
     let hollow = less(&block(), &round(15.0, 10.0, 4.0, 3.0, 8.0));
     assert_layers(&hollow, &[(8.0, 10.0, 600.0), (3.0, 8.0, 600.0 - 16.0 * PI), (0.0, 3.0, 600.0)]);
@@ -662,7 +663,7 @@ fn a_turn_too_small_to_read_is_not_taken_as_none_across_a_large_outline() {
 #[test]
 fn a_pin_a_touch_wider_than_its_bore_is_no_overlap() {
     let v = Vec2::new;
-    let touch = 1e-6 * 4.0_f64.hypot(4.0).hypot(1.0);
+    let touch = 1e-6 * 4.0_f64.det_hypot(4.0).det_hypot(1.0);
     let layer = |outer: Loop2, holes: Vec<Loop2>| Layer::new(0.0, 1.0, vec![Region2 { outer, holes }]);
     let plate = layer(rect(0.0, 0.0, 4.0, 4.0), vec![Loop2::circle(v(2.0, 2.0), 0.5).reversed()]);
     for (radius, hit) in [(0.500_01, false), (0.500_05, true), (0.499_99, false)] {

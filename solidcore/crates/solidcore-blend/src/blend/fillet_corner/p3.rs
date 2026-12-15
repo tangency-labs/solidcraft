@@ -109,9 +109,11 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{BlendNeighbour, OrientType};
 use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
-use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId};
+use crate::topology::{
+    edge, vertex as vertex_of, Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId,
+};
 
 const OP_CREATE: &str = "blend::fillet_corner::p3::create";
 const OP_PATCH: &str = "blend::fillet_corner::p3::create_corner_patch";
@@ -311,6 +313,8 @@ pub struct FilletCorner {
     /// Such a cap has an edge for each piece, four or five in all
     /// ([`FilletCorner::turned_back_cap`]).
     pub(crate) turned_back_arcs: [Option<EdgeId>; 2],
+    /// The cap follows this boundary of the continued end face, up to the rail crossing.
+    pub(crate) continued_foot: Option<Box<(EdgeId, Curve)>>,
     /// Not upstream (#10876): the corner is made by the second pass of the blend corner's
     /// Roll-over ([`crate::blend::blend_corner::rollover`]), the concave chain's: a rail end
     /// is looked for across the cliff's tangent seam as well. Set only on the second pass's corner
@@ -335,6 +339,11 @@ pub struct FilletCorner {
     /// blend corner that is one (two blended edges next to each other round a vertex of
     /// four). The later steps know the corner by it.
     pub(crate) end_face_mitre: Option<crate::blend::blend_corner::end_face_mitre::EndFaceMitre>,
+    /// Not upstream (#16654, #31207): the Turn of two blends that both shrink to the vertex, their
+    /// faces tangent there, so on each side their rails meet at the vertex itself and the mitre
+    /// has no length. Each side may be one face or several the blends' faces run on into
+    /// smoothly (a periodic face's seam, one surface split in pieces). Set at classification.
+    pub(crate) pinch: bool,
 }
 
 /// Not upstream (#10876): an Nx1 End whose rib and cap span the end face and the wall across
@@ -705,11 +714,13 @@ impl FilletCorner {
             tight_corner: None,
             end_cap: None,
             turned_back_arcs: [None, None],
+            continued_foot: None,
             roll_over: false,
             seam_short_of_rails: None,
             seam_cap: None,
             end_face: None,
             end_face_mitre: None,
+            pinch: false,
         }
     }
 
@@ -1141,11 +1152,38 @@ impl FilletCorner {
                             BlendEnd::AtSmooth,
                         ))
                     } else {
-                        Some(blend_corner(
-                            FilletCornerKind::NByOne,
-                            BlendCornerEvent::End,
-                            BlendEnd::OnEndFace,
-                        ))
+                        // Not the fork's (#29842): a blended edge continuing tangentially into
+                        // an edge of the opposite convexity where its other side meets a knife
+                        // edge folded away from the blend (e.g. a tab overhanging a rounded
+                        // edge) has no transverse end face; cap it on the plane through the
+                        // vertex (`MakeEndAtSmoothVertex`). If the curvature probe is
+                        // `Unmeasurable`, keep the existing `NByOne` path rather than turning
+                        // an existing corner into a failure.
+                        match crate::blend::blend_corner::end::end_at_knife_overhang(
+                            k,
+                            b,
+                            vertex,
+                            eu0,
+                            &all_eus,
+                            tan_tol_deg,
+                            earlier_pass_faces,
+                        )? {
+                            crate::blend::blend_corner::end::KnifeOverhang::Capped => {
+                                Some(blend_corner(
+                                    FilletCornerKind::NByTwo,
+                                    BlendCornerEvent::End,
+                                    BlendEnd::Capped,
+                                ))
+                            }
+                            crate::blend::blend_corner::end::KnifeOverhang::NotApplicable
+                            | crate::blend::blend_corner::end::KnifeOverhang::Unmeasurable => {
+                                Some(blend_corner(
+                                    FilletCornerKind::NByOne,
+                                    BlendCornerEvent::End,
+                                    BlendEnd::OnEndFace,
+                                ))
+                            }
+                        }
                     }
                 }
             }
@@ -1200,11 +1238,13 @@ impl FilletCorner {
                                 // at an angle only where those faces touch tangentially (two
                                 // tubes of one radius), and both blends shrink to the vertex
                                 // there: the blend corner's Turn, its mitre the vertex
-                                Some(blend_corner(
+                                let mut c = blend_corner(
                                     FilletCornerKind::NByTwo,
                                     BlendCornerEvent::Turn,
                                     BlendEnd::OnEndFace,
-                                ))
+                                );
+                                c.pinch = true;
+                                Some(c)
                             } else {
                                 None // MSG: Corner Case Not Implemented
                             }
@@ -1310,7 +1350,31 @@ impl FilletCorner {
                                         reason: MIXED_CORNER_RAILS_CROSS,
                                     });
                                 }
-                                Some(make(FilletCornerKind::ThreeByTwoMixed))
+                                // Not upstream (SolidCraft #23136): between planes, two
+                                // chamfers' corner is closed by the plane through its
+                                // three vertices
+                                let mut c = make(FilletCornerKind::ThreeByTwoMixed);
+                                c.chamfer = is_chamfer_corner && faces_are_planes(b, vertex)?;
+                                Some(c)
+                            } else if pinched_across_smooth_edges(
+                                k,
+                                b,
+                                vertex,
+                                [eu0, eu1_],
+                                &all_eus,
+                                tan_tol_deg,
+                            )? {
+                                // Not upstream (#31367): the pinch (#16654, #31207) where the
+                                // only other edges are ones the faces run on into smoothly
+                                // (a revolved boss's own seam): the blends shrink to the
+                                // vertex, so no join or mitre is built there
+                                let mut c = blend_corner(
+                                    FilletCornerKind::NByTwo,
+                                    BlendCornerEvent::Turn,
+                                    BlendEnd::OnEndFace,
+                                );
+                                c.pinch = true;
+                                Some(c)
                             } else {
                                 // The fork's (WR-697, smlib#79 step 4b, 74e9beb): two blends of
                                 // one convexity among three or four edges are the blend
@@ -1401,6 +1465,27 @@ impl FilletCorner {
                                 Some(c)
                             }
                         }
+                        // Not upstream (#31207): the pinch above (#16654) where each side's face is
+                        // split by edges it runs on into smoothly (a torus's seam, one
+                        // cylinder cut in pieces), so more than four edges meet: no other
+                        // corner is built at such a vertex.
+                        _ if pinched_across_smooth_edges(
+                            k,
+                            b,
+                            vertex,
+                            [eu0, eu1_],
+                            &all_eus,
+                            tan_tol_deg,
+                        )? =>
+                        {
+                            let mut c = blend_corner(
+                                FilletCornerKind::NByTwo,
+                                BlendCornerEvent::Turn,
+                                BlendEnd::OnEndFace,
+                            );
+                            c.pinch = true;
+                            Some(c)
+                        }
                         _ => None, // MSG: Corner Case Not Implemented
                     }
                 }
@@ -1457,7 +1542,12 @@ impl FilletCorner {
         // no work - Bevel corner or degenerate corner
         // (the fork's, WR-644: a bevel with a gap to fill on a side face's continuation,
         // `m_bBevelGapPatch`, builds the gap's patch)
-        if (self.bevel && fillet_edges > 1 && !self.bevel_gap_patch) || total_edges < 3 {
+        // Not upstream (SolidCraft #23136): two chamfers of opposite convexity meet in one
+        // point only, their rails' crossing, so a bevel has no mitre there: their corner has
+        // a face
+        let mixed_chamfers = self.kind == FilletCornerKind::ThreeByTwoMixed && self.chamfer;
+        let mitred = self.bevel && fillet_edges > 1 && !self.bevel_gap_patch && !mixed_chamfers;
+        if mitred || total_edges < 3 {
             return Ok(());
         }
 
@@ -2724,6 +2814,20 @@ pub const MIXED_CORNER_OF_FOUR_EDGES: &str = "a convex and a concave round meeti
 pub const MIXED_CORNER_RAILS_CROSS: &str =
     "a corner whose edges differ in convexity, where the rails cross, is not supported (#2256)";
 
+/// Not upstream (SolidCraft #23136): whether every face at `vertex` is a plane.
+///
+/// # Errors
+/// Those of the topology reads.
+fn faces_are_planes(b: &Brep, vertex: VertexId) -> Result<bool> {
+    for face in vertex_of::faces(b, vertex)? {
+        let surface = b.face(face)?.surface.as_ref();
+        if !surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Not upstream (WR-710): whether the filleted edges `edge1` and `edge2` of a 3x2
 /// mixed-convexity corner leave `vertex` along one tangent, within `ang_tol_deg`
 /// degrees and in the same sense. Their common face then closes to a cusp at the
@@ -2902,6 +3006,43 @@ fn test_g1_continuity(
     ang_tol_deg: f64,
 ) -> Result<bool> {
     Ok(p1::test_g1_continuity(k, b, Some(vertex), Some(edge1), Some(edge2), ang_tol_deg)?.0)
+}
+
+/// Not upstream (#31207): whether two blended edges at `vertex` both shrink to it (#16654's Turn),
+/// though their faces are split there by edges not blended: each blend's faces are tangent at
+/// the vertex (`SmFilletNx1Corner::CheckNx1Degeneracy` of each), and every other edge of the
+/// ring is smooth (its two faces tangent along it, within `tol_deg`: a periodic face's seam, one
+/// surface cut in pieces). On each side the blends' rails then run on one smooth surface to the
+/// vertex itself, where they meet. A binormal that cannot be evaluated is not such a vertex.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a ring edge use without an edge, and those of the
+/// degeneracy and tangency tests' guards.
+fn pinched_across_smooth_edges(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: VertexId,
+    blended: [EdgeuseId; 2],
+    all_eus: &[EdgeuseId],
+    tol_deg: f64,
+) -> Result<bool> {
+    let edge_of = |b: &Brep, eu: EdgeuseId| -> Result<EdgeId> {
+        eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))
+    };
+    let blended_edges = [edge_of(b, blended[0])?, edge_of(b, blended[1])?];
+    for &eu in all_eus {
+        let e = edge_of(b, eu)?;
+        if !blended_edges.contains(&e) && !edge::is_tangent_edge(k, b, e, tol_deg, false)? {
+            return Ok(false);
+        }
+    }
+    for eu in blended {
+        if !p1::check_nx1_degeneracy_status(k, b, vertex, eu)?.unwrap_or(false) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `SmFilletNx1Corner::CheckNx1Degeneracy` as `Create` tests it

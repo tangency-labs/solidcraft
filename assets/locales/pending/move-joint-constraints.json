@@ -12,7 +12,7 @@
     "dialog.move_constraint_zero_dof": "Fully constrained (0 DOF): {reason}. Move the anchored parent or edit the joint instead."
   },
   "ar": {
-    "dialog.move_constraint_complex": "مقيّد جزئياً ({dof} درجة حرية) بواسطة {joints}. اسحب مباشرة في منفذ العرض أو استخدم تحريك المفصل للتحرك على طول الآلية.",
+    "dialog.move_constraint_complex": "مقيّد جزئيًا ({dof} درجة حرية) بواسطة {joints}. اسحب مباشرة في منفذ العرض أو استخدم تحريك المفصل للتحرك على طول الآلية.",
     "dialog.move_constraint_cylindrical": "مقيّد بالمفصل \"{joint}\" — أسطواني (درجتا حرية): يتحرك ويدور حول محور Z للمفصل فقط.",
     "dialog.move_constraint_fixed": "مقيّد بالكامل: {reason}.",
     "dialog.move_constraint_joints_fallback": "المفاصل",
@@ -21,7 +21,7 @@
     "dialog.move_constraint_planar": "مقيّد بالمفصل \"{joint}\" — مستوٍ (3 درجات حرية): يتحرك في مستوى XY ويدور حول محور Z للمفصل فقط.",
     "dialog.move_constraint_revolute": "مقيّد بالمفصل \"{joint}\" — دوّار (درجة حرية واحدة): يدور حول محور Z للمفصل فقط.",
     "dialog.move_constraint_slider": "مقيّد بالمفصل \"{joint}\" — منزلق (درجة حرية واحدة): يتحرك على محور Z للمفصل فقط.",
-    "dialog.move_constraint_zero_dof": "مقيّد بالكامل (0 درجة حرية): {reason}. حرّك المكوّن الأصل المثبّت أو عدّل المفصل بدلاً من ذلك."
+    "dialog.move_constraint_zero_dof": "مقيّد بالكامل (0 درجة حرية): {reason}. حرّك المكوّن الأصل المثبّت أو عدّل المفصل بدلًا من ذلك."
   },
   "de": {
     "dialog.move_constraint_complex": "Teilweise eingeschränkt ({dof} Freiheitsgrade) durch {joints}. Ziehen Sie direkt im Ansichtsfenster oder verwenden Sie Gelenk antreiben.",

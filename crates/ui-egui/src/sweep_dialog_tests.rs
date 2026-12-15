@@ -31,7 +31,7 @@ fn a_new_sweep_takes_its_options_from_the_dialog() {
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
     d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
-    d.inputs[2].items = vec![Sel::Axis { name: "X".into() }];
+    d.inputs[2].items = vec![Sel::Axis { name: "X".into(), feature: None }];
     let Kind::Sweep { opts, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     opts.orientation = 2;
     opts.twist = "90 deg".into();
@@ -601,8 +601,9 @@ fn a_sweep_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
 #[test]
 fn a_box_from_the_dialog_can_make_a_new_component_and_coil_offers_it() {
     use crate::dialogs_new_component::{NEW_COMPONENT, primitive_offers};
-    assert!(["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.coil"].into_iter().all(primitive_offers));
-    assert!(!primitive_offers("solid.wedge"), "Wedge has no window");
+    assert!(
+        ["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.wedge", "solid.coil"].into_iter().all(primitive_offers)
+    );
     let mut h = Harness::new();
     h.step(&json!({"call":"ui.start","params":{"command":"solid.box"}})).unwrap();
     h.frames(3);

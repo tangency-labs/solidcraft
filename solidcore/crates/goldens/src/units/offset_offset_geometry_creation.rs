@@ -1322,6 +1322,7 @@ impl OffsetBrep<H> for Two {
         eu: H,
         curve: Option<H>,
         max_dist: f64,
+        _extended: Option<bool>,
     ) -> solidcore::Result<()> {
         let c = match curve {
             Some(h) => Some(
