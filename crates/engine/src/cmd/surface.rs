@@ -6469,6 +6469,30 @@ mod tests {
         assert!(st.body("WallA").is_some() && st.body("WallB").is_some());
     }
 
+    /// A 20000 square patch trimmed by a cylinder that reaches 0.00002 past its sides, the middle
+    /// kept, thickens by 2000 (#32867). The patch carried 10⁻⁶ of its size as its tolerance
+    /// (0.014), which took the 1.26 long straight pieces the circle leaves on the sides for
+    /// nothing, and the thicken's walls did not close. The disc with its four flats is
+    /// 2000 · (π r² − 4 (r² acos(h / r) − h √(r² − h²))), h = 10000 and r = h + 0.00002.
+    #[test]
+    fn a_large_patch_trimmed_just_past_its_sides_thickens() {
+        let mut s = Session::default();
+        let (h, r) = (10_000.0_f64, 10_000.000_02_f64);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20000, 0], [20000, 20000], [0, 20000]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -20000], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "C"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [h, h], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "C", "distance": 40000, "body_name": "Tool"}));
+        run(&mut s, "surface.trim", json!({"body": "Sheet", "tool": {"body": "Tool", "point": [h + 0.6 * r, h + 0.8 * r, 0]}, "keep": [h, h, 0]}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 2000, "body_name": "Slab"}));
+        let want = 2000.0 * (std::f64::consts::PI * r * r - 4.0 * (r * r * cad_geom::det::DetMath::det_acos(h / r) - h * (r * r - h * h).sqrt()));
+        let v = volume(&s, "Slab");
+        assert!((v - want).abs() < 1e-9 * want, "{v} against {want}");
+    }
+
     /// A rectangle patched, trimmed by a plane and thickened; a box's open top patched; a rim
     /// that is not planar patched.
     #[test]
