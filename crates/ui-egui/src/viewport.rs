@@ -12271,13 +12271,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Form mode: the cage takes the pointer, as it did in the Form's own view. The design's
     // picking, selection and menus wait for Finish or Cancel: the rest of this view's input sees
     // no pointer, while its overlays, notices and readouts draw as in a sketch.
-    let (resp, hover, inside, primary_pressed, primary_down, secondary_down) = if let Some(pre) = form {
+    let (resp, hover, inside, primary_down, secondary_down) = if let Some(pre) = form {
         let input =
             CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode };
         crate::forms_prototype::view_post(app, ui, &proj, &input, pre);
-        (ui.interact(Rect::NOTHING, ui.id().with("form_mode_inert"), Sense::hover()), None, false, false, false, false)
+        (ui.interact(Rect::NOTHING, ui.scope_id().with("form_mode_inert"), Sense::hover()), None, false, false, false)
     } else {
-        (resp, hover, inside, primary_pressed, primary_down, secondary_down)
+        (resp, hover, inside, primary_down, secondary_down)
     };
     if ui.input(|i| i.pointer.primary_pressed()) {
         app.viewport.menu_press = app.viewport.context_menu.is_some() && app.tool.as_ref().and_then(crate::sketch_dims::radial_box).is_some();

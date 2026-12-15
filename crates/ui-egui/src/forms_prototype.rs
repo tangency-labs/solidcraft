@@ -2976,7 +2976,7 @@ mod tests {
         let projection = crate::viewport::projection(&h.app, rect);
         let (origin, direction) = projection.ray(pick);
         let under = origin + direction * (-origin.z / direction.z);
-        h.app.cam.target = h.app.cam.target - under;
+        h.app.cam.target -= under;
         h.frames(2);
         let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         assert!(projection.to_screen(Vec3::ZERO).unwrap().distance(pick) < 2.0, "the cage's centre lies under the button");
