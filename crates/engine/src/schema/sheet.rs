@@ -939,15 +939,15 @@ pub struct FoldParams {
     /// The fold line: a line of `sketch`, by id. Required unless `points` is given; ignored then.
     #[serde(default)]
     pub curve: Option<String>,
-    /// The bend angle. Default: 90 deg.
+    /// The bend angle: more than 0 and at most 180 deg. Default: 90 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
     /// The inner bend radius. Default: the sheet's rule's.
     #[serde(default)]
     pub radius: Option<LengthExpr>,
     /// Where the line sits in the bend zone: its centre (centerline), its start or end, from the
-    /// side that stays, or the mould line (mould: where the outer faces meet). Default:
-    /// centerline.
+    /// side that stays, or the mould line (mould: where the outer faces meet; a fold of 180 deg has
+    /// none). Default: centerline.
     #[serde(default)]
     pub position: Option<FoldPosition>,
     /// A point on the side that stays, on the sheet. The fold is made with the side it lies on,

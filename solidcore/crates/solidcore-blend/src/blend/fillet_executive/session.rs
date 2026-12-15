@@ -495,6 +495,9 @@ struct SessionObjects<'target> {
     /// Not upstream (T-5606): the corners step asked the blend corner for a swept Turn where
     /// the choice was Auto ([`FilletSession::auto_turn_asked`]).
     auto_turn_asked: bool,
+    /// Not upstream: the corners step came to a blend corner whose event is a Turn, the one
+    /// kind of corner whose making reads the turn choice ([`FilletSession::met_a_turn`]).
+    met_a_turn: bool,
     /// The fork's `m_vSetBackVertices` (`AddSetBackVertex`; WR-697, 79d4763): the
     /// vertices the caller sets back, where no Ball is built.
     set_back_vertices: Vec<VertexId>,
@@ -2201,6 +2204,7 @@ impl<'target> FilletSession<'target> {
                 rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
                 auto_turn_asked: false,
+                met_a_turn: false,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
                 radius_corner_surfaces: Vec::new(),
@@ -2789,6 +2793,7 @@ impl<'target> FilletSession<'target> {
             roll_over_ends,
             narrowing_vertex,
             auto_turn_asked,
+            met_a_turn,
             ..
         } = &mut self.objects;
         let turns = *turns;
@@ -3227,6 +3232,13 @@ impl<'target> FilletSession<'target> {
                 // stays Mitred where it does not. With per-edge turn overrides
                 // (`set_edge_turns`), each Turn corner takes the choice of whichever blended
                 // edge at the vertex carries the highest order.
+                // (the turn choice is read here only, and only at a Turn: a session that
+                // comes to none makes every corner as it would with any other choice)
+                if corner.blend.as_ref().is_some_and(|blend| {
+                    blend.event == crate::blend::blend_corner::BlendCornerEvent::Turn
+                }) {
+                    *met_a_turn = true;
+                }
                 let corner_turn =
                     resolve_turn_choice(target, vertex, &edgeuses, turns, edge_turns);
                 if let Some(blend) = corner.blend.as_mut().filter(|blend| {
@@ -3727,6 +3739,15 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn auto_turn_asked(&self) -> bool {
         self.objects.auto_turn_asked
+    }
+
+    /// Not upstream: whether the corners step came to a blend corner whose event is a Turn.
+    /// The turn choices ([`Self::set_turns`], [`Self::set_edge_turns`]) are read at such a
+    /// corner only, so where it came to none (made every corner, or stopped first) the
+    /// session with any other choices is this one, up to where this one stopped.
+    #[must_use]
+    pub fn met_a_turn(&self) -> bool {
+        self.objects.met_a_turn
     }
 
     /// Not upstream (#10876): the Roll-over corners noted by the corners step
