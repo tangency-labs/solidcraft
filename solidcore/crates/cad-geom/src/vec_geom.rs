@@ -609,3 +609,53 @@ mod off_unrolled_chord_tests {
         assert!(off_unrolled_chord(&[helix[0], helix[0]], 150.0).is_none());
     }
 }
+
+/// How far inside the straight edge from `a` to `b` a segment parallel to it lies: the segment
+/// from `origin`, `length` along the unit `dir` (either way along the edge). Inside is the edge's
+/// left, seen from `a` toward `b`. `None` unless the segment is parallel to the edge (the sine of
+/// the angle between them at most 1e-6), lies more than [`EPS`] inside it, and runs beside more
+/// than [`EPS`] of it, measured along the edge. SolidCraft's sheet metal measures with it how much
+/// flat a panel keeps between an edge and a bend parallel to it.
+#[must_use]
+pub fn parallel_inside(a: Vec2, b: Vec2, origin: Vec2, dir: Vec2, length: f64) -> Option<f64> {
+    let d = (b - a).normalized()?;
+    if !(dir.cross(d).abs() <= 1e-6 && length.is_finite()) {
+        return None;
+    }
+    let inside = d.cross(origin - a);
+    let (s0, s1) = ((origin - a).dot(d), (origin + dir * length - a).dot(d));
+    let beside = s0.max(s1).min(a.dist(b)) - s0.min(s1).max(0.0);
+    (inside > EPS && beside > EPS).then_some(inside)
+}
+
+#[cfg(test)]
+mod parallel_inside_tests {
+    use super::*;
+
+    /// An edge along x from 0 to 10, its inside up (+y). A line 3 up beside part of it is 3 inside,
+    /// whichever way it runs; one below, one past its end, one slanted and one on it are not.
+    #[test]
+    fn a_parallel_line_beside_the_edge_is_measured_inside_it() {
+        let p = Vec2::new;
+        let (a, b) = (p(0.0, 0.0), p(10.0, 0.0));
+        assert_eq!(
+            parallel_inside(a, b, p(-5.0, 3.0), p(1.0, 0.0), 8.0),
+            Some(3.0)
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(12.0, 3.0), p(-1.0, 0.0), 4.0),
+            Some(3.0)
+        );
+        assert_eq!(parallel_inside(a, b, p(2.0, -3.0), p(1.0, 0.0), 4.0), None);
+        assert_eq!(parallel_inside(a, b, p(11.0, 3.0), p(1.0, 0.0), 4.0), None);
+        assert_eq!(parallel_inside(a, b, p(-4.0, 3.0), p(1.0, 0.0), 4.0), None);
+        let slant = p(1.0, 1e-3).normalized().unwrap_or_else(|| p(1.0, 0.0));
+        assert_eq!(parallel_inside(a, b, p(2.0, 3.0), slant, 4.0), None);
+        assert_eq!(parallel_inside(a, b, p(2.0, 0.0), p(1.0, 0.0), 4.0), None);
+        assert_eq!(parallel_inside(a, a, p(2.0, 3.0), p(1.0, 0.0), 4.0), None);
+        assert_eq!(
+            parallel_inside(a, b, p(2.0, 3.0), p(1.0, 0.0), f64::NAN),
+            None
+        );
+    }
+}

@@ -1511,6 +1511,16 @@ impl SurfaceSheet {
                 "tangent" => radius + t,
                 other => return err(format!("unknown bend position `{other}` (inside, outside, middle, material_outside or tangent)")),
             } - offset;
+            // On the far edge of a flange, the bend before it took its own setback off the
+            // panel's flat: this bend must start within what is left, or the two overlap (#28156).
+            if let Some(room) = self.flat_past_parallel_bend(edge.panel, (a, b))
+                && start > room + 1e-6
+            {
+                return err(format!(
+                    "the bend starts {start:.3} mm in from the edge, but the panel is flat for only {room:.3} mm past the bend before it, so the two bends would overlap: make the flange before it at least {:.3} mm longer",
+                    start - room
+                ));
+            }
             // On the side of the face picked: toward the material from the face a thickness in.
             let toward = edge.far_face != flip;
             // The panels' surface is the bend's outside where it turns toward the material: the
@@ -3657,6 +3667,26 @@ impl SurfaceSheet {
             .max_by(|x, y| x.0.total_cmp(&y.0))
             .map(|(_, a, b)| FreeEdge { panel: an.panel, a, b, far_face: false })
             .ok_or_else(|| DocError::Invalid("the flange has no far edge to bend again".into()))
+    }
+
+    /// How much of panel `panel` lies flat inside its straight edge `(a, b)`, up to the nearest
+    /// bend running parallel to the edge alongside it (the bend that made a flange, at the far
+    /// edge of that flange): the distance from the edge in to that bend's anchor, less the bend's
+    /// setback (from its anchor to its tangent line on the panel). `None` where no bend runs so.
+    fn flat_past_parallel_bend(&self, panel: usize, (a, b): (Vec2, Vec2)) -> Option<f64> {
+        let t = self.sheet.thickness;
+        self.sheet
+            .joints
+            .iter()
+            .filter_map(|j| match &j.kind {
+                JointKind::Bend(bend) => [&j.a, &j.b]
+                    .into_iter()
+                    .find(|an| an.panel == panel)
+                    .and_then(|an| cad_geom::vec_geom::parallel_inside(a, b, an.origin, an.dir, bend.length))
+                    .map(|inside| inside - bend.setback(t)),
+                _ => None,
+            })
+            .min_by(f64::total_cmp)
     }
 
     /// The middle of the far edge (see [`Self::far_edge`]) of the flange on panel `panel`, on the
@@ -6642,26 +6672,25 @@ mod tests {
         assert_eq!(partial_solid.validity(), Vec::<String>::new());
         assert!((partial.bends[1].start.dist(partial.bends[1].end) - 150.0).abs() < 1e-6);
 
-        // When two opposite-side bends consume the entire edge (y=0..4 and y=2..6 on a 6 mm strip),
-        // the flange fails cleanly without mutating the sheet.
+        // Two bends on the opposite edges of a 6 mm strip would take y=0..4 and y=2..6, overlapping
+        // (#28156): the second flange is refused cleanly, naming the overlap, without mutating the
+        // sheet. (Before, it built, and a flange on the strip's end, between the two, was refused.)
         let narrow_plate = Region2 {
             outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.0, 6.0), Vec2::new(0.0, 6.0)]),
             holes: Vec::new(),
         };
         let (mut narrow, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, cad_values::Plane::XY, narrow_plate, &[], 1).unwrap();
         let ne1 = narrow.free_edge_at(Vec3::new(50.0, 0.0, 2.0)).unwrap().unwrap();
-        let ne2 = narrow.free_edge_at(Vec3::new(50.0, 6.0, 2.0)).unwrap().unwrap();
         let (nj1, nsq1) = narrow.flange_on(ne1, 20.0, std::f64::consts::FRAC_PI_2, 2.0, "inside", super::HeightFrom::Outer, false).unwrap();
-        let (nj2, nsq2) = narrow.flange_on(ne2, 20.0, std::f64::consts::FRAC_PI_2, 2.0, "inside", super::HeightFrom::Outer, false).unwrap();
-        narrow.close_flange_corners(&[nj1, nj2]).unwrap();
+        narrow.close_flange_corners(&[nj1]).unwrap();
         narrow.slant_open_sides(&nsq1).unwrap();
-        narrow.slant_open_sides(&nsq2).unwrap();
-        narrow.clear_of_neighbours(&[nj1, nj2]).unwrap();
+        narrow.clear_of_neighbours(&[nj1]).unwrap();
         narrow.build().unwrap();
         let before_joints = narrow.sheet.joints.len();
         let before_panels = narrow.sheet.panels.len();
-        let ne3 = narrow.free_edge_at(Vec3::new(100.0, 3.0, 2.0)).unwrap().unwrap();
-        assert!(narrow.flange_on(ne3, 20.0, std::f64::consts::FRAC_PI_2, 2.0, "outside", super::HeightFrom::Outer, true).is_err());
+        let ne2 = narrow.free_edge_at(Vec3::new(50.0, 6.0, 2.0)).unwrap().unwrap();
+        let e = narrow.flange_on(ne2, 20.0, std::f64::consts::FRAC_PI_2, 2.0, "inside", super::HeightFrom::Outer, false).err();
+        assert!(e.as_ref().is_some_and(|e| e.to_string().contains("the two bends would overlap")), "{e:?}");
         assert_eq!(narrow.sheet.joints.len(), before_joints);
         assert_eq!(narrow.sheet.panels.len(), before_panels);
 
