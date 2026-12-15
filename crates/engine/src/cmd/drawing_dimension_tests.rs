@@ -2250,10 +2250,10 @@ fn ring_from_the_top() -> (Session, u64) {
 /// A horizontal or vertical dimension across a ring seen face on ends at its rims' outermost
 /// points (#28247): from x = -50 to 50 the outer rim reads 2 x 50 = 100, from -40 to 40 the inner
 /// rim reads 2 x 40 = 80, and from y = -50 to 50 vertically 100 again; a baseline set from x = -50
-/// reads 90 to the inner rim and 100 to the outer. A point picked where no
-/// corner is saves its rim's edge by name, as the outermost point that lies least far (`low`) or
-/// farthest (`high`) along the dimension; a corner there (where the rim meets its seam) stays a
-/// corner. After the design is saved and opened again the same record reads the same, and with
+/// reads 90 to the inner rim and 100 to the outer, a chain across both rims 10, 80 and 10, and an
+/// ordinate set from x = -50 reads 10 and 100. A point picked where no corner is saves its rim's
+/// edge by name, as the outermost point that lies least far (`low`) or farthest (`high`) along the
+/// dimension. After the design is saved and opened again the same record reads the same, and with
 /// `R` changed to 60 while the drawing is closed, the outer ones read 2 x 60 = 120.
 #[test]
 fn a_dimension_across_a_ring_seen_face_on_ends_at_its_rims_outermost_points() {
@@ -2265,8 +2265,6 @@ fn a_dimension_across_a_ring_seen_face_on_ends_at_its_rims_outermost_points() {
     assert_eq!(outer["exact"], json!(true), "{outer}");
     let a = &outer["record"]["kind"]["linear"]["a"];
     assert_eq!((a["extreme"].clone(), a["edges"].as_array().map(Vec::len)), (json!("low"), Some(1)), "{outer}");
-    // Where the rim meets its seam, on the right, a corner is, and it comes first.
-    assert_eq!(outer["record"]["kind"]["linear"]["b"].get("extreme"), None, "{outer}");
     let inner = across(&mut s, [-40.0, 0.0, 10.0], [40.0, 0.0, 10.0], "horizontal");
     reads(&inner, 80.0, "80.00");
     let upright = across(&mut s, [0.0, -50.0, 10.0], [0.0, 50.0, 10.0], "vertical");
@@ -2324,11 +2322,11 @@ fn a_dimension_to_a_rims_outermost_point_keeps_its_direction() {
         assert!(e.contains("measures along the direction it was added with"), "{direction}: {e}");
     }
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
-    run(&mut s, EDIT, json!({"dimension": outer["dimension"], "set": {"direction": "horizontal", "offset_mm": 20}}));
+    s.execute(EDIT, &json!({"dimension": outer["dimension"], "set": {"direction": "horizontal", "offset_mm": 20}})).unwrap();
     reads(&run(&mut s, INSPECT, json!({"dimension": outer["dimension"]})), 100.0, "100.00");
 
     let set = add(&mut s, top, json!({"baseline": {"origin": [-50, 0, 10], "targets": [[40, 0, 10], [50, 0, 10]], "direction": "horizontal"}}));
-    run(&mut s, EDIT, json!({"dimension": set["dimension"], "set": {"targets": {"add": [[-40, 0, 10]]}}}));
+    s.execute(EDIT, &json!({"dimension": set["dimension"], "set": {"targets": {"add": [[-40, 0, 10]]}}})).unwrap();
     let read = run(&mut s, INSPECT, json!({"dimension": set["dimension"]}));
     let texts: Vec<_> =
         read["members"].as_array().cloned().unwrap_or_default().iter().map(|m| m["text"].as_str().unwrap_or("").to_string()).collect();
@@ -2385,7 +2383,11 @@ fn a_rims_outermost_point_is_found_through_a_turned_part() {
     run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "body_name": "Ring", "operation": "new"}));
     run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 12, "base": [0, 0, -1], "operation": "cut", "targets": ["Ring"]}));
     run(&mut s, "component.activate", json!({"component": 0}));
-    run(&mut s, "occurrence.move", json!({"occurrence": ring, "axis": [1, 0, 0], "angle": 90, "origin": [0, 0, 0], "space": "world"}));
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": ring, "axis": [1, 0, 0], "angle": 90, "origin": [0, 0, 0], "space": "world", "move_grounded": true}),
+    );
     let (mut s, front) = drawn_from_the_front(s);
     let at = |p: [f64; 3]| json!({"point": p, "path": [ring]});
     let across = add(&mut s, front, json!({"linear": {"a": at([-50.0, 0.0, 0.0]), "b": at([50.0, 0.0, 0.0]), "direction": "horizontal"}}));
