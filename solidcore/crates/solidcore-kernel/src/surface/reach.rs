@@ -687,8 +687,8 @@ mod tests {
     }
 
     /// The pieces not proved regular are told from the side by how near they begin, whatever
-    /// order they were found in: past u = 1 (UMax) the nearest begins at 1.1 and the farthest
-    /// ends at 2; before u = 0 (UMin) at −0.4 and −2.
+    /// order they were found in: past u = 1 (`UMax`) the nearest begins at 1.1 and the farthest
+    /// ends at 2; before u = 0 (`UMin`) at −0.4 and −2.
     #[test]
     fn the_unproved_span_is_from_the_nearest_piece_to_the_farthest() {
         let piece = |u0: f64, u1: f64| Extent2d::from_bounds(u0, 0.0, u1, 1.0);
@@ -704,10 +704,18 @@ mod tests {
     }
 
     /// A rational net whose end weights differ in ratio (1 and 2 on its two columns) continued
-    /// past u = 1 a short way, into a region up to y = 2 (the rulings leave (1, 1, v) along
-    /// (0.5, 1, v(v − 1)/(1 + v)), and meet only about 3.35 on): over the source's box the result
-    /// is the source within the bound it says, and that bound is within a quarter of the
+    /// past u = 1 a short way, into a region up to y = 1.5: over the source's box the result is
+    /// the source within the bound it says, and that bound is within a quarter of the
     /// tolerance.
+    ///
+    /// Why 1.5: the rulings leave (1, 1, v) along (0.5, 1, v(v − 1)/(1 + v)), all in the plane
+    /// y − 1 = 2(x − 1). With a = y − 1 past the side, the ruling from v is
+    /// z = v + a v(v − 1)/(1 + v), and neighbouring rulings meet where
+    /// a = (1 + v)²/(1 − 2v − v²) (for v < √2 − 1 only), least at v = 0: a = 1, the point
+    /// (1.5, 2, 0), √1.25 along the ruling. A region up to y = 2 has that fold on its corner and
+    /// is refused for it, rightly. Up to y = 1.5 (a ≤ 0.5) the normal's length is at least
+    /// (1 + v)(1 − a), half its length at the side, so the strip is regular wherever it meets
+    /// the region.
     #[test]
     fn over_its_own_box_a_continued_rational_net_is_within_the_bound_it_says() {
         let p = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x, y, z, w);
@@ -727,11 +735,23 @@ mod tests {
         let s = Surface::from(BSplineSurface::from_gw_nurb(&n));
         let kk = k();
         let tol = 1e-6;
-        let c = continued_across(
+        match continued_across(
             &kk,
             &s,
             &[BoxSide::UMax],
             &region([0.0, 0.0, 0.0], [1.5, 2.0, 1.0]),
+            tol,
+        )
+        .unwrap()
+        {
+            Err(NotContinued::Folds(d)) => assert!((d - 1.25_f64.sqrt()).abs() <= 1e-6, "{d}"),
+            other => panic!("{other:?}"),
+        }
+        let c = continued_across(
+            &kk,
+            &s,
+            &[BoxSide::UMax],
+            &region([0.0, 0.0, 0.0], [1.5, 1.5, 1.0]),
             tol,
         )
         .unwrap()
