@@ -14505,7 +14505,8 @@ fn obsolete_sheet_face_construction_plane_recovers_in_the_shown_component_frame(
     run(&mut s, "component.activate", json!({"component": "root"}));
     let id =
         run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 20, 2.5]}, "offset": 3, "name": "Above"}))["feature"].as_u64().unwrap();
-    let original = s.model.state().construct.iter().find(|c| c.feature == id).unwrap();
+    let original_state = s.model.state();
+    let original = original_state.construct.iter().find(|c| c.feature == id).unwrap();
     let solidcraft_doc::construct::ConstructGeom::Plane(original) = &original.geom else { panic!("plane") };
     let original = *original;
     let mut before: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
@@ -14532,7 +14533,8 @@ fn obsolete_sheet_face_construction_plane_recovers_in_the_shown_component_frame(
         let reopened = Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
         if shown {
             assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
-            let recovered = reopened.model.state().construct.iter().find(|c| c.feature == id).unwrap();
+            let recovered_state = reopened.model.state();
+            let recovered = recovered_state.construct.iter().find(|c| c.feature == id).unwrap();
             let solidcraft_doc::construct::ConstructGeom::Plane(recovered) = &recovered.geom else { panic!("plane") };
             // Translating the face translates the offset plane equally, preserving its axes.
             let mut expected = original;
