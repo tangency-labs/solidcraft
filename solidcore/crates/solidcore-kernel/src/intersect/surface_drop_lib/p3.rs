@@ -6139,7 +6139,7 @@ mod tests {
         use crate::curve::curve::CurveKind;
         use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
         let k = Kernel::default();
-        let surface = sheared_plane_with_a_c0_knot_line();
+        let surface = sheared_plane_with_a_c0_knot_line(1.0);
         let domain = Extent2d::from_bounds(0.0, 0.0, 2.0, 2.0);
         let interval = Extent1d::from_min_max(0.0, 3.0);
 
@@ -6248,7 +6248,7 @@ mod tests {
         use crate::curve::curve::CurveKind;
         use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
         let k = Kernel::default();
-        let surface = sheared_plane_with_a_c0_knot_line();
+        let surface = sheared_plane_with_a_c0_knot_line(1.0);
         let domain = Extent2d::from_bounds(0.0, 0.0, 2.0, 2.0);
         let interval = Extent1d::from_min_max(0.0, 3.0);
 
