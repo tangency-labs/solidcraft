@@ -4874,11 +4874,15 @@ fn named_axis_line(
     p: &Value,
     cmd: &str,
 ) -> Result<(Vec3, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<solidcraft_doc::FeatureId>)> {
-    if let Some(o @ Value::Object(_)) = p.get("axis") {
+    // A construction or origin axis also comes as the design stores it (#32840).
+    let stored = p.get("axis").and_then(super::construct::stored_axis_key);
+    if stored.is_none()
+        && let Some(o @ Value::Object(_)) = p.get("axis")
+    {
         let (origin, dir) = axis_line_object(o).map_err(|why| bad(cmd, why))?;
         return Ok((origin, dir, None, None));
     }
-    let Some(a) = str_(p, "axis") else { return Err(bad(cmd, "`axis` is required")) };
+    let Some(a) = stored.as_deref().or_else(|| str_(p, "axis")) else { return Err(bad(cmd, "`axis` is required")) };
     // The world axes keep the precedence they always had: X, Y and Z name the design's axes
     // before a construction axis answers to the same letters (an older design can hold one
     // named `x`, and a case-only match must not take them) (#7313 review).

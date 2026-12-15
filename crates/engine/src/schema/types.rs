@@ -2177,6 +2177,7 @@ impl<'de> Deserialize<'de> for AxisLine {
                         None
                     }
                 }
+                Value::Object(_) if crate::cmd::stored_axis_key(&v).is_some() => None,
                 Value::Object(_) => crate::cmd::axis_line_object(&v).err().map(whole),
                 _ => Some(whole("`axis` is required")),
             }
@@ -2198,7 +2199,7 @@ impl JsonSchema for AxisLine {
         let origin = generator.subschema_for::<PointExpr3>();
         let saved = json!({"required": ["type"], "properties": {"type": {"enum": ["edge", "face"]}}});
         json_schema!({
-            "description": "An axis: X, Y or Z (any case), a construction axis's name (the plane follows it as it moves), {\"origin\"?: [x, y, z] of numbers in mm or length expressions such as \"r - 2 mm\" (default: the origin; the plane follows the expressions as the parameters change), \"dir\": [x, y, z] that isn't zero}, or a straight or circular edge, or a cylinder, cone or torus face, of a body ({\"edge\": [x, y, z]} or {\"face\": [x, y, z]}, a point on it, or as saved: {\"type\": \"edge\" or \"face\", \"at\", \"name\"?}), whose axis the plane follows as the model changes.",
+            "description": "An axis: X, Y or Z (any case), a construction axis's name (the plane follows it as it moves), {\"origin\"?: [x, y, z] of numbers in mm or length expressions such as \"r - 2 mm\" (default: the origin; the plane follows the expressions as the parameters change), \"dir\": [x, y, z] that isn't zero}, a construction or origin axis as saved ({\"type\": \"axis\", \"feature\"} or {\"type\": \"datum\", …}), or a straight or circular edge, or a cylinder, cone or torus face, of a body ({\"edge\": [x, y, z]} or {\"face\": [x, y, z]}, a point on it, or as saved: {\"type\": \"edge\" or \"face\", \"at\", \"name\"?}), whose axis the plane follows as the model changes.",
             "anyOf": [
                 {"type": "string"},
                 {
@@ -2209,7 +2210,8 @@ impl JsonSchema for AxisLine {
                 },
                 picked_at("face", &point),
                 picked_at("edge", &point),
-                {"type": "object", "properties": {"type": {"enum": ["edge", "face"]}}, "required": ["type"]}
+                {"type": "object", "properties": {"type": {"enum": ["edge", "face"]}}, "required": ["type"]},
+                {"type": "object", "properties": {"type": {"enum": ["axis", "datum"]}}, "required": ["type"]}
             ]
         })
     }
