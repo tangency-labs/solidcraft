@@ -1488,10 +1488,12 @@ fn stopping_faces(body: &Body, target: &Body, met: Vec<(usize, Vec<Vec3>)>, miss
     let mut crossing = None;
     for (face, points) in met {
         let tool = SplitTool::Face { body: target, face };
-        match crate::splitface::split_faces_where_crossed(body, &all, &tool) {
-            Err(KernelError::Invalid(m)) if m.contains("does not cross") => kept.push((face, points)),
+        match crate::splitface::split_counted_if_crossed(body, &all, &tool) {
+            // It passes the surface by: no face of the surface is cut.
+            Ok(None) => kept.push((face, points)),
+            Ok(Some((_, _, made))) if made.iter().all(|m| *m == 0) => kept.push((face, points)),
             // It crosses the surface, or runs into it and ends there.
-            Ok(_) | Err(KernelError::Invalid(_)) => {
+            Ok(Some(_)) | Err(KernelError::Invalid(_)) => {
                 crossing.get_or_insert(face);
             }
             Err(e) => return Err(e),
@@ -1566,10 +1568,10 @@ fn past_the_body(body: &Body, long: &Body, inside: &[Vec3], target: &Body, met: 
     let mut cut = long.clone();
     for (face, _) in met {
         let tool = SplitTool::Face { body: target, face: *face };
-        cut = match crate::trim_keep(&cut, &tool, TrimKeep::Regions(inside)) {
-            Ok(next) => crate::record::after(next, &cut, &counts),
+        cut = match crate::surface_trim::trim_keep_if_crossed(&cut, &tool, TrimKeep::Regions(inside)) {
+            Ok(Some(next)) => crate::record::after(next, &cut, &counts),
             // Already cut short of this face's surface by another's.
-            Err(KernelError::Invalid(m)) if m.contains("does not cross") => cut,
+            Ok(None) => cut,
             Err(KernelError::Invalid(_)) => return Err(runs_past_the_body()),
             Err(e) => return Err(e),
         };
@@ -2165,10 +2167,11 @@ fn law_up_to_tools(
         let long = law_strip(body, at, angle, length)?;
         let mut cut = long.clone();
         for tool in tools {
-            cut = match crate::trim_keep(&cut, tool, TrimKeep::Regions(&on_edges)) {
-                Ok(next) => crate::record::after(next, &cut, &counts),
-                Err(KernelError::Invalid(m)) if m.contains("does not cross") && tools.len() > 1 => cut,
-                Err(KernelError::Invalid(_)) => return Ok(None),
+            cut = match crate::surface_trim::trim_keep_if_crossed(&cut, tool, TrimKeep::Regions(&on_edges)) {
+                Ok(Some(next)) => crate::record::after(next, &cut, &counts),
+                // One of several tools misses the strip: another cut it shorter.
+                Ok(None) if tools.len() > 1 => cut,
+                Ok(None) | Err(KernelError::Invalid(_)) => return Ok(None),
                 Err(e) => return Err(e),
             };
         }
