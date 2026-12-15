@@ -181,7 +181,7 @@ mod imp {
     use crate::blend_variable::RadiusSpline;
     use crate::body::Body;
     use crate::history::{BodyHistory, Change, EdgeOrigin, FaceOrigin, History};
-    use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_round_shaft_copy_ordered};
+    use crate::native::{body_from_smlib_ordered, smlib_operand_ordered, smlib_round_shaft_copy_ordered};
     use crate::{KernelError, Result, guard, record};
 
     fn failed(what: &str, step: &str, e: impl crate::Cause) -> KernelError {
@@ -522,7 +522,7 @@ mod imp {
         let tol = pick_tolerance(body);
         let sizes = vec![radius; picked.points.len()];
         let distances = [radius * 1e-3];
-        let (sb, order) = smlib_body_ordered(body)?;
+        let (sb, order) = smlib_operand_ordered(body)?;
         let edge_ids = smlib_edges_for_blend(&picked.edges, order.as_ref());
         let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
         let made = match edge_ids {
@@ -748,8 +748,8 @@ mod imp {
             let shaft =
                 if matches!(input, BlendInput::Round) && native_cylinder_rims(body, edges) { smlib_round_shaft_copy_ordered(body)? } else { None };
             let (sb, order) = match shaft {
-                Some(shaft) => shaft,
-                None => smlib_body_ordered(body)?,
+                Some((shaft, order)) => (std::sync::Arc::new(shaft), order),
+                None => smlib_operand_ordered(body)?,
             };
             let corners = match input {
                 BlendInput::Corners(corners) => corners,
@@ -896,7 +896,8 @@ mod imp {
             if step == crate::validation::Step::Check
                 && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
             {
-                let input = [sb.check(CheckLevel::All)];
+                // on a copy, as the boolean checks its operands: `sb` may be the body's kept form, which later operations share
+                let input = [sb.try_clone().and_then(|c| c.check(CheckLevel::All))];
                 if !crate::validation::accepts_inherited(Some(&out), &detail, &input, &[body]) {
                     return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));
                 }
