@@ -327,18 +327,25 @@ fn explicit_ellipse_break_keeps_closed_profile() {
     let mut s = new_sketch();
     let id = ids(&run(&mut s, "sketch.ellipse", json!({"center": [0,0], "major": [10,0], "minor": [0,4]}))["curves"])[0].clone();
     let area = profiles(&s)[0];
-    // Two distinct places: two pieces. The quarter from (10, 0) to (0, 4) stays one conic; the
-    // other three quarters are one rational spline, not three conics.
+    // Two distinct places split the support ellipse into editable CCW intervals:
+    // one quarter and its three-quarter complement, sharing the same support.
     let out = run(&mut s, "sketch.break", json!({"curve": id, "points": [[10,0], [0,4], [10,0]]}));
     assert_eq!(ids(&out["curves"]).len(), 2, "{out}");
     let after = sketch(&s);
-    let kinds: Vec<&CurveKind> = after.curves.iter().filter(|c| !c.construction).map(|c| &c.kind).collect();
-    assert_eq!(kinds.iter().filter(|k| matches!(k, CurveKind::Conic { .. })).count(), 1, "{kinds:?}");
-    assert_eq!(
-        kinds.iter().filter(|k| matches!(k, CurveKind::Spline { control: true, degree: 2, nurbs: Some(n), .. } if !n.weights.is_empty())).count(),
-        1,
-        "{kinds:?}"
-    );
+    let arcs: Vec<_> = after.curves.iter().enumerate().filter(|(_, c)| !c.construction).collect();
+    assert_eq!(arcs.len(), 2);
+    let mut spans = Vec::new();
+    let mut supports = Vec::new();
+    for (i, curve) in arcs {
+        let CurveKind::EllipticalArc { c, m, r, .. } = curve.kind else {
+            panic!("expected an editable ellipse interval: {:?}", curve.kind);
+        };
+        supports.push((c, m, r));
+        spans.push(after.exact_segs(i).unwrap().len());
+    }
+    assert_eq!(supports[0], supports[1]);
+    spans.sort_unstable();
+    assert_eq!(spans, vec![1, 3]);
     assert_eq!(profiles(&s).len(), 1);
     assert!((profiles(&s)[0] - area).abs() < 1e-6);
     run(&mut s, "edit.undo", json!({}));
@@ -10507,8 +10514,8 @@ fn trimmed_dimensioned_ellipse_profile_and_round_trip() {
     let ratio = 10.0_f64 / 17.5;
     let area = 175.0 * (std::f64::consts::FRAC_PI_2 + ratio.det_acos() + ratio * cad_geom::det::sqrt(1.0 - ratio * ratio));
     s = Session::new(restored);
-    run(&mut s, "features.extrude", json!({"sketch": "S", "depth": 5}));
-    let actual = run(&mut s, "model.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5}));
+    let actual = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     let expected = area * 5.0;
     assert!((actual - expected).abs() <= expected * 1e-9, "{actual} != {expected}");
 }
@@ -10527,8 +10534,8 @@ fn whole_sketch_ellipses_extrude_at_small_distant_and_nearly_circular_sizes() {
                 "center": center, "major": [center[0] + a, center[1]], "minor_radius": b
             }),
         );
-        run(&mut s, "features.extrude", json!({"sketch": "S", "depth": h}));
-        let measured = run(&mut s, "model.measure", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": h}));
+        let measured = run(&mut s, "inspect.measure", json!({}));
         let actual = measured["total"]["volume_mm3"].as_f64().unwrap();
         let expected = std::f64::consts::PI * a * b * h;
         assert!((actual - expected).abs() <= expected * 1e-9, "centre {center:?}, axes {a}, {b}, height {h}: {actual} != {expected}");

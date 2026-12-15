@@ -2043,6 +2043,24 @@ pub fn curve_on_frame(k: &Kernel, frame: &Frame, level: f64, seg: &Seg2) -> Resu
             }
         }
     }
+    source_curve_on_frame(k, frame, level, seg)
+}
+
+/// Place a segment without changing its rational representation. Planar booleans use
+/// this entry point so an uncut conic reads back with its stored controls and weight,
+/// rather than controls reconstructed from rounded analytic ellipse parameters.
+///
+/// # Errors
+///
+/// The validation and constructor errors of [`curve_on_frame`].
+pub fn source_curve_on_frame(k: &Kernel, frame: &Frame, level: f64, seg: &Seg2) -> Result<Curve> {
+    if !frame_is_orthonormal(frame) || !level.is_finite() {
+        return Err(SolidError::invalid_input(
+            OP_CURVE,
+            "a frame that is not orthonormal",
+        ));
+    }
+    let at = |p: Point2| to_world(frame, p, level);
     match *seg {
         Seg2::Line { a, b } => Ok(Curve::from(Line::create_line_segment(
             3,
