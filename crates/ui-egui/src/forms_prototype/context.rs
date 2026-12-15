@@ -108,8 +108,48 @@ fn browser_simple_body(body: &doc::kernel::Body) -> bool {
         && record.edges.iter().all(|edge| edge.nurbs.is_none() && matches!(edge.curve, Curve::Line { .. }))
 }
 
-fn build(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -> Result<Built, String> {
-    let Some(form) = &session.forms_prototype else { return Ok(Built { entries: Vec::new(), ghosts: Vec::new() }) };
+/// The context and the ghosts, on the worker.
+fn build_all(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -> Result<Built, String> {
+    let ghosts = ghosts(&session)?;
+    Ok(Built { entries: build(session, other, tolerance, matching)?, ghosts })
+}
+
+/// Ghosts: when later features changed what the edited Form made (a join, a fillet), its bodies
+/// as they end up, so the edit can be judged against the finished part.
+fn ghosts(session: &Session) -> Result<Vec<Arc<Mesh>>, String> {
+    // The browser builds the context on the window's thread: no ghosts there.
+    #[cfg(target_arch = "wasm32")]
+    let _ = session;
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut ghosts = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(edited) = session.forms_prototype.as_ref().and_then(|f| f.editing_feature)
+        && let Some(result) = session.model.result(edited)
+        && !Arc::ptr_eq(&result.state, &session.model.state())
+    {
+        let mut document = session.doc.as_ref().clone();
+        for occurrence in &mut document.occurrences {
+            if let Some(transform) = session.pending_moves.get(&occurrence.id) {
+                occurrence.transform = *transform;
+            }
+        }
+        let made: std::collections::BTreeSet<String> = doc::world_state(&document, &result.state)
+            .map_err(|e| e.to_string())?
+            .bodies
+            .iter()
+            .filter(|b| b.feature == edited)
+            .map(|b| b.name.clone())
+            .collect();
+        let finished = doc::world_state(&document, &session.model.state()).map_err(|e| e.to_string())?;
+        for body in finished.bodies.iter().filter(|b| made.contains(&b.name) && session.body_visible(&b.name)) {
+            ghosts.push(context_mesh(body)?);
+        }
+    }
+    Ok(ghosts)
+}
+
+fn build(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -> Result<Vec<Entry>, String> {
+    let Some(form) = &session.forms_prototype else { return Ok(Vec::new()) };
     let base = source(&session);
     let current = session.model.state();
     #[cfg(not(target_arch = "wasm32"))]
@@ -235,18 +275,7 @@ fn build(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -
             push(mesh, body, None, None, false)?;
         }
     }
-    // Ghosts: when later features changed what the edited Form made (a join, a fillet), its
-    // bodies as they end up, so the edit can be judged against the finished part.
-    let mut ghosts = Vec::new();
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(edited) = form.editing_feature
-        && session.model.result(edited).is_some_and(|result| !Arc::ptr_eq(&result.state, &current))
-    {
-        for body in final_state.bodies.iter().filter(|b| hidden_names.contains(&b.name) && session.body_visible(&b.name)) {
-            ghosts.push(context_mesh(body)?);
-        }
-    }
-    Ok(Built { entries, ghosts })
+    Ok(entries)
 }
 
 fn context_mesh(body: &doc::ModelBody) -> Result<Arc<Mesh>, String> {
@@ -331,7 +360,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = ctx.clone();
         match std::thread::Builder::new().name("form-context-preview".into()).spawn(move || {
-            let _ = tx.send(build(session, other, tolerance, matching));
+            let _ = tx.send(build_all(session, other, tolerance, matching));
             wake.request_repaint();
         }) {
             Ok(_) => state.pending = Some(Pending { key: requested, done: rx }),
@@ -341,7 +370,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        match build(session, other, tolerance, matching) {
+        match build_all(session, other, tolerance, matching) {
             Ok(Built { entries, ghosts }) => {
                 state.entries = entries;
                 state.ghosts = ghosts;
