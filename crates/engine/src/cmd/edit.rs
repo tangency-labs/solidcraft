@@ -86,7 +86,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .contract(&UNDO_CONTRACT)
-        .output(crate::schema::output_schema_for::<crate::schema::edit::UndoResult>),
+        .output(crate::schema::output_schema_for::<crate::schema::edit::UndoResult>)
+        .params(
+            "no parameters → undone: the undo history's label of the step taken back; undone_steps?: how many commands that one step took back, \
+             when it grouped more than one. Takes back the latest step of the drawing open when it has focus, otherwise of the model; with a sketch \
+             of the model open and nothing done in it, closes the sketch instead (undone: Edit Sketch). Refused with nothing to undo",
+        ),
     CommandSpec::new("edit.redo", "Redo", crate::checked!("edit.redo", redo))
         .any_part()
         .icon("redo")
@@ -94,7 +99,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .contract(&REDO_CONTRACT)
-        .output(crate::schema::output_schema_for::<crate::schema::edit::RedoResult>),
+        .output(crate::schema::output_schema_for::<crate::schema::edit::RedoResult>)
+        .params(
+            "no parameters → redone: the undo history's label of the step done again; redone_steps?: how many commands that one step did again, \
+             when it grouped more than one. Does again the latest step undone in the drawing open when it has focus, otherwise in the model. Refused with nothing to redo",
+        ),
     CommandSpec::new("edit.repeat", "Repeat Last Command", crate::checked!("edit.repeat", repeat))
         .icon("redo")
         .key("Shift+R")
@@ -120,7 +129,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("compute")
         .noundo()
         .contract(&COMPUTE_ALL_CONTRACT)
-        .output(crate::schema::output_schema_for::<TimelineComputeAllResult>),
+        .output(crate::schema::output_schema_for::<TimelineComputeAllResult>)
+        .params(
+            "no parameters → features: how many features the timeline holds, errors: how many of them failed. Throws away every cached result and computes \
+             again the features before the history marker; features past it and suppressed ones are skipped, and count in features but never in errors",
+        ),
     CommandSpec::new("timeline.play", "Play History", crate::checked!("timeline.play", play))
         .at("INSPECT", "HISTORY")
         .icon("timeline_play")
@@ -278,7 +291,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("select")
         .noundo()
         .contract(&SELECT_CLEAR_CONTRACT)
-        .output(output_schema_for::<SelectClearResult>),
+        .output(output_schema_for::<SelectClearResult>)
+        .params("no parameters → selected: 0. Deselects everything; not an undo step"),
     CommandSpec::new("select.invert", "Invert Selection", crate::checked!("select.invert", select_invert))
         .icon("select")
         .noundo()
@@ -311,7 +325,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Ctrl+A")
         .noundo()
         .contract(&SELECT_ALL_CONTRACT)
-        .output(output_schema_for::<SelectSetResult>),
+        .output(output_schema_for::<SelectSetResult>)
+        .params(
+            "sheet?: with a drawing open, no sketch open and the model not focused, the sheet by its id or its one name (default: the drawing's first sheet; refused otherwise) \
+             → selected: how many items are selected now. Replaces the selection: in an open sketch, its curves (construction ones too) and its points on no curve, \
+             not projected geometry or the origin; else, with a drawing open and the model not focused, the views, dimensions, balloons, notes, revision tags and tables on that sheet (not placed images); \
+             else every shown body. Refused past 10,000 sketch or drawing items; not an undo step",
+        ),
     CommandSpec::new("select.mode", "Selection Mode", crate::checked!("select.mode", select_mode))
         .icon("select")
         .noundo()

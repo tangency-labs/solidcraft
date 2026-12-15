@@ -169,7 +169,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .contract(&THREADS_CONTRACT)
-        .output(output_schema_for::<ModelThreads>),
+        .output(output_schema_for::<ModelThreads>)
+        .params(
+            "no parameters → threads: [{feature, body, designation, major_diameter, radius, pitch, internal, series, class?, hand, starts, axis_point, axis, start, end}] \
+             (mm), the threads of the design as built, cosmetic and modelled, in timeline order: none from a suppressed feature or one past the history marker. Read-only",
+        ),
     CommandSpec::new("model.body_features", "List Body Features", crate::checked!("model.body_features", body_features::model_body_features))
         .icon("inspect")
         .noundo()
@@ -246,7 +250,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("list")
         .noundo()
         .contract(&COMMANDS_CONTRACT)
-        .output(output_schema_for::<Vec<CommandEntry>>),
+        .output(output_schema_for::<Vec<CommandEntry>>)
+        .params(
+            "no parameters → [{id, label, tab, panel, icon, shortcut, params, enabled, state: {checked, pressed}, disabled_reason, planned?}]: every command in toolbar order, \
+             then the runtime entries of the installed plugins. params is the command's description as prose; enabled says whether it can run now, \
+             and disabled_reason why not (null when it can). engine.describe gives one command's schemas",
+        ),
     CommandSpec::new("engine.describe", "Describe Command", crate::checked!("engine.describe", describe)).any_part()
         .icon("list")
         .noundo()
