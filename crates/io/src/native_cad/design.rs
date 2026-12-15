@@ -659,6 +659,7 @@ impl Builder {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     assembly: false,
                     // made now, so nothing saved before picks its faces: the copies' blends go together (#27889)
@@ -712,6 +713,7 @@ impl Builder {
                     placements: Vec::new(),
                     components: Vec::new(),
                     occurrences: Vec::new(),
+                    seeds: Vec::new(),
                     join: false,
                     assembly: false,
                     // made now, so nothing saved before picks its faces: the copies' blends go together (#27889)

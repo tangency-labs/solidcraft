@@ -692,6 +692,29 @@ fn loose_face_box(
     Ok(face_box)
 }
 
+/// Not upstream: for a face whose surface is linear in one direction, the box of the surface over
+/// its UV domain (for a B-spline, its control net), grown by the face tolerance; `None` for any
+/// other face. [`calculate_bounding_box`] boxes such a face by its vertices and edges alone,
+/// which holds it only when the linear direction is one span: with an interior knot there, the
+/// surface can bulge between its edges (#30729 review: a quadratic-by-linear net raised at its
+/// middle control point reaches z = 1 while its edges stay at z = 0). The control net holds every
+/// point of the surface, so a box that must hold the whole face takes this one too.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a face without surface; those of the surface's degree, its
+/// UV domain and its box.
+pub fn linear_face_surface_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+    let surface = fp2::surface(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "face without surface"))?;
+    let u_deg = surface.degree_with_nurb(k, SurfParamType::U)?;
+    let v_deg = surface.degree_with_nurb(k, SurfParamType::V)?;
+    if u_deg != 1 && v_deg != 1 {
+        return Ok(None);
+    }
+    surface_box(k, surface, &fp2::uv_domain(b, f)?, fp2::tolerance(b, f)?).map(Some)
+}
+
 /// (not upstream) The value of a step of a proof that is only ever a saving (a box that rules a
 /// pair out): `Some` on success, `None` on any failure but a cancellation, which gives up the
 /// proof rather than the operation ([`proved_bounding_box`], `boolean::apart`).
@@ -1813,6 +1836,75 @@ pub fn edge_curve_on_classify(
 mod tests {
     use super::*;
     use crate::curve::line::Line;
+
+    /// #30729 review: a face quadratic in U and linear in V with an interior V knot at 0.5, its
+    /// 3 x 3 net flat at z = 0 but for the middle point at z = 2, reaches z = 1 at (0.5, 0.5)
+    /// (the quadratic Bernstein weights 1/4, 1/2, 1/4 times the middle V column) while its
+    /// four boundary curves stay at z = 0. The loose box, made of the edges and vertices of a
+    /// face linear in one direction, misses that point; the ray box holds it through the
+    /// surface's own box. On the old ray box (the loose one) a pick ray at z = 0.5 is culled.
+    #[test]
+    fn the_ray_box_holds_a_linear_face_that_bulges_between_interior_knots() {
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+        let point =
+            |i: u32, j: u32, z: f64| CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z, 1.0);
+        let rows: Vec<Vec<CPoint>> = (0..3u32)
+            .map(|i| {
+                (0..3u32)
+                    .map(|j| point(i, j, if i == 1 && j == 1 { 2.0 } else { 0.0 }))
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let keys = |f| arena_identity(CacheObject::Face(f));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &keys,
+        };
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let face =
+            create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
+        let loose = calculate_bounding_box(&k, &b, face, false).unwrap();
+        assert!(
+            loose.max_at(2) < 0.5,
+            "the loose box stops at its edges: {loose:?}"
+        );
+        let ray = crate::query::api_queries::brep_ray_box(&k, &b).unwrap();
+        assert!(
+            ray.max_at(2) >= 1.0,
+            "the ray box holds the bulge at z = 1: {ray:?}"
+        );
+        let bulge = [0.5, 0.5, 1.0];
+        assert!(
+            bulge
+                .iter()
+                .enumerate()
+                .all(|(i, &c)| ray.min_at(i) <= c && c <= ray.max_at(i)),
+            "{ray:?}"
+        );
+    }
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;
     use crate::math::det;
