@@ -7,3 +7,9 @@
 //! Older designs do not contain `SurfaceRebuild` features and open unchanged. The last release
 //! opens a design carrying one with a newer-format warning, reads what it knows, and preserves the
 //! unknown feature record on save (`crates/doc/src/newer_file.rs`).
+//!
+//! A design's saved model keeps each rebuild's report with the state after it (`net_edits`: each
+//! rebuilt face's nets and certified bound, each edge's kind, movement and angle after), so a
+//! design opened from its saved model has the bounds as they were proved, not proved again. Saved
+//! models without the key (every older one) have no rebuild to report; a saved model is read back
+//! only by the build that wrote it, and another evaluates the design again.

@@ -825,6 +825,11 @@ impl Writer {
         if !st.modelled_threads.is_empty() {
             r["modelled_threads"] = serde_json::to_value(&st.modelled_threads).ok()?;
         }
+        // Each Rebuild Surface's report, its faces' certified bounds with it: a reopened design
+        // reads them as they were proved, not proved again.
+        if !st.net_edits.is_empty() {
+            r["net_edits"] = serde_json::to_value(&st.net_edits).ok()?;
+        }
         self.states.push(r);
         self.state_index.insert(id, self.states.len() - 1);
         Some(self.states.len() - 1)
@@ -1428,7 +1433,17 @@ impl SavedModel {
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
-                net_edits: Default::default(),
+                // Older saved models have none: no release made a Rebuild Surface.
+                net_edits: match s.get("net_edits") {
+                    Some(v) => {
+                        let map: BTreeMap<u64, solidcraft_kernel::nets::NetEdited> = decode(v).map_err(invalid)?;
+                        if map.len() > MAX_ITEMS || map.values().any(|r| r.faces.len() > MAX_ITEMS || r.edges.len() > MAX_ITEMS) {
+                            return Err(bad("saved model: rebuild reports"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 net_sheets: Default::default(),
                 origin_frames: origin_frames.clone(),
                 origin_failures: Default::default(),
@@ -1907,6 +1922,7 @@ impl Model {
                 unkept_error: false,
                 state: state.clone(),
                 unchecked: None,
+                unretried: false,
             })
             .collect();
         Model { results, shown_only: true, ..Model::default() }
@@ -2151,6 +2167,7 @@ impl Model {
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
                 unchecked: None,
+                unretried: false,
             };
             skipped_matches_doc &= result.skipped == (f.suppressed || i >= marker);
             // A model saved before every member laid along lines was recorded (#4003), jointed ones

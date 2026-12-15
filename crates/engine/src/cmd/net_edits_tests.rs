@@ -220,6 +220,32 @@ fn a_shared_edge_is_held_by_both_faces_or_refused() {
     assert!(r["edges"].as_array().unwrap().iter().any(|e| e["kind"] == "inner"), "{r}");
 }
 
+/// solidcraft#32569's review: with `continuity: g0` the rebuild still reports each edge's largest
+/// normal angle after it. The stitched lofts are one vertical sheet, tangent across the shared
+/// edge (both faces stand on the one wave). Both rebuilt to 4 x 4 cubic spans: each refit is fitted
+/// to samples whose x and y do not depend on z, on the same knots along the wave, so both faces
+/// stand on one fitted curve again and their normals along the edge agree to rounding: the inner
+/// edge's angle is at most 1e-6 degrees. An edge of one face (the sheet's border) has no angle.
+#[test]
+fn a_g0_rebuild_reports_the_angle_after_at_each_edge() {
+    let mut s = Session::default();
+    two_lofts(&mut s);
+    let low = [20.0, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 20.0 / 19.0), 10.0];
+    let high = [20.0, low[1], 30.0];
+    let r = run(
+        &mut s,
+        "surface.rebuild",
+        json!({"faces": [low, high], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4}, "tolerance": 5.0, "continuity": "g0"}),
+    );
+    let edges = r["edges"].as_array().unwrap();
+    let inner: Vec<&Value> = edges.iter().filter(|e| e["kind"] == "inner").collect();
+    assert_eq!(inner.len(), 1, "{r}");
+    let angle = inner[0]["angle_after_deg"].as_f64().unwrap_or_else(|| panic!("an inner edge's angle: {r}"));
+    eprintln!("g0: the inner edge's normals {angle:e} degrees apart after");
+    assert!((0.0..=1e-6).contains(&angle), "{r}");
+    assert!(edges.iter().filter(|e| e["kind"] == "free").all(|e| e["angle_after_deg"].is_null()), "{r}");
+}
+
 /// T6: a fit spline turned a quarter turn about Y is a rational surface, whose refit has no
 /// certified bound: refused (rational).
 #[test]
@@ -289,6 +315,7 @@ fn hostile_rebuild_parameters_are_refused_and_change_nothing() {
         (with("spans", json!({"u": 4294967296u64, "v": 1})), "spans"),
         (with("spans", json!([4, 1])), "spans"),
         (with("faces", json!([])), "faces"),
+        (with("faces", json!(vec![LENS_WALL; crate::schema::net_edits::MAX_REBUILD_FACES + 1])), "faces"),
         (with("faces", json!([[1, 2]])), "faces"),
         (with("faces", json!([{"index": 0}])), "faces"),
         (with("faces", json!([{"name": ""}])), "faces"),
@@ -311,6 +338,43 @@ fn hostile_rebuild_parameters_are_refused_and_change_nothing() {
     let why = refused(&mut s, with("faces", json!([LENS_WALL, [0, 0, 10]])));
     assert!(why.contains("one body"), "{why}");
     assert_eq!(s.doc.features.len(), features);
+}
+
+/// solidcraft#32946's review: a bare tolerance is a length in the design's unit, as the
+/// contract says. In an inch design, 0.01 is 0.254 mm (and the wall, held exactly by 8 spans, is
+/// rebuilt within it), and a bare 5 is 127 mm, past the 100 mm limit, refused.
+#[test]
+fn a_bare_tolerance_is_in_the_design_s_unit() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let wall = run(&mut s, "model.control_net", json!({"body": "Lens", "face": LENS_WALL}))["face_name"].as_str().unwrap().to_string();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let asked = |tolerance: Value| json!({"faces": [{"name": wall}], "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": tolerance});
+    let why = refused(&mut s, asked(json!(5)));
+    assert!(why.contains("tolerance"), "{why}");
+    let r = run(&mut s, "surface.rebuild", asked(json!(0.01)));
+    let mm = r["tolerance_mm"].as_f64().unwrap();
+    assert!((mm - 0.254).abs() <= 1e-12, "{r}");
+}
+
+/// solidcraft#32569's review: a rebuild's report, its certified bound with it, is kept with the
+/// saved model. The lens's wall rebuilt to 8 spans, the design written with its saved model and
+/// opened again from it: nothing is evaluated (so nothing is proved again), and the rebuild's
+/// report is the one the rebuild made, bound for bound.
+#[test]
+fn a_rebuild_s_report_is_kept_with_the_saved_model() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": 1e-6}));
+    let id = r["feature"].as_u64().unwrap();
+    let made = s.model.result(id).and_then(|res| res.state.net_edit_report(id)).cloned().expect("the rebuild's report");
+    let saved = s.model.saved(&s.doc).unwrap();
+    let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let (doc, cache) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+    let reopened = solidcraft_doc::Model::adopt(&doc, &cache.expect("the saved model")).unwrap();
+    assert_eq!(reopened.last_recomputed, 0, "nothing evaluated on open");
+    let kept = reopened.result(id).and_then(|res| res.state.net_edit_report(id)).cloned();
+    assert_eq!(kept, Some(made));
 }
 
 /// T13: the rebuild is one feature that replays: picked by the wall's name and rebuilt to 8

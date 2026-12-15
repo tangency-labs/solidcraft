@@ -264,6 +264,69 @@ fn a_script_named_as_a_design_runs_none_of_its_commands() {
 }
 
 #[test]
+fn run_flat_and_curved_faces_control_mesh_export_and_reject_invalid_values() {
+    // #25950's strip: a 120 x 3 mm rectangle at a radius of 5.88 m revolved through 45 degrees.
+    let dir = Scratch::new("run-face-modes");
+    let script = dir.0.join("strip.json");
+    let commands = json!({"commands": [
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [-1, 0, 0], "y_dir": [0, -1, 0]}, "name": "S"}},
+        {"command": "sketch.line", "params": {"points": [[60, 5880], [-60, 5880], [-60, 5883], [60, 5883]], "closed": true}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.revolve", "params": {"sketch": "S", "axis": "x", "angle": "45 deg", "name": "R", "body_name": "R"}}
+    ]});
+    std::fs::write(&script, commands.to_string()).unwrap();
+
+    let export = |name: &str, extra: &[&str]| {
+        let stl = dir.0.join(name);
+        let output = cli().arg("run").arg(&script).args(["--quiet", "--out"]).arg(&stl).args(extra).output().unwrap();
+        assert!(output.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&output.stderr));
+        stl_triangles(&stl)
+    };
+    let default = export("default.stl", &[]);
+    assert_eq!(export("shaped.stl", &["--flat-faces", "shaped", "--curved-faces", "shaped"]), default, "shaped is the default");
+    let chord = export("chord.stl", &["--curved-faces", "chord"]);
+    let compact = export("compact.stl", &["--flat-faces", "compact"]);
+    let both = export("both.stl", &["--flat-faces", "compact", "--curved-faces", "chord"]);
+    assert!(chord < default, "chord {chord}, default {default}");
+    assert!(compact < chord && both <= compact, "compact {compact}, both {both}, chord {chord}");
+
+    // A STEP --out beside the mesh is written as before: the modes go to the mesh alone.
+    let step = dir.0.join("strip.step");
+    let mixed = dir.0.join("mixed.stl");
+    let output = cli()
+        .arg("run")
+        .arg(&script)
+        .arg("--quiet")
+        .arg("--out")
+        .arg(&step)
+        .arg("--out")
+        .arg(&mixed)
+        .args(["--flat-faces", "compact"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(step.exists(), "the STEP --out is written");
+    assert_eq!(stl_triangles(&mixed), compact);
+
+    let never = dir.0.join("never.stl");
+    let never_step = dir.0.join("never.step");
+    let cases: [(&std::path::Path, &[&str], &str); 5] = [
+        (&never, &["--flat-faces"], "--flat-faces needs a value"),
+        (&never, &["--flat-faces", "chord"], "--flat-faces must be shaped or compact"),
+        (&never, &["--curved-faces", "compact"], "--curved-faces must be shaped or chord"),
+        (&never, &["--curved-faces", "chord", "--curved-faces", "shaped"], "--curved-faces may be given only once"),
+        (&never_step, &["--curved-faces", "chord"], "no --out here writes one"),
+    ];
+    for (out, extra, expected) in cases {
+        let output = cli().arg("run").arg(&script).arg("--out").arg(out).args(extra).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{extra:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{extra:?}: {stderr}");
+        assert!(!out.exists(), "{extra:?} wrote a file");
+    }
+}
+
+#[test]
 fn run_chord_controls_mesh_export_and_rejects_invalid_values() {
     let dir = Scratch::new("run-chord");
     let script = dir.0.join("cylinder.json");

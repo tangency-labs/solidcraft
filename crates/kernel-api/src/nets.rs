@@ -352,7 +352,7 @@ pub struct EditLimits {
 }
 
 /// A net's degrees and control-point counts along u and v.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NetShape {
     pub degree: [usize; 2],
     pub count: [usize; 2],
@@ -360,7 +360,7 @@ pub struct NetShape {
 
 /// One edited face: its net before and after, and the kernel's certified bound of how far its
 /// surface moved at any parameter.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FaceEdited {
     pub face: usize,
     pub before: NetShape,
@@ -369,7 +369,8 @@ pub struct FaceEdited {
 }
 
 /// How an edge of an edited face went into the result ([`EdgeEdited::kind`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EdgeEdit {
     /// An open edge of a sheet, used by the edited face alone: it is the face's new boundary.
     Free,
@@ -399,22 +400,31 @@ impl EdgeEdit {
     }
 }
 
-/// One edge of an edited face: its index in the body's record, how it went into the result, and
-/// the farthest it can have moved (the certified bound of the faces it bounds that were edited;
-/// 0 where it was held).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// One edge of an edited face: its index in the body's record, how it went into the result, the
+/// farthest it can have moved (the certified bound of the faces it bounds that were edited; 0
+/// where it was held), and the largest angle between its two faces' normals after the edit, in
+/// degrees, at the stations measured (`None` for an edge of one face), under either
+/// [`Continuity`].
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EdgeEdited {
     pub edge: usize,
     pub kind: EdgeEdit,
     pub moved_at_most: f64,
+    pub angle_after_deg: Option<f64>,
 }
 
 /// What an edit did: each edited face in the order the edit asked for them, and each edge of one
-/// in record order.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// in record order. Kept with a saved model, so a reopened design keeps each rebuild's certified
+/// bounds without proving them again.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NetEdited {
     pub faces: Vec<FaceEdited>,
     pub edges: Vec<EdgeEdited>,
+}
+
+/// The continuity an edge would reach, as [`NetEditRefused::ContinuityLost`] names it.
+fn reached(after: Option<u8>) -> String {
+    after.map_or_else(|| "not even G0 (apart)".to_owned(), |order| format!("G{order}"))
 }
 
 /// Why a kernel does not make a control-net edit ([`ControlNets::edit_nets`]). Nothing is changed
@@ -456,10 +466,10 @@ pub enum NetEditRefused {
     SideSplit { face: usize, edge: usize },
     /// An edge that was tangent or curvature continuous would come out less smooth
     /// ([`Continuity::Keep`]); orders are 0 (position), 1 (tangent) and 2 (curvature), angles the
-    /// largest between the faces' normals at the stations measured, in degrees (`after` reads 0
-    /// also where not even G0 was met at a station).
-    #[error("edge {edge} would go from G{before} to G{after} (normals {angle_before_deg:.3}° apart before, {angle_after_deg:.3}° after)")]
-    ContinuityLost { edge: usize, before: u8, after: u8, angle_before_deg: f64, angle_after_deg: f64 },
+    /// largest between the faces' normals at the stations measured, in degrees. `after` is `None`
+    /// where not even G0 was met at a station: the faces would come apart there.
+    #[error("edge {edge} would go from G{before} to {} (normals {angle_before_deg:.3}° apart before, {angle_after_deg:.3}° after)", reached(*.after))]
+    ContinuityLost { edge: usize, before: u8, after: Option<u8>, angle_before_deg: f64, angle_after_deg: f64 },
     /// The fit would sample more points, or its certified bound cut the surfaces into more patch
     /// points, than the kernel takes, for one face or for the whole edit.
     #[error("the fit or its certificate would take {samples} points, more than the {max} it takes")]
@@ -474,6 +484,10 @@ pub enum NetEditRefused {
     /// The kernel failed: why.
     #[error("the edit failed: {0}")]
     Failed(String),
+    /// The work stopped before it gave an answer (cancelled, or out of fuel): not a refusal of the
+    /// faces, so a caller passes it on as the kernel's stopped work rather than as an answer.
+    #[error("the edit was stopped: {0}")]
+    Stopped(String),
 }
 
 impl NetEditRefused {
@@ -493,6 +507,7 @@ impl NetEditRefused {
             NetEditRefused::Argument(_) => "argument",
             NetEditRefused::Unsupported => "unsupported",
             NetEditRefused::Failed(_) => "failed",
+            NetEditRefused::Stopped(_) => "stopped",
         }
     }
 }
@@ -727,11 +742,12 @@ mod tests {
             NetEditRefused::HeldEdge { edge: 1, neighbour: 3 },
             NetEditRefused::CornerHeld { edge: 1, faces: [0, 2] },
             NetEditRefused::SideSplit { face: 0, edge: 1 },
-            NetEditRefused::ContinuityLost { edge: 1, before: 2, after: 0, angle_before_deg: 0.0, angle_after_deg: 3.0 },
+            NetEditRefused::ContinuityLost { edge: 1, before: 2, after: Some(0), angle_before_deg: 0.0, angle_after_deg: 3.0 },
             NetEditRefused::TooManySamples { samples: 10, max: 5 },
             NetEditRefused::Argument("no face"),
             NetEditRefused::Unsupported,
             NetEditRefused::Failed("why".into()),
+            NetEditRefused::Stopped("cancelled".into()),
         ];
         let mut codes: Vec<&str> = all.iter().map(NetEditRefused::code).collect();
         codes.sort_unstable();
@@ -770,5 +786,17 @@ mod tests {
         side_codes.sort_unstable();
         side_codes.dedup();
         assert_eq!(side_codes.len(), 4);
+    }
+
+    /// solidcraft#32946's review: an edge that would not even meet (G0) says so; it is not read
+    /// as G0. The code is the same either way.
+    #[test]
+    fn continuity_lost_names_an_edge_that_would_come_apart() {
+        let lost = |after| NetEditRefused::ContinuityLost { edge: 3, before: 1, after, angle_before_deg: 0.0, angle_after_deg: 2.0 };
+        let apart = lost(None).to_string();
+        assert!(apart.contains("from G1 to not even G0"), "{apart}");
+        let g0 = lost(Some(0)).to_string();
+        assert!(g0.contains("from G1 to G0 ("), "{g0}");
+        assert_eq!(lost(None).code(), lost(Some(0)).code());
     }
 }

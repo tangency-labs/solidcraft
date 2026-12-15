@@ -1162,6 +1162,20 @@ fn planar(f: &Face) -> bool {
 /// there the moved edges' pcurves are made at the body's tolerance, not the edges' own. A body
 /// that was a closed solid facing out must be one after ([`stays_solid`]).
 fn splice(body: &Brep, edits: &[Edit], proved: bool) -> Result<Brep> {
+    let (before, _) = Body::from_record(body, true)?;
+    let was_solid = solid_verdict(&before)?;
+    splice_judged(body, edits, proved, was_solid).map(|(out, _, _)| out)
+}
+
+/// [`splice`] for a caller that has taken `body`'s solid verdict already ([`solid_verdict`]):
+/// with the result as the kernel takes it, built once ([`Body::from_record`], trusted, as the
+/// application takes it), for the caller's own checks of it.
+fn splice_judged(
+    body: &Brep,
+    edits: &[Edit],
+    proved: bool,
+    was_solid: bool,
+) -> Result<(Brep, Body, crate::Order)> {
     let tol = body.tolerance;
     let mut out = body.clone();
     // the moved edges, by their record index, with whether their direction turns over and the
@@ -1384,29 +1398,36 @@ fn splice(body: &Brep, edits: &[Edit], proved: bool) -> Result<Brep> {
             }
         }
     }
-    // the result as the kernel takes it, a solid still one
-    Body::from_record(&out, false)?;
-    stays_solid(body, &out)?;
-    Ok(out)
+    // the result as the kernel takes it, built once, a solid still one
+    let (after, order) = Body::from_record(&out, true)?;
+    stays_solid(was_solid, &after)?;
+    Ok((out, after, order))
 }
 
 /// Refuses `out` where `body` was a closed solid facing out and `out` is not one
 /// ([`Body::check_solid_allowing_kinks`], naming the test it fails): an edit's result
 /// contract, as an operation's ([`crate::body::finish`]) is, with the kinks a control-point
-/// edit makes at its net's knots allowed. A body that was not one (a sheet, or a solid that
-/// already failed the test) is not judged.
-fn stays_solid(body: &Brep, out: &Brep) -> Result<()> {
-    let (before, _) = Body::from_record(body, true)?;
-    if !before.is_manifold_solid()? {
+/// edit makes at its net's knots allowed. A body that was not one (`was_solid` false: a sheet,
+/// or a solid that already failed the test) is not judged.
+fn stays_solid(was_solid: bool, after: &Body) -> Result<()> {
+    if !was_solid {
         return Ok(());
     }
-    match before.check_solid_allowing_kinks() {
-        Ok(()) => {}
-        Err(e) if e.not_solid_test().is_some() => return Ok(()),
-        Err(e) => return Err(e),
-    }
-    let (after, _) = Body::from_record(out, true)?;
     after.check_solid_allowing_kinks()
+}
+
+/// Whether `before` is a closed solid facing out that passes
+/// [`Body::check_solid_allowing_kinks`]: the verdict [`stays_solid`] holds a result to, taken
+/// once a call.
+fn solid_verdict(before: &Body) -> Result<bool> {
+    if !before.is_manifold_solid()? {
+        return Ok(false);
+    }
+    match before.check_solid_allowing_kinks() {
+        Ok(()) => Ok(true),
+        Err(e) if e.not_solid_test().is_some() => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The use at `(face, loop, position)` of `b`.

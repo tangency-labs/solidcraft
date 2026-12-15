@@ -20,8 +20,9 @@ use super::features::FeatureResult;
 use super::types::{FeatureCommon, LengthExpr, feature_common};
 use crate::params;
 
-/// The most faces one rebuild picks.
-pub const MAX_REBUILD_FACES: usize = 10_000;
+/// The most faces one rebuild picks: as many picks as a command remembers where they were made
+/// (`frames`), so each pick is mapped into the frame it was made in.
+pub const MAX_REBUILD_FACES: usize = crate::frames::MAX_PICKS;
 
 /// The longest face name a pick takes.
 const MAX_NAME: usize = 512;
@@ -35,12 +36,12 @@ pub const MAX_POINTS: u32 = 4096;
 /// The largest tolerance a rebuild takes, in mm.
 pub const MAX_TOLERANCE_MM: f64 = 100.0;
 
-pub(crate) const FACES: &str = "`faces` must list 1 to 10000 faces, each a point [x,y,z] on it or {\"name\": its name}";
+pub(crate) const FACES: &str = "`faces` must list 1 to 4096 faces, each a point [x,y,z] on it or {\"name\": its name}";
 pub(crate) const DEGREE: &str = "`degree` must be {\"u\": 1 to 16, \"v\": 1 to 16}";
 pub(crate) const SPANS: &str = "`spans` must be {\"u\": at least 1, \"v\": at least 1}, with spans plus degree at most 4096 each way";
 pub(crate) const CONTINUITY: &str = "`continuity` must be \"keep\" or \"g0\"";
 pub(crate) const BODY: &str = "`body` must be a body's name";
-pub(crate) const TOLERANCE: &str = "`tolerance` is required: how far (mm) a rebuilt face may move, greater than 0 and at most 100 (inspect.control_net_check's presets: print 0.2, machine 0.05)";
+pub(crate) const TOLERANCE: &str = "`tolerance` is required: how far a rebuilt face may move, a length (a bare number is in the design's unit), greater than 0 and at most 100 mm (inspect.control_net_check's presets: print 0.2 mm, machine 0.05 mm)";
 
 /// A face to rebuild: a point on it or its name (`model.faces`).
 #[derive(Clone, Debug, PartialEq)]
@@ -204,8 +205,9 @@ pub struct RebuildParams {
     #[serde(deserialize_with = "spans")]
     #[schemars(schema_with = "spans_schema")]
     pub spans: Uv<u32>,
-    /// How far a rebuilt face may move from the old one at any point: greater than 0 and at most
-    /// 100 mm (inspect.control_net_check's presets: print 0.2 mm, machine 0.05 mm).
+    /// How far a rebuilt face may move from the old one at any point: a length, a bare number in
+    /// the design's unit, greater than 0 and at most 100 mm (inspect.control_net_check's presets:
+    /// print 0.2 mm, machine 0.05 mm).
     pub tolerance: LengthExpr,
     /// What the faces beside a rebuilt face keep with it: `keep` (default) or `g0`.
     #[serde(default, deserialize_with = "continuity")]
@@ -249,6 +251,9 @@ pub struct RebuiltEdge {
     pub kind: String,
     /// The farthest the edge can have moved, in mm (0 where it was held).
     pub moved_at_most_mm: f64,
+    /// The largest angle between its two faces' normals after the rebuild, in degrees, at the
+    /// stations measured along it, with either continuity; null for an edge of one face.
+    pub angle_after_deg: Option<f64>,
 }
 
 /// What `surface.rebuild` returns: [`FeatureResult`]'s fields, plus each rebuilt face and each of
