@@ -72,6 +72,9 @@ fn cylinder_end_at_finds_both_ends_without_tessellating() {
     let base = Vec3::new(1.0, 2.0, 3.0);
     for axis in [Vec3::Z, Vec3::new(-2.0, 3.0, 6.0) / 7.0] {
         let body = cylinder(base, axis, 2.0, 5.0).unwrap().keeping_meshes();
+        // Two caps and the wall, two rim edges and the seam, one vertex per rim.
+        let topology = crate::topo::merged_topology(&body).unwrap();
+        assert_eq!((topology.faces, topology.edges, topology.vertices, body.record().shells.len()), (3, 3, 2, 1));
         let top = base + axis * 5.0;
         for (center, outward) in [(base, -axis), (top, axis)] {
             let hit = crate::cylinder_end_at(&body, center).unwrap();
@@ -120,11 +123,12 @@ fn cylinder_end_at_uses_the_extreme_of_an_oblique_trim() {
 fn cylinder_end_at_distinguishes_a_bore_from_a_mesh_body() {
     let stock = box_solid(Vec3::new(-4.0, -4.0, 0.0), Vec3::new(4.0, 4.0, 3.0)).unwrap();
     let tool = cylinder(-Vec3::Z, Vec3::Z, 1.0, 5.0).unwrap();
-    let bore = boolean(&stock, &tool, BoolOp::Cut).unwrap().unwrap();
+    let bore = boolean(&stock, &tool, BoolOp::Cut).unwrap().unwrap().keeping_meshes();
     let hit = crate::cylinder_end_at(&bore, Vec3::Z * 3.0).unwrap();
     assert!(hit.internal, "{hit:?}");
     assert!((hit.radius - 1.0).abs() < 1e-9, "{hit:?}");
     assert!(((hit.end - hit.start) - 3.0).abs() < 1e-9, "{hit:?}");
+    assert!(bore.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
 
     let mesh = bore.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
     let triangles = crate::mesh_body(&mesh.positions, &mesh.triangles).unwrap();
