@@ -6557,6 +6557,12 @@ fn step_assembly_export_can_omit_occurrence_instance_suffix() {
     assert!(cadmpeg_clean_text.contains("Ratio 2:1") && !cadmpeg_clean_text.contains("Ratio 2:1:1"), "{cadmpeg_clean_text}");
     let bad_err = s.execute("file.export_step", &json!({"path": clean_path, "instance_suffix": "no"})).unwrap_err().to_string();
     assert!(bad_err.contains("instance_suffix"), "{bad_err}");
+    let products_path = dir.path().join("products-refused.step");
+    std::fs::write(&products_path, b"keep").unwrap();
+    let products_params = json!({"path": products_path, "structure": "products", "instance_suffix": false});
+    let products_err = s.execute("file.export_step", &products_params).unwrap_err().to_string();
+    assert!(products_err.contains("structure") && products_err.contains("instance_suffix"), "{products_err}");
+    assert_eq!(std::fs::read(&products_path).unwrap(), b"keep");
     run(&mut s, "file.export", json!({"path": dir.path().join("part.obj"), "instance_suffix": "no"}));
 
     // The clean STEP assembly still round-trips with every body and both placements intact.

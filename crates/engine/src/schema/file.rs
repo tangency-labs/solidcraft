@@ -154,7 +154,7 @@ pub struct ExportStepParams {
     #[serde(default)]
     pub pmi: Option<bool>,
     /// `products` writes each placed body as a separate product named after it under one assembly.
-    /// Face names and PMI need a flat export, so omit them with `products`.
+    /// Face names, PMI and `instance_suffix: false` are refused with `products`.
     #[serde(default)]
     pub structure: Option<StepStructureParam>,
     /// Keep the `:1`, `:2`, ... occurrence index suffix on exported STEP assembly occurrence names.
