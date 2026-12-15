@@ -4941,6 +4941,170 @@ fn off_lines<'a>(p: Vec2, segs: impl Iterator<Item = &'a cad_values::Seg2>) -> f
     segs.filter_map(|seg| if let cad_values::Seg2::Line { a, b } = seg { Some(from(*a, *b)) } else { None }).fold(f64::INFINITY, f64::min)
 }
 
+/// The alignment controls: a 120 x 20 blank whose long edge is `degrees` CCW from X, with
+/// an optional 15 mm flange on that edge. The exact flat reply uses the same XY orientation.
+fn alignment_strip(degrees: f64, bend: bool) -> Session {
+    let mut s = Session::default();
+    let (sin, cos) = degrees.to_radians().det_sin_cos();
+    let end = [120.0 * cos, 120.0 * sin];
+    let side = [-20.0 * sin, 20.0 * cos];
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Strip"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], end, [end[0] + side[0], end[1] + side[1]], side, [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Strip", "body_name": "StripBody"}));
+    if bend {
+        run(&mut s, "sheet.flange", json!({"edges": [[end[0] / 2.0, end[1] / 2.0, 2.5]], "height": "15 mm", "angle": "90 deg"}));
+    }
+    run(&mut s, "drawing.create", json!({}));
+    s
+}
+
+/// The exact 120 x 20 rectangle at 30 degrees has raw box (120 cos30 + 20 sin30,
+/// 120 sin30 + 20 cos30). Resolving its longest line once saves 330 degrees and draws 120 x 20,
+/// or 60 x 10 on paper at 1:2, without changing the model reply or the other view.
+#[test]
+fn flat_alignment_longest_edge_fits_the_exact_blank_and_survives_reopen() {
+    let mut s = alignment_strip(30.0, false);
+    let raw = flat_pattern(&mut s);
+    let expected = Vec2::new(120.0 * 30f64.to_radians().det_cos() + 10.0, 60.0 + 20.0 * 30f64.to_radians().det_cos());
+    assert!((point(&raw["flat_size_mm"]) - expected).len() < 1e-6);
+    let (ordinary, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [80, 80]}));
+    let original = s.drawing("test").unwrap().view(ordinary).unwrap().clone();
+    for (scale, factor) in [("1:1", 1.0), ("1:2", 0.5)] {
+        let before = s.undo.len();
+        let reads = crate::cmd::flats_worked_out();
+        let (id, reply) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": scale, "position_mm": [250, 150], "align": "longest_edge"}));
+        assert_eq!(crate::cmd::flats_worked_out() - reads, 1, "alignment and creation share one flat reply");
+        assert_eq!(s.undo.len(), before + 1);
+        assert_eq!(inspect_view(&mut s, id)["rotation"], 330.0);
+        let (size, centre) = boundary(&reply);
+        assert!((size - Vec2::new(120.0, 20.0) * factor).len() < 1e-6, "{reply}");
+        assert!((centre - Vec2::new(250.0, 150.0)).len() < 1e-6);
+        assert_eq!(s.drawing("test").unwrap().view(ordinary).unwrap(), &original);
+        let before = flat_strokes(&s, id);
+        let drawing = s.open_drawing.unwrap();
+        let opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "flat-alignment.sc");
+        let kept = opened.drawing("test").unwrap().view(id).unwrap();
+        assert_eq!(kept.rotation, 330.0);
+        assert_eq!(flat_strokes(&opened, id), before);
+        assert_eq!(flat_pattern(&mut s), raw);
+    }
+}
+
+/// The 100 x 60 right triangle's longest straight edge is its hypotenuse, not the horizontal
+/// raw-box axis: atan(60/100) gives the nearest horizontal turn, rounded to 30.96 degrees.
+#[test]
+fn flat_alignment_longest_edge_uses_the_hypotenuse_instead_of_the_blank_axes() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Triangle"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [0, 60], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Triangle"}));
+    run(&mut s, "drawing.create", json!({}));
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1", "align": "longest_edge"}));
+    assert_eq!(inspect_view(&mut s, id)["rotation"], 30.96);
+    let (strokes, status) = flat_strokes(&s, id);
+    assert_eq!(status.name(), "drawn");
+    let (_, a, b) = strokes
+        .iter()
+        .filter(|(_, pattern)| pattern.is_none())
+        .flat_map(|(path, _)| path)
+        .filter_map(|seg| if let solidcraft_kernel::api::record::Seg2::Line { a, b } = seg { Some((a.dist(*b), a, b)) } else { None })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap();
+    // Saved angles have 0.01-degree precision: at most half a step of endpoint displacement.
+    let bound = 116.62 * 0.005_f64.to_radians().det_sin();
+    assert!((a.y - b.y).abs() <= bound);
+}
+
+/// Number 1 is the 120 mm developed line at 14.63 degrees. Horizontal needs 345.37 degrees,
+/// vertical 75.37 degrees. Both save ordinary rotation and turn the actual dashed line on paper.
+#[test]
+fn flat_alignment_numbered_bend_draws_horizontal_and_vertical() {
+    let mut s = alignment_strip(14.63, true);
+    let (edited, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    for (to, rotation) in [("horizontal", 345.37), ("vertical", 75.37)] {
+        let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [200, 150], "align": {"bend": 1, "to": to}}));
+        assert_eq!(inspect_view(&mut s, id)["rotation"], rotation);
+        edit_view(&mut s, edited, json!({"rotation": 0}));
+        edit_view(&mut s, edited, json!({"align": {"bend": 1, "to": to}}));
+        assert_eq!(inspect_view(&mut s, edited)["rotation"], rotation);
+        let (strokes, status) = flat_strokes(&s, id);
+        assert_eq!(status.name(), "drawn");
+        let bends: Vec<_> = strokes.iter().filter(|(_, pattern)| pattern.is_some()).flat_map(|(path, _)| path).collect();
+        assert!(!bends.is_empty());
+        let mut length = 0.0;
+        for seg in bends {
+            let solidcraft_kernel::api::record::Seg2::Line { a, b } = seg else { panic!("a bend is a line") };
+            assert!(if to == "horizontal" { (a.y - b.y).abs() < 1e-6 } else { (a.x - b.x).abs() < 1e-6 });
+            length += a.dist(*b);
+        }
+        assert!((length - 60.0).abs() < 1e-6);
+    }
+}
+
+/// A legacy 90-degree turn stays saved: a 30-degree line is at 120 degrees, so its closest
+/// horizontal pose is 180, an additional 60 degrees. At an existing 200-degree rotation the
+/// same raw line chooses additional 150, not 330. Each edit is one ordinary undoable rotation.
+#[test]
+fn flat_alignment_edit_keeps_legacy_turn_and_the_nearer_half_turn() {
+    let mut s = alignment_strip(30.0, false);
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "turn": 90, "scale": "1:1", "position_mm": [200, 150]}));
+    let saved_place = s.drawing("test").unwrap().view(id).unwrap().place;
+    edit_view(&mut s, id, json!({"align": "longest_edge"}));
+    let view = s.drawing("test").unwrap().view(id).unwrap();
+    assert_eq!(view.rotation, 60.0);
+    assert!(matches!(view.kind, ViewKind::Flat { turn: QuarterTurn::Quarter, .. }));
+    assert_eq!(view.place, saved_place);
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    edit_view(&mut s, id, json!({"rotation": 200}));
+    let before = s.undo.len();
+    edit_view(&mut s, id, json!({"align": "longest_edge"}));
+    assert_eq!(s.undo.len(), before + 1);
+    assert_eq!(inspect_view(&mut s, id)["rotation"], 150.0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspect_view(&mut s, id)["rotation"], 200.0);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(inspect_view(&mut s, id)["rotation"], 150.0);
+}
+
+/// No invalid selection changes a view, drawing, undo history or revision. A round outline
+/// is not replaced with a chord when asked for its longest straight edge.
+#[test]
+fn flat_alignment_refuses_bad_picks_and_conflicting_turns_atomically() {
+    let mut s = alignment_strip(30.0, false);
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "turn": 90}));
+    let (_, base) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "top"}));
+    let params = json!({"sheet": "Missing sheet", "body": "Missing body"});
+    let ordinary_error = s.execute(FLAT, &params).unwrap_err().to_string();
+    let aligned_error = s.execute(FLAT, &json!({"sheet": "Missing sheet", "body": "Missing body", "align": "longest_edge"})).unwrap_err().to_string();
+    assert_eq!(aligned_error, ordinary_error, "resolve the drawing and sheet before reading the body's flat");
+    let asks = [
+        (FLAT, json!({"sheet": "Sheet 1", "align": {"bend": 1, "to": "horizontal"}})),
+        (FLAT, json!({"sheet": "Sheet 1", "align": "longest_edge", "turn": 90})),
+        (EDIT, json!({"view": ids::encode(id), "set": {"align": "longest_edge", "rotation": 30}})),
+        (EDIT, json!({"view": ids::encode(id), "set": {"align": {"bend": 0, "to": "vertical"}, "scale": "1:2"}})),
+        (EDIT, json!({"view": ids::encode(base), "set": {"align": "longest_edge"}})),
+    ];
+    for (cmd, params) in asks {
+        let (record, undo, revision) = (s.drawing("test").unwrap().clone(), s.undo.len(), s.revision);
+        assert!(s.execute(cmd, &params).is_err(), "{cmd} {params}");
+        assert_eq!(s.drawing("test").unwrap().as_ref(), record.as_ref());
+        assert_eq!((s.undo.len(), s.revision), (undo, revision));
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Round"}));
+    run(&mut s, "drawing.create", json!({}));
+    let (record, undo, revision) = (s.drawing("test").unwrap().clone(), s.undo.len(), s.revision);
+    let why = s.execute(FLAT, &json!({"sheet": "Sheet 1", "align": "longest_edge"})).unwrap_err().to_string();
+    assert!(why.contains("no straight outer edge"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().as_ref(), record.as_ref());
+    assert_eq!((s.undo.len(), s.revision), (undo, revision));
+}
+
 /// The issue's plate: a flat view's boundary, and its outline on the sheet, measure the flat size
 /// `sheet.flat_pattern` reports, to 1e-6 mm, at 1:1 and at 1:2, centred where it was placed.
 #[test]
