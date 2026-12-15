@@ -118,6 +118,16 @@ pub struct SolveReport {
     /// grew the other way): each names the line and asks for a check. They do not refuse the edit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turned: Vec<String>,
+    /// The curves `turned` names, by id alone: the lines that came out turned round, or were taken
+    /// through zero length on the way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turned_lines: Vec<String>,
+    /// The edit is solved only because the walk that follows the lines arrived: the way it was
+    /// solved before the walk (one jump, then stepping the values) leaves it unsolved or with an
+    /// orientation flipped. A command that changes values asks what the picks of the sketch make of
+    /// the turned lines before it keeps such an edit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub walk_saved: bool,
     /// Per point: fully determined by constraints (fixed points count as determined).
     pub point_determined: Vec<bool>,
     /// Per curve: all of its defining values determined.
@@ -6151,6 +6161,8 @@ fn solve_inner(
             folded: Vec::new(),
             continuations: 0,
             turned: Vec::new(),
+            turned_lines: Vec::new(),
+            walk_saved: false,
             point_determined: Vec::new(),
             curve_determined: Vec::new(),
             redundant: Vec::new(),
@@ -6327,6 +6339,8 @@ fn solve_inner(
     let mut continuations = 0;
     let mut folded: Vec<String> = Vec::new();
     let mut turned: Vec<String> = Vec::new();
+    let mut turned_ids: Vec<String> = Vec::new();
+    let mut walk_saved = false;
     let all_blocks = blocks;
     let oversized = |vars: &[usize]| vars.len() > MAX_COMPONENT_VARS;
     #[cfg(feature = "solver-profiling")]
@@ -6487,6 +6501,21 @@ fn solve_inner(
                     edit_after: budget.numeric_left(),
                     spent: before_walk.numeric_left().unwrap_or(0).saturating_sub(walk_allowance.numeric_left().unwrap_or(0)),
                 });
+                // The walk arrived where the one jump did not hold: would the way before the walk have
+                // solved it, with every orientation kept? Asked of a copy of the allowance.
+                if done && !held {
+                    let passed = edit.passed.clone();
+                    let mut probe = start.clone();
+                    let mut spare = *budget;
+                    let (_, mut old) = continue_values(sk, &lay, &sub, vars, &col, &mut probe, edit, &mut spare, false);
+                    if !old {
+                        let (_, r) = lm_in(sk, &lay, &sub, vars, &mut probe, &col, &mut spare, false);
+                        old = edit.holds(r, &State { sk, lay: &lay, x: &probe });
+                    }
+                    let kept = old && edit.flipped(&State { sk, lay: &lay, x: &probe }).next().is_none();
+                    edit.passed = passed;
+                    walk_saved |= !kept;
+                }
                 if !done && !held {
                     #[cfg(test)]
                     follow_override::note_fallback(edit_before, budget.numeric_left());
@@ -6543,6 +6572,9 @@ fn solve_inner(
                 let text = format!("{name} turned round; check the sketch");
                 if !turned.contains(&text) {
                     turned.push(text);
+                }
+                if !turned_ids.contains(&name) {
+                    turned_ids.push(name);
                 }
             }
         }
@@ -6985,6 +7017,8 @@ fn solve_inner(
         continuations,
         // A failed solve names no turn: its warning is its failure.
         turned: if status == SolveStatus::Solved { turned } else { Vec::new() },
+        turned_lines: if status == SolveStatus::Solved { turned_ids } else { Vec::new() },
+        walk_saved: status == SolveStatus::Solved && walk_saved,
         point_determined,
         curve_determined,
         redundant,

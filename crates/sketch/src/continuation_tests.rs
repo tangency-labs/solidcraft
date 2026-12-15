@@ -950,6 +950,39 @@ fn the_report_names_a_line_the_edit_turned_round() {
     assert!(swung.keeps_orientation() && swung.turned == ["l2 turned round; check the sketch"], "{swung:?}");
 }
 
+/// The report also carries the bare ids of the lines turned round (`turned_lines`) and whether the
+/// walk was needed to keep them (`walk_saved`: the plain way would have put one on its other side),
+/// for a pick that has to show the turn. An edit that turned none carries neither. Where the walk
+/// does save a line, the engine's chord test (`profile_fallback_tests`) covers it: that edit is
+/// refused only because `walk_saved` is set.
+#[test]
+fn the_report_says_which_lines_turned_and_whether_the_walk_kept_them() {
+    let edit = |h: f64| {
+        let (mut sk, _, k) = tangent_through_zero(10.0);
+        assert!(solve(&mut sk).ok());
+        let old = sk.driving_values();
+        sk.constraints[k].kind.set_value(h);
+        solve_after_value_edit(&mut sk, &old)
+    };
+    let past = edit(30.0);
+    assert_eq!(past.turned_lines, ["l3"], "{past:?}");
+    assert!(!past.walk_saved, "the plain way keeps this turn too: {past:?}");
+    let short = edit(12.0);
+    assert!(short.turned_lines.is_empty() && !short.walk_saved, "{short:?}");
+    // A line that swings half round past a fixed point is named with the name it has in the sketch.
+    let mut sk = Sketch::new();
+    let (_, _, k) = add_near_miss(&mut sk, Vec2::new(0.0, 0.0), 16.0, 3.0);
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    sk.constraints[k].kind.set_value(100.0 - 5.0);
+    let swung = solve_after_value_edit(&mut sk, &old);
+    assert_eq!(swung.turned_lines, ["l2"], "{swung:?}");
+    assert!(!swung.walk_saved, "the plain way keeps this turn too: {swung:?}");
+    // A report read from an older save has neither.
+    let plain = solve(&mut tangent_through_zero(10.0).0);
+    assert!(plain.turned_lines.is_empty() && !plain.walk_saved, "{plain:?}");
+}
+
 /// Rule 3, "only for covered points": a point at the crossing of a known line and a known circle
 /// has two places, so it is followed only where its side along the line is recorded. A point
 /// that stands alone on both (no line end, no offset) has its side recorded all the same; one

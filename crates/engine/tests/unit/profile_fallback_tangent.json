@@ -1,0 +1,273 @@
+[
+ {
+  "command": "parameters.add",
+  "params": {
+   "name": "H",
+   "expression": "10.0 mm"
+  }
+ },
+ {
+  "command": "sketch.create",
+  "params": {
+   "plane": "XY",
+   "name": "Sketch1"
+  }
+ },
+ {
+  "command": "sketch.circle.center",
+  "params": {
+   "center": [
+    0,
+    0
+   ],
+   "radius": 30
+  }
+ },
+ {
+  "command": "sketch.circle.center",
+  "params": {
+   "center": [
+    0,
+    10
+   ],
+   "radius": 5,
+   "construction": true
+  }
+ },
+ {
+  "command": "sketch.line",
+  "params": {
+   "points": [
+    [
+     0,
+     0
+    ],
+    [
+     0,
+     10
+    ]
+   ],
+   "construction": true,
+   "connect": false
+  }
+ },
+ {
+  "command": "sketch.line",
+  "params": {
+   "points": [
+    [
+     -30,
+     0
+    ],
+    [
+     19.696155060244163,
+     0
+    ]
+   ],
+   "construction": false,
+   "connect": false
+  }
+ },
+ {
+  "command": "sketch.line",
+  "params": {
+   "points": [
+    [
+     19.696155060244163,
+     0
+    ],
+    [
+     28.97259928119965,
+     -7.783860924440359
+    ]
+   ],
+   "construction": false,
+   "connect": false
+  }
+ },
+ {
+  "command": "sketch.line",
+  "params": {
+   "points": [
+    [
+     0,
+     0
+    ],
+    [
+     15.32088886237956,
+     -12.855752193730785
+    ]
+   ],
+   "construction": true,
+   "connect": false
+  }
+ },
+ {
+  "command": "sketch.constraint.coincident",
+  "params": {
+   "a": "c1.center",
+   "b": "origin"
+  }
+ },
+ {
+  "command": "sketch.constraint.coincident",
+  "params": {
+   "a": "l4.start",
+   "b": "origin"
+  }
+ },
+ {
+  "command": "sketch.dimension",
+  "params": {
+   "entities": [
+    "l4"
+   ],
+   "type": "length",
+   "value": "20 mm"
+  }
+ },
+ {
+  "command": "sketch.constraint.coincident",
+  "params": {
+   "a": "l1.start",
+   "b": "origin"
+  }
+ },
+ {
+  "command": "sketch.constraint.coincident",
+  "params": {
+   "a": "l1.end",
+   "b": "c2.center"
+  }
+ },
+ {
+  "command": "sketch.constraint.horizontal_vertical",
+  "params": {
+   "line": "l1",
+   "mode": "vertical"
+  }
+ },
+ {
+  "command": "sketch.constraint.horizontal_vertical",
+  "params": {
+   "line": "l2",
+   "mode": "horizontal"
+  }
+ },
+ {
+  "command": "sketch.constraint.coincident",
+  "params": {
+   "a": "l2.end",
+   "b": "l3.start"
+  }
+ },
+ {
+  "command": "sketch.constraint.coincident",
+  "params": {
+   "a": "l2",
+   "b": "origin"
+  }
+ },
+ {
+  "command": "sketch.constraint.coincident",
+  "params": {
+   "a": "l2.start",
+   "b": "c1"
+  }
+ },
+ {
+  "command": "sketch.constraint.coincident",
+  "params": {
+   "a": "l3.end",
+   "b": "c1"
+  }
+ },
+ {
+  "command": "sketch.dimension",
+  "params": {
+   "entities": [
+    "c1"
+   ],
+   "type": "diameter",
+   "value": "60 mm"
+  }
+ },
+ {
+  "command": "sketch.dimension",
+  "params": {
+   "entities": [
+    "c2"
+   ],
+   "type": "diameter",
+   "value": "10 mm"
+  }
+ },
+ {
+  "command": "sketch.dimension",
+  "params": {
+   "entities": [
+    "l1"
+   ],
+   "type": "length",
+   "value": "H"
+  }
+ },
+ {
+  "command": "sketch.dimension",
+  "params": {
+   "entities": [
+    "l2",
+    "l4"
+   ],
+   "type": "angle",
+   "value": "40 deg"
+  }
+ },
+ {
+  "command": "sketch.constraint.parallel",
+  "params": {
+   "a": "l3",
+   "b": "l4"
+  }
+ },
+ {
+  "command": "sketch.constraint.tangent",
+  "params": {
+   "a": "c2",
+   "b": "l3"
+  }
+ },
+ {
+  "command": "sketch.finish",
+  "params": {}
+ },
+ {
+  "command": "solid.extrude",
+  "params": {
+   "sketch": "Sketch1",
+   "profiles": {
+    "type": "sided_curves",
+    "loops": [
+     [
+      {
+       "curve": "c1",
+       "side": "inside"
+      },
+      {
+       "curve": "l2",
+       "side": "right"
+      },
+      {
+       "curve": "l3",
+       "side": "right"
+      }
+     ]
+    ]
+   },
+   "exact_regions": true,
+   "distance": 10,
+   "operation": "new",
+   "name": "Extrude1"
+  }
+ }
+]

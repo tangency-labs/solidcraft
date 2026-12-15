@@ -269,6 +269,11 @@ pub enum ProfileSel {
         /// several profiles after a change (#23291): the one that lies the same way is taken.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sides: Vec<Vec<SidedCurve>>,
+        /// The pick comes from a design saved before a part of the picked region could be left
+        /// while the rest turned past a corner: a region that now has two parts left builds as it
+        /// did, with its warning, and is not refused (left out of the file when not set).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        before_two_parts: bool,
     },
     /// Complete current boundaries of topology-aware analytic offset associations.
     /// The local association identity survives retirement and resurrection of arc roles.
@@ -286,7 +291,13 @@ pub enum ProfileSel {
     /// (#22548). Found again on every evaluation; after a change of the regions, the profile that
     /// shares the most of those curves on the same sides and lies against none of them. A tie is
     /// an error, never a guess.
-    SidedCurves { loops: Vec<Vec<SidedCurve>> },
+    SidedCurves {
+        loops: Vec<Vec<SidedCurve>>,
+        /// As for [`ProfileSel::Curves`]: the pick comes from a design saved before two parts of the
+        /// region could be left (left out of the file when not set).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        before_two_parts: bool,
+    },
     /// Every profile inside the faces these face projections (links of the sketch) outline: the
     /// whole face a face extrude was made from. Found again from the face on every evaluation,
     /// whatever curves its outline is drawn with after a change gave the face more or fewer

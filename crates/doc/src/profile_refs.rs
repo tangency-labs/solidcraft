@@ -541,7 +541,7 @@ fn selection_indices_in(
     let indices = match selection {
         ProfileSel::All => (0..ss.profiles.len()).collect(),
         ProfileSel::Indices { indices } => indices.clone(),
-        ProfileSel::Curves { loops, sides } => {
+        ProfileSel::Curves { loops, sides, before_two_parts } => {
             let boundaries = reserved_boundaries(ss)?;
             let mut indices = Vec::with_capacity(loops.len());
             for (k, curves) in loops.iter().enumerate() {
@@ -624,6 +624,21 @@ fn selection_indices_in(
                             let fallback = match (&error, notes.as_deref_mut()) {
                                 (solidcraft_sketch::CurvePick::Missing, Some(notes)) => {
                                     let want = saved.map(|sided| sided.iter().map(|s| (s.curve.as_str(), s.side)).collect());
+                                    // Part of the region turned past a corner and left it: what is left of it, or
+                                    // a refusal when two parts of it are (a new pick), before any older choice.
+                                    match want.as_ref().and_then(|want| turned_region(ss, want, *before_two_parts)) {
+                                        Some(Turned::Kept { pieces, note }) => {
+                                            notes.push(note);
+                                            for index in pieces {
+                                                if !indices.contains(&index) {
+                                                    indices.push(index);
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        Some(Turned::TwoParts) => return Err(two_parts_error(ss, curves)),
+                                        None => {}
+                                    }
                                     // The rules that read the saved sides come first, then the pieces on them; only
                                     // where both find nothing does the choice made before them stand, with its warning.
                                     fallback_loop(ss, curves, want.as_ref())
@@ -661,7 +676,7 @@ fn selection_indices_in(
         }
         ProfileSel::WholeBoundaries { profiles } => whole_profile_indices(ss, profiles)?,
         ProfileSel::TextRegions { links } => text_region_indices(ss, links)?,
-        ProfileSel::SidedCurves { loops } => sided_indices(ss, loops, notes)?,
+        ProfileSel::SidedCurves { loops, before_two_parts } => sided_indices(ss, loops, *before_two_parts, notes)?,
         ProfileSel::LinkedFaces { links } => linked_face_indices(ss, links)?,
         ProfileSel::Mixed { picks } => {
             if picks.is_empty() || picks.len() > MAX_SELECTIONS {
@@ -1026,7 +1041,7 @@ fn sided_capture(ss: &SolvedSketch, picked: &[usize]) -> Option<ProfileSel> {
             Some(sides.into_iter().map(|(curve, side)| SidedCurve { curve, side }).collect::<Vec<_>>())
         })
         .collect::<Option<Vec<_>>>()?;
-    (sided_indices(ss, &loops, None).ok()? == picked).then_some(ProfileSel::SidedCurves { loops })
+    (sided_indices(ss, &loops, false, None).ok()? == picked).then_some(ProfileSel::SidedCurves { loops, before_two_parts: false })
 }
 
 /// The side of each curve every picked profile lies on, one loop per profile, for a pick saved by
@@ -1074,7 +1089,7 @@ fn saved_sides<'a>(loops: &[Vec<String>], sides: &'a [Vec<SidedCurve>], k: usize
 /// The one profile that lies on the same sides of the same curves as `sided`; none, or several,
 /// is no answer.
 fn sided_twin(ss: &SolvedSketch, sided: &[SidedCurve]) -> Option<usize> {
-    match sided_indices(ss, &[sided.to_vec()], None).ok()?.as_slice() {
+    match sided_indices(ss, &[sided.to_vec()], false, None).ok()?.as_slice() {
         [index] => Some(*index),
         _ => None,
     }
@@ -1169,6 +1184,169 @@ fn sided_pieces(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, Curve
     Some((pieces, note))
 }
 
+/// What the rule for a region whose part turned past a corner found.
+enum Turned {
+    /// One part of the region is left: its pieces, and the note that says what left it.
+    Kept { pieces: Vec<usize>, note: String },
+    /// Two or more parts are left: no part is the one that was picked.
+    TwoParts,
+}
+
+/// The regions the saved curves alone bound, told apart by the sides saved with the pick.
+struct Parts {
+    /// Regions that lie on the saved side of every saved curve (a side `Both` is never the other),
+    /// each with the curves of its outline.
+    kept: Vec<(solidcraft_sketch::Profile, BTreeSet<String>)>,
+    /// Regions whose lines and arcs all lie on the other side: the piece folded over past a corner.
+    /// Whole circles are not asked: a circle's side says nothing of a turn.
+    tails: usize,
+}
+
+/// [`Parts`] of the saved curves `want` in `sketch`, when they are all still drawn and the kept
+/// regions and the tails together use every one of them; otherwise the rule does not apply.
+fn region_parts(sketch: &solidcraft_sketch::Sketch, want: &std::collections::BTreeMap<&str, CurveSide>) -> Option<Parts> {
+    if want.is_empty() || want.len() > 512 {
+        return None;
+    }
+    let drawn = |id: &str| sketch.curves.iter().any(|curve| curve.id == id && !curve.construction && !curve.centerline);
+    if !want.keys().all(|id| drawn(id)) {
+        return None;
+    }
+    let alone = alone_sketch(sketch, |id| want.contains_key(id));
+    let loops = solidcraft_sketch::find_profiles(&alone);
+    if loops.len() > 10_000 {
+        return None;
+    }
+    let differs = |saved: &CurveSide, side: &CurveSide| saved != side && *saved != CurveSide::Both && *side != CurveSide::Both;
+    let walks = |id: &str| {
+        sketch
+            .curves
+            .iter()
+            .any(|curve| curve.id == id && matches!(curve.kind, solidcraft_sketch::CurveKind::Line { .. } | solidcraft_sketch::CurveKind::Arc { .. }))
+    };
+    let mut kept = Vec::new();
+    let mut tails = 0usize;
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for profile in loops {
+        let Some(sides) = piece_sides(&alone, &profile) else { continue };
+        let told: Vec<(&str, &CurveSide, &CurveSide)> =
+            sides.iter().filter_map(|(id, side)| want.get(id.as_str()).map(|saved| (id.as_str(), saved, side))).collect();
+        if told.len() != sides.len() {
+            continue;
+        }
+        if told.iter().all(|(_, saved, side)| !differs(saved, side)) {
+            used.extend(sides.keys().cloned());
+            kept.push((profile, sides.keys().cloned().collect()));
+        } else if told.iter().any(|(id, ..)| walks(id)) && told.iter().filter(|(id, ..)| walks(id)).all(|(_, saved, side)| differs(saved, side)) {
+            used.extend(sides.keys().cloned());
+            tails += 1;
+        }
+    }
+    want.keys().all(|id| used.contains(*id)).then_some(Parts { kept, tails })
+}
+
+/// Whether the region the saved sides `want` name has a part folded over past a corner in
+/// `sketch` ([`Parts::tails`]) that a saved curve was seen on and not on a kept region: the sketch
+/// where the rule below would warn that a curve turned past a corner and left the region.
+fn has_tail(sketch: &solidcraft_sketch::Sketch, want: &std::collections::BTreeMap<&str, CurveSide>) -> bool {
+    region_parts(sketch, want)
+        .is_some_and(|parts| parts.tails > 0 && want.keys().any(|id| !parts.kept.iter().any(|(_, curves)| curves.contains(*id))))
+}
+
+/// The rule for a region a size edit turned past a corner: the saved curves alone bound the region
+/// as a kept part and a folded tail (every curve in one or the other). One kept part is what is
+/// left of the region; two or more are a refusal, unless the pick comes from a design saved before
+/// that (`before_two_parts`), which goes on to the rules after this one. `None` where the rule does
+/// not apply.
+fn turned_region(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, CurveSide>, before_two_parts: bool) -> Option<Turned> {
+    if ss.profiles.len() > 10_000 {
+        return None;
+    }
+    let parts = region_parts(&ss.sketch, want)?;
+    if parts.tails == 0 {
+        return None;
+    }
+    // One kept region is what is left. Where several are, the one that lacks at most one saved curve
+    // (a side that ran out past a corner takes one curve away) when no other does; otherwise the
+    // outline fell apart into parts and none is the picked one.
+    let chosen = match parts.kept.as_slice() {
+        [] => return None,
+        [one] => one,
+        many => {
+            let mut near = many.iter().filter(|(_, curves)| curves.len() + 1 >= want.len());
+            match (near.next(), near.next()) {
+                (Some(one), None) => one,
+                _ if before_two_parts => return None,
+                _ => return Some(Turned::TwoParts),
+            }
+        }
+    };
+    let (region, curves) = chosen;
+    let gone: Vec<String> = want.keys().filter(|id| !curves.contains(**id)).map(|id| (*id).to_string()).collect();
+    if gone.is_empty() {
+        return None;
+    }
+    let pieces = joined_pieces(ss, |profile| region.contains(profile.region.interior_point()), |id| want.contains_key(id));
+    if pieces.is_empty() {
+        return None;
+    }
+    let all: Vec<String> = want.keys().map(|id| (*id).to_string()).collect();
+    let note = format!(
+        "no profile of {} is bounded by exactly {} any more ({} turned past a corner and left it); using the part of it that is left ({ISLANDS})",
+        ss.name,
+        quoted(&all),
+        quoted(&gone)
+    );
+    Some(Turned::Kept { pieces, note })
+}
+
+/// The refusal of a pick that two parts of its region are left of.
+fn two_parts_error(ss: &SolvedSketch, curves: &[String]) -> DocError {
+    DocError::Invalid(format!(
+        "two parts of the region of {} bounded by {} are left after the change; pick again",
+        ss.name,
+        quoted(&solidcraft_sketch::distinct_curves(curves))
+    ))
+}
+
+/// For a feature's profile pick, whether the region it names shows the turn of a line that a size
+/// edit turned round (`turned`, curve ids): the region has a part folded over past a corner (and a
+/// saved curve left it) before the edit or after it. `None` when the pick has no saved sides or no curve it names is
+/// one of `turned`. A pick of several loops shows it when every loop that names a turned line does.
+pub fn pick_shows_turn(
+    before: &solidcraft_sketch::Sketch,
+    after: &solidcraft_sketch::Sketch,
+    selection: &ProfileSel,
+    turned: &[String],
+) -> Option<bool> {
+    let mut asked: Option<bool> = None;
+    let mut ask = |sided: &[SidedCurve]| {
+        if !sided.iter().any(|s| turned.contains(&s.curve)) {
+            return;
+        }
+        let want: std::collections::BTreeMap<&str, CurveSide> = sided.iter().map(|s| (s.curve.as_str(), s.side)).collect();
+        let shown = has_tail(before, &want) || has_tail(after, &want);
+
+        asked = Some(asked.unwrap_or(true) && shown);
+    };
+    fn walk(selection: &ProfileSel, ask: &mut dyn FnMut(&[SidedCurve])) {
+        match selection {
+            ProfileSel::Curves { loops, sides, .. } => {
+                for k in 0..loops.len() {
+                    if let Some(sided) = saved_sides(loops, sides, k) {
+                        ask(sided);
+                    }
+                }
+            }
+            ProfileSel::SidedCurves { loops, .. } => loops.iter().for_each(|sided| ask(sided)),
+            ProfileSel::Mixed { picks } => picks.iter().for_each(|pick| walk(pick, ask)),
+            _ => {}
+        }
+    }
+    walk(selection, &mut ask);
+    asked
+}
+
 fn sided_names(want: &std::collections::BTreeMap<&str, CurveSide>) -> String {
     let side = |side: &CurveSide| match side {
         CurveSide::Inside => "inside",
@@ -1187,7 +1365,7 @@ fn sided_names(want: &std::collections::BTreeMap<&str, CurveSide>) -> String {
 /// profile that shares the most of the saved curves on the same sides, at least half of them, and
 /// lies on the other side of none; of those, the one with the fewest curves the loop did not have.
 /// A tie is an error. Two loops that land in one profile take it once.
-fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option<&mut Vec<String>>) -> Result<Vec<usize>> {
+fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], before_two_parts: bool, mut notes: Option<&mut Vec<String>>) -> Result<Vec<usize>> {
     use std::collections::BTreeMap;
     if loops.is_empty() || loops.len() > MAX_SELECTIONS || ss.profiles.len() > 10_000 {
         return Err(DocError::Invalid("a sided profile selection needs 1 to 128 profiles".into()));
@@ -1216,6 +1394,20 @@ fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option
                         }
                     }
                     continue;
+                }
+                // Part of the region turned past a corner: what is left of it.
+                match turned_region(ss, &want, before_two_parts) {
+                    Some(Turned::Kept { pieces, note }) => {
+                        notes.push(note);
+                        for index in pieces {
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                        }
+                        continue;
+                    }
+                    Some(Turned::TwoParts) => return Err(two_parts_error(ss, &want.keys().map(|id| (*id).to_string()).collect::<Vec<_>>())),
+                    None => {}
                 }
                 let (index, shared) = sided_fallback(&sides, &want).ok_or_else(lost)?;
                 notes.push(format!(
@@ -1396,7 +1588,7 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
     // Loops of offset associations keep their saved form alone: their roles are renamed by the
     // offset, so sides saved against today's names could name other curves later.
     let sides = picked_sides(ss, &picked, &loops, &offset_loops);
-    Ok(ProfileSel::Curves { loops, sides })
+    Ok(ProfileSel::Curves { loops, sides, before_two_parts: false })
 }
 
 #[cfg(test)]
@@ -1548,11 +1740,13 @@ mod tests {
         // checks the exact rounded geometry independently of that tessellation.
         assert!((volume - 2. * rounded_area).abs() < 0.002, "{volume}");
         assert!(
-            crate::select_profiles(solved, &ProfileSel::Curves { loops: vec![created.curves.clone()], sides: Vec::new() }).is_err(),
+            crate::select_profiles(solved, &ProfileSel::Curves { loops: vec![created.curves.clone()], sides: Vec::new(), before_two_parts: false })
+                .is_err(),
             "partial old active set must not expand after resurrection"
         );
         assert_eq!(
-            profile_selection_indices(solved, &ProfileSel::Curves { loops: vec![original_roles], sides: Vec::new() }).unwrap(),
+            profile_selection_indices(solved, &ProfileSel::Curves { loops: vec![original_roles], sides: Vec::new(), before_two_parts: false })
+                .unwrap(),
             profile_selection_indices(solved, &selection).unwrap()
         );
         let reopened = crate::Document::from_json(&document.to_json()).unwrap();
@@ -1583,7 +1777,7 @@ mod tests {
         assert_eq!(capture_profile_selection(&ss, &indices).unwrap(), selection);
         let points = ProfileSel::Points { points: vec![Vec2::new(0., 0.); 600] };
         assert_eq!(profile_selection_indices(&ss, &points).unwrap(), indices);
-        let curves = ProfileSel::Curves { loops: vec![vec!["circle".into()]; 600], sides: Vec::new() };
+        let curves = ProfileSel::Curves { loops: vec![vec!["circle".into()]; 600], sides: Vec::new(), before_two_parts: false };
         let regions = crate::select_profiles(&ss, &curves).unwrap();
         assert_eq!(regions.len(), 600);
         assert!(regions.iter().all(|region| (region.area() - std::f64::consts::PI * 9.).abs() < 1e-9));
@@ -1654,7 +1848,7 @@ mod tests {
         assert!(matches!(&within, ProfileSel::WholeBoundaries { profiles } if profiles.len() == MAX_SELECTIONS), "{within:?}");
         // One more is saved by its curves, one ellipse a profile, and names the same profiles.
         let beyond = capture_profile_selection(&ss, &all).unwrap();
-        let ProfileSel::Curves { loops, sides } = &beyond else { panic!("{beyond:?}") };
+        let ProfileSel::Curves { loops, sides, .. } = &beyond else { panic!("{beyond:?}") };
         assert!(loops.len() == count && loops.iter().all(|curves| curves.len() == 1) && sides.is_empty(), "{beyond:?}");
         assert_eq!(profile_selection_indices(&ss, &beyond).unwrap(), all);
         let regions = crate::select_profiles(&ss, &beyond).unwrap();
@@ -1775,9 +1969,75 @@ mod tests {
         SolvedSketch { feature: 1, name: "S".into(), plane: Plane::XY, sketch, report, profiles, profiles_3d: Vec::new(), ends: Default::default() }
     }
 
+    /// A closed polygon of lines `l1`.. drawn one after the other.
+    fn solved_polygon(corners: &[[f64; 2]]) -> SolvedSketch {
+        let mut sketch = Sketch::new();
+        let points: Vec<_> = corners.iter().map(|c| sketch.add_point(Vec2::new(c[0], c[1]), None).unwrap()).collect();
+        for index in 0..corners.len() {
+            sketch.add_line_pts(points[index], points[(index + 1) % corners.len()], Some(&format!("l{}", index + 1))).unwrap();
+        }
+        let report = solve(&mut sketch);
+        let profiles = find_profiles(&sketch);
+        SolvedSketch { feature: 1, name: "S".into(), plane: Plane::XY, sketch, report, profiles, profiles_3d: Vec::new(), ends: Default::default() }
+    }
+
+    /// A pick of the whole polygon of `n` lines drawn counter-clockwise: the region lies left of each.
+    fn left_of_all(n: usize, before_two_parts: bool) -> ProfileSel {
+        let ids: Vec<String> = (1..=n).map(|i| format!("l{i}")).collect();
+        let sided = ids.iter().map(|id| SidedCurve { curve: id.clone(), side: CurveSide::Left }).collect();
+        ProfileSel::Curves { loops: vec![ids], sides: vec![sided], before_two_parts }
+    }
+
+    #[test]
+    fn a_line_turned_past_a_corner_leaves_the_part_that_is_left_with_a_warning() {
+        // The lowered end of a plate: the top edge now crosses the bottom edge, and the part
+        // folded over below it carries the end line. Of the two parts only one lies on the saved sides.
+        let plate = solved_polygon(&[[0., 0.], [20., 0.], [20., -5.], [0., 10.]]);
+        let pick = left_of_all(4, false);
+        let (indices, notes) = profile_selection_indices_lenient(&plate, &pick).unwrap();
+        let area: f64 = crate::select_profiles(&plate, &pick).unwrap().iter().map(|region| region.area()).sum();
+        assert!((area - 0.5 * 10.0 * (20.0 * 10.0 / 15.0)).abs() < 1e-6, "{area} {indices:?}");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("past a corner") && notes[0].contains("`l2`") && !notes[0].contains("`l4` turned"), "{}", notes[0]);
+        // An older pick takes it the same way.
+        let (_, older) = profile_selection_indices_lenient(&plate, &left_of_all(4, true)).unwrap();
+        assert_eq!(older, notes);
+        // A sketch that did not turn has no note.
+        let straight = solved_polygon(&[[0., 0.], [20., 0.], [20., 10.], [0., 10.]]);
+        assert!(profile_fallback_notes(&straight, &pick).is_empty());
+    }
+
+    #[test]
+    fn a_region_with_two_parts_left_is_refused_for_a_new_pick_and_built_for_an_older_one() {
+        let waist = [[60., 60.], [100., 60.], [74., 80.], [100., 100.], [60., 100.], [75., 80.]];
+        let pulled = solved_polygon(&waist);
+        let refused = profile_selection_indices_lenient(&pulled, &left_of_all(6, false)).unwrap_err().to_string();
+        assert!(refused.contains("two parts") && refused.contains("pick again"), "{refused}");
+        let (indices, notes) = profile_selection_indices_lenient(&pulled, &left_of_all(6, true)).unwrap();
+        assert!(!indices.is_empty() && notes.iter().all(|n| n.contains("any more")), "{indices:?} {notes:?}");
+        // Before the lines crossed, the same pick is found exactly.
+        let apart = solved_polygon(&[[60., 60.], [100., 60.], [85., 80.], [100., 100.], [60., 100.], [75., 80.]]);
+        assert!(profile_fallback_notes(&apart, &left_of_all(6, false)).is_empty());
+    }
+
+    #[test]
+    fn a_pick_that_shows_a_turn_is_told_from_one_that_does_not() {
+        let before = solved_polygon(&[[0., 0.], [20., 0.], [20., 10.], [0., 10.]]);
+        let after = solved_polygon(&[[0., 0.], [20., 0.], [20., -5.], [0., 10.]]);
+        let pick = left_of_all(4, false);
+        let turned = vec!["l2".to_string()];
+        assert_eq!(pick_shows_turn(&before.sketch, &after.sketch, &pick, &turned), Some(true));
+        assert_eq!(pick_shows_turn(&after.sketch, &before.sketch, &pick, &turned), Some(true), "the way back shows it too");
+        assert_eq!(pick_shows_turn(&before.sketch, &before.sketch, &pick, &turned), Some(false), "no part is folded over before or after");
+        assert_eq!(pick_shows_turn(&before.sketch, &after.sketch, &pick, &["other".to_string()]), None, "a line that is in no pick is not asked");
+        let without = ProfileSel::Curves { loops: vec![vec!["l1".into(), "l2".into()]], sides: Vec::new(), before_two_parts: false };
+        assert_eq!(pick_shows_turn(&before.sketch, &after.sketch, &without, &turned), None, "no saved sides, no tail");
+    }
+
     #[test]
     fn a_split_loop_falls_back_to_its_pieces_only_when_evaluating() {
-        let loops = ProfileSel::Curves { loops: vec![vec!["a".into(), "b".into(), "c".into(), "d".into()]], sides: Vec::new() };
+        let loops =
+            ProfileSel::Curves { loops: vec![vec!["a".into(), "b".into(), "c".into(), "d".into()]], sides: Vec::new(), before_two_parts: false };
         let split = solved_square(&[("cut", [4., 0., 4., 10.])]);
         assert_eq!(split.profiles.len(), 2);
         assert!(profile_selection_indices(&split, &loops).is_err(), "a command's pick stays exact");
@@ -1790,7 +2050,11 @@ mod tests {
         // Exact matches have no note; a loop sharing under half its curves matches nothing.
         let whole = solved_square(&[]);
         assert!(profile_fallback_notes(&whole, &loops).is_empty());
-        let few = ProfileSel::Curves { loops: vec![vec!["a".into(), "x".into(), "y".into(), "z".into(), "w".into()]], sides: Vec::new() };
+        let few = ProfileSel::Curves {
+            loops: vec![vec!["a".into(), "x".into(), "y".into(), "z".into(), "w".into()]],
+            sides: Vec::new(),
+            before_two_parts: false,
+        };
         assert!(crate::select_profiles(&whole, &few).is_err());
     }
 
@@ -1800,7 +2064,7 @@ mod tests {
         let ss = solved_square(&[]);
         // A circle saved as its two pieces, then deleted.
         let gone = vec!["e".to_string(), "e".into()];
-        let both = ProfileSel::Curves { loops: vec![gone.clone(), square()], sides: Vec::new() };
+        let both = ProfileSel::Curves { loops: vec![gone.clone(), square()], sides: Vec::new(), before_two_parts: false };
         assert!(profile_selection_indices(&ss, &both).is_err(), "a command's pick stays exact");
         let (indices, notes) = profile_selection_indices_lenient(&ss, &both).unwrap();
         assert_eq!(indices, vec![0]);
@@ -1813,13 +2077,13 @@ mod tests {
         assert_eq!(profile_fallback_notes(&ss, &both), notes);
         let mixed = ProfileSel::Mixed {
             picks: vec![
-                ProfileSel::Curves { loops: vec![gone.clone()], sides: Vec::new() },
-                ProfileSel::Curves { loops: vec![square()], sides: Vec::new() },
+                ProfileSel::Curves { loops: vec![gone.clone()], sides: Vec::new(), before_two_parts: false },
+                ProfileSel::Curves { loops: vec![square()], sides: Vec::new(), before_two_parts: false },
             ],
         };
         assert_eq!(profile_selection_indices_lenient(&ss, &mixed).unwrap().0, vec![0]);
         // Nothing left: the error for the deleted loop stands.
-        let alone = ProfileSel::Curves { loops: vec![gone], sides: Vec::new() };
+        let alone = ProfileSel::Curves { loops: vec![gone], sides: Vec::new(), before_two_parts: false };
         let error = crate::select_profiles(&ss, &alone).unwrap_err().to_string();
         assert!(error.contains("no profile of S is bounded by exactly the curves"), "{error}");
     }
@@ -1845,7 +2109,7 @@ mod tests {
         assert!(solved.sketch.offset_boundary_for_curves(&profile.outer_curves).is_err(), "strict association identity still refuses repeated roles");
         let selection = capture_profile_selection(solved, &[index]).unwrap();
         assert!(matches!(&selection, ProfileSel::WholeBoundaries { profiles } if profiles.len() == 1 && profiles[0].holes.len() == 1));
-        let legacy_spans = ProfileSel::Curves { loops: vec![profile.outer_curves.clone()], sides: Vec::new() };
+        let legacy_spans = ProfileSel::Curves { loops: vec![profile.outer_curves.clone()], sides: Vec::new(), before_two_parts: false };
         assert_eq!(profile_selection_indices(solved, &legacy_spans).unwrap(), vec![index]);
         let legacy_roundtrip: ProfileSel = serde_json::from_str(&serde_json::to_string(&legacy_spans).unwrap()).unwrap();
         assert_eq!(legacy_roundtrip, legacy_spans, "ordinary legacy span multiplicities remain serialized exactly");

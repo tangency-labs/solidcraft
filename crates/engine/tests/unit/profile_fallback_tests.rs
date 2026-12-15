@@ -1157,8 +1157,42 @@ fn dimensioned_polygon(points: &[[f64; 2]], parameter: (&str, &str), dims: &[(us
         }
     }
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"distance": "5 mm", "profiles": [profile], "name": "E1"}));
+    // A profile that names its type is a whole pick (by the sides of its curves); any other is one entry.
+    if profile.get("type").is_some() {
+        run(&mut s, "solid.extrude", json!({"distance": "5 mm", "profiles": profile, "exact_regions": true, "name": "E1"}));
+    } else {
+        run(&mut s, "solid.extrude", json!({"distance": "5 mm", "profiles": [profile], "name": "E1"}));
+    }
     s
+}
+
+/// The pick by the sides of the first `n` lines of a polygon drawn counter-clockwise.
+fn sided(n: usize) -> Value {
+    json!({"type": "sided_curves", "loops": [(1..=n).map(|i| json!({"curve": format!("l{i}"), "side": "left"})).collect::<Vec<_>>()]})
+}
+
+/// Make every pick of the design one saved before the two-parts rule: the saved value that says the
+/// pick comes from an older file (as the format step does when such a design is opened).
+fn from_an_older_file(s: &mut Session) {
+    fn mark(value: &mut Value) -> usize {
+        match value {
+            Value::Object(map) => {
+                let has_sides = matches!(map.get("type").and_then(Value::as_str), Some("curves" | "sided_curves"));
+                let mut marked = 0;
+                if has_sides {
+                    map.insert("before_two_parts".into(), Value::Bool(true));
+                    marked += 1;
+                }
+                marked + map.values_mut().map(mark).sum::<usize>()
+            }
+            Value::Array(items) => items.iter_mut().map(mark).sum(),
+            _ => 0,
+        }
+    }
+    let id = s.doc.find_feature("E1").unwrap().id;
+    let mut kind = serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap();
+    assert!(mark(&mut kind) > 0, "the pick has a curve form to mark: {kind}");
+    s.doc_mut().feature_mut(id).unwrap().kind = serde_json::from_value(kind).unwrap();
 }
 
 /// A size change leaves the pick with no region the new rules can tell: the program builds the
@@ -1187,6 +1221,7 @@ fn a_waist_pulled_apart_builds_the_older_choice_with_its_warning() {
         // t = (75 - W) / (115 - W) from where the lower bends meet. The pick keeps both triangles.
         for (size, w) in [("74 mm", 74.0), ("70 mm", 70.0)] {
             let mut s = dimensioned_polygon(&points, ("W", "85 mm"), &[(2, "x", "W")], profile.clone());
+            from_an_older_file(&mut s);
             let area = 20.0 * (75.0 - w) * (75.0 - w) / (115.0 - w);
             assert_older_choice_warns(&mut s, "W", size, area);
         }
@@ -1201,6 +1236,7 @@ fn a_design_whose_pick_took_the_older_choice_reopens_the_same() {
     let points = [[60., 60.], [100., 60.], [85., 80.], [100., 100.], [60., 100.], [75., 80.]];
     let curves = json!(["l1", "l2", "l3", "l4", "l5", "l6"]);
     let mut s = dimensioned_polygon(&points, ("W", "85 mm"), &[(2, "x", "W")], json!({"curves": curves}));
+    from_an_older_file(&mut s);
     let picked = serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap();
     assert_older_choice_warns(&mut s, "W", "74 mm", 20.0 * 1.0 / 41.0);
     assert_eq!(serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap(), picked, "the saved pick is not rewritten");
@@ -1218,6 +1254,7 @@ fn a_saved_file_whose_pick_took_the_older_choice_opens_the_same() {
     let points = [[60., 60.], [100., 60.], [85., 80.], [100., 100.], [60., 100.], [75., 80.]];
     let curves = json!(["l1", "l2", "l3", "l4", "l5", "l6"]);
     let mut s = dimensioned_polygon(&points, ("W", "85 mm"), &[(2, "x", "W")], json!({"curves": curves}));
+    from_an_older_file(&mut s);
     let kind = |s: &Session| serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap();
     let picked = kind(&s);
     assert_older_choice_warns(&mut s, "W", "74 mm", 20.0 / 41.0);
@@ -1251,30 +1288,6 @@ fn a_saved_file_whose_pick_took_the_older_choice_opens_the_same() {
     assert_eq!(kind(&s), picked, "opened in the same document");
     assert_eq!(result(&s, "E1"), warning);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A plate whose right side is five short lines: the top corner is lowered below the bottom edge, so
-/// the side turns over. The pick keeps building the part the older rule took, with its warning.
-#[test]
-fn a_side_of_five_short_lines_turned_over_builds_the_older_choice_with_its_warning() {
-    let points = [[60., 60.], [80., 60.], [80.6, 62.], [81., 64.], [81., 66.], [80.6, 68.], [80., 70.], [60., 70.]];
-    let rows: Vec<(usize, String)> = (1..=4).map(|k| (k + 1, format!("60 mm + (H - 60 mm) * {k}/5"))).collect();
-    let mut dims: Vec<(usize, &str, &str)> = rows.iter().map(|(i, e)| (*i, "y", e.as_str())).collect();
-    dims.push((6, "y", "H"));
-    let curves = json!(["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8"]);
-    for profile in [json!({"curves": curves}), json!({"point": [65, 62]})] {
-        // With the corner at (80, H) the top edge runs from it to (60, 70) and crosses the bottom
-        // edge (y = 60); the pick keeps the piece the side closes below that edge: the polygon from
-        // that crossing along the bottom, down the four short lines to (80, H) (shoelace).
-        for (size, h) in [("58.5 mm", 58.5), ("40 mm", 40.0)] {
-            let mut s = dimensioned_polygon(&points, ("H", "70 mm"), &dims, profile.clone());
-            let cross = 80.0 - 20.0 * (60.0 - h) / (70.0 - h);
-            let ys: Vec<f64> = (1..=4).map(|k| 60.0 + (h - 60.0) * f64::from(k) / 5.0).collect();
-            let corners = [[cross, 60.0], [80.0, 60.0], [80.6, ys[0]], [81.0, ys[1]], [81.0, ys[2]], [80.6, ys[3]], [80.0, h]];
-            let twice: f64 = (0..corners.len()).map(|i| corners[i][0] * corners[(i + 1) % 7][1] - corners[(i + 1) % 7][0] * corners[i][1]).sum();
-            assert_older_choice_warns(&mut s, "H", size, twice.abs() / 2.0);
-        }
-    }
 }
 
 /// A half disc picked by its point, a line drawn under it, and then a cut across its own half: the
@@ -1325,5 +1338,195 @@ fn a_rectangle_cut_by_a_line_and_turned_over_builds_the_older_choice_with_its_wa
         assert_eq!(error, None, "cut at {cut}: refused");
         assert!(warning.is_some_and(|w| w.contains("is cut by another curve now")), "cut at {cut}: built without the warning");
         assert!((volume(&s) - 1000.0).abs() < 0.5, "cut at {cut}: {}", volume(&s));
+    }
+}
+
+/// The plate of `a_plate_whose_end_is_lowered...`: 20 wide, 10 high, its right end `(80, H)` lowered to `H`.
+fn lowered_plate(profile: Value) -> Session {
+    dimensioned_polygon(&[[60., 60.], [80., 60.], [80., 70.], [60., 70.]], ("H", "70 mm"), &[(2, "y", "H")], profile)
+}
+
+/// The triangle the sloped top closes with the bottom edge and the left wall, 5 mm thick, once the
+/// right end is below the bottom edge (shoelace: base 200 / (70 - H) mm, height 10 mm).
+fn triangle_volume(h: f64) -> f64 {
+    0.5 * 10.0 * (200.0 / (70.0 - h)) * 5.0
+}
+
+/// The saved pick of the two kinds that tell sides, and by point (which is saved by curves).
+fn picks(n: usize) -> Vec<Value> {
+    let curves: Vec<String> = (1..=n).map(|i| format!("l{i}")).collect();
+    vec![json!({"curves": curves}), sided(n), json!({"point": [65, 62]})]
+}
+
+/// A plate whose right end is lowered below the bottom edge: the right side and the top cross the
+/// bottom edge, and the saved curves alone close the triangle on their saved sides, with the piece
+/// folded over past the corner beside it. The pick takes the triangle, and goes back to the whole
+/// plate when the end is raised.
+#[test]
+fn a_plate_whose_end_is_lowered_below_its_bottom_edge_keeps_the_triangle_and_comes_back() {
+    for profile in picks(4) {
+        let mut s = lowered_plate(profile.clone());
+        assert!((volume(&s) - 1000.0).abs() < 1e-6, "drawn: {}", volume(&s));
+        for h in [59.99, 58.5, 40.0] {
+            run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+            let (error, _) = result(&s, "E1");
+            assert_eq!(error, None, "{profile} at {h}: refused");
+            assert!((volume(&s) - triangle_volume(h)).abs() < 0.01, "{profile} at {h}: built {}, expected {}", volume(&s), triangle_volume(h));
+            run(&mut s, "parameters.change", json!({"name": "H", "expression": "70 mm"}));
+            assert_eq!(result(&s, "E1"), (None, None), "{profile} back from {h}");
+            assert!((volume(&s) - 1000.0).abs() < 1e-6, "{profile} back from {h}: {}", volume(&s));
+        }
+    }
+}
+
+/// A plate whose right side is five short lines, the top corner lowered below the bottom edge: the
+/// side turns over and the piece folded past the corner has seven of the eight curves, but the part
+/// the pick means is the triangle the other three close. One part is left, so it is taken, and the
+/// warning names the five lines that left. A pick from an older file takes it the same way.
+#[test]
+fn a_side_of_five_short_lines_turned_over_builds_the_part_that_is_left_with_its_warning() {
+    let points = [[60., 60.], [80., 60.], [80.6, 62.], [81., 64.], [81., 66.], [80.6, 68.], [80., 70.], [60., 70.]];
+    let rows: Vec<(usize, String)> = (1..=4).map(|k| (k + 1, format!("60 mm + (H - 60 mm) * {k}/5"))).collect();
+    let mut dims: Vec<(usize, &str, &str)> = rows.iter().map(|(i, e)| (*i, "y", e.as_str())).collect();
+    dims.push((6, "y", "H"));
+    for profile in picks(8) {
+        for older in [false, true] {
+            for h in [58.5, 40.0] {
+                let mut s = dimensioned_polygon(&points, ("H", "70 mm"), &dims, profile.clone());
+                if older {
+                    from_an_older_file(&mut s);
+                }
+                run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+                let (error, warning) = result(&s, "E1");
+                let label = format!("{profile}, older {older}, H {h}");
+                assert_eq!(error, None, "{label}: refused");
+                let warning = warning.unwrap_or_default();
+                assert!(
+                    warning.contains("past a corner") && ["l2", "l3", "l4", "l5", "l6"].iter().all(|id| warning.contains(id)),
+                    "{label}: {warning:?}"
+                );
+                assert!((volume(&s) - triangle_volume(h)).abs() < 0.01, "{label}: built {}, expected {}", volume(&s), triangle_volume(h));
+            }
+        }
+    }
+}
+
+/// A waist pulled apart leaves two real parts of the picked region. A new pick is refused and asks
+/// for a new pick (it never builds one of the two, however much larger it is); a pick from an older
+/// file builds what it built before, with its warning.
+#[test]
+fn a_waist_pulled_apart_refuses_a_new_pick_and_asks_for_another() {
+    let points = [[60., 60.], [100., 60.], [85., 80.], [100., 100.], [60., 100.], [75., 80.]];
+    for profile in [json!({"curves": ["l1", "l2", "l3", "l4", "l5", "l6"]}), sided(6)] {
+        for size in ["74 mm", "70 mm"] {
+            let mut s = dimensioned_polygon(&points, ("W", "85 mm"), &[(2, "x", "W")], profile.clone());
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": size}));
+            let (error, warning) = result(&s, "E1");
+            let error = error.unwrap_or_default();
+            assert!(error.contains("two parts") && error.contains("pick again"), "{profile} at {size}: {error:?} {warning:?}");
+            assert!(s.model.state().bodies.is_empty(), "{profile} at {size}: a body was built");
+        }
+    }
+}
+
+/// The region of a sketch that a size edit turned over keeps its pick once the size goes back.
+#[test]
+fn a_waist_pick_refused_for_two_parts_builds_again_when_the_size_goes_back() {
+    let points = [[60., 60.], [100., 60.], [85., 80.], [100., 100.], [60., 100.], [75., 80.]];
+    let mut s = dimensioned_polygon(&points, ("W", "85 mm"), &[(2, "x", "W")], sided(6));
+    let whole = volume(&s);
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "74 mm"}));
+    assert!(result(&s, "E1").0.is_some());
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "85 mm"}));
+    assert_eq!(result(&s, "E1"), (None, None));
+    assert!((volume(&s) - whole).abs() < 1e-6, "{} against {whole}", volume(&s));
+}
+
+/// A disc and a chord across it: the chord's ends are held by two construction lines of length `A`
+/// from two fixed points, and a fixed point 5 mm from the chord gives it a side. The large piece of
+/// the disc is picked by the sides of its circle and the chord.
+fn chord_across_a_disc() -> Session {
+    let mut s = crate::session();
+    let k = |name: &str| format!("sketch.constraint.{name}");
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "60 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 30}));
+    run(&mut s, &k("fix"), json!({"entity": "c1", "fixed": true}));
+    run(&mut s, "sketch.point", json!({"point": [0, 110]}));
+    run(&mut s, &k("fix"), json!({"entity": "p1", "fixed": true}));
+    run(&mut s, "sketch.point", json!({"point": [200, 110]}));
+    run(&mut s, &k("fix"), json!({"entity": "p2", "fixed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 110], [140, 110]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 110], [60, 110]], "construction": true}));
+    run(&mut s, &k("coincident"), json!({"a": "l2.start", "b": "p1"}));
+    run(&mut s, &k("coincident"), json!({"a": "l2.end", "b": "l1.start"}));
+    run(&mut s, &k("horizontal_vertical"), json!({"line": "l2", "mode": "horizontal"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "type": "length", "value": "A"}));
+    run(&mut s, "sketch.line", json!({"points": [[200, 110], [140, 110]], "construction": true}));
+    run(&mut s, &k("coincident"), json!({"a": "l3.start", "b": "p2"}));
+    run(&mut s, &k("coincident"), json!({"a": "l3.end", "b": "l1.end"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "type": "length", "value": "A"}));
+    run(&mut s, "sketch.point", json!({"point": [100, 115]}));
+    run(&mut s, &k("fix"), json!({"entity": "p3", "fixed": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p3", "l1"], "type": "distance", "value": "5 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pick = json!({"type": "sided_curves", "loops": [[{"curve": "c1", "side": "inside"}, {"curve": "l1", "side": "right"}]]});
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S1", "profiles": pick, "exact_regions": true, "distance": "10 mm", "operation": "new", "name": "E1"}),
+    );
+    s
+}
+
+/// A line that turns round while no pick shows the turn is not a turn the pick can follow: the edit
+/// is refused as before the walk, and the body stays as it was.
+#[test]
+fn a_size_that_turns_a_chord_round_is_refused_when_the_pick_does_not_show_the_turn() {
+    for path in [&["95", "140"][..], &["95", "120"], &["99.9", "127"], &["99.9", "140"], &["127"]] {
+        let mut s = chord_across_a_disc();
+        let drawn = volume(&s);
+        let mut last = drawn;
+        let mut shown = result(&s, "E1");
+        for (n, size) in path.iter().enumerate() {
+            let outcome = s.execute("parameters.change", &json!({"name": "A", "expression": format!("{size} mm")}));
+            if n + 1 < path.len() {
+                outcome.unwrap_or_else(|e| panic!("{path:?}: {size} refused: {e}"));
+                last = volume(&s);
+                shown = result(&s, "E1");
+            } else {
+                let error = outcome.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(error.contains("the values were not changed"), "{path:?}: {size} was accepted: {error:?}");
+                assert!((volume(&s) - last).abs() < 1e-6, "{path:?}: the body changed to {}", volume(&s));
+                assert_eq!(result(&s, "E1"), shown, "{path:?}: the feature keeps what it showed");
+            }
+        }
+    }
+}
+
+/// The tangent shape: a line held tangent to a small circle by a size H, closing the disc's large
+/// piece. H goes up through the point where the line turns and comes back: the turn shows in the
+/// region on the way out and the way back, so both edits are accepted, and the pick is the large
+/// piece again at the size it was drawn.
+#[test]
+fn a_line_that_turns_with_its_size_and_turns_back_is_followed_by_the_pick() {
+    const SHAPE: &str = include_str!("profile_fallback_tangent.json");
+    let commands: Vec<Value> = serde_json::from_str(SHAPE).unwrap();
+    let build = || {
+        let mut s = crate::session();
+        for c in &commands {
+            run(&mut s, c["command"].as_str().unwrap(), c["params"].clone());
+        }
+        s
+    };
+    let mut s = build();
+    let drawn = volume(&s);
+    assert_eq!(result(&s, "Extrude1"), (None, None));
+    for h in ["18.7", "19", "22", "26", "30", "32"] {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+        assert_eq!(result(&s, "Extrude1").0, None, "H {h}: refused");
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": "10 mm"}));
+        assert_eq!(result(&s, "Extrude1"), (None, None), "back from {h}");
+        assert!((volume(&s) - drawn).abs() < 1e-6, "back from {h}: {} against {drawn}", volume(&s));
     }
 }
