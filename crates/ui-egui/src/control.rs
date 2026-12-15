@@ -391,9 +391,10 @@ fn save_command(step: &Value) -> Option<&'static str> {
     matches!(id, "file.save" | "file.save_as").then_some(id)
 }
 
-/// A batch step's parameters: missing or null is no parameters.
-fn step_params(step: &Value) -> Value {
-    step.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}))
+/// A batch step's parameters: missing or null is no parameters; text or a list is refused.
+fn step_params(step: &Value) -> Result<Value, String> {
+    let p = solidcraft_engine::step_params(step).map_err(|e| e.to_string())?;
+    Ok(if p.is_null() { json!({}) } else { p })
 }
 
 /// Most steps in one `engine.batch` (as in the MCP `batch` tool).
@@ -458,7 +459,8 @@ fn form_validation_refusal(app: &SolveApp, steps: &[Value]) -> Option<&'static s
 
 /// `engine.batch {commands, rollback?, timings?, profile?}`: the steps in one request, so in one
 /// frame (#743). With `timings` the reply adds each step's time and `total_ms`, with `profile`
-/// each step's kernel share too (`solidcraft_engine::timing`, #1833). Each
+/// each step's kernel share too (`solidcraft_engine::timing`, #1833); a reading answered ahead on
+/// a copy ([`crate::control_job::ReadAnswers`]) reports the copy's time, which `total_ms` counts. Each
 /// step runs as `engine.execute` runs it; the first failure stops the batch and, with
 /// `rollback` (the default), the design goes back to its checkpoint. Step failures are part of
 /// the reply; refusals (`engine.batch unavailable: …`) come before anything runs, so the client
@@ -497,7 +499,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
         let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
-            let result = command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| execute(app, id, step_params(step)));
+            let result = command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| execute(app, id, step_params(step)?));
             match result {
                 Ok(result) => results.push(result),
                 Err(error) => return ok(solidcraft_engine::panels::commands::sequential_failure(i, command(step), error, results)),
@@ -551,6 +553,8 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     let timed = profile || q.timings;
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
+    // The time of the readings answered ahead on a copy, before the run here (in `total_ms`).
+    let mut ahead_ms = 0.0;
     let checkpoint = if rollback { app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
@@ -597,12 +601,15 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
             after_deferred = deferring;
             app.session.set_defer_edit_refreshes(deferring);
             let (r, took) = timing::time(profile, || match command(step) {
-                Some(id) => execute(app, id, step_params(step)),
+                Some(id) => step_params(step).and_then(|p| execute(app, id, p)),
                 None => Err("missing `command`".to_string()),
             });
             app.session.set_defer_edit_refreshes(false);
+            // A reading answered ahead on a copy reports the copy's time.
+            let ahead = app.read_answers.as_ref().and_then(|answers| answers.took_ahead());
+            ahead_ms += ahead.map_or(0.0, |ahead| ahead.ms);
             if timed {
-                rows.push(took.to_json(i, command(step).unwrap_or_default()));
+                rows.push(crate::control_job::step_timing(took, ahead, profile, i, command(step).unwrap_or_default()));
             }
             match r {
                 Ok(v) => {
@@ -642,7 +649,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                     let failed = json!({"index": i, "command": command(step), "error": e});
                     // `rolled_back`: the design really is back at its checkpoint.
                     let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
-                    return ok(with_timings(reply, timed, rows, clock.ms()));
+                    return ok(with_timings(reply, timed, rows, clock.ms() + ahead_ms));
                 }
             }
         }
@@ -660,7 +667,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
         failing_before.add_to(&app.session, json!({"completed": results.len(), "results": results, "undone": 0})),
         timed,
         rows,
-        clock.ms(),
+        clock.ms() + ahead_ms,
     ))
 }
 
@@ -699,7 +706,7 @@ fn script(app: &mut SolveApp, p: &Value) -> Outcome {
                 err(format!("script step {}: missing `command`", i + 1))
             };
         };
-        match execute(app, id, step_params(step)) {
+        match step_params(step).and_then(|p| execute(app, id, p)) {
             Ok(result) => results.push(result),
             Err(error) if panels => {
                 let mut reply = json!({"ok": false, "error": error, "step": i + 1});
@@ -1515,7 +1522,7 @@ fn ui_edit_feature(app: &mut SolveApp, q: params::EditFeature) -> Outcome {
 /// `ui.editFolder {folder}`: open a timeline folder's edit dialog, by id or name.
 fn ui_edit_folder(app: &mut SolveApp, p: &Value) -> Outcome {
     let Some(id) = (match p.get("folder") {
-        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::Number(n)) => n.as_u64().map(solidcraft_engine::doc::ids::ObjectId::numbered),
         Some(Value::String(x)) => app.session.doc.timeline_groups.iter().find(|group| group.name == *x).map(|group| group.id),
         _ => return err("`folder` must be a timeline folder id or name"),
     }) else {
@@ -2797,6 +2804,8 @@ fn execute_background(
         None => session.execute(id, &params).map_err(|e| e.to_string()),
     };
     *big_operation |= crate::now_ms() - t0 >= crate::recovery_ui::BIG_OPERATION_MS;
+    // A line of the log, as the shown design's commands have.
+    crate::issue_report::ticket::log_command(id, &result, " on a background tab");
 
     let language = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
     match &result {
@@ -2902,6 +2911,7 @@ fn batch_background(
     let timed = profile || q.timings;
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
+    let mut ahead_ms = 0.0;
     let checkpoint = if rollback { session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
@@ -2936,11 +2946,13 @@ fn batch_background(
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
             let (r, took) = timing::time(profile, || match command(step) {
-                Some(id) => execute_background(session, cam, big_operation, sketch_last_views, bg, id, step_params(step)),
+                Some(id) => step_params(step).and_then(|p| execute_background(session, cam, big_operation, sketch_last_views, bg, id, p)),
                 None => Err("missing `command`".to_string()),
             });
+            let ahead = bg.read_answers.as_ref().and_then(|answers| answers.took_ahead());
+            ahead_ms += ahead.map_or(0.0, |ahead| ahead.ms);
             if timed {
-                rows.push(took.to_json(i, command(step).unwrap_or_default()));
+                rows.push(crate::control_job::step_timing(took, ahead, profile, i, command(step).unwrap_or_default()));
             }
             match r {
                 Ok(v) => results.push(v),
@@ -2948,7 +2960,7 @@ fn batch_background(
                     let restored = checkpoint.is_some_and(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).is_ok());
                     let failed = json!({"index": i, "command": command(step), "error": e});
                     let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
-                    return ok(with_timings(reply, timed, rows, clock.ms()));
+                    return ok(with_timings(reply, timed, rows, clock.ms() + ahead_ms));
                 }
             }
         }
@@ -2956,7 +2968,12 @@ fn batch_background(
     if let Some(id) = checkpoint {
         let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})), timed, rows, clock.ms()))
+    ok(with_timings(
+        failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})),
+        timed,
+        rows,
+        clock.ms() + ahead_ms,
+    ))
 }
 
 fn script_background(
@@ -2997,7 +3014,7 @@ fn script_background(
         let Some(id) = command(step) else {
             return err(format!("script step {}: missing `command`", i + 1));
         };
-        match execute_background(session, cam, big_operation, sketch_last_views, bg, id, step_params(step)) {
+        match step_params(step).and_then(|p| execute_background(session, cam, big_operation, sketch_last_views, bg, id, p)) {
             Ok(result) => results.push(result),
             Err(error) => return err(format!("step {} ({id}): {error}", i + 1)),
         }
@@ -5831,6 +5848,16 @@ pub(crate) mod tests {
         assert!(h.app.ui.show_grid, "nothing after the failing step ran");
         let v = h.call("engine.script", json!([{"params": {}}]));
         assert_eq!(v["error"], "script step 1: missing `command`", "{v}");
+        // Parameters given as text are refused at their step, by a script and by a batch.
+        let text = "{\"name\": \"Lid\"}";
+        let steps = json!([{"command": "component.create", "params": text}]);
+        let v = h.call("engine.script", json!({"commands": steps}));
+        assert_eq!(v["error"], "step 1 (component.create): `params` must be an object", "{v}");
+        let v = h.call("engine.batch", json!({"commands": steps}));
+        assert_eq!(v["result"]["failed"]["error"], "`params` must be an object", "{v}");
+        let v = h.call("engine.execute", json!({"command": "component.create", "params": text}));
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("`params` must be an object")), "{v}");
+        assert!(h.app.session.doc.components.is_empty(), "nothing was created");
     }
 
     /// A panel command among a script's steps no longer changes how the other steps run.

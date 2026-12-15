@@ -885,14 +885,18 @@ pub struct ParamGraphResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Export the user parameters as CSV or JSON text, and write it to a file when a path is
-/// given. Changes nothing in the design.
+/// Export parameters as CSV or JSON text, and write it to a file when a path is given.
+/// By default the table holds only user parameters, ready for `parameters.import`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamExportParams {
     /// `csv` or `json`, ignoring case. Default: `json` when `path` ends in `.json`, else `csv`.
     #[serde(default)]
     pub format: Option<String>,
+    /// Also report sketch dimensions, named driven dimensions and feature inputs. Adds `source`,
+    /// `owner` (sketch or feature name) and `input` (input label) to each row. Default: false.
+    #[serde(default)]
+    pub include_model: Option<bool>,
     /// A file to write the text to. Default: none is written.
     #[serde(default)]
     pub path: Option<String>,
