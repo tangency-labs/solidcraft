@@ -107,12 +107,8 @@ pub(crate) fn triangles(body: &Body, t: &MeshTolerance, make: impl FnOnce() -> R
 /// `flagged` asks for it, else `make`'s, kept with `flagged`.
 fn kept_or_made(body: &Body, t: &MeshTolerance, flagged: bool, make: impl FnOnce() -> Result<Mesh>) -> Result<Mesh> {
     let key = Key { record: body.record.arc(), splits: body.splits.as_ref(), size: body.size().to_bits(), tolerance: t.key() };
-    let found = RECENT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .find(|e| key.finds(e) && (e.flagged || !flagged))
-        .map(|e| e.mesh.clone());
+    let found =
+        RECENT.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|e| key.finds(e) && (e.flagged || !flagged)).map(|e| e.mesh.clone());
     if let Some(m) = found {
         return Ok(Mesh::clone(&m));
     }
