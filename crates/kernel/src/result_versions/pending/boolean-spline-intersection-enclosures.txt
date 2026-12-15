@@ -1,1 +1,0 @@
-boolean: certifying spline patch bounds can change results near surface intersection tolerances (#32677)
