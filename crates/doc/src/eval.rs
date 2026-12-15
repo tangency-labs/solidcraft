@@ -1597,6 +1597,7 @@ fn law_by_law(
                 }
                 let made = match kernel::fillet_variable_spline(&b.body, *p, start, law) {
                     Ok(made) => made,
+                    Err(f @ kernel::KernelError::Internal(_)) => return Err(f.into()),
                     Err(_) => return Err(e.into()),
                 };
                 append_warning(

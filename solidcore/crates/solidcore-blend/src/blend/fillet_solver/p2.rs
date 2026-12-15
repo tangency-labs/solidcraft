@@ -2856,7 +2856,15 @@ impl FilletSolver {
                 if let Some(slot) = guess_t.get_mut(4) {
                     *slot = u0;
                     if let Some(cur_ivl) = intervals.get(4) {
-                        let pad = 1.0_f64;
+                        // Allow half the current curve-parameter span around `seed_u0` so
+                        // Newton stays in the curve's own parameter scale without clamping
+                        // out-of-bounds extension stations.
+                        let span = cur_ivl.length();
+                        let pad = if span.is_finite() && span > 0.0 {
+                            0.5 * span
+                        } else {
+                            1.0_f64
+                        };
                         let lo = cur_ivl.min().min(u0 - pad);
                         let hi = cur_ivl.max().max(u0 + pad);
                         set_interval(&mut intervals, 4, Extent1d::from_min_max(lo, hi));

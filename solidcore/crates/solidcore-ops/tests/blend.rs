@@ -26087,23 +26087,46 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
     ];
 
     let mut failures = Vec::new();
+    let mut single_removed = Vec::new();
     for &(label, deg, knots, radii) in single_cases {
         let b = make_wedge(0.6131);
+        let base_faces = b.counts().unwrap()[0];
         let base_vol = b.volume(1e-7).unwrap();
         let e = edge_at(&b, knife_pt);
         match fillet_variable_from(&b, e, start, deg, knots, radii) {
             Ok(()) => {
                 let rep = b.check(CheckLevel::All).unwrap();
                 if rep.is_valid() {
+                    let faces = b.counts().unwrap()[0];
                     let vol = b.volume(1e-7).unwrap();
+                    if faces != base_faces + 1 {
+                        failures.push(format!(
+                            "{label}: expected {} faces, got {faces}",
+                            base_faces + 1
+                        ));
+                    }
                     if !(vol.is_finite() && vol < base_vol) {
                         failures.push(format!("{label}: expected volume < {base_vol}, got {vol}"));
                     }
+                    single_removed.push((label, base_vol - vol));
                 } else {
                     failures.push(format!("{label}: invalid: {}", rep.text));
                 }
             }
             Err(e) => failures.push(format!("{label}: {e:?}")),
+        }
+    }
+    // Larger radius laws along the same edge must remove strictly more material:
+    // 0.2->0.05 < 0.3->0.05 < 1.0->0.05 < 1.0->0.1, and smooth 1.0->0.3->0.1 sits between
+    // 0.3->0.05 and 1.0->0.1.
+    if single_removed.len() == single_cases.len() {
+        let [(_, d4), (_, d6), (_, d10), (_, d20), (_, dsmooth)] = single_removed[..] else {
+            unreachable!();
+        };
+        if !(d4 < d6 && d6 < d20 && d20 < d10 && d6 < dsmooth && dsmooth < d10) {
+            failures.push(format!(
+                "removed-volume ordering unexpected: 4:1={d4}, 6:1={d6}, 20:1={d20}, 10:1={d10}, smooth={dsmooth}"
+            ));
         }
     }
 
@@ -26138,6 +26161,7 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
         let b = make_wedge(seam);
         let top_e = edge_at(&b, top_pt);
         blend(&b, Blend::Round, &[top_e], &[0.5], &[], Corners::Filled).unwrap();
+        let base_faces = b.counts().unwrap()[0];
         let base_vol = b.volume(1e-7).unwrap();
         let e0 = edge_at(&b, knife_pt);
         let e1 = solidcore_ops::pick::edges(&b, &[[9.1290, 15.5132, 9.8457]], 0.5)
@@ -26151,11 +26175,23 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
         } else {
             vec![e0, e1]
         };
+        let expected_min_faces = base_faces + chain.len();
         match fillet_variable_chain_from(&b, &chain, start, 1, &linear_knots, radii) {
             Ok(()) => {
                 let rep = b.check(CheckLevel::All).unwrap();
                 if rep.is_valid() {
+                    let faces = b.counts().unwrap()[0];
                     let vol = b.volume(1e-7).unwrap();
+                    let face_ok = if three_edges {
+                        faces == expected_min_faces
+                    } else {
+                        faces >= expected_min_faces
+                    };
+                    if !face_ok {
+                        failures.push(format!(
+                            "{label}: expected {expected_min_faces} faces, got {faces}"
+                        ));
+                    }
                     if !(vol.is_finite() && vol < base_vol) {
                         failures.push(format!("{label}: expected volume < {base_vol}, got {vol}"));
                     }
