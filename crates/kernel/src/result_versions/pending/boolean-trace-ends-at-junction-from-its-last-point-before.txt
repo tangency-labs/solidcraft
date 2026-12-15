@@ -1,1 +1,0 @@
-boolean: a surface intersection traced onto a junction of branches ends there on its own line, from its last point before the junction (#26766)

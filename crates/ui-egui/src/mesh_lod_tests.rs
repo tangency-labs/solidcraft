@@ -225,3 +225,26 @@ fn a_level_of_a_smooth_mesh_is_lit_smoothly() {
         assert!(tris.flat, "a mesh of flat facets keeps its levels flat");
     }
 }
+
+#[test]
+fn repeated_web_mesh_levels_are_bounded_and_cancelled_with_the_scene() {
+    let lods = MeshLods::default();
+    let track = sphere(18);
+    let roller = sphere(16);
+    assert!(!lods.queue_repeated(&track, 1));
+    assert!(!lods.queue_repeated(&sphere(40), 96));
+    assert!(lods.queue_repeated(&track, 96));
+    assert!(lods.queue_repeated(&track, 96));
+    assert!(lods.queue_repeated(&roller, 16));
+    lods.retain(&HashSet::from([Arc::as_ptr(&track) as usize]));
+    let before = lods.generation();
+    lods.step_repeated();
+    assert!(!lods.busy());
+    assert_ne!(lods.generation(), before);
+    let levels = lods.levels(&track, None).unwrap();
+    assert!(!levels.is_empty());
+    assert!(levels[0].0.indices.len() < track.triangles.len() * 3);
+    assert!(!lods.queue_repeated(&track, 96));
+    lods.retain(&HashSet::new());
+    assert!(lods.queue_repeated(&track, 96));
+}
