@@ -268,6 +268,8 @@ pub struct Peer<S, K> {
     incoming: Incoming,
     /// When `core.progress` was last sent about each request this side works on.
     progress_sent: HashMap<u64, Instant>,
+    /// The newest progress on each such request not sent yet ([`Peer::flush_progress`]).
+    progress_held: HashMap<u64, Progress>,
     /// What the session adds on the web binding; `None` on the desktop's.
     web: Option<OnTheWeb>,
 }
@@ -323,6 +325,7 @@ impl<S: MessageSender, K> Peer<S, K> {
             outgoing: Outgoing::default(),
             incoming: Incoming::default(),
             progress_sent: HashMap::new(),
+            progress_held: HashMap::new(),
             web,
         }
     }
@@ -624,6 +627,7 @@ impl<S: MessageSender, K> Peer<S, K> {
             return Ok(false);
         }
         self.progress_sent.remove(&req);
+        self.progress_held.remove(&req);
         self.tx.send(&Envelope::response(req, outcome), Vec::new())?;
         Ok(true)
     }
@@ -696,11 +700,29 @@ impl<S: MessageSender, K> Peer<S, K> {
         Ok(true)
     }
 
-    /// Say how far this side is with the other side's open request `progress.req`
-    /// (`core.progress`), at most [`envelope::PROGRESS_PER_SECOND`] times a second for one request.
-    /// Returns whether it was sent: one sooner than that is not, and the caller sends its newest
-    /// again later.
-    pub fn progress(&mut self, progress: &Progress) -> Result<bool> {
+    /// How far this side is with the other side's open request `progress.req` (`core.progress`):
+    /// the newest is sent, at most [`envelope::PROGRESS_PER_SECOND`] times a second for one
+    /// request, by [`Peer::flush_progress`].
+    pub fn progress(&mut self, progress: Progress) {
+        if self.incoming.is_open(progress.req) {
+            self.progress_held.insert(progress.req, progress);
+        }
+    }
+
+    /// Send the progress held that is due; the rest stays for a later call.
+    pub fn flush_progress(&mut self) -> Result<()> {
+        let held: Vec<Progress> = self.progress_held.values().cloned().collect();
+        for progress in held {
+            if self.send_progress(&progress)? || !self.incoming.is_open(progress.req) {
+                self.progress_held.remove(&progress.req);
+            }
+        }
+        Ok(())
+    }
+
+    /// Send `progress` unless one about its request went less than [`PROGRESS_EVERY`] ago: whether
+    /// it was sent.
+    fn send_progress(&mut self, progress: &Progress) -> Result<bool> {
         if self.ended || !self.incoming.is_open(progress.req) {
             return Ok(false);
         }

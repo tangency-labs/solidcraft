@@ -165,32 +165,41 @@ impl Served {
     }
 }
 
+// The app's tools reach the desktop's runner (eframe_guest) through its egui context; a page's
+// runner serves no tools yet.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 struct Installed(Arc<dyn Tools>);
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
 struct Changed(bool);
 
+#[cfg(not(target_arch = "wasm32"))]
 fn installed_id() -> egui::Id {
     egui::Id::unique("craft_dock::mcp::installed")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn changed_id() -> egui::Id {
     egui::Id::unique("craft_dock::mcp::changed")
 }
 
 /// For an app run by [`crate::eframe_guest::run`] with [`crate::eframe_guest::Options::mcp`]: serve
 /// `tools` to the host. Called once, when the app is made.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn serve(ctx: &egui::Context, tools: Arc<dyn Tools>) {
     ctx.data_mut(|data| data.insert_temp(installed_id(), Installed(tools)));
 }
 
 /// The app's tools changed: the host is told.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn tools_changed(ctx: &egui::Context) {
     ctx.data_mut(|data| data.insert_temp(changed_id(), Changed(true)));
 }
 
 /// The runner: the tools the app installed.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn installed(ctx: &egui::Context) -> Option<Arc<dyn Tools>> {
     ctx.data_mut(|data| {
         let installed = data.get_temp::<Installed>(installed_id());
@@ -201,6 +210,7 @@ pub(crate) fn installed(ctx: &egui::Context) -> Option<Arc<dyn Tools>> {
 }
 
 /// The runner: whether the app's tools changed since the last call.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn take_changed(ctx: &egui::Context) -> bool {
     ctx.data_mut(|data| data.remove_temp::<Changed>(changed_id())).is_some_and(|Changed(changed)| changed)
 }

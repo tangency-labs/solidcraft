@@ -1419,7 +1419,11 @@ mod web {
                         log::warn!("dock: {label} sent its catalogue for request {req}, which nobody waits for");
                     }
                 }
-                WebHeard::Progress(progress) => super::delegate::progress(&mut app.delegated, &web.asking, progress),
+                WebHeard::Progress(progress) => {
+                    if let Some(progress) = super::delegate::progress(&mut app.delegated, &web.asking, progress) {
+                        log::info!("dock: {label}'s progress on request {}, which nobody waits for", progress.req);
+                    }
+                }
             }
         }
         super::delegate::cancel_stopped(&mut app.delegated, &mut web.asking, &mut Page(dock), label, ctx);
