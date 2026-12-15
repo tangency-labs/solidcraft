@@ -1344,6 +1344,7 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
         && let Some(existing) = sk.links.iter().find(|l| {
             l.kind == LinkKind::Include
                 && !l.frozen
+                && !l.lost
                 && l.source == src
                 && l.placement.as_ref().map(|p| p.source.as_slice()) == placement.as_ref().map(|p| p.source.as_slice())
                 && (!sk.link_wires(&l.id).is_empty() || (wants_curve && !sk.link_curves(&l.id).is_empty()) || !sk.link_points(&l.id).is_empty())

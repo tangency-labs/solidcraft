@@ -717,8 +717,8 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             };
             if let Some(id) = entity
                 .or_else(model)
-                .or_else(|| foreign_point.filter(|_| projects).and_then(|h| foreign_pick(app, &[h])))
-                .or_else(|| if projects { foreign_pick(app, &hits) } else { None })
+                .or_else(|| foreign_point.filter(|_| projects).and_then(|h| foreign_pick(app, &[h], tool.cmd)))
+                .or_else(|| if projects { foreign_pick(app, &hits, tool.cmd) } else { None })
                 .or_else(plane_pick)
                 && !tool.picks.contains(&id)
             {
@@ -1523,14 +1523,14 @@ fn active_entity(app: &SolveApp, hits: &[Hit], cmd: &str) -> Option<(String, boo
 /// does a body's edge, so the projection and the constraint are one undo step. Only a source
 /// with a frozen projection is projected here first ([`project_pick`]): that copy may lie
 /// elsewhere by now, and whether it still stands for the source shows when it is projected.
-fn foreign_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<String> {
+fn foreign_pick(app: &mut SolveApp, hits: &[Hit], cmd: &str) -> Option<String> {
     let active = app.session.active_sketch?;
     let r = hits.iter().find_map(|h| match h {
         Hit::SketchCurve { sketch, id, .. } if *sketch != active => Some(json!({"sketch": sketch, "curve": id})),
         Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some(json!({"sketch": sketch, "point": id})),
         _ => None,
     })?;
-    if let Some((held, _)) = held_include(app, active, &r) {
+    if let Some((held, _)) = held_include(app, active, &r, cmd) {
         return Some(held);
     }
     if let Some((held, _)) = held_projection(app, active, &r, false) {
@@ -1594,16 +1594,23 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
 /// between the projections that follow their source and the frozen ones, which may lie
 /// elsewhere by now.
 fn held_projection(app: &SolveApp, active: u64, r: &Value, frozen: bool) -> Option<(String, bool)> {
-    held_link(app, active, r, solidcraft_engine::sketch::LinkKind::Project, frozen)
+    held_link(app, active, r, solidcraft_engine::sketch::LinkKind::Project, frozen, None)
 }
 
 /// The 3D-included wire (or in-plane linked curve/point) sketch `active` already holds of another
-/// sketch's entity `r` (#29799).
-fn held_include(app: &SolveApp, active: u64, r: &Value) -> Option<(String, bool)> {
-    held_link(app, active, r, solidcraft_engine::sketch::LinkKind::Include, false)
+/// sketch's entity `r` (#29799), reused as a wire only when `cmd` accepts that 3D wire.
+pub(crate) fn held_include(app: &SolveApp, active: u64, r: &Value, cmd: &str) -> Option<(String, bool)> {
+    held_link(app, active, r, solidcraft_engine::sketch::LinkKind::Include, false, Some(cmd))
 }
 
-fn held_link(app: &SolveApp, active: u64, r: &Value, kind: solidcraft_engine::sketch::LinkKind, frozen: bool) -> Option<(String, bool)> {
+fn held_link(
+    app: &SolveApp,
+    active: u64,
+    r: &Value,
+    kind: solidcraft_engine::sketch::LinkKind,
+    frozen: bool,
+    cmd: Option<&str>,
+) -> Option<(String, bool)> {
     use solidcraft_engine::sketch::{LinkKind, LinkSource};
     let source = r.get("sketch")?.as_u64()?;
     let (curve, point) = (r.get("curve").and_then(Value::as_str), r.get("point").and_then(Value::as_str));
@@ -1611,6 +1618,7 @@ fn held_link(app: &SolveApp, active: u64, r: &Value, kind: solidcraft_engine::sk
     let link = sk.links.iter().find(|l| {
         l.kind == kind
             && l.frozen == frozen
+            && (kind != LinkKind::Include || !l.lost)
             && match &l.source {
                 LinkSource::SketchCurve { sketch, curve: id } => *sketch == source && curve == Some(id.as_str()),
                 LinkSource::SketchPoint { sketch, point: id } => *sketch == source && point == Some(id.as_str()),
@@ -1620,6 +1628,7 @@ fn held_link(app: &SolveApp, active: u64, r: &Value, kind: solidcraft_engine::sk
     if kind == LinkKind::Include
         && sk.view.three_d
         && let Some(wire) = sk.link_wires(&link.id).first().and_then(|i| sk.wires.get(*i))
+        && cmd.is_some_and(|c| takes_drawn_3d_curve(c, Some(sk), &wire.id) || (wire.pts.len() == 1 && takes_drawn_3d_point(c)))
     {
         return Some((wire.id.clone(), wire.pts.len() > 1));
     }

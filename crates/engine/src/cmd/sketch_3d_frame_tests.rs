@@ -3182,6 +3182,7 @@ fn cross_sketch_3d_constraints_use_included_and_external_curves() {
     let mut s = Session::default();
     let s1 = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
     let l1 = run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 10]]}))["curves"][0].as_str().unwrap().to_string();
+    let l_del = run(&mut s, "sketch.line", json!({"points": [[0, 20], [10, 20]]}))["curves"][0].as_str().unwrap().to_string();
     let c1 = run(&mut s, "sketch.circle.center", json!({"center": [30, 10], "radius": 6}))["curves"][0].as_str().unwrap().to_string();
     run(&mut s, "sketch.options", json!({"sketch_3d": true}));
     let w_s1 = run(&mut s, "sketch.line3d", json!({"points": [[0, 10, 5], [0, 30, 5]]}))["curves"][0].as_str().unwrap().to_string();
@@ -3234,19 +3235,35 @@ fn cross_sketch_3d_constraints_use_included_and_external_curves() {
     run(&mut s, "sketch.constraint.tangent", json!({"a": w_tan, "b": {"sketch": s1, "curve": c1}}));
     let (ts, te) = (fit(&s, &w_tan, 0), fit(&s, &w_tan, 1));
     assert!(ts.z.abs() < 1e-6 && te.z.abs() < 1e-6, "tangent line lies in circle's Z=0 plane: {ts:?} {te:?}");
-    let tdir = (te - ts).normalized().unwrap();
-    assert!(((ts - Vec3::new(30.0, 10.0, 0.0)).cross(tdir).len() - 6.0).abs() < 1e-5, "{ts:?} {te:?}");
+    let dist = cad_geom::vec_geom::line_point_distance(ts, te - ts, Vec3::new(30.0, 10.0, 0.0));
+    assert!((dist - 6.0).abs() < 1e-5, "{ts:?} {te:?} dist={dist}");
 
-    // 6. Edit Sketch 1 so `l1` rotates to `(20, 20, 0)`, then reopen: Sketch 2 updates to follow.
+    // Include `l_del` while healthy; deleting `l_del` in Sketch 1 marks it lost and blocks reuse.
+    run(&mut s, "sketch.include_3d", json!({"refs": [{"sketch": s1, "curve": l_del}]}));
+
+    // 6. Edit Sketch 1 so `l1` rotates to `(20, 20, 0)` and `l_del` is deleted, then reopen.
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sketch.edit", json!({"sketch": s1}));
     run(&mut s, "sketch.move_point", json!({"point": format!("{l1}.end"), "to": [20, 30]}));
+    run(&mut s, "sketch.delete", json!({"entities": [l_del]}));
     run(&mut s, "sketch.finish", json!({}));
 
-    let reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
-    let expected_dir = Vec3::new(1.0, 1.0, 0.0).normalized().unwrap();
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     let d_perp_after = solved_fit(&reopened, s2, &w_perp, 1) - solved_fit(&reopened, s2, &w_perp, 0);
-    assert!(d_perp_after.dot(expected_dir).abs() < 1e-6 * d_perp_after.len(), "perpendicular updated: {d_perp_after:?}");
+    assert!(
+        (d_perp_after.x + d_perp_after.y).abs() < 1e-6 && d_perp_after.x.abs() + d_perp_after.y.abs() + d_perp_after.z.abs() > 1.0,
+        "perpendicular updated: {d_perp_after:?}"
+    );
     let d_par_after = solved_fit(&reopened, s2, &w_par, 1) - solved_fit(&reopened, s2, &w_par, 0);
-    assert!(d_par_after.cross(expected_dir).len() < 1e-6 * d_par_after.len(), "parallel updated: {d_par_after:?}");
+    assert!(
+        (d_par_after.x - d_par_after.y).abs() < 1e-6 && d_par_after.z.abs() < 1e-6 && d_par_after.x.abs() > 1.0,
+        "parallel updated: {d_par_after:?}"
+    );
+
+    run(&mut reopened, "sketch.edit", json!({"sketch": s2}));
+    let w_lost = run(&mut reopened, "sketch.line3d", json!({"points": [[0, 25, 2], [10, 25, 4]]}))["curves"][0].as_str().unwrap().to_string();
+    assert!(
+        reopened.execute("sketch.constraint.parallel", &json!({"a": w_lost, "b": {"sketch": s1, "curve": l_del}})).is_err(),
+        "lost Include link should not be reused"
+    );
 }
