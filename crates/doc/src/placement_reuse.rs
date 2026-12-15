@@ -715,6 +715,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             placements,
             components: pat_components,
             occurrences: _,
+            seeds: _,
             join: _,
             blend_copies_together: _,
         } => {
@@ -823,6 +824,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             end_setback: _,
             start_extension: _,
             end_extension: _,
+            k_factor: _,
+            bend_allowance: _,
             profile,
         } => {
             // A flange from a profile sketch (#3516) is reused only with its own sketch.
@@ -1036,6 +1039,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::ReplaceFace { .. }
         | FeatureKind::Align { .. }
         | FeatureKind::CellGrid { .. }
+        | FeatureKind::LivingHinge { .. }
         | FeatureKind::TabSlot { .. }
         | FeatureKind::ShaftSpline { .. }
         | FeatureKind::SheetCornerJoin { .. }

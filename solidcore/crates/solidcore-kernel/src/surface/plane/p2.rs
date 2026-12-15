@@ -1068,7 +1068,8 @@ impl Plane {
     /// Not upstream (#32270): a `uv_domain` running past the plane's own is clamped into
     /// it for the classification too (upstream clamps only the boundary corners, keeping a
     /// stretch between the two), and overlapping coincident ranges (a plane narrower than
-    /// `tol_3d`) give one piece.
+    /// `tol_3d`) give one piece. A `tol_3d` of zero or less is the scaled zero of the
+    /// domain (#32305).
     ///
     /// # Errors
     ///
@@ -1151,6 +1152,19 @@ impl Plane {
         let p01 = self.evaluate_point(Point2::new(min_x, max_y));
         let p10 = self.evaluate_point(Point2::new(max_x, min_y));
         let p11 = self.evaluate_point(Point2::new(max_x, max_y));
+
+        // Not upstream (#32305): no tolerance (zero or less) is the scaled zero of the
+        // domain. Points the solvers compute are never exactly on both curves, so at zero
+        // the boundary intersections find no crossing and the one interval left, classified
+        // by its midpoint, kept a whole curve running outside the domain.
+        let tol_3d = if tol_3d > 0.0 {
+            tol_3d
+        } else {
+            let size = [p00, p01, p10, p11]
+                .iter()
+                .fold(0.0, |m: f64, p| max2(m, p.max_dimension()));
+            EFF_ZERO * (1.0 + size)
+        };
 
         // Sides that coincide within the model tolerance cannot distinguish a
         // crossing from a point contact. Let the surface intersector classify them.
@@ -2798,6 +2812,51 @@ mod tests {
                 output[0].kind(),
                 CurveKind::Line(_) | CurveKind::Ellipse(_)
             ));
+        }
+    }
+
+    #[test]
+    fn zero_tolerance_trim_keeps_only_the_in_domain_arcs() {
+        // #32305: a radius-4 circle about the origin crosses v = ±3 four times. At zero
+        // tolerance the trim kept the whole circle, up to 1.0 outside the domain. It must
+        // keep the arcs inside (the right one split at the circle's seam, at (4, 0)), as a
+        // trim at a small positive tolerance does.
+        let k = Kernel::default();
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                4.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let pieces = rect()
+            .trim_curve_to_plane_domain(&k, &dom(), &circle, 0.0)
+            .unwrap();
+        let reference = rect()
+            .trim_curve_to_plane_domain(&k, &dom(), &circle, 1e-9)
+            .unwrap();
+        assert_eq!(
+            pieces.len(),
+            3,
+            "the left arc and the right arc in two at the seam"
+        );
+        assert_eq!(pieces.len(), reference.len());
+        for (piece, at_tol) in pieces.iter().zip(&reference) {
+            let (a, b) = (piece.natural_interval(), at_tol.natural_interval());
+            assert!((a.min() - b.min()).abs() < 1e-9 && (a.max() - b.max()).abs() < 1e-9);
+        }
+        for piece in &pieces {
+            let ivl = piece.natural_interval();
+            for i in 0..=64 {
+                let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 64.0;
+                let p = piece.evaluate_point(&k, t).unwrap();
+                assert!(p.y.abs() <= 3.0 + 1e-9, "piece leaves the domain at {p:?}");
+            }
         }
     }
 
