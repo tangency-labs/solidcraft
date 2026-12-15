@@ -3316,9 +3316,9 @@ impl Body {
     /// it: the exact box itself when it is known (measured, a mesh body's, another kernel's), else
     /// one proved from the record without building its kernel form ([`record_enclosure`]). For a
     /// body placed lazily and not moved yet, its part's box (measured or proved) moved by the
-    /// placement, with the part's own should the move fail; the record is not moved. `None` where
-    /// no box is proved. A query about a point or a line far from the body can pass it over with
-    /// this box, where the exact box of a part read from a file first builds its kernel form.
+    /// placement; the record is not moved. `None` where no box is proved. A query about a point or
+    /// a line far from the body can pass it over with this box, where the exact box of a part read
+    /// from a file first builds its kernel form.
     pub fn enclosing_bounds(&self) -> Option<Aabb3> {
         if let Some(held) = self.held_bounds() {
             return Some(held);
@@ -3341,7 +3341,7 @@ impl Body {
                     solidcore_ops::affine::transformed_box(&lazy.matrix, [part.min.x, part.min.y, part.min.z], [part.max.x, part.max.y, part.max.z])
                         .ok()?;
                 let moved = Aabb3 { min: v3(lo), max: v3(hi) };
-                moved.inflated(record_slack(lazy.source(), &moved)).union(&part)
+                moved.inflated(record_slack(lazy.source(), &moved))
             }
             RecordCell::Ready(_) | RecordCell::Moved(_) => record_enclosure(self.record())?,
         };

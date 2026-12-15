@@ -17979,7 +17979,9 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
             return matches!(b.body.classify_point(p), Ok(kernel::PointClass::OnBoundary));
         }
         let reach = b.body.tolerance().max(1e-9).max(CURVED_FACE_BAND);
-        if surely_clear(b, |bounds| bounds.inflated(reach).contains(p)) || b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(reach).contains(p)) {
+        if surely_clear(b, |bounds| bounds.inflated(reach).contains(p))
+            || b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(reach).contains(p))
+        {
             return false;
         }
         match b.body.classify_point(p) {
@@ -19040,8 +19042,12 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
         let slack = 2.0 * b.body.tolerance() + 1e-6;
         // The body's exact box (grown by its tolerance), when the kernel gives one: clear of the
         // column, or wholly at or below the face, it has nothing in the run-on's way. A box that
-        // holds it, clear of the column, tells the first without measuring it.
-        if surely_clear(b, |e| !more::boxes_apart(&Some(e.inflated(slack)), &column_box)) {
+        // holds it, wholly at or below the face or clear of the run-on's axis cylinder, tells so
+        // without measuring the exact box or building the column.
+        if surely_clear(b, |e| {
+            !solidcraft_feature_holes::entry_rise_body::box_all_corners_below(e.min, e.max, o, n, 2.0 * slack)
+                && line_meets_box(o, n, &e.inflated(reach + slack))
+        }) {
             continue;
         }
         let bb = more::exact_box(&b.body);
