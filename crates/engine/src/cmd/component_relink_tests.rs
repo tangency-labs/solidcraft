@@ -406,6 +406,14 @@ fn update_links_follows_the_canvases_a_linked_design_brings() {
         updated["updated"].as_array().is_some_and(|u| u.len() == 1) && updated["unchanged"].as_array().is_some_and(|u| u.is_empty()),
         "a change in the design's images is an update: {updated}"
     );
+    // The link saves each pair of canvas ids as two numbers (#1017), and a text id there does not load.
+    let link = &s.doc.links[&component];
+    let saved = serde_json::to_value(link).unwrap();
+    let pairs = saved["canvases"].as_array().unwrap();
+    assert!(!pairs.is_empty() && pairs.iter().all(|p| p.as_array().is_some_and(|p| p.len() == 2 && p.iter().all(|id| id.is_u64()))), "{saved}");
+    let mut text = saved.clone();
+    text["canvases"][0][0] = json!("00000000000000000000000034");
+    assert!(serde_json::from_value::<solidcraft_doc::DesignLink>(text).is_err(), "a text canvas id in a link is refused");
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -2131,7 +2131,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 IMAGE.with(|i| *i.borrow_mut() = None);
                 app.tool = None;
                 // A framed image is placed and sized by its rectangle's constraints, not the card.
-                if let Some(id) = v["canvas"].as_u64().filter(|_| v.get("frame").is_none()) {
+                if let Some(id) = v.get("canvas").and_then(solidcraft_engine::doc::ids::ObjectId::from_json).filter(|_| v.get("frame").is_none()) {
                     app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(app, id, false));
                 }
             }
