@@ -3,15 +3,14 @@
 //! tools (`mcp.docked.tools`) and runs them (`mcp.docked.call`) for SolidCraft's MCP server, which
 //! offers them to its agents beside its own. Nothing here knows how a provider reaches its app.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
 use serde_json::{Value, json};
-use solidcraft_control::Progress;
-use solidcraft_control::docked::Ended;
 
-/// One call to a docked app's tool.
+/// One call to a docked app's tool: a delegated control request
+/// ([`solidcraft_control::Delegations`]), which the provider reports progress on and answers, once,
+/// with [`solidcraft_control::docked::Ended`].
 pub struct ToolCall {
+    /// The delegated request's key.
+    pub key: u64,
     /// The tool's name in the app.
     pub name: String,
     pub arguments: Value,
@@ -19,13 +18,6 @@ pub struct ToolCall {
     pub roots: Option<Vec<String>>,
     /// How long the caller waits for the answer: past it the call fails as timed out.
     pub timeout: std::time::Duration,
-    /// Gets how the call ended, once, from any thread.
-    pub answer: Box<dyn FnOnce(Ended) + Send>,
-    /// Takes how far the call is, from any thread.
-    pub progress: Box<dyn Fn(Progress) + Send + Sync>,
-    /// Set when the caller asks the call to stop: it answers whether it stopped, or, past the
-    /// provider's grace, as cancelled.
-    pub cancel: Arc<AtomicBool>,
 }
 
 /// One docked app's MCP tools, as its own MCP server serves them.
@@ -89,7 +81,6 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
     use serde_json::{Value, json};
@@ -119,11 +110,11 @@ mod tests {
         }
     }
 
-    /// A registered app's tools are listed; a call answers when the app does, with the agent's
-    /// folders as its roots, its progress and a cancel going through the request's ticket; an app
-    /// that left is refused.
+    /// A registered app's tools are listed; a call is a delegated request, with the agent's folders
+    /// as its roots and the control channel's ceiling as its deadline, its progress shown and a
+    /// cancel asking it to stop, answered once when the app answers; an app that left is refused.
     #[test]
-    fn a_docked_call_answers_when_the_app_does() {
+    fn a_docked_call_is_delegated_and_answered_when_the_app_does() {
         let mut h = crate::scenario::Harness::new();
         let calls = Arc::new(Mutex::new(Vec::new()));
         h.app.docked_tools.register(Box::new(Waiting { calls: Arc::clone(&calls) }));
@@ -139,16 +130,18 @@ mod tests {
         assert_eq!((call.name.as_str(), &call.arguments), ("execute", &json!({"command": "solve.run"})));
         assert!(call.roots.as_ref().is_some_and(|roots| !roots.is_empty()), "{:?}", call.roots);
         assert_eq!(call.timeout, solidcraft_control::LONG_WAIT, "no timeout_ms: the control channel's ceiling");
-        (call.progress)(Progress { done: 120.0, total: Some(400.0), message: Some("Iteration 120".into()) });
+        assert!(h.app.delegated.report(call.key, Progress { done: 120.0, total: Some(400.0), message: Some("Iteration 120".into()) }));
         assert_eq!(req.ticket.progress().map(|p| (p.done, p.total)), Some((120.0, Some(400.0))));
         assert_eq!(req.ticket.cancel(), Cancel::Asked);
-        assert!(call.cancel.load(Ordering::SeqCst));
-        (call.answer)(Ended::Cancelled("stopped at iteration 120".into()));
+        assert!(h.app.delegated.take_stop(call.key));
+        assert!(h.app.delegated.answer(call.key, json!({"ok": true, "result": Ended::Cancelled("stopped at iteration 120".into())})));
         assert_eq!(rx.try_recv().unwrap(), json!({"ok": true, "result": {"cancelled": "stopped at iteration 120"}}));
 
         h.app.docked_tools.unregister("fieldcraft");
         assert!(h.app.docked_tools.take_change());
-        let gone = h.call("mcp.docked.call", json!({"app": "fieldcraft", "name": "execute"}));
-        assert_eq!(gone["ok"], false, "{gone}");
+        let (req, rx) = ControlRequest::new("mcp.docked.call", json!({"app": "fieldcraft", "name": "execute"}));
+        assert!(matches!(handle(&mut h.app, &h.ctx, &req), Outcome::Deferred));
+        let gone = rx.try_recv().unwrap();
+        assert!(gone["error"].as_str().is_some_and(|e| e.contains("no app `fieldcraft`")), "{gone}");
     }
 }

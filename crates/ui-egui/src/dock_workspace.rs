@@ -405,7 +405,7 @@ mod desktop {
                 hosted.ribbon.reset(render_state);
                 hosted.layer.reset(render_state);
             }
-            hosted.agents.end(&mut app.docked_tools, &format!("{} was closed", hosted.known.label));
+            hosted.agents.end(&mut app.docked_tools, &mut app.delegated, &format!("{} was closed", hosted.known.label));
             log::info!("dock: closed {}", hosted.known.label);
         }
     }
@@ -636,8 +636,8 @@ mod desktop {
         // takes its tools with it.
         if let Some(hosted) = &mut app.dock_workspace.desktop.hosted {
             match &hosted.stopped {
-                Some(reason) => hosted.agents.end(&mut app.docked_tools, reason),
-                None => hosted.agents.sync(&mut hosted.host, &mut app.docked_tools),
+                Some(reason) => hosted.agents.end(&mut app.docked_tools, &mut app.delegated, reason),
+                None => hosted.agents.sync(&mut hosted.host, &mut app.docked_tools, &mut app.delegated, ctx),
             }
         }
     }
@@ -839,7 +839,7 @@ mod desktop {
                         let craft_dock::envelope::Progress { done, total, message, .. } = progress;
                         delegated.report(asking.key, solidcraft_control::Progress { done, total, message });
                     } else {
-                        hosted.agents.progress(&progress);
+                        hosted.agents.progress(delegated, progress);
                     }
                 }
                 HostEvent::RunRequested { req, name, params, origin } => {
@@ -857,7 +857,7 @@ mod desktop {
                 }
                 HostEvent::McpTools { result, .. } => hosted.agents.listed(result),
                 HostEvent::McpToolsChanged => hosted.agents.list(&mut hosted.host),
-                HostEvent::McpCalled { req, result } => hosted.agents.called(req, result),
+                HostEvent::McpCalled { req, result } => hosted.agents.called(delegated, req, result),
                 // The app's unsaved work is not shown yet: its own panel shows it.
                 HostEvent::Frame | HostEvent::ToolSetsChanged(_) | HostEvent::Modified(_) | HostEvent::CommandsChanged { .. } => {}
             }

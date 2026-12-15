@@ -54,9 +54,6 @@
 
 use solidcraft_engine::geom::prelude::*;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use solidcraft_engine::io::vfs;
@@ -997,37 +994,33 @@ fn save_off_thread(app: &SolveApp, req: &ControlRequest) -> Option<&'static str>
     (!waits).then_some(id)
 }
 
-/// `mcp.docked.call`: start the docked app's tool and answer when it does, with how it ended
+/// `mcp.docked.call`: start the docked app's tool as a delegated request
+/// ([`solidcraft_control::Delegations`]), answered with how it ended
 /// ([`solidcraft_control::docked::Ended`]). The folders named for the agent (`scope`'s roots) go to
 /// the app as the call's roots; its design folders do not, since they reach visible names only,
-/// which roots cannot say. A `control.cancel` asks the app to stop the call, and its answer says
-/// whether it did.
-fn docked_call(app: &mut SolveApp, req: &ControlRequest, scope: Option<vfs::PathScope>) -> Outcome {
+/// which roots cannot say. Its progress shows from the app's first update, and a `control.cancel`
+/// asks the app to stop it.
+fn docked_call(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest, scope: Option<vfs::PathScope>) -> Outcome {
     let q: params::DockedCall = match params::parse(&req.params) {
         Ok(q) => q,
         Err(e) => return err(e),
     };
     let roots = scope.map(|scope| scope.roots().iter().map(|r| r.to_string_lossy().into_owned()).collect());
-    let cancel = Arc::new(AtomicBool::new(false));
-    let asked = Arc::clone(&cancel);
-    req.ticket.delegated(move || asked.store(true, Ordering::SeqCst));
-    let sender = req.reply.clone();
-    let ticket = Arc::clone(&req.ticket);
+    let wake = ctx.clone();
+    let key = app.delegated.hand(req, format!("{}: {}", q.app, q.name), move || wake.request_repaint());
     let call = crate::docked_tools::ToolCall {
+        key,
         name: q.name,
         arguments: q.arguments,
         roots,
         timeout: q.timeout_ms.map_or(solidcraft_control::LONG_WAIT, std::time::Duration::from_millis),
-        answer: Box::new(move |ended| {
-            let _ = sender.send(json!({"ok": true, "result": ended}));
-        }),
-        progress: Box::new(move |progress| ticket.report(progress)),
-        cancel,
     };
-    match app.docked_tools.call(&q.app, call) {
-        Ok(()) => Outcome::Deferred,
-        Err(e) => err(e),
+    if let Err(e) = app.docked_tools.call(&q.app, call)
+        && let Outcome::Done(reply) = err(e)
+    {
+        app.delegated.answer(key, reply);
     }
+    Outcome::Deferred
 }
 
 /// The reply to an agent's save written off the window thread, as `dispatch` and
@@ -1152,7 +1145,7 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         return dock_request(app, req, id, scope, level);
     }
     if req.method == "mcp.docked.call" {
-        return docked_call(app, req, scope);
+        return docked_call(app, ctx, req, scope);
     }
     if matches!(req.method.as_str(), "assistant.wait" | "ui.intent") {
         let mut p = req.params.clone();
