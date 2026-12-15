@@ -220,7 +220,8 @@ impl PointDef {
     /// Keeps the way `was`, the extremum this one is edited from, saved for each direction still
     /// picked as it was there, in whichever row: an edit reads the directions afresh, and a
     /// rebuild may have turned an edge round since it was picked. A direction turned too far from
-    /// the saved way has just been picked again, so it takes the way it points now.
+    /// the saved way makes the point fail until it is edited. The same edge picked again is the
+    /// same reference, so an edit that names it is that pick: it takes the way it points now.
     pub fn keep_senses(&mut self, was: &PointDef) {
         let PointDef::Extremum { measure: old, then: old_then, .. } = was else { return };
         let mut saved: Vec<(&GeoRef, Vec3)> = old_then.iter().filter_map(|t| Some((&t.dir, t.sense?))).collect();

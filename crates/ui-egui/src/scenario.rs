@@ -404,14 +404,15 @@ impl Harness {
     /// Background work `settle` waits for, as a person would: a file opening, recovering or saving
     /// in the background, the offer to stand it up being worked out (its estimate can end frames
     /// after the meshing), a view being drawn on a worker, a window checking what its material
-    /// does, a picked drawing being read before its placement window opens, or Drawing Settings
-    /// looking up its font's note.
+    /// does, a picked drawing being read before its placement window opens, Drawing Settings
+    /// looking up its font's note, or an Extremum form working out what ties.
     fn busy(&self) -> bool {
         !self.app.file_load.idle()
             || self.app.saving.is_some()
             || self.app.insert_read.is_some()
             || crate::open_meshing::active(&self.app)
             || self.app.stand_up_later.is_some()
+            || crate::dialogs_extremum::asking(&self.app)
             || self.app.op_check.busy()
             || crate::pattern_skip::busy(&self.app)
             || !crate::drawing_jobs::idle(&self.app)

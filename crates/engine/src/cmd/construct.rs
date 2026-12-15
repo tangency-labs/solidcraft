@@ -737,33 +737,68 @@ pub struct ExtremumTie {
     pub lines: Vec<Vec<Vec3>>,
 }
 
-/// The tie an extremum command's parameters leave ([`ExtremumTie`]); `None` where they settle one
-/// point, or do not make an extremum the model can answer. `editing`: the extremum they edit.
-pub fn extremum_tie(s: &Session, cmd: &str, p: &Value, editing: Option<u64>) -> Option<ExtremumTie> {
-    let st = pick_names(s).ok()?;
-    let def = extremum_def(s, cmd, p, &st, editing).ok()?;
-    let vals = s.doc.evaluation_values();
-    let reached = solidcraft_doc::construct::extremum_reach(&s.doc, &vals, &st, &def).ok()?;
-    if reached.extreme.point().is_some() {
-        return None;
-    }
-    let body = &reached.body.body;
-    let size = body.size();
-    let tol = if size.is_finite() { (size * 1e-3).max(1e-3) } else { 1e-3 };
-    let edges = body.edge_polylines(tol).unwrap_or_default();
-    let mut tie = ExtremumTie::default();
-    for t in &reached.extreme.touches {
-        use solidcraft_kernel::ExtremeTouch as T;
-        match t {
-            T::Vertex { point, .. } | T::EdgePoint { point, .. } | T::FacePoint { point, .. } => tie.points.push(*point),
-            T::Edge { edge } => tie.lines.extend(edges.get(*edge).cloned()),
-            T::Face { face } => {
-                tie.lines.extend(solidcraft_kernel::face_edge_indices(body, *face).into_iter().filter_map(|e| edges.get(e).cloned()));
-            }
-            T::Ring { centre, axis, radius, .. } => tie.lines.push(cad_geom::circle_points::circle_outline(*centre, *axis, *radius, 64)),
+/// What an extremum command's parameters ask, read from the design as it is: its own copy, so a
+/// form can have it answered on another thread ([`ExtremumQuestion::tie`]).
+#[derive(Clone)]
+pub struct ExtremumQuestion {
+    doc: std::sync::Arc<solidcraft_doc::Document>,
+    state: std::sync::Arc<solidcraft_doc::ModelState>,
+    def: PointDef,
+}
+
+/// The question an extremum command's parameters ask ([`ExtremumQuestion`]); `None` where they do
+/// not make an extremum. `editing`: the extremum they edit.
+pub fn extremum_question(s: &Session, cmd: &str, p: &Value, editing: Option<u64>) -> Option<ExtremumQuestion> {
+    let state = pick_names(s).ok()?;
+    let def = extremum_def(s, cmd, p, &state, editing).ok()?;
+    Some(ExtremumQuestion { doc: s.doc.clone(), state, def })
+}
+
+impl ExtremumQuestion {
+    /// The tie that is left ([`ExtremumTie`]); `None` where one point is, or where the model
+    /// cannot answer.
+    pub fn tie(&self) -> Option<ExtremumTie> {
+        let vals = self.doc.evaluation_values();
+        let reached = solidcraft_doc::construct::extremum_reach(&self.doc, &vals, &self.state, &self.def).ok()?;
+        if reached.extreme.point().is_some() {
+            return None;
         }
+        let body = &reached.body.body;
+        let size = body.size();
+        let tol = if size.is_finite() { (size * 1e-3).max(1e-3) } else { 1e-3 };
+        let edges = body.edge_polylines(tol).unwrap_or_default();
+        let mut tie = ExtremumTie::default();
+        for t in &reached.extreme.touches {
+            use solidcraft_kernel::ExtremeTouch as T;
+            match t {
+                T::Vertex { point, .. } | T::EdgePoint { point, .. } | T::FacePoint { point, .. } => tie.points.push(*point),
+                T::Edge { edge } => tie.lines.extend(edges.get(*edge).cloned()),
+                T::Face { face } => {
+                    tie.lines.extend(solidcraft_kernel::face_edge_indices(body, *face).into_iter().filter_map(|e| edges.get(e).cloned()));
+                }
+                T::Ring { face, centre, axis, radius } => {
+                    let circle = cad_geom::circle_points::circle_outline(*centre, *axis, *radius, RING_STEPS);
+                    tie.lines.extend(on_face(body, *face, circle));
+                }
+            }
+        }
+        Some(tie)
     }
-    Some(tie)
+}
+
+/// How many steps a tied circle is drawn in.
+const RING_STEPS: u16 = 180;
+
+/// The stretches of the closed polyline `circle` whose points lie on face `face`: a circle ties
+/// only where its face is. The whole of it where no two steps in a row do (a stretch too short
+/// to draw), so a tie is never left unmarked.
+fn on_face(body: &solidcraft_kernel::Body, face: usize, circle: Vec<Vec3>) -> Vec<Vec<Vec3>> {
+    let near = (body.size() * 1e-6).clamp(1e-5, 1e-2);
+    let on = |p: &Vec3| matches!(body.point_lies_on_face(face, *p, near), Ok(Some(_)));
+    let there: Vec<(Vec3, bool)> = circle.iter().map(|p| (*p, on(p))).collect();
+    let stretches: Vec<Vec<Vec3>> =
+        there.split(|(_, on)| !on).filter(|part| part.len() > 1).map(|part| part.iter().map(|(p, _)| *p).collect()).collect();
+    if stretches.is_empty() { vec![circle] } else { stretches }
 }
 
 /// A point made of picks as its command and saved references, each under the parameter of the

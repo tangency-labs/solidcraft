@@ -6573,6 +6573,11 @@ fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
     assert_eq!(ends(d, None), (true, [false, true, false]));
     crate::dialogs_extremum::set_method(d, 1);
     assert_eq!(ends(d, None), (false, [true, false, true]));
+    // An axis that goes takes its Min with it.
+    ends(d, Some((true, [true, false, true])));
+    crate::dialogs_extremum::set_method(d, 2);
+    assert_eq!(ends(d, None), (false, [true, false, true]));
+    crate::dialogs_extremum::set_method(d, 1);
     h.frames(4);
     h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
     h.settle();
@@ -6595,6 +6600,13 @@ fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
     assert_eq!(tie(&h), Some((2, 0)));
     assert!(!hidden(&h), "two corners still tie");
     assert_eq!(h.app.dialog.as_ref().unwrap().active, 4);
+    // Without its centre the form asks nothing, so the tie and the third row go with it.
+    let centre = std::mem::take(&mut h.app.dialog.as_mut().unwrap().inputs[1].items);
+    h.frames(2);
+    assert_eq!(tie(&h), None);
+    assert!(hidden(&h), "no tie asks for a third direction");
+    pick(&mut h, 1, centre[0].clone());
+    assert_eq!(tie(&h), Some((2, 0)));
     pick(&mut h, 4, face(Vec3::new(0.0, 1.0, 0.0), Vec3::new(20.0, 30.0, 10.0)));
     assert_eq!(h.app.preview.error, None);
     assert_eq!(tie(&h), None);
@@ -6620,7 +6632,73 @@ fn editing_an_extremum_keeps_a_searched_face_that_is_gone() {
     let saved = serde_json::to_value(&of).unwrap();
     let mut d = crate::dialogs_extremum::for_edit(&h.app.session, &PointDef::Extremum { of, measure, then: Vec::new() }).unwrap();
     assert_eq!(d.inputs[0].items.len(), 1, "the face that is left is shown");
-    assert_eq!(crate::dialogs_extremum::commands(&h.app, &d).unwrap()[0].1["of"], saved);
-    d.inputs[0].items = vec![Sel::Body { name: "Box".into() }];
-    assert_eq!(crate::dialogs_extremum::commands(&h.app, &d).unwrap()[0].1["of"], json!([{"body": "Box"}]));
+    assert_eq!(d.missing_edges, vec![Vec3::new(40.0, 15.0, 10.0)], "and the one that is gone is listed apart");
+    assert_eq!(d.listed, Some(0), "the list opens to show it");
+    let sent = |h: &Harness, d: &Dialog| crate::dialogs_extremum::commands(&h.app, d).map(|c| c[0].1["of"].clone());
+    assert_eq!(sent(&h, &d).unwrap(), saved);
+    // A pick added keeps the face that is left as it was saved, and the one that is gone.
+    let body = Sel::Body { name: "Box".into() };
+    d.inputs[0].items.push(body.clone());
+    assert_eq!(sent(&h, &d).unwrap(), json!([saved[0], {"body": "Box"}, saved[1]]));
+    // So does a change of method, and taking away the face that is left.
+    crate::dialogs_extremum::set_method(&mut d, 1);
+    crate::dialogs_extremum::set_method(&mut d, 0);
+    d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    d.inputs[0].items = vec![body];
+    assert_eq!(sent(&h, &d).unwrap(), json!([{"body": "Box"}, saved[1]]));
+    // A direction whose own face is gone keeps its saved reference in whichever row it comes to.
+    let gone = json!({"geo": "face", "at": [0, 15, 10], "name": "F99:gone"});
+    d.extra.insert("then.0".into(), gone.clone());
+    crate::dialogs_extremum::set_method(&mut d, 2);
+    assert_eq!(d.extra.get("then.1"), Some(&gone));
+    crate::dialogs_extremum::set_method(&mut d, 0);
+    assert_eq!(d.extra.remove("then.0"), Some(gone));
+    // Only its own row's remove button, or clearing the list, drops it.
+    d.remove_missing_edge(0);
+    assert_eq!(sent(&h, &d).unwrap(), json!([{"body": "Box"}]));
+    d.inputs[0].items.clear();
+    assert!(sent(&h, &d).is_err(), "nothing is left to search");
+}
+
+/// #32752: the form of an extremum with a searched face that is gone shows it first in the
+/// Element list, in red with where it was; its remove button takes it out, and the point is
+/// found on the face that is left.
+#[test]
+fn an_extremum_lists_a_searched_face_that_is_gone_and_removes_it_on_request() {
+    use solidcraft_engine::doc::FeatureKind;
+    use solidcraft_engine::doc::construct::{GeoRef, PointDef};
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1400, "height": 1000}));
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+    let then = json!([{"dir": {"axis": "X"}}, {"dir": {"axis": "Y"}}]);
+    let of = json!([{"face": [20, 15, 20]}, {"face": [40, 15, 10]}]);
+    h.app.run("construct.extremum.linear", json!({"of": of, "direction": {"axis": "Z"}, "then": then})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let of_saved = |h: &Harness| match &h.app.session.doc.feature(id).unwrap().kind {
+        FeatureKind::ConstructionPoint { def: PointDef::Extremum { of, .. }, .. } => of.clone(),
+        k => panic!("{k:?}"),
+    };
+    let f = h.app.session.doc_mut().feature_mut(id).unwrap();
+    let FeatureKind::ConstructionPoint { def: PointDef::Extremum { of, .. }, .. } = &mut f.kind else { panic!("an extremum") };
+    let GeoRef::Face { name, .. } = &mut of[1] else { panic!("a face") };
+    *name = Some("F99:gone".into());
+
+    h.app.edit_feature(id);
+    h.frames(4);
+    let rows = |n: usize| crate::scenario::rect_of(&format!("dialog:list:Element:{n}")).is_some();
+    assert!(rows(1) && !rows(2), "the face that is gone, then the one that is left");
+    h.step(&json!({"click": {"handle": "dialog:list:Element:0:remove"}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.missing_edges.is_empty() && d.inputs[0].items.len() == 1, "{:?}", d.missing_edges);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    for _ in 0..200 {
+        if h.app.dialog.is_none() {
+            break;
+        }
+        h.frames(1);
+    }
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert_eq!(of_saved(&h).len(), 1);
+    assert_eq!(h.app.session.model.result(id).and_then(|r| r.error.clone()), None);
 }

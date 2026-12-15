@@ -3297,7 +3297,7 @@ mod tests {
         assert_eq!(d.missing_edges, vec![Vec3::new(-50.0, -10.0, 5.0), Vec3::new(-70.0, 0.0, 10.0)]);
         assert_eq!(d.listed, Some(0), "the list opens to show them");
         assert_eq!(d.inputs[0].items.len(), 3);
-        assert_eq!(missing_edge_label(&h.app.session, Vec3::new(-70.0, 0.0, 10.0)), "Missing edge at (-70 mm, 0 mm, 10 mm)");
+        assert_eq!(missing_label(&h.app.session, &d.kind, Vec3::new(-70.0, 0.0, 10.0)), "Missing edge at (-70 mm, 0 mm, 10 mm)");
         // Two red rows, then the three edges.
         assert!(scenario::rect_of("dialog:list:Edges:4").is_some() && scenario::rect_of("dialog:list:Edges:5").is_none());
         let sent = redefined(&h)["edges"].as_array().cloned().unwrap();

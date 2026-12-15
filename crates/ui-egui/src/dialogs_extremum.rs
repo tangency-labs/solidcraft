@@ -6,8 +6,11 @@
 //! directions that narrow a tie, each with its Min and Max. A distance can need a third, so one
 //! shows where the two leave a tie. A tie that is left is the preview's error: OK waits.
 
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::cmd::ExtremumTie;
+use solidcraft_engine::doc::construct::GeoRef;
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{PickLayout, ToolBody, picks_range, render};
@@ -30,8 +33,14 @@ const AXIS: Accept = EDGES | AXES | FACES | CURVES;
 /// A point.
 const POINT: Accept = VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS;
 
-/// A design as it was when something was worked out from it ([`crate::dialogs::measured_design`]).
-type Design = (String, usize, u64);
+/// What a tie is worked out from: the form's parameters, the design
+/// ([`crate::dialogs::measured_design`]) and the extremum edited.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Asked {
+    params: Value,
+    design: (String, usize, u64),
+    editing: Option<u64>,
+}
 
 /// The form's own state: the method, and which end of each measure it takes.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,9 +51,9 @@ pub struct Extremum {
     pub min: bool,
     /// Each Then row takes the least along its direction.
     pub then_min: [bool; 3],
-    /// The tie the form's parameters leave, and the parameters and the design it was found for:
-    /// worked out again only when they change.
-    pub(crate) tie: Option<((Value, Design), Option<solidcraft_engine::cmd::ExtremumTie>)>,
+    /// The tie the form's parameters leave, and what it was found for: worked out again only
+    /// when that changes.
+    pub(crate) tie: Option<(Asked, Option<ExtremumTie>)>,
     /// The third direction of a distance showed in the last frame.
     third: bool,
 }
@@ -90,6 +99,17 @@ fn shown_key(key: &str) -> String {
     format!("{key}:shown")
 }
 
+/// The key the saved parts of the Element row that can no longer be shown are kept under.
+const GONE: &str = "of:gone";
+
+/// The saved reference's own point: where a face or an edge was picked.
+fn picked_at(g: &GeoRef) -> Option<Vec3> {
+    match g {
+        GeoRef::Face { at, .. } | GeoRef::Edge { at, .. } => Some(*at),
+        _ => None,
+    }
+}
+
 /// The form's inputs for `e`: what is searched, the measure's reference, then the Then rows.
 fn inputs(e: &Extremum) -> Vec<SelInput> {
     let measure = match e.method {
@@ -112,60 +132,66 @@ pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     Some((Kind::Extremum(e), inputs))
 }
 
+/// A direction row as it moves to another method: its pick, its Min or Max, and an edit's saved
+/// reference with the pick that was shown for it.
+struct Direction {
+    items: Vec<Sel>,
+    min: bool,
+    saved: Option<Value>,
+    shown: Option<Value>,
+}
+
+/// The directions of a method, in order: each one's input and the key of its saved reference. A
+/// linear extremum's own direction is its first.
+fn direction_rows(e: &Extremum) -> Vec<(usize, String)> {
+    let own = (e.method == 0).then(|| (1, e.measure_key().to_string()));
+    own.into_iter().chain((0..e.most_then()).map(|row| (2 + row, then_key(row)))).collect()
+}
+
 /// Change the method, keeping what is searched and the directions picked, each with its Min or
-/// Max: a linear extremum's direction is a distance's first Then row and back; an axis or a
-/// centre goes, and its end with it.
+/// Max and an edit's saved reference: a linear extremum's direction is a distance's first Then
+/// row and back; an axis or a centre goes, and its end with it.
 pub fn set_method(d: &mut Dialog, method: usize) {
     let Kind::Extremum(e) = &mut d.kind else { return };
     if e.method == method || method >= METHODS.len() {
         return;
     }
-    let was_linear = e.method == 0;
+    let end = |e: &Extremum, input: usize| if input == 1 { e.min } else { e.then_min.get(input - 2).copied().unwrap_or(false) };
+    let directions: Vec<Direction> = direction_rows(e)
+        .into_iter()
+        .map(|(input, key)| Direction {
+            items: d.inputs.get(input).map(|i| i.items.clone()).unwrap_or_default(),
+            min: end(e, input),
+            saved: d.extra.remove(&key),
+            shown: d.extra.remove(&shown_key(&key)),
+        })
+        .collect();
+    // An edit keeps what is searched; the axis or centre that goes takes its saved reference.
+    d.extra.retain(|k, _| k == "of" || k == GONE || k == &shown_key("of"));
     e.method = method;
-    let mut ends: Vec<bool> = e.then_min.to_vec();
-    if was_linear {
-        ends.insert(0, std::mem::take(&mut e.min));
-    } else if method == 0 {
-        e.min = ends.remove(0);
-    }
-    ends.resize(e.then_min.len(), false);
-    for (flag, end) in e.then_min.iter_mut().zip(ends) {
-        *flag = end;
-    }
-    let e = e.clone();
-    let was = std::mem::replace(&mut d.inputs, inputs(&e));
-    let items = |i: usize| was.get(i).map(|input| input.items.clone()).unwrap_or_default();
-    // Every direction picked, in order: a linear extremum's own first.
-    let mut directions: Vec<Vec<Sel>> = Vec::new();
-    if was_linear {
-        directions.push(items(1));
-    }
-    directions.extend((2..was.len()).map(items));
-    let measure = if method == 0 {
-        if directions.is_empty() { Vec::new() } else { directions.remove(0) }
-    } else if was_linear {
-        Vec::new()
-    } else {
-        let accept = d.inputs.get(1).map_or(0, |i| i.accept);
-        items(1).into_iter().filter(|s| fits(accept, s)).collect()
-    };
-    if let Some(input) = d.inputs.get_mut(1) {
-        input.items = measure;
-    }
-    for (input, picked) in d.inputs.iter_mut().skip(2).zip(directions) {
-        input.items = picked;
-    }
+    (e.min, e.then_min) = (false, [false; 3]);
+    let searched = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
+    d.inputs = inputs(e);
     if let Some(input) = d.inputs.first_mut() {
-        input.items = items(0);
+        input.items = searched;
     }
-    // An edit's saved references were the old rows': the picks stand for themselves now.
-    d.extra.retain(|k, _| k == "of" || k == &shown_key("of"));
+    for ((input, key), direction) in direction_rows(e).into_iter().zip(directions) {
+        if input == 1 {
+            e.min = direction.min;
+        } else if let Some(min) = e.then_min.get_mut(input - 2) {
+            *min = direction.min;
+        }
+        if let Some(i) = d.inputs.get_mut(input) {
+            i.items = direction.items;
+        }
+        if let Some(saved) = direction.saved {
+            d.extra.insert(key.clone(), saved);
+        }
+        if let Some(shown) = direction.shown {
+            d.extra.insert(shown_key(&key), shown);
+        }
+    }
     d.active = 0;
-}
-
-/// Whether `accept` takes `sel`.
-fn fits(accept: Accept, sel: &Sel) -> bool {
-    crate::dialogs::fits(accept, sel)
 }
 
 /// The input of the third direction of a distance.
@@ -258,19 +284,43 @@ fn part(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
     }
 }
 
+/// What the Element row searches. An edit keeps the saved reference of each pick it was shown
+/// with, and every saved part that is gone until its red row is removed, so none is dropped
+/// unasked and the point keeps failing for it; a new pick joins them.
+fn searched(app: &SolveApp, d: &Dialog, picked: &[Sel]) -> Result<Value, String> {
+    fn kept<T: serde::de::DeserializeOwned>(d: &Dialog, key: &str) -> Vec<T> {
+        d.extra.get(key).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+    }
+    let gone: Vec<GeoRef> = kept(d, GONE);
+    let left: Vec<GeoRef> = gone.iter().filter(|g| picked_at(g).is_none_or(|at| d.missing_edges.contains(&at))).cloned().collect();
+    let shown: Vec<Sel> = kept(d, &shown_key("of"));
+    let saved: Vec<GeoRef> = kept(d, "of");
+    // Nothing changed: the list as it was saved, in its order.
+    if !saved.is_empty() && picked == shown.as_slice() && left.len() == gone.len() {
+        return serde_json::to_value(&saved).map_err(|e| e.to_string());
+    }
+    let there: Vec<&GeoRef> = saved.iter().filter(|g| !gone.contains(g)).collect();
+    let mut of = picked
+        .iter()
+        .map(|sel| match shown.iter().position(|s| s == sel).and_then(|i| there.get(i)) {
+            Some(g) => serde_json::to_value(g).map_err(|e| e.to_string()),
+            None => part(app, sel),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for g in &left {
+        of.push(serde_json::to_value(g).map_err(|e| e.to_string())?);
+    }
+    if of.is_empty() {
+        return Err(tr!("ui.extremum.pick_of").to_string());
+    }
+    Ok(Value::Array(of))
+}
+
 /// The command the form runs, and its parameters.
 pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
     let Kind::Extremum(e) = &d.kind else { return Ok(Vec::new()) };
     let picked = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
-    if picked.is_empty() && !d.extra.contains_key("of") {
-        return Err(tr!("ui.extremum.pick_of").to_string());
-    }
-    // An edited list keeps its saved parts while its picks are those it was shown with.
-    let shown: Vec<Sel> = d.extra.get(&shown_key("of")).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-    let of = match d.extra.get("of") {
-        Some(saved) if picked == shown.as_slice() => saved.clone(),
-        _ => Value::Array(picked.iter().map(|sel| part(app, sel)).collect::<Result<Vec<_>, _>>()?),
-    };
+    let of = searched(app, d, picked)?;
     let key = e.measure_key();
     let measure = reference(app, &d.extra, key, d.inputs.get(1).and_then(|i| i.items.first()))?.ok_or_else(|| {
         match e.method {
@@ -301,7 +351,7 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
 /// An extremum point's Edit Feature form: its method, ends and picks as saved, each saved
 /// reference kept while its row shows the pick it was shown with.
 pub fn for_edit(s: &solidcraft_engine::Session, def: &solidcraft_engine::doc::construct::PointDef) -> Option<Dialog> {
-    use solidcraft_engine::doc::construct::{End, Extremum as Measure, GeoRef, PointDef};
+    use solidcraft_engine::doc::construct::{End, Extremum as Measure, PointDef};
     let PointDef::Extremum { of, measure, then } = def else { return None };
     let (method, reference, end) = match measure {
         Measure::Along { dir, end, .. } => (0, dir, end),
@@ -334,12 +384,23 @@ pub fn for_edit(s: &solidcraft_engine::Session, def: &solidcraft_engine::doc::co
     for (row, t) in then.iter().enumerate().take(e.most_then()) {
         keep(&mut d, &then_key(row), 2 + row, &t.dir);
     }
-    // What is searched: the parts still there. The whole saved list is kept until they are picked
-    // anew, so one that is gone is never dropped unasked: the point keeps failing for it.
-    let parts: Vec<Sel> = of.iter().filter_map(shown).collect();
-    if let (Ok(saved), Ok(v)) = (serde_json::to_value(of), serde_json::to_value(&parts)) {
+    // What is searched: the parts still there as picks, and those that are gone as red rows of
+    // the open list, each to be removed by hand ([`searched`]).
+    let (mut parts, mut gone) = (Vec::new(), Vec::new());
+    for g in of {
+        match shown(g) {
+            Some(sel) => parts.push(sel),
+            None => gone.push(g),
+        }
+    }
+    d.missing_edges = gone.iter().filter_map(|g| picked_at(g)).collect();
+    if !gone.is_empty() {
+        d.listed = Some(0);
+    }
+    if let (Ok(saved), Ok(v), Ok(gone)) = (serde_json::to_value(of), serde_json::to_value(&parts), serde_json::to_value(&gone)) {
         d.extra.insert("of".into(), saved);
         d.extra.insert(shown_key("of"), v);
+        d.extra.insert(GONE.into(), gone);
     }
     if let Some(input) = d.inputs.first_mut() {
         input.items = parts;
@@ -347,16 +408,74 @@ pub fn for_edit(s: &solidcraft_engine::Session, def: &solidcraft_engine::doc::co
     Some(d)
 }
 
+/// A tie being worked out beside the window, and what it was asked for.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Asking {
+    asked: Asked,
+    worker: crate::starting::Worker<Option<ExtremumTie>>,
+}
+
+/// Whether an Extremum form is still working out what ties.
+pub(crate) fn asking(app: &SolveApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let running = app.extremum_asking.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let running = false;
+    running && matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Extremum(_)))
+}
+
+/// The tie `asked` for, if it is known this frame. A curved part can take long to search, so it is
+/// worked out on a thread of its own, one at a time, and a later frame takes it: the window waits
+/// only for a quick answer, which most are, so the form does not change twice for one pick.
+#[cfg(not(target_arch = "wasm32"))]
+fn work_out(app: &mut SolveApp, ctx: &egui::Context, cmd: &str, asked: &Asked) -> Option<Option<ExtremumTie>> {
+    use crate::starting::{Poll, Worker};
+    const QUICK: std::time::Duration = std::time::Duration::from_millis(20);
+    if let Some(asking) = app.extremum_asking.take() {
+        match asking.worker.poll() {
+            Poll::Running => {
+                app.extremum_asking = Some(asking);
+                return None;
+            }
+            Poll::Done(tie) if asking.asked == *asked => return Some(tie),
+            Poll::Failed if asking.asked == *asked => return Some(None),
+            // For picks that have changed since.
+            Poll::Done(_) | Poll::Failed => {}
+        }
+    }
+    let Some(question) = solidcraft_engine::cmd::extremum_question(&app.session, cmd, &asked.params, asked.editing) else { return Some(None) };
+    let job = question.clone();
+    let Ok(worker) = Worker::spawn("extremum-tie", ctx.clone(), move || job.tie()) else { return Some(question.tie()) };
+    match worker.wait_for(QUICK) {
+        Poll::Done(tie) => Some(tie),
+        Poll::Failed => Some(None),
+        Poll::Running => {
+            app.extremum_asking = Some(Asking { asked: asked.clone(), worker });
+            None
+        }
+    }
+}
+
+/// The tie `asked` for: the browser has no thread to work it out on.
+#[cfg(target_arch = "wasm32")]
+fn work_out(app: &mut SolveApp, _ctx: &egui::Context, cmd: &str, asked: &Asked) -> Option<Option<ExtremumTie>> {
+    Some(solidcraft_engine::cmd::extremum_question(&app.session, cmd, &asked.params, asked.editing).and_then(|q| q.tie()))
+}
+
 /// The places that tie, over the model: each point a ring, each edge, face outline or circle a
 /// line, so the next direction can be chosen to tell them apart.
-pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj, d: &mut Dialog) {
-    let Ok(cmds) = commands(app, d) else { return };
-    let Some((cmd, params)) = cmds.into_iter().next() else { return };
+pub(crate) fn overlay(app: &mut SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj, d: &mut Dialog) {
+    let command = commands(app, d).ok().and_then(|c| c.into_iter().next());
     let editing = d.editing.as_ref().map(|(id, _)| *id);
     let Kind::Extremum(e) = &mut d.kind else { return };
-    let asked = (params, crate::dialogs::measured_design(&app.session));
+    // A pick that is missing asks nothing, so nothing ties.
+    let Some((cmd, params)) = command else {
+        e.tie = None;
+        return;
+    };
+    let asked = Asked { params, design: crate::dialogs::measured_design(&app.session), editing };
     if e.tie.as_ref().is_none_or(|(of, _)| *of != asked) {
-        let tie = solidcraft_engine::cmd::extremum_tie(&app.session, &cmd, &asked.0, editing);
+        let Some(tie) = work_out(app, painter.ctx(), &cmd, &asked) else { return };
         e.tie = Some((asked, tie));
     }
     let Some((_, Some(tie))) = &e.tie else { return };

@@ -696,6 +696,24 @@ fn an_edit_keeps_the_way_an_extremum_direction_was_picked() {
     assert!(near(point(&s, "E"), picked), "{:?}", point(&s, "E"));
 }
 
+/// #32752: a circle that ties is marked only where the searched face is. The 5 mm round of the
+/// box's upright edge at (40, 30) turns about (35, 25): from a point of that axis at mid height,
+/// 5 mm away all along a quarter circle, and only that quarter is drawn.
+#[test]
+fn a_tied_circle_is_marked_only_on_its_face() {
+    let mut s = part();
+    run(&mut s, "solid.fillet", json!({"body": "Box", "radius": 5, "edges": [[40, 30, 10]]}));
+    let on = 35.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let p = json!({"of": [{"face": [on, on - 10.0, 10]}], "centre": {"point": [35, 25, 10]}, "end": "min"});
+    let tie = crate::cmd::extremum_question(&s, "construct.extremum.spherical", &p, None).unwrap().tie().expect("a quarter circle ties");
+    let drawn: Vec<Vec3> = tie.lines.concat();
+    // 180 steps of 2 degrees: 45 in the quarter, less what its two ends cut off.
+    assert!((43..=48).contains(&drawn.len()), "{}", drawn.len());
+    for q in drawn {
+        assert!(q.x >= 35.0 - 1e-3 && q.y >= 25.0 - 1e-3 && (q.z - 10.0).abs() < 1e-6, "{q:?}");
+    }
+}
+
 /// What an extremum cannot use is refused, and adds nothing: no parts, parts of two bodies, a
 /// direction parallel to the first, a third in the plane of the first two, too many directions,
 /// an unknown body or end, and the tool without its method or with one it has not got.

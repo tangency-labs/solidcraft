@@ -988,7 +988,8 @@ pub struct Dialog {
     pub(crate) picked_edges: Vec<Sel>,
     /// The saved edges of an edited Fillet or Chamfer that no longer exist, at the points they were
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
-    /// first, in red, each removable, and OK asks to drop them before it applies.
+    /// first, in red, each removable, and OK asks to drop them before it applies. An edited
+    /// Extremum's faces and edges that no longer exist show the same way, and are sent until removed.
     pub(crate) missing_edges: Vec<Vec3>,
     /// Whether `inputs[0]` currently includes the tangent chains of `picked_edges`.
     pub(crate) chain_applied: bool,
@@ -5651,8 +5652,9 @@ fn pick_text(
     } else {
         input_hint()
     };
-    // An edited Fillet's or Chamfer's saved edges that no longer exist can be cleared too.
-    let missing = i == 0 && matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty();
+    // An edited Fillet's or Chamfer's saved edges, or an Extremum's parts, that no longer exist
+    // can be cleared too.
+    let missing = !missing_rows(d, i).is_empty();
     PickText { filled, prompt: prompt.to_owned(), help, clearable: !inp.items.is_empty() || stored_reference.is_some() || missing }
 }
 
@@ -5860,8 +5862,9 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let active = i == d.active && !keyboard_focus && !d.pattern_skip_active();
         let text = pick_text(d, s, names, i, inp, shell_count, unresolved_axis);
         let enabled = crate::dialogs_assembly::alignment_input_available(d, i);
-        // An edited Fillet's or Chamfer's saved edges that no longer exist: the first rows, in red.
-        let missing: &[Vec3] = if i == 0 && matches!(d.kind, Kind::Fillet { .. }) { &d.missing_edges } else { &[] };
+        // An edited Fillet's or Chamfer's saved edges, or an Extremum's parts, that no longer
+        // exist: the first rows, in red.
+        let missing = missing_rows(d, i);
         let expanded = inp.multi.then(|| crate::dialogs_frame::folds_own_rows(&d.kind, i).unwrap_or(d.listed == Some(i)));
         let show_list = inp.multi
             && d.listed == Some(i)
@@ -5876,7 +5879,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         };
         let label_at = |index: usize| {
             if let Some(point) = missing.get(index).filter(|_| index < gone) {
-                return missing_edge_label(s, *point);
+                return missing_label(s, &d.kind, *point);
             }
             let index = index.saturating_sub(gone);
             let label = |item: &Sel| selection_label(s, names, d, inp, item);
@@ -6303,10 +6306,16 @@ fn holds_missing_edges(d: &Dialog) -> bool {
     matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty()
 }
 
-/// A missing saved edge's row in the Edges list: where it was picked, in the design's length unit.
-fn missing_edge_label(s: &Session, p: Vec3) -> String {
+/// The saved picks of input `i` that no longer exist, where they were picked: its first rows, in
+/// red, each removable (a Fillet's or Chamfer's edges; an Extremum's faces and edges).
+fn missing_rows(d: &Dialog, i: usize) -> &[Vec3] {
+    if i == 0 && matches!(d.kind, Kind::Fillet { .. } | Kind::Extremum(_)) { &d.missing_edges } else { &[] }
+}
+
+/// A missing saved pick's row in its list: where it was picked, in the design's length unit.
+fn missing_label(s: &Session, kind: &Kind, p: Vec3) -> String {
     let at = [p.x, p.y, p.z].map(|v| crate::length_input::shown(&s.doc, v)).join(", ");
-    tr!("ui.fillet_missing_edge", point = &at)
+    if matches!(kind, Kind::Extremum(_)) { tr!("ui.extremum.missing", point = &at) } else { tr!("ui.fillet_missing_edge", point = &at) }
 }
 
 pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
