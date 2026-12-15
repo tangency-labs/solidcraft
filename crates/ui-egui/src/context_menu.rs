@@ -3200,6 +3200,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.set_status(error, true);
             }
         }
+        "solid.convert_blend" => {
+            let _ = app.run_heavy("solid.convert_blend", p);
+        }
         id if item.params.is_some() => {
             let _ = app.run(id, p);
         }

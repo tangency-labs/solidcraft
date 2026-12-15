@@ -2748,12 +2748,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+type ConvertedBlend = (BlendTarget, BlendTarget, FeatureKind, Vec<String>);
+
 /// Convert a Fillet or Chamfer `FeatureKind` into the requested (or opposite) blend kind, or
-/// return the plain-English reason why the conversion is refused.
-fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::result::Result<(BlendTarget, BlendTarget, FeatureKind), String> {
+/// return the plain-English reason why the conversion is refused. Also returns any non-fatal
+/// notices for fillet-only settings dropped when converting to a chamfer.
+fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::result::Result<ConvertedBlend, String> {
     use solidcraft_doc::{FilletCorner, FilletFit, FilletOverflow, FilletStyle, FilletTurn};
     match kind {
-        FeatureKind::Fillet { faces, edges, radius, body, style, fit, corner, setbacks, tangent_chain, edge_radii, .. } => {
+        FeatureKind::Fillet { faces, edges, radius, body, style, fit, corner, setbacks, turn, tangent_chain, edge_radii, overflow } => {
             let to = target.unwrap_or(BlendTarget::Chamfer);
             if to == BlendTarget::Fillet {
                 return Err("feature is already a fillet".into());
@@ -2781,6 +2784,15 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 FilletStyle::Variable { .. } => return Err("cannot convert a variable-radius fillet to a chamfer".into()),
                 FilletStyle::Spline { .. } => return Err("cannot convert a spline-radius fillet to a chamfer".into()),
             };
+            let mut warnings = Vec::new();
+            match turn {
+                FilletTurn::Auto => {}
+                FilletTurn::Mitre => warnings.push("dropped fillet turn setting (`mitre`), which chamfer does not support".into()),
+                FilletTurn::Swept => warnings.push("dropped fillet turn setting (`swept`), which chamfer does not support".into()),
+            }
+            if *overflow != FilletOverflow::NEW {
+                warnings.push("dropped fillet overflow setting (`roll_past`), which chamfer does not support".into());
+            }
             Ok((
                 BlendTarget::Fillet,
                 BlendTarget::Chamfer,
@@ -2793,6 +2805,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     body: body.clone(),
                     tangent_chain: *tangent_chain,
                 },
+                warnings,
             ))
         }
         FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain } => {
@@ -2824,6 +2837,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     edge_radii: Vec::new(),
                     overflow: FilletOverflow::NEW,
                 },
+                Vec::new(),
             ))
         }
         _ => Err("only Fillet and Chamfer features can be converted".into()),
@@ -2851,17 +2865,28 @@ fn convert_blend(s: &mut Session, p: &Value) -> Result<Value> {
         },
         Some(_) => return Err(bad(cmd, "`target` must be `fillet` or `chamfer`")),
     };
-    let f = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, format!("no feature {id}")))?;
-    let (from, to, new_kind) = convert_blend_kind(&f.kind, target).map_err(|why| bad(cmd, why))?;
+    let pos = s.doc.features.iter().position(|feat| feat.id == id).ok_or_else(|| bad(cmd, format!("no feature {id}")))?;
+    let f = s.doc.features[pos].clone();
+    let (from, to, new_kind, warnings) = convert_blend_kind(&f.kind, target).map_err(|why| bad(cmd, why))?;
     s.flush_deferred_edits();
     let worked = super::working_features(s);
+    let prev_marker = s.doc.marker;
+    let behind_marker = prev_marker.is_some_and(|m| m <= pos);
     let mut nf = f.clone();
     nf.kind = new_kind;
+    if behind_marker {
+        s.doc_mut().marker = Some(pos + 1);
+    }
     if let Some(slot) = s.doc_mut().feature_mut(id) {
         *slot = nf;
     }
     s.refresh();
-    if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
+    let eval_err = s.model.result(id).and_then(|r| r.error.clone());
+    if behind_marker {
+        s.doc_mut().marker = prev_marker;
+        s.refresh();
+    }
+    if let Some(e) = eval_err {
         return Err(EngineError::Other(e));
     }
     reply(
@@ -2874,6 +2899,7 @@ fn convert_blend(s: &mut Session, p: &Value) -> Result<Value> {
             recomputed: s.model.last_recomputed,
             restored: s.model.last_restored,
             failing: super::newly_failing_features(s, &worked),
+            warnings,
             param_warnings: Vec::new(),
         },
     )

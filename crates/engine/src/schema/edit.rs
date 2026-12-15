@@ -854,6 +854,9 @@ pub struct ConvertBlendResult {
     /// Features that worked before the conversion and now fail. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<FailingFeature>,
+    /// Non-fatal conversion notices (for example, fillet-only settings dropped on conversion to chamfer).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

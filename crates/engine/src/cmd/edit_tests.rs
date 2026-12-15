@@ -6239,7 +6239,7 @@ fn a_new_parameter_takes_no_comment_or_favorite_from_a_deleted_one() {
 
 #[test]
 fn convert_blend_switches_fillet_and_chamfer_in_place_preserving_picks_expressions_and_undo() {
-    use solidcraft_doc::{Expr, FeatureKind, FilletStyle};
+    use solidcraft_doc::{FeatureKind, FilletStyle};
 
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "edge_r", "expression": "3 mm"}));
@@ -6263,12 +6263,13 @@ fn convert_blend_switches_fillet_and_chamfer_in_place_preserving_picks_expressio
         (res["feature"].as_u64(), res["name"].as_str(), res["from"].as_str(), res["to"].as_str()),
         (Some(blend_id), Some("EdgeTreat"), Some("fillet"), Some("chamfer"))
     );
+    assert!(res.get("warnings").is_none(), "default fillet converts without warnings: {res}");
     let order: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
     assert_eq!(order[1], blend_id, "stays in place before downstream feature");
     assert_eq!(order[2], after_id);
     match &s.doc.feature(blend_id).unwrap().kind {
         FeatureKind::Chamfer { distance, distance2, angle, body, tangent_chain, edges, .. } => {
-            assert_eq!(distance, &Expr::from("edge_r"));
+            assert_eq!(distance.as_str(), "edge_r");
             assert_eq!(*distance2, None);
             assert_eq!(*angle, None);
             assert_eq!(body.as_ref().map(|b| b.0.as_str()), Some("Block"));
@@ -6293,7 +6294,7 @@ fn convert_blend_switches_fillet_and_chamfer_in_place_preserving_picks_expressio
     assert_eq!((res3["from"].as_str(), res3["to"].as_str()), (Some("chamfer"), Some("fillet")));
     match &s.doc.feature(blend_id).unwrap().kind {
         FeatureKind::Fillet { radius, body, tangent_chain, style, .. } => {
-            assert_eq!(radius, &Expr::from("edge_r"));
+            assert_eq!(radius.as_str(), "edge_r");
             assert_eq!(body.as_ref().map(|b| b.0.as_str()), Some("Block"));
             assert!(!tangent_chain);
             assert!(matches!(style, FilletStyle::Constant));
@@ -6311,8 +6312,8 @@ fn convert_blend_switches_fillet_and_chamfer_in_place_preserving_picks_expressio
     run(&mut s, "solid.convert_blend", json!({"feature": two_d, "target": "fillet"}));
     match &s.doc.feature(two_d).unwrap().kind {
         FeatureKind::Fillet { radius, style: FilletStyle::TwoDistance { distance2, flip }, .. } => {
-            assert_eq!(radius, &Expr::from("edge_r"));
-            assert_eq!(distance2, &Expr::from("d_two"));
+            assert_eq!(radius.as_str(), "edge_r");
+            assert_eq!(distance2.as_str(), "d_two");
             assert!(*flip);
         }
         other => panic!("expected two-distance Fillet, got {other:?}"),
@@ -6320,8 +6321,8 @@ fn convert_blend_switches_fillet_and_chamfer_in_place_preserving_picks_expressio
     run(&mut s, "solid.convert_blend", json!({"feature": two_d, "target": "chamfer"}));
     match &s.doc.feature(two_d).unwrap().kind {
         FeatureKind::Chamfer { distance, distance2, flip, .. } => {
-            assert_eq!(distance, &Expr::from("edge_r"));
-            assert_eq!(*distance2, Some(Expr::from("d_two")));
+            assert_eq!(distance.as_str(), "edge_r");
+            assert_eq!(distance2.as_deref(), Some("d_two"));
             assert!(*flip);
         }
         other => panic!("expected two-distance Chamfer, got {other:?}"),
@@ -6350,4 +6351,19 @@ fn convert_blend_switches_fillet_and_chamfer_in_place_preserving_picks_expressio
     let chord = id_of(run(&mut s, "solid.fillet", chord_cmd));
     let err = s.execute("solid.convert_blend", &json!({"feature": chord})).unwrap_err().to_string();
     assert!(err.contains("chord-length"), "{err}");
+
+    // Non-default fillet `turn` warns explicitly when converted to chamfer.
+    let swept_cmd = json!({"edges": [[65, 10, 0]], "radius": 1, "turn": "swept", "tangent_chain": false, "body": "After", "name": "SweptF"});
+    let swept = id_of(run(&mut s, "solid.fillet", swept_cmd));
+    let swept_res = run(&mut s, "solid.convert_blend", json!({"feature": swept, "target": "chamfer"}));
+    let warnings = swept_res["warnings"].as_array().expect("warning for dropped turn");
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|t| t.contains("swept"))), "{swept_res}");
+
+    // Converting a feature behind the history marker validates the converted blend and restores the marker.
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    assert_eq!(s.doc.marker, Some(1));
+    let behind = run(&mut s, "solid.convert_blend", json!({"feature": blend_id, "target": "chamfer"}));
+    assert_eq!(behind["to"].as_str(), Some("chamfer"));
+    assert_eq!(s.doc.marker, Some(1), "history marker stays where the user put it");
+    assert!(matches!(&s.doc.feature(blend_id).unwrap().kind, FeatureKind::Chamfer { .. }));
 }
