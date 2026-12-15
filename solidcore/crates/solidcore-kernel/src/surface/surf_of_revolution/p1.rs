@@ -361,6 +361,18 @@ pub struct IsoCircles {
     pub end_conditioning: Option<f64>,
 }
 
+/// Not upstream: whether a circle of radius `near`, its centre's coordinates up to
+/// `coordinate`, gives a direction (its x-axis, the angles measured on it) too rounded to use
+/// at the radius `far` of another circle of the same revolution. A direction taken from a
+/// circle's points carries their rounding over the circle's radius, so it moves a point at
+/// `far` by `f64::EPSILON * coordinate * far / near`; lost is where that passes the
+/// analytic checks' tolerance there, `10 * EFF_ZERO * (1 + size)` (test 8 of a surface of
+/// revolution, [`crate::surface::surface::assert_valid`]), the size taken as `coordinate + far`.
+pub(crate) fn circle_direction_is_lost(near: f64, far: f64, coordinate: f64) -> bool {
+    far > near
+        && f64::EPSILON * coordinate * (far / near) > 10.0 * EFF_ZERO * (1.0 + coordinate + far)
+}
+
 // ---- the surface -----------------------------------------------------------------------
 
 /// A surface of revolution (`SmSurfOfRevolution`): `S(u, v) = C(v) + cos(u) A(v) +
@@ -756,6 +768,39 @@ impl SurfOfRevolution {
         Ok(())
     }
 
+    /// Not upstream: whether `start`, the sweep circle at the generator's start, is too narrow
+    /// for its angles to hold at the far end of a line generator ([`circle_direction_is_lost`]).
+    /// The far radius is read off the generator's ends (their distance from the axis), so no
+    /// other sweep circle is made to decide. Any other generator, and an unbounded line
+    /// (which has no far end), keeps the start circle.
+    fn start_circle_is_too_narrow(&self, k: &Kernel, start: &Curve) -> Result<bool> {
+        let (Some(gen), CurveKind::Ellipse(circle)) = (self.gen_curve.as_ref(), start.kind())
+        else {
+            return Ok(false);
+        };
+        if !matches!(gen.kind(), CurveKind::Line(_)) || !gen.is_bounded() {
+            return Ok(false);
+        }
+        let ivl = gen_step_interval(gen)?;
+        if !ivl.is_bounded() {
+            return Ok(false);
+        }
+        let (origin, axis) = (self.position.origin(), self.position.z_axis());
+        let (mut far, mut coordinate) = (0.0_f64, circle.position().origin().max_dimension());
+        for t in [ivl.min(), ivl.max()] {
+            let Some(p) = ignored(gen.evaluate_point(k, t))? else {
+                return Ok(false);
+            };
+            far = far.max(line_point_distance(origin, axis, p).0);
+            coordinate = coordinate.max(p.max_dimension());
+        }
+        Ok(circle_direction_is_lost(
+            circle.radius().abs(),
+            far,
+            coordinate,
+        ))
+    }
+
     /// This class's `CreateIsoParametricCurve` without trim domain, as a [`SweepIsoFn`].
     pub(crate) fn own_sweep_iso(
         &self,
@@ -770,7 +815,9 @@ impl SurfOfRevolution {
 
     /// Rebuilds the polar converter from the sweep iso curve at the NURB domain's
     /// generator-direction start (or, when that circle is degenerate, at 45% of the
-    /// domain) (`RebuildPolarConverter`), the iso curves made by `iso` (upstream's
+    /// domain) (`RebuildPolarConverter`); not upstream, for the revolution of a line, from
+    /// the end's circle instead where the start's is too narrow for its angles to hold at
+    /// the end ([`circle_direction_is_lost`]). The iso curves are made by `iso` (upstream's
     /// virtual `CreateIsoParametricCurve`: this class's
     /// [`Self::create_iso_parametric_curve`] or a derived class's override).
     ///
@@ -816,6 +863,24 @@ impl SurfOfRevolution {
         };
         let mut sweep_iso = iso(self, k, param, sweep_param)?;
         let mut iso_degenerate = sweep_iso.is_degenerate(k, EFF_ZERO, None)?;
+        // Not upstream: for the revolution of a line (a cone), the end's sweep circle where
+        // the start's is so narrow that its rounding would carry the far end past the
+        // analytic check's tolerance ([`circle_direction_is_lost`]). Every sweep circle
+        // measures the same angles, but a circle's angle carries the rounding of its points
+        // over its radius: a cone's end 3.8e-6 from its apex, 100 mm from the origin, turned
+        // the conversion 4e-9 and put the cone's NURB 7e-9 off its formula at the converted
+        // parameters. Upstream takes the start circle unless it is degenerate.
+        if !iso_degenerate && self.start_circle_is_too_narrow(k, &sweep_iso)? {
+            let end_param = if self.swap_uv {
+                nurb_domain.max().x
+            } else {
+                nurb_domain.max().y
+            };
+            let end_iso = iso(self, k, param, end_param)?;
+            if !end_iso.is_degenerate(k, EFF_ZERO, None)? {
+                sweep_iso = end_iso;
+            }
+        }
 
         if iso_degenerate {
             // Start point was on the axis. Evaluate at the same fraction as

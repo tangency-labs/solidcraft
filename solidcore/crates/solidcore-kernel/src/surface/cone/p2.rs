@@ -128,6 +128,7 @@ use crate::nurbs::b_spline_surface::{
 use crate::nurbs::nurbs_crv::to_euclid;
 use crate::nurbs::nurbs_srf::copy_nurb_surface;
 use crate::surface::implicit;
+use crate::surface::surf_of_revolution::p1::circle_direction_is_lost;
 
 const OP_OFFSET: &str = "surface::cone::p2::Cone::create_offset_surface";
 const OP_NURB_CYLINDER: &str = "surface::cone::p2::Cone::is_nurb_surface_cylinder";
@@ -1461,11 +1462,28 @@ impl Cone {
         let inside_out = nurb_z_axis.dot(bot.frame.z_axis()) < 0.0;
 
         // For the x-axis, use the one (top or bottom) at the beginning of the param
-        // range in that direction.
-        let x_axis = if inside_out {
-            top.frame.x_axis()
+        // range in that direction. Not upstream: where that circle is so narrow that its
+        // rounding would carry the cone's far end past the analytic check's tolerance
+        // ([`circle_direction_is_lost`]), the far circle's, which points the same way
+        // (`twisted` holds the two within the angle tolerance). A circle's x-axis is its
+        // start point less its centre over its radius, so it carries the coordinates'
+        // rounding over that radius: 3.8e-6 in radius, 100 mm from the origin, it is turned
+        // 4e-9 out of the circle's plane, and the cone's far end, 3.2 in radius, 1.3e-8 off
+        // its form.
+        let (start, far) = if inside_out {
+            (&top, &bot)
         } else {
-            bot.frame.x_axis()
+            (&bot, &top)
+        };
+        let coordinate = start
+            .frame
+            .origin()
+            .max_dimension()
+            .max(far.frame.origin().max_dimension());
+        let x_axis = if circle_direction_is_lost(start.radius, far.radius, coordinate) {
+            far.frame.x_axis()
+        } else {
+            start.frame.x_axis()
         };
 
         // get STEP YAxis from XAxis and StepZAxis. Keep `step_z_axis` as the frame's
@@ -3069,6 +3087,53 @@ mod tests {
             assert!((found.bot_radius() - cone.bot_radius()).abs() < 1e-9);
             assert!((found.top_radius() - cone.top_radius()).abs() < 1e-9);
             assert_eq!(found.rev().swap_uv(), swap);
+        }
+    }
+
+    /// A cone whose narrow end is 3.8e-6 from its apex (radius 3.76e-6, then 3.175 at 1.9077
+    /// up: a half-angle of 59 degrees), recognised from its own NURB at the origin, 100 mm and
+    /// 1,000 mm from it, with its axis along y and its x-axis along z. Its frame and the
+    /// angles of its parameters are taken where they keep their digits (the larger end
+    /// circle's x-axis; the larger end circle's sweep angles), so the recognised cone's
+    /// formula agrees with its own NURB at the converted parameters (test 8 of the surface
+    /// check) and with the input net, within that test's tolerance, wherever it sits. Taken
+    /// from the narrow end circle, whose x-axis and angles carry the coordinates' rounding
+    /// over 3.76e-6, the formula was 7.2e-9 from its own NURB at 100 mm (gate 1.05e-9).
+    #[test]
+    fn a_cone_ending_near_its_apex_is_recognised_wherever_it_sits() {
+        use crate::surface::surface::{Surface, SurfaceKind};
+        let k = kernel();
+        let (bot, top, height) = (3.760_021e-6, 3.175, 1.907_730_211);
+        for at in [0.0, 100.0, 1000.0] {
+            let place = Axis2Placement::new(
+                Point3::new(-at, -1.05 * at, 0.76 * at),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            );
+            let cone = Cone::create_canonical(&k, &place, bot, top, height, false, false).unwrap();
+            let net = cone.rev().base();
+            let found = Cone::is_nurb_surface_cone(&k, net, 1.0).unwrap().unwrap();
+            let s = Surface::new(SurfaceKind::Cone(Box::new(found)));
+            let SurfaceKind::Cone(c) = s.kind() else {
+                unreachable!()
+            };
+            let anal = c.rev().step_uv_domain();
+            for (fu, fv) in [(0.4567, 0.7654), (0.1, 0.05), (0.9, 0.95), (0.5, 0.5)] {
+                let step_uv = anal.evaluate(fu, fv);
+                let nurb_uv = s.convert_uv_from_step_to_nurbs(&k, step_uv).unwrap();
+                let p = s.evaluate_step_point(&k, step_uv).unwrap();
+                let gate = EFF_ZERO * 10.0 * (1.0 + p.max_dimension());
+                let own = p.distance(s.evaluate_point(&k, nurb_uv).unwrap());
+                let form = p.distance(net.evaluate_point(nurb_uv).unwrap());
+                assert!(
+                    own <= gate,
+                    "{at} mm ({fu}, {fv}): {own:e} from its NURB, gate {gate:e}"
+                );
+                assert!(
+                    form <= gate,
+                    "{at} mm ({fu}, {fv}): {form:e} from the input, gate {gate:e}"
+                );
+            }
         }
     }
 
