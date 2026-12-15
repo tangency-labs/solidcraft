@@ -5019,46 +5019,16 @@ fn piece_ends(g: &LinkGeom) -> Option<[Vec2; 2]> {
     }
 }
 
-/// Whether `p` lies on `host` and is farther than `tol` from both of `host`'s own ends.
-fn strictly_inside(host: &LinkGeom, p: Vec2, tol: f64) -> bool {
-    let Some([a, b]) = piece_ends(host) else { return false };
-    if a.dist(p) <= tol || b.dist(p) <= tol {
-        return false;
-    }
-    solidcraft_kernel::projection::near(&outline_piece(host.clone()), p, tol)
-}
-
 /// Indexes of the straight pieces of `geom` whose ends lie strictly inside two different other
-/// pieces, in order. `None` when nothing is removed: a bad `tol`, fewer than 3 or more than 512
-/// pieces, or no such line.
+/// pieces, in order. `None` when nothing is removed.
 ///
 /// A partial cylinder seen edge-on projects each rim as the line between its true extremes, so
 /// one real end of the wall sits across the inside of that outline. The sketch then refuses the
-/// boundary and stops following the face (#32007). That line is removed. A line that only lies
-/// along one other piece, or that meets another piece at its end, stays. A spline is never a
-/// host: [`solidcraft_kernel::projection::near`] does not test one. More than 512 pieces is left
-/// as given, the same bound the sketch uses when it decides a boundary is one loop.
+/// boundary and stops following the face (#32007). That line is removed. Which line that is, and
+/// the distances that decide it, are the kernel's ([`solidcraft_kernel::projection::interior_line_indexes`]).
 fn interior_line_drops(geom: &[LinkGeom], tol: f64) -> Option<Vec<usize>> {
-    if !tol.is_finite() || tol < 0.0 || geom.len() < 3 || geom.len() > 512 {
-        return None;
-    }
-    let crosses = |index: usize, a: Vec2, b: Vec2| {
-        geom.iter().enumerate().any(|(i, host)| {
-            i != index
-                && strictly_inside(host, a, tol)
-                && geom.iter().enumerate().any(|(j, other)| j != i && j != index && strictly_inside(other, b, tol))
-        })
-    };
-    let dropped: Vec<usize> = geom
-        .iter()
-        .enumerate()
-        .filter(|(index, g)| match g {
-            LinkGeom::Line(a, b) => crosses(*index, *a, *b),
-            _ => false,
-        })
-        .map(|(index, _)| index)
-        .collect();
-    if dropped.is_empty() { None } else { Some(dropped) }
+    let pieces: Vec<_> = geom.iter().cloned().map(outline_piece).collect();
+    solidcraft_kernel::projection::interior_line_indexes(&pieces, tol)
 }
 
 /// `geom` without the pieces [`interior_line_drops`] names, and those indexes when any were removed.
