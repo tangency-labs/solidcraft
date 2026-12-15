@@ -2870,6 +2870,42 @@ fn a_ball_on_the_side_of_a_block_shells_to_its_closed_form() {
     }
 }
 
+/// The ball of [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`] with its centre less
+/// than the wall inside the side, walls 1 and 2, closed and open at the top: its rim, one closed
+/// edge that meets no other, lies on one side of the ball's poles and the rim's offset on the
+/// other. Kept whole as the rim of a cut ball is (#32528), the offset ran the wrong way round the
+/// face: joined, "its pointer check fails", and cut, "the body built is not a manifold solid",
+/// which had built before. Volumes as there.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_shell_moves_a_balls_rim_past_its_poles() {
+    use crate::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let r = 5.0;
+    let cap = |r: f64, h: f64| PI * h * h * (3.0 * r - h) / 3.0;
+    for op in [Union, Subtract] {
+        for (s, w, open) in [
+            (-0.5, 1.0, false),
+            (-0.5, 2.0, true),
+            (-0.01, 1.0, true),
+            (-0.01, 2.0, false),
+        ] {
+            let blk = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]).unwrap();
+            let ball = make_sphere([5.0, -20.0 - s, 15.0], r).unwrap();
+            let b = crate::boolean::boolean(blk, ball, op).unwrap().unwrap();
+            let top = face(&b, &order(&b), |bx| (bx.min().z - 30.0).abs() < 1e-9);
+            let floors = if open { 1.0 } else { 2.0 };
+            let room = (60.0 - 2.0 * w) * (40.0 - 2.0 * w) * (30.0 - floors * w);
+            let want = match op {
+                Union => 72000.0 + cap(r, r + s) - room - cap(r - w, r + s),
+                _ => 72000.0 - cap(r, r - s) - room + cap(r + w, r - s),
+            };
+            let opened: &[usize] = if open { &[top] } else { &[] };
+            shells_to(&b, opened, w, want, &format!("{op:?} at {s}, open {open}"));
+        }
+    }
+}
+
 /// A ball r 5 centred on a corner of the block of
 /// [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`], joined: placed about its rims'
 /// axis it closes with a vertex 1 mm off its faces. The shell is refused as it was, naming the
