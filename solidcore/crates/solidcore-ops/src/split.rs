@@ -592,7 +592,8 @@ pub enum Reached {
 /// one Ruled extension). After a side is continued, the sides beside it run along the new
 /// strip: they are asked again on the continued surface, and the run is made again from the
 /// face's own surface with every side that needs it, [`MAX_SIDE_ROUNDS`] times at most. Only a
-/// spline or a revolution, whose box is bounded, is asked; any other kind is [`Reached::AsItIs`].
+/// spline, whose box is bounded, is asked; any other kind is [`Reached::AsItIs`], and so is a
+/// spline the kernel can't make (the split refuses it as before).
 /// `target` is unchanged: the questions are asked of a copy.
 ///
 /// # Errors
@@ -606,11 +607,11 @@ pub fn face_tool(
 ) -> Result<Reached> {
     use solidcore::surface::reach::{continued_across, sides_meeting, Target};
     use solidcore::surface::side::BoxSide;
+    // A placed revolution is made from its face's form, not from its record alone, so it is
+    // taken as it reaches (a follow-up: continue it on its face's NURBS form).
     if !matches!(
         tool.surface,
-        RecordSurface::Spline { .. }
-            | RecordSurface::RationalSpline { .. }
-            | RecordSurface::PlacedRevolution { .. }
+        RecordSurface::Spline { .. } | RecordSurface::RationalSpline { .. }
     ) {
         return Ok(Reached::AsItIs);
     }
@@ -636,10 +637,11 @@ pub fn face_tool(
             (a, picked)
         };
         let tol = a.tolerance();
+        // a tool the split can't make is refused there, as before: here it is left as it is
         let m = match made(k, tool) {
             Ok(m) => m,
-            Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
-            Err(e) => return Ok(Err(status(e))),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(Ok(Reached::AsItIs)),
         };
         // the target's box: where a continuation has to leave
         let mut region: Option<solidcore::geom::extent3d::Extent3d> = None;

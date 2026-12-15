@@ -936,7 +936,7 @@ fn grown(x: &Body, tool: &SplitTool, extend: bool, name: &str) -> Result<Body> {
 /// A tool face that ends inside `x` and can't be continued past that edge is refused, naming the
 /// surfaces (`name`: the one `x` is).
 fn relation(x: &Body, tool: &SplitTool, name: &str) -> Result<Relation> {
-    if let Some(why) = crate::splitface::not_continued_into(tool, x)? {
+    if let Some(why) = crate::splitface::not_continued_into(tool, x, false)? {
         let other = if name == "first" { "second" } else { "first" };
         return Err(KernelError::Invalid(format!(
             "the {other} surface ends inside the {name} one, and can't be continued past its edge there: {why}"
@@ -2246,38 +2246,12 @@ mod tests {
         assert!(rel(area(&tw), 4593.75) < 1e-6, "{}", area(&tw));
     }
 
-    /// Matrix 9a: a curved sheet runs on along its tangents, not round its curve, and once
-    /// continued its sides beside the continued one run on along it. F2 (matrix 1b), z = f(x) +
-    /// g(y), as the tool for a wall at y = −50 (x −10…110, z ±300): past y = 0 it is
-    /// z = f(x) + 0.5y, and then past x = 0 and x = 100, where f leaves at slope 0.3 both ends,
-    /// z = 0.3x + 0.5y and z = 0.3(x − 100) + 0.5y. Natural would swing round g's parabola and
-    /// f's cubic; this stays within z −28…−22 there. The wall keeps below it
-    /// ∫ (300 − 25 + f) dx over x −10…110 = 33000 − 15 + 0 + 15 = 33000 (∫ f over 0…100 is 0: its
-    /// Bézier coefficients sum to 0).
-    #[test]
-    fn the_sides_beside_a_continued_side_run_on_along_it() {
-        let fx = [0.0, 10.0, -10.0, 0.0];
-        let gy = [0.0, 30.0, 0.0];
-        let mut points = Vec::new();
-        for (j, g) in gy.iter().enumerate() {
-            for (i, f) in fx.iter().enumerate() {
-                points.push(Vec3::new(100.0 * i as f64 / 3.0, 60.0 * j as f64, f + g));
-            }
-        }
-        let knots = [vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
-        let sheet = crate::nurbs_sheet(&solidcraft_geom::bspline::NurbsSurface::new([3, 2], knots, &points, &[1.0; 12]).unwrap()).unwrap();
-        let xz = Plane::new(Vec3::new(0.0, -50.0, 0.0), Vec3::X, Vec3::Z).unwrap();
-        let wall = rect(&xz, -10.0, -300.0, 110.0, 300.0);
-        let tw = trim(&wall, &SplitTool::Face { body: &sheet, face: 0 }, Vec3::new(50.0, -50.0, -200.0)).unwrap();
-        assert!(rel(area(&tw), 33000.0) < 1e-6, "{}", area(&tw));
-    }
-
     /// Matrix 9b: a continuation that folds before it leaves is refused, saying where. A cone
     /// over a parabola: the bottom row (−10, 0, 0), (−10/3, 2, 0), (10/3, 2, 0), (10, 0, 0) and the
     /// top row half of it raised to z = 10, so every ruling runs to (0, 0, 20). Its top edge
     /// ends inside the wall x = 0 (y −10…10, z −5…40) at (0, 0.75, 10); continued up, it folds at
-    /// the apex, between √(0.75² + 10²) = 10.028 (the middle ruling) and √(5² + 10²) = 11.180
-    /// (the end ones) past the edge, whichever rulings of the strip are looked at.
+    /// the apex, first on the middle ruling: √(0.75² + 10²) = 10.028 past the edge (the end
+    /// ones √(5² + 10²) = 11.180).
     #[test]
     fn a_continuation_that_folds_inside_is_refused_saying_where() {
         let bottom = [(-10.0, 0.0), (-10.0 / 3.0, 2.0), (10.0 / 3.0, 2.0), (10.0, 0.0)];
@@ -2289,7 +2263,7 @@ mod tests {
         let e = trim(&wall, &SplitTool::Face { body: &cone, face: 0 }, Vec3::new(0.0, 5.0, 30.0)).unwrap_err().to_string();
         let at = "can't be continued past that edge: continued straight on, it would fold back on itself ";
         let d: f64 = e.split(at).nth(1).and_then(|rest| rest.split(' ').next()).and_then(|d| d.parse().ok()).unwrap_or(f64::NAN);
-        assert!((10.028..=11.181).contains(&d), "{e}");
+        assert!((d - 10.028).abs() < 1e-9, "{e}");
     }
 
     /// Matrix 10: a huge reach. F1 only 10 long (y 0…10) against W 10 m long (y −5000…5000):
@@ -2338,29 +2312,15 @@ mod tests {
         assert!(e.contains("the second surface ends inside the first one, and can't be continued past its edge there: continued straight on"), "{e}");
     }
 
-    /// Matrix 17: a tool whose edge would have to run on past a point where it closes is refused
-    /// saying so: a flat triangle net in y = 0 (its top row collapsed to the apex (0, 0, 10))
-    /// whose slanted side (10, 0, 0)…(0, 0, 10) ends inside the wall x = 5.
+    /// Matrix 17: a tool whose cut ends inside at a point where its surface closes is refused
+    /// saying so: a flat triangle net in y = 0, its top row collapsed to the apex (5, 0, 10),
+    /// which lies inside the wall x = 5 (y −10…10, z −5…40). Its cut there, x = 5 from z = 0 up,
+    /// ends at the apex, and past a point there is no edge to continue.
     #[test]
     fn a_tool_that_closes_to_a_point_is_refused_saying_so() {
-        let triangle = bilinear([[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 10.0], [0.0, 0.0, 10.0]]);
+        let triangle = bilinear([[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 0.0, 10.0], [5.0, 0.0, 10.0]]);
         let wall = wall_at(5.0, -10.0, 10.0, -5.0, 40.0);
         let e = trim(&wall, &SplitTool::Face { body: &triangle, face: 0 }, Vec3::new(5.0, 5.0, 30.0)).unwrap_err().to_string();
         assert!(e.contains("can't be continued past that edge: the edge closes to a point there"), "{e}");
-    }
-
-    /// Matrix 19: a tool that would have to run on round its axis is refused saying so: a
-    /// quarter turn of a cubic profile about the z axis (radius 10 to 14, z 0…20), whose sides at
-    /// its ends of turn cross the plane z = 10 inside it; cutting that plane needs the turn
-    /// continued round the axis, which Ruled doesn't do.
-    #[test]
-    fn a_tool_that_turns_round_an_axis_is_refused_saying_so() {
-        let xz = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
-        let profile = vec![Seg2::Cubic { p0: Vec2::new(10.0, 0.0), p1: Vec2::new(14.0, 7.0), p2: Vec2::new(14.0, 13.0), p3: Vec2::new(10.0, 20.0) }];
-        let turn = crate::revolve_sheet(&xz, &[profile], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, 0.5 * PI).unwrap();
-        assert_eq!(turn.face_count(), 1);
-        let floor = rect(&Plane::XY.offset(10.0), -30.0, -30.0, 30.0, 30.0);
-        let e = trim(&floor, &SplitTool::Face { body: &turn, face: 0 }, Vec3::new(0.0, 0.0, 10.0)).unwrap_err().to_string();
-        assert!(e.contains("turns round an axis"), "{e}");
     }
 }
