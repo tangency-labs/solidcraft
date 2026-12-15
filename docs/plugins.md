@@ -710,8 +710,12 @@ workspace that places it, a ribbon button and read-only enter and exit hooks:
 ```
 
 Names in ribbon groups refer to the plugin's declared command entries. The host invokes the same
-namespaced commands and input-schema forms as the Plugins menu. Icons name the host's icon
-registry. The host supplies all drawing, theme colours, plugin badges and panel headers, and
+namespaced commands and input-schema forms as the Plugins menu. Workspace icons name the host's
+icon registry. A panel button or toolbar button `icon` may name either the host's icon registry
+or a relative `.svg` file inside the plugin's package (any value ending in `.svg`), checked with
+the same path, 64 KiB, 64-image, SVG subset and icon palette rules as `x-solidcraft-icon`; a
+missing or refused package icon is logged and left out so the button shows its label alone, and
+`plugin.check` reports it. The host supplies all drawing, theme colours, plugin badges and panel headers, and
 draws the panels with the same widgets as any docked panel. Workspace panel placements must
 respect each panel's allowed zones and place each panel only once. Each workspace has at most six
 ribbon tabs and 60 ribbon entries. `builtin_panels` names existing host panels to retain, such as

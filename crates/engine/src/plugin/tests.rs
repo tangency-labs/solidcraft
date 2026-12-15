@@ -4202,6 +4202,124 @@ mod native {
     }
 
     #[test]
+    fn check_reports_panel_button_package_icon_problems_and_ignores_registry_icons() {
+        let valid = br#"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="8" fill="currentColor"/></svg>"#;
+        let valid_alt = br#"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="12" fill="currentColor"/></svg>"#;
+        let invalid = br#"<svg viewBox="0 0 64 64"><rect width="64" height="64"/></svg>"#;
+        let colour = br##"<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="8" fill="#ff00ff"/></svg>"##;
+        let small = br#"<svg viewBox="0 0 32 32"></svg>"#;
+        let large = vec![b' '; images::MAX_BYTES + 1];
+        let f = Fixture::new("unreachable");
+        let mut s = Session::default();
+        let (package, version) = API.split_once('@').unwrap();
+        let command = wat::parse_str(
+            include_str!("../../../craft-plugin-wasm/src/ui_fixture.wat")
+                .replace("__PACKAGE__", package)
+                .replace("__VERSION__", version)
+                .replace("__COMMAND__", "solid.box")
+                .replace("__COMMAND_LEN__", "9")
+                .replace("__ARGS__", "{}")
+                .replace("__ARGS_LEN__", "2"),
+        )
+        .unwrap();
+        std::fs::write(f.0.join("sample/plugin.wasm"), &command).unwrap();
+        let files = [
+            ("icons/up.svg", valid.as_slice()),
+            ("icons/invalid.svg", invalid.as_slice()),
+            ("icons/colour.svg", colour.as_slice()),
+            ("icons/small.svg", small.as_slice()),
+            ("icons/large.svg", large.as_slice()),
+        ];
+        std::fs::create_dir_all(f.0.join("sample/icons")).unwrap();
+        for (name, bytes) in &files {
+            std::fs::write(f.0.join("sample").join(name), bytes).unwrap();
+        }
+        let panel_manifest = |toolbar_icon: serde_json::Value, button_icon: serde_json::Value| {
+            let mut m = manifest();
+            m["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+            m["runtime"]["entries"] = json!([{"name":"make","kind":"command","input_schema":{"type":"object"}}]);
+            m["runtime"]["ui"] = json!({
+                "ui_version": 1,
+                "panels": [{
+                    "id": "ops",
+                    "title": "Operations",
+                    "zones": ["right"],
+                    "layout": {
+                        "root": 0,
+                        "nodes": [
+                            {"widget": {"group": [1, 2]}},
+                            {"widget": {"toolbar": [
+                                {"label": "Up", "icon": toolbar_icon, "entry": "make"},
+                                {"label": "Stock", "icon": "box", "entry": "make"},
+                                {"label": "Plain", "icon": null, "entry": "make"}
+                            ]}},
+                            {"widget": {"button": {"label": "Run", "icon": button_icon, "entry": "make"}}}
+                        ]
+                    }
+                }]
+            });
+            m
+        };
+        for (toolbar_icon, button_icon, expected_field) in [
+            (json!("icons/up.svg"), json!("icons/up.svg"), None),
+            (json!("box"), json!(null), None),
+            (json!("icons/missing.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/invalid.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/colour.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/small.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/large.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("../up.svg"), json!("icons/up.svg"), Some("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon")),
+            (json!("icons/up.svg"), json!("icons/missing.svg"), Some("runtime.ui.panels.ops.layout.nodes.2.widget.button.icon")),
+        ] {
+            let m = panel_manifest(toolbar_icon, button_icon);
+            let bytes = serde_json::to_vec(&m).unwrap();
+            std::fs::write(f.0.join("sample/plugin.json"), &bytes).unwrap();
+            let folder = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+            assert_eq!(folder["ok"], true, "{folder}");
+            let problems = folder["problems"].as_array().unwrap();
+            assert_eq!(problems.len(), usize::from(expected_field.is_some()), "{folder}");
+            if let Some(field) = expected_field {
+                assert_eq!(problems[0]["severity"], "warning");
+                assert_eq!(problems[0]["field"], field);
+            }
+            let mut zipped = vec![("plugin.json", bytes.as_slice()), ("plugin.wasm", command.as_slice())];
+            zipped.extend(files.iter().copied());
+            let zip_path = f.0.join("panel-icons.zip");
+            std::fs::write(&zip_path, solidcraft_io::safe_zip::write(&zipped).unwrap()).unwrap();
+            let zip = s.execute("plugin.check", &json!({"path":zip_path})).unwrap();
+            assert_eq!(zip["problems"], folder["problems"], "a folder and its zip use the same panel icon checks");
+        }
+
+        // Changing a package SVG icon does not alter the plugin's approval hash.
+        let m = panel_manifest(json!("icons/up.svg"), json!("box"));
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let before = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        std::fs::write(f.0.join("sample/icons/up.svg"), valid_alt).unwrap();
+        let after = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        assert_eq!(before, after, "panel icons are excluded from the approval hash like entry icons");
+
+        // Panel icons share the 64-image cap with entry icons.
+        let options: Vec<_> = (0..images::MAX_IMAGES)
+            .map(|index| {
+                let name = format!("a-{index:02}.svg");
+                std::fs::write(f.0.join("sample").join(&name), valid).unwrap();
+                json!({"const":index.to_string(),"x-solidcraft-icon":name})
+            })
+            .collect();
+        std::fs::write(f.0.join("sample/z-panel.svg"), valid).unwrap();
+        let mut crowded_manifest = panel_manifest(json!("z-panel.svg"), json!(null));
+        crowded_manifest["runtime"]["entries"][0]["input_schema"] =
+            json!({"type":"object","properties":{"choice":{"type":"string","oneOf":options}}});
+        std::fs::write(f.0.join("sample/plugin.json"), crowded_manifest.to_string()).unwrap();
+        let crowded = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+        assert_eq!(crowded["ok"], true);
+        let problems = crowded["problems"].as_array().unwrap();
+        assert_eq!(problems.len(), 1, "{crowded}");
+        assert_eq!(problems[0]["field"], "runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon");
+        assert!(problems[0]["problem"].as_str().unwrap().contains("more than 64 images"), "{crowded}");
+    }
+
+    #[test]
     fn installed_plugins_run_with_only_the_approved_folders() {
         let f = Fixture::new("call $box");
         std::fs::write(f.0.join("secret.txt"), "{}").unwrap();
