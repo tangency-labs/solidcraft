@@ -6,6 +6,8 @@
 
 /// The stub build's bodies built face by face: the assembly is kernel-api's, its body refused.
 pub mod assemble;
+/// The stub build's weld beads, under the solidcore build's names, each refused.
+pub mod bead;
 /// The stub build's bodies: one another kernel holds, each operation on its geometry refused.
 pub mod body;
 /// The stub build's exact face and edge reads, each refused.
@@ -18,6 +20,8 @@ pub mod hlr;
 pub mod import;
 /// The stub build's analytic surfaces of a record's faces, unanswered.
 pub mod offset;
+/// The stub build's modelling operations and reads not yet in kernel-api's families, each refused.
+pub mod ops;
 /// The stub build's sweep path searches, unanswered.
 pub mod path;
 /// The stub build's exact record queries, each refused or answered with nothing.
