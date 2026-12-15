@@ -5313,6 +5313,44 @@ fn chain_fingerprint(
     constructions: &[usize],
     components: &FeatureComponents,
 ) -> u64 {
+    let fp = chain_fingerprint_unsalted(doc, vals, f, prev, rolled_back, steps, st, constructions, components);
+    // A mirror reflects its sources through `transform_matrix`, which no result number covers.
+    // One whose source bodies hold a torus face now keeps that face a torus (#26246), so a saved
+    // one rebuilds once. A mirror of bodies without a torus keeps the key it had.
+    if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp }
+}
+
+/// The salt a mirror of a torus face adds to its fingerprint.
+fn mirror_torus_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "mirror-torus-26246".hash(&mut h);
+    h.finish()
+}
+
+/// Whether `f` is a Mirror one of whose source bodies, as the model stands before it, holds a
+/// torus face: the bodies it names, or those the features it replays made.
+fn mirror_source_holds_torus(doc: &Document, f: &Feature, st: &ModelState) -> bool {
+    let FeatureKind::Mirror { features, bodies, .. } = &f.kind else { return false };
+    let named: Vec<String> = crate::plain::<String, _>(bodies);
+    let made: Vec<u64> = if bodies.is_empty() { replayed_sources(doc, features).iter().map(|g| g.id).collect() } else { Vec::new() };
+    st.bodies.iter().filter(|b| named.contains(&b.name) || made.contains(&b.feature)).any(|b| {
+        (0..b.body.face_count()).any(|i| matches!(kernel::face_surface(&b.body, i), Some(kernel::FaceSurface::Torus { .. })))
+    })
+}
+
+/// [`chain_fingerprint`] before the salts that need the model's bodies.
+#[allow(clippy::too_many_arguments)]
+fn chain_fingerprint_unsalted(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    prev: u64,
+    rolled_back: bool,
+    steps: &ImportDigests,
+    st: Option<&ModelState>,
+    constructions: &[usize],
+    components: &FeatureComponents,
+) -> u64 {
     // A pose-only feature's placement is checked on its own ([`Model::poses`]), so moving the
     // parts it reads doesn't change the fingerprint of every feature after it (#12139).
     let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st, components) };

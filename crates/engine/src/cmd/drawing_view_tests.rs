@@ -1765,6 +1765,37 @@ fn a_mirrored_bend_is_drawn_exact() {
     snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden", "max_error_mm": 1e-7}));
 }
 
+/// A design with a mirrored bend saved under the fingerprint its Mirror had before a mirror kept a
+/// torus face a torus is opened: the Mirror is evaluated again (#26246), so its drawing comes out
+/// exact. The same design saved under the current fingerprint keeps its saved result.
+#[test]
+fn a_saved_mirrored_bend_is_drawn_exact_once_opened() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Tube"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 12}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Tube", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "Bend"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Bend"], "plane": {"origin": [-30, 0, 0], "normal": [1, 0, 0]}, "combine": false}));
+    let mut saved = s.model.saved(&s.doc).expect("saved model");
+    let open = |saved: &solidcraft_doc::SavedModel| {
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(saved)).expect("write .sc");
+        let (doc, cached) = solidcraft_io::read_design_with_model(&bytes).expect("read .sc");
+        let cached = cached.expect("the cache is current");
+        Session::opened_at_validating_with_repairs(doc, Some(&cached), None, solidcraft_kernel::Validation::default()).0
+    };
+    let kept = open(&saved);
+    // A fingerprint the Mirror did not have when it was saved by 0.64.0: its result is refused.
+    let features = saved.records["features"].as_array_mut().unwrap();
+    let last = features.last_mut().unwrap();
+    let was = u64::from_str_radix(last["fingerprint"].as_str().unwrap(), 16).unwrap();
+    last["fingerprint"] = json!(format!("{:016x}", was ^ 0x5bd1_e995));
+    let mut rebuilt = open(&saved);
+    assert!(rebuilt.model.last_recomputed > kept.model.last_recomputed, "{} vs {}", rebuilt.model.last_recomputed, kept.model.last_recomputed);
+    let v = snap(&mut rebuilt, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden"}));
+    assert_eq!(v["source"]["bodies"], 2, "{v}");
+    assert_eq!((&v["status"]["lines"], &v["status"]["provenance"]), (&json!("exact"), &json!("hidden_lines")), "{v}");
+}
+
 /// A cylinder split round its middle keeps its exact lines and draws only the split from the mesh,
 /// as the viewport does: `hlr` draws no edge between two faces of one surface yet (#2455). From the
 /// front at 1:1 its outline (two 30 mm sides and two 20 mm rims seen edge on) is analytic, and the

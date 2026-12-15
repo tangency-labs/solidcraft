@@ -12697,6 +12697,88 @@ fn saved_body_copies_without_thread_marker_rebuild() {
     }
 }
 
+/// A Mirror of the first body in the plane YZ, after a body from `make`: its id and the model.
+fn mirrored_in_yz(make: impl FnOnce(&mut Document)) -> (Document, u64, Model) {
+    let mut doc = Document::new("mirror of a body");
+    make(&mut doc);
+    let name = built(&doc).state().bodies[0].name.clone();
+    let id = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec![name.as_str().into()],
+                combine: false,
+                placements: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    let model = built(&doc);
+    assert_eq!(model.state().bodies.len(), 2);
+    (doc, id, model)
+}
+
+/// The Mirror's chain fingerprint as it was before the torus salt, and the saved model's.
+fn mirror_fingerprint_before_salt(doc: &Document, id: u64, model: &Model) -> u64 {
+    let vals = super::evaluation_values(doc).0;
+    let f = doc.feature(id).unwrap();
+    let before = &model.results[model.results.len() - 2];
+    super::chain_fingerprint_unsalted(
+        doc,
+        &vals,
+        f,
+        before.fingerprint,
+        false,
+        &ImportDigests::default(),
+        Some(&before.state),
+        &super::construction_indices(doc),
+        &super::FeatureComponents::new(doc),
+    )
+}
+
+fn torus_at_x10(doc: &mut Document) {
+    let kind = FeatureKind::Torus {
+        center: point_expr(Vec3::new(10.0, 0.0, 4.0)),
+        major: "40".into(),
+        minor: "12".into(),
+        operation: Operation::NewBody,
+    };
+    doc.add_feature(kind, None).unwrap();
+}
+
+/// #26246: a Mirror of a body with a torus face keeps that face a torus, so a design saved
+/// before it, whose Mirror holds the old copy under the old fingerprint, evaluates that Mirror
+/// again once (to the torus, so its drawing comes out exact) and a saved Mirror of a body without
+/// a torus face keeps its fingerprint and its saved result.
+#[test]
+fn saved_mirror_of_a_torus_rebuilds_once_and_one_without_keeps_its_result() {
+    let (doc, id, model) = mirrored_in_yz(torus_at_x10);
+    let has_torus = |m: &Model| {
+        let copy = m.state().bodies[1].body.clone();
+        (0..copy.face_count()).any(|i| matches!(kernel::face_surface(&copy, i), Some(kernel::FaceSurface::Torus { .. })))
+    };
+    assert!(has_torus(&model), "the mirrored copy holds a torus face");
+    let old = mirror_fingerprint_before_salt(&doc, id, &model);
+    let now = model.result(id).unwrap().fingerprint;
+    assert_eq!(now, old ^ super::mirror_torus_salt());
+    assert_ne!(now, old);
+
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
+    saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "a Mirror of a torus saved under the old fingerprint is evaluated again");
+    let rebuilt = built(&doc);
+    assert!(has_torus(&rebuilt));
+    assert_eq!(rebuilt.result(id).unwrap().fingerprint, now);
+
+    // No torus: nothing is added to the fingerprint, so the saved result stands.
+    let (doc, id, model) = mirrored_in_yz(|doc| block(doc, "Block", Vec3::new(10.0, 0.0, 0.0), [20.0, 10.0, 5.0]));
+    assert_eq!(model.result(id).unwrap().fingerprint, mirror_fingerprint_before_salt(&doc, id, &model));
+    let saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok());
+}
+
 // Reproduce the previous hash without the tapped hole's thread marker.
 fn fingerprint_before_hole_thread_note(
     doc: &Document,
