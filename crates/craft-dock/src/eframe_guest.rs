@@ -144,6 +144,11 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
             guest.mcp_tools_changed()?;
         }
         for (req, outcome) in crate::document::answers(&offscreen.ctx) {
+            // Saved, the app's work is on disk, as the host now counts it: unsaved work from here
+            // on is said again.
+            if matches!(outcome, Ok(crate::protocol::SaveOutcome::Saved { .. })) {
+                modified = false;
+            }
             guest.saved(req, outcome)?;
         }
         if let Some(now) = crate::document::modified(&offscreen.ctx)

@@ -3868,6 +3868,10 @@ fn quit_step(app: &mut SolveApp) {
     if app.docs.closing.is_some() || app.docs.closing_busy.is_some() {
         return;
     }
+    // A save of the app running inside answers before the window goes.
+    if crate::dock_workspace::saving(app) {
+        return;
+    }
     match (0..app.docs.count()).find(|i| !skip.contains(i) && dirty(app, *i)) {
         Some(i) => {
             switch(app, i);
@@ -3935,9 +3939,10 @@ pub fn open_sessions(app: &SolveApp) -> Vec<&Session> {
 }
 
 /// Closing tab `i` asks to save first: it has changes, and is not a STEP, IGES or mesh file
-/// opened and only looked at (#15111), whose file still holds all of it.
+/// opened and only looked at (#15111), whose file still holds all of it; or the app running inside
+/// has unsaved work on it.
 fn dirty(app: &SolveApp, i: usize) -> bool {
-    let asks = |s: &Session| s.is_dirty() && !s.unchanged_import();
+    let asks = |s: &Session| (s.is_dirty() && !s.unchanged_import()) || crate::dock_workspace::unsaved(app, s.uid);
     if i == app.docs.active || app.docs.slots.is_empty() {
         return asks(&app.session);
     }
