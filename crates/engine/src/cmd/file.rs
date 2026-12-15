@@ -4252,6 +4252,10 @@ impl Session {
     /// it so the tab title matches the file list (#11375). A name the user chose is kept, as on
     /// Save As.
     pub fn follow_file_rename(&mut self, old_path: &str, new_path: &str) {
+        // A drawing kept in the renamed file is saved to its new name.
+        for file in self.drawing_files.values_mut().filter(|file| *file == old_path) {
+            new_path.clone_into(file);
+        }
         if self.path.as_deref() != Some(old_path) || old_path == new_path {
             return;
         }

@@ -11306,6 +11306,85 @@ fn a_chamfer_of_a_rim_through_a_spheres_poles_is_measured_along_the_sphere() {
     }
 }
 
+/// What a chamfer `d` takes off the rim of a ball's socket of radius `r` centred in a plate's
+/// top face, `gap` from the plate's side: the socket's section is
+/// [`sphere_on_plane_chamfer`]'s, and what lies past the side is missing. At the depth `z` the
+/// chamfer's cone has the radius `r + d` on the face falling to `r cos t` at `r sin t`, and the
+/// ball `sqrt(r^2 - z^2)`; the discs of both, cut off at the side, are summed over the depth by
+/// Simpson's rule.
+fn open_socket_chamfer(r: f64, gap: f64, d: f64) -> f64 {
+    let disc = |rho: f64| {
+        let past = if rho > gap {
+            rho * rho * det::acos(gap / rho) - gap * (rho * rho - gap * gap).sqrt()
+        } else {
+            0.0
+        };
+        PI * rho * rho - past
+    };
+    let (s, c) = det::sin_cos(2.0 * det::asin(d / (2.0 * r)));
+    let n = 20_000;
+    let step = r * s / f64::from(n);
+    (0..=n)
+        .map(|i| {
+            let weight = match i {
+                0 => 1.0,
+                _ if i == n => 1.0,
+                _ if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            let z = step * f64::from(i);
+            let cone = r + d + (r * c - r - d) * z / (r * s);
+            weight * step / 3.0 * (disc(cone) - disc((r * r - z * z).sqrt()))
+        })
+        .sum()
+}
+
+/// The rim of a ball's socket that opens through a plate's side, chamfered at sizes whose edge
+/// on the ball still ends on the side (#32021). That end was solved on the side edge's trim
+/// curve, which is the edge only to its tolerance, so it lay up to some 1e-6 off the side's
+/// plane, and the chamfer's section on the side did not join it: sizes scattered between ones
+/// that build were refused as "not a closed solid". Each is a valid solid less the closed form
+/// ([`open_socket_chamfer`]), on each side of the plate. Every size the report names, as the app
+/// builds it: `kernel-solidcore`'s
+/// `a_chamfer_of_a_ball_pocket_open_at_a_plate_s_side_builds_at_every_size`.
+#[test]
+fn a_chamfer_of_a_ball_socket_open_at_a_plate_s_side_builds_between_sizes_that_did() {
+    all_fixes();
+    for (r, gap, sizes) in [
+        (5.0, 4.0, vec![2.1, 2.3, 2.5]),
+        (7.5, 6.5, vec![1.9, 2.5, 3.0]),
+        (10.0, 8.0, vec![3.6, 4.6, 5.0]),
+    ] {
+        for (axis, sign) in [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)] {
+            for &d in &sizes {
+                let case = format!("ball {r}, side {sign} on axis {axis} at {gap}, chamfer {d}");
+                let mut origin = [-30.0, -30.0, -20.0];
+                origin[axis] = if sign > 0.0 { gap - 60.0 } else { -gap };
+                let b = solidcore_ops::boolean::boolean(
+                    make_box(origin, [60.0, 60.0, 20.0]).unwrap(),
+                    solidcore_ops::make_sphere([0.0; 3], r).unwrap(),
+                    solidcore_ops::BooleanOp::Subtract,
+                )
+                .unwrap()
+                .unwrap();
+                let edges = circle_edges(&b, r, 2, |p| p[axis] * sign < gap);
+                let before = b.volume(1e-10).unwrap();
+                let sizes = vec![d; edges.len()];
+                blend(&b, Blend::Chamfer, &edges, &sizes, &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{case}: the chamfer does not build: {e:?}"));
+                let report = b.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {report}");
+                let taken = before - b.volume(1e-10).unwrap();
+                let want = open_socket_chamfer(r, gap, d);
+                assert!(
+                    (taken - want).abs() <= 1e-6 * want,
+                    "{case}: it took off {taken}, not {want}"
+                );
+            }
+        }
+    }
+}
+
 /// A chamfer of an edge whose two faces turn tangent at its ends: two pipes r 10 crossing at
 /// right angles (about z and about x, 40 long, joined) meet along the ellipses in the planes
 /// z = x and z = -x, which cross at (0, +/-10, 0), where both pipes' normal is +/-y. The
