@@ -1,0 +1,14 @@
+[package]
+name = "solidcore-threads"
+description = "solidcore's threads layer: screw thread limits and profiles worked out from the rules of the standards"
+edition.workspace = true
+license.workspace = true
+# The kernel's crates are released together under one version.
+version = "1.0.1"
+rust-version.workspace = true
+
+[dependencies]
+solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+
+[lints]
+workspace = true

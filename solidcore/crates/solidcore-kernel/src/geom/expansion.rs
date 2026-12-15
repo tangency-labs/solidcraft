@@ -17,7 +17,8 @@
 //!
 //! Deviations: out-of-range products are `None` rather than an inexact value. Zero
 //! components are eliminated in-place during grow-expansion (Shewchuk 1997, Theorem 12)
-//! while preserving exact non-overlapping sums. No recursion. Shared by the local
+//! while preserving exact non-overlapping sums. `two_sum` takes Dekker's `Fast2Sum` when
+//! Knuth's `s - a` overflows under a finite sum. No recursion. Shared by the local
 //! operation's exact plane and axis tests and the native affine trim's exact corner products.
 
 use crate::math::Vec3;
@@ -31,16 +32,27 @@ use crate::math::Vec3;
 const LEAST_EXACT_PRODUCT: f64 = f64::MIN_POSITIVE * 18_014_398_509_481_984.0;
 
 /// `a + b` as `(s, e)`: `s = fl(a + b)` and its rounding error (Knuth's `TwoSum`).
+///
+/// Whenever `s` is finite, so is `e`, and `s + e = a + b` exactly. Knuth's `s - a` can
+/// round past `f64::MAX` while `s` itself is finite (`a = -3 * 2^970`, `b = f64::MAX`:
+/// `s - a` is the tie `f64::MAX + 2^970`, which rounds to infinity), so that case takes
+/// Dekker's `Fast2Sum` with the larger magnitude first, whose `s - big` is exact.
 #[inline]
 pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let bb = s - a;
-    (s, (a - (s - bb)) + (b - bb))
+    let e = (a - (s - bb)) + (b - bb);
+    if e.is_finite() || !s.is_finite() {
+        return (s, e);
+    }
+    let (big, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+    (s, small - (s - big))
 }
 
 /// `a b` as `(err, prod)` on the stack without allocating: `(0.0, 0.0)` when either factor
-/// is zero (and both are finite), or `(fma(a, b, -p), p)` when both are normal and `|p|` is
-/// in range (`>= LEAST_EXACT_PRODUCT`). `None` out of range.
+/// is zero (and both are finite), or the exact residual and rounded product when both
+/// are normal and `|p| >= LEAST_EXACT_PRODUCT`. The residual is exact on either the
+/// guarded wasm32 split route or the fused-multiply-add route. `None` out of range.
 #[inline]
 pub(crate) fn product_pair(a: f64, b: f64) -> Option<(f64, f64)> {
     if a == 0.0 || b == 0.0 {
@@ -49,7 +61,73 @@ pub(crate) fn product_pair(a: f64, b: f64) -> Option<(f64, f64)> {
     let p = a * b;
     let in_range =
         a.is_normal() && b.is_normal() && p.is_finite() && p.abs() >= LEAST_EXACT_PRODUCT;
-    in_range.then(|| (a.mul_add(b, -p), p))
+    in_range.then(|| (product_residual(a, b, p), p))
+}
+
+/// On wasm32, use Dekker's error-free product of Veltkamp halves when
+/// its intermediate products are safe. The public exactness guard above
+/// still governs admission; other admitted products use fused multiply-add.
+/// Scalar WebAssembly has no FMA instruction. Rust's `mul_add` remains fused
+/// there in software, including the fallback outside the splitter range.
+/// See Ogita, Rump and Oishi (2005), Algorithms 3.2–3.3.
+/// The guard follows [scx-num's `two_prod`][scx-two-prod], Copyright (c) 2026
+/// The solidcorex contributors (Apache-2.0).
+///
+/// [scx-two-prod]: https://github.com/tangency-labs/scx/blob/8fe861b6317db167223b090053735926599506b3/crates/scx-num/src/eft.rs#L37-L143
+#[inline]
+fn product_residual(a: f64, b: f64, p: f64) -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    if split_product_is_safe(a, b) {
+        let (a_hi, a_lo) = split_factor(a);
+        let (b_hi, b_lo) = split_factor(b);
+        let e = a_lo * b_lo - (((p - a_hi * b_hi) - a_lo * b_hi) - a_hi * b_lo);
+        return e + 0.0; // Match the fused residual's positive exact zero.
+    }
+    a.mul_add(b, -p)
+}
+
+/// Exponent fields 1..=2018 mean normal factors below 2^996, so the
+/// splitter cannot overflow. A field sum of 1078..=3065 places the
+/// exact product in [2^-968, 2^1021). The product lattice spacing is
+/// at least 2^-1072 (52 fraction bits per factor), so nonzero split
+/// terms and residuals cannot round to zero. With the upper limit the
+/// split factors and their products leave exponent headroom.
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn split_product_is_safe(a: f64, b: f64) -> bool {
+    let exp = |x: f64| (x.to_bits() >> 52) & 0x7ff;
+    let ea = exp(a);
+    let eb = exp(b);
+    (1..=2018).contains(&ea) && (1..=2018).contains(&eb) && (1078..=3065).contains(&(ea + eb))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn split_factor(x: f64) -> (f64, f64) {
+    let wide = 134_217_729.0 * x; // 2^27 + 1
+    let high = wide - (wide - x);
+    (high, x - high)
+}
+
+/// Error-free floating product as `(rounded, error)`, or `None` outside
+/// the normal-input, underflow-safe range of the shared product transform.
+#[must_use]
+pub fn two_product(a: f64, b: f64) -> Option<(f64, f64)> {
+    product_pair(a, b).map(|(error, rounded)| (rounded, error))
+}
+
+/// Compensated dot product of pairs of entries, following Ogita, Rump and
+/// Oishi (2005), §4.3. This is an estimate, not a certified sign predicate.
+#[must_use]
+pub fn dot2(x: &[f64], y: &[f64]) -> f64 {
+    let (mut p, mut s) = (0.0_f64, 0.0_f64);
+    for (&a, &b) in x.iter().zip(y) {
+        let h = a * b;
+        let (q, e) = two_sum(p, h);
+        p = q;
+        s += e + a.mul_add(b, -h);
+    }
+    p + s
 }
 
 /// Adds scalar `b` into expansion `acc` in place (Shewchuk's Grow-Expansion with zero
@@ -225,49 +303,11 @@ pub fn scale(e: &[f64], b: f64) -> Option<Vec<f64>> {
 /// their integer product fits in 106 bits. For nonzero products, the leading-bit
 /// exponent followed by the left-aligned significand orders magnitudes exactly.
 pub(crate) fn diff_products_sign(a1: f64, b1: f64, a2: f64, b2: f64) -> Option<i32> {
-    fn product_key(a: f64, b: f64) -> (i32, (i32, u128)) {
-        let (sa, ea) = significand_exponent(a);
-        let (sb, eb) = significand_exponent(b);
-        let product = u128::from(sa) * u128::from(sb);
-        if product == 0 {
-            return (0, (0, 0));
-        }
-        let sign = if a.is_sign_negative() == b.is_sign_negative() {
-            1
-        } else {
-            -1
-        };
-        // Nonzero u128 has 0..=127 leading zeros, so the shift cannot overflow.
-        let shift = product.leading_zeros();
-        (sign, (ea + eb + 127 - shift as i32, product << shift))
-    }
-
-    if ![a1, b1, a2, b2].into_iter().all(f64::is_finite) {
-        return None;
-    }
-
-    let (s1, p1) = product_key(a1, b1);
-    let (s2, p2) = product_key(a2, b2);
-    Some(match s1.cmp(&s2) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Greater => 1,
-        std::cmp::Ordering::Equal => match p1.cmp(&p2) {
-            std::cmp::Ordering::Less => -s1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => s1,
-        },
-    })
+    cad_geom::exact::diff_products_sign(a1, b1, a2, b2)
 }
 
 fn significand_exponent(value: f64) -> (u64, i32) {
-    let bits = value.to_bits();
-    let fraction = bits & ((1_u64 << 52) - 1);
-    let exponent = ((bits >> 52) & 0x7ff) as i32;
-    if exponent == 0 {
-        (fraction, -1074)
-    } else {
-        (fraction | (1_u64 << 52), exponent - 1075)
-    }
+    cad_geom::exact::significand_exponent(value)
 }
 
 /// Exact orientation of three finite binary64 points, including a zero area.
@@ -404,6 +444,122 @@ pub fn to_f64(e: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use crate::math::det;
+
+    #[test]
+    fn two_sum_error_stays_finite_when_s_minus_a_rounds_past_max() {
+        let pow2 = |k: i32| f64::from_bits(((1023 + k) as u64) << 52);
+        let a = -3.0 * pow2(970);
+        let b = f64::MAX;
+        // `s` rounds up to the even neighbour, `(2^53 - 2) 2^971`, so the exact error is
+        // `-2^970`; Knuth's `s - a` alone would be the tie `f64::MAX + 2^970`, which is infinite.
+        let s = f64::MAX - pow2(971);
+        assert_eq!(two_sum(a, b), (s, -pow2(970)));
+        assert_eq!(two_sum(b, a), (s, -pow2(970)));
+        // `grow_into` calls `two_sum(new, existing)`, the order that used to fail.
+        let sum = add(&[b], &[a]);
+        assert!(sum.iter().all(|c| c.is_finite()));
+        assert_eq!(sum, vec![-pow2(970), s]);
+        assert_eq!(sign(&sum), 1);
+    }
+
+    #[test]
+    fn two_product_keeps_positive_and_negative_exact_residuals() {
+        let pow2 = |k| f64::from_bits(((1023_i32 + k) as u64) << 52);
+        let x = 1.0 + pow2(-30);
+        let rounded = 1.0 + pow2(-29);
+        let residual = pow2(-60);
+        assert_eq!(two_product(x, x), Some((rounded, residual)));
+        assert_eq!(two_product(x, -x), Some((-rounded, -residual)));
+        let (rounded, residual) = two_product(2.0, -3.0).unwrap();
+        assert_eq!(rounded, -6.0);
+        assert_eq!(residual.to_bits(), 0.0_f64.to_bits());
+
+        // The differing low bit cannot be represented before scaling.
+        let b = pow2(-500);
+        let a = b * (1.0 + f64::EPSILON);
+        let c = b * (1.0 + 2.0 * f64::EPSILON);
+        assert_eq!(two_product(a, a), None);
+        assert_eq!(two_product(b, c), None);
+        let scale = pow2(50);
+        let ax = a * scale;
+        assert_eq!(two_product(ax, ax), Some((ax * ax, pow2(-1004))));
+        let bx = b * scale;
+        let cx = c * scale;
+        assert_eq!(two_product(bx, cx), Some((bx * cx, 0.0)));
+
+        // Both products are admitted, on opposite sides of the splitter limit.
+        for k in [995, 996] {
+            let a = pow2(k) * (1.0 + pow2(-30));
+            let b = pow2(-k) * (1.0 + pow2(-30));
+            assert_eq!(two_product(a, b), Some((1.0 + pow2(-29), pow2(-60))));
+        }
+    }
+
+    #[test]
+    fn two_product_certified_bounds_enclose_exact_dyadic_products() {
+        use crate::geom::certified::{next_down, next_up, product_bounds};
+
+        let pow2 = |k: i32| {
+            if k < -1022 {
+                f64::from_bits(1 << (k + 1074))
+            } else {
+                f64::from_bits(((1023 + k) as u64) << 52)
+            }
+        };
+        let x = 1.0 + pow2(-30);
+        // (2^i*x)(2^j*x) = 2^(i+j) + 2^(i+j-29) + 2^(i+j-60).
+        // The last positive term is less than one ulp of the first two.
+        // These inputs straddle the splitter's low, high and per-factor limits.
+        for (i, j) in [
+            (0, 0),
+            (-485, -484),
+            (-484, -484),
+            (500, 519),
+            (500, 520),
+            (995, -995),
+            (996, -996),
+        ] {
+            // Just below the split range, a larger significand keeps the
+            // rounded product above the public admission floor of 2^-968.
+            let (sig, hi) = if i + j == -969 {
+                (1.5 + pow2(-30), pow2(i + j) * (2.25 + 3.0 * pow2(-30)))
+            } else {
+                (x, pow2(i + j) + pow2(i + j - 29))
+            };
+            let a = pow2(i) * sig;
+            let b = pow2(j) * sig;
+            let lo = pow2(i + j - 60);
+            let (p, e) = two_product(a, b).unwrap();
+            assert_eq!((p, e), (hi, lo));
+            let (lower, upper) = product_bounds(a, b);
+            assert!(lower <= hi && upper >= next_up(hi));
+
+            let (p, e) = two_product(-a, b).unwrap();
+            assert_eq!((p, e), (-hi, -lo));
+            let (lower, upper) = product_bounds(-a, b);
+            assert!(lower <= next_down(-hi) && upper >= -hi);
+        }
+
+        assert_eq!(two_product(pow2(-485) * x, pow2(-484) * x), None);
+
+        // 2^-1200 is positive but below the least subnormal binary64.
+        let tiny = pow2(-600);
+        let min_subnormal = f64::from_bits(1);
+        assert_eq!(two_product(tiny, tiny), None);
+        assert_eq!(two_product(-tiny, tiny), None);
+        assert_eq!(product_bounds(tiny, tiny), (0.0, min_subnormal));
+        assert_eq!(product_bounds(-tiny, tiny), (-min_subnormal, 0.0));
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            assert!(!split_product_is_safe(pow2(-485), pow2(-484)));
+            assert!(split_product_is_safe(pow2(-484), pow2(-484)));
+            assert!(split_product_is_safe(pow2(500), pow2(519)));
+            assert!(!split_product_is_safe(pow2(500), pow2(520)));
+            assert!(split_product_is_safe(pow2(995), pow2(-995)));
+            assert!(!split_product_is_safe(pow2(996), pow2(-996)));
+        }
+    }
 
     #[test]
     fn product_difference_sign_covers_underflow_subnormals_and_overflow() {

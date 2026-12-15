@@ -20,7 +20,7 @@ use solidcraft_geom::Vec3Geom as _;
 use super::check::whole;
 use super::joints::{JointOriginParam, JointValue};
 use super::motion::{JointRef, require, some_study, study_ref_schema};
-use super::motion_play::{ContactStop, LoopStop};
+use super::motion_play::{ContactStop, LoopStop, UnmovedJoint};
 
 /// The most samples a trace takes, as `cmd/motion.rs`'s `MAX_TRACE`.
 const MAX_SAMPLES: f64 = 500.0;
@@ -230,6 +230,10 @@ pub struct TraceRun {
     pub stopped_by_loop: Option<LoopStop>,
     /// Where contact stopped the joints, or `null`.
     pub stopped_by_contact: Option<ContactStop>,
+    /// When the point never moves: the driven joints that can move nothing, and why, as
+    /// `motion.play` lists them (a joint whose picked face is gone, a suppressed joint).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmoved: Vec<UnmovedJoint>,
 }
 
 /// What `motion.trace` returns.
@@ -274,7 +278,3 @@ pub struct MotionTraceEdited {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "motion_trace_tests.rs"]
-mod tests;

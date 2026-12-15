@@ -11,8 +11,8 @@ crates/feature-sheet-metal/src/*.rs
 crates/doc/src/sheet_face_names.rs
 crates/engine/src/cmd/parameters.rs
 crates/engine/src/cmd/sheet.rs
-crates/kernel/src/offset_backend.rs
-crates/kernel/src/polyhedron.rs
-crates/kernel/src/sew.rs
+crates/kernel-solidcore/src/offset_backend.rs
+crates/kernel-solidcore/src/polyhedron.rs
+crates/kernel-solidcore/src/sew.rs
 crates/doc/src/eval_more.rs
 crates/io/src/dxf_out.rs

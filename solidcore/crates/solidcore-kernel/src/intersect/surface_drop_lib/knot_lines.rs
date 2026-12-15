@@ -20,14 +20,22 @@
 //!
 //! **The lines.** For a B-spline surface, every interior knot of multiplicity at least
 //! the degree in its direction that lies inside the drop domain by more than the
-//! parameter zero. No other kind is given lines by [`KnotLines::of`]: an analytic surface
-//! is evaluated from its definition, which has no such line.
+//! parameter zero. A procedural blend has the lines of its net, the B-spline surface it is
+//! evaluated as wherever the net's certified bound meets the caller's tolerance
+//! ([`crate::surface::procedural_blend::NetScope`]). A round's net can be `C0` there
+//! (#25729: a foot round on a lofted part, whose net's `S_u` turns 0.2 degrees across a
+//! knot of full multiplicity). Where the blend answers from its definition a line whose
+//! two sides agree is no line to [`KnotLines::settle`], which leaves a point where it is. No
+//! other kind is given lines by [`KnotLines::of`]: an analytic surface is evaluated from
+//! its definition, which has no such line.
 //!
 //! **In the marcher.** Where the surface/surface trace stalls beside a line across which
 //! a first derivative jumps, the curve turns a corner on it ([`KnotLines::of_trace`],
 //! `intersect::surface_intersector`, `corner_at_stall`; #18488). There a surface of
 //! extrusion has the lines of its B-spline base, whose knots in the profile's direction
-//! are the profile's. The marcher takes only the lines where a derivative jumps
+//! are the profile's, and a surface of revolution the base's lines in the profile's
+//! direction only: the base's knots in the sweep direction are those of its circle's
+//! arcs, not the surface's. The marcher takes only the lines where a derivative jumps
 //! ([`KnotLines::jumps_at`]); "Smooth lines only" below is the drop's rule.
 //!
 //! **On a line.** A parameter within the kernel's parameter zero ([`EFF_ZERO_PARAM`]) of
@@ -173,22 +181,36 @@ impl KnotLines {
     ///
     /// Those of the surface's knots (a B-spline surface without its NURB).
     pub fn of(surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
-        let SurfaceKind::BSpline(b) = surface.kind() else {
-            return Ok(Self::none());
-        };
-        Self::of_net(b, uv_domain)
+        match surface.kind() {
+            SurfaceKind::BSpline(b) => Self::of_net(b, uv_domain),
+            SurfaceKind::ProceduralBlend(p) => Self::of_net(p.net(), uv_domain),
+            _ => Ok(Self::none()),
+        }
     }
 
     /// The lines of `surface` inside `uv_domain` where a surface/surface trace may turn a
-    /// corner (module docs): those of [`KnotLines::of`], and for a surface of extrusion
-    /// those of its B-spline base, from which it is evaluated (#18488).
+    /// corner (module docs): those of [`KnotLines::of`]; for a surface of extrusion those
+    /// of its B-spline base, from which it is evaluated; for a surface of revolution those
+    /// of its base in the profile's direction (#18488).
     ///
     /// # Errors
     ///
-    /// As [`KnotLines::of`].
-    pub fn of_trace(surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
+    /// As [`KnotLines::of`], and those of making a revolution's base NURB.
+    pub fn of_trace(k: &Kernel, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
         match surface.kind() {
             SurfaceKind::SurfOfExtrusion(e) => Self::of_net(e.base(), uv_domain),
+            SurfaceKind::SurfOfRevolution(r) => {
+                let mut lines = Self::of_net(surface.analytic_base_with_nurb(k)?, uv_domain)?;
+                // the sweep circle's arc ends are no lines of the surface: a line there,
+                // the nearest ahead, would hide the profile's (`ahead_within_zero`); the
+                // profile runs in v, or in u with `swap_uv` (`gen_dir_param_extent`)
+                if r.swap_uv() {
+                    lines.v.clear();
+                } else {
+                    lines.u.clear();
+                }
+                Ok(lines)
+            }
             _ => Self::of(surface, uv_domain),
         }
     }
@@ -331,16 +353,26 @@ impl KnotLines {
     /// (#18488); the nearest when two are that close.
     #[must_use]
     pub fn ahead_within_zero(&self, from: Point2, along: Vec2) -> Option<KnotLine> {
+        self.ahead_within(from, along, self.zero)
+    }
+
+    /// The line within `reach` (in u for a `u = knot` line, in v for a `v = knot` line)
+    /// of `from` that a curve at `from` with the UV tangent `along` heads for: `from`
+    /// strictly before it and `along` pointing at it; the nearest when two are that close.
+    /// [`KnotLines::ahead_within_zero`] with the parameter zero as the reach; the drop's
+    /// span walk asks it with a share of its UV tolerances (`p3`'s `knot_beside_line`).
+    #[must_use]
+    pub fn ahead_within(&self, from: Point2, along: Vec2, reach: [f64; 2]) -> Option<KnotLine> {
         let mut nearest: Option<KnotLine> = None;
-        for (direction, knots, x, dx) in [
-            (SurfParamType::U, &self.u, from.x, along.x),
-            (SurfParamType::V, &self.v, from.y, along.y),
+        for (direction, knots, x, dx, reach) in [
+            (SurfParamType::U, &self.u, from.x, along.x, reach[0]),
+            (SurfParamType::V, &self.v, from.y, along.y, reach[1]),
         ] {
             for &knot in knots {
                 let line = KnotLine { direction, knot };
                 let ahead = (x < knot && dx > 0.0) || (x > knot && dx < 0.0);
                 if ahead
-                    && self.is_within_zero(line, from)
+                    && line.offset(from).abs() <= reach
                     && nearest.is_none_or(|n| line.offset(from).abs() < n.offset(from).abs())
                 {
                     nearest = Some(line);
@@ -367,6 +399,11 @@ mod tests {
     /// control points' row on `u = 1` (`x = 3`): each side rises `fold_degrees` from the
     /// plane, so the normals on the two sides of that line are twice that apart.
     fn patch(fold_degrees: f64, jump: bool) -> Surface {
+        Surface::from(patch_net(fold_degrees, jump))
+    }
+
+    /// [`patch`]'s B-spline surface.
+    fn patch_net(fold_degrees: f64, jump: bool) -> BSplineSurface {
         let rise = det::tan(fold_degrees.to_radians());
         let step = if jump { 2.0 } else { 1.0 };
         let net: Vec<Vec<CPoint>> = (0..8_i32)
@@ -382,7 +419,68 @@ mod tests {
             .collect();
         let u = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 4.0, 4.0, 4.0, 4.0];
         let v = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
-        Surface::from(BSplineSurface::from_data(7, 4, 3, 2, 11, 7, &net, &u, &v).unwrap())
+        BSplineSurface::from_data(7, 4, 3, 2, 11, 7, &net, &u, &v).unwrap()
+    }
+
+    /// #25729: a procedural blend has the lines of its net. Here its net is [`patch`]
+    /// folded just under half a degree a side, with `Su` doubling across `u = 1`; its
+    /// definition is a round between two squares that the net does not follow, so the
+    /// net, not the definition, answers only inside a net scope. There a point 3e-10 before
+    /// the `u = 1` line (as far as the foot round's crease ended before its net's line) is
+    /// put on it, as on the net itself. In an exact scope the net does not answer, and
+    /// the point keeps its parameter.
+    #[test]
+    fn a_procedural_blend_has_the_lines_of_its_net() {
+        use crate::geom::vector3d::Point3;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::surface::procedural_blend::{BlendDefinitionInput, NetScope, ProceduralBlend};
+        let k = Kernel::default();
+        let whole = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
+        let square = |z: f64| {
+            Surface::from(
+                BSplineSurface::create_bilinear_surface(
+                    Point3::new(0.0, 0.0, z),
+                    Point3::new(10.0, 0.0, z),
+                    Point3::new(0.0, 10.0, z),
+                    Point3::new(10.0, 10.0, z),
+                )
+                .unwrap(),
+            )
+        };
+        let line =
+            || BSplineCurve::create_line_segment(3, Point3::new(0.0, 0.0, 0.0), Point3::X).unwrap();
+        let (s0, s1) = (square(0.0), square(1.0));
+        let (leader, seed0, seed1) = (line(), line(), line());
+        let input = BlendDefinitionInput {
+            supports: [&s0, &s1],
+            sides: [1.0, -1.0],
+            offsets: [2.0, 2.0],
+            law: None,
+            order: 1,
+            thumbweight: 0.0,
+            leader: &leader,
+            seeds: [&seed0, &seed1],
+            bound: 1e-6,
+            chamfer: None,
+        };
+        let blend = Surface::from(
+            ProceduralBlend::create(&k, &patch_net(0.499, true), &input, |_, w| w < 1.0).unwrap(),
+        );
+        let lines = KnotLines::of(&blend, &whole).unwrap();
+        assert_eq!(lines, KnotLines::of(&patch(0.499, true), &whole).unwrap());
+        assert_eq!(
+            (lines.u.as_slice(), lines.v.as_slice()),
+            (&[1.0][..], &[1.0][..])
+        );
+
+        let near = Point2::new(1.0 - 3.0e-10, 0.25);
+        {
+            let _scope = NetScope::new(&k);
+            let (settled, on) = lines.settle(&k, &blend, near).unwrap();
+            assert_eq!((settled.x, settled.y, on), (1.0, 0.25, [true, false]));
+        }
+        let _exact = NetScope::exact(&k);
+        assert_eq!(lines.settle(&k, &blend, near).unwrap(), (near, [false; 2]));
     }
 
     const U_LINE: KnotLine = KnotLine {
@@ -516,7 +614,7 @@ mod tests {
         let whole = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
         let flat = patch(0.0, true);
         let lines = KnotLines::of(&flat, &whole).unwrap();
-        assert_eq!(KnotLines::of_trace(&flat, &whole).unwrap(), lines);
+        assert_eq!(KnotLines::of_trace(&k, &flat, &whole).unwrap(), lines);
         let p = |x: f64, y: f64| Point2::new(x, y);
         let ahead = |from: Point2, x: f64, y: f64| lines.ahead_within_zero(from, Vec2::new(x, y));
         assert_eq!(ahead(p(1.0 - 1e-9, 0.4), 1.0, 0.2), Some(U_LINE));
@@ -527,5 +625,12 @@ mod tests {
         assert_eq!(ahead(p(1.0 - 1e-7, 0.4), 1.0, 0.0), None);
         assert_eq!(ahead(p(1.0, 0.4), 1.0, 0.0), None);
         assert_eq!(ahead(p(1.0 - 1e-9, 0.4), -1.0, 0.0), None);
+        // a reach of its own in each direction: 1e-7 before u = 1 is within a u reach of
+        // 1e-6, not within the same reach in v only
+        let within =
+            |from: Point2, reach: [f64; 2]| lines.ahead_within(from, Vec2::new(1.0, 0.0), reach);
+        assert_eq!(within(p(1.0 - 1e-7, 0.4), [1e-6, 0.0]), Some(U_LINE));
+        assert_eq!(within(p(1.0 - 1e-7, 0.4), [0.0, 1e-6]), None);
+        assert_eq!(within(p(1.0 - 2e-6, 0.4), [1e-6, 1e-6]), None);
     }
 }
