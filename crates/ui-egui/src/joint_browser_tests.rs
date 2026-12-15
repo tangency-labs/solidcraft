@@ -857,7 +857,8 @@ mod delete {
         h.app.ui.show_browser = false;
         h.app.preferences.timeline_left = true;
         let feature = h.app.session.doc.features[0].id;
-        let group = h.app.run("timeline.group", json!({"name": "History", "features": [feature]})).unwrap()["group"].as_u64().unwrap();
+        let reply = h.app.run("timeline.group", json!({"name": "History", "features": [feature]})).unwrap();
+        let group = solidcraft_engine::doc::ids::ObjectId::from_json(&reply["group"]).unwrap();
         h.app.tree.picked_timeline_groups.push(group);
         h.frames(3);
         let before = features(&h);
@@ -1150,6 +1151,35 @@ fn a_joint_in_error_is_marked_in_the_browser_and_the_history() {
     h.frames(3);
     assert!(h.app.session.joint_issues().is_empty(), "{:?}", h.app.session.joint_issues());
     assert!(crate::scenario::handles("status:error:").is_empty(), "every mark goes: {:?}", crate::scenario::handles("status:"));
+}
+
+/// #31221: an annotation plane on XY offset by `1 - w` in an inch design (`w` at 0.2 in) is drawn
+/// where the features would put that plane, 0.8 in (20.32 mm) up, not at the millimetre reading
+/// (-4.08 mm).
+#[test]
+fn an_annotation_plane_offset_beside_a_parameter_is_drawn_in_the_designs_unit() {
+    use solidcraft_engine::doc::annotations::{AnnotationPlane, PlaneSource};
+    let mut h = Harness::new();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "w", "expression": "0.2"})).unwrap();
+    let doc = h.app.session.doc_mut();
+    let id = doc.allocate_id().unwrap();
+    let on = solidcraft_engine::doc::PlaneRef::Offset {
+        base: Box::new(solidcraft_engine::doc::PlaneRef::Origin { name: "XY".into() }),
+        distance: solidcraft_engine::doc::expr::Expr::new("1 - w"),
+    };
+    doc.annotations.planes.push(AnnotationPlane {
+        id,
+        component: 0,
+        name: "Shelf".into(),
+        on: PlaneSource::Plane { plane: on },
+        sketch: solidcraft_engine::doc::sketch::Sketch::new(),
+        frames: Vec::new(),
+        datums: Vec::new(),
+        hidden: false,
+    });
+    let z = crate::model_annotations::plane_of(&h.app, id).map_or(f64::NAN, |p| p.origin.z);
+    assert!((z - 20.32).abs() < 1e-9, "the annotation plane is drawn at z {z}");
 }
 
 /// RFC 0025: beside Joints, a component with annotation planes gets an Annotations folder; each
@@ -1765,7 +1795,7 @@ fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
     crate::delete::delete_selection(&mut h.app);
     assert_eq!(h.app.session.doc.notes.len(), 1, "the note still stays");
     // A History folder picked earlier goes when a note is selected: Delete takes the note.
-    h.app.tree.picked_timeline_groups = vec![1];
+    h.app.tree.picked_timeline_groups = vec![solidcraft_engine::doc::ids::ObjectId::numbered(1)];
     crate::model_notes::select(&mut h.app, Some(note));
     assert!(h.app.tree.picked_timeline_groups.is_empty());
 }

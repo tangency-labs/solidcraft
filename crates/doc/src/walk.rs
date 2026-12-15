@@ -659,7 +659,7 @@ impl GeoRef {
             Self::Axis { feature } | Self::ConstructPoint { feature } => f(Ref::Feature(feature)),
             Self::Plane { plane } => plane.walk_feature_refs(f, depth + 1),
             Self::Snap { of, .. } => of.walk_feature_refs(f, depth + 1),
-            Self::PlacedEdge { body, .. } => f(Ref::Body(body)),
+            Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } => f(Ref::Body(body)),
             Self::Point { .. }
             | Self::Datum { .. }
             | Self::Origin
@@ -681,7 +681,7 @@ impl GeoRef {
             Self::Axis { feature } | Self::ConstructPoint { feature } => f(Ref::Feature(feature)),
             Self::Plane { plane } => plane.walk_feature_refs_mut(f, depth + 1),
             Self::Snap { of, .. } => of.walk_feature_refs_mut(f, depth + 1),
-            Self::PlacedEdge { body, .. } => f(Ref::Body(body)),
+            Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } => f(Ref::Body(body)),
             Self::Point { .. }
             | Self::Datum { .. }
             | Self::Origin
