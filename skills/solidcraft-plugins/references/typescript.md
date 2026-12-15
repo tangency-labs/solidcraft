@@ -16,4 +16,3 @@ Use `jco componentize` with world `command-plugin` and the current WIT; disable 
 `random`, `clocks`, `http` and `fetch-event` WASI features. Run the host's package check to
 verify the resulting imports. The component contains its JavaScript engine; the host permits
 no network imports.
-
