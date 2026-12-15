@@ -14062,6 +14062,135 @@ fn resize_blend_refuses_rounds_meeting_at_a_ball_corner_typed() {
     assert_eq!(cube.volume(1e-10).unwrap().to_bits(), before.to_bits());
 }
 
+/// Delete on imported rounds gives the sharp body back: a 20 mm cube with its four upright
+/// edges rounded 2, all four picked, is the sharp cube (8000 exactly, 6 faces), and rounding
+/// the sharp edges it names again at 2 gives the rounded cube's volume back,
+/// `8000 - 4 (1 - pi/4) 2^2 20`.
+#[test]
+fn remove_blends_gives_the_sharp_body_and_rounding_it_again_gives_the_round_back() {
+    all_fixes();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let uprights: Vec<usize> = [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]
+        .iter()
+        .map(|&[x, y]| nearest_edge(&cube, [x, y, 10.0]))
+        .collect();
+    let made = blend(
+        &cube,
+        Blend::Round,
+        &uprights,
+        &[2.0; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap()
+    .made;
+    assert_eq!(made.len(), 4, "{made:?}");
+    let rounded = 8000.0 - 4.0 * spandrel(2.0).0 * 20.0;
+    let order = cube.own_order();
+    let removed = blend::remove_blends(&cube, &order, &made).unwrap_or_else(|e| panic!("{e}"));
+    assert!(rel(removed.radius, 2.0) < 1e-9, "{}", removed.radius);
+    assert_eq!([removed.chain.len(), removed.sharp.len()], [4, 4]);
+    let report = removed.body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(removed.body.counts().unwrap()[0], 6);
+    let v = removed.body.volume(1e-10).unwrap();
+    assert!(rel(v, 8000.0) < 1e-9, "{v}");
+    // the input is as it was
+    assert!(rel(cube.volume(1e-10).unwrap(), rounded) < 1e-9);
+    blend(
+        &removed.body,
+        Blend::Round,
+        &removed.sharp,
+        &[2.0; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let v = removed.body.volume(1e-10).unwrap();
+    assert!(rel(v, rounded) < 1e-9, "{v} {rounded}");
+}
+
+/// A resize that is stopped is a stop at every step, never a refusal of the step it stopped:
+/// cancelled before it starts, or at any poll of the copy, the recognition, the removal or the
+/// new round, it answers [`blend::ResizeRefusal::Cancelled`]; out of fuel in any of its calls,
+/// [`blend::ResizeRefusal::OutOfFuel`]. The body given is unchanged each time, and the same
+/// call without a stop resizes.
+#[test]
+#[allow(clippy::result_large_err)] // the refusal carries the kernel's typed cause
+fn a_stopped_resize_blend_is_a_stop() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    use solidcore_ops::fuel::{self, Fuel};
+    all_fixes();
+    let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let made = blend(&cube, Blend::Round, &[0], &[2.0], &[], Corners::Filled)
+        .unwrap()
+        .made;
+    let order = cube.own_order();
+    let before = cube.volume(1e-10).unwrap().to_bits();
+    let resize = || blend::resize_blend(&cube, &order, &made[..1], 4.0);
+    // unstopped, counted: it resizes, and spends this many polls
+    let counted = CancelToken::after_polls(u64::MAX);
+    let out = cancel::within(&counted, resize).unwrap_or_else(|e| panic!("{e} {e:?}"));
+    let want = 8000.0 - spandrel(4.0).0 * 20.0;
+    assert!(rel(out.body.volume(1e-10).unwrap(), want) < 1e-9);
+    let polls = counted.polls().unwrap();
+    assert!(polls >= 64, "{polls}");
+    // cancelled before it starts
+    let token = CancelToken::new();
+    token.cancel();
+    match cancel::within(&token, resize) {
+        Err(blend::ResizeRefusal::Cancelled) => {}
+        other => panic!("cancelled first: {other:?}"),
+    }
+    assert_eq!(cube.volume(1e-10).unwrap().to_bits(), before);
+    // cancelled at polls spread over the whole call, so every step it runs: a cancel, or, where
+    // the cancel lands in a last poll nothing stops at, the resized body; never a refusal
+    let mut cancelled = 0;
+    for k in 0..=32 {
+        let n = (polls * k / 32).clamp(1, polls);
+        let token = CancelToken::after_polls(n);
+        match cancel::within(&token, resize) {
+            Err(blend::ResizeRefusal::Cancelled) => cancelled += 1,
+            Ok(out) => assert!(
+                rel(out.body.volume(1e-10).unwrap(), want) < 1e-9,
+                "poll {n}"
+            ),
+            other => panic!("cancelled at poll {n} of {polls}: {other:?}"),
+        }
+        assert_eq!(cube.volume(1e-10).unwrap().to_bits(), before, "poll {n}");
+    }
+    assert!(cancelled >= 24, "{cancelled} of 33 cancelled");
+    // out of fuel: each call's own limit, doubled until the resize fits; every one short of
+    // that is a stop, the first that fits resizes to the same body
+    let mut limit = 1;
+    loop {
+        match fuel::within(Fuel::Limit(limit), resize) {
+            Ok(out) => {
+                assert!(
+                    rel(out.body.volume(1e-10).unwrap(), want) < 1e-9,
+                    "limit {limit}"
+                );
+                break;
+            }
+            Err(blend::ResizeRefusal::OutOfFuel {
+                spent,
+                limit: given,
+            }) => {
+                assert_eq!(given, limit);
+                assert!(spent >= limit, "{spent} {limit}");
+            }
+            Err(other) => panic!("limit {limit}: {other} {other:?}"),
+        }
+        assert_eq!(
+            cube.volume(1e-10).unwrap().to_bits(),
+            before,
+            "limit {limit}"
+        );
+        assert!(limit <= polls, "{limit} {polls}");
+        limit *= 2;
+    }
+}
+
 /// A face that is no round between two faces is refused as such, typed: a cube's plane is not
 /// round, and a through hole's wall meets no face tangentially.
 #[test]

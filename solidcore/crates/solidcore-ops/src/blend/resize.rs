@@ -1,6 +1,7 @@
-//! Change the radius of a constant-radius round on a body with no history: the round is
-//! recognised from its faces, removed (its supports run on to their sharp edge) and blended
-//! again at the new radius, as one edit on a copy.
+//! Take off a constant-radius round on a body with no history ([`remove_blends`]: the round is
+//! recognised from its faces and removed, its supports run on to their sharp edge), or change
+//! its radius ([`resize_blend`]: removed and blended again at the new radius, as one edit on a
+//! copy).
 //!
 //! - **Recognition** (the kernel's [`solidcore::blend::round_chain`]). A picked face is a round when it lies on a cylinder or a torus (or, at a
 //!   corner of rounds, a sphere) and meets at least two faces that are not rounds of its radius
@@ -42,7 +43,7 @@ pub struct Resized {
     pub made: Vec<usize>,
 }
 
-/// Why a picked face is not a round [`resize_blend`] resizes.
+/// Why a picked face is not a round [`remove_blends`] takes off.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NotABlendWhy {
     /// Its surface is not a cylinder, torus or sphere: no constant radius.
@@ -67,7 +68,7 @@ pub enum NotABlendWhy {
     },
 }
 
-/// A refusal of [`resize_blend`].
+/// A refusal of [`remove_blends`] or [`resize_blend`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ResizeRefusal {
@@ -100,6 +101,17 @@ pub enum ResizeRefusal {
         /// The blend's refusal.
         cause: Error,
     },
+    /// The application cancelled the call ([`crate::cancel`]), whichever step it was in: no
+    /// result, and the body given is unchanged.
+    Cancelled,
+    /// The call spent the fuel it was given ([`crate::fuel`]) before it finished: no result. Run
+    /// again with more fuel to try harder.
+    OutOfFuel {
+        /// The work units it spent.
+        spent: u64,
+        /// The work units it was given.
+        limit: u64,
+    },
     /// The body could not be copied or read.
     Body(Error),
 }
@@ -107,7 +119,7 @@ pub enum ResizeRefusal {
 impl std::fmt::Display for ResizeRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Argument => write!(f, "resize blend: no face, a face index out of range or repeated, or a radius out of range"),
+            Self::Argument => write!(f, "no face, a face index out of range or repeated, or a radius out of range"),
             Self::NotABlend { face, why } => match why {
                 NotABlendWhy::NotRound => write!(f, "face {face} is not a round: its surface has no constant radius"),
                 NotABlendWhy::RadiiDiffer { first, other } => {
@@ -124,12 +136,34 @@ impl std::fmt::Display for ResizeRefusal {
             Self::RemovalRefused { cause, .. } => write!(f, "the round could not be removed: {cause}"),
             Self::NoSharpEdge { .. } => write!(f, "the round's removal left no sharp edge to blend again"),
             Self::BlendRefused { cause, .. } => write!(f, "the round could not be made at the new radius: {cause}"),
-            Self::Body(e) => write!(f, "resize blend: {e}"),
+            Self::Cancelled => write!(f, "cancelled"),
+            Self::OutOfFuel { spent, limit } => write!(
+                f,
+                "stopped after spending its fuel ({spent} of {limit} work units)"
+            ),
+            Self::Body(e) => write!(f, "{e}"),
         }
     }
 }
 
 impl std::error::Error for ResizeRefusal {}
+
+impl ResizeRefusal {
+    /// `e` as a stop when it is one (a cancel or an empty tank), so that a stop is never
+    /// reported as a refusal of the step it stopped.
+    fn stopped(e: &Error) -> Option<Self> {
+        match *e {
+            Error::Cancelled => Some(Self::Cancelled),
+            Error::OutOfFuel { spent, limit, .. } => Some(Self::OutOfFuel { spent, limit }),
+            _ => None,
+        }
+    }
+
+    /// `e` as a stop, or else as `other`.
+    fn or_stopped(e: Error, other: impl FnOnce(Error) -> Self) -> Self {
+        Self::stopped(&e).unwrap_or_else(|| other(e))
+    }
+}
 
 /// What the edit on the copy came to.
 enum Removed {
@@ -161,35 +195,52 @@ fn edge_faces(b: &Brep) -> solidcore::Result<BTreeMap<EdgeId, Vec<FaceId>>> {
     Ok(out)
 }
 
-/// Change the radius of the round picked by `faces` (indices in `order.faces`, which must
-/// belong to `body`) to `radius`, as one edit on a copy: the picks grow along tangent edges into
-/// the round's chain of one radius, the chain is removed (its supports run on to their sharp
-/// edge), and the sharp edge is rounded at `radius`. The body given is not changed.
-///
-/// A radius equal to the round's gives the body again, rebuilt (the same within tolerance).
+/// What [`remove_blends`] made: the body with the round taken off, its supports run on to
+/// their sharp edge.
+#[derive(Debug)]
+pub struct RemovedBlends {
+    /// The result, a new body; its faces and edges are listed natively ([`Body::own_order`]).
+    pub body: Body,
+    /// The faces taken as the round, by index in the input's `order.faces`: the picks and the
+    /// faces their tangent chain grew into.
+    pub chain: Vec<usize>,
+    /// The faces the round rolled on, by index in the input's `order.faces`.
+    pub supports: Vec<usize>,
+    /// The radius the round had.
+    pub radius: f64,
+    /// The sharp edges between the supports the removal made, by index in the result's native
+    /// edge list: the edges a new round goes on.
+    pub sharp: Vec<usize>,
+}
+
+/// Take off the round picked by `faces` (indices in `order.faces`, which must belong to
+/// `body`), on a copy: the picks grow along tangent edges into the round's chain of one radius,
+/// and the chain is removed, its supports run on to the sharp edge where they meet. The body
+/// given is not changed. Rounding [`RemovedBlends::sharp`] at the round's radius gives the
+/// body back ([`resize_blend`] rounds it at another).
 ///
 /// # Errors
-/// [`ResizeRefusal`]: [`ResizeRefusal::Argument`] for no face, an index out of range or
-/// repeated, or a radius not finite, positive and at most [`MAX_SIZE`];
-/// [`ResizeRefusal::NotABlend`] for a pick that is no round between two faces;
+/// [`ResizeRefusal`]: [`ResizeRefusal::Argument`] for no face, or an index out of range or
+/// repeated; [`ResizeRefusal::NotABlend`] for a pick that is no round between two faces;
 /// [`ResizeRefusal::RemovalRefused`] with the kernel's typed cause;
-/// [`ResizeRefusal::NoSharpEdge`]; [`ResizeRefusal::BlendRefused`] with the blend's refusal;
+/// [`ResizeRefusal::NoSharpEdge`]; [`ResizeRefusal::Cancelled`] and
+/// [`ResizeRefusal::OutOfFuel`] when the session is cancelled or runs out of fuel;
 /// [`ResizeRefusal::Body`] for a body the kernel cannot copy or read.
-pub fn resize_blend(
+pub fn remove_blends(
     body: &Body,
     order: &Order,
     faces: &[usize],
-    radius: f64,
-) -> Result<Resized, ResizeRefusal> {
-    if faces.is_empty() || !(radius.is_finite() && radius > 0.0 && radius <= MAX_SIZE) {
+) -> Result<RemovedBlends, ResizeRefusal> {
+    if faces.is_empty() {
         return Err(ResizeRefusal::Argument);
     }
-    let (copy, input) = body.copy_with_order(order).map_err(ResizeRefusal::Body)?;
+    let (copy, input) = body
+        .copy_with_order(order)
+        .map_err(|e| ResizeRefusal::or_stopped(e, ResizeRefusal::Body))?;
     let picks = each_once(&input.faces, faces).map_err(|_| ResizeRefusal::Argument)?;
     let index_of = |f: FaceId| input.faces.iter().position(|&g| g == f);
     let mut brep = copy.into_inner();
-    // recognise and remove, on the copy
-    let removed = crate::session::run_on("resize_blend", &[("brep", body)], |k| {
+    let removed = crate::session::run_on("remove_blends", &[("brep", body)], |k| {
         let rec = match round_chain(k, &mut brep, &picks)? {
             Ok(rec) => rec,
             Err(why) => {
@@ -204,6 +255,13 @@ pub fn resize_blend(
         let done = delete_fillet_faces(k, &mut brep, &chain, None);
         brep.set_editing_enabled(editing);
         if let Err(e) = done {
+            // a cancel or a stop for fuel is no refusal: the session reports it as it is
+            if matches!(
+                e,
+                solidcore::SolidError::Cancelled { .. } | solidcore::SolidError::OutOfFuel { .. }
+            ) {
+                return Err(e);
+            }
             if e.kind() == solidcore::error::ErrorKind::NotARemovableFillet {
                 let reason = e.to_string();
                 return Ok(Ok(Removed::NotABlend(
@@ -220,7 +278,8 @@ pub fn resize_blend(
             });
             return Ok(Ok(Removed::Refused(chain, cause)));
         }
-        // the sharp edges: edges between two supports that were not there before
+        // the sharp edges: edges between two supports whose faces are new (the removal glues
+        // the round's tangent edges into them)
         let after = edge_faces(&brep)?;
         let sharp = after
             .into_iter()
@@ -233,8 +292,8 @@ pub fn resize_blend(
             .collect();
         Ok(Ok(Removed::Done { rec, sharp }))
     })
-    .map_err(ResizeRefusal::Body)?
-    .map_err(ResizeRefusal::Body)?;
+    .map_err(|e| ResizeRefusal::or_stopped(e, ResizeRefusal::Body))?
+    .map_err(|e| ResizeRefusal::or_stopped(e, ResizeRefusal::Body))?;
     let to_index =
         |fs: &BTreeSet<FaceId>| fs.iter().filter_map(|&f| index_of(f)).collect::<Vec<_>>();
     let (rec, sharp) = match removed {
@@ -257,26 +316,60 @@ pub fn resize_blend(
     if sharp.is_empty() {
         return Err(ResizeRefusal::NoSharpEdge { chain });
     }
-    let edges: Vec<usize> = sharp
+    let sharp = sharp
         .iter()
         .filter_map(|e| brep.edge_list().iter().position(|x| x == e))
         .collect();
-    let sharp_body = Body::new(brep);
+    Ok(RemovedBlends {
+        body: Body::new(brep),
+        chain,
+        supports,
+        radius: rec.radius,
+        sharp,
+    })
+}
+
+/// Change the radius of the round picked by `faces` (indices in `order.faces`, which must
+/// belong to `body`) to `radius`: [`remove_blends`], then [`blend`]'s round of the sharp edges
+/// at `radius`, on the same copy. The sharp body is never handed back or checked on its own;
+/// the blend checks the result once. The body given is not changed.
+///
+/// A radius equal to the round's gives the body again, rebuilt (the same within tolerance).
+///
+/// # Errors
+/// Those of [`remove_blends`]; [`ResizeRefusal::Argument`] also for a radius not finite,
+/// positive and at most [`MAX_SIZE`]; [`ResizeRefusal::BlendRefused`] with the blend's
+/// refusal; [`ResizeRefusal::Cancelled`] and [`ResizeRefusal::OutOfFuel`] from the blend too.
+pub fn resize_blend(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    radius: f64,
+) -> Result<Resized, ResizeRefusal> {
+    if !(radius.is_finite() && radius > 0.0 && radius <= MAX_SIZE) {
+        return Err(ResizeRefusal::Argument);
+    }
+    let removed = remove_blends(body, order, faces)?;
     match blend(
-        &sharp_body,
+        &removed.body,
         Blend::Round,
-        &edges,
+        &removed.sharp,
         &[radius],
         &[],
         Corners::Filled,
     ) {
         Ok(made) => Ok(Resized {
-            body: sharp_body,
-            chain,
-            supports,
-            radius: rec.radius,
+            body: removed.body,
+            chain: removed.chain,
+            supports: removed.supports,
+            radius: removed.radius,
             made: made.made,
         }),
-        Err(cause) => Err(ResizeRefusal::BlendRefused { chain, cause }),
+        Err(e) => Err(ResizeRefusal::or_stopped(e, |cause| {
+            ResizeRefusal::BlendRefused {
+                chain: removed.chain,
+                cause,
+            }
+        })),
     }
 }
