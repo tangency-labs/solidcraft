@@ -1130,7 +1130,11 @@ fn a_thin_half_torus_is_sized_by_its_edges_not_its_vertices() {
         let (p, stats) = plan(&b, &t, size).expect("planned");
         assert!(stats.unmeshed.is_empty(), "{t:?}: {:?}", stats.unmeshed);
         let (tol, _) = t.rules(size);
-        // The chord that sags the tolerance on the smaller circle (radius 499.5).
+        // The flat face is a ring 1 mm wide (radius 499.5 to 500.5): where that is narrower than
+        // twice the tolerance (the display's), its circles keep their chords within half the
+        // width (#33086), so the two circles' chords can't cross.
+        let tol = if 1.0 < 2.0 * tol { (1.0f64 / 2.0).max(tol / 16.0) } else { tol };
+        // The chord that sags that tolerance on the smaller circle (radius 499.5).
         let chord = (8.0 * 499.5 * tol).sqrt();
         let circles: Vec<(f64, usize)> = p
             .edges

@@ -1054,6 +1054,7 @@ pub(crate) fn prepare(
             }
         });
     }
+    keep_narrow_faces_open(b, &jobs, &rules, &mut nodes);
     let kept_strict = relax_crowded_faces(b, &jobs, &rules, &mut nodes);
     for (ei, e) in split_thin_loops(b, &mut nodes) {
         for &fi in edge_faces.get(ei).map_or(&[][..], Vec::as_slice) {
@@ -2661,6 +2662,9 @@ fn relax_crowded_faces(
             .is_some_and(|e| !matches!(e.curve, Curve::Line { .. }))
     };
     let mut level: Vec<u8> = vec![0; nodes.len()];
+    // Each relaxed edge's gap, from its nodes before any relaxing (the finest it has).
+    let mut gaps: HashMap<usize, f64> = HashMap::new();
+    let (_, faces_of) = edge_faces_map(b, nodes.len());
     for l in 1..=size::MAX_RELAX {
         let segments = |e: &usize| {
             nodes
@@ -2685,6 +2689,14 @@ fn relax_crowded_faces(
         };
         for e in crowded {
             let Some(&(_, h)) = jobs.get(e) else { continue };
+            // A coarser angle lets a chord sag up to the tolerance; on a band narrower than that
+            // (a thread's flank) the chords of its two sides would cross and its triangles fold
+            // onto each other. Each chord keeps to half the edge's gap to its faces' other edges.
+            let gap = *gaps.entry(e).or_insert_with(|| edge_gap(b, &boundaries, &faces_of, nodes, e, 2.0 * rules.tol));
+            let relaxed = size::Rules {
+                tol: relaxed.tol.min((gap * NARROW_SHARE).max(rules.tol * NARROW_FLOOR)),
+                ..relaxed
+            };
             // An edge whose coarser sampling fails keeps the nodes it has (valid, only finer),
             // named with why.
             if let Some(slot) = nodes.get_mut(e) {
@@ -2702,6 +2714,118 @@ fn relax_crowded_faces(
         }
     }
     kept
+}
+
+/// The share of a narrow band's width (see [`keep_narrow_faces_open`]) its edges' chords may sag:
+/// half, so the chords of its two sides, each sagging toward the other, can't cross.
+const NARROW_SHARE: f64 = 1.0 / 2.0;
+
+/// The finest chord tolerance a narrow edge is sampled at, as a share of the tolerance (see
+/// [`keep_narrow_faces_open`]): an edge that touches another of its face's edges (a pinch) has a
+/// gap of nothing, and keeps this finest tolerance rather than an endless one.
+const NARROW_FLOOR: f64 = 1.0 / 16.0;
+
+/// Every curved edge closer than twice the chord tolerance to another edge of one of its faces
+/// (a band narrower than that: a thread's flank, a sliver between two holes) is sampled again
+/// with its chords within half that gap, so the chords of the band's two sides can't cross and
+/// its triangles can't fold onto each other. Edges with room keep their nodes, so a face wider
+/// than twice the tolerance meshes exactly as before. The gaps are all measured on the first
+/// nodes, so the result does not depend on the order of the edges.
+fn keep_narrow_faces_open(b: &brep::Brep, jobs: &[(usize, f64)], rules: &size::Rules, nodes: &mut [edges::Nodes]) {
+    let reach = 2.0 * rules.tol;
+    let (boundaries, faces_of) = edge_faces_map(b, nodes.len());
+    let narrow: Vec<(usize, f64)> = (0..nodes.len())
+        .filter(|&e| b.edges.get(e).is_some_and(|x| !matches!(x.curve, Curve::Line { .. })))
+        .map(|e| (e, edge_gap(b, &boundaries, &faces_of, nodes, e, reach)))
+        .filter(|&(_, gap)| gap < reach)
+        .collect();
+    for (e, gap) in narrow {
+        let Some(&(_, h)) = jobs.get(e) else { continue };
+        let tight = size::Rules {
+            tol: (gap * NARROW_SHARE).max(rules.tol * NARROW_FLOOR),
+            ..*rules
+        };
+        // An edge whose finer sampling fails keeps the nodes it has.
+        if let (Some(slot), Ok(n)) = (nodes.get_mut(e), edges::sample_edge(b, e, &tight, h)) {
+            *slot = n;
+        }
+    }
+}
+
+/// Each face's edges, and each edge's faces (indexed by edge, `edges` long), built once.
+fn edge_faces_map(b: &brep::Brep, edges: usize) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+    let boundaries: Vec<Vec<usize>> = b.faces.iter().map(|f| face_edges(f).map(|oe| oe.edge as usize).collect()).collect();
+    let mut faces_of: Vec<Vec<usize>> = vec![Vec::new(); edges];
+    for (fi, es) in boundaries.iter().enumerate() {
+        for &e in es {
+            if let Some(fs) = faces_of.get_mut(e).filter(|fs| !fs.contains(&fi)) {
+                fs.push(fi);
+            }
+        }
+    }
+    (boundaries, faces_of)
+}
+
+/// The least distance, up to `reach`, from a node of edge `e` to a chord of another edge of a
+/// face that runs `e`, leaving out the edges that share a vertex with `e` (they meet it there);
+/// `reach` when none is nearer. The chords are binned by their middles in cells no smaller than
+/// the longest chord, so each node looks at the cells within two of its own only.
+fn edge_gap(b: &brep::Brep, boundaries: &[Vec<usize>], faces_of: &[Vec<usize>], nodes: &[edges::Nodes], e: usize, reach: f64) -> f64 {
+    if reach.is_nan() || reach <= 0.0 {
+        return reach;
+    }
+    let ends = |k: usize| b.edges.get(k).map_or(&[][..], |x| &x.vertices[..]);
+    let own = ends(e);
+    let mut others: Vec<usize> = faces_of
+        .get(e)
+        .map_or(&[][..], |fs| &fs[..])
+        .iter()
+        .filter_map(|&f| boundaries.get(f))
+        .flatten()
+        .copied()
+        .filter(|&k| k != e && !ends(k).iter().any(|v| own.contains(v)))
+        .collect();
+    others.sort_unstable();
+    others.dedup();
+    let chords: Vec<(Vec3, Vec3)> = others
+        .iter()
+        .flat_map(|&k| nodes.get(k).map_or(&[][..], |n| &n.points[..]).windows(2))
+        .filter_map(|w| match w {
+            [a, b] => Some((*a, *b)),
+            _ => None,
+        })
+        .collect();
+    let size = chords.iter().fold(reach, |m, (a, b)| m.max((*b - *a).length()));
+    let cell = |p: Vec3| ((p.x / size).floor() as i64, (p.y / size).floor() as i64, (p.z / size).floor() as i64);
+    let mut grid: HashMap<(i64, i64, i64), Vec<(Vec3, Vec3)>> = HashMap::new();
+    for &(a, b) in &chords {
+        grid.entry(cell((a + b) * 0.5)).or_default().push((a, b));
+    }
+    let to_chord = |p: Vec3, (a, b): (Vec3, Vec3)| {
+        let d = b - a;
+        let along = (p - a).dot(d);
+        if along <= 0.0 {
+            (p - a).length()
+        } else if along >= d.dot(d) {
+            (p - b).length()
+        } else {
+            (a + d * (along / d.dot(d)) - p).length()
+        }
+    };
+    let mut gap = reach;
+    for &p in nodes.get(e).map_or(&[][..], |n| &n.points[..]) {
+        let (i, j, k) = cell(p);
+        for di in -2..=2 {
+            for dj in -2..=2 {
+                for dk in -2..=2 {
+                    for &c in grid.get(&(i + di, j + dj, k + dk)).map_or(&[][..], |v| &v[..]) {
+                        gap = gap.min(to_chord(p, c));
+                    }
+                }
+            }
+        }
+    }
+    gap
 }
 
 /// Twice the signed area of a parameter polygon.
