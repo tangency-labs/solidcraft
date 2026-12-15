@@ -71,6 +71,27 @@ pub fn frame_on_axis(
     on.then_some(along < 0.0)
 }
 
+/// How far `p` lies along the unit `axis` from `axis_point`.
+#[must_use]
+pub fn station(p: [f64; 3], axis_point: [f64; 3], axis: [f64; 3]) -> f64 {
+    dot(sub(p, axis_point), axis)
+}
+
+/// Four vectors of length `radius` square across from the unit `axis`, a quarter turn apart.
+#[must_use]
+pub fn quarter_radials(axis: [f64; 3], radius: f64) -> [[f64; 3]; 4] {
+    let [x, ..] = axis;
+    let other = if x.abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = cross(axis, other);
+    let u = scaled(u, radius / dot(u, u).sqrt());
+    let v = cross(axis, u);
+    [u, v, scaled(u, -1.0), scaled(v, -1.0)]
+}
+
 /// How far a region reaches from its `centre` across a wall's tangent plane, at the widest: the
 /// larger of its two distances from the centre to the bounds `lo` and `hi` (corners, `[x, y]` on
 /// the sketch), measured along the sketch's y where `along_axis` (the text runs along the axis)

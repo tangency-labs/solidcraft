@@ -1722,6 +1722,42 @@ fn round_trip_spheres_with_faces_cut_or_joined_into_them() {
     round_trip(&joined);
 }
 
+/// A ball joined to a block with its centre on one of the block's edges keeps the part of it that
+/// stands out through a STEP round trip (#31934): three quarters of the ball, or five eighths on
+/// the lower edge of a 45 degree chamfer. One or both poles of its sphere lie on the block's faces
+/// there, so the ball's face is bounded through a pole, and it came back as the other part of the
+/// sphere, the one inside the block: a dent, the volume short by the whole ball.
+#[test]
+fn round_trip_balls_joined_on_an_edge_of_a_block() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+    let chamfered = crate::chamfer(&block, &[Vec3::new(10.0, 0.0, 20.0)], 3.0).unwrap();
+    let narrow = crate::chamfer(&block, &[Vec3::new(10.0, 0.0, 20.0)], 2.0).unwrap();
+    let [half, one, more] = [0.5, 1.0, 1.5].map(|wall| crate::shell(&chamfered, &[], wall).unwrap());
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * 8.0;
+    for (body, centre, volume) in [
+        (&block, Vec3::new(10.0, 0.0, 0.0), 8000.0 + 0.75 * ball),
+        (&block, Vec3::new(10.0, 0.0, 20.0), 8000.0 + 0.75 * ball),
+        (&block, Vec3::new(0.0, 0.0, 10.0), 8000.0 + 0.75 * ball),
+        (&block, Vec3::new(20.0, 20.0, 10.0), 8000.0 + 0.75 * ball),
+        (&chamfered, Vec3::new(10.0, 0.0, 17.0), 7910.0 + 0.625 * ball),
+        (&narrow, Vec3::new(10.0, 0.0, 18.0), 7960.0 + 0.625 * ball),
+        // hollowed first: the ball reaches through the wall into the cavity
+        (&half, Vec3::new(10.0, 0.0, 17.0), 1148.385),
+        (&one, Vec3::new(10.0, 0.0, 17.0), 2153.989),
+        (&more, Vec3::new(10.0, 0.0, 17.0), 3056.545),
+    ] {
+        let joined = boolean(body, &sphere(centre, 2.0).unwrap(), BoolOp::Union).unwrap().unwrap();
+        // The reader says where it gave the ball's face its seam, so [`round_trip`], which takes no
+        // notes, is not for it.
+        let imp = step_import(&step_export(&[&joined], "test").unwrap()).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "at {centre:?}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "at {centre:?}: {:?}", imp.warnings);
+        let (read, made) = (measure(&imp.bodies[0].body).unwrap(), measure(&joined).unwrap());
+        assert!(rel(read.volume, volume) < 1e-6, "at {centre:?}: {}, {volume} expected", read.volume);
+        assert!(rel(read.area, made.area) < 1e-6, "at {centre:?}: {}, {} expected", read.area, made.area);
+    }
+}
+
 /// Robustness seed 17: a thin three-quarter tube shelled with its bottom open reads back whole
 /// (an export once wrote a 270° wall on a quarter of its surface, and the part read back about
 /// 7% short with no warning).
@@ -2820,6 +2856,54 @@ fn tessellated_assembly(item: &str) -> String {
 
 const TETRAHEDRON: &str = "TRIANGULATED_SURFACE_SET('',#771,4,(),(),((1,3,2),(1,2,4),(2,3,4),(3,1,4)))";
 
+/// An AP242 assembly placing `meshes` copies of a tessellated tetrahedron, then `solids` copies
+/// of a B-rep cube, each copy its own NEXT_ASSEMBLY_USAGE_OCCURRENCE on a 20 mm grid.
+fn many_placement_assembly(meshes: usize, solids: usize) -> String {
+    let mut t =
+        HEAD.replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }");
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += &product(50, "Block");
+    t += &product(70, "Assembly");
+    t += &product(750, "Tetrahedron");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    t += "#65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n";
+    t += "#760=TESSELLATED_SHAPE_REPRESENTATION('',(#770,#765),#20);\n#761=SHAPE_DEFINITION_REPRESENTATION(#754,#760);\n";
+    t += "#765=AXIS2_PLACEMENT_3D('',#766,$,$);\n#766=CARTESIAN_POINT('',(0.,0.,0.));\n";
+    t += &format!("#771=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));\n#770={TETRAHEDRON};\n");
+    let mut targets = Vec::new();
+    for k in 0..meshes + solids {
+        let n = 10_000 + k * 10;
+        let (part, rep, origin) = if k < meshes { (750, 760, 765) } else { (50, 60, 65) };
+        let (x, y) = ((k % 100) * 20, (k / 100) * 20);
+        t += &format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,0.));\n#{}=AXIS2_PLACEMENT_3D('',#{},$,$);\n", n + 5, n + 6, n + 5);
+        targets.push(format!("#{}", n + 6));
+        t += &format!("#{n}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{k}','P:{k}','',#70,#{part},$);\n");
+        t += &format!("#{}=PRODUCT_DEFINITION_SHAPE('','',#{n});\n", n + 1);
+        t += &format!("#{}=ITEM_DEFINED_TRANSFORMATION('','',#{origin},#{});\n", n + 2, n + 6);
+        t += &format!("#{}=(REPRESENTATION_RELATIONSHIP('','',#{rep},#80)", n + 3);
+        t += &format!("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{})SHAPE_REPRESENTATION_RELATIONSHIP());\n", n + 2);
+        t += &format!("#{}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{},#{});\n", n + 4, n + 3, n + 1);
+    }
+    t += &format!("#80=SHAPE_REPRESENTATION('',({}),#20);\n#88=SHAPE_DEFINITION_REPRESENTATION(#74,#80);\n", targets.join(","));
+    t += TAIL;
+    t
+}
+
+/// #32276: a design places up to 100,000 parts, and an import reads as many. It once stopped at
+/// 10,000 bodies, every placed copy counting and a mesh as much as a solid, so this file of 8,000
+/// placed meshes and then 4,000 placed solids came in with only the first 2,000 of its solids.
+#[test]
+fn an_assembly_of_twelve_thousand_placed_meshes_and_solids_keeps_every_body() {
+    let imp = step_import(&many_placement_assembly(8_000, 4_000)).unwrap();
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 12_000);
+    assert_eq!(imp.bodies.iter().filter(|b| b.body.is_mesh()).count(), 8_000);
+    assert_eq!(imp.bodies.iter().filter(|b| !b.body.is_mesh()).count(), 4_000);
+    assert_eq!(imp.tree[0].children.len(), 12_000);
+}
+
 #[test]
 fn ap242_tessellated_part_keeps_assembly_placement() {
     let imp = step_import(&tessellated_assembly(TETRAHEDRON)).unwrap();
@@ -2911,6 +2995,28 @@ fn assembly_placement_items_in_any_order() {
     for items in ["#84,#65", "#81,#84"] {
         let t = usual.replace("ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", &format!("ITEM_DEFINED_TRANSFORMATION('','',{items})"));
         assert_ne!(t, usual);
+        let imp = step_import(&t).unwrap();
+        assert!(imp.warnings.is_empty(), "{items}: {:?}", imp.warnings);
+        let got = imp.tree[0].children[1].transform;
+        for (a, b) in got.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((a - b).abs() < 1e-9, "{items}: {got:?} instead of {expected:?}");
+        }
+        let m = measure(&imp.bodies[1].body).unwrap();
+        assert!(m.bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-6, "{items}: {:?}", m.bbox);
+    }
+}
+
+/// HOOPS Exchange as Onshape runs it lists one identity placement in every representation, so
+/// the part's origin is listed in the assembly too and says nothing about the order. Written
+/// either way round, the part lands where the usual order puts it.
+#[test]
+fn assembly_placement_items_with_an_origin_both_representations_list() {
+    let usual = two_instance_assembly();
+    let expected = step_import(&usual).unwrap().tree[0].children[1].transform;
+    let shared = usual.replace("#80=SHAPE_REPRESENTATION('',(#81,#84),#30)", "#80=SHAPE_REPRESENTATION('',(#81,#84,#65),#30)");
+    assert_ne!(shared, usual);
+    for items in ["#84,#65", "#65,#84"] {
+        let t = shared.replace("ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", &format!("ITEM_DEFINED_TRANSFORMATION('','',{items})"));
         let imp = step_import(&t).unwrap();
         assert!(imp.warnings.is_empty(), "{items}: {:?}", imp.warnings);
         let got = imp.tree[0].children[1].transform;
@@ -3120,6 +3226,122 @@ fn item_weight_ranks_high_control_point_bspline_curves_and_handles_cycles() {
     assert_eq!(parallel::item_weight(&ex_cyclic, 1), 0);
 }
 
+/// A box with `edges` of its four top edges rounded: 6, 7, 8 or 10 faces.
+fn rounded_box(edges: usize) -> Body {
+    let base = box_solid(Vec3::new(500.0, 0.0, 0.0), Vec3::new(530.0, 20.0, 10.0)).unwrap();
+    let picks = [Vec3::new(515.0, 0.0, 10.0), Vec3::new(515.0, 20.0, 10.0), Vec3::new(500.0, 10.0, 10.0), Vec3::new(530.0, 10.0, 10.0)];
+    if edges == 0 { base } else { fillet(&base, &picks[..edges], 2.0).unwrap() }
+}
+
+/// The reading's planned items, checked to be distinct (no instances).
+fn distinct_plan(reading: &LiveReading) -> Vec<u64> {
+    let plan: Vec<u64> = reading.rd.plan.iter().map(|p| p.item).collect();
+    assert_eq!(plan.iter().collect::<std::collections::HashSet<_>>().len(), plan.len(), "one planned solid per item");
+    plan
+}
+
+/// What the first fill of a queue with `workers` workers must submit for `plan`, the reader's
+/// distinct planned items in file order: the `workers` heaviest (the earlier first among equal
+/// weights), then the file's own order up to the two-window limit (#25383).
+fn expected_first_fill(ex: &Exchange, plan: &[u64], workers: usize) -> std::collections::HashSet<u64> {
+    let weights: Vec<u64> = plan.iter().map(|&item| parallel::item_weight(ex, item)).collect();
+    let mut order: Vec<usize> = (0..plan.len()).collect();
+    order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then(a.cmp(&b)));
+    let limit = 2 * MAX_WINDOW - 1;
+    let mut expected: std::collections::HashSet<u64> = order.iter().take(workers.min(limit - MAX_WINDOW / 2)).map(|&i| plan[i]).collect();
+    for &item in plan {
+        if expected.len() >= limit {
+            break;
+        }
+        expected.insert(item);
+    }
+    expected
+}
+
+/// The first fill weighs the assembly's distinct parts on several threads, and seeds exactly the
+/// parts the weights rank first (equal weights in file order), as weighing them one by one does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn first_fill_weighs_parts_on_threads_and_seeds_the_same_parts() {
+    // Plain boxes, with rounded boxes of three weights past the two-window prefix, each weight
+    // written two or three times so the tie between equal weights decides which are seeded.
+    let mut bodies: Vec<Body> = (0..3 * MAX_WINDOW)
+        .map(|i| {
+            let at = Vec3::new((i % 32) as f64 * 12.0, (i / 32) as f64 * 12.0, 0.0);
+            box_solid(at, at + Vec3::new(10.0, 10.0, 10.0)).unwrap()
+        })
+        .collect();
+    let (four, two, one) = (rounded_box(4), rounded_box(2), rounded_box(1));
+    for (at, body) in [(140, &two), (150, &four), (155, &one), (160, &two), (170, &four), (175, &one), (180, &two), (190, &four)] {
+        bodies[at] = body.clone();
+    }
+    let text = step_export(&bodies.iter().collect::<Vec<_>>(), "weighed seeds").unwrap();
+    let reading = StepReading::with_workers(&text, 1).unwrap();
+    let ex = reading.rd.ex.clone();
+    let plan = distinct_plan(&reading);
+    assert_eq!(plan.len(), bodies.len());
+    let weight = |at: usize| parallel::item_weight(&ex, plan[at]);
+    assert!(weight(150) > weight(140) && weight(140) > weight(155) && weight(155) > weight(0), "rounding edges adds weight");
+    assert_eq!((weight(150), weight(140)), (weight(190), weight(180)), "equal parts weigh the same");
+
+    for workers in [1, 2, 4, 5] {
+        let mut queue = parallel::Queue::test_queue(workers, 0);
+        queue.fill(&reading.rd);
+        let expected = expected_first_fill(&ex, &plan, workers);
+        let seeded: Vec<usize> = (0..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
+        let wanted: Vec<usize> = (0..plan.len()).filter(|&at| expected.contains(&plan[at])).collect();
+        assert_eq!(seeded, wanted, "{workers} workers");
+        assert_eq!(queue.pending_len(), 2 * MAX_WINDOW - 1);
+    }
+    // Four workers: the three heaviest, then the earliest of the next weight.
+    let mut queue = parallel::Queue::test_queue(4, 0);
+    queue.fill(&reading.rd);
+    let seeded_late: Vec<usize> = (2 * MAX_WINDOW..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
+    assert_eq!(seeded_late, [140, 150, 170, 190]);
+
+    // The assembled import is the same with one worker as with several.
+    assert_same_import(&step_import_with_workers(&text, 1).unwrap(), &step_import_with_workers(&text, 4).unwrap());
+}
+
+/// Time of the first fill of an assembly's queue, which weighs every distinct part before any
+/// worker gets a job, with the weights and the seeded parts as deterministic checks:
+/// `cargo test -p solidcraft-kernel-solidcore --lib -- step_in::tests::first_fill_weighing_timing --ignored --nocapture`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn first_fill_weighing_timing() {
+    let parts = 4000;
+    let rounded = rounded_box(4);
+    let bodies = vec![&rounded; parts];
+    let text = step_export(&bodies, "weighing timing").unwrap();
+    let reading = StepReading::with_workers(&text, 1).unwrap();
+    let ex = reading.rd.ex.clone();
+    let plan = distinct_plan(&reading);
+    assert_eq!(plan.len(), parts);
+    let start = std::time::Instant::now();
+    let weight_sum: u64 = plan.iter().map(|&item| parallel::item_weight(&ex, item)).sum();
+    let serial = start.elapsed();
+    let workers = parallel::workers();
+    let mut times = Vec::new();
+    let mut pending = 0;
+    let mut seeded_sum = 0u64;
+    for _ in 0..7 {
+        let mut queue = parallel::Queue::test_queue(workers, 0);
+        let start = std::time::Instant::now();
+        queue.fill(&reading.rd);
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        pending = queue.pending_len();
+        seeded_sum = plan.iter().copied().filter(|&item| queue.pending_contains(item)).sum();
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+        "ITEMWEIGHT_FIRST_FILL parts={parts} workers={workers} weight_sum={weight_sum} pending={pending} seeded_sum={seeded_sum} serial_weigh_ms={:.3} fill_min_ms={:.3} fill_median_ms={:.3}",
+        serial.as_secs_f64() * 1000.0,
+        times[0],
+        times[times.len() / 2]
+    );
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cancelling_a_large_read_discards_work_ahead_and_allows_retry() {
@@ -3290,6 +3512,53 @@ fn occurrences_keep_their_usage_names_and_skip_placeholders() {
     assert!(!writer_label("=>[]") && !writer_label("=>[0::1]") && !writer_label("=>[R1]") && !writer_label("R1"));
 }
 
+/// A product named by a bare number (Onshape names every product `'0'` and writes the part's
+/// own name on its shape representation) takes its shape representation's name, written as a
+/// simple or a complex instance. A product's own name stays, another placeholder such as
+/// `(unnamed)` too, and so does a number when the representation has no name.
+#[test]
+fn a_placeholder_product_takes_its_shape_representations_name() {
+    let usual = two_instance_assembly();
+    let product_named = |name: &str| {
+        let t = usual.replace("PRODUCT('Block','Block'", &format!("PRODUCT('{name}','{name}'"));
+        assert_ne!(t, usual);
+        t
+    };
+    let named_shape = |t: String| {
+        let named = t.replace("#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',", "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('Hinge leaf',");
+        assert_ne!(named, t);
+        named
+    };
+    // The same representation as a complex instance: its name is in the REPRESENTATION record.
+    let complex_named_shape = |t: String| {
+        let complex = t.replace(
+            "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);",
+            "#60=(ADVANCED_BREP_SHAPE_REPRESENTATION()REPRESENTATION('Hinge leaf',(#101,#65),#20)SHAPE_REPRESENTATION());",
+        );
+        assert_ne!(complex, t);
+        complex
+    };
+    for (text, expected) in [
+        (named_shape(product_named("0")), "Hinge leaf"),
+        (complex_named_shape(product_named("0")), "Hinge leaf"),
+        (named_shape(product_named("(unnamed)")), "(unnamed)"),
+        (named_shape(usual.clone()), "Block"),
+        (product_named("0"), "0"),
+        (product_named("31082"), "31082"),
+    ] {
+        let imp = step_import(&text).unwrap();
+        assert!(imp.warnings.is_empty(), "{expected}: {:?}", imp.warnings);
+        let root = &imp.tree[0];
+        assert_eq!(root.name, "Assembly");
+        assert_eq!(root.children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), [expected, expected]);
+        assert!(
+            imp.bodies.iter().all(|b| b.path == ["Assembly", expected]),
+            "{expected}: {:?}",
+            imp.bodies.iter().map(|b| &b.path).collect::<Vec<_>>()
+        );
+    }
+}
+
 /// The import keeps a conversion only where the file can ask for the item again. A flat file of
 /// separate solids converts each item exactly once (no second copy of the whole import is held);
 /// an assembly that instances one item keeps it, and each instance still gets geometry of its
@@ -3325,6 +3594,24 @@ fn repeated_items_are_shared_and_one_use_items_are_not() {
     assert!(!imp.bodies[0].body.same(&imp.bodies[1].body));
     // The two instances sit at their own placements, so the second conversion was not skipped.
     assert!(boxes[1].bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-6, "{:?}", boxes[1].bbox);
+}
+
+/// Rigid instances of one single-shell part retain the source record until geometry is read.
+/// Count pending records before measuring: a measure intentionally materializes its instance.
+#[test]
+fn repeated_single_shell_instances_keep_lazy_geometry() {
+    for n in [8, 64, 256] {
+        let imp = step_import(&instanced_assembly(n)).unwrap();
+        assert_eq!(imp.bodies.len(), n as usize);
+        assert_eq!(
+            imp.bodies.iter().filter(|b| b.body.has_pending_lazy_record()).count(),
+            n as usize - 1,
+            "only the identity instance needs its source record, at {n} instances"
+        );
+        // Each instance owns its placement wrapper; only the display inside it is shared.
+        let first = &imp.bodies[0].body.display_of.as_ref().unwrap().0;
+        assert!(imp.bodies.iter().all(|b| std::sync::Arc::ptr_eq(first, &b.body.display_of.as_ref().unwrap().0)));
+    }
 }
 
 /// A face on a surface the reader does not know is left out and named; the rest of the solid
@@ -4240,9 +4527,16 @@ fn knot_multiplicities_are_checked_before_they_are_expanded() {
         solidcore_step::read::Reader::new(&ex, Default::default()).curve(3).map(|_| ())
     };
     // These diagnostics come from the checks before expansion; wall-clock time depends on CI load.
-    let error = read(&curve(1_000_000, 64)).unwrap_err();
+    // Test change (#32001): 1,000,000 entries on 2 points of degree 1 are longer than
+    // 2 + 1 + 1 = 4, so both reads stop before any multiplicity is converted.
+    for mult in [64, 2] {
+        let error = read(&curve(1_000_000, mult)).unwrap_err();
+        assert!(error.contains("too many knots for the control points"), "{error}");
+    }
+    // Lists short enough to reach the multiplicity and sum checks (2 + 2 + 2 is 6, not 4).
+    let error = read(&curve(2, 64)).unwrap_err();
     assert!(error.contains("bad knot multiplicity"), "{error}");
-    let error = read(&curve(1_000_000, 2)).unwrap_err();
+    let error = read(&curve(3, 2)).unwrap_err();
     assert!(error.contains("knot multiplicities do not match"), "{error}");
     // A degree-1 curve with two control points needs exactly four knot values.
     assert!(read(&curve(2, 2)).is_ok());
@@ -5089,6 +5383,29 @@ fn a_cylinder_whose_rim_lies_a_little_off_its_wall_keeps_its_wall() {
     // Between the cylinder's volume and that of one as wide as the upper rim.
     let (low, high) = (std::f64::consts::PI * 10.0 * 10.0 * 5.0, std::f64::consts::PI * 10.0002 * 10.0002 * 5.0);
     assert!(m.volume > low * (1.0 - 1e-6) && m.volume < high * (1.0 + 1e-6), "volume {} outside {low}..{high}", m.volume);
+}
+
+/// `bar_stepped_end_sloped` (tests/step-regressions): a round bar of radius 10 and top at z = 20
+/// whose lower end is two flat cuts meeting along a diameter, one 0.05 mm above the other, each
+/// sloping away from the diameter by 0.05 mm per mm. The wall's lower rim is two half ellipses,
+/// each one rational cubic piece going exactly half way round the axis, and the two short
+/// straight edges of the step. One piece's end angle read a rounding short of half a turn, so it
+/// was not halved: its arc was widened by the tolerance over its hull's distance from the axis,
+/// a rounding, to the whole turn, and the wall, left no angle for its seam, was left out ("a band
+/// whose other loops leave its seam no angle, and no ruling that crosses each of them once"), the
+/// part coming in open. It reads whole, with its closed-form volume.
+#[test]
+fn a_bar_whose_stepped_end_has_sloped_half_turn_spline_rims_keeps_its_wall() {
+    let text = include_str!("../../../../tests/step-regressions/bar_stepped_end_sloped.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported") || w.contains("as surfaces")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 5);
+    // The bar down to z = 0, less the half disc of the step, plus the two wedges under the slopes.
+    let (r, step, slope) = (10.0_f64, 0.05, 0.05);
+    let volume = std::f64::consts::PI * r * r * (20.0 - step / 2.0) + 4.0 * slope * r * r * r / 3.0;
+    assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
 }
 
 /// `cylinder_rim_two_edges_at_spline_seam` (tests/step-regressions): a cylinder of radius 10
@@ -6678,6 +6995,180 @@ fn a_torus_face_round_most_of_its_tube_is_formed_within_one_turn_of_it() {
     }
 }
 
+/// A body's physical material goes out as a STEP material property and comes back on the body it
+/// was written for (#25169), each of two bodies with its own; a body with no material writes the
+/// very bytes it wrote before materials were written, and comes back with none.
+#[test]
+fn a_bodys_material_goes_out_and_comes_back() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let pin = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 2.0, 8.0).unwrap();
+    let plain = step_export(&[&block, &pin], "materials").unwrap();
+    assert!(!plain.contains("PROPERTY_DEFINITION") && !plain.contains("MASS_UNIT"), "{plain}");
+    assert_eq!(step_import(&plain).unwrap().bodies.iter().map(|b| b.material.clone()).collect::<Vec<_>>(), vec![None, None]);
+
+    let steel = crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 };
+    let brass = crate::PhysicalMaterial { name: "Brass".into(), density: 8.5 };
+    let block_steel = block.clone().with_material(Some(steel));
+    let pin_brass = pin.clone().with_material(Some(brass));
+    let text = step_export(&[&block_steel, &pin_brass], "materials").unwrap();
+    let imp = step_import(&text).unwrap();
+    // The material properties are the bodies' materials, not text properties of their parts.
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let got: Vec<(f64, Option<FileMaterial>)> =
+        imp.bodies.iter().map(|b| (measure(&b.body).unwrap().bbox.min.x.round(), b.material.clone())).collect();
+    let file = |name: &str, density: f64| Some(FileMaterial { name: Some(name.into()), density: Some(density) });
+    assert_eq!(got, vec![(0.0, file("Steel", 7.85)), (38.0, file("Brass", 8.5))]);
+    // Both with one material: it is the part's, and every body of the part has it.
+    let both =
+        step_export(&[&block_steel, &pin.with_material(Some(crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 }))], "materials").unwrap();
+    assert!(!both.contains("SHAPE_ASPECT"), "{both}");
+    assert!(step_import(&both).unwrap().bodies.iter().all(|b| b.material == file("Steel", 7.85)));
+}
+
+/// The material property of `of` as the CAx-IF practice writes it (`#base` to `#base + 7`): the
+/// name `name` and the density `kg_m3` in kilograms per cubic metre (the unit #34 that
+/// [`MATERIAL_UNITS`] writes), in the context #20.
+fn material_property(base: u64, of: &str, name: &str, kg_m3: &str) -> String {
+    let n = |k: u64| base + k;
+    format!(
+        "#{}=PROPERTY_DEFINITION('material property','material name',{of});\n#{}=DESCRIPTIVE_REPRESENTATION_ITEM('{name}','{name}');\n\
+         #{}=REPRESENTATION('material name',(#{}),#20);\n#{}=PROPERTY_DEFINITION_REPRESENTATION(#{},#{});\n\
+         #{}=PROPERTY_DEFINITION('material property','density',{of});\n\
+         #{}=MEASURE_REPRESENTATION_ITEM('density measure',POSITIVE_RATIO_MEASURE({kg_m3}),#34);\n\
+         #{}=REPRESENTATION('density',(#{}),#20);\n#{}=PROPERTY_DEFINITION_REPRESENTATION(#{},#{});\n",
+        n(0),
+        n(1),
+        n(2),
+        n(1),
+        n(3),
+        n(0),
+        n(2),
+        n(4),
+        n(5),
+        n(6),
+        n(5),
+        n(7),
+        n(4),
+        n(6)
+    )
+}
+
+/// Kilograms per cubic metre (#34), and the contexts the products need (#8, #9).
+const MATERIAL_UNITS: &str = "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n\
+    #30=(MASS_UNIT()NAMED_UNIT(*)SI_UNIT(.KILO.,.GRAM.));\n#31=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\n\
+    #32=DERIVED_UNIT_ELEMENT(#30,1.);\n#33=DERIVED_UNIT_ELEMENT(#31,-3.);\n#34=DERIVED_UNIT((#32,#33));\n";
+
+/// The unit cube (#101) and its closed shell (#100) in millimetres (context #20), with
+/// [`MATERIAL_UNITS`] and `entities`.
+fn cube_with(entities: &str) -> Vec<(u64, Option<FileMaterial>)> {
+    let mut t = String::from(HEAD);
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += MATERIAL_UNITS;
+    t += entities;
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    imp.bodies.iter().map(|b| (b.source_item, b.material.clone())).collect()
+}
+
+fn file_material(name: &str, density: f64) -> Option<FileMaterial> {
+    Some(FileMaterial { name: Some(name.into()), density: Some(density) })
+}
+
+/// A part's material reaches a solid its shape places by a mapped item (#25169 review): the
+/// part's shape #60 maps #63, which holds the cube.
+#[test]
+fn a_parts_material_reaches_a_solid_it_maps() {
+    let file = file_material;
+    let mapped = product(50, "Plate")
+        + "#60=SHAPE_REPRESENTATION('',(#61,#65),#20);\n#61=MAPPED_ITEM('',#62,#65);\n#62=REPRESENTATION_MAP(#65,#63);\n\
+           #63=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);\n#64=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n\
+           #65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n"
+        + &material_property(700, "#50", "Steel", "7850.");
+    assert_eq!(cube_with(&mapped), vec![(101, file("Steel", 7.85))]);
+}
+
+/// Two parts whose shapes are the one representation of the cube, each with a material of its own
+/// (#25169 review): each part's body has its own part's material.
+#[test]
+fn parts_sharing_a_solid_each_give_it_their_own_material() {
+    let file = file_material;
+    let shared = product(50, "Steel part")
+        + &product(70, "Aluminium part")
+        + "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n\
+           #81=SHAPE_DEFINITION_REPRESENTATION(#74,#60);\n"
+        + &material_property(700, "#50", "Steel", "7850.")
+        + &material_property(720, "#70", "Aluminium", "2700.");
+    assert_eq!(cube_with(&shared), vec![(101, file("Steel", 7.85)), (101, file("Aluminium", 2.7))]);
+}
+
+/// A representation two parts both own keeps, where one of them maps it, that part's material,
+/// not the other part's for having the lower id (#25169 review, raised by CodeRabbit): the
+/// Aluminium part's shape #60 maps #63, which holds the cube and which a relationship links to
+/// #60, so that both parts own both. Every body of each part has its own part's material.
+#[test]
+fn a_mapped_representation_two_parts_own_keeps_the_mapping_parts_material() {
+    let mut t = String::from(HEAD);
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += MATERIAL_UNITS;
+    t += &(product(50, "Steel part")
+        + &product(70, "Aluminium part")
+        + "#63=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);
+#64=SHAPE_DEFINITION_REPRESENTATION(#54,#63);
+           #60=SHAPE_REPRESENTATION('',(#61,#65),#20);
+#61=MAPPED_ITEM('',#62,#65);
+#62=REPRESENTATION_MAP(#65,#63);
+           #81=SHAPE_DEFINITION_REPRESENTATION(#74,#60);
+#82=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#63);
+           #65=AXIS2_PLACEMENT_3D('',#66,$,$);
+#66=CARTESIAN_POINT('',(0.,0.,0.));
+" + &material_property(700, "#50", "Steel", "7850.")
+        + &material_property(720, "#70", "Aluminium", "2700."));
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    let got: Vec<(String, Option<FileMaterial>)> =
+        imp.bodies.iter().map(|b| (b.path.last().cloned().unwrap_or_default(), b.material.clone())).collect();
+    assert!(got.iter().any(|(part, _)| part == "Aluminium part") && got.iter().any(|(part, _)| part == "Steel part"), "{got:?}");
+    for (part, material) in &got {
+        let want = if part == "Steel part" { file_material("Steel", 7.85) } else { file_material("Aluminium", 2.7) };
+        assert_eq!(material, &want, "{part}: {got:?}");
+    }
+}
+
+/// A surface model of the cube's closed shell beside a unit square sheet at z = 5: the shell comes
+/// in as a solid of its own (#100), the sheet as the model (#110), and both have the material of
+/// the part, or of a shape aspect of the model (#25169 review).
+#[test]
+fn a_surface_models_solid_piece_has_the_models_material() {
+    let file = file_material;
+    let mut model = String::new();
+    let corners = [(0, 0), (1, 0), (1, 1), (0, 1)];
+    for (i, (x, y)) in corners.iter().enumerate() {
+        model += &format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,5.));\n#{}=VERTEX_POINT('',#{});\n", 800 + i, 810 + i, 800 + i);
+    }
+    let mut oes = Vec::new();
+    for i in 0..4 {
+        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+        model += &format!("#{}=DIRECTION('',({}.,{}.,0.));\n#{}=VECTOR('',#{},1.);\n", 820 + 2 * i, b.0 - a.0, b.1 - a.1, 821 + 2 * i, 820 + 2 * i);
+        model += &format!("#{}=LINE('',#{},#{});\n", 830 + i, 800 + i, 821 + 2 * i);
+        model += &format!("#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", 840 + i, 810 + i, 810 + (i + 1) % 4, 830 + i);
+        model += &format!("#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n", 850 + i, 840 + i);
+        oes.push(format!("#{}", 850 + i));
+    }
+    model += &format!("#860=EDGE_LOOP('',({}));\n#861=FACE_OUTER_BOUND('',#860,.T.);\n", oes.join(","));
+    model += "#862=CARTESIAN_POINT('',(0.,0.,5.));\n#863=DIRECTION('',(0.,0.,1.));\n#864=AXIS2_PLACEMENT_3D('',#862,#863,$);\n#865=PLANE('',#864);\n";
+    model += "#866=ADVANCED_FACE('',(#861),#865,.T.);\n#130=OPEN_SHELL('',(#866));\n#110=SHELL_BASED_SURFACE_MODEL('Thigh',(#100,#130));\n";
+    model += &product(50, "Thigh");
+    model += "#60=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#110),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    let of_part = model.clone() + &material_property(700, "#50", "Steel", "7850.");
+    assert_eq!(cube_with(&of_part), vec![(100, file("Steel", 7.85)), (110, file("Steel", 7.85))]);
+    let aspect = "#40=SHAPE_ASPECT('Thigh','',#54,.F.);\n#41=PROPERTY_DEFINITION('','',#40);\n#42=SHAPE_REPRESENTATION('',(#110),#20);\n\
+                  #43=SHAPE_DEFINITION_REPRESENTATION(#41,#42);\n";
+    let of_aspect = model + aspect + &material_property(700, "#40", "Brass", "8500.");
+    assert_eq!(cube_with(&of_aspect), vec![(100, file("Brass", 8.5)), (110, file("Brass", 8.5))]);
+}
+
 /// A colour comes in with its name in the file: `COLOUR_RGB`'s own, or a pre-defined colour's,
 /// decoded and made safe as a design keeps names (no control characters, at most 128
 /// characters); an empty or blank name is none. A face's over-riding style names the face's
@@ -7805,6 +8296,7 @@ fn the_checks_heal_a_shared_import_once_they_end() {
             refused: None,
             hidden: k > 1,
             layer: None,
+            material: None,
         })
         .collect();
     heals.apply(&mut bodies);
@@ -11043,6 +11535,21 @@ fn a_kept_import_reads_back_as_the_checked_import() {
     assert!(super::store::decode(b"SCSTEPI0").is_err());
 }
 
+/// A kept import keeps the material the file states for each body (#25169), so a design opened
+/// from it gives its bodies their materials as after a fresh read; a body with none keeps none.
+#[test]
+fn a_kept_import_keeps_each_bodys_material() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0))
+        .unwrap()
+        .with_material(Some(crate::PhysicalMaterial { name: "Steel".into(), density: 7.85 }));
+    let pin = cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 2.0, 8.0).unwrap();
+    let read = step_import(&step_export(&[&block, &pin], "kept materials").unwrap()).unwrap();
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    let materials = |imp: &StepImport| imp.bodies.iter().map(|b| b.material.clone()).collect::<Vec<_>>();
+    assert_eq!(materials(&kept), vec![file_material("Steel", 7.85), None]);
+    assert_eq!(materials(&kept), materials(&read));
+}
+
 /// solidcore#3653: what the import found of a part's record (SMLib's check of it, and the heals
 /// tried on it that kept nothing) is kept with the import and comes back with it, so Repair Part
 /// on a kept import takes it instead of running the same check and heals again.
@@ -11334,7 +11841,7 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     {
         let mut entries = store.entries.lock().unwrap();
         for bytes in entries.values_mut() {
-            *bytes = b"SCSTEPI3corrupt".to_vec();
+            *bytes = b"SCSTEPI4corrupt".to_vec();
         }
     }
     let recovered = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
@@ -12008,4 +12515,126 @@ ENDSEC;
 END-ISO-10303-21;
 "#
     )
+}
+
+/// The read's one walk over the entities also counts the solid and tessellated items its
+/// progress reports against, as many as the file holds.
+#[test]
+fn index_counts_the_solid_items_in_its_walk() {
+    let text = tessellated_assembly(TETRAHEDRON);
+    let ex = std::sync::Arc::new(p21::parse(&text).unwrap());
+    let solid = |e: &Entity| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e);
+    let expected = ex.entities.values().filter(|&e| solid(e)).count();
+    let meshes = ex.entities.values().filter(|&e| tessellated::is_item(e)).count();
+    assert!(meshes > 0 && expected > meshes, "{expected} items, {meshes} tessellated");
+    let mut rd = Reader::new(ex.clone(), 1);
+    rd.index();
+    assert_eq!(rd.solid_items, expected);
+    let reading = LiveReading::with_selection_mode(&text, 1, true, None, None, None).unwrap();
+    assert_eq!(reading.rd.solid_items, expected);
+}
+
+/// The walk goes in id order whatever order the file writes its entities in: of two styles on
+/// one item, the lower id's colour is the item's.
+#[test]
+fn index_walks_the_entities_in_id_order() {
+    let style = |id: u64, rgb: &str| {
+        let [a, b, c, d, e, f, g] = [1, 2, 3, 4, 5, 6, 7].map(|i| id + i);
+        format!(
+            "#{id}=STYLED_ITEM('',(#{a}),#5);\n#{a}=PRESENTATION_STYLE_ASSIGNMENT((#{b}));\n#{b}=SURFACE_STYLE_USAGE(.BOTH.,#{c});\n#{c}=SURFACE_SIDE_STYLE('',(#{d}));\n#{d}=SURFACE_STYLE_FILL_AREA(#{e});\n#{e}=FILL_AREA_STYLE('',(#{f}));\n#{f}=FILL_AREA_STYLE_COLOUR('',#{g});\n#{g}=COLOUR_RGB('',{rgb});\n"
+        )
+    };
+    let text = format!("{HEAD}{}{}#5=CARTESIAN_POINT('',(0.,0.,0.));\n{TAIL}", style(90, "0.,1.,0."), style(70, "1.,0.,0."));
+    let ex = std::sync::Arc::new(p21::parse(&text).unwrap());
+    let mut rd = Reader::new(ex, 1);
+    rd.index();
+    assert_eq!(rd.styled_items.len(), 2);
+    assert_eq!(rd.colors.get(&5), Some(&[1.0, 0.0, 0.0]));
+}
+
+/// Time of a STEP file's structure read less its parse (the index walk and what follows it), on
+/// a public part whose geometry is repeated as unlisted copies (about 18 000 entities a copy).
+/// Run by hand, without other builds running:
+/// `cargo test -p solidcraft-kernel-solidcore --lib -- step_in::tests::benchmark_structure_read --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn benchmark_structure_read() {
+    const GEOMETRY: [&str; 13] = [
+        "CARTESIAN_POINT",
+        "DIRECTION",
+        "VECTOR",
+        "LINE",
+        "CIRCLE",
+        "AXIS2_PLACEMENT_3D",
+        "PLANE",
+        "CYLINDRICAL_SURFACE",
+        "CONICAL_SURFACE",
+        "VERTEX_POINT",
+        "EDGE_CURVE",
+        "ORIENTED_EDGE",
+        "EDGE_LOOP",
+    ];
+    const FACES: [&str; 3] = ["FACE_OUTER_BOUND", "FACE_BOUND", "ADVANCED_FACE"];
+    let copies = solidcraft_geom::env::var("STEP_BENCH_COPIES").map(|s| s.parse::<u64>().unwrap().clamp(1, 200)).unwrap_or(50);
+    let part = include_str!("../../../../tests/step-conformance/grooved_shaft.step");
+    let (head, rest) = part.split_once("DATA;").unwrap();
+    let (data, tail) = rest.split_once("ENDSEC;").unwrap();
+    let lines: Vec<(u64, &str, &str)> = data
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| {
+            let (id, body) = l.strip_prefix('#')?.split_once('=')?;
+            Some((id.trim().parse().ok()?, body.split('(').next()?.trim(), l))
+        })
+        .collect();
+    let top = lines.iter().map(|(id, _, _)| *id).max().unwrap();
+    let copied: Vec<&(u64, &str, &str)> = lines.iter().filter(|(_, name, _)| GEOMETRY.contains(name) || FACES.contains(name)).collect();
+    let ids: HashSet<u64> = copied.iter().map(|(id, _, _)| *id).collect();
+    let mut text = format!("{head}DATA;\n");
+    for &(_, _, l) in &lines {
+        text.push_str(l);
+        text.push('\n');
+    }
+    for copy in 1..=copies {
+        for &&(_, _, l) in &copied {
+            let mut rest = l;
+            while let Some(at) = rest.find('#') {
+                text.push_str(&rest[..=at]);
+                rest = &rest[at + 1..];
+                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                let (number, after) = rest.split_at(digits);
+                match number.parse::<u64>() {
+                    Ok(id) if ids.contains(&id) => text.push_str(&(id + copy * top).to_string()),
+                    _ => text.push_str(number),
+                }
+                rest = after;
+            }
+            text.push_str(rest);
+            text.push('\n');
+        }
+    }
+    text.push_str("ENDSEC;");
+    text.push_str(tail);
+    let entities = lines.len() as u64 + copies * copied.len() as u64;
+    const { assert!(solidcraft_profile::COMPILED) };
+    solidcraft_profile::set_enabled(true);
+    let total =
+        |report: &solidcraft_profile::Report, name: &str| report.rows.iter().find(|r| r.name == name).map_or(0.0, |r| r.total.as_secs_f64() * 1e3);
+    let mut best = f64::INFINITY;
+    for run in 0..5 {
+        let mark = solidcraft_profile::mark();
+        let reading = LiveReading::with_selection_mode(&text, 1, true, None, None, None).unwrap();
+        let report = mark.report();
+        assert!(!reading.tree.is_empty());
+        drop(reading);
+        let structure = total(&report, "step.read_structure") - total(&report, "step.parse");
+        best = best.min(structure);
+        println!(
+            "STEP_BENCH structure_read entities={entities} bytes={} run={run} structure_less_parse_ms={structure:.1} index_ms={:.1}",
+            text.len(),
+            total(&report, "step.index")
+        );
+    }
+    solidcraft_profile::set_enabled(false);
+    println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
 }
