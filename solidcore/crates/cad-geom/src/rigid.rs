@@ -424,8 +424,8 @@ mod tests {
 
     #[test]
     fn turned_convex_outlines_are_separated_along_their_own_sides() {
-        // Two thin boxes turned 45 degrees: side by side along the slant they do not overlap,
-        // although their axis-aligned bounds do.
+        // Two thin boxes turned 45 degrees: end to end along the slant, 0.5 mm apart, they do not
+        // overlap, although their axis-aligned bounds overlap by about 0.36 mm in x and in y.
         let turn = Rigid2::turn(std::f64::consts::FRAC_PI_4);
         let thin = |x: f64| {
             turn.box_corners(&Aabb2 {
@@ -433,7 +433,7 @@ mod tests {
                 max: Vec2::new(x + 4.0, 1.0),
             })
         };
-        let (a, b) = (thin(0.0), thin(5.0));
+        let (a, b) = (thin(0.0), thin(4.5));
         assert!(!convex_overlap(&a, &b, 1e-3));
         assert!(convex_overlap(&a, &thin(3.0), 1e-3));
     }
@@ -463,6 +463,16 @@ mod tests {
         // Only touching at an end, or no shared span, is not along.
         assert!(!segments_along(a, seg(10.0, 0.0, 20.0, 0.0), 0.05, 1e-3));
         assert!(!segments_along(a, seg(11.0, 0.0, 20.0, 0.0), 0.05, 1e-3));
+    }
+
+    #[test]
+    fn only_the_span_of_the_first_segment_counts_as_shared() {
+        let a = seg(0.0, 0.0, 10.0, 0.0);
+        // Behind the first segment's start: no shared span, though the second is long and on the line.
+        assert!(!segments_along(a, seg(-10.0, 0.0, 0.0, 0.0), 0.05, 1e-3));
+        // Reaching back past the start shares only the part from the start on.
+        assert!(segments_along(a, seg(-10.0, 0.0, 0.5, 0.0), 0.05, 1e-3));
+        assert!(!segments_along(a, seg(-10.0, 0.0, 0.0005, 0.0), 0.05, 1e-3));
     }
 
     #[test]
