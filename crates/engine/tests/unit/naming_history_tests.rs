@@ -2583,6 +2583,68 @@ fn numbered_face_projection_recovers_one_of_two_edges_between_whole_faces() {
     }
 }
 
+/// The two cross-bore rims share whole faces; an edit must retain the exact pick.
+#[test]
+fn numbered_cross_bore_projection_survives_edit_and_reopen() {
+    for sign in [-1., 1.] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "body_name": "Bar"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 40, "base": [-20, 0, 15], "axis": "X", "operation": "cut", "targets": ["Bar"]}));
+        // x² + y² = 100 and y² + (z - 15)² = 25: y = 3, z = 19,
+        // x = ±sqrt(91). Each sign belongs to a different closed intersection curve.
+        let pick = Vec3::new(sign * 91_f64.sqrt(), 3., 19.);
+        let original = {
+            let state = s.model.state();
+            let body = state.body("Bar").unwrap();
+            let names = solidcraft_doc::naming::edge_names(body);
+            let mut edges = (0..body.body.topology().edge_count())
+                .filter(|&edge| solidcraft_kernel::edge_distance(&body.body, edge, pick).unwrap().is_some_and(|d| d < 1e-8));
+            let edge = edges.next().unwrap();
+            assert!(edges.next().is_none());
+            names[edge].clone()
+        };
+        let (whole, _) = original.rsplit_once('~').expect("two rims between the same faces");
+        let (left, right) = whole.split_once('|').unwrap();
+        let legacy = format!("{left}#1|{right}");
+        let profile = run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Projection"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"body": "Bar", "edge": [pick.x, pick.y, pick.z]}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut doc = solidcraft_doc::Document::clone(&s.doc);
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(profile).unwrap().kind else { panic!("sketch") };
+        sketch.links[0].edge_name = Some(legacy.clone());
+        // Emulate the exact pick stored by the older design, away from a tessellation vertex.
+        sketch.links[0].source = solidcraft_sketch::LinkSource::Edge { body: "Bar".into(), at: pick };
+        let saved_source = sketch.links[0].source.clone();
+        let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        cold.model.no_cache = true;
+        cold.refresh();
+        assert_eq!(error(&cold, "Projection"), None);
+        let expected = cold.model.state().sketch(profile).unwrap().sketch.clone();
+        assert!(!expected.links[0].lost);
+        run(&mut cold, "sketch.edit", json!({"sketch": "Projection"}));
+        run(&mut cold, "sketch.line", json!({"points": [[20, 20], [21, 20]]}));
+        run(&mut cold, "sketch.finish", json!({}));
+        let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&cold.doc.to_json()).unwrap());
+        reopened.model.no_cache = true;
+        reopened.refresh();
+        assert_eq!(error(&reopened, "Projection"), None);
+        let state = reopened.model.state();
+        let actual = &state.sketch(profile).unwrap().sketch;
+        assert!(!actual.links[0].lost);
+        assert_eq!(actual.links[0].edge_name.as_deref(), Some(legacy.as_str()));
+        assert_eq!(actual.links[0].source, saved_source);
+        // Compare only the projected curves: the edit also added an unrelated line.
+        for index in expected.link_curves(&expected.links[0].id) {
+            assert_eq!(actual.curves[index], expected.curves[index]);
+            assert_eq!(actual.curve_link_geom(index), expected.curve_link_geom(index));
+        }
+        let body = state.body("Bar").unwrap();
+        let hit = solidcraft_doc::naming::locate_edge(body, &original, pick).unwrap();
+        assert!(hit.on_point);
+        assert!(solidcraft_kernel::edge_distance(&body.body, hit.edge, Vec3::new(-pick.x, pick.y, pick.z)).unwrap().unwrap() > 1.);
+    }
+}
+
 /// A former half of a shelled cylinder still defines the same supporting axis (#5553).
 #[test]
 fn saved_numbered_shell_wall_axis_reopens() {
