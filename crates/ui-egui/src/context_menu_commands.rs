@@ -61,6 +61,7 @@ pub(super) fn host_operation(id: &str) -> Option<(Route, &'static str)> {
         "ui.editJointLimits" => (Browser, "joint"),
         "ui.editLink" => (Browser, "link"),
         "ui.editNote" => (Selection, "note"),
+        "ui.editOffsetCurve" => (Selection, "link"),
         "ui.editPointCloud" => (Browser, "cloud"),
         "ui.editSavedSection" => (View, "section"),
         "ui.editSection" => (View, "plane"),

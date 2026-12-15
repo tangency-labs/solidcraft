@@ -94,6 +94,25 @@ fn asme_metric_dimensions_omit_trailing_zeros() {
     assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == "50"), "{group}");
 }
 
+#[test]
+fn setting_a_drafting_profile_reformats_existing_dimensions_and_undo_restores_them() {
+    let (mut s, view) = front_view();
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    let dimension = add(&mut s, view, json!({"overall": {"body": "Box", "direction": "horizontal"}}));
+    reads(&dimension, 80.0, "80.00");
+    let id = ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
+    let scene_shows = |s: &mut Session, text: &str| {
+        let scene = run(s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+        let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == id).unwrap();
+        assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == text), "{group}");
+    };
+    scene_shows(&mut s, "80.00");
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    scene_shows(&mut s, "80");
+    run(&mut s, "edit.undo", json!({}));
+    scene_shows(&mut s, "80.00");
+}
+
 /// The index of the box's edge from `a` to `b`, as `{body, index}` names it.
 fn edge_index(s: &Session, a: [f64; 3], b: [f64; 3]) -> usize {
     let (a, b) = (Vec3::from(a), Vec3::from(b));
@@ -3823,6 +3842,67 @@ fn the_layout_is_where_the_sheet_draws_it() {
     }
 }
 
+/// A detail at 3:1 would put the hidden corner (0, 60) at (-69, 275) on the sheet.
+/// Check both the distant corner and one outside the circle but still on the sheet.
+#[test]
+fn detail_linear_dimension_needs_both_corners_in_the_region() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 12, "corner": [70, 30, 0], "operation": "cut"}));
+    run(&mut s, "drawing.create", json!({"first_sheet_paper": {"size": {"standard": "a4"}, "orientation": "landscape"}}));
+    let drawing = s.drawing("test").unwrap().id;
+    let top = run(
+        &mut s,
+        "drawing.view.base",
+        json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "visual_style": "visible_hidden", "position_mm": [90, 130]}),
+    );
+    let detail = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": top["view"], "boundary": {"circle": {"centre": [98, 5], "radius": 8}}, "scale": "3:1", "place": {"at": [225, 110]}}),
+    );
+    let view = &detail["view"];
+    let dimension =
+        |a: [i32; 3], b: [i32; 3]| json!({"view": view, "kind": {"linear": {"a": a, "b": b, "direction": "vertical", "reading": "projected"}}});
+    let inside = [100, 0, 30];
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    for request in [dimension([0, 60, 30], inside), dimension(inside, [70, 30, 0])] {
+        let why = refused(&mut s, request);
+        assert!(why.contains("outside the detail"), "{why}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+
+    // Both points lie on the rectangle. The vertical distance is 30 model mm even at 3:1.
+    let region = |s: &mut Session, boundary: Value| {
+        run(s, "drawing.view.edit", json!({"view": view, "set": {"boundary": boundary}}));
+    };
+    region(&mut s, json!({"rectangle": {"min": [90, 0], "max": [100, 30]}}));
+    assert!(refused(&mut s, dimension([70, 30, 0], inside)).contains("outside the detail"));
+    let added = run(&mut s, ADD, dimension([90, 30, 0], inside));
+    reads(&added, 30.0, "30.00");
+    assert!(lines_of(&sheet_now(&s), &added).is_some());
+    let id = &added["dimension"];
+
+    // (90, 30) lies in the circle's bounding box but outside its radius (4² + 16² > 16²).
+    // An edited region must not leave the old extension lines in the export or lose the picks.
+    region(&mut s, json!({"circle": {"centre": [94, 14], "radius": 16}}));
+    let read = run(&mut s, INSPECT, json!({"dimension": id}));
+    assert_eq!(read["status"], "unmeasurable", "{read}");
+    assert!(read.get("layout").is_none() && read.get("value").is_none(), "{read}");
+    assert_eq!(read["last_good"], json!(30.0), "{read}");
+    assert!(lines_of(&sheet_now(&s), &added).is_none());
+    let check = run(&mut s, "drawing.check", json!({}));
+    assert!(
+        check["findings"].as_array().unwrap().iter().any(|f| f["object"]["id"] == *id && f["kind"] == "unmeasurable" && f["why"] == read["why"]),
+        "{check}"
+    );
+    let mut s = reopened(&mut s, drawing, "detail.sc");
+    assert!(lines_of(&sheet_now(&s), &added).is_none());
+    region(&mut s, json!({"circle": {"centre": [95, 15], "radius": 20}}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 30.0, "30.00");
+    assert!(lines_of(&sheet_now(&s), &added).is_some());
+}
+
 /// A dimension that isn't drawn has no layout, and says why where its status doesn't, in the words the
 /// sheet uses. Lost (its edge filleted away): no layout, and nothing more than its status. Its view
 /// drawing nothing (its only part, Block, hidden, as a file can hold it: a placeholder) or in a shaded
@@ -4375,7 +4455,7 @@ fn a_drag_that_cant_place_is_refused_and_changes_nothing() {
         &mut s,
         &[
             (&chain, json!({"text_to_mm": [200, 190]}), "a chain's or a set's texts sit on their members"),
-            (&faces, json!({"line_through_mm": [200, 150]}), "runs beyond their ends"),
+            (&faces, json!({"line_through_mm": [200, 150]}), "the dimension line cannot be placed between the measured ends. Place it past an end."),
             (&set, json!({"line_through_mm": [200, 150]}), "outside what it measures"),
             (&set, json!({"text_to_mm": [200, 120]}), "a chain's or a set's texts sit on their members"),
             (&length, json!({"text_to_mm": [200, 190], "text": "centred"}), "a drag sets `offset_mm` and `text` itself"),
@@ -4710,9 +4790,9 @@ fn a_cylinders_drag_placement_works_on_a_full_section_view() {
 }
 
 /// Refusal cases for cylinder drag placement on section views (#509): dragging `line_through_mm`
-/// between a cylinder's ends on a full section view is refused with `"runs beyond their ends"`,
-/// and drag placement on an undrawn section view (a `"shaded"` full section view) is still refused
-/// with `"its view isn't drawn"`, leaving drawing and undo unchanged; a `"half"` section can't be made.
+/// between a cylinder's ends on a full section view is refused with advice to place it past an end. Drag
+/// placement on an undrawn section view (a `"shaded"` full section view) is still refused
+/// with `"its view isn't drawn"`, leaving drawing and undo unchanged; an `"aligned"` section can't be made.
 #[test]
 fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
     let (mut s, top, _, section, on_boss, on_bore) = sectioned_cylinder_views();
@@ -4726,24 +4806,24 @@ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
         json!({"view": sec, "kind": {"cylinder": {"face": on_bore}}, "line_through_mm": [260.0, 145.0]}),
     ] {
         let e = refused_alike(&mut s, &p);
-        assert!(e.contains("runs beyond their ends"), "{p}: {e}");
+        assert!(e.contains("the dimension line cannot be placed between the measured ends. Place it past an end."), "{p}: {e}");
     }
     for (id, pt) in [(&sec_boss, [320.0, 145.0]), (&sec_bore, [260.0, 145.0])] {
         let p = json!({"dimension": id, "set": {"line_through_mm": pt}});
         let e = s.execute(EDIT, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
-        assert!(e.contains("runs beyond their ends"), "{p}: {e}");
+        assert!(e.contains("the dimension line cannot be placed between the measured ends. Place it past an end."), "{p}: {e}");
     }
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
 
-    // A "half" section view can't be made yet, so no dimension can be dragged on one.
-    let half = json!({
+    // An "aligned" section view can't be made yet, so no dimension can be dragged on one.
+    let aligned = json!({
         "parent": ids::encode(top),
-        "line": {"kind": "half", "points": [[50.0, 45.0], [50.0, 20.0], [110.0, 20.0]], "arrows": "right"},
+        "line": {"kind": "aligned", "points": [[50.0, 45.0], [50.0, 20.0], [110.0, 20.0]], "arrows": "right"},
         "place": {"at": [280.0, 230.0]}
     });
     let (before, steps) = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
-    let e = s.execute("drawing.view.section", &half).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {half}"));
-    assert!(e.contains("not supported yet: a half section"), "{e}");
+    let e = s.execute("drawing.view.section", &aligned).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {aligned}"));
+    assert!(e.contains("not supported yet: an aligned section"), "{e}");
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
 
     // A "shaded" full section view is not drawn yet either.

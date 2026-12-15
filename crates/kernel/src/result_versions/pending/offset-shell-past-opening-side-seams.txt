@@ -1,1 +1,0 @@
-offset: a shell whose inset passes an edge beyond its open face's plane turns each side's seams clear of the features on its rims before its inset: walls 0.375 to 0.62 mm on solidcore#3454's part build where they were refused, and walls 0.126 to 0.3 mm give the cut cylinder's inset as one face (two faces fewer, same volume)

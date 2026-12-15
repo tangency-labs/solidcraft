@@ -10,6 +10,11 @@ macro_rules! unpaged_preferences {
         $next! { $($rest),* ; $($fields)*
             /// "Always allow" answers: per agent, the tools it may use without asking.
             agent_always_allow: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            /// Read with 24 no longer the default agent chat limit. Missing (false) only in preferences
+            /// saved before this was recorded, where 24 may be the old default: [`migrate`] reads it as
+            /// no limit once and sets this, so 24 chosen from then on stays.
+            #[serde(default)]
+            agent_chat_turn_limit_migrated: bool = true;
             /// Discovered non-model harness configuration options cached per agent id so Preferences displays them even offline.
             agent_config_cache: std::collections::BTreeMap<String, Vec<crate::agent_chat::acp::ConfigOption>> = Default::default();
             /// The agent a new conversation starts with (an agent's id; empty: the first one available).
@@ -44,6 +49,12 @@ macro_rules! unpaged_preferences {
             dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
+            /// Read with double Esc no longer finishing a sketch by default. Missing (false) only in
+            /// preferences saved before that, which all carry `escape_twice_finishes_sketch: true`
+            /// whether it was chosen or not: [`migrate`] turns it off once and sets this, so turning it
+            /// back on in Preferences stays.
+            #[serde(default)]
+            escape_twice_migrated: bool = true;
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();

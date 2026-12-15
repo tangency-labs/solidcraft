@@ -1,1 +1,0 @@
-offset: Surface Extend grows the trimmed edges at a corner of several faces together, each by its own distance, so they stay sewn (#31079)
