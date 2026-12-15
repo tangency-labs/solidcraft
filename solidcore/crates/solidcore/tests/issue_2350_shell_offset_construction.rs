@@ -5378,6 +5378,13 @@ fn s4_thicken_parabolic_sheet_and_solid_offset_labels() {
 /// z = 10 + x / 2 when `slant` (else z = 10), both from z = 0. The legs meet square at the
 /// sharp edge x = y = 0, z 0..10.
 fn slanted_l_sheet(k: &mut Kernel, slant: bool) -> Brep {
+    l_sheet_with_top(k, 10.0, if slant { 0.5 } else { 0.0 })
+}
+
+/// The L of [`slanted_l_sheet`] `height` tall: leg a's top at z = `height`, leg b's at
+/// z = `height` + `slope` x (`slope` at most 0.5), so the sharp edge is x = y = 0,
+/// z 0..`height`.
+fn l_sheet_with_top(k: &mut Kernel, height: f64, slope: f64) -> Brep {
     use solidcore::boolean::api_brep::boolean_difference;
     use solidcore::curve::curve::Curve;
     use solidcore::math::{Point3, Vec3};
@@ -5391,18 +5398,18 @@ fn slanted_l_sheet(k: &mut Kernel, slant: bool) -> Brep {
         k,
         &[Some(&a), Some(&b)],
         Vec3::new(0.0, 0.0, 1.0),
-        60.0,
+        height + 50.0,
         false,
     )
     .unwrap();
 
     // Cut away everything above the top: a prism over the xz profile, swept along y.
-    let top = |x: f64| if slant { 10.0 + x / 2.0 } else { 10.0 };
+    let top = |x: f64| height + slope * x;
     let corners = [
         Point3::new(-10.0, -10.0, top(-10.0)),
         Point3::new(90.0, -10.0, top(90.0)),
-        Point3::new(90.0, -10.0, 100.0),
-        Point3::new(-10.0, -10.0, 100.0),
+        Point3::new(90.0, -10.0, height + 90.0),
+        Point3::new(-10.0, -10.0, height + 90.0),
     ];
     let sides: Vec<Curve> = (0..4)
         .map(|i| line(corners[i], corners[(i + 1) % 4]))
@@ -5832,6 +5839,105 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
             "alike ({d1}, {d2}): a vertex at the input vertex's projection"
         );
     }
+}
+
+/// A slanted lamina corner whose free segment is short against a long mitre
+/// (tangency-labs/solidcraft#32027): the L of [`l_sheet_with_top`] 100 tall, leg b's top
+/// rising as z = 100 + x / 4000, thickened by (0, 2) and (-2, 0). The rails meet the mitre
+/// x = y = c (c = ±2) at z = 100 and z = 100 + c / 4000, 5e-4 apart: far past the 2 tol that
+/// joins them, so the corner splits. The mitre is the line through the 100-long sharp edge,
+/// reaching at least 4 spans each way (at least 800 long) and parametrised on [0, 1], so the
+/// free segment spans at most 6.25e-7 of its parameter: under the 2e-6 the line trim once took
+/// for a collapse, which refused this corner. The corner builds, its free segment 5e-4 long and
+/// its step the triangle (0, 0, 100), (c, c, 100), (c, c, 100 + c / 4000).
+#[test]
+fn s2c_thicken_slanted_corner_keeps_a_short_free_segment_on_a_long_mitre() {
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, EdgeDirection, MitreKind, MitreOptions, OffsetSpec, SheetRole,
+    };
+    use solidcore::surface::surface::SurfaceKind;
+
+    let (height, slope) = (100.0, 2.5e-4);
+    let mut k = Kernel::default();
+    let mut sheet = l_sheet_with_top(&mut k, height, slope);
+    let tol = sheet.tolerance();
+    let mut seen = Vec::new();
+    for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0)] {
+        let spec = OffsetSpec::Thicken { d1, d2 };
+        let raw = build_raw_offset_surface(&k, &mut sheet, &spec, &MitreOptions::default())
+            .unwrap_or_else(|e| panic!("({d1}, {d2}): {e:?}"));
+        let report = raw.verify_closed(&k).unwrap();
+        assert!(report.is_closed(), "({d1}, {d2}): {:?}", report.defects);
+        assert_eq!(raw.vertex_graph_corners, Vec::new(), "({d1}, {d2})");
+
+        // The free segment: from (c, c, 100) to (c, c, 100 + c / 4000).
+        let free: Vec<_> = raw
+            .edges
+            .iter()
+            .filter(|e| e.kind == MitreKind::CornerStep)
+            .collect();
+        assert_eq!(free.len(), 1, "({d1}, {d2}): one free mitre segment");
+        let ends = [free[0].start, free[0].end].map(|v| raw.vertices[v.0].point);
+        let c = ends[0].x;
+        assert!(
+            (c.abs() - 2.0).abs() < 1e-6,
+            "({d1}, {d2}): free segment {ends:?}"
+        );
+        seen.push(c.signum());
+        let gap = 2.0 * slope;
+        assert!(gap > 2.0 * tol, "the crossings must not join (tol {tol})");
+        let want = [
+            Point3::new(c, c, height),
+            Point3::new(c, c, height + c * slope),
+        ];
+        assert!(
+            want.iter()
+                .all(|w| ends.iter().any(|e| e.distance(*w) < 1e-6)),
+            "({d1}, {d2}): free segment {ends:?}, want {want:?}"
+        );
+        assert!(
+            (ends[0].distance(ends[1]) - gap).abs() < 1e-7,
+            "({d1}, {d2}): free segment {ends:?}"
+        );
+
+        // One corner step, the plane triangle on the input vertex and the free segment.
+        let steps: Vec<_> = raw
+            .sheets
+            .iter()
+            .filter(|s| matches!(s.role, SheetRole::CornerStep { .. }))
+            .collect();
+        assert_eq!(steps.len(), 1, "({d1}, {d2}): one corner step");
+        assert!(
+            matches!(steps[0].surface.kind(), SurfaceKind::Plane(_)),
+            "({d1}, {d2}): {:?}",
+            steps[0].surface.kind()
+        );
+        let tri = [Point3::new(0.0, 0.0, height), want[0], want[1]];
+        let pts: Vec<_> = steps[0].loops[0]
+            .edges
+            .iter()
+            .map(|oe| {
+                let e = &raw.edges[oe.edge.0];
+                let v = match oe.direction {
+                    EdgeDirection::Forward => e.start,
+                    EdgeDirection::Reversed => e.end,
+                };
+                raw.vertices[v.0].point
+            })
+            .collect();
+        assert!(
+            pts.len() == 3
+                && tri
+                    .iter()
+                    .all(|t| pts.iter().any(|p| p.distance(*t) < 1e-6)),
+            "({d1}, {d2}): corner step {pts:?}"
+        );
+    }
+    assert!(
+        (seen[0] + seen[1]).abs() < 1e-9,
+        "the two directions step on opposite sides: {seen:?}"
+    );
 }
 
 /// The L of [`slanted_l_sheet`] with both tops slanting alike: cut above the plane
