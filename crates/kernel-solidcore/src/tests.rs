@@ -5593,3 +5593,31 @@ fn the_running_on_table_compares_each_pair_of_faces_once() {
         }
     }
 }
+
+/// #33132: a deterministic `ops_body_unkept_read` conversion refusal must settle the body's ops
+/// cell and produce a `complete()` `RunningOn` table so callers cache it instead of repeating the
+/// conversion on every hover, while a transient cancellation (`Stop`) still leaves the table
+/// incomplete so a later hover retries.
+#[test]
+fn running_on_settles_a_deterministic_ops_conversion_refusal_and_keeps_cancellation_incomplete() {
+    let ball = sphere(Vec3::ZERO, 12.0).unwrap();
+    let rod = cylinder(Vec3::new(0.0, 0.0, -20.0), Vec3::Z, 5.0, 40.0).unwrap();
+    let cut = boolean(&ball, &rod, BoolOp::Cut).unwrap().unwrap();
+
+    // Deterministic conversion refusal (edge tolerance past solidcore-ops' limit): RunningOn::of
+    // settles the refusal on the body's ops cell and returns a complete table.
+    let mut rec = cut.try_record().unwrap().clone();
+    rec.edges[0].tolerance = 2.0;
+    let refused = Body::from_record(rec).unwrap();
+    assert!(!refused.ops_settled(), "ops cell starts unsettled");
+    let table = RunningOn::of(&refused);
+    assert!(table.complete(), "a deterministic ops conversion refusal must produce a complete table");
+    assert!(refused.ops_settled(), "the deterministic refusal must be remembered on the ops cell");
+
+    // Transient cancellation during crease_closings leaves the table incomplete.
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let cancelled = stop.within(|| RunningOn::of(&cut));
+    assert!(!cancelled.complete(), "a cancelled crease query must leave RunningOn incomplete");
+    assert!(RunningOn::of(&cut).complete(), "an uncancelled query on the same body is complete");
+}

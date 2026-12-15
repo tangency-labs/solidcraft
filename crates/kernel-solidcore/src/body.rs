@@ -2473,9 +2473,17 @@ impl Body {
         }
         solidcraft_smlib::start();
         let fast = self.unchecked_faces();
-        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast))
-            .map(|form| Some(std::sync::Arc::new(form)))
-            .map_err(|e| log::debug!("no form for this look: {e}"))
+        match solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)) {
+            Ok(form) => Ok(Some(std::sync::Arc::new(form))),
+            Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })) => {
+                log::debug!("no form for this look: {e}");
+                Err(())
+            }
+            Err(e) => {
+                log::debug!("no form for this look: {e}");
+                if self.ops.refuse(OpsRefusal::of(&e)).is_some() { Ok(None) } else { Err(()) }
+            }
+        }
     }
 
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
