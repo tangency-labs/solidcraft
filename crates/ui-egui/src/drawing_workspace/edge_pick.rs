@@ -29,7 +29,19 @@ pub(super) struct Hover {
     /// since, as Update draws a held drawing's, may show other lines there.
     drawn: u64,
     at: Vec2,
+    want: Want,
     hit: Option<(u64, Picked)>,
+}
+
+/// Which of the strokes within the pick band a pick takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Want {
+    /// The nearest.
+    Nearest,
+    /// The nearest circle or arc with a centre to mark ([`Picked::marks_centre`]), or when there is
+    /// none the nearest stroke: a filleted edge draws several strokes almost on top of each other,
+    /// and the nearest may be an outline.
+    Centre,
 }
 
 /// A line picked on a view: what drew it, how the drawing commands name that, and its shape on
@@ -160,6 +172,12 @@ impl Picked {
         }
     }
 
+    /// Whether it has a centre to mark: a circle or an arc in the model, not a line, an outline, an
+    /// ellipse or a curve round only as the view sees it ([`Picked::has_centre`]).
+    pub(super) fn marks_centre(&self, app: &SolveApp) -> bool {
+        !self.is_outline() && matches!(self.shape, Shape::Round(_)) && self.has_centre(app)
+    }
+
     pub(crate) fn is_outline(&self) -> bool {
         matches!(self.of, Of::Outline(_))
     }
@@ -198,26 +216,38 @@ impl Picked {
 /// a hover reads the sheet as it shows, so moving the pointer never draws a view on the window's
 /// thread.
 pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
-    let line = if draw { drawing_scene::line_at } else { drawing_scene::line_shown_at };
-    let Some(hit) = line(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
-    let of = match hit.source {
-        Source::Edge { edge, .. } => Of::Edge(edge),
-        Source::Silhouette { face } => Of::Outline(face),
+    pick_want(app, sheet, point, band, draw, Want::Nearest)
+}
+
+/// [`pick`], taking among the lines within `band` the one `want` says.
+pub(super) fn pick_want(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, want: Want) -> Result<Option<(u64, Picked)>, String> {
+    let hits = drawing_scene::lines_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
+    let picked = |hit: drawing_scene::LineHit| {
+        let of = match hit.source {
+            Source::Edge { edge, .. } => Of::Edge(edge),
+            Source::Silhouette { face } => Of::Outline(face),
+        };
+        (
+            hit.view,
+            Picked {
+                body: hit.body.body,
+                of,
+                path: hit.body.path,
+                shape: shape_of(&hit.path),
+                stroke: hit.path,
+                turn: hit.turn,
+                outline: None,
+                round: None,
+                ends: None,
+            },
+        )
     };
-    Ok(Some((
-        hit.view,
-        Picked {
-            body: hit.body.body,
-            of,
-            path: hit.body.path,
-            shape: shape_of(&hit.path),
-            stroke: hit.path,
-            turn: hit.turn,
-            outline: None,
-            round: None,
-            ends: None,
-        },
-    )))
+    let mut hits = hits.into_iter();
+    let Some(nearest) = hits.next().map(picked) else { return Ok(None) };
+    if want == Want::Nearest || nearest.1.marks_centre(app) {
+        return Ok(Some(nearest));
+    }
+    Ok(Some(hits.map(picked).find(|(_, p)| p.marks_centre(app)).unwrap_or(nearest)))
 }
 
 /// `picked` with its outline read: for an outline, the surface its face lies on ([`Picked::round`])
@@ -247,6 +277,11 @@ pub(super) fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, pa
 /// The edge a click at `point` would pick, kept while the pointer rests there. None when the tool
 /// picks nothing more (`more` false), where a click places what it picked instead.
 pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
+    hovered_want(app, at, sheet, point, band, more, Want::Nearest)
+}
+
+/// [`hovered`], taking among the lines within `band` the one `want` says.
+pub(super) fn hovered_want(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool, want: Want) -> Option<(u64, Picked)> {
     if !more {
         app.drawing_workspace.edge_hover = None;
         return None;
@@ -261,9 +296,21 @@ pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2,
         // draws nothing ([`drawing_scene::line_shown_at`]). A line is kept only while the sheet is
         // as drawn when it was picked.
         .filter(|h| {
-            h.sheet == sheet && h.revision == revision && h.drawn == drawn && h.hit.is_some() && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
+            h.sheet == sheet
+                && h.want == want
+                && h.revision == revision
+                && h.drawn == drawn
+                && h.hit.is_some()
+                && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
         });
-    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, hit: pick(app, sheet, point, band, false).ok().flatten() });
+    let hover = kept.unwrap_or_else(|| Hover {
+        sheet,
+        revision,
+        drawn,
+        at: point,
+        want,
+        hit: pick_want(app, sheet, point, band, false, want).ok().flatten(),
+    });
     let hit = hover.hit.clone();
     app.drawing_workspace.edge_hover = Some(hover);
     hit
