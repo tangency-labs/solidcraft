@@ -4438,7 +4438,10 @@ fn entry_row(
     let built_key = built_key.filter(|_| !built.is_empty());
     let (selected, mark) = acts.lit.row(app, e);
     let visible = e.is_visible(app);
-    let eye_note = (visible && parent_hidden && (comp == 0 || path.is_some()))
+    // The open sketch is drawn even in a hidden folder.
+    let drawn_open =
+        folder == "sketches" && e.key.parse().is_ok_and(|id| solidcraft_engine::view::open_sketch_drawn_at(&app.session, id, path.unwrap_or(&[])));
+    let eye_note = (visible && parent_hidden && !drawn_open && (comp == 0 || path.is_some()))
         .then(|| app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path.unwrap_or(&[])), comp, folder, &e.key))
         .flatten()
         .map(|key| hidden_by_folder(app, &key));
