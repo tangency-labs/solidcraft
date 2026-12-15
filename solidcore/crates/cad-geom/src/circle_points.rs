@@ -68,11 +68,12 @@ pub fn radial_through(centre: Vec2, at: Vec2, half: f64) -> Option<([Vec2; 2], f
     Some(([at - reach, at + reach], unit.angle()))
 }
 
-/// The circle's two sides along `way`: its centre `radius` back and `radius` on along it, the ends
-/// a diameter shown as a linear dimension measures between. `None` for a `way` of no length, a
-/// radius that isn't positive, or a value that isn't finite.
+/// The two sides along `way` of the circle round `centre` through `rim`: the centre a radius back
+/// and a radius on along it, the ends a diameter shown as a linear dimension measures between.
+/// `None` for a `way` of no length, a rim on the centre, or a value that isn't finite.
 #[must_use]
-pub fn sides_along(centre: Vec2, radius: f64, way: Vec2) -> Option<[Vec2; 2]> {
+pub fn sides_along(centre: Vec2, rim: Vec2, way: Vec2) -> Option<[Vec2; 2]> {
+    let radius = centre.dist(rim);
     if !(centre.is_finite() && radius.is_finite() && radius > 0.0) {
         return None;
     }
@@ -85,40 +86,46 @@ mod tests {
     use super::*;
 
     /// A circle's sides along x, along y and along a slant, each a radius from the centre; no sides
-    /// for a way of no length or a radius that isn't a positive finite number.
+    /// for a way of no length, a rim on the centre, or a value that isn't finite.
     #[test]
     fn a_circles_sides_lie_a_radius_either_way_along_the_way() {
         let centre = Vec2::new(10.0, 20.0);
+        let rim = Vec2::new(10.0, 23.0);
         assert_eq!(
-            sides_along(centre, 3.0, Vec2::new(5.0, 0.0)),
+            sides_along(centre, rim, Vec2::new(5.0, 0.0)),
             Some([Vec2::new(7.0, 20.0), Vec2::new(13.0, 20.0)])
         );
         assert_eq!(
-            sides_along(centre, 3.0, Vec2::new(0.0, -1.0)),
+            sides_along(centre, rim, Vec2::new(0.0, -1.0)),
             Some([Vec2::new(10.0, 23.0), Vec2::new(10.0, 17.0)])
         );
-        let [a, b] = sides_along(centre, 5.0, Vec2::new(3.0, 4.0)).unwrap();
+        let [a, b] = sides_along(centre, Vec2::new(15.0, 20.0), Vec2::new(3.0, 4.0)).unwrap();
         assert!(
             a.dist(Vec2::new(7.0, 16.0)) < TOL && b.dist(Vec2::new(13.0, 24.0)) < TOL,
             "{a:?} {b:?}"
         );
         assert_eq!(
-            sides_along(centre, 3.0, Vec2::ZERO),
+            sides_along(centre, rim, Vec2::ZERO),
             None,
             "a way of no length"
         );
-        for radius in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            sides_along(centre, centre, Vec2::new(1.0, 0.0)),
+            None,
+            "a rim on the centre"
+        );
+        for bad in [f64::NAN, f64::INFINITY] {
             assert_eq!(
-                sides_along(centre, radius, Vec2::new(1.0, 0.0)),
+                sides_along(centre, Vec2::new(bad, 0.0), Vec2::new(1.0, 0.0)),
                 None,
-                "radius {radius}"
+                "rim {bad}"
+            );
+            assert_eq!(
+                sides_along(Vec2::new(bad, 0.0), rim, Vec2::new(1.0, 0.0)),
+                None,
+                "centre {bad}"
             );
         }
-        assert_eq!(
-            sides_along(Vec2::new(f64::NAN, 0.0), 3.0, Vec2::new(1.0, 0.0)),
-            None,
-            "a centre that isn't finite"
-        );
     }
 
     const TOL: f64 = 1e-6;

@@ -709,7 +709,22 @@ pub(super) struct DimensionEdit {
     decimals: usize,
     /// Which of the reading choices is picked: 0 projected, 1 the true model's.
     reading: usize,
+    /// How a diameter is shown: 0 a leader, 1 horizontal, 2 vertical ([`SHOWN_AS`]).
+    shown_as: usize,
     text: String,
+}
+
+/// The ways a diameter is shown that its card offers, in order: a leader, then a linear dimension
+/// horizontal or vertical.
+const SHOWN_AS: [Option<LinearDirection>; 3] = [None, Some(LinearDirection::Horizontal), Some(LinearDirection::Vertical)];
+
+/// A dimension's shown-as choice, where it has one: a diameter shown as a leader, horizontal or
+/// vertical. One along another way (set by command) keeps it, as the card offers no choice for it.
+fn shown_as_choice(kind: &DimensionKind) -> Option<usize> {
+    match kind {
+        DimensionKind::Radial { diameter: true, linear, .. } => SHOWN_AS.iter().position(|way| way == linear),
+        _ => None,
+    }
 }
 
 /// A dimension's reading choice, where it has one: its linear and length dimensions only along
@@ -744,9 +759,10 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             DimensionKind::Angle { .. } => 2,
             _ => 0,
         };
-        Some((kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default()))
+        let choices = (reading_choice(&item.kind), shown_as_choice(&item.kind));
+        Some((kind, item.offset_mm, usize::from(item.decimals), choices, item.override_text.clone().unwrap_or_default()))
     });
-    let Some((kind, offset, decimals, reading, text)) = placed else {
+    let Some((kind, offset, decimals, (reading, shown_as), text)) = placed else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
     let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
@@ -754,6 +770,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         offset: format!("{offset} mm"),
         decimals,
         reading: reading.unwrap_or(0),
+        shown_as: shown_as.unwrap_or(0),
         text: text.clone(),
     });
     let (cancel, apply, ok) = super::inset(ui, |ui| {
@@ -770,6 +787,11 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         if reading.is_some() {
             let readings = [tr!("ui.drawing_panel.reading_projected"), tr!("ui.drawing_panel.reading_true")];
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.reading"), "drawing:dimension:reading", &mut edit.reading, &readings);
+        }
+        if shown_as.is_some() {
+            let ways =
+                [tr!("ui.drawing_panel.shown_as_leader"), tr!("ui.drawing_panel.shown_as_horizontal"), tr!("ui.drawing_panel.shown_as_vertical")];
+            ui_kit::choice_row(ui, tr!("ui.drawing_panel.shown_as"), "drawing:dimension:shown_as", &mut edit.shown_as, &ways);
         }
         let labels = ["0", "1", "2", "3", "4", "5", "6"];
         edit.decimals = edit.decimals.min(labels.len() - 1);
@@ -799,6 +821,9 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     }
     if reading.is_some_and(|now| now != edit.reading) {
         set.insert("reading".into(), json!(if edit.reading == 0 { Reading::Projected } else { Reading::True }));
+    }
+    if let Some(way) = shown_as.filter(|now| *now != edit.shown_as).and(SHOWN_AS.get(edit.shown_as)) {
+        set.insert("linear".into(), json!(way));
     }
     let typed = edit.text.trim();
     if typed != text {

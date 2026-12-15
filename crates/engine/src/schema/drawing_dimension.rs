@@ -396,6 +396,11 @@ pub enum KindParam {
         #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
         #[schemars(with = "bool")]
         diameter: Option<bool>,
+        /// A diameter shown as a linear dimension running this way (`horizontal`, `vertical` or
+        /// `{"along": [x, y]}`), its extension lines from the circle's two sides. Left out: a leader.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Value")]
+        linear: Option<LinearDirection>,
     },
     /// A whole cylinder's diameter between its two silhouettes, on a view that doesn't look along
     /// its axis.
@@ -654,6 +659,11 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub diameter: Option<bool>,
+    /// A diameter's: shown as a linear dimension running this way (`horizontal`, `vertical` or
+    /// `{"along": [x, y]}`), or `null` for a leader again.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Value")]
+    pub linear: Option<Option<LinearDirection>>,
     /// A drag: where the text's centre goes, in paper mm from the sheet's lower-left corner. It sets
     /// `offset_mm` and `text`. For `cylinder`, `faces` and `silhouettes` dimensions, a drag can
     /// refuse a line between the measured ends.

@@ -291,7 +291,7 @@ fn an_angle_is_drawn_at_the_point_its_lines_meet() {
 /// A hole's diameter has an arrow on each side of its rim; a radius one, on the arc's middle.
 #[test]
 fn a_radial_dimensions_arrows_sit_on_its_rim() {
-    let hole = DimensionKind::Radial { edge: edge(), diameter: true };
+    let hole = DimensionKind::Radial { edge: edge(), diameter: true, linear: None };
     let circle = [[0.0, 0.0], [6.0, 0.0], [-6.0, 0.0], [6.0, 0.0]];
     let tips = parts(&drawn(hole, 10.0, &circle, "Ã˜12.00", "1:2")).1;
     assert_eq!(tips.len(), 2);
@@ -299,7 +299,7 @@ fn a_radial_dimensions_arrows_sit_on_its_rim() {
     assert!(close((tips[0] + tips[1]).len(), 0.0), "opposite: {tips:?}");
 
     // A quarter arc from east to north: its arrow is on the arc's middle.
-    let fillet = DimensionKind::Radial { edge: edge(), diameter: false };
+    let fillet = DimensionKind::Radial { edge: edge(), diameter: false, linear: None };
     let (r, m) = (5.0, 5.0 * FRAC_1_SQRT_2);
     let tips = parts(&drawn(fillet.clone(), 10.0, &[[0.0, 0.0], [r, 0.0], [m, m], [0.0, r]], "R5.00", "1:1")).1;
     assert_eq!(tips.len(), 1);
@@ -307,6 +307,44 @@ fn a_radial_dimensions_arrows_sit_on_its_rim() {
     // The same arc read the other way round.
     let back = parts(&drawn(fillet, 10.0, &[[0.0, 0.0], [0.0, r], [m, m], [r, 0.0]], "R5.00", "1:1")).1;
     assert!(close(back[0].x, m) && close(back[0].y, m), "{back:?}");
+}
+
+/// A diameter shown as a linear dimension runs between its circle's two sides along its way: across
+/// for horizontal, up for vertical, slanted along a way, its offset from the circle's centre, its
+/// text the diameter's; a way of no length has no place. Dragged, its text and its line go where
+/// they are dragged, as a length's do.
+#[test]
+fn a_linear_diameter_runs_between_its_circles_two_sides() {
+    let shown = |way| DimensionKind::Radial { edge: edge(), diameter: true, linear: Some(way) };
+    // A hole of radius 6 round (10, 20): its centre, then its rim read from east round to east.
+    let hole = [[10.0, 20.0], [16.0, 20.0], [4.0, 20.0], [16.0, 20.0]];
+    let group = drawn(shown(LinearDirection::Horizontal), 10.0, &hole, "\u{d8}12.00", "1:1");
+    let tips = parts(&group).1;
+    assert_eq!(tips.len(), 2);
+    let xs = (tips[0].x.min(tips[1].x), tips[0].x.max(tips[1].x));
+    assert!(close(xs.0, 4.0) && close(xs.1, 16.0) && close(tips[0].y, 30.0) && close(tips[1].y, 30.0), "{tips:?}");
+    assert_eq!(runs(&group)[0].text, "\u{d8}12.00");
+    let tips = parts(&drawn(shown(LinearDirection::Vertical), 10.0, &hole, "\u{d8}12.00", "1:1")).1;
+    let ys = (tips[0].y.min(tips[1].y), tips[0].y.max(tips[1].y));
+    assert!(close(ys.0, 14.0) && close(ys.1, 26.0) && close(tips[0].x, 0.0) && close(tips[1].x, 0.0), "{tips:?}");
+    let slant = Vec2::new(3.0, 4.0);
+    let tips = parts(&drawn(shown(LinearDirection::Along(slant)), 10.0, &hole, "\u{d8}12.00", "1:1")).1;
+    let across = tips[1] - tips[0];
+    assert!(close(across.len(), 12.0) && close(across.normalized().unwrap().dot(slant * 0.2).abs(), 1.0), "{tips:?}");
+    let none = laid(&dimension(shown(LinearDirection::Along(Vec2::ZERO)), 10.0, TextPlace::Centred), &read(&hole, "1"), &view_at("1:1"));
+    assert!(none.is_none(), "a way of no length");
+
+    let (frame, fonts) = (view_at("1:1"), PaperFonts::new("", "en", true));
+    let (d, r) = (dimension(shown(LinearDirection::Horizontal), 10.0, TextPlace::Centred), read(&hole, "\u{d8}12.00"));
+    let after = |drag: Drag| {
+        let (offset_mm, text) = dragged(&d, &r, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), drag, TEXT_MM)
+            .unwrap_or_else(|why| panic!("{drag:?}: {why:?}"));
+        laid(&Dimension { offset_mm, text, ..d.clone() }, &r, &frame).unwrap().layout
+    };
+    for p in [Vec2::new(10.0, 40.0), Vec2::new(25.0, 5.0), Vec2::new(-3.0, 18.0)] {
+        assert!(box_centre(&after(Drag::Text(p))).dist(p) < 1e-9, "{p:?}");
+        assert!(off_the_line(&after(Drag::Line(p)), p) < 1e-9, "{p:?}");
+    }
 }
 
 /// A sphere is drawn as its label says: SÃ˜ as a whole circle's diameter, an arrow each side of its
@@ -746,11 +784,11 @@ fn a_text_of_two_lines_stands_clear_of_its_line() {
 /// and the fonts it names hold each glyph. A character no font has is said and keeps the lines.
 #[test]
 fn the_marks_are_found_in_the_font_and_a_missing_glyph_is_reported() {
-    let circle = DimensionKind::Radial { edge: edge(), diameter: true };
+    let circle = DimensionKind::Radial { edge: edge(), diameter: true, linear: None };
     let points = [[0.0, 0.0], [6.0, 0.0], [-6.0, 0.0], [6.0, 0.0]];
     let angle = DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: false };
     let lines = [[0.0, 0.0], [30.0, 0.0], [0.0, 0.0], [20.0, 20.0]];
-    let radius = DimensionKind::Radial { edge: edge(), diameter: false };
+    let radius = DimensionKind::Radial { edge: edge(), diameter: false, linear: None };
     for (kind, points, text) in [(circle.clone(), &points, "\u{d8}12.00"), (angle, &lines, "45.00\u{b0}"), (radius, &points, "R6.00")] {
         let on = laid(&dimension(kind, 10.0, TextPlace::Centred), &read(points, text), &view_at("1:1")).unwrap();
         assert_eq!(on.why, None, "{text}");
@@ -797,7 +835,7 @@ fn a_dimension_with_no_points_has_no_lines() {
     lost.status = Status::Lost("gone".into(), Vec::new());
     for kind in [
         length(LinearDirection::Aligned),
-        DimensionKind::Radial { edge: edge(), diameter: false },
+        DimensionKind::Radial { edge: edge(), diameter: false, linear: None },
         DimensionKind::Cylinder { face: face() },
         DimensionKind::Sphere { face: face() },
         DimensionKind::Cone { face: face() },
@@ -1003,7 +1041,7 @@ fn a_chains_layout_has_each_shared_extension_line_once_and_a_box_per_member() {
 /// out, but no box; the group's `why` says why.
 #[test]
 fn a_text_the_font_cant_set_has_no_box() {
-    let circle = DimensionKind::Radial { edge: edge(), diameter: true };
+    let circle = DimensionKind::Radial { edge: edge(), diameter: true, linear: None };
     let points = [[0.0, 0.0], [6.0, 0.0], [-6.0, 0.0], [6.0, 0.0]];
     let on = laid(&dimension(circle, 10.0, TextPlace::Centred), &read(&points, "\u{FFFF}"), &view_at("1:1")).unwrap();
     assert!(on.why.as_deref().is_some_and(|why| why.contains("no glyph")), "{:?}", on.why);
@@ -1021,7 +1059,7 @@ fn a_text_the_font_cant_set_has_no_box() {
 /// point away from each other along the arc.
 #[test]
 fn a_radial_and_an_angle_name_their_own_parts() {
-    let fillet = DimensionKind::Radial { edge: edge(), diameter: false };
+    let fillet = DimensionKind::Radial { edge: edge(), diameter: false, linear: None };
     let (r, m, s) = (5.0, 5.0 * FRAC_1_SQRT_2, FRAC_1_SQRT_2);
     let arc = [[0.0, 0.0], [r, 0.0], [m, m], [0.0, r]];
     let layout = laid(&dimension(fillet, 10.0, TextPlace::At([-10.0, 10.0])), &read(&arc, "R5.00"), &view_at("1:1")).unwrap().layout;
@@ -1115,7 +1153,7 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
 
     // A quarter arc of radius 5 from east to north, and a whole sphere of radius 10.
     let m = 5.0 * FRAC_1_SQRT_2;
-    let fillet = dimension(DimensionKind::Radial { edge: edge(), diameter: false }, 10.0, TextPlace::Centred);
+    let fillet = dimension(DimensionKind::Radial { edge: edge(), diameter: false, linear: None }, 10.0, TextPlace::Centred);
     let arc = read(&[[0.0, 0.0], [5.0, 0.0], [m, m], [0.0, 5.0]], "R5.00");
     let p = at(-12.0, 9.0);
     assert!(box_centre(&after(&fillet, &arc, Drag::Text(p))).dist(p) < 1e-9);
@@ -1166,7 +1204,7 @@ fn hostile_points_and_offsets_never_panic() {
             length(LinearDirection::Horizontal),
             length(LinearDirection::Along(Vec2::new(pick(&mut next), pick(&mut next)))),
             DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: next() % 2 == 0 },
-            DimensionKind::Radial { edge: edge(), diameter: next() % 2 == 0 },
+            DimensionKind::Radial { edge: edge(), diameter: next() % 2 == 0, linear: None },
             DimensionKind::Chain { points: Vec::new(), direction: LinearDirection::Aligned },
             DimensionKind::Baseline { origin: corner(), targets: Vec::new(), direction: LinearDirection::Horizontal },
             DimensionKind::Ordinate { origin: corner(), targets: Vec::new(), direction: LinearDirection::Aligned },

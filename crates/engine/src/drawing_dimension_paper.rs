@@ -515,6 +515,11 @@ fn pieces(
         (DimensionKind::Cone { .. }, &[a0, a1, b0, b1]) => {
             Some(vec![angular([a0, a1], [b0, b1], (a1 - a0).dot(b1 - b0) < 0.0, offset, place, text())?])
         }
+        // A diameter shown as a linear dimension: between its circle's two sides along its way.
+        (DimensionKind::Radial { linear: Some(way), .. }, &[centre, start, _, _]) => {
+            let ([a, b], coords) = linear_diameter(centre, start, *way)?;
+            Some(vec![linear(a, b, coords, offset, place, text())])
+        }
         (DimensionKind::Radial { diameter, .. }, &[centre, start, mid, end]) => {
             Some(vec![radial(centre, [start, mid, end], *diameter, offset, place, text())?])
         }
@@ -531,6 +536,15 @@ fn pieces(
         }
         _ => None,
     }
+}
+
+/// A diameter shown as a linear dimension running `way`: the two sides along it of the circle round
+/// `centre` through `start` (as its radial form reads it), and the line it runs on. None for a way
+/// with no direction or a circle of no size.
+fn linear_diameter(centre: Vec2, start: Vec2, way: LinearDirection) -> Option<([Vec2; 2], LineCoords)> {
+    // A horizontal, vertical or along way runs as it says, whatever the points it is given.
+    let coords = LineCoords::forward(way, Vec2::new(1.0, 0.0))?;
+    Some((cad_geom::circle_points::sides_along(centre, start, coords.unit)?, coords))
 }
 
 /// A point a dimension is dragged to on paper, from its view's centre as its group is laid out.
@@ -630,6 +644,10 @@ pub(crate) fn dragged(
                 Drag::Text(p) => (p.dist(vertex).copysign(offset), TextPlace::At([p.x, p.y])),
                 Drag::Line(p) => (p.dist(vertex).copysign(offset), place),
             })
+        }
+        (DimensionKind::Radial { linear: Some(way), .. }, &[centre, start, _, _], _) => {
+            let ([a, b], coords) = linear_diameter(centre, start, *way).ok_or(NotDragged::NoPlace)?;
+            linear_dragged(a, b, coords, place, &sizes, drag, &half)
         }
         // Its text is the offset past the rim, towards its place.
         (DimensionKind::Radial { .. } | DimensionKind::Sphere { .. }, &[centre, start, _, _], _) => Ok(match drag {

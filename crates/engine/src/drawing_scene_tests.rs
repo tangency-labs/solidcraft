@@ -4038,6 +4038,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 kind: DimensionKind::Radial {
                     edge: ModelEdge { body: "Plate".into(), origin_feature: 1, name: format!("rim {i}"), path: vec![] },
                     diameter: true,
+                    linear: None,
                 },
                 offset_mm: 10.0,
                 text: TextPlace::Centred,
