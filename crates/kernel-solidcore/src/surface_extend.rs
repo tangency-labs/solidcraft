@@ -1438,7 +1438,7 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
             Err(e) => return Err(e.into()),
         };
         // short of the longest, a cut that keeps part of the far edge may only be too short
-        if (shortened || length < longest) && keeps_far_edge(body, &long, &cut, far_tolerance(body.size(), length))? {
+        if (shortened || length < longest) && keeps_far_edge(body, &long, &grown_in(&long, &grown)?, &cut, far_tolerance(body.size(), length))? {
             return Ok(None);
         }
         Ok(Some((crate::record::after(cut, &long, &crate::record::counts(&[body])), free)))
@@ -1557,6 +1557,12 @@ fn added_corners(body: &Body, long: &brep::Brep, f: usize, was: usize, off: f64)
     Ok(out)
 }
 
+/// The faces of `long` (`body` extended, [`continued`]) that are the faces `grown` of `body`
+/// continued ([`face_origins`]).
+fn grown_in(long: &Body, grown: &[usize]) -> Result<BTreeSet<usize>> {
+    Ok(face_origins(long)?.into_iter().enumerate().filter(|(_, o)| grown.contains(o)).map(|(f, _)| f).collect())
+}
+
 /// The face of `body` each face of `long` (`body` extended) is: its history's one origin, or, with
 /// no history, the one face of a body of one.
 fn face_origins(long: &Body) -> Result<Vec<usize>> {
@@ -1620,9 +1626,9 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
     // the longest shortened extension that missed part of the body, with its sides run on free
     // and the stop's refusal: where no length is cut whole, the faces it meets first may still
     // stop it
-    let mut longest: Option<(f64, Body, BTreeSet<usize>, KernelError)> = None;
+    let mut longest: Option<(f64, Body, Vec<usize>, BTreeSet<usize>, KernelError)> = None;
     let attempt = |length: f64| -> Attempted<Option<((Body, Vec<usize>), BTreeSet<usize>)>> {
-        let (long, _, free) = continued(body, at, picked, length, mode, false).inspect_err(|r| shortened |= too_long(r))?;
+        let (long, grown, free) = continued(body, at, picked, length, mode, false).inspect_err(|r| shortened |= too_long(r))?;
         match crate::surface_trim::stop_extension(&long, body, &inside, target) {
             Ok(cut) => Ok(Some(((crate::record::after(cut, &long, &crate::record::counts(&[body])), Vec::new()), free))),
             // a shortened extension, or one short of the longest, that misses part of the body
@@ -1630,12 +1636,12 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
             Err(e) if (shortened || length < reach) && never_meets(&e) => {
                 missed.get_or_insert(e.clone());
                 if longest.as_ref().is_none_or(|(l, ..)| length > *l) {
-                    longest = Some((length, long, free, e));
+                    longest = Some((length, long, grown, free, e));
                 }
                 Ok(None)
             }
             // the whole extension passes the body by in part: the faces it meets first stop it
-            Err(e) if never_meets(&e) => Ok(met_first(body, &long, &inside, target, e).map(|cut| Some((cut, free)))?),
+            Err(e) if never_meets(&e) => Ok(met_first(body, &long, &grown, &inside, target, e).map(|cut| Some((cut, free)))?),
             Err(e) => Err(e.into()),
         }
     };
@@ -1649,8 +1655,8 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
         // whole extension builds ([`past_the_body`]'s checks guard it). Where that refuses too,
         // the search's own answer is said.
         _ => {
-            if let Some((_, long, free, e)) = longest {
-                match met_first(body, &long, &inside, target, e) {
+            if let Some((_, long, grown, free, e)) = longest {
+                match met_first(body, &long, &grown, &inside, target, e) {
                     Ok(cut) => {
                         // A side run on free is checked as it is kept, after the cut.
                         crosses_nothing_now(&cut.0, &free)?;
@@ -1678,13 +1684,13 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
     Ok(out)
 }
 
-/// `long`, an extension of `body` that passes `target` by in part (`missed`, the stop's refusal),
-/// stopped by the surfaces of the target's faces it meets first ([`stopping_faces`],
-/// [`past_the_body`]), with those faces.
-fn met_first(body: &Body, long: &Body, inside: &[Vec3], target: &Body, missed: KernelError) -> Result<(Body, Vec<usize>)> {
+/// `long`, an extension of `body` (its faces `grown` continued) that passes `target` by in part
+/// (`missed`, the stop's refusal), stopped by the surfaces of the target's faces it meets first
+/// ([`stopping_faces`], [`past_the_body`]), with those faces.
+fn met_first(body: &Body, long: &Body, grown: &[usize], inside: &[Vec3], target: &Body, missed: KernelError) -> Result<(Body, Vec<usize>)> {
     let met = crate::surface_trim::faces_met_first(long, body, inside, target)?;
     let met = stopping_faces(body, target, met, missed)?;
-    let cut = past_the_body(body, long, inside, target, &met)?;
+    let cut = past_the_body(body, long, grown, inside, target, &met)?;
     Ok((cut, met.into_iter().map(|(f, _)| f).collect()))
 }
 
@@ -1776,15 +1782,15 @@ fn ends_on(cut: &Body, points: &[Vec3], tol: f64) -> Result<bool> {
     Ok(true)
 }
 
-/// `long`, the faces of `body` extended past the whole of `target`, cut by the surfaces of the
-/// target's faces `met` (those it meets first whose surfaces pass the surface by:
+/// `long`, the faces `grown` of `body` extended past the whole of `target`, cut by the surfaces of
+/// the target's faces `met` (those it meets first whose surfaces pass the surface by:
 /// [`stopping_faces`]), each extended as up to one face ([`SplitTool::Face`]), keeping the pieces
 /// the surface's own faces lie in (`inside`): so the extension stops where it first meets one of
 /// them, all along its edges. Its history is over `[body]`. Refused where part of the extension
 /// still runs on past them all, and where the cut does not end on the faces where the extension
 /// meets them ([`ends_on`]: a face set back behind another's surface, or a curved face's surface
 /// cutting where there is no body).
-fn past_the_body(body: &Body, long: &Body, inside: &[Vec3], target: &Body, met: &[(usize, Vec<Vec3>)]) -> Result<Body> {
+fn past_the_body(body: &Body, long: &Body, grown: &[usize], inside: &[Vec3], target: &Body, met: &[(usize, Vec<Vec3>)]) -> Result<Body> {
     let counts = crate::record::counts(&[body]);
     let mut cut = long.clone();
     for (face, _) in met {
@@ -1797,7 +1803,7 @@ fn past_the_body(body: &Body, long: &Body, inside: &[Vec3], target: &Body, met: 
             Err(e) => return Err(e),
         };
     }
-    if keeps_far_edge(body, long, &cut, far_tolerance(body.size(), long.size()))? {
+    if keeps_far_edge(body, long, &grown_in(long, grown)?, &cut, far_tolerance(body.size(), long.size()))? {
         return Err(runs_past_the_body());
     }
     let points: Vec<Vec3> = met.iter().flat_map(|(_, p)| p.iter().copied()).collect();
@@ -2412,7 +2418,7 @@ fn law_up_to_tools(
                 Err(e) => return Err(e),
             };
         }
-        if keeps_far_edge(body, &long, &cut, far_tolerance(body.size(), length))? {
+        if keeps_far_edge(body, &long, &(0..long.face_count()).collect(), &cut, far_tolerance(body.size(), length))? {
             return Ok(None);
         }
         Ok(Some(cut))
@@ -2550,11 +2556,26 @@ fn reached_body<T>(reach: Reach<T>, refused: Option<KernelError>) -> Result<T> {
     }
 }
 
-/// Whether `cut`, the law strip `long` cut at a target, still holds part of the strip's far edge
-/// (the target missed the strip there): a point of a far edge (an edge of `long` with neither
-/// end on the surface `body`) within `tol` of `cut`.
-fn keeps_far_edge(body: &Body, long: &Body, cut: &Body, tol: f64) -> Result<bool> {
-    for e in long.edges(tol)? {
+/// Whether `cut`, the law strip or the extension `long` cut at a target, still holds part of its
+/// far edge (the target missed it there): a point of a far edge (an edge of `long`'s faces
+/// `faces` with neither end on the surface `body`) within `tol` of `cut`. `faces` are the faces
+/// that grew (a strip's every face, an extension's [`grown_in`]): a face that did not grow lies
+/// on `body`, edges and all, so it holds no far edge. Only their edges are asked whether they
+/// end on `body`, each a query over all its faces: asked of every edge of `long`, a sheet of many
+/// faces cost their square.
+fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeSet<usize>, cut: &Body, tol: f64) -> Result<bool> {
+    let r = long.record();
+    let edges: BTreeSet<usize> = faces
+        .iter()
+        .filter_map(|f| r.faces.get(*f))
+        .flat_map(|f| &f.loops)
+        .flat_map(|l| match l {
+            brep::Loop::Edges { edges } => edges.as_slice(),
+            brep::Loop::Vertex { .. } => &[],
+        })
+        .map(|u| u.edge as usize)
+        .collect();
+    for e in long.edges(tol)?.into_iter().filter(|e| edges.contains(&e.index)) {
         let (Some(a), Some(b)) = (e.points.first(), e.points.last()) else { continue };
         if body.face_at(*a, tol).is_some() || body.face_at(*b, tol).is_some() {
             continue;
