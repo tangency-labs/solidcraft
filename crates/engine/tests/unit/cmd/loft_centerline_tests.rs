@@ -201,7 +201,6 @@ fn different_circles_loft_along_a_fit_point_spline() {
     assert!(got > lower && got < 4.0 * lower, "{got} outside ({lower}, {})", 4.0 * lower);
 }
 
-
 /// Breaking the centerline's curve keeps the loft along the whole of it.
 #[test]
 fn a_broken_centerline_curve_is_still_followed_whole() {
