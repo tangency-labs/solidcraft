@@ -1558,3 +1558,27 @@ fn the_chord_index_finds_a_chord_too_long_to_file_everywhere() {
         assert!((found - 0.5).abs() < 1e-9, "at x = {x}: {found}");
     }
 }
+
+/// Each rule of a stopped chord shows in its excess alone: a chord within every other rule that
+/// breaks just one has an excess above 1 from that rule, and below 1 with it left out. Here the
+/// direction across the chord (0.75 quarter turn against half a quarter turn: 1.5), the bend past
+/// the facet angle (0.3 rad against 0.1: 3), and the turn across the chord past the facet angle
+/// (0.3 rad against 0.1: 3), each with every other measure well inside its limit.
+#[test]
+fn a_stopped_chords_excess_counts_each_rule_on_its_own() {
+    use super::edges::{Chord, excess};
+    use super::size::Turn;
+    let quiet = Chord { length: 0.1, sag: 1e-4, bend: 0.0, across: 0.0, across_sag: 0.0 };
+    let angle = Some(Turn { angle: 0.1, floor: 1e-6 });
+    let (tol, h) = (0.01, 1.0);
+    assert!(excess(angle, tol, h, quiet) < 0.2, "{}", excess(angle, tol, h, quiet));
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let direction = Chord { across: 0.75 * quarter, ..quiet };
+    assert!((excess(None, tol, h, direction) - 1.5).abs() < 1e-6, "{}", excess(None, tol, h, direction));
+    let bent = Chord { bend: 0.3, ..quiet };
+    assert!((excess(angle, tol, h, bent) - 3.0).abs() < 1e-9, "{}", excess(angle, tol, h, bent));
+    assert!(excess(None, tol, h, bent) < 1.0, "without the facet angle the bend is inside its quarter turn");
+    let across = Chord { across: 0.3, across_sag: 1e-3, ..quiet };
+    assert!((excess(angle, tol, h, across) - 3.0).abs() < 1e-9, "{}", excess(angle, tol, h, across));
+    assert!(excess(None, tol, h, across) < 1.0, "without the facet angle the turn is inside half a quarter turn");
+}

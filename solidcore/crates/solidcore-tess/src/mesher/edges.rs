@@ -55,6 +55,34 @@ pub(crate) fn sample_edge(b: &brep::Brep, ei: usize, rules: &Rules, h: f64) -> R
     sample_edge_sized(b, ei, rules, h, None)
 }
 
+/// What a chord of an edge measures against the rules ([`excess`]): its length and sag (mm),
+/// the turn of the curve over it, the turn between the curve's direction at its middle and the
+/// chord (radians), and the sag such a turn would have on an arc across the chord (mm).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Chord {
+    pub length: f64,
+    pub sag: f64,
+    pub bend: f64,
+    pub across: f64,
+    pub across_sag: f64,
+}
+
+/// By how much a chord a bound stopped breaks its rules: the largest of every rule the sampling
+/// applies, each its measure over its limit, so above 1 exactly where the rule is broken: the sag
+/// over the tolerance, the length over the side `h`, the bend over a quarter turn, the turn across
+/// the chord over half a quarter turn, and each turn (bend, across) over the facet angle where
+/// that angle applies to it.
+pub(crate) fn excess(turn: Option<super::size::Turn>, tol: f64, h: f64, c: Chord) -> f64 {
+    // A turn past the facet angle: its share of the angle (2 for an angle of 0), else 0.
+    let facet = |angle: f64, sag: f64| turn.filter(|t| t.exceeds(angle, sag)).map_or(0.0, |t| if t.angle > 0.0 { angle / t.angle } else { 2.0 });
+    (c.sag / tol)
+        .max(if h > 0.0 { c.length / h } else { 0.0 })
+        .max(c.bend / QUARTER_TURN)
+        .max(c.across / (0.5 * QUARTER_TURN))
+        .max(facet(c.bend, c.sag))
+        .max(facet(c.across, c.across_sag))
+}
+
 /// [`sample_edge`], where no segment is longer than the size function `size_at` asks at its
 /// middle either (the mesh path's, [`super::Purpose::Mesh`]; `None`: `h` alone). A line is
 /// divided evenly by `h` as there, then its segments are halved, on the line, wherever the
@@ -191,10 +219,6 @@ pub(crate) fn bisect_at(
         // would have on an arc across the chord.
         let across = direction(m).map_or(0.0, |d| turn(d, pb - pa));
         let across_sag = 0.5 * pa.dist(pb) * det::tan(0.5 * across.min(QUARTER_TURN));
-        // How far a turn breaks the facet angle: its share of the angle where it does, else 0.
-        let facet = |angle: f64, sag: f64| {
-            rules.turn.filter(|t| t.exceeds(angle, sag)).map_or(0.0, |t| if t.angle > 0.0 { angle / t.angle } else { 2.0 })
-        };
         let fine = || {
             let short = !(pa.dist(pb) > h * (1.0 + 1e-9));
             let straight = rules.turn.is_none_or(|t| !t.exceeds(bend, sag));
@@ -216,13 +240,7 @@ pub(crate) fn bisect_at(
             if !ok {
                 // A bound stopped a chord that still wants splitting: named, with by how much.
                 let cap = if sg.depth >= MAX_DEPTH { crate::EdgeCap::Depth } else { crate::EdgeCap::Nodes };
-                // every rule `fine` applies, each above 1 where it is broken
-                let over = (sag / tol)
-                    .max(if h > 0.0 { pa.dist(pb) / h } else { 0.0 })
-                    .max(bend / QUARTER_TURN)
-                    .max(across / (0.5 * QUARTER_TURN))
-                    .max(facet(bend, sag))
-                    .max(facet(across, across_sag));
+                let over = excess(rules.turn, tol, h, Chord { length: pa.dist(pb), sag, bend, across, across_sag });
                 capped = Some(match capped {
                     Some((c, _, x)) => (if c == cap { c } else { crate::EdgeCap::Nodes }, 0.0, x.max(over)),
                     None => (cap, 0.0, over),
