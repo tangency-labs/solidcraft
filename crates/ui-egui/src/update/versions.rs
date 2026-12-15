@@ -152,14 +152,15 @@ pub fn newer_designs(table: &[FormatEntry], target: &str, designs: &[(String, u3
 
 /// The open designs (an open design with unsaved changes as this build will save it) and the
 /// most recent ones, each once, with the format each is saved in.
+/// Only paths `in_scope` takes are read or named (a confined control or MCP session's folders).
 #[cfg(not(target_arch = "wasm32"))]
-fn designs_to_check(app: &SolveApp) -> Vec<(String, u32, Option<Vec<String>>)> {
+fn designs_to_check(app: &SolveApp, in_scope: &dyn Fn(&str) -> bool) -> Vec<(String, u32, Option<Vec<String>>)> {
     let this = solidcraft_engine::doc::format::FORMAT;
     let pending = Some(solidcraft_engine::doc::format::pending_names()).filter(|p| !p.is_empty());
     let mut out: Vec<(String, u32, Option<Vec<String>>)> = Vec::new();
     let open = std::iter::once(&app.session).chain(app.docs.background());
     for session in open {
-        let Some(path) = session.path.clone() else { continue };
+        let Some(path) = session.path.clone().filter(|p| in_scope(p)) else { continue };
         let found = if session.is_dirty() { Some((this, pending.clone())) } else { solidcraft_engine::io::peek_design_format_file(&path) };
         if let Some((format, names)) = found
             && !out.iter().any(|(p, ..)| *p == path)
@@ -168,7 +169,7 @@ fn designs_to_check(app: &SolveApp) -> Vec<(String, u32, Option<Vec<String>>)> {
         }
     }
     for path in app.home.recent.iter().take(RECENT_CHECKED) {
-        if out.iter().any(|(p, ..)| p == path) {
+        if !in_scope(path) || out.iter().any(|(p, ..)| p == path) {
             continue;
         }
         if let Some((format, names)) = solidcraft_engine::io::peek_design_format_file(path) {
@@ -179,7 +180,7 @@ fn designs_to_check(app: &SolveApp) -> Vec<(String, u32, Option<Vec<String>>)> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn designs_to_check(_app: &SolveApp) -> Vec<(String, u32, Option<Vec<String>>)> {
+fn designs_to_check(_app: &SolveApp, _in_scope: &dyn Fn(&str) -> bool) -> Vec<(String, u32, Option<Vec<String>>)> {
     Vec::new()
 }
 
@@ -268,16 +269,25 @@ pub fn plan_for(release: &Release, setup: &Setup<'_>, designs: Vec<NewerDesign>)
                     vec![format!("flatpak install --reinstall ./{flatpak_file}"), format!("flatpak mask {id}")]
                 },
             },
-            // The Snap Store keeps the revision installed before this one: no file to download.
-            InstallKind::Snap { store: true } => How::Commands {
-                file: None,
-                download: None,
-                commands: if older {
-                    vec!["sudo snap revert solidcraft".into(), "sudo snap refresh --hold solidcraft".into()]
+            // The Snap Store holds only the newest release (`snap revert` goes back one revision,
+            // whatever that was): any other version is its downloaded `.snap`, installed as a local
+            // revision, which the store never refreshes; the newest returns to the store's.
+            InstallKind::Snap { store: true } => {
+                if setup.latest.is_some_and(|l| super::same_version(l, &version)) {
+                    How::Commands {
+                        file: None,
+                        download: None,
+                        commands: vec!["sudo snap refresh --unhold solidcraft".into(), "sudo snap refresh --amend solidcraft".into()],
+                    }
                 } else {
-                    vec!["sudo snap refresh --unhold solidcraft".into(), "sudo snap refresh solidcraft".into()]
-                },
-            },
+                    let name = file.clone().unwrap_or_else(|| super::asset_name(setup.kind, setup.arch, &version).unwrap_or_default());
+                    How::Commands {
+                        file: Some(name.clone()),
+                        download: download.clone().or_else(|| Some(release.page.clone())),
+                        commands: vec![format!("sudo snap install --dangerous ./{name}")],
+                    }
+                }
+            }
             InstallKind::Snap { store: false } | InstallKind::Deb { .. } | InstallKind::Rpm => {
                 let name = file.clone().unwrap_or_else(|| super::asset_name(setup.kind, setup.arch, &version).unwrap_or_default());
                 let command = match setup.kind {
@@ -534,14 +544,16 @@ pub fn poll(app: &mut SolveApp) {
             }
         }
     }
-    let Some((rx, _)) = &app.updater.versions.job else { return };
+    let Some((rx, progress)) = &app.updater.versions.job else { return };
     let result = match rx.try_recv() {
         Ok(r) => r,
         Err(TryRecvError::Empty) => return,
         Err(TryRecvError::Disconnected) => Err("the switch stopped".into()),
     };
+    // Cancelled: the worker stopped short of installing (a switch it finished anyway counts).
+    let cancelled = progress.cancel.load(std::sync::atomic::Ordering::Relaxed) && result.is_err();
     app.updater.versions.job = None;
-    if matches!(&result, Err(e) if e.contains("cancelled")) {
+    if cancelled {
         return;
     }
     let version = app.updater.versions.plan.as_ref().map(|p| p.version.clone()).unwrap_or_default();
@@ -559,13 +571,18 @@ pub fn poll(app: &mut SolveApp) {
 
 /// The plan for `version` on this installation (`None`: not in the list).
 pub fn plan(app: &mut SolveApp, version: &str) -> Option<Plan> {
+    plan_in(app, version, &|_| true)
+}
+
+/// [`plan`] naming (and reading) only the designs whose paths `in_scope` takes.
+fn plan_in(app: &mut SolveApp, version: &str, in_scope: &dyn Fn(&str) -> bool) -> Option<Plan> {
     let release = app.updater.versions.find(version)?.clone();
     let latest = app.updater.versions.latest().map(|r| r.version().to_string());
     let kind = app.updater.kind().clone();
     let managed = app.updater.managed_by().map(str::to_string);
     let method = super::install_method(app);
     let older = direction(release.version(), current_version()) == "older";
-    let designs = if older { newer_designs(format_table(), release.version(), &designs_to_check(app)) } else { Vec::new() };
+    let designs = if older { newer_designs(format_table(), release.version(), &designs_to_check(app, in_scope)) } else { Vec::new() };
     let setup = Setup {
         kind: &kind,
         arch: std::env::consts::ARCH,
@@ -598,6 +615,7 @@ fn remember(app: &mut SolveApp, plan: &Plan) {
         memo.pinned = plan.version.clone();
         if let Some(latest) = app.updater.versions.latest() {
             memo.skipped = latest.version().to_string();
+            memo.pin_skipped = memo.skipped.clone();
         }
     }
 }
@@ -689,10 +707,19 @@ pub fn switch(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// Cancel the switch downloading. Its job stays until the worker has stopped ([`poll`]), so
+/// [`Versions::busy`] holds and no other switch or update starts beside it.
+pub fn cancel(app: &mut SolveApp) {
+    if let Some((_, progress)) = &app.updater.versions.job {
+        progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Use latest: end the pin and pick the newest release.
 pub fn use_latest(app: &mut SolveApp) {
     app.preferences.update.pinned.clear();
     app.preferences.update.skipped.clear();
+    app.preferences.update.pin_skipped.clear();
     app.preferences.update.remind_after = 0.0;
     if let Some(latest) = app.updater.versions.latest().map(|r| r.version().to_string())
         && !super::same_version(&latest, current_version())
@@ -750,7 +777,10 @@ pub fn control_list(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Resul
 
 /// `app.switch_version {version}`: open Versions with `version` picked and answer what switching
 /// to it does. Nothing starts until the user presses Switch in the window.
-pub fn control_switch(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
+pub fn control_switch(app: &mut SolveApp, ctx: &egui::Context, p: &Value, in_chat_turn: bool) -> Result<Value, String> {
+    // A session confined to folders (`--allow-path`) hears only of its own designs; the window
+    // still lists them all.
+    let scope = crate::control::request_scope_for_request(&app.session, "app.switch_version", p, in_chat_turn)?;
     if app.updater.versions.busy() {
         return Err("a switch is downloading; wait for it or cancel it in Help ▸ Versions".into());
     }
@@ -762,8 +792,13 @@ pub fn control_switch(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Res
     if app.updater.versions.rx.is_some() && app.updater.versions.find(version).is_none() {
         return Ok(json!({"loading": true, "hint": "the release list is still loading; ask again"}));
     }
-    let plan =
+    let mut plan =
         select(app, version).ok_or_else(|| format!("{version} is not in the release list (app.versions lists them; `more` reads older ones)"))?;
+    if let Some(scope) = &scope
+        && let Some(scoped) = plan_in(app, version, &|path| scope.check(path).is_ok())
+    {
+        plan = scoped;
+    }
     let mut out = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
     out["confirm"] = json!("the user confirms in Help ▸ Versions");
     Ok(out)
@@ -1004,11 +1039,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 app.updater.versions.installed = None;
             }
         }
-        (State::Downloading, ui_kit::Action::Cancel) => {
-            if let Some((_, progress)) = app.updater.versions.job.take() {
-                progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        (State::Downloading, ui_kit::Action::Cancel) => cancel(app),
         (_, ui_kit::Action::Cancel) => {
             app.updater.versions.open = false;
             app.updater.versions.notice = None;

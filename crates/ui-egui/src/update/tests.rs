@@ -2002,7 +2002,15 @@ fn each_installation_gets_its_own_way_to_switch() {
         "from the apt repository, an older release is held"
     );
     assert_eq!(command(&InstallKind::Rpm, &older), ["sudo dnf downgrade ./solidcraft-linux-x86_64.rpm"]);
-    assert_eq!(command(&InstallKind::Snap { store: true }, &older), ["sudo snap revert solidcraft", "sudo snap refresh --hold solidcraft"]);
+    // The Snap Store holds only the newest release (`snap revert` would go back one revision,
+    // whatever version that is): an older one is its downloaded `.snap`, the newest the store's.
+    assert_eq!(command(&InstallKind::Snap { store: true }, &older), ["sudo snap install --dangerous ./solidcraft-linux-x86_64.snap"]);
+    let mut newest = older.clone();
+    newest.tag = "v0.60.2".into();
+    assert_eq!(
+        command(&InstallKind::Snap { store: true }, &newest),
+        ["sudo snap refresh --unhold solidcraft", "sudo snap refresh --amend solidcraft"]
+    );
     assert_eq!(command(&InstallKind::Snap { store: false }, &older), ["sudo snap install --dangerous ./solidcraft-linux-x86_64.snap"]);
     assert_eq!(
         command(&InstallKind::Flatpak(APP_ID.into()), &older),
@@ -2159,6 +2167,115 @@ fn a_pin_hides_the_update_while_its_version_runs() {
     assert_eq!(m.pinned, "0.59.0");
     m.forget_other_pin("0.60.2");
     assert!(m.pinned.is_empty(), "a start of another version ends the pin");
+}
+
+/// A pin whose switch never happened (the quit to run the installer was cancelled, or a
+/// package-manager command was only copied) leaves this version running: at its next start the
+/// pin goes, and so does the skip it set, so the newest release is offered again. A version the
+/// user skipped themselves stays skipped.
+#[test]
+fn a_pin_forgets_the_skip_it_set() {
+    let r = release();
+    let newest = r.version().to_string();
+    let mut m = Memo { pinned: "0.8.0".into(), skipped: newest.clone(), pin_skipped: newest.clone(), ..Memo::default() };
+    assert!(!m.offers(&r, "0.9.0", 0.0), "skipped while the pin stands");
+    m.forget_other_pin("0.9.0");
+    assert!(m.pinned.is_empty() && m.skipped.is_empty() && m.pin_skipped.is_empty());
+    assert!(m.offers(&r, "0.9.0", 0.0), "the newest release is offered again");
+    // Skipped by the user after the pin was made: kept.
+    let mut m = Memo { pinned: "0.8.0".into(), skipped: newest.clone(), pin_skipped: newest, ..Memo::default() };
+    m.skip(&r);
+    m.forget_other_pin("0.9.0");
+    assert!(!m.offers(&r, "0.9.0", 0.0), "a version the user skipped stays skipped");
+}
+
+/// The same through Help ▸ Versions: a switch pins and skips; if this version starts again (the
+/// installer's quit was cancelled), the newest release's Update shows again.
+#[test]
+fn a_switch_that_never_ran_offers_the_newest_again_at_the_next_start() {
+    let (mut h, _dir, _target) = versions_window(b"the 0.59.0 AppImage");
+    h.call("ui.help", json!({"item": "versions"}));
+    h.frames(2);
+    h.call("app.switch_version", json!({"version": "0.59.0"}));
+    let ctx = h.ctx.clone();
+    versions::switch(&mut h.app, &ctx);
+    for _ in 0..500 {
+        versions::poll(&mut h.app);
+        if h.app.updater.versions.installed.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(h.app.preferences.update.skipped, "999.0.0");
+    let newest = h.app.updater.versions.latest().cloned().unwrap();
+    assert!(!h.app.preferences.update.offers(&newest, current_version(), f64::MAX));
+    // This version (not 0.59.0) starts again.
+    h.app.preferences.update.forget_other_pin(current_version());
+    assert!(h.app.preferences.update.offers(&newest, current_version(), f64::MAX), "the newest release is offered again");
+}
+
+/// A session confined to folders (`allow_paths`, an MCP `--allow-path`) hears only of its own
+/// designs from `app.switch_version`; the window still names every design it checked.
+#[test]
+fn a_confined_session_hears_only_of_its_own_designs() {
+    let (mut h, dir, _target) = versions_window(b"x");
+    let outside = dir.0.join("outside.sc");
+    std::fs::write(&outside, solidcraft_engine::io::write_design_container(&solidcraft_engine::doc::Document::new("o")).unwrap()).unwrap();
+    let inside_dir = dir.0.join("agent");
+    std::fs::create_dir_all(&inside_dir).unwrap();
+    let inside = inside_dir.join("inside.sc");
+    std::fs::write(&inside, solidcraft_engine::io::write_design_container(&solidcraft_engine::doc::Document::new("i")).unwrap()).unwrap();
+    h.app.home.recent = vec![outside.to_string_lossy().to_string(), inside.to_string_lossy().to_string()];
+    h.call("ui.help", json!({"item": "versions"}));
+    h.frames(2);
+    let plan = h.call("app.switch_version", json!({"version": "0.59.0", "allow_paths": [inside_dir.to_string_lossy()]}))["result"].clone();
+    let named: Vec<&str> = plan["designs"].as_array().unwrap().iter().map(|d| d["path"].as_str().unwrap()).collect();
+    assert_eq!(named, [inside.to_string_lossy().as_ref()], "only the design inside its folder");
+    let shown: Vec<String> = h.app.updater.versions.plan.as_ref().unwrap().designs.iter().map(|d| d.path.clone()).collect();
+    assert_eq!(shown.len(), 2, "the window names both: {shown:?}");
+}
+
+/// Cancel keeps the switch busy until its worker has stopped, so a second Switch can't start
+/// beside it; a cancelled switch shows nothing and changes nothing.
+#[test]
+fn a_cancelled_switch_stays_busy_until_its_worker_stops() {
+    let (mut h, _dir, target) = versions_window(b"the 0.59.0 AppImage");
+    let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wait = go.clone();
+    let sums = format!(
+        "{}  {}\n",
+        install_hex(b"the 0.59.0 AppImage"),
+        asset_name(&InstallKind::AppImage(target.clone()), std::env::consts::ARCH, "").unwrap()
+    );
+    h.app.services.http_get = Some(Arc::new(move |_| {
+        while !wait.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Ok(sums.clone().into_bytes())
+    }));
+    h.call("ui.help", json!({"item": "versions"}));
+    h.frames(2);
+    h.call("app.switch_version", json!({"version": "0.59.0"}));
+    let ctx = h.ctx.clone();
+    versions::switch(&mut h.app, &ctx);
+    assert!(h.app.updater.versions.busy());
+    versions::cancel(&mut h.app);
+    for _ in 0..5 {
+        versions::poll(&mut h.app);
+    }
+    assert!(h.app.updater.versions.busy(), "busy while the worker still runs");
+    go.store(true, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..500 {
+        versions::poll(&mut h.app);
+        if !h.app.updater.versions.busy() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!h.app.updater.versions.busy(), "free once the worker stopped");
+    assert!(h.app.updater.versions.installed.is_none(), "a cancel shows no result");
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    assert!(h.app.preferences.update.pinned.is_empty() && h.app.preferences.update.skipped.is_empty());
 }
 
 /// Versions open on an AppImage whose host downloads `payload`, with [`release_list`] as the list.

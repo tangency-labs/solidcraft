@@ -89,8 +89,11 @@ nothing changes until you press **Switch to …**.
   designs and settings live elsewhere and stay.
 - **Flatpak, Snap, `.deb`, `.rpm`:** your package manager owns the copy, so the window shows the
   commands, with Copy: `sudo apt install --allow-downgrades ./…deb`, `sudo dnf downgrade ./…rpm`,
-  `sudo snap revert solidcraft` with `sudo snap refresh --hold solidcraft`, or
-  `flatpak install --reinstall ./…flatpak` with `flatpak mask io.tangencylabs.solidcraft`. The
+  `sudo snap install --dangerous ./…snap` (the Snap Store has only the newest release; going
+  back to it is `sudo snap refresh --amend solidcraft`), or
+  `flatpak install --reinstall ./…flatpak` with `flatpak mask io.tangencylabs.solidcraft`. From
+  SolidCraft's apt repository, going back also holds the package (`sudo apt-mark hold solidcraft`)
+  so `apt upgrade` doesn't undo it. The
   Flatpak has no network access, so it can't list releases: download the `.flatpak` from the
   release page.
 - **`.tar.gz`:** download the version's archive and unpack it over your copy.

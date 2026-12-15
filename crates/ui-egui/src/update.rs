@@ -666,6 +666,9 @@ pub struct Memo {
     /// Help ▸ Versions switched to this version: while it runs, no update is offered (Use latest
     /// in that window ends it). Cleared at a start of any other version.
     pub pinned: String,
+    /// The version the pin skipped (the newest when it was made, for builds that know only
+    /// "Skip this version"): forgotten with the pin, unless the user skipped it themselves since.
+    pub pin_skipped: String,
 }
 
 impl Memo {
@@ -697,11 +700,17 @@ impl Memo {
     pub fn forget_other_pin(&mut self, current: &str) {
         if !self.pinned.is_empty() && !self.pinned_to(current) {
             self.pinned.clear();
+            if !self.pin_skipped.is_empty() && same_version(&self.skipped, &self.pin_skipped) {
+                self.skipped.clear();
+            }
+            self.pin_skipped.clear();
         }
     }
 
     pub fn skip(&mut self, release: &Release) {
         self.skipped = release.version().to_string();
+        // Skipped by the user: no pin forgets it.
+        self.pin_skipped.clear();
     }
 
     pub fn remind_later(&mut self, now: f64) {
@@ -826,6 +835,8 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if app.updater.launch.is_some() && app.docs.quitting.is_none() && !app.quit_requested {
         app.updater.launch = None;
         app.updater.graphics_restart = false;
+        // A Versions switch whose installer never ran: this version keeps running, unpinned.
+        app.preferences.update.forget_other_pin(current_version());
     }
     if !app.updater.started {
         app.updater.started = true;
@@ -841,6 +852,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
                 // The switch didn't happen: nothing is pinned or skipped for it.
                 app.preferences.update.pinned.clear();
                 app.preferences.update.skipped.clear();
+                app.preferences.update.pin_skipped.clear();
             }
             if let Some(list) = std::env::var_os("SOLIDCRAFT_VERSIONS_FEED").and_then(|path| versions::read_feed(Path::new(&path))) {
                 app.updater.versions.feed = Some(list);
@@ -1033,6 +1045,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     app.updater.job = Some((rx, progress.clone()));
     // Updating to the newest release ends a pin to an older one (Help ▸ Versions).
     app.preferences.update.pinned.clear();
+    app.preferences.update.pin_skipped.clear();
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = ctx.clone();
