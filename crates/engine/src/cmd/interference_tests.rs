@@ -1889,15 +1889,24 @@ fn the_work_of_a_repeated_call_falls_by_a_large_factor() {
     assert_eq!(warm, (0, 0));
 }
 
-/// Pairs the time budget left are never kept: the next call checks them. The contact test that
-/// cleared a pair is complete, and kept.
+/// A spent budget leaves all cold pairs unchecked. A completed contact answer can still be reused
+/// when a later call has no time to check the other pairs.
 #[test]
 fn pairs_the_budget_left_are_checked_next_time() {
     let mut s = three_cubes_and_two_cylinders();
-    let (cut, spent) = cost(&mut s, &json!({"budget_s": 1e-12}));
+    let budget = json!({"budget_s": 1e-12});
+    let cut = now(&mut s, &budget);
+    assert_eq!((&cut["pairs_not_checked"], &cut["budget_exceeded"]), (&json!(3), &json!(true)), "{cut}");
+    assert_eq!(kept(&s), 0, "no contact finished");
+
+    // The cylinders' boxes overlap, but the center distance sqrt(9² + 9²) exceeds their combined radii of 10 mm.
+    let clear = now(&mut s, &json!({"bodies": ["C1", "C2"]}));
+    assert_eq!(clear["pairs_cleared"], 1, "{clear}");
+    assert_eq!(kept(&s), 1, "only the cleared pair");
+    let (cut, spent) = cost(&mut s, &budget);
     assert_eq!((&cut["pairs_not_checked"], &cut["budget_exceeded"]), (&json!(2), &json!(true)), "{cut}");
-    assert_eq!(spent, (3, 2));
-    assert_eq!(answer(&cut), answer(&old(&mut s, &json!({"budget_s": 1e-12}))));
+    assert_eq!(cut["pairs_cleared"], 1, "{cut}");
+    assert_eq!(spent, (2, 2));
     assert_eq!(kept(&s), 1, "only the cleared pair");
     // The two pairs the budget left are tested and intersected, the cleared one is not.
     let (cold, warm) = same_twice(&mut s, &json!({}));
