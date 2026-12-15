@@ -2085,6 +2085,19 @@ fn ruled_with_proved_analytic(
     cone: bool,
     tol: f64,
 ) -> Result<Surface> {
+    // Where the recogniser proves no plane, the plane the rails' nets lie in (a step wall's
+    // trapezoid, a triangle to an apex): a step wall records 0 for a plane, so only a net flat
+    // to rounding is taken there; a corner step (no cone) records `tol`, so `tol` is.
+    let mut net = rail_net_points(&r1)?;
+    net.extend(rail_net_points(&r2)?);
+    let flat_within = if cone {
+        64.0 * f64::EPSILON
+            * net.iter().fold(1.0_f64, |m, p| {
+                m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+            })
+    } else {
+        tol
+    };
     let ruled = BSplineSurface::create_ruled_surface(&r1, &r2, SurfParamType::U)?;
     let mid_u = ruled.natural_uv_domain().u_interval().mid();
     let mid_iso = ruled.create_iso_parametric_curve(
@@ -2140,12 +2153,95 @@ fn ruled_with_proved_analytic(
             if proved {
                 Ok(analytic)
             } else {
-                Ok(surf)
+                Ok(plane_of_ruled_net(&net, flat_within, tol)?.unwrap_or(surf))
             }
         }
         Err(e) if e.is_cancelled() => Err(e),
-        Ok(_) | Err(_) => Ok(surf),
+        Ok(_) | Err(_) => Ok(plane_of_ruled_net(&net, flat_within, tol)?.unwrap_or(surf)),
     }
+}
+
+/// The Euclidean control points of `rail`.
+///
+/// # Errors
+///
+/// Propagates the rail's NURB access errors.
+fn rail_net_points(rail: &BSplineCurve) -> Result<Vec<Point3>> {
+    let rational = rail.is_rational()?;
+    Ok(rail
+        .nurb_ref()?
+        .cpts()
+        .iter()
+        .map(|c| {
+            if rational && c.w != 0.0 {
+                Point3::new(c.x / c.w, c.y / c.w, c.z / c.w)
+            } else {
+                Point3::new(c.x, c.y, c.z)
+            }
+        })
+        .collect())
+}
+
+/// The plane through the control points `net` of a ruled surface's two rails, when every one
+/// is within `flat_within` of it, else `None` (also for a net with no two directions). A ruled
+/// surface lies in the convex hull of its control points (weights positive), so it lies within
+/// `flat_within` of the plane: the plane is made from the points rather than recognised from
+/// the net, whose recogniser needs square corners (a trapezoid or a rail collapsed onto an
+/// apex has none) and which the kernel's face caches would otherwise subdivide. Its frame is the
+/// first point, the direction to the point furthest from it and the square direction towards
+/// the point furthest off that line; its domain is the points' box in that frame widened by
+/// `tol`, so it covers every trim; it carries its NURB (the bilinear net over the domain).
+///
+/// # Errors
+///
+/// Propagates the plane's NURB construction errors.
+fn plane_of_ruled_net(net: &[Point3], flat_within: f64, tol: f64) -> Result<Option<Surface>> {
+    let Some(&origin) = net.first() else {
+        return Ok(None);
+    };
+    let far = net
+        .iter()
+        .copied()
+        .max_by(|a, b| a.distance(origin).total_cmp(&b.distance(origin)));
+    let Some(far) = far else {
+        return Ok(None);
+    };
+    let len = far.distance(origin);
+    if !len.is_finite() || len <= tol {
+        return Ok(None);
+    }
+    let x = (far - origin) * (1.0 / len);
+    let off = |p: Point3| {
+        let d = p - origin;
+        d - x * d.dot(x)
+    };
+    let side = net
+        .iter()
+        .copied()
+        .map(off)
+        .max_by(|a, b| a.length().total_cmp(&b.length()));
+    let Some(side) = side else {
+        return Ok(None);
+    };
+    let h = side.length();
+    if !h.is_finite() || h <= tol {
+        return Ok(None);
+    }
+    let y = side * (1.0 / h);
+    let n = x.cross(y);
+    let (mut u0, mut v0, mut u1, mut v1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for &p in net {
+        let d = p - origin;
+        if d.dot(n).abs() > flat_within {
+            return Ok(None);
+        }
+        let (u, v) = (d.dot(x), d.dot(y));
+        (u0, v0, u1, v1) = (u0.min(u), v0.min(v), u1.max(u), v1.max(v));
+    }
+    let domain = Extent2d::from_bounds(u0 - tol, v0 - tol, u1 + tol, v1 + tol);
+    let mut plane = Plane::new(origin, x, y, Vec2::new(1.0, 1.0), &domain);
+    plane.make_nurb()?;
+    Ok(Some(Surface::from(plane)))
 }
 
 /// One side of a lamina corner step (#32027): the free mitre segment between the two walls'
@@ -2163,10 +2259,10 @@ pub enum CornerStepRail {
     Apex(Point3),
 }
 
-/// The surface of a lamina corner step (#32027): the plane of a straight segment and an apex
-/// (made directly, [`straight_step_plane`]), else the ruled surface between its two sides (to
+/// The surface of a lamina corner step (#32027): the ruled surface between its two sides (to
 /// the apex where one side is a single corner), adopting a `Plane` by the same proof as a step
-/// wall ([`build_step_wall_surface`]). A plane proved on the boundary rulings holds along each
+/// wall ([`build_step_wall_surface`]), or the plane its net lies in
+/// ([`plane_of_ruled_net`]; a straight segment and an apex always do). A plane proved on the boundary rulings holds along each
 /// ruling within the proof's `tol` (the distance is affine along a line), which the step
 /// records as its tolerance; a proved cone would not be enclosed that way, so none is adopted.
 ///
@@ -2196,9 +2292,6 @@ pub fn build_corner_step_surface(
         ),
         (CornerStepRail::Segment { curve, interval }, CornerStepRail::Apex(apex))
         | (CornerStepRail::Apex(apex), CornerStepRail::Segment { curve, interval }) => {
-            if let Some(plane) = straight_step_plane(k, curve, *interval, *apex, tol)? {
-                return Ok(plane);
-            }
             let rail = curve_to_bspline_rail(k, curve, *interval)?;
             let collapsed = collapsed_rail(&rail, *apex)?;
             return ruled_with_proved_analytic(k, rail, collapsed, Some(*apex), false, tol);
@@ -2210,51 +2303,6 @@ pub fn build_corner_step_surface(
         }
     };
     ruled_with_proved_analytic(k, r1, r2, None, false, tol)
-}
-
-/// The plane of a corner step from a straight segment (a `Line`) to `apex` off its line: the
-/// triangle is exactly planar, so the plane is made through the segment's ends and the apex
-/// rather than recognised from the ruled net (whose rail collapsed onto the apex has no
-/// tangent there, which the recogniser needs). Its frame is the segment's direction and the
-/// apex's offset square to it, and its domain is the triangle's box widened by `tol`, so it
-/// covers the step's trims. `None` for a curved segment, a segment no longer than `tol`, or an
-/// apex within `tol` of the segment's line (the ruled surface is kept).
-///
-/// # Errors
-///
-/// Propagates curve evaluation errors.
-fn straight_step_plane(
-    k: &Kernel,
-    curve: &Curve,
-    interval: Extent1d,
-    apex: Point3,
-    tol: f64,
-) -> Result<Option<Surface>> {
-    if !matches!(curve.kind(), CurveKind::Line(_)) {
-        return Ok(None);
-    }
-    let p0 = curve.evaluate_point(k, interval.min())?;
-    let p1 = curve.evaluate_point(k, interval.max())?;
-    let along = p1 - p0;
-    let len = along.length();
-    if !len.is_finite() || len <= tol {
-        return Ok(None);
-    }
-    let x = along * (1.0 / len);
-    let to_apex = apex - p0;
-    let ax = to_apex.dot(x);
-    let square = to_apex - x * ax;
-    let h = square.length();
-    if !h.is_finite() || h <= tol {
-        return Ok(None);
-    }
-    let y = square * (1.0 / h);
-    let domain = Extent2d::from_bounds(ax.min(0.0) - tol, -tol, ax.max(len) + tol, h + tol);
-    // With its NURB (the bilinear net over the domain), as a recognised plane carries one: the
-    // arrangement's surface caches read the net.
-    let mut plane = Plane::new(p0, x, y, Vec2::new(1.0, 1.0), &domain);
-    plane.make_nurb()?;
-    Ok(Some(Surface::from(plane)))
 }
 
 /// `rail` collapsed onto `apex`: the same degree, knots and weights, every control point at
