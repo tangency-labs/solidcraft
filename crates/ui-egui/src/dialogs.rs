@@ -9938,8 +9938,7 @@ pub struct SectionDraft {
 
 /// The same cut, up to rounding.
 fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
-    let tol = 1e-9 * (1.0 + a.0.len().max(b.0.len()));
-    (a.0 - b.0).len() <= tol && (a.1 - b.1).len() <= 1e-9
+    cad_geom::plane_geom::same_cut(a, b)
 }
 
 /// Placement used to edit a definition in the selected authoring occurrence.
