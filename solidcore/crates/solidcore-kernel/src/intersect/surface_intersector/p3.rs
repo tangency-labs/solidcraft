@@ -411,8 +411,21 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             {
                 continue;
             }
-            // the branch the trace is on, not the one the junction's values name
-            *end_tsp.crv_deriv_mut() = tangent / len;
+            // the branch the trace is on, not the one the junction's values name: the trace's
+            // tangent at `prev` reflected across the chord to the end, the end tangent of a
+            // circular arc through both (exact there, and the same tangent on a straight run).
+            // `prev`'s own tangent at the end bent a curved branch's last span: on two sweeps
+            // of one circle meeting past their tangent point (#17223's test), a 0.66 mm chord
+            // of a 20 mm arc came out 0.01004 off, over the body's 0.01 tolerance.
+            let start = tangent / len;
+            let chord = end_tsp.crv_pos() - prev_tsp.crv_pos();
+            let chord_len = chord.length();
+            *end_tsp.crv_deriv_mut() = if chord_len > EFF_ZERO {
+                let along = chord / chord_len;
+                along * (2.0 * along.dot(start)) - start
+            } else {
+                start
+            };
             if ignored(super::p2::drop_crv_deriv(&mut end_tsp))?.is_none() {
                 continue;
             }
