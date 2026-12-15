@@ -2400,7 +2400,7 @@ mod tests {
             ("surface.fair", json!({"type":"surface_fair", "body":"A", "tolerance":"0.001"})),
             (
                 "surface.rebuild",
-                json!({"type":"surface_rebuild", "body":"A", "faces":[{"pick":[0,0,0],"face":""}], "degree":{"u":3,"v":3}, "spans":{"u":4,"v":4}, "tolerance":"0.01"}),
+                json!({"type":"surface_rebuild", "body":"A", "faces":[[0,0,0]], "degree":{"u":3,"v":3}, "spans":{"u":4,"v":4}, "tolerance":"0.01"}),
             ),
             (
                 "surface.from_net",
