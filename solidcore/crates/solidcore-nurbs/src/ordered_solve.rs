@@ -141,7 +141,21 @@ impl Band {
 
     /// Factor the band in place by rows. Each update visits contiguous entries
     /// and subtracts the preceding rows in their original order.
-    pub fn factor_rows(mut self) -> Result<Band> {
+    ///
+    /// A band with [`SHARED_WORK`] or more work is factored over threads
+    /// ([`Band::factor_shared`]), to the same bits.
+    pub fn factor_rows(self) -> Result<Band> {
+        let copies = solidcore_par::threads().min(MAX_SHARED_COPIES);
+        let work = self.n.saturating_mul(self.bw).saturating_mul(self.bw);
+        if copies > 1 && work >= SHARED_WORK {
+            return self.factor_shared(copies);
+        }
+        self.factor_alone()
+    }
+
+    /// [`Band::factor_rows`] on the calling thread: each row's square root
+    /// taken, then the row subtracted from every later row it reaches.
+    fn factor_alone(mut self) -> Result<Band> {
         let (n, bw) = (self.n, self.bw);
         let w = bw + 1;
         let mut row = filled(w, 0.0)?;
@@ -179,6 +193,98 @@ impl Band {
         Ok(self)
     }
 
+    /// [`Band::factor_alone`] over up to `copies` threads ([`solidcore_par::run`]), to the
+    /// same bits: the rows are taken in blocks of [`BLOCK`], and each block, once every
+    /// earlier block is factored and subtracted from it, is factored as
+    /// [`Band::factor_alone`] factors its rows. An entry is changed by the same
+    /// subtractions in the same order (the earlier rows' in row order, then its row's
+    /// division), whichever thread makes them; threads only change different blocks at
+    /// once. Each thread takes whatever block can go on next, the lowest first, so the
+    /// factor is made however many of the copies run at once (one copy makes it all).
+    fn factor_shared(mut self, copies: usize) -> Result<Band> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{PoisonError, RwLock};
+        let (n, bw) = (self.n, self.bw);
+        let w = bw + 1;
+        let blocks = n.div_ceil(BLOCK);
+        // (a block's rows reach at most this many blocks past it)
+        let reach = bw.div_ceil(BLOCK);
+        let cells: Vec<RwLock<Cell<'_>>> = self
+            .a
+            .chunks_mut(BLOCK * w)
+            .map(|rows| RwLock::new(Cell { rows, applied: 0 }))
+            .collect();
+        if cells.len() != blocks || n == 0 {
+            return refuse(LinearSolveFailure::InvalidShape);
+        }
+        let factored: Vec<AtomicBool> = (0..blocks).map(|_| AtomicBool::new(false)).collect();
+        let front = AtomicUsize::new(0);
+        let singular = AtomicBool::new(false);
+        let done = |b: usize| factored.get(b).is_some_and(|f| f.load(Ordering::Acquire));
+        let take = |_copy: usize| {
+            let mut idle = 0u32;
+            loop {
+                let first = front.load(Ordering::Acquire);
+                if first >= blocks || singular.load(Ordering::Relaxed) {
+                    return;
+                }
+                let mut moved = false;
+                for b in first..(first + reach + 1).min(blocks) {
+                    if done(b) {
+                        continue;
+                    }
+                    let Some(Ok(mut cell)) = cells.get(b).map(RwLock::try_write) else {
+                        continue;
+                    };
+                    let cell = &mut *cell;
+                    // Every factored block not yet subtracted, in order.
+                    while cell.applied < b && done(cell.applied) {
+                        let p = cell.applied;
+                        if p + reach >= b {
+                            let Some(panel) = cells.get(p) else { return };
+                            let panel = panel.read().unwrap_or_else(PoisonError::into_inner);
+                            subtract_block(panel.rows, p * BLOCK, cell.rows, b * BLOCK, n, bw);
+                        }
+                        cell.applied += 1;
+                        moved = true;
+                    }
+                    if cell.applied == b {
+                        if factor_block(cell.rows, b * BLOCK, n, bw).is_err() {
+                            singular.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        // (and never again: a thread that saw it not yet factored may take
+                        // it next)
+                        cell.applied = b + 1;
+                        if let Some(f) = factored.get(b) {
+                            f.store(true, Ordering::Release);
+                        }
+                        // (blocks are factored in order: this one was the first not yet)
+                        front.store(b + 1, Ordering::Release);
+                        moved = true;
+                    }
+                }
+                if moved {
+                    idle = 0;
+                } else if idle < 64 {
+                    idle += 1;
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        };
+        let finished = solidcore_par::run("solidcore-band", copies.min(blocks), &take);
+        drop(cells);
+        if singular.load(Ordering::Relaxed) {
+            return refuse(LinearSolveFailure::FitSingular);
+        }
+        if finished.iter().any(|f| !f) || front.load(Ordering::Acquire) < blocks {
+            return refuse(LinearSolveFailure::InvalidShape);
+        }
+        Ok(self)
+    }
+
     /// Solve `Uᵀ·U·x = b` with a factor from [`Band::factor_rows`].
     pub fn substitute(&self, mut b: Vec<f64>) -> Result<Vec<f64>> {
         let (n, bw) = (self.n, self.bw);
@@ -209,6 +315,93 @@ impl Band {
         }
         Ok(b)
     }
+}
+
+/// Rows in a block of [`Band::factor_shared`]: small, so that the next block is
+/// factored soon after the one before it (the threads wait on that chain).
+const BLOCK: usize = 8;
+
+/// Work (rows times the half-bandwidth squared) from which [`Band::factor_rows`]
+/// shares a band over threads: a fill's grid of 64 spans (about 4500 rows, half-bandwidth
+/// 200) and up; below it, starting the threads costs about what they save.
+const SHARED_WORK: usize = 1 << 27;
+
+/// Most threads [`Band::factor_shared`] takes: past this many, they mostly wait for the
+/// chain of blocks.
+const MAX_SHARED_COPIES: usize = 16;
+
+/// A block of [`Band::factor_shared`]: its rows, and how many blocks before it have been
+/// subtracted from them.
+struct Cell<'a> {
+    rows: &'a mut [f64],
+    applied: usize,
+}
+
+/// Subtract the factored rows `panel` (rows from `p0`) from the rows `rows` (from `b0`,
+/// after the panel's), each panel row in order as [`Band::factor_alone`] subtracts it.
+fn subtract_block(panel: &[f64], p0: usize, rows: &mut [f64], b0: usize, n: usize, bw: usize) {
+    let w = bw + 1;
+    let held = rows.len() / w;
+    for (i, urow) in panel.chunks_exact(w).enumerate() {
+        let r = p0 + i;
+        let end = (r + bw + 1).min(n);
+        for s in b0.max(r + 1)..end.min(b0 + held) {
+            let us = urow.get(s - r).copied().unwrap_or(0.0);
+            if us == 0.0 {
+                continue;
+            }
+            let len = end - s;
+            let at = (s - b0) * w;
+            let (Some(dst), Some(src)) = (rows.get_mut(at..at + len), urow.get(s - r..s - r + len))
+            else {
+                continue;
+            };
+            for (x, y) in dst.iter_mut().zip(src) {
+                *x -= us * y;
+            }
+        }
+    }
+}
+
+/// Factor the block `rows` (rows from `r0`), every earlier block already subtracted from
+/// it, as [`Band::factor_alone`] factors those rows: each row's square root taken, then the
+/// row subtracted from the later rows of the block it reaches.
+fn factor_block(rows: &mut [f64], r0: usize, n: usize, bw: usize) -> Result<()> {
+    let w = bw + 1;
+    let held = rows.len() / w;
+    let mut row = filled(w, 0.0)?;
+    for i in 0..held {
+        let r = r0 + i;
+        let Some(here) = rows.get_mut(i * w..i * w + w) else {
+            return refuse(LinearSolveFailure::InvalidShape);
+        };
+        let d = here.first().copied().unwrap_or(0.0);
+        if d.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return refuse(LinearSolveFailure::FitSingular);
+        }
+        let d = d.sqrt();
+        for (k, x) in here.iter_mut().enumerate() {
+            *x = if k == 0 { d } else { *x / d };
+        }
+        row.copy_from_slice(here);
+        let end = (r + bw + 1).min(n);
+        for s in r + 1..end.min(r0 + held) {
+            let us = row.get(s - r).copied().unwrap_or(0.0);
+            if us == 0.0 {
+                continue;
+            }
+            let len = end - s;
+            let at = (s - r0) * w;
+            let (Some(dst), Some(src)) = (rows.get_mut(at..at + len), row.get(s - r..s - r + len))
+            else {
+                return refuse(LinearSolveFailure::InvalidShape);
+            };
+            for (x, y) in dst.iter_mut().zip(src) {
+                *x -= us * y;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The normal equations' matrix: banded where the band is narrow against the size, else dense.
@@ -547,3 +740,7 @@ fn cholesky(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
     }
     Ok(b)
 }
+
+#[cfg(test)]
+#[path = "ordered_solve_tests.rs"]
+mod tests;
