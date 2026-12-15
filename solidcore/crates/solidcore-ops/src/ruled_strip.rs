@@ -93,21 +93,27 @@ pub enum Refused {
 /// when that lies between the longest strip missed and it; else halved (at most
 /// [`FOLD_HALVINGS`] times) until one builds. One that the target misses short of a strip too
 /// long is lengthened again by bisection between the two (at most [`FOLD_BISECTIONS`] times; a
-/// strip that fails to build there is nearly too long, and is taken as too long). The strip at
-/// the length the kernel names that the target misses is folded: no longer one builds. So only
-/// a target the strip reaches before it is too long is accepted, and a first length past the
-/// target costs nothing but the cut, one short of it a doubling or two.
+/// strip that fails to build there, or at the length the kernel names, is nearly too long, and
+/// is taken as too long). The length the kernel names is one it builds at, not always the
+/// longest (found by halving, say): one the target misses is bisected from like any other. So
+/// only a target the strip reaches before it is too long is accepted, and a first length past
+/// the target costs nothing but the cut, one short of it a doubling or two. A `longest` that is
+/// not a positive finite length builds nothing: the target is missed.
 ///
 /// With `first` at `longest` this is the search from the longest strip down.
 ///
 /// # Errors
-/// The first error of `attempt` that is not too long, before any bisection.
+/// The first error of `attempt` that is not too long, before any bisection or the length the
+/// kernel names.
 pub fn up_to_target<T, E>(
     first: f64,
     longest: f64,
     mut attempt: impl FnMut(f64) -> Result<Option<T>, E>,
     classify: impl Fn(&E) -> Refused,
 ) -> Result<Reach<T>, E> {
+    if !(longest.is_finite() && longest > 0.0) {
+        return Ok(Reach::Missed);
+    }
     let mut length = if first.is_finite() && first > 0.0 && first < longest {
         first
     } else {
@@ -122,10 +128,6 @@ pub fn up_to_target<T, E>(
         match attempt(length) {
             Ok(Some(cut)) => return Ok(Reach::Cut(cut)),
             Ok(None) => {
-                if named {
-                    // the longest the kernel names builds and misses: no longer one builds
-                    return Ok(Reach::Folded);
-                }
                 missed = Some(length);
                 if too_long.is_some() {
                     break;
@@ -136,8 +138,11 @@ pub fn up_to_target<T, E>(
                 length = kernel::doubled_length(length).min(longest);
             }
             Err(e) => {
-                let Refused::TooLong { largest } = classify(&e) else {
-                    return Err(e);
+                let largest = match classify(&e) {
+                    Refused::TooLong { largest } => largest,
+                    // a strip that fails at the length the kernel names is nearly too long
+                    Refused::Other if named => None,
+                    Refused::Other => return Err(e),
                 };
                 too_long = Some(length);
                 let floor = missed.unwrap_or(0.0);
@@ -319,9 +324,10 @@ mod tests {
 
     /// A strip refused past 11.5 that names 11.5 (a pole's arc, a turn): from 2000 the target 10
     /// out is cut at the length named (2 tries, no halving); one 14 out, missed at the length
-    /// named, is past what builds (2 tries). From 1 long, lengthened to 16 and refused, the
-    /// length named is tried before any bisection (6 tries). A named length past the strip
-    /// refused, or short of one missed, is not tried: the search halves or bisects as for a fold.
+    /// named, is bisected for between 11.5 and 2000, every length refused, and is past what
+    /// builds (2 + 24 tries). From 1 long, lengthened to 16 and refused, the length named is
+    /// tried before any bisection (6 tries). A named length past the strip refused, or short of
+    /// one missed, is not tried: the search halves or bisects as for a fold.
     #[test]
     fn a_length_the_kernel_names_is_tried_once() {
         let n = std::cell::Cell::new(0);
@@ -329,7 +335,7 @@ mod tests {
         assert_eq!((got, n.get()), (Ok(Reach::Cut(10.0)), 2));
         let n = std::cell::Cell::new(0);
         let got = up_to_target(2000.0, 2000.0, counted(&n, named(11.5, 14.0)), too_long);
-        assert_eq!((got, n.get()), (Ok(Reach::Folded), 2));
+        assert_eq!((got, n.get()), (Ok(Reach::Folded), 2 + FOLD_BISECTIONS));
         let n = std::cell::Cell::new(0);
         let got = up_to_target(1.0, 2000.0, counted(&n, named(11.5, 10.0)), too_long);
         assert_eq!((got, n.get()), (Ok(Reach::Cut(10.0)), 6));
@@ -345,6 +351,73 @@ mod tests {
             up_to_target(2000.0, 2000.0, past, too_long),
             Ok(Reach::Cut(10.0))
         );
+    }
+
+    /// The length the kernel names is one that builds, not always the longest (one found by
+    /// halving): a strip refused past 13 that names 11.5 reaches a target 12 out, past the length
+    /// named, by bisection between 11.5 (missed) and the length refused: from 2000, 2000 and 11.5
+    /// then 1005.75, 508.625, ... 13.4419, 12.4709 (13 tries); from 1, lengthened 1 ... 16 then
+    /// 11.5, 13.75, 12.625 (8 tries).
+    #[test]
+    fn a_target_past_the_length_the_kernel_names_is_bisected_for() {
+        let under = |l: f64| -> Result<Option<f64>, Option<f64>> {
+            if l > 13.0 {
+                Err(Some(11.5))
+            } else {
+                Ok((l >= 12.0).then_some(12.0))
+            }
+        };
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(2000.0, 2000.0, counted(&n, under), too_long);
+        assert_eq!((got, n.get()), (Ok(Reach::Cut(12.0)), 13));
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(1.0, 2000.0, counted(&n, under), too_long);
+        assert_eq!((got, n.get()), (Ok(Reach::Cut(12.0)), 8));
+    }
+
+    /// A strip that fails to build at the length the kernel names (refused past 11.5, naming
+    /// 11.5, and failing at 11.5 itself: a sheet closing on itself at a full turn) is nearly too
+    /// long, as one failing in a bisection is: the target 11 out is bisected for below it. From 1:
+    /// 1, 2, 4, 8, 16, 11.5, then 9.75, 10.625, 11.0625 (9 tries); from 2000: 2000, 11.5, halved
+    /// to 5.75, then 8.625, 10.0625, 10.78125, 11.140625 (7 tries). Any other failure, at a
+    /// length the kernel did not name, is the answer (1 try).
+    #[test]
+    fn a_failure_at_the_length_the_kernel_names_is_taken_as_too_long() {
+        // Err(Some(named)): too long; Err(None): any other failure
+        let edge = |l: f64| -> Result<Option<f64>, Option<f64>> {
+            if l > 11.5 {
+                Err(Some(11.5))
+            } else if l == 11.5 {
+                Err(None)
+            } else {
+                Ok((l >= 11.0).then_some(11.0))
+            }
+        };
+        let classify = |e: &Option<f64>| match e {
+            Some(l) => Refused::TooLong { largest: Some(*l) },
+            None => Refused::Other,
+        };
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(1.0, 2000.0, counted(&n, edge), classify);
+        assert_eq!((got, n.get()), (Ok(Reach::Cut(11.0)), 9));
+        let n = std::cell::Cell::new(0);
+        let got = up_to_target(2000.0, 2000.0, counted(&n, edge), classify);
+        assert_eq!((got, n.get()), (Ok(Reach::Cut(11.0)), 7));
+        let n = std::cell::Cell::new(0);
+        let other = |_: f64| -> Result<Option<f64>, Option<f64>> { Err(None) };
+        let got = up_to_target(1.0, 2000.0, counted(&n, other), classify);
+        assert_eq!((got, n.get()), (Err(None), 1));
+    }
+
+    /// A longest length that is not a positive finite length builds nothing: the target is
+    /// missed, and no strip is tried (a NaN would otherwise double for ever).
+    #[test]
+    fn no_strip_is_tried_without_a_longest_length() {
+        for longest in [f64::NAN, 0.0, -1.0, f64::INFINITY] {
+            let n = std::cell::Cell::new(0);
+            let got = up_to_target(1.0, longest, counted(&n, named(11.5, 10.0)), too_long);
+            assert_eq!((got, n.get()), (Ok(Reach::Missed), 0), "{longest}");
+        }
     }
 
     #[test]

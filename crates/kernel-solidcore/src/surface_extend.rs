@@ -103,7 +103,8 @@ const MAX_DISTANCE: f64 = 1e6;
 const REACH: f64 = 50.0;
 /// The room an extension up to a target is first built with past the least length that can
 /// reach it ([`first_length`]): a path across a curved surface runs longer than the straight
-/// distance, by a quarter for a quarter turn of a cylinder (pi / 2 against sqrt 2, 1.11).
+/// distance (a quarter turn of a cylinder by pi / 2 against sqrt 2, 1.11 times), and a little
+/// more room saves a doubling.
 const FIRST_ROOM: f64 = 1.25;
 /// The shortest first length of an extension up to a target, in body sizes ([`first_length`]):
 /// a target the edges already reach, or nearly, is not searched for from nothing.
@@ -362,7 +363,15 @@ fn continued(
         for (&f, edges) in grow.iter().filter(|(f, _)| faces.contains(f)) {
             let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
             let points = edges.iter().map(|e| edge_middle(r, *e)).collect::<Result<Vec<_>>>()?;
-            let longer = one_face(&alone, &points, distances.get(&f).copied().unwrap_or(distance), mode)?;
+            let longer = match distances.get(&f) {
+                // a face moved on to meet its neighbour at a corner: refused as too far, it is
+                // refused at the distance asked, naming no distance of its own to build at
+                Some(&d) => one_face(&alone, &points, d, mode).map_err(|r| match r {
+                    Refusal::TooFar { at, why, .. } => Refusal::TooFar { at, distance, why, largest: None },
+                    r => r,
+                })?,
+                None => one_face(&alone, &points, distance, mode)?,
+            };
             added = added.saturating_add(longer.edge_count().saturating_sub(alone.edge_count()));
             pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
         }
@@ -480,11 +489,9 @@ fn corner_distances(
     let reach = body.size() * 0.05 + 1e-6;
     let (sb, _) = smlib_body_ordered(body)?;
     let moved = sb.extend_distances_at_corners(&points, reach, distance, how).map_err(|e| match e {
-        // a face's surface too far for the distance: typed, as one face's is ([`one_face`])
-        solidcraft_smlib::Error::ExtendTooFar { largest, why } => {
-            let at = points.first().map_or(Vec3::new(0.0, 0.0, 0.0), |p| Vec3::new(p[0], p[1], p[2]));
-            Refusal::TooFar { at, distance, why, largest }
-        }
+        // a face's surface too far for the distance: typed, as one face's is ([`one_face`]),
+        // at the faces' edges together, naming no distance (the faces move on by their own)
+        solidcraft_smlib::Error::ExtendTooFar { why, .. } => Refusal::TooFar { at: None, distance, why, largest: None },
         solidcraft_smlib::Error::Unported(why) => {
             KernelError::Invalid(format!("the extended faces can't meet at their corner: {why} (not supported yet)")).into()
         }
@@ -1115,7 +1122,7 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode) -> Attemp
         sheet = sheet.extend_sheet([p.x, p.y, p.z], reach, distance, how).map_err(|e| match e {
             // too far for the surface: the kernel's reason and the longest that works, kept
             // whole for a search for a length, worded where it is said ([`Refusal::error`])
-            solidcraft_smlib::Error::ExtendTooFar { largest, why } => Refusal::TooFar { at: *p, distance, why, largest },
+            solidcraft_smlib::Error::ExtendTooFar { largest, why } => Refusal::TooFar { at: Some(*p), distance, why, largest },
             e => Refusal::Other(one_face_error(e, *p, distance)),
         })?;
     }
@@ -1166,12 +1173,13 @@ fn one_face_error(e: solidcraft_smlib::Error, p: Vec3, distance: f64) -> KernelE
 /// its surface, as the kernel says why (typed, never told by its words), or any other.
 #[derive(Debug, Clone, PartialEq)]
 enum Refusal {
-    /// The kernel refused the edge at `at` continued `distance` as too far for its surface (a
+    /// The kernel refused the edge at `at` (the edges together: `None`) continued `distance` as
+    /// too far for its surface (a
     /// pole, an apex or a full turn reached, a weight vanishing, its length not measurable to the
     /// kernel's stop; a trimmed face's offset folding or leaving its surface, its grown trim
     /// running past the surface's continuation or across its outline): why, and the longest
     /// distance that works, when the kernel names one. A shorter extension may build.
-    TooFar { at: Vec3, distance: f64, why: ExtendRefusal, largest: Option<f64> },
+    TooFar { at: Option<Vec3>, distance: f64, why: ExtendRefusal, largest: Option<f64> },
     /// Any other failure, said as it is.
     Other(KernelError),
 }
@@ -1213,19 +1221,20 @@ impl Refusal {
     }
 }
 
-/// The edge at `at` continued `distance`, refused as too far for its surface for `why`, as the
-/// command says it ([`Refusal::error`]), with the longest distance that works, `largest`, where
-/// the kernel names one.
-fn too_far(at: Vec3, distance: f64, why: ExtendRefusal, largest: Option<f64>) -> KernelError {
+/// The edge at `at` (the edges, with no one edge) continued `distance`, refused as too far for
+/// its surface for `why`, as the command says it ([`Refusal::error`]), with the longest distance
+/// that works, `largest`, where the kernel names one.
+fn too_far(at: Option<Vec3>, distance: f64, why: ExtendRefusal, largest: Option<f64>) -> KernelError {
+    let edge = at.map_or_else(|| "the edges".to_string(), |at| format!("the edge at {at}"));
     let because = match why {
         ExtendRefusal::Folds => {
             return KernelError::Invalid(format!(
-                "the edge at {at} cannot be extended {distance} mm: the offset folds over itself: the distance is past the curve's radius of curvature on the surface"
+                "{edge} cannot be extended {distance} mm: the offset folds over itself: the distance is past the curve's radius of curvature on the surface"
             ));
         }
         ExtendRefusal::LeavesSurface => {
             return KernelError::Invalid(format!(
-                "the edge at {at} cannot be extended {distance} mm: the offset leaves the surface: a geodesic runs out of its parameter box"
+                "{edge} cannot be extended {distance} mm: the offset leaves the surface: a geodesic runs out of its parameter box"
             ));
         }
         ExtendRefusal::PastContinuation => {
@@ -1236,7 +1245,7 @@ fn too_far(at: Vec3, distance: f64, why: ExtendRefusal, largest: Option<f64>) ->
         }
         why => reason(why),
     };
-    KernelError::Invalid(format!("the surface cannot be extended {distance} mm past the edge at {at}: {because}{}", fit_note(largest)))
+    KernelError::Invalid(format!("the surface cannot be extended {distance} mm past {edge}: {because}{}", fit_note(largest)))
 }
 
 /// Why an extension is too far for its surface ([`ExtendRefusal`]), in the command's words.
@@ -1257,13 +1266,21 @@ fn reason(why: ExtendRefusal) -> &'static str {
 }
 
 /// The note naming the distance an extension refused as too far builds at, `largest`, where the
-/// kernel names one ([`solidcraft_kernel_api::fit::built_fit_note`]: read back by `named_fit`).
+/// kernel names one ([`solidcraft_kernel_api::fit::built_fit_note`]: read back by `named_fit`),
+/// rounded down to the note's micrometre ([`NOTE_STEP`]): the kernel names the bound itself (a
+/// pole, a full turn) and refuses a distance past it, so a distance rounded up would be refused.
 fn fit_note(largest: Option<f64>) -> String {
     largest
-        .filter(|l| l.is_finite() && *l > 0.0)
+        .filter(|l| l.is_finite())
+        .map(|l| (l / NOTE_STEP).floor() * NOTE_STEP)
+        .filter(|l| *l > 0.0)
         .map(|l| format!("; {}", solidcraft_kernel_api::fit::built_fit_note("distance", l)))
         .unwrap_or_default()
 }
+
+/// The step the note of a distance is printed to, in mm ([`solidcraft_kernel_api::fit::trimmed_mm`]:
+/// six places).
+const NOTE_STEP: f64 = 1e-6;
 
 /// An extension up to its `target` ("target", "body") that every length reaching it is too far
 /// for ([`searched`]), refused with the kernel's reason `r` and the distance it builds at, where
@@ -1286,9 +1303,10 @@ fn too_long(r: &Refusal) -> bool {
 /// The up-to search over `attempt` ([`solidcore_ops::ruled_strip::up_to_target`]), first
 /// `first` long and at most `longest` ([`first_length`]): a length the target misses lengthened,
 /// one too long ([`too_long`]) shortened, to the longest the kernel names as working where it
-/// names one. While it lengthens one again the search takes any failure as a fold (one so near
-/// its fold it cannot be built); any other failure met there is kept ([`kept_refusal`]) and said
-/// where no length cuts at the target, rather than told as a fold. Where every length reaching
+/// names one. While it lengthens one again, and at the length the kernel names, the search takes
+/// any failure as a fold (one so near its fold it cannot be built); any other failure met there
+/// is kept ([`kept_refusal`]) and said where no length cuts at the target, rather than told as a
+/// fold or as a distance it builds at. Where every length reaching
 /// the `target` is too far, that is said with the kernel's reason ([`short_of`]: the last
 /// refusal naming the distance it builds at, else the last). A failure of the work itself
 /// ([`halts`]: it was stopped, or the kernel failed inside) ends the search there: it is the
@@ -1338,25 +1356,25 @@ fn searched<T>(first: f64, longest: f64, target: &str, mut attempt: impl FnMut(f
 
 /// Where an extension up to `target` (a tool of a cut) is measured to for its first length
 /// ([`first_length`]): a plane itself; a face by its body's bounds (its surface extended may
-/// reach nearer: the search lengthens from there); `None` for a tool of curves, built at the
-/// longest first, as before.
-fn toward_tool(tool: &SplitTool) -> Result<Option<Toward>> {
+/// reach nearer than they do, and the first length then runs past it: the cut takes it there);
+/// `None` for a tool of curves, built at the longest first, as before.
+fn toward_tool(tool: &SplitTool) -> Option<Toward> {
     match tool {
         SplitTool::Plane(plane) => {
             let (o, n) = (plane.origin, plane.normal());
-            Ok(Some(Toward::Plane { origin: [o.x, o.y, o.z], normal: [n.x, n.y, n.z] }))
+            Some(Toward::Plane { origin: [o.x, o.y, o.z], normal: [n.x, n.y, n.z] })
         }
         SplitTool::Face { body, .. } => toward_body(body),
-        _ => Ok(None),
+        _ => None,
     }
 }
 
 /// Where an extension up to the whole of `target` is measured to: its bounds ([`first_length`]);
-/// `None` for a target with no solidcore form (a mesh, refused where it would cut).
-fn toward_body(target: &Body) -> Result<Option<Toward>> {
-    let Some(form) = target.ops_body() else { return Ok(None) };
-    let (lo, hi) = form.0.bounds().map_err(|e| failed("target bounds", e.to_string()))?;
-    Ok(Some(Toward::Box { lo, hi }))
+/// `None` for a target with no solidcore form (a mesh, refused where it would cut) or bounds
+/// that can't be found.
+fn toward_body(target: &Body) -> Option<Toward> {
+    let (lo, hi) = target.ops_body()?.0.bounds().ok()?;
+    Some(Toward::Box { lo, hi })
 }
 
 /// The first length of an extension of `body`'s edges `edges` (of `r`) up to a target at
@@ -1365,12 +1383,17 @@ fn toward_body(target: &Body) -> Result<Option<Toward>> {
 /// than the straight distance), at least [`FIRST_REACH`] body sizes; `longest` with nothing to
 /// measure to. The search goes on from it either way ([`searched`]): it only saves building an
 /// extension many times longer than the target needs, which a curved surface may not carry
-/// (round past a full turn, past a pole) or SMLib's check refuse (#32273).
-fn first_length(body: &Body, r: &brep::Brep, edges: impl IntoIterator<Item = usize>, toward: Option<Toward>, longest: f64) -> Result<f64> {
-    let Some(toward) = toward else { return Ok(longest) };
-    let from = edges.into_iter().map(|e| edge_middle(r, e).map(|p| [p.x, p.y, p.z])).collect::<Result<Vec<_>>>()?;
-    let least = solidcore_ops::measure::reach_to(&from, toward).map_err(|e| failed("target distance", e.to_string()))?;
-    Ok((FIRST_ROOM * least).max(FIRST_REACH * body.size().max(1e-6)).min(longest))
+/// (round past a full turn, past a pole) or SMLib's check refuse (#32273). Only a saving: with
+/// nothing to measure, or a measure that fails, it is `longest`, the search as before.
+fn first_length(body: &Body, r: &brep::Brep, edges: impl IntoIterator<Item = usize>, toward: Option<Toward>, longest: f64) -> f64 {
+    let least = toward.and_then(|toward| {
+        let from = edges.into_iter().map(|e| edge_middle(r, e).ok().map(|p| [p.x, p.y, p.z])).collect::<Option<Vec<_>>>()?;
+        solidcore_ops::measure::reach_to(&from, toward).ok()
+    });
+    match least {
+        Some(least) => (FIRST_ROOM * least).max(FIRST_REACH * body.size().max(1e-6)).min(longest),
+        None => longest,
+    }
 }
 
 /// Whether failure `e` is the work's own rather than the extension's answer: the kernel failed
@@ -1398,7 +1421,7 @@ fn stopped() -> bool {
 /// cut.
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
     let longest = body.size().max(1e-6) * REACH;
-    let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_tool(tool)?, longest)?;
+    let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_tool(tool), longest);
     // the cut's first refusal (the target misses the extension), said where no length reaches it
     let mut missed = None;
     // a length was too long: from then on a cut that keeps part of the far edge has not reached
@@ -1591,7 +1614,7 @@ fn never_meets(e: &KernelError) -> bool {
 fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body, mode: ExtendMode) -> Result<(Body, Vec<usize>)> {
     let inside = inside_points(body)?;
     let reach = reach_of(body, at, target)?;
-    let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_body(target)?, reach)?;
+    let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_body(target), reach);
     let mut missed = None;
     let mut shortened = false;
     // the longest shortened extension that missed part of the body, with its sides run on free
@@ -2351,7 +2374,7 @@ fn law_folds(e: &KernelError) -> Refused {
 /// built) is refused as a fold.
 fn law_up_to(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<usize>, angle: f64, tool: &SplitTool) -> Result<Body> {
     let longest = body.size().max(1e-6) * REACH;
-    let first = first_length(body, record, edges.iter().copied(), toward_tool(tool)?, longest)?;
+    let first = first_length(body, record, edges.iter().copied(), toward_tool(tool), longest);
     law_up_to_tools(body, at, record, edges, angle, std::slice::from_ref(tool), first, longest)
 }
 
@@ -2420,7 +2443,7 @@ fn law_up_to_tools(
 /// longer one that folds.
 fn law_up_to_body(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<usize>, angle: f64, target: &Body) -> Result<(Body, Vec<usize>)> {
     let reach = reach_of(body, at, target)?;
-    let first = first_length(body, record, edges.iter().copied(), toward_body(target)?, reach)?;
+    let first = first_length(body, record, edges.iter().copied(), toward_body(target), reach);
     let inside = inside_points(body)?;
     let folds = law_folds;
     // The extension `length` long stopped at the body, or `None` where part of it never meets
@@ -2588,7 +2611,7 @@ mod tests {
 
     /// The kernel's refusal of `distance` as too far for `why`, naming no length.
     fn too_far_for(why: ExtendRefusal, distance: f64) -> Refusal {
-        Refusal::TooFar { at: Vec3::new(0.0, 0.0, 0.0), distance, why, largest: None }
+        Refusal::TooFar { at: Some(Vec3::new(0.0, 0.0, 0.0)), distance, why, largest: None }
     }
 
     /// A trim grown 10 or more crosses its face's own outline; a target 3 out is cut by any
@@ -2630,7 +2653,7 @@ mod tests {
         let got = searched(866.0, 866.0, "target", |l| {
             tried.push(l);
             if l > turn {
-                Err(Refusal::TooFar { at: Vec3::new(0.0, 10.0, 5.0), distance: l, why: ExtendRefusal::OverATurn, largest: Some(turn) })
+                Err(Refusal::TooFar { at: Some(Vec3::new(0.0, 10.0, 5.0)), distance: l, why: ExtendRefusal::OverATurn, largest: Some(turn) })
             } else {
                 Ok((l >= 3.05).then_some(l))
             }
@@ -2638,12 +2661,36 @@ mod tests {
         assert_eq!((got, tried), (Ok(Reach::Cut(turn)), vec![866.0, turn]));
     }
 
+    /// A length the kernel names that then fails to build (a sheet closing on its own seam at a
+    /// full turn) is taken as too long and bisected below; a target never reached there is
+    /// refused with that failure, not with a distance it would build at: from 1, lengthened to
+    /// 64 and refused naming 47.1, then 47.1, then bisected between 32 and 47.1.
+    #[test]
+    fn an_up_to_search_says_a_failure_at_the_length_the_kernel_names() {
+        let turn = 47.1;
+        let seam = KernelError::Invalid("the extended sheet closes on its own seam".into());
+        let mut tried = Vec::new();
+        let got = searched(1.0, 866.0, "target", |l| {
+            tried.push(l);
+            if l > turn {
+                Err(Refusal::TooFar { at: None, distance: l, why: ExtendRefusal::OverATurn, largest: Some(turn) })
+            } else if l == turn {
+                Err(seam.clone().into())
+            } else {
+                Ok(None::<f64>)
+            }
+        });
+        assert_eq!(got.unwrap_err(), seam);
+        assert_eq!(&tried[..8], &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, turn]);
+        assert!(tried[8..].iter().all(|l| (32.0..turn).contains(l)), "{tried:?}");
+    }
+
     /// Each too-far reason is said in one sentence with the distance asked; one naming a length
     /// says it builds there, in the words `named_fit` reads back (#32920's ask); a fold or a trim
     /// running past keeps the words it always had.
     #[test]
     fn a_distance_too_far_is_said_by_its_reason() {
-        let at = Vec3::new(0.0, 10.0, 5.0);
+        let at = Some(Vec3::new(0.0, 10.0, 5.0));
         for (why, says) in [
             (ExtendRefusal::PastPole, "past a pole"),
             (ExtendRefusal::PastApex, "past the apex"),
@@ -2669,6 +2716,27 @@ mod tests {
         }
         let other = KernelError::Invalid("no edge at (1, 2, 3)".into());
         assert_eq!(Refusal::Other(other.clone()).error(), other);
+        // the faces of a corner refused together: no one edge named
+        let corner = Refusal::TooFar { at: None, distance: 25.0, why: ExtendRefusal::PastPole, largest: None }.error().to_string();
+        assert!(corner.contains("cannot be extended 25 mm past the edges: it would run past a pole"), "{corner}");
+    }
+
+    /// The distance an extension builds at is the kernel's bound (a full turn, a pole), and one
+    /// past it is refused: the note rounds it down to its micrometre, never up. The rest of a
+    /// cylinder R 10's turn from a quarter, 15 pi = 47.12388980, is said 47.123889 (to the
+    /// nearest, 47.12389, past the bound); a pole 2.5 pi = 7.85398163 out, 7.853981. A bound
+    /// under a micrometre names nothing.
+    #[test]
+    fn the_distance_an_extension_builds_at_is_said_rounded_down() {
+        use std::f64::consts::PI;
+        for (bound, says) in [(15.0 * PI, "47.123889 mm"), (2.5 * PI, "7.853981 mm"), (10.0, "10 mm")] {
+            let note = fit_note(Some(bound));
+            let named = solidcraft_kernel_api::fit::named_fit(&note).unwrap_or(f64::NAN);
+            assert!(note.contains(says) && named <= bound && bound - named < 1e-6, "{bound}: {note}");
+        }
+        for nothing in [Some(4e-7), Some(0.0), Some(-1.0), Some(f64::NAN), Some(f64::INFINITY), None] {
+            assert_eq!(fit_note(nothing), "", "{nothing:?}");
+        }
     }
 
     /// An extension folds from 10 on and a target 8 out is missed short of that; between 5

@@ -399,7 +399,7 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
         "{left:?} {right:?}"
     );
     // the side that leaves is told by its kind; a refused input is no overrun
-    let left_or_right = left.as_ref().err().or(right.as_ref().err());
+    let left_or_right = left.as_ref().err().or_else(|| right.as_ref().err());
     assert_eq!(left_or_right.and_then(overrun), Some(Overrun::Leaves));
     let line = through(5, |t| Vec3::new(2.0 + 16.0 * t, 5.0, 0.0));
     for (d, tol) in [

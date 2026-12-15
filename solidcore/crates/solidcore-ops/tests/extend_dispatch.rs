@@ -460,7 +460,9 @@ fn a_procedural_blend_face_grows_past_its_top_rail() {
         Err(e) => assert!(
             matches!(
                 e,
-                SolidError::InvalidInput { .. } | SolidError::NotConverged { .. }
+                SolidError::InvalidInput { .. }
+                    | SolidError::NotConverged { .. }
+                    | SolidError::ExtendRefused { .. }
             ),
             "{e:?}"
         ),

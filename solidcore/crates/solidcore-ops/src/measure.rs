@@ -873,7 +873,8 @@ pub enum Toward {
 /// `farthest_from_box`). 0 for no points, or a point already within the box.
 ///
 /// # Errors
-/// [`Error::Argument`] for a coordinate that is not finite or a normal of no length.
+/// [`Error::Argument`] for a coordinate that is not finite; the kernel's refusal of a normal of
+/// no length ([`Error::Refused`]).
 pub fn reach_to(from: &[[f64; 3]], toward: Toward) -> Result<f64> {
     let from = from.iter().map(|p| point(*p)).collect::<Result<Vec<_>>>()?;
     match toward {
