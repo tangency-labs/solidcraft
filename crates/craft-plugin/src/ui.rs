@@ -445,6 +445,34 @@ fn validate_placements(workspace: &WorkspaceSpec, panels: &[PanelSpec]) -> Resul
 }
 
 impl Declarations {
+    /// Package `.svg` icon paths named by panel buttons and toolbar buttons, with their manifest
+    /// field paths for `plugin.check`. Values not ending in `.svg` name the host icon registry.
+    pub fn panel_icons(&self) -> Vec<(String, String)> {
+        let mut icons = Vec::new();
+        for panel in &self.panels {
+            for (node_index, node) in panel.layout.nodes.iter().enumerate() {
+                match &node.widget {
+                    Widget::Button(spec) => {
+                        if let Some(icon) = spec.icon.as_deref().filter(|icon| icon.ends_with(".svg")) {
+                            let field = format!("runtime.ui.panels.{}.layout.nodes.{node_index}.widget.button.icon", panel.id);
+                            icons.push((field, icon.to_owned()));
+                        }
+                    }
+                    Widget::Toolbar(buttons) => {
+                        for (button_index, spec) in buttons.iter().enumerate() {
+                            if let Some(icon) = spec.icon.as_deref().filter(|icon| icon.ends_with(".svg")) {
+                                let field = format!("runtime.ui.panels.{}.layout.nodes.{node_index}.widget.toolbar.{button_index}.icon", panel.id);
+                                icons.push((field, icon.to_owned()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        icons
+    }
+
     pub fn validate(&self, runtime: &RuntimeManifest) -> Result<()> {
         check_bytes(self, "ui.declarations: at most 1 MiB")?;
         if self.panels.len() > MAX_PANELS {
@@ -599,7 +627,8 @@ impl Layout {
         };
         let optional = |name: &Option<String>| name.as_deref().map_or(Ok(()), entry);
         let button = |button: &ButtonSpec| {
-            if !plain(&button.label, 240) || button.icon.as_ref().is_some_and(|icon| !plain(icon, 80)) {
+            let limit = if button.icon.as_deref().is_some_and(|icon| icon.ends_with(".svg")) { 240 } else { 80 };
+            if !plain(&button.label, 240) || button.icon.as_ref().is_some_and(|icon| !plain(icon, limit)) {
                 return Err(invalid("runtime.ui.label", "printable label required"));
             }
             entry(&button.entry)

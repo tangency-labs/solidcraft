@@ -69,6 +69,10 @@ pub enum BlendEnd {
     /// the part through the end face). Cut square to its edge at the vertex, with the cap
     /// of `AtSmooth` ([`end::cap_end_whose_rail_misses_side_edge`]).
     Capped,
+    /// Not the fork's (#32020): as `Capped`, but the End of the same blend at the side edge's
+    /// other end misses that edge too, and the two blends meet where the cap would be: no cap,
+    /// each blend ends on the other ([`end::cap_end_whose_rail_misses_side_edge`]).
+    Met,
 }
 
 /// `SmBlendTurn`: a Turn's two modes.
@@ -139,6 +143,12 @@ impl BlendCorner {
     pub fn has_end_cap(self) -> bool {
         self.event == BlendCornerEvent::End
             && matches!(self.end, BlendEnd::AtSmooth | BlendEnd::Capped)
+    }
+
+    /// An End that ends on the blend facing it ([`BlendEnd::Met`]): it has no patch.
+    #[must_use]
+    pub fn is_met_end(self) -> bool {
+        self.event == BlendCornerEvent::End && self.end == BlendEnd::Met
     }
 
     /// `IsClosedJoin` (the fork's 543d25a): a Join of one closed blended edge meeting
