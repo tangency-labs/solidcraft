@@ -14,13 +14,36 @@ log = { workspace = true }
 pollster = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# The guest's own window while undocked (src/window.rs; both already in the tree through eframe),
-# on any of the window systems the host may run on, with the clipboard a window run alone has.
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "x11"] }
-egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
+# A monotonic clock that the browser's wasm has too (`performance.now()`); `std`'s elsewhere.
+web-time = { workspace = true }
 # The backends whose textures can be shared between processes: Metal on macOS, Vulkan on Linux and
 # the BSDs, Direct3D 12 on Windows (src/surface/). Each backend's hal API is used directly.
 wgpu = { workspace = true, features = ["metal", "vulkan", "dx12"] }
+
+# The guest's own window while undocked (src/window.rs; both already in the tree through eframe),
+# on any of the window systems the host may run on, with the clipboard a window run alone has.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "x11"] }
+egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
+
+# The web binding, bootstrap and `iframe` (src/transport/web.rs, src/session/web/, src/iframe.rs).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = [
+  "Crypto",
+  "CssStyleDeclaration",
+  "Document",
+  "Element",
+  "Event",
+  "EventTarget",
+  "HtmlElement",
+  "HtmlIFrameElement",
+  "MessageChannel",
+  "MessageEvent",
+  "MessagePort",
+  "Window",
+] }
 
 # The channel is a Unix socket pair; Linux texture handles travel over it with SCM_RIGHTS.
 [target.'cfg(unix)'.dependencies]
