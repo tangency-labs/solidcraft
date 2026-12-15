@@ -302,7 +302,8 @@ fn brush_3d_escape_respects_the_finish_sketch_preference() {
 }
 
 /// #1804: Escape puts down the sketch tool. Another Escape, on its own, does not leave the
-/// sketch; only a quick second press does (and finishes it, keeping it).
+/// sketch. By default a quick second press stays too; with "Double Esc finishes the sketch" on,
+/// it finishes the sketch, keeping it.
 #[test]
 fn a_second_escape_stays_in_the_sketch() {
     // Presses further apart than the double-press window.
@@ -329,8 +330,40 @@ fn a_second_escape_stays_in_the_sketch() {
     press(&mut h, "Escape");
     assert_eq!(h.app.session.active_sketch, sketch, "Escape after clearing the selection stays in the sketch");
     press(&mut h, "Escape");
-    assert!(h.app.session.active_sketch.is_none(), "a quick second Escape finishes the sketch");
+    assert_eq!(h.app.session.active_sketch, sketch, "by default a quick second Escape stays in the sketch too");
+    // With the preference on, a quick double press finishes the sketch.
+    h.app.preferences.escape_twice_finishes_sketch = true;
+    pause(&mut h);
+    press(&mut h, "Escape");
+    press(&mut h, "Escape");
+    assert!(h.app.session.active_sketch.is_none(), "on: a quick second Escape finishes the sketch");
     assert_eq!(h.app.session.doc.features.len(), 1, "and keeps it");
+}
+
+/// "Double Esc finishes the sketch" is about sketches only: with default preferences (it off), a
+/// quick double Esc still finishes Assemble and Annotate modes, as before.
+#[test]
+fn a_double_escape_still_finishes_assemble_and_annotate_modes_by_default() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    assert!(!h.app.preferences.escape_twice_finishes_sketch);
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "Part"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("assemble.begin", json!({})).unwrap();
+    h.settle();
+    assert!(h.app.session.assembling());
+    press(&mut h, "Escape");
+    press(&mut h, "Escape");
+    assert!(!h.app.session.assembling(), "a quick double Esc finishes Assemble mode");
+
+    h.app.run("annotation.begin", json!({"plane": null})).unwrap();
+    h.settle();
+    assert!(h.app.session.annotating());
+    press(&mut h, "Escape");
+    press(&mut h, "Escape");
+    assert!(!h.app.session.annotating(), "a quick double Esc finishes Annotate mode");
 }
 
 #[test]
