@@ -2130,6 +2130,11 @@ impl Dialog {
                 inp.items.push(whole_sketch);
                 continue;
             }
+            // Sketch modify commands edit only the open sketch; never pre-fill their inputs with
+            // curves, points or profiles preselected from another sketch (#33394).
+            if matches!(d.kind, Kind::SketchModify(_)) && crate::sketch_modify_ui::from_other_sketch(s, sel) {
+                continue;
+            }
             // A curve of a finished sketch, as a click in the view selects it, is a curve pick in a
             // window that takes sketch curves, as Rib and Web do (#31406). Only an input of curves
             // takes it: a circle is no axis.
@@ -3317,6 +3322,9 @@ impl Dialog {
         if self.active_input().is_some_and(|i| i.rejects(&sel)) {
             return;
         }
+        if matches!(self.kind, Kind::SketchModify(_)) && crate::sketch_modify_ui::from_other_sketch(s, &sel) {
+            return;
+        }
         // Move/Copy moves one kind at a time (`dialogs_move::admit`).
         let Some(sel) = crate::dialogs_move::admit(s, &mut *self, sel) else { return };
         // Endplate Connector's Member Ends take only ends that fit the type, and say why not.
@@ -3513,6 +3521,7 @@ impl Dialog {
             }
             // A marquee over members in Trim/Extend's To takes the members, not each edge's line.
             Kind::FrameTrim(_) if self.active == 1 => crate::dialogs_frame::trim_window(s, sels),
+            Kind::SketchModify(_) => sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect(),
             _ => sels,
         };
         // A marquee that takes nothing leaves the picks as they are (#27315): a click whose
