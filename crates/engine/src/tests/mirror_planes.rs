@@ -546,3 +546,24 @@ fn a_fillet_naming_its_body_is_mirrored_where_that_body_is_now() {
     assert!((m.volume - expected).abs() < 1e-3, "{} vs {expected}", m.volume);
     assert!((m.bbox.min.x - 20.0).abs() < 1e-6 && (m.bbox.max.x - 120.0).abs() < 1e-6, "{:?}", m.bbox);
 }
+
+/// #32379 review: an Offset Face that names its body follows that body's Moves alone, as a
+/// Fillet does. The plate's end face at x = 0 is pushed out 2 mm by name, a second box beside it
+/// stays, and the plate alone is moved by +20 (x = 18 to 120). Mirrored over x = 70, the copy
+/// pushes out the plate's other end face, at x = 120, to x = 122: 41,600 mm^3. Before, the scope
+/// was every body made before it, whose Moves differ, so the carry was dropped and the copy's
+/// pick was the image of the drawn face, at x = 140, off the plate.
+#[test]
+fn an_offset_face_naming_its_body_is_mirrored_where_that_body_is_now() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [300, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.offset_face", json!({"body": "Plate", "faces": [[0, 20, 5]], "distance": 2}));
+    let offset = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [20, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": [offset], "plane": {"origin": [70, 0, 0], "normal": [1, 0, 0]}}));
+    let b = s.model.state().body("Plate").map(|b| b.body.clone()).unwrap();
+    let m = solidcraft_kernel::measure(&b).unwrap();
+    assert!((m.volume - 41_600.0).abs() < 1e-3, "{}", m.volume);
+    assert!((m.bbox.min.x - 18.0).abs() < 1e-6 && (m.bbox.max.x - 122.0).abs() < 1e-6, "{:?}", m.bbox);
+}

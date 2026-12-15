@@ -27514,16 +27514,23 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
     } else {
         Vec::new()
     };
-    // A Fillet or Chamfer that names its body acts on that body alone, though it has no
-    // targets and keeps the body's producer (#32379 review).
-    let named = match &src.kind {
-        FeatureKind::Fillet { body: Some(b), .. } | FeatureKind::Chamfer { body: Some(b), .. } => Some(b.to_string()),
-        _ => None,
+    // A face edit that names its body (a Fillet, Chamfer, Draft, Offset Face, Delete Face or
+    // Transform Face) acts on that body alone, though it has no targets and keeps the body's
+    // producer (#32379 review); a Thread, on the bodies it names.
+    let named: Vec<String> = match &src.kind {
+        FeatureKind::Fillet { body: Some(b), .. }
+        | FeatureKind::Chamfer { body: Some(b), .. }
+        | FeatureKind::Draft { body: Some(b), .. }
+        | FeatureKind::OffsetFace { body: Some(b), .. }
+        | FeatureKind::DeleteFace { body: Some(b), .. }
+        | FeatureKind::TransformFace { body: b, .. } => vec![b.to_string()],
+        FeatureKind::Thread { target_bodies, .. } => target_bodies.iter().map(ToString::to_string).collect(),
+        _ => Vec::new(),
     };
     let scope = if !made.is_empty() {
         made
-    } else if let Some(b) = named {
-        vec![b]
+    } else if !named.is_empty() {
+        named
     } else if !targets.is_empty() {
         targets
     } else {
