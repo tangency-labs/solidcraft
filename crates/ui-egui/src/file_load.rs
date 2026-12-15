@@ -1287,11 +1287,14 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
                 None
             };
             let s = crate::documents::session_at(app, &design).unwrap_or(&app.session);
-            let mut reply = json!({"path": s.path.clone().unwrap_or_else(|| request.path.clone()), "features": s.doc.features.len(),
-                "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
-            if s.read_only {
-                reply["read_only"] = json!(true);
-            }
+            let path = s.path.as_deref().unwrap_or(&request.path);
+            let mut reply = match crate::documents::reused_open_reply(s, path) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    request.answer(Err(e.clone()));
+                    return Some(Err(e));
+                }
+            };
             if let Some(joined) = drawing_file {
                 reply["drawing_file"] = joined;
             }
@@ -3223,6 +3226,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         reoffer(app, id, dir.as_deref());
                         let shown = crate::i18n::tr_diagnostic(&e);
                         app.set_localized_status(format!("could not recover {}: {shown}. Discard it or choose Later", request.path), true);
+                    } else if interactive_import_prompt(request) {
+                        // Opening a launch file can fail behind the splash. Keep the refusal
+                        // visible until dismissed, as well as in the run's messages.
+                        app.set_status_sticky(e);
                     } else {
                         app.set_status(e, true);
                     }
@@ -3868,6 +3875,40 @@ mod tests {
         assert!(reply.try_recv().is_ok_and(|r| r["ok"] == json!(false)), "the caller hears it failed");
     }
 
+    #[test]
+    fn a_refused_launch_design_keeps_its_warning_after_the_splash() {
+        use std::io::Write;
+
+        let mut h = crate::scenario::Harness::new();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for name in ["blobs/a.mesh", "blobs/b.mesh"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(&[0]).unwrap();
+        }
+        let mut bytes = zip.finish().unwrap().into_inner();
+        let headers: Vec<_> = bytes.windows(4).enumerate().filter_map(|(i, v)| (v == b"PK\x01\x02").then_some(i)).collect();
+        assert_eq!(headers.len(), 2);
+        for header in headers {
+            bytes[header + 24..header + 28].copy_from_slice(&(500_u32 * 1024 * 1024).to_le_bytes());
+        }
+        let path = h.dir.join("too-big-total.sc");
+        std::fs::write(&path, bytes).unwrap();
+        // The launch sequence calls this same entry point, without a programmatic reply.
+        h.app.open_chosen_file(path.to_str().unwrap());
+        h.settle();
+        let (text, at, error) = h.app.status.clone().expect("the refused open says why");
+        assert!(error);
+        assert!(text.contains("design container: expanded package too large"), "{text}");
+        assert_eq!(h.app.docs.count(), 1);
+        assert_eq!(h.app.session.doc.name, "Untitled");
+        let later = h.ctx.input(|i| i.time) + 15.0;
+        h.ctx.run_ui(egui::RawInput { time: Some(later), ..Default::default() }, |_| {}).drop_without_applying_deltas();
+        h.frames(1);
+        assert!(h.app.status_now_ms() >= at + 15_000.0);
+        assert_eq!(h.app.status_sticky_at, Some(at), "the warning survives the 15-second startup observation");
+        assert!(h.app.messages.iter().any(|message| message.text == text));
+    }
+
     /// Insert PCB inserts the board the picked file belongs to straight away, beside the window:
     /// each file's layer is found from what it says, and one undo removes the board (#12797).
     #[test]
@@ -4131,8 +4172,19 @@ M30
         assert_eq!(app.docs.count(), 1);
         assert!(Arc::ptr_eq(&dirty, &app.session.doc));
         assert!(app.session.is_dirty());
-        for rx in replies {
-            assert_eq!(rx.try_recv().unwrap()["ok"], true);
+        for (i, rx) in replies.into_iter().enumerate() {
+            let reply = rx.try_recv().unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+            let result = &reply["result"];
+            if i == 0 {
+                assert!(result.get("already_open").is_none(), "{reply}");
+            } else {
+                // The first queued open runs before the edit. The others reuse the edited tab.
+                assert_eq!(result["already_open"], true, "{reply}");
+                assert_eq!(result["reloaded"], false, "{reply}");
+                assert_eq!(result["dirty"], i > 1, "{reply}");
+                assert_eq!(result["features"], usize::from(i > 1), "{reply}");
+            }
             assert!(rx.try_recv().is_err());
         }
     }
@@ -4369,6 +4421,9 @@ M30
         let reply = rx.try_recv().unwrap();
         assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["result"]["read_only"], true, "{reply}");
+        assert_eq!(reply["result"]["already_open"], true, "{reply}");
+        assert_eq!(reply["result"]["reloaded"], false, "{reply}");
+        assert_eq!(reply["result"]["dirty"], false, "{reply}");
         assert_eq!((app.docs.count(), app.docs.active), (2, 0), "must reuse clean open tab without creating a duplicate");
         assert!(app.session.read_only, "reusing a clean open tab with read_only: true sets it read-only");
         assert!(app.run("file.save", json!({})).is_err());

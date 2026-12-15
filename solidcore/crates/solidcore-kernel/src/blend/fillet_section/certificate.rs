@@ -2353,17 +2353,20 @@ fn piece_ahead(
 /// The fewest pieces a level has for [`PiecesAhead`] to work them out beside each other.
 const PIECES_AHEAD_FROM: usize = 2;
 
-/// The most pieces [`PiecesAhead`] works out together: about one round of the side-by-side
-/// workers, so a level that stops early (a piece not proved, or its least values over the
-/// target) throws away at most one round of pieces it never reaches.
-const PIECES_AHEAD_BATCH: usize = 8;
+/// The most pieces [`PiecesAhead`] works out together: one round of the side-by-side
+/// workers ([`crate::beside::one_round`]), so a level that stops early (a piece not proved,
+/// or its least values over the target) throws away at most one round of pieces it never
+/// reaches.
+fn pieces_ahead_batch() -> usize {
+    crate::beside::one_round()
+}
 
 /// A piece's enclosures worked out ahead, with the work it counted.
 type AheadMade = (Result<AheadPiece>, crate::kernel::Counted);
 
 /// Not upstream: the enclosures of a level's pieces ([`gn_certify_span_reusing`]) worked out
 /// ahead on worker threads beside each other ([`crate::beside::work_beside`]), a batch of up
-/// to [`PIECES_AHEAD_BATCH`] from the piece the level needs next. A piece's enclosures read
+/// to [`pieces_ahead_batch`] from the piece the level needs next. A piece's enclosures read
 /// the faces, the leader, the law and its two end stations alone, so a worker works out
 /// the ones the level would, bit for bit: the level takes them in its own order, adds the
 /// work each counted as it takes it, and decides every piece as before. The pieces of a
@@ -2409,7 +2412,7 @@ impl<'a> PiecesAhead<'a> {
             return None;
         }
         if i < self.from || i >= self.from + self.held.len() {
-            let count = self.pieces.saturating_sub(i).min(PIECES_AHEAD_BATCH);
+            let count = self.pieces.saturating_sub(i).min(pieces_ahead_batch());
             let work = self.work;
             let Some(made) = crate::beside::work_beside(self.k, count, |wk, j| work(wk, i + j))
             else {
@@ -3444,7 +3447,7 @@ type FeetMade = (Result<Option<Enclosure>>, crate::kernel::Counted);
 
 /// Not upstream: the feet's Taylor models of a level's pieces ([`take_tight`], each from the
 /// piece's inputs alone) worked out ahead on worker threads beside each other
-/// ([`crate::beside::work_beside`]), a batch of up to [`PIECES_AHEAD_BATCH`] of the pieces
+/// ([`crate::beside::work_beside`]), a batch of up to [`pieces_ahead_batch`] of the pieces
 /// `which` lists from the one the level needs next. A worker's are the ones the level would
 /// take, bit for bit: the level takes them in its own order, adds the work each counted as
 /// it takes it, and decides every piece as before; those past a piece where it stops are
@@ -3486,7 +3489,7 @@ impl<'a, 'l> FeetAhead<'a, 'l> {
             .which
             .iter()
             .skip(from)
-            .take(PIECES_AHEAD_BATCH)
+            .take(pieces_ahead_batch())
             .copied()
             .collect();
         let ft = self.ft;

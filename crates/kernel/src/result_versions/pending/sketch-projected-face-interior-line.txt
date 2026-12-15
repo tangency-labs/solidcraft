@@ -1,0 +1,1 @@
+sketch: a curved face projected into a sketch drops a straight piece across the inside of its outline, so the outline stays one loop and keeps following the face (#32007)

@@ -490,6 +490,113 @@ fn a_new_constrain_offers_the_last_rule_applied_when_remembering_values() {
     }
 }
 
+/// The plate and the block in a design whose unit is `units`.
+fn plate_and_block_in(units: &str) -> SolveApp {
+    let mut app = plate_and_block();
+    app.run("document.units", json!({ "units": units })).unwrap();
+    app
+}
+
+/// The Offset starts at 0 in the design's unit, in a new dialog and after Apply, and a bare number
+/// typed there is in that unit, by OK and by Apply (#32639).
+#[test]
+fn a_new_offset_is_in_the_designs_unit() {
+    for (units, zero, mm) in [("mm", "0 mm", 2.0), ("in", "0 in", 50.8)] {
+        for button in ["dialog:OK", "dialog:Apply"] {
+            let mut h = crate::scenario::Harness::new();
+            *h.app = plate_and_block_in(units);
+            picked(&mut h.app);
+            assert_eq!(form(&mut h.app).offset, zero);
+            form(&mut h.app).rule = Some(Constraint::Distance);
+            form(&mut h.app).offset = "2".into();
+            h.frames(3);
+            h.step(&json!({"click": {"handle": button}})).unwrap();
+            h.frames(2);
+            let j = h.app.session.doc.assembly.joints.first().expect("the constraint is made");
+            assert!((j.offset - mm).abs() < 1e-9, "{button} in {units}: {} mm", j.offset);
+            if button == "dialog:Apply" {
+                assert_eq!(form(&mut h.app).offset, zero, "the next rule");
+            }
+        }
+    }
+}
+
+/// A listed constraint's offset shows in the design's unit, and OK with it unchanged keeps the
+/// exact value, also one that inches would round. An expression shows and stays as typed; a
+/// tangent's gap, which the engine keeps as text in mm, shows in the design's unit too (#32639).
+#[test]
+fn a_loaded_offset_shows_in_the_designs_unit_and_keeps_its_value() {
+    let third = 100.0 / 3.0;
+    for (units, offset, text) in [
+        ("in", json!(12.7), "0.5 in"),
+        ("in", json!(third), "1.31233595801 in"),
+        ("mm", json!(12.7), "12.7 mm"),
+        ("mm", json!(third), "33.3333333333 mm"),
+        ("in", json!("gap + 1 mm"), "gap + 1 mm"),
+    ] {
+        let mut app = plate_and_block_in(units);
+        app.run("parameters.add", json!({"name": "gap", "expression": "4 mm"})).unwrap();
+        let p = json!({"type": "distance", "a": {"occurrence": "Plate:1", "face": [5, 5, 10]}, "b": {"occurrence": "Block:1", "face": [31, 41, 50]}, "offset": offset});
+        app.run("assembly.constraint.create", p).unwrap();
+        let before = app.session.doc.assembly.joints.first().unwrap().clone();
+        app.dialog = edit_constraint(&app, before.id);
+        assert_eq!(form(&mut app).offset, text);
+        for (id, p) in apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        let after = app.session.doc.assembly.joints.first().unwrap();
+        assert_eq!((after.offset, &after.exprs.offset), (before.offset, &before.exprs.offset), "{text}");
+    }
+
+    let mut app = plate_and_block();
+    add_pins(&mut app);
+    app.run("document.units", json!({"units": "in"})).unwrap();
+    app.start("assembly.constraint.create");
+    pick_again(&mut app, [Vec3::new(5.0, 5.0, 10.0), Vec3::new(80.0, 20.0, 45.0)]);
+    form(&mut app).rule = Some(Constraint::Tangent);
+    form(&mut app).offset = "12.7 mm".into();
+    for (id, p) in apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let before = app.session.doc.assembly.joints.first().unwrap().clone();
+    assert_eq!((before.offset, before.exprs.offset.as_deref()), (17.7, Some("12.7 mm")), "the gap and the 5 mm radius");
+    app.dialog = edit_constraint(&app, before.id);
+    assert_eq!(form(&mut app).offset, "0.5 in");
+    for (id, p) in apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let after = app.session.doc.assembly.joints.first().unwrap();
+    assert_eq!((after.offset, &after.exprs.offset), (before.offset, &before.exprs.offset));
+}
+
+/// A remembered offset keeps its length when the design's unit changes before the next Constrain,
+/// and shows in the new unit; with the same unit it comes back as typed. A rule that has no offset
+/// to recall leaves the Offset at 0 in the new unit (#32639).
+#[test]
+fn a_remembered_offset_follows_a_changed_design_unit() {
+    for (rule, typed, units, want) in [
+        (Constraint::Distance, "2", "mm", "50.8 mm"),
+        (Constraint::Distance, "12.7 mm", "in", "12.7 mm"),
+        (Constraint::Mate, "0 in", "mm", "0 mm"),
+        (Constraint::Distance, "gap", "mm", "gap"),
+        (Constraint::Parallel, "0 in", "mm", "0 mm"),
+    ] {
+        let mut app = plate_and_block_in("in");
+        app.run("parameters.add", json!({"name": "gap", "expression": "4 mm"})).unwrap();
+        app.preferences.remember_dialog_values = true;
+        picked(&mut app);
+        form(&mut app).rule = Some(rule);
+        form(&mut app).offset = typed.into();
+        let d = app.dialog.take().unwrap();
+        crate::dialogs::remember(&mut app, &d);
+        app.run("document.units", json!({ "units": units })).unwrap();
+        picked(&mut app);
+        shown(&mut app);
+        let f = form(&mut app);
+        assert_eq!((f.rule, f.offset.as_str()), (Some(rule), want), "{typed} in inches, then {units}");
+    }
+}
+
 /// A Distance applied with OK is remembered too, but two pins do not fit it: the next Constrain
 /// on them offers the round rule it always offers first, Concentric, with no distance (#27345).
 /// Concentric was only the likeliest rule, so when two faces replace the picks in the same window,
