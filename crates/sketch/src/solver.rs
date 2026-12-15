@@ -5974,6 +5974,13 @@ fn solve_sensed(
     report
 }
 
+/// The state the way before the walk ends in, which the symmetry lengths are then kept from: its
+/// own result where it arrived, else the one-jump state, as the real path keeps it (the failed
+/// continuation's last state is not what that path goes on from).
+fn old_way_end(arrived: bool, own: Vec<f64>, one_jump: &[f64]) -> Vec<f64> {
+    if arrived { own } else { one_jump.to_vec() }
+}
+
 /// A line symmetry sets only where each of its lines lies: the infinite line through it. Its
 /// rows hold the ends of one line on the mirror of the other's support, so the smallest step of
 /// a solve slides those ends across by projection, and a line whose support turns comes out
@@ -6516,9 +6523,7 @@ fn solve_inner(
                     if !kept {
                         // The way before the walk ends as the walk's does: with the symmetry lengths
                         // kept, which can solve what it left or turn back what it had turned.
-                        // It starts from the state that way ends in: its own result where it arrived,
-                        // else the one-jump state, as the way before the walk keeps it.
-                        let mut ends = if old { probe } else { x.clone() };
+                        let mut ends = old_way_end(old, probe, &x);
                         let (_, again) = keep_symmetry_lengths(sk, &lay, &sub, vars, &mut ends, &x0, &col, Some(&*edit), &mut spare, give_up);
                         kept = again.is_some() && edit.flipped(&State { sk, lay: &lay, x: &ends }).next().is_none();
                     }
@@ -8123,5 +8128,64 @@ mod lm_buffer_tests {
         let (saved, whole) = lm_trial_copies::take();
         assert!(saved >= 300 * 6, "every corner went to LM: saved {saved}");
         assert!(saved * 100 <= whole, "saved {saved}, whole sketch {whole}");
+    }
+
+    /// The probe of the walk keeps the symmetry lengths from the state the real path goes on from:
+    /// the way before the walk's own result where it arrived, else the one-jump state, never the
+    /// last state of a continuation that failed.
+    #[test]
+    fn the_way_before_the_walk_keeps_symmetry_lengths_from_the_state_the_real_path_uses() {
+        use ConstraintKind::*;
+        let mut sk = Sketch::new();
+        let axis = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), None, None, None).unwrap();
+        let (a0, a1) = sk.curves[axis].kind.ends().unwrap();
+        sk.add_constraint(Fix { p: a0 }, None).unwrap();
+        sk.add_constraint(Fix { p: a1 }, None).unwrap();
+        let a = sk.add_line(Vec2::new(-3.0, 0.0), Vec2::new(-3.0, 10.0), None, None, None).unwrap();
+        let b = sk.add_line(Vec2::new(3.0, 0.0), Vec2::new(3.0, 10.0), None, None, None).unwrap();
+        let (start, _) = sk.curves[a].kind.ends().unwrap();
+        sk.add_constraint(Fix { p: start }, None).unwrap();
+        sk.add_constraint(Length { l: a, value: 10.0 }, None).unwrap();
+        let angle = sk.constraints.len();
+        sk.add_constraint(LineAngle { l: a, value: std::f64::consts::FRAC_PI_2 }, None).unwrap();
+        sk.add_constraint(SymmetricLines { a, b, l: axis }, None).unwrap();
+        assert!(solve(&mut sk).ok());
+        let old = sk.driving_values();
+        let lay = layout(&sk, &Hold::default());
+        let x0 = initial_x(&sk, &lay);
+        let turn = |sk: &mut Sketch| sk.constraints[angle].kind.set_value(60f64.to_radians());
+        // Solved for the edit the mirrored line keeps its length; a state of the same turn where
+        // the minimal step slid its ends across (the support turned, the line came out shorter).
+        let mut whole = sk.clone();
+        turn(&mut whole);
+        assert!(solve_after_value_edit(&mut whole, &old).ok());
+        let mut short = whole.clone();
+        let (p, q) = short.curves[b].kind.ends().unwrap();
+        let (from, to) = (short.points[p].pos, short.points[q].pos);
+        short.points[q].pos = from + (to - from) * 0.8;
+        let length = |sk: &Sketch| {
+            let (p, q) = sk.curves[b].kind.ends().unwrap();
+            sk.points[p].pos.dist(sk.points[q].pos)
+        };
+        assert!((length(&short) - 8.0).abs() < 1e-6 && (length(&whole) - 10.0).abs() < 1e-6, "{} {}", length(&short), length(&whole));
+        let (short_x, whole_x) = (initial_x(&short, &lay), initial_x(&whole, &lay));
+        // Where the way arrived the symmetry lengths are kept from its own result, else from the one-jump state.
+        assert_eq!(old_way_end(true, short_x.clone(), &whole_x), short_x);
+        assert_eq!(old_way_end(false, short_x.clone(), &whole_x), whole_x);
+        let sub: Vec<(Block, Vec<usize>)> =
+            whole.constraints.iter().enumerate().filter(|(_, c)| !c.driven).map(|(i, c)| (Block::User(i, &c.kind), Vec::new())).collect();
+        let vars: Vec<usize> = (0..lay.n).collect();
+        let col = vars.clone();
+        let kept_from = |mut x: Vec<f64>| {
+            let (_, r) = keep_symmetry_lengths(&whole, &lay, &sub, &vars, &mut x, &x0, &col, None, &mut Budget::full(), false);
+            r
+        };
+        // From the shortened state the lengths are put back and the solve holds; from the one with
+        // its lengths kept there is nothing to put back.
+        assert!(kept_from(short_x.clone()).is_some(), "the shortened line's length is kept");
+        assert!(kept_from(whole_x.clone()).is_none(), "nothing is shortened to keep");
+        // So the two states differ in what the way before the walk accepts, and the choice decides.
+        let chosen = |arrived: bool| kept_from(old_way_end(arrived, short_x.clone(), &whole_x)).is_some();
+        assert!(chosen(true) && !chosen(false));
     }
 }
