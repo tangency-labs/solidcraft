@@ -4205,7 +4205,11 @@ fn planar_trim_ends(plane: &crate::surface::plane::Plane, curve: &Curve) -> Opti
     });
     let lift = |(uv, error): (Vec3, f64)| {
         let size = origin + uv.x.abs() * x + uv.y.abs() * y;
-        let bound = next_up(error * (x + y) + clamp_bound + gamma(12) * (size + clamp_bound));
+        let rounding = gamma(12) * (size + clamp_bound);
+        if clamp_bound > rounding {
+            return None;
+        }
+        let bound = next_up(error * (x + y) + clamp_bound + rounding);
         bound
             .is_finite()
             .then(|| (plane.evaluate_point_fast(Point2::new(uv.x, uv.y)), bound))
@@ -4271,6 +4275,12 @@ fn patch_contact(
                 };
                 if ((i, j) == (prev, next) || (j, i) == (prev, next))
                     && same_planar_trim_edge([a, z], edge, tol)
+                    && edge.into_iter().chain([a, z]).all(|(point, error)| {
+                        [false, true].into_iter().all(|reverse| {
+                            plane_side_distance_lower_bound(plane, point, reverse)
+                                .is_some_and(|depth| depth <= error)
+                        })
+                    })
                 {
                     return Ok(PatchContact::Boundary(edge));
                 }
@@ -5645,6 +5655,34 @@ mod tests {
     use crate::surface::plane::Plane;
     use crate::surface::side::BoxSide;
     use crate::topology::{Edge, Edgeuse, Face, Faceuse, ShellId, Vertex, Vertexuse};
+
+    #[test]
+    fn a_planar_trim_past_the_support_line_needs_intersection() {
+        let kernel = Kernel::default();
+        let support = Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        );
+        let tol = 1e-5;
+        let segments = |bottom| {
+            let a = (Vec3::new(0.0, 0.0, bottom), 0.0);
+            let b = (Vec3::new(1.0, 0.0, bottom), 0.0);
+            let c = (Vec3::new(1.0, 0.0, 1.0), 0.0);
+            let d = (Vec3::new(0.0, 0.0, 1.0), 0.0);
+            [[a, b], [b, c], [c, d], [d, a]]
+        };
+        assert!(matches!(
+            patch_contact(&kernel, &segments(0.0), &support, tol).unwrap(),
+            PatchContact::Boundary(_)
+        ));
+        assert!(matches!(
+            patch_contact(&kernel, &segments(-tol / 4.0), &support, tol).unwrap(),
+            PatchContact::Undecided
+        ));
+    }
 
     /// A radial or face use missing from an edge use of the input is the caller's input
     /// (the conversion guide, rule 9): a caller can build such a body with the public record
