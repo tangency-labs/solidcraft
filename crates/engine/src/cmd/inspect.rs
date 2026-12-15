@@ -169,7 +169,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .contract(&THREADS_CONTRACT)
-        .output(output_schema_for::<ModelThreads>),
+        .output(output_schema_for::<ModelThreads>)
+        .params(
+            "no parameters → threads: [{feature, body, designation, major_diameter, radius, pitch, internal, series, class?, hand, starts, axis_point, axis, start, end}] \
+             (mm), the threads of the design as built, cosmetic and modelled, in timeline order: none from a suppressed feature or one past the history marker. Read-only",
+        ),
     CommandSpec::new("model.body_features", "List Body Features", crate::checked!("model.body_features", body_features::model_body_features))
         .icon("inspect")
         .noundo()
@@ -246,7 +250,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("list")
         .noundo()
         .contract(&COMMANDS_CONTRACT)
-        .output(output_schema_for::<Vec<CommandEntry>>),
+        .output(output_schema_for::<Vec<CommandEntry>>)
+        .params(
+            "no parameters → [{id, label, tab, panel, icon, shortcut, params, enabled, state: {checked, pressed}, disabled_reason, planned?}]: every command in toolbar order, \
+             then the runtime entries of the installed plugins. params is the command's description as prose; enabled says whether it can run now, \
+             and disabled_reason why not (null when it can). engine.describe gives one command's schemas",
+        ),
     CommandSpec::new("engine.describe", "Describe Command", crate::checked!("engine.describe", describe)).any_part()
         .icon("list")
         .noundo()
@@ -1387,6 +1396,22 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
             (b.clone(), *pt, n)
         })
         .collect();
+    // Faces that already show the look, by an entry of their own at that spot: left as they are,
+    // so a repeat changes nothing. Any other assignment goes to the end, where it wins over an
+    // earlier one on the same face.
+    let shown: Vec<bool> = st_names
+        .iter()
+        .map(|(body, pt, name)| {
+            look.as_ref().is_some_and(|l| {
+                let entry = s.doc.appearances.faces.iter().any(|f| f.body == *body && f.point.dist(*pt) < 1e-9 && f.look == *l && f.name == *name);
+                entry
+                    && st.body(body).is_some_and(|mb| {
+                        solidcraft_doc::appearance::face_index_at(mb, *pt)
+                            .is_some_and(|i| s.doc.face_colors(mb).iter().any(|(face, seen)| *face == i && seen == l))
+                    })
+            })
+        })
+        .collect();
     let previous_body_looks: Vec<(String, Option<solidcraft_doc::appearance::Look>)> =
         bodies.iter().map(|b| (b.clone(), s.doc.appearances.bodies.get(b).cloned())).collect();
     let doc = s.doc_mut();
@@ -1411,7 +1436,10 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let a = &mut doc.appearances;
-    for (body, pt) in &faces {
+    for ((body, pt), shown) in faces.iter().zip(shown) {
+        if shown {
+            continue;
+        }
         // One entry per face: a new one replaces any at the same spot.
         a.faces.retain(|f| !(f.body == *body && f.point.dist(*pt) < 1e-9));
         if let Some(l) = &look {

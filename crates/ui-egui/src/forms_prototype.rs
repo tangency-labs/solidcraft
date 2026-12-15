@@ -1525,7 +1525,7 @@ mod tests {
         let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let frame = viewport_frame(&h.app, &proj, 1.0, 0);
         assert_eq!(frame.images.len(), 1);
-        assert_eq!(frame.images[0].id, guide);
+        assert_eq!(frame.images[0].id, crate::ref_images::gpu_key(guide));
         assert_eq!(frame.images[0].opacity, 0.5);
         assert_eq!(frame.images[0].corners[0], [-8.0, -4.0, 0.0]);
 
