@@ -1000,6 +1000,22 @@ dependents that were suppressed separately there in the same session.
 - **Elsewhere:** keep suppression state.
 - **For translators:** not Undo and not opening a saved version of a design.
 
+### revision tag
+
+A small triangle on a drawing sheet, placed at or near a change, that shows the revision the change
+belongs to.
+
+A tag is bound to one row of the drawing's revision table and shows that row's revision, unless
+text is typed over it. It sits on the sheet in paper millimetres. A tag whose row is deleted keeps
+showing the text it showed: the row's revision, or the text typed over it.
+
+- **In SolidCraft:** Revision Tag on the Review tab (`drawing.revision.tag.add.planned`),
+  `drawing.revision.tag.add`, `drawing.revision.tag.edit`, `drawing.revision.tag.delete`, and the
+  drawing's `revisions.tags` records.
+- **Don't use:** revision symbol, revision flag, delta (for this drawing annotation).
+- **Elsewhere:** revision triangle, revision balloon.
+- **For translators:** not a version of the design and not a label in the Browser.
+
 ### rigid occurrence
 
 An occurrence of a linked subassembly that moves as one body and shows the saved pose.
@@ -1396,6 +1412,7 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | a hole sized for a bolt to pass through | clearance (hole) | the Hole dialog's Hole Tap Type, `ui.hole_clearance` |
 | | the room a Combine cut leaves round its tools | offset (Combine) | the Combine dialog's Offset, `ui.combine_offset` |
 | | the room between a tab and its slot, on each side | clearance (joint) | the Tab and Slot dialog's Clearance row, `ui.tab_slot.clearance` |
+| | the radial room a modelled thread's profile is moved by, so printed parts fit | clearance (thread) | the Thread dialog's Clearance row, `ui.thread_clearance` |
 | Fit | fit the view to the model | fit (view) | the view's Fit action, `ui.fit` |
 | | how much room a clearance hole leaves around the bolt | clearance fit | the Hole dialog's Fit, `ui.clearance_fit` |
 | Flat | a hole's flat bottom | flat bottom | the Hole dialog's tip |

@@ -285,6 +285,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "body": string("Body name (default: all bodies)"),
                     "names_only": {"type": "boolean", "description": "Only each body's name (assembly occurrences included) and its definition's, without measuring (default false)"},
+                    "count_only": {"type": "boolean"},
+                    "limit": {"type": "integer"},
+                    "offset": {"type": "integer"},
                     "items": {"type": "array", "items": {"type": "object"}, "description": "One or two selections to measure instead of bodies, e.g. {\"type\": \"face\", \"body\": \"Body1\", \"index\": 3, \"point\": [x,y,z]}; or 3 to 64 round edges or hole faces with parallel axes, for the spacing along a row or round a bolt circle (gaps, span, pitch, pitch-circle diameter)"},
                     "summary": {"type": "boolean", "description": "Per body only name, volume_mm3, bbox {min, max}, faces and closed, and total.volume_mm3 (default false: the full reply)"},
                     "within": {"type": "object", "properties": {
@@ -387,6 +390,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              `warning` for `cpu`). `view` first turns the camera to a standard view or a saved named view (view.save), \
              `camera` to any camera (as view.apply). \
              `grid: false` and `axes: false` leave the ground grid (on Z 0) and the origin's axes out of a model render. \
+             `labels: \"bodies\"` adds names or numbered callouts to a model render and reports the labelled, unlabelled and hidden bodies. \
              A body whose appearance is see-through (appearance.assign with an `opacity` below 1) is drawn see-through, \
              so what is inside it shows: that is how to look at the body a cut would remove inside the material it meets.",
             object(
@@ -401,6 +405,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "source": {"type": "string", "enum": ["window", "model"], "description": "window = app screenshot, model = model render"},
                     "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error"},
                     "axes": {"type": "boolean", "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden"},
+                    "labels": {"type": "string", "enum": ["bodies"], "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error"},
                 }),
                 &[],
             ),
@@ -690,7 +695,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "What the app is running",
             "What the app is running or has queued right now, for every client: each request's connection and id, method, \
              command id (a batch's step count), seconds since it arrived (running_s) and whether it still waits its turn \
-             (queued); `self` marks a request sent on the connection that asks. Answers at once, even while the app is busy, \
+             (queued); `self` marks a request sent on the connection that asks. Headless: this client's own requests, \
+             each with its id, method (and tool for a tools/call). Answers at once, even while the app is busy, \
              and never shows parameters. Ask it when a call timed out or the app seems slow, before sending a change again.",
             object(json!({}), &[]),
             Effect::ReadOnly,
@@ -755,6 +761,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              so it is turned by default (`up: \"z\"` keeps its axes). `names` picks what the bodies are named after when the solids' own names say nothing useful. \
              An OpenUSD file (.usd/.usda/.usdc/.usdz) opens as meshes, turned to Z up when the stage says Y is up; `geometry: \"exact\"` brings its exact B-rep \
              where it has one (as SolidCraft's own OpenUSD exports carry) as B-rep bodies of an Import feature instead. \
+             When the desktop app reuses an open tab, the reply includes `already_open: true`, `reloaded: false` and `dirty` (unsaved changes). \
+             The counts describe the tab, which can differ from the file on disk even when clean. \
              A file of another kind opens with an installed importer plugin that claims its extension (the `<plugin>.<entry>` tools \
              titled \"Open .ext files with …\" list them). \
              A KiCad board takes the options `thickness`, `components`, `copper`, `silkscreen`, `color` and `representation`, the same as \
@@ -777,6 +785,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "save",
             "Save the design",
             "Save the design to `path` or its current file (a design opened as .solidcraft keeps that name). New designs are .sc files. The default is a design container; a .json path selects plain JSON. Set format to container or json to override the path. \
+             For `cache_level`, `compression`, `linked_bodies` and `preview`, call `execute` with `file.save`. \
              By default the path must lie in one of the agent's folders: the folder of a design opened or saved in this session (not its hidden files), \
              SolidCraft's recovery folder, or a folder this server was started with `--allow-path DIR`. For a folder outside them, ask the user \
              to add `--allow-path` and that folder to this server's arguments in their MCP client configuration.",
@@ -784,7 +793,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "path": string("Path to save to, e.g. part.sc (default: the current file)"),
                     "format": {"type": "string", "enum": ["container", "json"], "description": "Design encoding (default: JSON for .json, container otherwise)"},
-                    "overwrite": {"type": "boolean", "description": "Replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused (default false)"}
+                    "cache": {"type": "boolean", "description": "Keep the evaluated model in the file, so the design opens without rebuilding (default true; plain json has no room for it)"},
+                    "overwrite": {"type": "boolean", "description": "Replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused (default false)"},
+                    "also_export": {"type": "array", "items": {"type": "string", "enum": ["stl", "3mf", "step"]}, "description": "Once the design is written, also export it beside the design file with the same base name (part.sc: part.stl, part.3mf, part.step), as File > Export writes the whole design; files already there are replaced. A failed export is listed in also_exported and does not fail the save. Left out, the save follows the design's own choice (its also_export property, set in Design Properties or with document.metadata.set); [] writes none"}
                 }),
                 &[],
             ),
@@ -868,7 +879,8 @@ fn inspect_design_tool(opts: Options) -> Value {
          `joints: \"summary\"` the rigid joints holding an imported assembly's contents are only counted, per component, in \
          `joint_summary`), \
          the active sketch, selection and undo depth. On a large design keep the reply small with `timeline: \"summary\"` \
-         (each feature as id, name, type, and error or warning only when it has one) or false, and `bodies: \"names\"` or false.",
+         (each feature as id, name, type, and error or warning only when it has one) or false, `bodies: \"names\"` or false, \
+         and `limit`/`offset`.",
             object(
                 json!({
                     "measure": {"type": "boolean", "description": "Measure bodies (default true)"},
@@ -876,6 +888,8 @@ fn inspect_design_tool(opts: Options) -> Value {
                     "joints": {"anyOf": [{"type": "boolean"}, {"type": "string"}], "description": JOINTS_ARG},
                     "timeline": timeline_arg(),
                     "bodies": {"anyOf": [{"type": "boolean"}, {"type": "string"}], "description": BODIES_ARG},
+                    "limit": {"type": "integer"},
+                    "offset": {"type": "integer"},
                 }),
                 &[],
             ),
@@ -893,8 +907,8 @@ fn inspect_design_tool(opts: Options) -> Value {
          all with `sketches: true` (large: a 720-point sketch is some 200 KB). Assembly joints: what each origin is \
          attached to (`execute` `joint.inspect {joint}` gives one; the rigid joints holding an imported assembly's \
          contents are only counted, per component, in `joint_summary`). On a large design keep the reply small with \
-         `timeline: \"summary\"` (each feature as id, name, type, and error or warning only when it has one) or false, and \
-         `bodies: \"names\"` or false. Arguments: measure, sketches, bodies, timeline, joints.",
+         `timeline: \"summary\"` (each feature as id, name, type, and error or warning only when it has one) or false, \
+         `bodies: \"names\"` or false, and `limit`/`offset`. Arguments: measure, sketches, bodies, timeline, joints, limit, offset.",
         object(
             json!({
                 "measure": {"type": "boolean", "description": "Measure bodies (default true)"},
@@ -912,6 +926,8 @@ fn inspect_design_tool(opts: Options) -> Value {
                 },
                 "joints": {"anyOf": [{"type": "boolean"}, {"type": "string"}], "description": JOINTS_ARG},
                 "timeline": timeline_arg(),
+                "limit": {"type": "integer"},
+                "offset": {"type": "integer"},
             }),
             &[],
         ),
@@ -929,14 +945,26 @@ fn timeline_arg() -> Value {
     })
 }
 
-/// `inspect_design`'s words, checked before anything is sent: `timeline` takes "summary", and
-/// `bodies` (when `bodies_word`) "names". Their schemas list no values (see [`timeline_arg`]).
-fn inspect_words(a: &Map<String, Value>, bodies_word: bool) -> Result<(), String> {
-    if a.get("timeline").and_then(Value::as_str).is_some_and(|w| w != "summary") {
+/// Check the words left after [`inspect_params`] converts quoted booleans. The tool schemas
+/// list no values (see [`timeline_arg`]).
+fn inspect_words(params: &Value, compact: bool) -> Result<(), String> {
+    if params.get("timeline").and_then(Value::as_str).is_some_and(|w| w != "summary") {
         return Err("inspect_design: `timeline` must be true, false or \"summary\"".into());
     }
-    if bodies_word && a.get("bodies").and_then(Value::as_str).is_some_and(|w| w != "names") {
+    if params.get("bodies").and_then(Value::as_str).is_some_and(|w| w != "names") {
+        if compact {
+            return Err("inspect_design: `bodies` must be a list of body names, true, false or \"names\"".into());
+        }
         return Err("inspect_design: `bodies` must be true, false or \"names\"".into());
+    }
+    Ok(())
+}
+
+/// `joints` takes one word. Any other was read as the default and listed every joint, so a
+/// caller that wrote "none" or "yes" got an answer to a question it had not asked (#32363).
+fn joints_word(a: &Map<String, Value>) -> Result<(), String> {
+    if a.get("joints").and_then(Value::as_str).is_some_and(|w| !w.trim().eq_ignore_ascii_case("summary")) {
+        return Err("inspect_design: `joints` must be true, false or \"summary\"".into());
     }
     Ok(())
 }
@@ -946,7 +974,7 @@ const BODIES_ARG: &str = "true (default): every body as `measure` says; \"names\
 
 /// A tool result: content blocks plus the error flag. JSON is pretty-printed, or compact with
 /// compact output.
-fn text_result(v: &Value, is_error: bool, opts: Options) -> Value {
+pub(crate) fn text_result(v: &Value, is_error: bool, opts: Options) -> Value {
     let text = match v {
         Value::String(s) => s.clone(),
         v => opts.json_text(v),
@@ -974,12 +1002,14 @@ fn text_result(v: &Value, is_error: bool, opts: Options) -> Value {
 const AGENT_PREFERENCES: &[&str] =
     &["default_units", "theme", "language", "up_axis", "ui_scale", "zoom_to_cursor", "smooth_wheel_zoom", "show_frame_rate"];
 
-/// Per-call MCP execution context: an optional progress reporter (`_meta.progressToken`) and an
-/// out-of-band cancellation flag (`notifications/cancelled`).
+/// Per-call MCP execution context: an optional progress reporter (`_meta.progressToken`), an
+/// out-of-band cancellation flag (`notifications/cancelled`) and the step log (`--step-log`).
 #[derive(Clone, Default)]
 pub struct CallContext {
     pub progress: Option<solidcraft_mcp_server::ProgressReporter>,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Where each step that gets a `delta` is logged (`--step-log`).
+    pub step_log: Option<crate::StepLog>,
 }
 
 impl CallContext {
@@ -990,6 +1020,13 @@ impl CallContext {
     pub fn report_progress(&self, progress: f64, total: Option<f64>, message: Option<&str>) {
         if let Some(reporter) = &self.progress {
             reporter.report(progress, total, message);
+        }
+    }
+
+    /// With `--step-log`, one row for a step that got a delta or was refused.
+    fn log_step(&self, row: crate::step_log::Row) {
+        if let Some(log) = &self.step_log {
+            log.write(&row.json());
         }
     }
 }
@@ -1021,6 +1058,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "inspect.measure",
     "model.edges",
     "model.faces",
+    "model.select",
     "sketch.inspect",
 ];
 
@@ -1085,6 +1123,10 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.supports_plugin_tools()
     }
 
+    fn supports_body_labels(&mut self) -> Result<bool, String> {
+        self.inner.supports_body_labels()
+    }
+
     fn has_ui(&self) -> bool {
         self.inner.has_ui()
     }
@@ -1138,6 +1180,10 @@ impl Backend for DocumentScopedBackend<'_> {
     fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(crate::backend::ChangeEvent) + Send>) -> crate::backend::SubscribeOutcome {
         self.inner.subscribe_changes(on_event)
     }
+
+    fn disconnect(&mut self) {
+        self.inner.disconnect();
+    }
 }
 
 /// [`call_tool_with`] carrying an MCP [`CallContext`] (progress reporting and out-of-band
@@ -1146,6 +1192,20 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     if ctx.is_cancelled() {
         return text_result(&Value::String(format!("cancelled: `{name}` was cancelled by client")), true, opts);
     }
+    // A caller that did not come through the server's own check (the in-app assistant, a test)
+    // gets its quoted booleans read here.
+    let read = solidcraft_mcp_server::has_quoted_boolean(args).then(|| {
+        let mut args = args.clone();
+        // A plugin's tool is not among the built-in ones: its own entry says which are flags.
+        let definitions = if crate::plugin_tools::is_plugin_tool(name) {
+            crate::plugin_tools::definition_for(b, name).into_iter().collect()
+        } else {
+            tool_definitions_with(opts)
+        };
+        solidcraft_mcp_server::read_quoted_booleans(&definitions, name, &mut args);
+        args
+    });
+    let args = read.as_ref().unwrap_or(args);
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
     if let Some(doc) = a.get("document").filter(|v| !v.is_null())
@@ -1168,9 +1228,29 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         }
         let target = if name == "batch" { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
         let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
-        return call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+        return with_lost_projection_hint(call_tool_inner(&mut scoped, name, args, a, opts, ctx));
     }
-    call_tool_inner(b, name, args, a, opts, ctx)
+    with_lost_projection_hint(call_tool_inner(b, name, args, a, opts, ctx))
+}
+
+/// What a reply that shows a sketch's lost projection gets as one more text block. The message
+/// itself ("… is lost; delete the projection or project it again") is the app's, for a person at
+/// the sketch; an agent reaches the same fixes through commands it would otherwise not know of.
+const LOST_PROJECTION_HINT: &str = "A sketch lost a projection: the face, edge or point it was projected from is gone or was \
+     rebuilt. To mend it without redrawing: `sketch.references {sketch}` lists the sketch's links with their ids and \
+     says which are lost and why; with the sketch open (`sketch.edit {sketch}`), `sketch.repair_link {link, ref}` points a \
+     link at a new source (`ref` as `sketch.project` takes it), keeping its curve and point ids and the constraints on \
+     them, then `sketch.finish`; `sketch.remove_link {link}` removes it; `sketch.update_references {sketch, reproject: \
+     true}` reads every link again where its source is now.";
+
+/// A tool reply with [`LOST_PROJECTION_HINT`] after it when any of its text shows a lost projection
+/// ([`solidcraft_engine::doc::mentions_lost_projection`]); any other reply as it is.
+fn with_lost_projection_hint(mut reply: Value) -> Value {
+    let Some(content) = reply.get_mut("content").and_then(Value::as_array_mut) else { return reply };
+    if content.iter().any(|c| c.get("text").and_then(Value::as_str).is_some_and(solidcraft_engine::doc::mentions_lost_projection)) {
+        content.push(json!({"type": "text", "text": LOST_PROJECTION_HINT}));
+    }
+    reply
 }
 
 fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
@@ -1183,9 +1263,9 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "compare_picture" => return compare_picture(b, a, opts),
         "batch" => return batch(b, a, opts, ctx),
         "check_parameters" => return check_parameters(b, a, opts),
-        "execute" => return execute(b, a, opts),
+        "execute" => return execute(b, a, opts, ctx),
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
-        "call_command" => return call_command(b, a, opts),
+        "call_command" => return call_command(b, a, opts, ctx),
         "inspect_design" if opts.compact => inspect_design_compact(b, a),
         _ => dispatch(b, name, a),
     };
@@ -1196,7 +1276,7 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
 }
 
 /// `execute`: one command, then its `expect` checked against the design.
-fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let expect = match Expect::parse(a) {
         Ok(e) => e,
         Err(e) => return text_result(&Value::String(e), true, opts),
@@ -1206,24 +1286,44 @@ fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value 
         Err(e) => return text_result(&Value::String(e), true, opts),
     };
     let before = delta.then(|| crate::step_delta::Snapshot::take(b));
+    let command = str_arg(a, "command").unwrap_or_default();
+    let params = a.get("params").cloned().unwrap_or(Value::Null);
+    let row = |outcome, expectation| crate::step_log::Row {
+        tool: "execute",
+        index: None,
+        command,
+        params: &params,
+        outcome,
+        expect: a.get("expect"),
+        expectation,
+    };
     match dispatch(b, "execute", a) {
         Ok(mut v) => {
-            if let Some(before) = &before {
-                let d = crate::step_delta::delta(b, str_arg(a, "command").unwrap_or_default(), before, &v);
-                if !v.is_object() {
-                    v = json!({"result": v});
-                }
-                v["delta"] = d;
+            let Some(before) = &before else { return with_expectation(b, v, expect, opts) };
+            let d = crate::step_delta::delta(b, command, before, &v);
+            let expectation = expect.as_ref().map(|e| evaluate_expect(b, e));
+            ctx.log_step(row(Ok(&d), expectation.as_ref()));
+            if !v.is_object() {
+                v = json!({"result": v});
             }
-            with_expectation(b, v, expect, opts)
+            v["delta"] = d;
+            match expectation {
+                Some(x) => attach_expectation(v, x, false, opts),
+                None => text_result(&v, false, opts),
+            }
         }
-        Err(e) => text_result(&Value::String(e), true, opts),
+        Err(e) => {
+            if before.is_some() {
+                ctx.log_step(row(Err(&e), None));
+            }
+            text_result(&Value::String(e), true, opts)
+        }
     }
 }
 
 /// `call_command {id, params}`: the params checked against the command's schema, then the
 /// command run as `execute` runs it, with a compact reply.
-fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let Some(id) = str_arg(a, "id") else {
         return text_result(&Value::String("`id` is required: a command id from find_commands".into()), true, opts);
     };
@@ -1238,7 +1338,7 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> V
     if let Some(v) = a.get("delta") {
         call.insert("delta".into(), v.clone());
     }
-    execute(b, &call, opts)
+    execute(b, &call, opts, ctx)
 }
 
 /// What `execute` or `batch` was told the design would measure once the call went through
@@ -1574,11 +1674,25 @@ fn measure_region_params(a: &Map<String, Value>) -> Value {
     Value::Object(["within", "mode"].iter().filter_map(|k| a.get(*k).map(|v| (k.to_string(), v.clone()))).collect())
 }
 
+/// `measure`'s arguments with `items`; counting and paging go along for the engine to refuse.
+fn measure_items_params(a: &Map<String, Value>, items: &Value) -> Value {
+    let mut p = measure_region_params(a);
+    for key in ["count_only", "limit", "offset"] {
+        if let Some(v) = a.get(key).filter(|v| !v.is_null()) {
+            p[key] = v.clone();
+        }
+    }
+    p["items"] = items.clone();
+    p
+}
+
 /// `measure`'s arguments (without `items`) as `inspect.measure` takes them.
 fn measure_params(a: &Map<String, Value>) -> Value {
     let mut p = measure_region_params(a);
-    if let Some(v) = a.get("names_only").filter(|v| !v.is_null()) {
-        p["names_only"] = v.clone();
+    for key in ["names_only", "count_only", "limit", "offset"] {
+        if let Some(v) = a.get(key).filter(|v| !v.is_null()) {
+            p[key] = v.clone();
+        }
     }
     if let Some(body) = str_arg(a, "body") {
         p["bodies"] = json!([body]);
@@ -1594,10 +1708,10 @@ fn inspect_params(a: &Map<String, Value>, measure: bool, keys: &[&str]) -> Value
     p
 }
 
-/// `summary` narrows measured bodies; a `names_only` list has nothing to narrow.
+/// `summary` narrows measured bodies; a `names_only` or `count_only` reply has nothing to narrow.
 fn measure_summary_wanted(a: &Map<String, Value>) -> bool {
     let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
-    flag("summary") && !flag("names_only")
+    flag("summary") && !flag("names_only") && !flag("count_only")
 }
 
 fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<Value, String> {
@@ -1630,9 +1744,11 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             Ok(if a.get("verbose").and_then(Value::as_bool).unwrap_or(true) { v } else { compact(v) })
         }
         "inspect_design" => {
-            inspect_words(a, true)?;
             let measure = a.get("measure").and_then(Value::as_bool).unwrap_or(true);
-            let mut d = b.call("document.inspect", inspect_params(a, measure, &["timeline", "bodies"]))?;
+            let params = inspect_params(a, measure, &["timeline", "bodies", "limit", "offset"]);
+            inspect_words(&params, false)?;
+            joints_word(a)?;
+            let mut d = b.call("document.inspect", params)?;
             if a.get("sketches").and_then(Value::as_bool).unwrap_or(true) {
                 let ids: Vec<Value> = d["sketches"].as_array().map(|v| v.iter().map(|s| s["id"].clone()).collect()).unwrap_or_default();
                 let full: Vec<Value> = ids
@@ -1647,9 +1763,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "pending" => pending(b),
         "measure" => {
             if let Some(items) = a.get("items") {
-                let mut p = measure_region_params(a);
-                p["items"] = items.clone();
-                return exec(b, "inspect.measure", p);
+                return exec(b, "inspect.measure", measure_items_params(a, items));
             }
             let m = exec(b, "inspect.measure", measure_params(a))?;
             Ok(if measure_summary_wanted(a) { measure_summary(m) } else { m })
@@ -1829,7 +1943,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "redo" => exec(b, "edit.redo", json!({})),
         "new_design" => exec(b, "file.new", pick(a, &["name", "new_tab"])),
         "open" => exec(b, "doc.open", open_params(a)),
-        "save" => exec(b, "file.save", pick(a, &["path", "format", "overwrite"])),
+        "save" => exec(b, "file.save", pick(a, &["path", "format", "cache", "overwrite", "also_export"])),
         other => Err(format!("unknown tool `{other}`")),
     }
 }
@@ -2087,11 +2201,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         }
         "find_commands" => Err("`find_commands` is a tool, not a command: call it on its own".into()),
         "measure" => match a.get("items") {
-            Some(items) => {
-                let mut p = measure_region_params(a);
-                p["items"] = items.clone();
-                mapped("inspect.measure", p)
-            }
+            Some(items) => mapped("inspect.measure", measure_items_params(a, items)),
             None => Ok(("inspect.measure".into(), measure_params(a), measure_summary_wanted(a).then_some(Narrow::MeasureSummary))),
         },
         // A batch step gets the numbers; the overlay picture is the `compare_picture` tool's.
@@ -2100,7 +2210,8 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             pick(a, &["reference", "view", "camera", "bodies", "crop_px", "crop_fraction", "part_fills_crop", "fit", "rows"]),
         ),
         "inspect_design" => {
-            let keys: &[&str] = if a.get("bodies").is_some_and(Value::is_array) { &["timeline"] } else { &["timeline", "bodies"] };
+            // A step leaves a `bodies` list out, and with it the paging inside that list.
+            let keys: &[&str] = if a.get("bodies").is_some_and(Value::is_array) { &["timeline"] } else { &["timeline", "bodies", "limit", "offset"] };
             mapped("document.inspect", inspect_params(a, a.get("measure").and_then(Value::as_bool).unwrap_or(true), keys))
         }
         "undo" => mapped("edit.undo", json!({})),
@@ -2138,7 +2249,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                 ],
             ),
         ),
-        "save" => mapped("file.save", pick(a, &["path", "format", "overwrite"])),
+        "save" => mapped("file.save", pick(a, &["path", "format", "cache", "overwrite", "also_export"])),
         "open" => mapped("doc.open", open_params(a)),
         "new_design" => mapped("file.new", pick(a, &["name", "new_tab"])),
         "crash_reports" => match a.get("id") {
@@ -2164,6 +2275,29 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         // An engine command: the step goes as it is.
         _ => Ok((String::new(), Value::Null, None)),
     }
+}
+
+/// `args` as tool `name` takes them, a quoted boolean read as the boolean
+/// ([`solidcraft_mcp_server::read_quoted_booleans`]), when its schema accepts them.
+pub(crate) fn checked_arguments(opts: Options, name: &str, mut args: Value) -> Option<Value> {
+    let defs = tool_definitions_with(opts);
+    solidcraft_mcp_server::read_quoted_booleans(&defs, name, &mut args);
+    solidcraft_mcp_server::check_arguments(&defs, name, &args).ok().map(|()| args)
+}
+
+/// A step that names a tool, with the quoted booleans in its `params` read as that tool's own
+/// call reads them. `None`: the step has none, or names no tool, and goes as it is.
+fn step_with_booleans(step: &Value, opts: Options, defs: &mut Option<Vec<Value>>) -> Option<Value> {
+    let tool = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)?;
+    let params = step.get("params").filter(|p| solidcraft_mcp_server::has_quoted_boolean(p))?;
+    if tool.contains('.') || !TOOL_STEPS.contains(&tool) {
+        return None;
+    }
+    let mut params = params.clone();
+    solidcraft_mcp_server::read_quoted_booleans(defs.get_or_insert_with(|| tool_definitions_with(opts)), tool, &mut params);
+    let mut step = step.clone();
+    step.as_object_mut()?.insert("params".into(), params);
+    Some(step)
 }
 
 /// A step that names a tool takes that tool's arguments as its `params`, so they are checked
@@ -2229,12 +2363,6 @@ fn name_list(names: &[String]) -> String {
 fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<Value, String> {
     let measure = a.get("measure").and_then(Value::as_bool).unwrap_or(true);
     // `bodies` as a list keeps only those bodies; true, false or "names" go to document.inspect.
-    if let Some(Value::String(form)) = a.get("bodies")
-        && form != "names"
-    {
-        return Err("inspect_design: `bodies` must be a list of body names, true, false or \"names\"".into());
-    }
-    inspect_words(a, false)?;
     let bodies: Option<Vec<String>> = match a.get("bodies").filter(|v| v.is_array()) {
         None => None,
         Some(v) => Some(
@@ -2243,20 +2371,51 @@ fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
                 .ok_or("inspect_design: `bodies` must be a list of body names")?,
         ),
     };
-    // With `bodies`, only those are measured.
-    let keys: &[&str] = if bodies.is_some() { &["timeline"] } else { &["timeline", "bodies"] };
+    // With `bodies` as an explicit name list, validate every name before paging and measuring.
+    let keys: &[&str] = if bodies.is_some() { &["timeline"] } else { &["timeline", "bodies", "limit", "offset"] };
     let mut p = inspect_params(a, measure && bodies.is_none(), keys);
+    inspect_words(&p, true)?;
+    joints_word(a)?;
     p["sketch_counts"] = json!(true);
     let mut d = b.call("document.inspect", p)?;
     if let Some(want) = bodies {
+        let page_limit = match a.get("limit") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|&n| n >= 1)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "inspect_design: `limit` must be a whole number of at least 1".to_string())?,
+            ),
+        };
+        let page_offset = match a.get("offset") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "inspect_design: `offset` must be a whole number of at least 0".to_string())?,
+            ),
+        };
         let all: Vec<Value> = d["bodies"].as_array().cloned().unwrap_or_default();
         let names: Vec<String> = all.iter().filter_map(|x| x["name"].as_str().map(str::to_string)).collect();
         if let Some(missing) = want.iter().find(|n| !names.contains(n)) {
             return Err(format!("inspect_design: no body `{missing}` (bodies: {})", name_list(&names)));
         }
         let mut kept: Vec<Value> = all.into_iter().filter(|x| x["name"].as_str().is_some_and(|n| want.iter().any(|w| w == n))).collect();
-        if measure && !want.is_empty() {
-            let m = exec(b, "inspect.measure", json!({"bodies": want}))?;
+        let paged = page_limit.is_some() || page_offset.is_some();
+        let req_offset = page_offset.unwrap_or(0);
+        let bodies_total = kept.len();
+        let bodies_truncated = if paged {
+            let start = req_offset.min(bodies_total);
+            let end = page_limit.map_or(bodies_total, |n| start.saturating_add(n).min(bodies_total));
+            kept = kept.into_iter().skip(start).take(end - start).collect();
+            end < bodies_total
+        } else {
+            false
+        };
+        let measure_names: Vec<String> = kept.iter().filter_map(|x| x["name"].as_str().map(str::to_string)).collect();
+        if measure && !measure_names.is_empty() {
+            let m = exec(b, "inspect.measure", json!({"bodies": measure_names}))?;
             for body in &mut kept {
                 let measured = m["bodies"].as_array().and_then(|l| l.iter().find(|x| x["name"] == body["name"])).cloned();
                 if let (Some(Value::Object(fields)), Some(o)) = (measured, body.as_object_mut()) {
@@ -2267,6 +2426,22 @@ fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
             }
         }
         d["bodies"] = Value::Array(kept);
+        if paged {
+            d["bodies_total"] = json!(bodies_total);
+            d["bodies_truncated"] = json!(bodies_truncated);
+            let mut timeline_truncated = false;
+            if let Some(tl) = d.get("timeline").and_then(Value::as_array).cloned() {
+                let tl_total = tl.len();
+                let start = req_offset.min(tl_total);
+                let end = page_limit.map_or(tl_total, |n| start.saturating_add(n).min(tl_total));
+                d["timeline"] = Value::Array(tl.into_iter().skip(start).take(end - start).collect());
+                d["timeline_total"] = json!(tl_total);
+                timeline_truncated = end < tl_total;
+                d["timeline_truncated"] = json!(timeline_truncated);
+            }
+            d["offset"] = json!(req_offset);
+            d["truncated"] = json!(bodies_truncated || timeline_truncated);
+        }
     }
     let mut sketches: Vec<Value> = d["sketches"].as_array().cloned().unwrap_or_default();
     // An app from before `sketch_counts` leaves out the counts: take them from each sketch.
@@ -2345,7 +2520,8 @@ fn design_joints(b: &mut dyn Backend, a: &Map<String, Value>, d: &mut Value) {
         Some(Value::Bool(false)) => return,
         Some(Value::Bool(true)) => false,
         Some(Value::String(v)) if v.trim().eq_ignore_ascii_case("summary") => true,
-        // Anything else: as the default, every joint.
+        // A word other than "summary" was refused by `joints_word`; a number or a list is
+        // refused by the argument check.
         Some(_) => false,
     };
     let filtered = if summary { exec(b, "joint.inspect", json!({"exclude_rigid_groups": true})).ok() } else { None };
@@ -2386,7 +2562,8 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
         return Err("give `commands` or `path`, not both".into());
     }
     let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {e}"))?;
-    let script: Value = serde_json::from_str(&text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let script: Value = serde_json::from_str(text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
     let steps = match script {
         Value::Array(steps) => steps,
         Value::Object(mut o) => match o.remove("commands") {
@@ -2595,7 +2772,16 @@ fn finish_dry_run(
         }
         crate::batch_report::attach(b, before, &mut reply);
     }
-    match exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id})) {
+    // An app that ran the batch on a copy (`discarded`) left the design as it was: the checkpoint
+    // is dropped, not restored, so the design is not evaluated again.
+    let discarded = reply.as_object_mut().and_then(|o| o.remove("discarded")).and_then(|v| v.as_bool()) == Some(true);
+    let back = if discarded {
+        forget_checkpoint(b, Some(checkpoint_id));
+        Ok(Value::Null)
+    } else {
+        exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id}))
+    };
+    match back {
         Ok(_) => {
             if let Some(o) = reply.as_object_mut() {
                 o.insert("dry_run".into(), json!(true));
@@ -2817,6 +3003,8 @@ fn batch_run(
     // The tools' schemas, built when the first step names a tool.
     let mut tool_defs: Option<Vec<Value>> = None;
     for (i, step) in steps.iter().enumerate() {
+        let read = step_with_booleans(step, opts, &mut tool_defs);
+        let step = read.as_ref().unwrap_or(step);
         // Inspect the canonical command after mapping tool names and execute wrappers. A
         // desktop checkpoint is local to its tab, so it cannot roll back across a tab change.
         let step_result = batch_step(step).and_then(|(command, params, narrow)| {
@@ -2912,6 +3100,16 @@ fn batch_run(
         o.insert("timings".into(), Value::Bool(true));
         o.insert("profile".into(), Value::Bool(profile));
     }
+    // A dry run that reads nothing of the simulated design afterwards (no `expect`, no `report`):
+    // an app that can runs it whole on a copy of the design and says so (`discarded`), leaving
+    // the design as it was. An app that does not know the field runs it as before.
+    if dry_run
+        && expect.is_none()
+        && !report
+        && let Some(o) = params.as_object_mut()
+    {
+        o.insert("discard".into(), Value::Bool(true));
+    }
     let fits_transport = params.to_string().len().saturating_add(64 * 1024) <= solidcraft_engine::MAX_LINE;
     let one_request = fits_transport && !step_deltas;
     // Oversized bridged dry runs go step by step: refuse unrecognized commands before taking a checkpoint.
@@ -2962,7 +3160,13 @@ fn batch_run(
                         failed.insert("error".into(), Value::String(error));
                     }
                 }
-                let (reply, is_err) = batch_reply(&r, steps.len(), rollback, verbose, &narrow);
+                let (mut reply, is_err) = batch_reply(&r, steps.len(), rollback, verbose, &narrow);
+                // Ran on a copy: the design never changed, so the dry run's checkpoint is only dropped.
+                if r.get("discarded").and_then(Value::as_bool) == Some(true)
+                    && let Some(o) = reply.as_object_mut()
+                {
+                    o.insert("discarded".into(), Value::Bool(true));
+                }
                 if let Some(reporter) = &ctx.progress
                     && reporter.count() == 0
                 {
@@ -2971,7 +3175,6 @@ fn batch_run(
                     let message = if is_err { format!("batch stopped at step {done}/{total}") } else { format!("completed {done}/{total} steps") };
                     reporter.report(done as f64, Some(total as f64), Some(&message));
                 }
-                let mut reply = reply;
                 if delta && let Some(o) = reply.as_object_mut() {
                     o.insert(
                         "delta_note".into(),
@@ -3072,7 +3275,8 @@ fn batch_run(
                     return cancel_batch(b, start, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, at);
                 }
                 let watch = step_deltas.then(|| step_before(b, &mut last));
-                let (r, took) = timing::time(profile, || exec(b, "parameters.change", solidcraft_engine::batch_params::combined_params(&changes)));
+                let combined = solidcraft_engine::batch_params::combined_params(&changes);
+                let (r, took) = timing::time(profile, || exec(b, "parameters.change", combined.clone()));
                 match r {
                     Ok(v) => {
                         if timed {
@@ -3084,6 +3288,8 @@ fn batch_run(
                             .map(|v| if verbose { v } else { compact(v) })
                             .collect();
                         if let Some((d, ms)) = d {
+                            let index = indices.last().copied();
+                            ctx.log_step(batch_row(index, "parameters.change", &combined, Ok(&d)));
                             attach_delta(run.last_mut(), d);
                             note_delta_ms(timed, &mut rows, ms);
                         }
@@ -3104,8 +3310,9 @@ fn batch_run(
             let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str);
             let switches = changes_design(step);
             let watch = (step_deltas && !switches && command.is_some_and(crate::step_delta::applies_to)).then(|| step_before(b, &mut last));
+            let params = step.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}));
             let (r, took) = timing::time(profile, || match command {
-                Some(id) => exec(b, id, step.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}))),
+                Some(id) => exec(b, id, params.clone()),
                 None => Err("missing `command`".to_string()),
             });
             if timed {
@@ -3124,6 +3331,7 @@ fn batch_run(
                         v = compact(v);
                     }
                     if let Some((d, ms)) = d {
+                        ctx.log_step(batch_row(Some(i), command.unwrap_or_default(), &params, Ok(&d)));
                         attach_delta(Some(&mut v), d);
                         note_delta_ms(timed, &mut rows, ms);
                     }
@@ -3133,6 +3341,9 @@ fn batch_run(
                     ctx.report_progress(done as f64, Some(total), Some(&format!("step {done}/{}: {label}", steps.len())));
                 }
                 Err(e) => {
+                    if watch.is_some() {
+                        ctx.log_step(batch_row(Some(i), command.unwrap_or_default(), &params, Err(&e)));
+                    }
                     // A step still running in the app was not cancelled: the rollback first waits for
                     // it (the backend does), so a restored checkpoint takes it back too.
                     let running = e.starts_with(STILL_RUNNING);
@@ -3211,6 +3422,11 @@ fn step_after(b: &mut dyn Backend, last: &mut Option<crate::step_delta::Snapshot
     let d = last.as_ref().map_or(Value::Null, |before| crate::step_delta::between(command, before, &after, reply));
     *last = Some(after);
     (d, ms_before + clock.ms())
+}
+
+/// A `batch` step's row for the step log.
+fn batch_row<'a>(index: Option<usize>, command: &'a str, params: &'a Value, outcome: Result<&'a Value, &'a str>) -> crate::step_log::Row<'a> {
+    crate::step_log::Row { tool: "batch", index, command, params, outcome, expect: None, expectation: None }
 }
 
 /// Put `delta` on a step's result.
@@ -3360,11 +3576,17 @@ fn measure_summary(v: Value) -> Value {
             Value::Object(s)
         })
         .collect();
-    json!({
+    let mut out = json!({
         "body_count": o.get("body_count").cloned().unwrap_or_else(|| json!(bodies.len())),
         "bodies": bodies,
         "total": {"volume_mm3": o.get("total").and_then(|t| t.get("volume_mm3")).cloned().unwrap_or(Value::Null)},
-    })
+    });
+    for key in ["offset", "truncated"] {
+        if let Some(val) = o.get(key) {
+            out[key] = val.clone();
+        }
+    }
+    out
 }
 
 /// A `[x, y, z]` JSON array as numbers.
@@ -3886,17 +4108,26 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
 }
 
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
-    // `grid` and `axes` shape a model render; the window shows what it shows.
+    // Guides and labels shape a model render; the window shows what it shows.
     let guides: Vec<(&str, bool)> = ["grid", "axes"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
+    let labels = match a.get("labels").filter(|v| !v.is_null()) {
+        Some(v) if v.as_str() == Some("bodies") => true,
+        Some(_) => return Err("screenshot: `labels` must be \"bodies\"".into()),
+        None => false,
+    };
     let targeted_document = a.get("document").is_some_and(|v| !v.is_null());
     let window = match str_arg(a, "source") {
         Some("model") => false,
+        Some("window") if labels => return Err("screenshot: `labels` applies to model renders; use source \"model\"".into()),
         Some("window") if !guides.is_empty() => {
             return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
         }
         Some("window") => true,
-        _ => b.has_ui() && guides.is_empty() && !targeted_document,
+        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels,
     };
+    if labels && !b.supports_body_labels()? {
+        return Err(crate::backend::BODY_LABELS_NOT_ADVERTISED.into());
+    }
     let apply = |b: &mut dyn Backend, params: Value| b.call("engine.execute", json!({"command": "view.apply", "params": params}));
     match (str_arg(a, "view"), a.get("camera").filter(|c| !c.is_null())) {
         (Some(_), Some(_)) => return Err("screenshot: give `view` or `camera`, not both".into()),
@@ -3927,6 +4158,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         let mut params = json!({"path": path, "width": size("width", 960), "height": size("height", 600)});
         for (k, v) in &guides {
             params[*k] = json!(v);
+        }
+        if labels {
+            params["labels"] = json!("bodies");
         }
         b.call("ui.render", params)
     };
@@ -3967,6 +4201,16 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     for k in ["renderer", "warning"] {
         if let Some(v) = info.get(k).filter(|v| !v.is_null()) {
             reply[k] = v.clone();
+        }
+    }
+    if labels {
+        let fields = ["labelled", "unlabelled", "hidden"];
+        if info.get("labels").and_then(Value::as_str) != Some("bodies") || fields.iter().any(|k| !info[*k].is_array()) {
+            return Err("screenshot: the model renderer did not return body labels; if connected to the app, update it and try again".into());
+        }
+        reply["labels"] = json!("bodies");
+        for k in fields {
+            reply[k] = info[k].clone();
         }
     }
     Ok((png, reply))

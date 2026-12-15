@@ -18,7 +18,9 @@ versions. Two preferences opt into holding the model:
   rest as the cap does.
   The view's centre also has a depth, which pans and zooms in a parallel view don't change. When
   earlier turns left it far in front of the model or behind it, the next turn first brings it back to
-  the model in view, which moves nothing on screen (#20257).
+  the model in view, which moves nothing on screen (#20257). That happens only as the cap leaves
+  rest: during a turn the centre stays where it was, so a part swinging across the middle of the
+  view goes on round instead of stopping there (#32316).
 - Turn on **Use a different Orbit around for the 3D mouse** (`space_mouse_orbit_differs`) to give
   the 3D mouse its own choice (`space_mouse_orbit_around`, Traced until you pick another) while the
   mouse keeps Navigation's. Preferences saved with the 3D mouse page's old **Traced** orbit open

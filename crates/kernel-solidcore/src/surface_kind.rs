@@ -8,6 +8,7 @@ use solidcore_ops::axial_section::Revolved;
 use solidcore_ops::eval_surface::ExactSurface as RecordSurfaceEval;
 use solidcore_ops::face_surface::{Exact, FaceSurface as ExactSurface};
 use solidcore_record::Vec3;
+use solidcore_record::brep::blend::{BlendDefinition, ExactClassRecord};
 use solidcore_record::brep::{Brep, Curve, Face, Surface};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
@@ -343,7 +344,16 @@ fn find_torus(eval: &RecordSurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol:
 /// The analytic surface of face `face` of the record `b`, as the record holds it; a round kept
 /// as its definition is the torus that definition gives, when it is one.
 pub(crate) fn surface_of(b: &Brep, face: usize) -> Option<FaceSurface> {
-    if matches!(b.faces.get(face)?.surface, Surface::Blend { .. }) {
+    if let Surface::Blend { definition } = &b.faces.get(face)?.surface {
+        // Only a round of the exact circle class is ever a torus
+        // (`solidcore::surface::face_evaluation::circle_round_torus`). Any other blend has no
+        // analytic surface, and building it only to say so proves its net against its definition
+        // again, seconds of work for a complex fillet (#30787).
+        if !matches!(definition.as_ref(), BlendDefinition::ExactRound(round) if round.class == ExactClassRecord::Circle) {
+            return None;
+        }
+        #[cfg(test)]
+        tests::BLENDS_BUILT.with(|n| n.set(n.get() + 1));
         return match *ExactSurface::of(b, face).ok()?.exact() {
             Exact::Torus { centre, axis, major, minor } => {
                 Some(FaceSurface::Torus { center: Vec3::from(centre), axis: Vec3::from(axis).unit()?, major, minor })
@@ -428,6 +438,26 @@ pub fn revolved_face_section(b: &Body, face: usize, plane: &solidcore_record::Pl
     solidcore_ops::axial_section::axial_section(&on, origin, normal, &corners, tol, &cuts, on_face)
 }
 
+/// How many model tolerances apart two ends of section pieces of one body may be and still be
+/// one point: two crossings of one vertex, found from each of its edges, can differ by a few
+/// tolerances.
+const SECTION_WELD: f64 = 16.0;
+
+/// Gives the ends of `pieces`, the [`revolved_face_section`]s of `b`'s faces by one plane, that
+/// lie within [`SECTION_WELD`] model tolerances of each other one shared point, in place
+/// ([`solidcore_ops::axial_section::weld_piece_ends`]): an arc's end when there is one, else
+/// where the two exact lines meet, else the first end. Two faces find the vertex they share each
+/// from its own edge; where that edge is held as an approximation of the curve the faces meet in,
+/// the two ends land apart (by 1.8e-6 on a groove's cone meeting a tube's wall), and a sketch
+/// would weld them or not as a parameter moves them, so the section's lines would change ids.
+/// A mesh body moves nothing.
+pub fn weld_section_ends(b: &Body, pieces: &mut [AxialPiece]) {
+    if b.is_mesh() {
+        return;
+    }
+    solidcore_ops::axial_section::weld_piece_ends(pieces, SECTION_WELD * b.record().tolerance);
+}
+
 pub use solidcore_ops::axial_section::CommonAxis;
 
 /// The axis faces `faces` (each a body and a record face index of it; several bodies may take
@@ -454,6 +484,27 @@ pub fn common_axis(faces: &[(&Body, usize)]) -> Result<CommonAxis> {
         surfaces.push((revolved(surface_of(b.record(), face)), box_corners(b)?));
     }
     Ok(solidcore_ops::axial_section::common_axis(&surfaces, tol))
+}
+
+/// The axis `b` is a whole solid of revolution about, as a point on it and its unit direction
+/// ([`solidcore_ops::axial_section::whole_revolution`]): every face turned about it or a plane
+/// square to it, and the shell closed. `Ok(None)` for any other body: one turned only part of
+/// the way round, a sheet, a body with a face of another shape.
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for a mesh body, the zone tolerance and the kernel's failure to box
+/// the body.
+pub fn revolution_axis(b: &Body) -> Result<Option<([f64; 3], [f64; 3])>> {
+    if b.is_mesh() {
+        return Err(KernelError::Failed("revolution axis: a mesh body".into()));
+    }
+    let tol = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("revolution axis: zone tolerance: {e}")))?;
+    let corners = box_corners(b)?;
+    let record = b.record();
+    let faces: Vec<(Option<Revolved>, Vec<[f64; 3]>)> =
+        (0..record.faces.len()).map(|face| (revolved(surface_of(record, face)), corners.clone())).collect();
+    Ok(solidcore_ops::axial_section::whole_revolution(&faces, !b.is_surface(), tol))
 }
 
 /// A whole round hole or boss of a body: solidcore's
@@ -559,6 +610,38 @@ pub fn edge_circle(b: &Body, edge: usize) -> Option<EdgeCircle> {
     let tol = crate::body::round_edge_tolerance_at(b.size());
     let samples: Vec<Vec3> = (0..=24).map(|i| c.point(t0 + (t1 - t0) * f64::from(i) / 24.0)).collect::<Option<_>>()?;
     circle_through(&samples, tol)
+}
+
+/// A circular edge with its axis out of the body ([`rim_circle`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RimCircle {
+    pub center: Vec3,
+    /// The circle's axis, pointing out of the body the edge bounds.
+    pub axis: UnitVec3,
+    pub radius: f64,
+}
+
+/// The circular edge of `b` (in the order of [`Body::edges`]) point `p` picks, of the edges in
+/// `among` (every edge when it is empty), with its distance: on the edge or at its circle's
+/// centre, within `reach` (`solidcore_ops::Body::circle_edge_at`). `None` for none, and for a
+/// mesh body.
+pub fn circle_edge_at(b: &Body, p: Vec3, reach: f64, among: &[usize]) -> Result<Option<(usize, f64)>> {
+    let Some(form) = b.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    ops.circle_edge_at(order, [p.x, p.y, p.z], reach, among).map_err(|e| KernelError::Failed(format!("circle edge at a point: {e}")))
+}
+
+/// Edge `edge`'s circle with its axis pointing out of the body (`solidcore_ops::Body::rim_circle`):
+/// out of a hole's or a boss's cap. `None` for an edge that is no circle, a circle between two
+/// walls and a mesh body.
+pub fn rim_circle(b: &Body, edge: usize) -> Result<Option<RimCircle>> {
+    let Some(form) = b.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    let rim = ops.rim_circle(order, edge).map_err(|e| KernelError::Failed(format!("a rim's circle: {e}")))?;
+    Ok(rim.and_then(|r| {
+        let axis = Vec3::from(r.axis).unit()?;
+        Some(RimCircle { center: Vec3::from(r.center), axis, radius: r.radius })
+    }))
 }
 
 /// The circle through evenly spaced samples of a curve (first to last), if they all lie on one.
@@ -720,6 +803,45 @@ fn carried_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    thread_local! {
+        /// How many blends [`surface_of`] built from their definitions on this thread.
+        pub(super) static BLENDS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Asking a fillet's surface builds it only where it can be a torus (#30787): a round between
+    /// crossing cylinders, whose ball's centre runs on no circle, has no analytic surface, and
+    /// building it proves its net against its definition again. The answer is the one building
+    /// every blend gives.
+    #[test]
+    fn only_a_round_that_can_be_a_torus_is_built_to_name_its_surface() {
+        let pipe = crate::cylinder(Vec3::new(-30.0, 0.0, 0.0), Vec3::X, 10.0, 60.0).unwrap();
+        let boss = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 25.0).unwrap();
+        let joined = crate::boolean(&pipe, &boss, crate::BoolOp::Union).unwrap().unwrap();
+        let crossing = crate::fillet(&joined, &[Vec3::new(5.0, 0.0, 10.0)], 1.0).unwrap();
+        let body = crate::fillet(&crossing, &[Vec3::new(5.0, 0.0, 25.0)], 1.0).unwrap();
+        let record = body.record();
+        let (mut tori, mut others) = (0, 0);
+        for face in 0..record.faces.len() {
+            let Surface::Blend { definition } = &record.faces[face].surface else { continue };
+            let built = match ExactSurface::of(record, face).ok().map(|s| s.exact().clone()) {
+                Some(Exact::Torus { centre, axis, major, minor }) => {
+                    Some(FaceSurface::Torus { center: Vec3::from(centre), axis: Vec3::from(axis).unit().unwrap(), major, minor })
+                }
+                _ => None,
+            };
+            let before = BLENDS_BUILT.with(std::cell::Cell::get);
+            assert_eq!(face_surface(&body, face), built, "face {face}: {definition:?}");
+            let made = BLENDS_BUILT.with(std::cell::Cell::get) - before;
+            assert_eq!(made, usize::from(built.is_some()), "face {face}: {definition:?}");
+            if built.is_some() {
+                tori += 1;
+            } else {
+                others += 1;
+            }
+        }
+        assert!(tori > 0 && others > 0, "{tori} tori, {others} other blends");
+    }
 
     fn near(a: Option<Vec3>, b: Vec3) -> bool {
         a.is_some_and(|a| a.dist(b) < 1e-12)
@@ -1040,6 +1162,30 @@ mod tests {
         assert_eq!(planes.len(), 2, "the land and the far end");
         assert_eq!(common_axis(&planes).unwrap(), CommonAxis::Undetermined);
         assert!(common_axis(&[(&left, 99)]).is_err());
+    }
+
+    /// A tube turned a whole turn is whole about its axis; the same section turned half a turn
+    /// (its two end faces planes through the axis) is not, though its other faces share the axis.
+    #[test]
+    fn only_a_tube_turned_all_round_has_a_revolution_axis() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let turned = |angle: f64| {
+            let pts = [Vec2::new(0.0, 20.0), Vec2::new(30.0, 20.0), Vec2::new(30.0, 28.0), Vec2::new(0.0, 28.0)];
+            let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+            let mut made = crate::revolve(&Plane::XY, &[region], Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), angle).unwrap();
+            assert_eq!(made.len(), 1);
+            made.remove(0)
+        };
+        match revolution_axis(&turned(std::f64::consts::TAU)).unwrap() {
+            Some((origin, axis)) => {
+                assert!(origin[1].abs() < 1e-9 && origin[2].abs() < 1e-9, "{origin:?}");
+                assert!((axis[0].abs() - 1.0).abs() < 1e-12, "{axis:?}");
+            }
+            None => panic!("a whole tube has its axis"),
+        }
+        let half = turned(std::f64::consts::PI);
+        assert!(matches!(common_axis(&every_face(&[&half])).unwrap(), CommonAxis::NotAbout { .. }));
+        assert_eq!(revolution_axis(&half).unwrap(), None, "half a tube");
     }
 
     /// A tube's land (a plane square to its axis) cut by a plane through the axis: its two lines,

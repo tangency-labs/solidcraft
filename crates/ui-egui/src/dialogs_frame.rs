@@ -1242,7 +1242,7 @@ fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, cro
         enter |= host.highlighted(
             &label,
             lit == Some(n),
-            [Field::reference_card(&card, &label, "frame_member", true, fields).with_card_delete(solidcraft_panel_layout::form::CardDelete {
+            [Field::reference_card(&card, &label, "frame_member", true, fields).with_card_delete(solidcraft_ui_intent::form::CardDelete {
                 tooltip: remove_tip,
                 target: &remove_target,
                 clicked: &mut remove,
@@ -2275,6 +2275,8 @@ pub fn trim_for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec
     let mut picks = Vec::new();
     for target in to {
         match target {
+            // A member's body as a cope target (`{"body": ..}`): picked, it would butt the member.
+            TrimTarget::Body { body } if app.session.model.state().frame_member(body.0.as_str()).is_some() => t.kept.push(json!({"body": body.0})),
             TrimTarget::Member { member, side: None } if let Some(name) = body_of(app, member) => picks.push(Sel::Body { name }),
             TrimTarget::Plane { plane: PlaneRef::Origin { name } } => picks.push(Sel::Plane { name: name.clone(), feature: None }),
             TrimTarget::Plane { plane: PlaneRef::Construction { feature, placement: None } } if let Some(f) = app.session.doc.feature(feature.0) => {

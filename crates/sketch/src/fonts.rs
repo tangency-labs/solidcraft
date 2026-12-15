@@ -181,8 +181,8 @@ fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl 
 /// Why a saved text's requested face could not be loaded and what would replace it.
 #[derive(Debug)]
 pub struct SavedFontNote {
-    reason: String,
-    substitution: String,
+    pub(crate) reason: String,
+    pub(crate) substitution: String,
 }
 
 impl SavedFontNote {
@@ -221,7 +221,7 @@ pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<(
 
 /// Bold on a variable face's weight axis: 700 (the weight fonts name Bold), within the axis, when
 /// the axis reaches past semibold from a lighter default. None for a face with no such axis.
-fn variable_bold(data: &FontData) -> Option<f32> {
+pub(crate) fn variable_bold(data: &FontData) -> Option<f32> {
     let face = ttf_parser::Face::parse(data.bytes(), data.index).ok()?;
     let axis = face.variation_axes().into_iter().find(|axis| axis.tag == ttf_parser::Tag::from_bytes(b"wght"))?;
     (axis.def_value < 600.0 && axis.max_value >= 600.0).then(|| 700_f32.clamp(axis.min_value, axis.max_value))
@@ -451,7 +451,11 @@ fn face_names(path: &Path) -> Arc<Vec<FaceNames>> {
         return n.clone();
     }
     let mut faces = Vec::new();
-    if let Ok(bytes) = read_file(path) {
+    let read = read_file(path);
+    // A file that can't be read now is not kept as nameless: its stamp may be the same when it
+    // can be read again (permission given back), so the next lookup must try it.
+    let readable = read.is_ok();
+    if let Ok(bytes) = read {
         let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1).min(64);
         for index in 0..count {
             let Ok(face) = ttf_parser::Face::parse(&bytes, index) else { continue };
@@ -474,7 +478,8 @@ fn face_names(path: &Path) -> Arc<Vec<FaceNames>> {
         }
     }
     let faces = Arc::new(faces);
-    if let Some(stamp) = stamp
+    if readable
+        && let Some(stamp) = stamp
         && let Ok(mut c) = cache.lock()
         && (c.len() < MAX_FONT_FILES || c.contains_key(path))
     {
@@ -566,6 +571,16 @@ fn override_dirs(dirs: Option<std::ffi::OsString>, pack: Option<std::ffi::OsStri
 /// The folders and system-registered files searched for installed fonts, in order: none in the browser, which has only the
 /// font the web app fetches ([`fallback::provide_web_font`]).
 pub fn font_dirs() -> Vec<PathBuf> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut dirs = font_folders();
+    #[cfg(windows)]
+    dirs.extend(registry_font_files().iter().cloned());
+    dirs
+}
+
+/// The places of [`font_dirs`] without the single files the system registers: what an agent's
+/// font reads may use, cheap to ask for on every read.
+pub fn font_folders() -> Vec<PathBuf> {
     if cfg!(target_arch = "wasm32") {
         return Vec::new();
     }
@@ -599,8 +614,6 @@ pub fn font_dirs() -> Vec<PathBuf> {
             dirs.push(fontconfig_source());
         }
     }
-    #[cfg(windows)]
-    dirs.extend(registry_font_files().iter().cloned());
     dirs
 }
 
@@ -918,6 +931,28 @@ mod tests {
     /// A face of family "Arial" whose full name is `full`.
     fn face(full: &str, bold: bool, italic: bool) -> FaceNames {
         FaceNames { index: 0, bold, italic, names: vec![(name_id::FAMILY, normalize("Arial")), (name_id::FULL_NAME, normalize(full))] }
+    }
+
+    /// A font file that could not be read once is read again: giving permission back changes
+    /// neither its length nor its time, so an empty answer must not be kept under that stamp.
+    #[cfg(unix)]
+    #[test]
+    fn names_of_a_font_file_that_could_not_be_read_are_not_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("sc-font-unreadable-{}.ttf", std::process::id()));
+        std::fs::write(&path, DEFAULT_FONT).unwrap();
+        let mode = |m: u32| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        // Root reads it all the same: there is nothing to fail then.
+        let unreadable = std::fs::read(&path).is_err();
+        let before = face_names(&path).len();
+        mode(0o644);
+        let after = face_names(&path).len();
+        let _ = std::fs::remove_file(&path);
+        if unreadable {
+            assert_eq!(before, 0);
+        }
+        assert_eq!(after, 1, "the file is read once it can be");
     }
 
     #[test]
