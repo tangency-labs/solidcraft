@@ -92,6 +92,89 @@ impl SketchState {
     }
 }
 
+/// A selection entry is grouped by kind. Only report a parent shared by the
+/// entire group. In particular, edges of two bodies never inherit the last body's name.
+pub(crate) fn selection_summary(app: &SolveApp) -> Option<String> {
+    use solidcraft_engine::{Sel, doc::FeatureKind};
+    if app.session.selection.is_empty() {
+        return None;
+    }
+    let doc = &app.session.doc;
+    let active = app.session.active_sketch;
+    let state = app.session.model.state();
+    let bodies = (app.session.selection.iter().filter(|s| matches!(s, Sel::Body { .. })).take(2).count() > 1).then(|| state.bodies_by_name());
+    let sketch = |id: u64| doc.feature(id).map(|f| f.name.as_str());
+    let mut groups: Vec<(&str, usize, Option<&str>)> = Vec::new();
+    for item in &app.session.selection {
+        let (kind, parent) = match item {
+            Sel::Body { name } => {
+                let body = match &bodies {
+                    Some(index) => index.get(name.as_str()).copied(),
+                    None => state.body(name),
+                };
+                ("body", body.and_then(|b| component(app, doc.model_body_component(b))))
+            }
+            Sel::Face { body, .. } => ("face", Some(body.as_str())),
+            Sel::Edge { body, .. } => ("edge", Some(body.as_str())),
+            Sel::Vertex { body, .. } => ("vertex", Some(body.as_str())),
+            Sel::Feature { id } => {
+                let f = doc.feature(*id);
+                let kind = if f.is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })) { "sketch" } else { "feature" };
+                (kind, f.and_then(|f| component(app, f.component)))
+            }
+            Sel::SketchCurve { sketch: owner, .. } => ("curve", owner.or(active).and_then(sketch)),
+            Sel::ExternalSketchCurve { sketch: id, .. } => ("curve", sketch(*id)),
+            Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } => ("point", active.and_then(sketch)),
+            Sel::PlacedSketchPoint { sketch: id, .. } | Sel::ExternalSketchPoint { sketch: id, .. } => ("point", sketch(*id)),
+            Sel::SketchConstraint { .. } => ("constraint", active.and_then(sketch)),
+            Sel::Profile { sketch: id, .. } => ("profile", sketch(*id)),
+            Sel::Occurrence { .. } => ("occurrence", None),
+            Sel::Plane { .. } => ("plane", None),
+            Sel::Axis { .. } => ("axis", None),
+            Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } => ("point", None),
+            Sel::Drawing { .. } => ("object", None),
+        };
+        if let Some((_, count, common)) = groups.iter_mut().find(|g| g.0 == kind) {
+            *count += 1;
+            if *common != parent {
+                *common = None;
+            }
+        } else {
+            groups.push((kind, 1, parent));
+        }
+    }
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    let parts: Vec<_> = groups
+        .into_iter()
+        .map(|(kind, count, parent)| {
+            let plural = if count == 1 { "one" } else { "other" };
+            let items = solidcraft_ui_text::format(&format!("status.selected.{kind}_{plural}"), &[("count", &count.to_string())]);
+            match parent.filter(|name| !name.is_empty()) {
+                Some(name) => tr!("status.selected.parent", items = &items, name = &crate::i18n::tr_name(name)),
+                None => items,
+            }
+        })
+        .collect();
+    Some(parts.join(solidcraft_ui_text::tr_by_id("forms.selection.separator")))
+}
+
+fn component(app: &SolveApp, id: u64) -> Option<&str> {
+    app.session.doc.components.iter().find(|c| c.id == id).map(|c| c.name.as_str())
+}
+
+pub(crate) fn active_component(app: &SolveApp) -> Option<Text> {
+    let id = app.session.active_component;
+    let name = if id == 0 {
+        if app.session.doc.components.is_empty() {
+            return None;
+        }
+        crate::documents::tab_name(app, &app.session)
+    } else {
+        crate::i18n::tr_name(component(app, id)?)
+    };
+    Some(Text::Msg { id: MessageId("status.active_component".into()), args: [("name".into(), Arg::Text(name))].into() })
+}
+
 /// What the bar shows now.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Contents<T> {
@@ -153,6 +236,36 @@ pub(crate) fn toggle_menu(app: &mut SolveApp, target: Target) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_counts_keep_only_shared_parents_and_track_the_active_sketch() {
+        use solidcraft_engine::Sel;
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        assert_eq!(selection_summary(&app), None);
+        let edge = |body: &str, index| Sel::Edge { body: body.into(), index, point: [0., 0., 0.].into() };
+        app.session.selection = vec![edge("Bracket", 0), edge("Bracket", 1)];
+        assert_eq!(selection_summary(&app).as_deref(), Some("2 edges of Bracket"));
+        app.session.selection.push(edge("Base", 0));
+        app.session.selection.push(Sel::Plane { name: "XY".into(), feature: None });
+        assert_eq!(selection_summary(&app).as_deref(), Some("3 edges, 1 plane"));
+        app.run("sketch.create", serde_json::json!({"plane":"XY", "name":"Footprint"})).unwrap();
+        app.session.selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }];
+        assert_eq!(selection_summary(&app).as_deref(), Some("1 curve of Footprint"));
+        let id = app.session.active_sketch.unwrap();
+        app.session.selection = vec![Sel::Feature { id }];
+        assert_eq!(selection_summary(&app).as_deref(), Some("1 sketch"));
+    }
+
+    #[test]
+    fn status_shows_the_active_component_and_body_owner() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let part = app.run("component.create", serde_json::json!({"name":"Bracket"})).unwrap();
+        app.run("component.activate", serde_json::json!({"component":part["component"]})).unwrap();
+        assert_eq!(crate::ui_kit::present::resolve(&active_component(&app).unwrap()), "Active component: Bracket");
+        app.run("solid.box", serde_json::json!({"length":10,"width":10,"height":10,"body_name":"Base"})).unwrap();
+        app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Base".into() }];
+        assert_eq!(selection_summary(&app).as_deref(), Some("1 body of Bracket"));
+    }
 
     #[test]
     fn status_line_intent_opens_and_closes_units() {
