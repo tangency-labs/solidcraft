@@ -687,7 +687,7 @@ authoring forms (JSON, with a generated `panel!` macro and types), versioning an
 
 | | |
 |---|---|
-| Status | Proposed |
+| Status | Asked for by the owner, 2026-11-30 |
 | Started | 2026-12-01 |
 | Implements | `screen@0.1` |
 

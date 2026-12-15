@@ -399,17 +399,15 @@ items. The host draws each slot item with the plugin's name,
 a plugin badge and the entry's label (see [Button and menu labels](#button-and-menu-labels)).
 Plugins declare placement in their manifests and supply no widget, menu or ribbon code.
 
-| Slot or group declaration | Placement (names ignore case) |
+| Declared slot or group | Placement (names ignore case) |
 |---|---|
 | `menu` named `File` or `Help` | The existing File or Help menu; each item includes the plugin's name |
 | Any other `menu` name | No host menu item; the entry remains in the Plugins menu |
 | `ribbon` slot naming a built-in Design tab other than Model | A group named for the plugin in that tab |
 | `ribbon` slot naming this plugin's declared tab | Its own host-drawn tab |
-| `ribbon` slot naming Model or neither kind of tab | The entry's button in Model's Plugins group, subject to `model_group` |
-| Group `tab` naming a built-in Design tab | #31964 proposes a drop-down on that tab, including Model; this branch alone refuses the unknown `tab` field |
-| `ribbon_groups` group whose entries name this plugin's declared tab | A grouped button on its own tab |
-| Group `tab` naming this plugin's own tab or neither kind of tab | Refused: #31964 only accepts built-in names. Omit `tab` and give every entry a slot naming the declared tab to group there |
-| Group with no `tab` and no entries targeting the declared tab | A grouped button in Model's Plugins group |
+| `ribbon` slot naming Model, or any other name | No button besides the entry's own in the Model tab's Plugins group, which [`model_group`](#button-and-menu-labels) can turn off |
+| `ribbon_groups` group whose entries all name this plugin's declared tab | A grouped button on its own tab |
+| Any other `ribbon_groups` group | A grouped button in the Model tab's Plugins group |
 
 The Design tab names are Model, Surface, Assemble, Insert, Inspect, Manage, View, Sketch,
 Sheet Metal and Weldments. Existing tab visibility and workspace rules still apply.

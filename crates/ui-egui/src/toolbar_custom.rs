@@ -1148,11 +1148,7 @@ mod tab_name_tests {
         assert_eq!(tabs[..4], ["MODEL", "SKETCH", "SURFACE", "INSPECT"], "listed tabs first, Sketch after Model");
         assert!(!tabs.contains(&"INSERT"), "a hidden tab stays hidden");
         let rest: Vec<_> = usual.iter().filter(|t| !matches!(t.as_str(), "MODEL" | "SKETCH" | "SURFACE" | "INSPECT")).collect();
-        assert_eq!(
-            tabs[4..].iter().copied().collect::<Vec<_>>(),
-            rest.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
-            "the others keep their usual order"
-        );
+        assert_eq!(tabs[4..].to_vec(), rest.iter().map(|t| t.as_str()).collect::<Vec<_>>(), "the others keep their usual order");
         assert_eq!(crate::toolbar::tab_title(&h.app, "MODEL"), "Features");
         assert_eq!(crate::toolbar::tab_title(&h.app, "SURFACE"), crate::toolbar::ribbon_label(&h.app, "SURFACE"));
         let menu = toolbar_items(&h.app);

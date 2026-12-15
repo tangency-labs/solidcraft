@@ -1123,6 +1123,7 @@ pub struct Tab<'a> {
     pub id: &'a str,
     /// Its label, already translated.
     pub label: &'a str,
+    /// An icon drawn before the label, for a tab a plugin adds.
     pub icon: Option<&'a str>,
     pub accent: TabAccent,
     /// It stands for what is being edited (a sketch): set apart and drawn loudest when selected.
