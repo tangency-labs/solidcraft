@@ -24,6 +24,29 @@ fn dome() -> Body {
     crate::surfaces::tensor_sheet(&n).unwrap()
 }
 
+/// The control points of `body`'s face 0, sorted: the spline's own, or its offset definition's
+/// base's, whose weights (stored where solidcore's base is flagged rational) are all 1.
+fn dome_points(body: &Body) -> Vec<[f64; 3]> {
+    use solidcore_record::brep::Surface;
+    use solidcore_record::brep::blend::BlendDefinition;
+    let mut points: Vec<[f64; 3]> = match &body.record().faces[0].surface {
+        Surface::Spline { points, .. } => points.iter().flatten().copied().collect(),
+        Surface::RationalSpline { homogeneous, .. } => {
+            assert!(homogeneous.iter().flatten().all(|h| h[3] == 1.0), "the dome's weights are all 1");
+            homogeneous.iter().flatten().map(|h| [h[0], h[1], h[2]]).collect()
+        }
+        Surface::Blend { definition } => {
+            let BlendDefinition::Offset(stated) = definition.as_ref() else { panic!("an offset's definition") };
+            let unit = stated.base.weights.as_ref().is_none_or(|w| w.iter().all(|&w| w == 1.0));
+            assert!(unit, "the dome's weights are all 1: {:?}", stated.base.weights);
+            stated.base.points.clone()
+        }
+        other => panic!("a spline or an offset: {other:?}"),
+    };
+    points.sort_by(|a, b| a.iter().zip(b).map(|(x, y)| x.total_cmp(y)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
+    points
+}
+
 /// One face over the cubic profile (0,0) (10,8) (20,12) (30,`ridge`) (40,12) (50,8) (60,0) in
 /// x and y, its middle knot 0.5 of multiplicity 3, straight up z from 0 to 30: with `ridge` other
 /// than 12 its profile turns at (30, `ridge`) (a crease inside the face), by about
@@ -65,8 +88,8 @@ fn a_spline_face_keeps_its_offset_as_its_definition() {
         assert_eq!(info.blend, Some(BlendKind::Offset), "{d}: {info:?}");
         let of = info.offset.unwrap();
         assert_eq!(of.distance, d, "{d}: along the dome's normal");
-        let dome_net = face_debug(&base, 0).unwrap().net.unwrap();
-        assert_eq!((of.base.degree, of.base.points, of.base.rational), ([3, 3], [4, 4], dome_net.rational), "{d}: the dome itself");
+        assert_eq!((of.base.degree, of.base.points), ([3, 3], [4, 4]), "{d}: the dome's net");
+        assert_eq!(dome_points(&off), dome_points(&base), "{d}: the dome itself");
         let bound = info.bound.unwrap();
         assert!(bound > 0.0 && bound <= base.tolerance().max(off.tolerance()), "{d}: bound {bound}");
         assert_eq!(info.proved, Some(true), "{d}: built certified");

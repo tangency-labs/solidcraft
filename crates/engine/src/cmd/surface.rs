@@ -2650,7 +2650,14 @@ mod tests {
             let off = info(s, "Off");
             assert_eq!((off["kind"].as_str(), off["blend"].as_str()), (Some("blend"), Some("offset")), "{off}");
             assert_eq!(off["offset"]["distance"].as_f64().map(f64::abs), Some(2.0), "{off}");
-            assert_eq!(off["offset"]["base"]["points"], skin["net"]["points"], "the loft's own net is the base: {off} {skin}");
+            // the loft's own net is the base: as it is, or with u and v swapped where the loft's face
+            // runs against its surface (the offset holds a reversed face's base swapped, so its
+            // face runs forward)
+            let (base, net) = (&off["offset"]["base"], &skin["net"]);
+            let swapped = |k: &str| net[k].as_array().map(|a| a.iter().rev().cloned().collect::<Vec<_>>());
+            let as_is = ["degree", "points", "knots"].iter().all(|k| base[*k] == net[*k]);
+            let turned = skin["forward"] == json!(false) && ["degree", "points", "knots"].iter().all(|k| base[*k].as_array().cloned() == swapped(k));
+            assert!(as_is || turned, "the loft's own net is the base: {off} {skin}");
             let bound = off["bound"].as_f64().unwrap();
             assert!(bound > 0.0 && bound <= off["tolerance"].as_f64().unwrap(), "{off}");
             assert_eq!(off["proved"], json!(proved), "{off}");
