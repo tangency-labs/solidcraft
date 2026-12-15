@@ -513,15 +513,23 @@ impl Harness {
         }
     }
 
+    /// The app's request queue, which the frames take requests from as the window takes its
+    /// control channel's: where a control server a test starts sends them.
+    pub fn requests(&mut self) -> std::sync::mpsc::Sender<ControlRequest> {
+        self.queue
+            .get_or_insert_with(|| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.app.control_rx = Some(rx);
+                tx
+            })
+            .clone()
+    }
+
     /// One control request, then frames until its input has been handled.
     /// Send a request through the app's queue, as the control channel does, and run frames
     /// until it is answered: (the reply, frames it took).
     pub fn call_queued(&mut self, method: &str, params: Value) -> (Value, usize) {
-        let tx = self.queue.get_or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.app.control_rx = Some(rx);
-            tx
-        });
+        let tx = self.requests();
         let (req, rx) = ControlRequest::new(method, params);
         if tx.send(req).is_err() {
             return (json!({"ok": false, "error": "the request queue is closed"}), 0);
