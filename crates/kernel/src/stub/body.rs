@@ -1059,6 +1059,11 @@ impl Body {
         unanswered("Body::face_edge_polylines", Vec::new())
     }
 
+    /// Exact boundary queries require the geometry backend.
+    pub fn planar_boundary_openings(&self, _face: usize, _plane: &cad_values::Plane, _eps: f64) -> Result<Vec<(f64, bool)>> {
+        Err(KernelError::Invalid("pick the planar rim face".into()))
+    }
+
     /// The face within `reach` of `p`.
     ///
     /// # Errors
@@ -1519,6 +1524,14 @@ pub fn point_closest(_p: Vec3, _b: &Body, _to: Members) -> Result<Option<BodyDis
 /// Always, in the stub build.
 pub fn segment_closest(_start: Vec3, _end: Vec3, _body: &Body, _to: Members) -> Result<Option<BodyDistance>> {
     refused("closest point")
+}
+
+/// `body`'s faces seen along `plane`'s normal.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn parallel_faces(_body: &Body, _plane: &Plane) -> Result<solidcraft_kernel_api::ParallelFaces> {
+    refused("parallel faces")
 }
 
 /// The regions where `plane` cuts `body`.

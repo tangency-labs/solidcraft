@@ -1,0 +1,1 @@
+blend: a chamfer with two sizes or an angle on the top of a pin in a closed cavity lays its first size on the face it does in an open pocket, as offset-cavity-island-side (#32517)
