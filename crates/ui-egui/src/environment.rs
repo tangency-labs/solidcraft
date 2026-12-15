@@ -183,7 +183,8 @@ impl ContextualEnvironment for Assemble {
     }
 
     fn card_actions(&self, app: &SolveApp) -> (String, String) {
-        (app.tr_command("assemble.cancel", "Cancel Assemble").to_owned(), app.tr_command("assemble.finish", "Finish Assemble").to_owned())
+        // The ribbon's short labels: the card is too narrow for "Cancel Assemble".
+        (app.tr_label("Cancel").to_owned(), app.tr_label("Finish").to_owned())
     }
 
     fn cancel(&self, app: &mut SolveApp) {

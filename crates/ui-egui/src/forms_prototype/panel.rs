@@ -50,7 +50,7 @@ pub(super) fn title(app: &SolveApp) -> String {
 /// (`environment::show_card` draws the card around them).
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.session.forms_prototype.is_some() {
-        body(app, ui);
+        ui_kit::scope(ui, |ui| body(app, ui));
     }
 }
 fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
