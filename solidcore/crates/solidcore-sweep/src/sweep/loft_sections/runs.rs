@@ -693,8 +693,9 @@ pub fn joined_pieces(pieces: &[(usize, &[[f64; 4]])]) -> Result<WeightedCurve> {
 /// # Errors
 /// [`SolidError::InvalidInput`] for no pieces, a piece of no degree, above [`MAX_DEGREE`], with a
 /// coordinate that is not finite or a weight that is not positive and finite, a joint whose
-/// weights do not meet at a positive finite ratio, or weights scaled at the joints past the
-/// range of the numbers.
+/// weights do not meet at a positive finite ratio, weights scaled at the joints past the range
+/// of the numbers, or a piece whose knot span rounding closes (a width too small beside the
+/// knot before it).
 pub fn joined_any_degree(pieces: &[Vec<[f64; 4]>]) -> Result<WeightedCurve> {
     let bad = || invalid("the pieces of one curve are not rational Béziers");
     let top = pieces
@@ -731,6 +732,15 @@ pub fn joined_any_degree(pieces: &[Vec<[f64; 4]>]) -> Result<WeightedCurve> {
     {
         return Err(invalid(
             "the joined curve's points or weights are not finite",
+        ));
+    }
+    // Each piece spans a width the joint before it sets, and a knot far out can leave too
+    // little room for the next width to move it: every piece must still have a knot span.
+    let mut breaks = joined.knots.clone();
+    breaks.dedup();
+    if breaks.len() != pieces.len() + 1 || !breaks.iter().all(|k| k.is_finite()) {
+        return Err(invalid(
+            "the joined curve's pieces do not each have a knot span of their own",
         ));
     }
     Ok(joined)

@@ -428,8 +428,8 @@ pub fn span_part(span: &PathSpan, given: &Seg2, part: &Seg2) -> Option<PathSpan>
     if given.distance_to(part.start()) > off || given.distance_to(part.end()) > off {
         return None;
     }
-    // An open span's part runs the way its ends' parameters do; on a closed one (a full circle)
-    // they say nothing, and its tangent does.
+    // An open span's part runs the way its ends' parameters do; on a closed one (a full circle,
+    // a cubic closed at a corner) they say nothing, and its tangents do ([`closed_way`]).
     let closed = given.start().dist(given.end()) <= 1e-9 * (1.0 + given.length());
     // A part of no length says nothing of where on a closed span it is (its equal ends would
     // read as the whole turn), and an open span's would be refused below.
@@ -445,7 +445,7 @@ pub fn span_part(span: &PathSpan, given: &Seg2, part: &Seg2) -> Option<PathSpan>
         open_part_params(given, part, off)?
     };
     let forward = if closed {
-        part.start_tangent().dot(given.derivative(t0)) >= 0.0
+        closed_way(given, part, t0, t1)
     } else {
         t0 <= t1
     };
@@ -507,32 +507,67 @@ pub fn span_part(span: &PathSpan, given: &Seg2, part: &Seg2) -> Option<PathSpan>
     Some(if forward { piece } else { piece.reversed() })
 }
 
+/// Whether `part`, its ends at `t0` and `t1` on the closed segment `given`, runs the way `given`
+/// does. Away from the seam each end's tangent is compared with `given`'s there. At the seam the
+/// two ends of `given` meet, and they need not leave the same way (a cubic closed at a corner):
+/// a part running forward sets off as `given` starts and arrives as it ends, one running back
+/// sets off as it ends (turned) and arrives as it starts. The way whose sides the part's ends
+/// lie along better is taken; on a smooth seam (a circle's) both readings agree.
+fn closed_way(given: &Seg2, part: &Seg2, t0: f64, t1: f64) -> bool {
+    let seam = |t: f64| t <= END || t >= 1.0 - END;
+    let unit = |v: Vec2| v.normalized().unwrap_or(v);
+    let side = |t: f64| unit(given.derivative(t));
+    let (leaves, arrives) = (unit(part.start_tangent()), unit(part.end_tangent()));
+    let at = |t: f64, there: f64| if seam(t) { there } else { t };
+    let ahead = leaves.dot(side(at(t0, 0.0))) + arrives.dot(side(at(t1, 1.0)));
+    let back = -leaves.dot(side(at(t0, 1.0))) - arrives.dot(side(at(t1, 0.0)));
+    ahead >= back
+}
+
 /// The parts of consecutive spans of a section a matched piece runs across, in the order the
 /// piece runs: `sources` are the spans (each with its projection into the frame, as
 /// [`frame_section`] gives them) in the order the section runs, and `part` is a piece of the
 /// frame loop from somewhere on the first to somewhere on the last (or back). With `round`,
 /// `sources` are every span of the closed loop, so the piece may set off from any of them: each
-/// is tried as the first in turn. The piece is cut where it crosses from one projection to the
-/// next, and each cut is placed on its own span ([`span_part`]). A cut no longer than the joint
-/// tolerance (a piece that only touches the next span) is left out. `None` when a cut cannot be
-/// placed: the piece does not run across the spans in turn.
+/// is tried as the first in turn, and then as the first and the last, for a piece that sets off
+/// and arrives inside it. The piece is cut where it crosses from one projection to the next, and
+/// each cut is placed on its own span ([`span_part`]). A cut no longer than the joint tolerance
+/// (a piece that only touches the next span) is left out. `None` when a cut cannot be placed:
+/// the piece does not run across the spans in turn.
 #[must_use]
 pub fn span_parts(sources: &[(PathSpan, Seg2)], part: &Seg2, round: bool) -> Option<Vec<PathSpan>> {
     if !round {
-        return parts_in_turn(sources, part);
+        return parts_in_turn(sources, part, None);
     }
-    (0..sources.len()).find_map(|k| {
+    let turned = |k: usize| -> Vec<(PathSpan, Seg2)> {
         let (head, tail) = sources.split_at(k);
-        let turned: Vec<(PathSpan, Seg2)> = tail.iter().chain(head).copied().collect();
-        parts_in_turn(&turned, part)
-    })
+        tail.iter().chain(head).copied().collect()
+    };
+    (0..sources.len())
+        .find_map(|k| parts_in_turn(&turned(k), part, None))
+        .or_else(|| {
+            // A piece that sets off and arrives inside one span (the whole loop from the middle
+            // of a span) comes round to that span again: its tail first, its head last.
+            (0..sources.len()).find_map(|k| {
+                let mut again = turned(k);
+                again.push(*again.first()?);
+                parts_in_turn(&again, part, Some(true))
+                    .or_else(|| parts_in_turn(&again, part, Some(false)))
+            })
+        })
 }
 
-/// [`span_parts`] with the spans in the order given.
-fn parts_in_turn(sources: &[(PathSpan, Seg2)], part: &Seg2) -> Option<Vec<PathSpan>> {
+/// [`span_parts`] with the spans in the order given, run that way (`forward`) or back from the
+/// last; `None` says the way from where the piece starts.
+fn parts_in_turn(
+    sources: &[(PathSpan, Seg2)],
+    part: &Seg2,
+    forward: Option<bool>,
+) -> Option<Vec<PathSpan>> {
     let (first, last) = (sources.first()?, sources.last()?);
     // The piece runs the section's way when it starts on the first span.
-    let forward = first.1.distance_to(part.start()) <= last.1.distance_to(part.start());
+    let forward = forward
+        .unwrap_or_else(|| first.1.distance_to(part.start()) <= last.1.distance_to(part.start()));
     let ordered: Vec<&(PathSpan, Seg2)> = if forward {
         sources.iter().collect()
     } else {
@@ -609,7 +644,12 @@ fn open_part_params(given: &Seg2, part: &Seg2, off: f64) -> Option<(f64, f64)> {
         };
         for k in 0..8 {
             let (a, b) = (f64::from(k) / 8.0, f64::from(k + 1) / 8.0);
-            add(a + (b - a) * given.part(a, b).closest_param(p));
+            add(param_of_part(
+                given,
+                a,
+                b,
+                given.part(a, b).closest_param(p),
+            ));
         }
         for (end, t) in [(given.start(), 0.0), (given.end(), 1.0)] {
             if p.dist(end) <= off {
@@ -638,6 +678,27 @@ fn open_part_params(given: &Seg2, part: &Seg2, off: f64) -> Option<(f64, f64)> {
         }
     }
     None
+}
+
+/// The parameter on `given` of the point at `s` on `given.part(a, b)`. A conic's part is in
+/// standard form ([`Seg2Geom::part`](crate::profile::Seg2Geom::part)), its parameter a linear
+/// fraction of `given`'s: `u = s k / (1 − s + s k)` along `a…b`, `k` the square root of the ratio
+/// of `given`'s weight at `a` to its weight at `b`. Every other kind's part runs on `given`'s own
+/// parameter.
+fn param_of_part(given: &Seg2, a: f64, b: f64, s: f64) -> f64 {
+    let u = match *given {
+        Seg2::Conic { w, .. } => {
+            let weight = |t: f64| (1.0 - t) * (1.0 - t) + 2.0 * w * t * (1.0 - t) + t * t;
+            let k = (weight(a) / weight(b)).sqrt();
+            if k.is_finite() && k > 0.0 {
+                s * k / (1.0 - s + s * k)
+            } else {
+                s
+            }
+        }
+        _ => s,
+    };
+    a + (b - a) * u
 }
 
 /// Whether the span evaluates: its points finite, a Bézier span's weights positive.
@@ -691,10 +752,17 @@ fn in_space(s: &PathSpan) -> Option<Vec<PathSpan>> {
     }])
 }
 
-/// The arc from `a` turning by `angle` about the unit `axis` through `center` as rational
-/// quadratic spans of at most [`CONIC_ANGLE`] each, in standard form: each from its start
-/// through the meeting of its end tangents (weight the cosine of half its angle) to its end.
+/// The arc from `a` turning by `angle` (a negative one turning back) about the unit `axis`
+/// through `center` as rational quadratic spans of at most [`CONIC_ANGLE`] each, in standard
+/// form: each from its start through the meeting of its end tangents (weight the cosine of half
+/// its angle) to its end.
 fn arc_conics(a: Vec3, center: Vec3, axis: Vec3, angle: f64) -> Option<Vec<SpaceBezier>> {
+    // A turn the other way is the same turn about the axis turned over.
+    let (axis, angle) = if angle < 0.0 {
+        (axis * -1.0, -angle)
+    } else {
+        (axis, angle)
+    };
     if !(angle.is_finite() && angle > 0.0) {
         return None;
     }
