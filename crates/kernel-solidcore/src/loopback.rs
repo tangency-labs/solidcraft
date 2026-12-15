@@ -2021,13 +2021,14 @@ mod tests {
     /// near and away from the faces of a drilled box, more than one pass's worth.
     #[test]
     fn a_held_bodys_faces_at_many_points_are_each_points_own() {
+        use cad_geom::det::DetMath;
         let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
         let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
         let held = hold(drilled.clone());
         let mut pts: Vec<Vec3> = (0..80)
             .map(|k: i32| {
                 let (t, d) = (f64::from(k) / 80.0 * std::f64::consts::TAU, [0.0, 1e-9, 1e-4, 0.03, 0.5][k as usize % 5]);
-                Vec3::new(5.0 + (3.0 + d) * t.cos(), 5.0 + (3.0 + d) * t.sin(), 30.0 * f64::from(k % 7) / 6.0)
+                Vec3::new(5.0 + (3.0 + d) * t.det_cos(), 5.0 + (3.0 + d) * t.det_sin(), 30.0 * f64::from(k % 7) / 6.0)
             })
             .collect();
         pts.extend([Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0), Vec3::new(0.0, 15.0, 15.0), Vec3::new(5.0, 15.0, 30.01), Vec3::new(50.0, 50.0, 50.0)]);

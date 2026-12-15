@@ -5576,7 +5576,7 @@ fn faces_at_many_points_are_those_each_point_finds_alone() {
     let mut pts: Vec<Vec3> = (0..150)
         .map(|k: i32| {
             let (t, d) = (f64::from(k) / 150.0 * 2.0 * PI, [0.0, 1e-9, 1e-4, 0.03, 0.5][k as usize % 5]);
-            Vec3::new(20.0 + (5.0 + d) * t.cos(), 15.0 + (5.0 + d) * t.sin(), 10.0 * f64::from(k % 7) / 6.0)
+            Vec3::new(20.0 + (5.0 + d) * t.det_cos(), 15.0 + (5.0 + d) * t.det_sin(), 10.0 * f64::from(k % 7) / 6.0)
         })
         .collect();
     pts.extend([Vec3::ZERO, Vec3::new(40.0, 15.0, 5.0), Vec3::new(40.0, 15.0, 5.0), Vec3::new(100.0, 0.0, 0.0)]);
@@ -5614,7 +5614,7 @@ fn faces_at_many_points_on_a_many_faced_body_are_those_each_point_finds_alone() 
         .map(|k: i32| {
             let (i, j) = (f64::from(k % 5), f64::from(k / 5 % 5));
             let (t, d) = (f64::from(k) * 0.7, [0.0, 1e-9, 0.05, 0.5][k as usize % 4]);
-            Vec3::new(10.0 + 20.0 * i + (4.0 + d) * t.cos(), 10.0 + 20.0 * j + (4.0 + d) * t.sin(), 10.0 * f64::from(k % 3) / 2.0)
+            Vec3::new(10.0 + 20.0 * i + (4.0 + d) * t.det_cos(), 10.0 + 20.0 * j + (4.0 + d) * t.det_sin(), 10.0 * f64::from(k % 3) / 2.0)
         })
         .collect();
     let tol = 0.1;

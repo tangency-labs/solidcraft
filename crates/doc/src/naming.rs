@@ -2770,6 +2770,7 @@ mod tests {
     /// their faces, repeated, at corners and not finite are named as one at a time names them.
     #[test]
     fn face_names_at_names_many_points_as_one_at_a_time() {
+        use cad_geom::det::DetMath;
         let side = solidcraft_kernel::box_solid(Vec3::new(90., 0., 0.), Vec3::new(120., 30., 10.)).unwrap();
         let pin = solidcraft_kernel::cylinder(Vec3::new(15., 15., -5.), Vec3::Z, 4., 20.).unwrap();
         let mesh = solidcraft_kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]]).unwrap();
@@ -2793,7 +2794,7 @@ mod tests {
                 1 => {
                     let (x, y) = HOLES[(next() * 9.) as usize % 9];
                     let a = next() * std::f64::consts::TAU;
-                    Vec3::new(x + 4. * a.cos(), y + 4. * a.sin(), next() * 10.)
+                    Vec3::new(x + 4. * a.det_cos(), y + 4. * a.det_sin(), next() * 10.)
                 }
                 2 => Vec3::new(90., next() * 30., next() * 10.),
                 _ => Vec3::new(next() * 130. - 5., next() * 100. - 5., next() * 20. - 5.),
