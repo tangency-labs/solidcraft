@@ -1598,7 +1598,7 @@ impl Drawing {
                         point(p, old, new);
                     }
                 }
-                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } => name(&mut face.body, old, new),
+                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } | K::Torus { face } => name(&mut face.body, old, new),
                 K::Faces { a, b, .. } => {
                     name(&mut a.body, old, new);
                     name(&mut b.body, old, new);

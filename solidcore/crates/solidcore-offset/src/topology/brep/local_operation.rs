@@ -52,7 +52,8 @@
 //! tube gets its torus re-parameterised with its tube seam in the middle of that gap
 //! (`clear_torus_gap_seams`), so extending the torus past its trimmed rims never crosses
 //! the tube's periodic seam; a refused operation is tried again with the same done round the
-//! torus's axis (an elbow's end face on that seam).
+//! torus's axis (an elbow's end face on that seam), and with a tube seam that lies along a
+//! rim moved off it (`clear_torus_rim_seams`).
 //! (not upstream, tangency-labs/solidcore#3478) A kept sphere
 //! face whose pole is a vertex it shares with a moved face gets its sphere placed again
 //! about the axis through the face's middle (`clear_sphere_poles`), so the moved face's
@@ -1534,8 +1535,8 @@ enum Attempt {
     /// The faces' surfaces and seams as they came in.
     AsGiven,
     /// Periodic cone and cylinder seams turned clear of features first ([`clear_cone_seams`]),
-    /// and a torus's seam round its axis moved off the edges that move
-    /// ([`clear_torus_gap_seams`]).
+    /// and a torus's seams taken off the edges that move ([`clear_torus_gap_seams`] round its
+    /// axis, [`clear_torus_rim_seams`] round its tube).
     SeamsTurnedClear,
     /// As given, a cone's or cylinder's trims taken off their seam by up to the seam edge's
     /// tolerance ([`seams_kept`]).
@@ -1664,7 +1665,8 @@ fn local_operation_on(
     if attempt == Attempt::SeamsTurnedClear {
         let cones = clear_cone_seams(k, b, &all_faces, &moving, faces, &mut given)?;
         let rings = clear_torus_gap_seams(k, b, &all_faces, &moving, TorusWay::Axis)?;
-        if !(cones || rings) {
+        let rims = clear_torus_rim_seams(k, b, &all_faces, &moving, faces, &mut given)?;
+        if !(cones || rings || rims) {
             return Ok(None);
         }
     }
@@ -2736,6 +2738,162 @@ fn clear_torus_gap_seams(
         b.set_editing_enabled(editing);
         replaced?;
         moved_any = true;
+    }
+    Ok(moved_any)
+}
+
+/// (not upstream, #16449) Takes the tube seam of a torus face off a rim that lies along it. A
+/// ring whose middle plane is the flat face it stands on (a ring through a block's edge, its
+/// centre at the top's height) has its outer rim on the outer equator, where the tube's seam
+/// runs, and the seam goes on as the face's own edge from the corner where the rim ends. Where
+/// the rim leaves that circle (the ring, the flat face or the side at the corner moves), the
+/// seam's end and the rim's part, which no piece of the one circle follows.
+///
+/// For every moved torus face, and every kept one beside a moved face, whose tube is closed,
+/// which has a seam edge, and one of whose other edges lies along the tube's seam (both its
+/// ends and its middle, within the tolerance): the same torus is given the face again with
+/// the tube's seam in the middle of the widest gap that its other edges' ends and middles
+/// leave round the tube, and its seams are put in there ([`turn_seam`]; no point of the body
+/// moves). A moved face's new surface in `given` has its seam moved with it, where it is a
+/// torus closed round the tube in the same placement; otherwise the face is left.
+///
+/// Returns whether a seam was moved.
+///
+/// [`turn_seam`]: crate::topology::brep::seam_turn::turn_seam
+///
+/// # Errors
+///
+/// Those of the topology queries, the curves' evaluation and the torus's construction; a
+/// cancelled or unported turn (a turn that fails otherwise leaves the face as it was).
+fn clear_torus_rim_seams(
+    k: &mut Kernel,
+    b: &mut Brep,
+    all_faces: &[FaceId],
+    moving: &[FaceId],
+    faces: &[FaceId],
+    given: &mut [Option<Surface>],
+) -> Result<bool> {
+    use crate::geom::extent2d::Extent2d;
+    use crate::math::{EFF_ZERO_DEG, PI};
+    use crate::offset::shell_seams::turn_on_copy;
+    use crate::surface::torus::{Torus, TorusOptions};
+    use crate::topology::brep::seam_turn::widest_gap;
+    use crate::topology::{edge, vertex};
+
+    // a torus closed round its tube, with no procedural definition
+    let closed = |s: &Surface| -> Option<Torus> {
+        let SurfaceKind::Torus(torus) = s.kind() else {
+            return None;
+        };
+        let round = torus.base().step_uv_domain().v_interval().length();
+        (s.procedural_definition().is_none()
+            && torus.base().have_polar_conversion()
+            && (round - 360.0).abs() <= EFF_ZERO_DEG)
+            .then(|| Torus::clone(torus))
+    };
+    // the same torus with its tube's seam at `seam` degrees
+    let seamed = |k: &Kernel, torus: &Torus, seam: f64| -> Result<Surface> {
+        let round = torus.base().step_uv_domain().u_interval();
+        let over = Extent2d::from_bounds(round.min(), seam, round.max(), seam + 360.0);
+        Ok(Surface::from(Torus::create_canonical(
+            k,
+            torus.base().position(),
+            torus.major_radius(),
+            torus.minor_radius(),
+            TorusOptions {
+                swap_uv: torus.base().swap_uv(),
+                inside_out: torus.inside_out(),
+                circle_nurb: None,
+            },
+            Some(&over),
+        )?))
+    };
+
+    let mut moved_any = false;
+    for &face in all_faces {
+        let Some(own) = face_ops::surface(b, face)?.and_then(closed) else {
+            continue;
+        };
+        let edges = face4::edges(b, face, None, false, None)?;
+        let is_moving = moving.contains(&face);
+        let mut near = is_moving;
+        let mut has_seam = false;
+        let mut others = Vec::new();
+        for e in edges {
+            let beside = edge::faces(b, e, None)?;
+            near |= beside.iter().any(|n| *n != face && moving.contains(n));
+            if beside.as_slice() == [face] && edge::is_seam(k, b, e)? {
+                has_seam = true;
+            } else {
+                others.push(e);
+            }
+        }
+        if !(near && has_seam) {
+            continue;
+        }
+        let slot = if is_moving {
+            let index = faces.iter().position(|&f| f == face);
+            let new = index.and_then(|i| given.get(i)).and_then(Option::as_ref);
+            let (Some(index), Some(new)) = (index, new.and_then(closed)) else {
+                continue;
+            };
+            if !new.base().position().approx_eq(own.base().position()) {
+                continue;
+            }
+            Some((index, new))
+        } else {
+            None
+        };
+
+        // the angle round the tube of a point on the torus, from the outer equator
+        let placement = *own.base().position();
+        let (origin, axis) = (placement.origin(), placement.z_axis());
+        let round = |p: Point3| {
+            let d = p - origin;
+            let up = d.dot(axis);
+            det::atan2(up, (d - axis * up).length() - own.major_radius()).rem_euclid(2.0 * PI)
+        };
+        let seam = own.base().step_uv_domain().v_interval().min().to_radians();
+        let mut angles = Vec::new();
+        let mut along = false;
+        for e in others {
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let middle = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+            let mut on = vec![round(middle)];
+            let (from, to) = edge::start_end_vertices(b, e)?;
+            for v in [from, to].into_iter().flatten() {
+                on.push(round(vertex::point(b, v)?));
+            }
+            let off = (b.edge(e)?.tolerance.max(b.tolerance())) / own.minor_radius();
+            along |= on.iter().all(|a| {
+                let past = (a - seam).rem_euclid(2.0 * PI);
+                past.min(2.0 * PI - past) <= off
+            });
+            angles.extend(on.into_iter().map(|a| (a, 0.0)));
+        }
+        if !along {
+            continue;
+        }
+        let Some((start, gap)) = widest_gap(&mut angles) else {
+            continue;
+        };
+        let clear = (start + 0.5 * gap).rem_euclid(2.0 * PI).to_degrees();
+        let placed = seamed(k, &own, clear)?;
+        let new = match slot {
+            Some((index, new)) => Some((index, seamed(k, &new, clear)?)),
+            None => None,
+        };
+        if turn_on_copy(k, b, face, placed)?.is_some() {
+            continue;
+        }
+        moved_any = true;
+        if let Some((index, new)) = new {
+            if let Some(slot) = given.get_mut(index) {
+                *slot = Some(new);
+            }
+        }
     }
     Ok(moved_any)
 }
