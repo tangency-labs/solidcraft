@@ -14,7 +14,7 @@
 //!   a round across the pull tangent to two planes that already have the angle (a full-round
 //!   end that followed an earlier draft, or a round added after one) is left alone with them;
 //! - refused, grouped by why and by the feature that made them: faces that lean back toward the
-//!   parting plane by more than 0.01° (undercuts; less is taken as a drawing artefact), holes and inside rounds across the pull, planes and wall cones
+//!   parting plane by more than 0.01° (undercuts; less is taken as a drawing artefact), holes and inside rounds across the pull or at a slant to it, planes and wall cones
 //!   that lean away by less than the angle (drafted before at a smaller angle), and faces with
 //!   less than the angle that can't follow a drafted wall yet, such as a round along a top edge.
 //!
@@ -80,7 +80,7 @@ enum Why {
     Undercut,
     /// Kept undrafted, but tangent to a wall that is drafted: it can't stay as drawn.
     KeptTangent,
-    /// A hole or inside round whose axis runs across the pull.
+    /// A hole or inside round whose axis runs across the pull or at a slant to it.
     HoleAcross,
     /// A plane or a cone about the pull that leans away, but by less than the angle (drafted
     /// before, or a gentle slope): drafting a face already tilted isn't supported.
@@ -255,16 +255,171 @@ fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>) -> Sorted 
     Sorted { refused, done }
 }
 
-/// The refusal for faces `refused` of `mb` (faces of the body before the feature), grouped by
-/// why and by the feature that made them, with a few short names and what to do.
-fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle: f64, this: u64, mb_facts: &[FaceFacts]) -> String {
-    let names = crate::naming::face_names(mb);
-    // The feature that made a face, and whether it is the one that made the body: drafting
-    // before that one can't be done, so its faces get other advice.
-    let feature_of = |name: &str| -> Option<(String, bool)> {
-        let id: u64 = name.strip_prefix('F')?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
-        doc.features.iter().find(|f| f.id == id).map(|f| (f.name.clone(), id == mb.feature))
+/// Whether Parting Draft could come before feature `f`, so that its faces come after the draft:
+/// a fillet or chamfer, a hole, or a cut. Any other feature (one that makes or joins material,
+/// such as an extrude, a cylinder, a boss, a rib, a pattern or a mirror) shapes the body: coming
+/// before it would leave its faces undrafted.
+fn goes_after_the_draft(f: &Feature) -> bool {
+    matches!(
+        f.kind,
+        crate::FeatureKind::Fillet { .. }
+            | crate::FeatureKind::Chamfer { .. }
+            | crate::FeatureKind::VertexChamfer { .. }
+            | crate::FeatureKind::Hole { .. }
+    ) || crate::eval::feature_operation(f) == Some(crate::Operation::Cut)
+}
+
+/// Whether feature `f` shapes the body: one Parting Draft can't come before ([`goes_after_the_draft`]).
+fn shapes_the_body(f: &Feature) -> bool {
+    !goes_after_the_draft(f)
+}
+
+/// The feature of `doc` that made a face of `mb` named `name` (`F15:side`), where it stands in the
+/// History, and whether Parting Draft could move before it: a feature after the body's own one
+/// that goes after the draft ([`goes_after_the_draft`]), with no feature after it that shapes the
+/// body and left faces on it (moving before it brings those after the draft too, undrafted). The
+/// body's own feature, a feature that shapes the body and one before the body (a side of an
+/// earlier split) can't be gone before.
+fn made_by(doc: &Document, mb: &ModelBody, name: &str) -> Option<(usize, String, bool)> {
+    let id = feature_id(name)?;
+    let at = doc.features.iter().position(|f| f.id == id)?;
+    let feature = doc.features.get(at)?;
+    let body_at = doc.features.iter().position(|f| f.id == mb.feature);
+    let later = body_at.is_some_and(|b| {
+        at > b && goes_after_the_draft(feature) && {
+            let on_body: BTreeSet<u64> = crate::naming::face_names(mb).iter().filter_map(|n| feature_id(n)).collect();
+            !doc.features.iter().skip(at + 1).any(|g| on_body.contains(&g.id) && shapes_the_body(g))
+        }
+    });
+    Some((at, feature.name.clone(), later))
+}
+
+/// The id of the feature a face named `name` (`F15:side`) was made by.
+fn feature_id(name: &str) -> Option<u64> {
+    name.strip_prefix('F')?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The features faces named `names` were made by that Parting Draft could move before, in
+/// History order, and whether some face came from a feature it can't (the body's own, a join,
+/// one before the body, or none the design has).
+fn some_later(doc: &Document, mb: &ModelBody, names: &[String]) -> (Vec<String>, bool) {
+    let mut later: Vec<(usize, String)> = Vec::new();
+    let mut others = false;
+    for name in names {
+        match made_by(doc, mb, name) {
+            Some((at, feature, true)) => {
+                if !later.iter().any(|(a, _)| *a == at) {
+                    later.push((at, feature));
+                }
+            }
+            _ => others = true,
+        }
+    }
+    later.sort();
+    (later.into_iter().map(|(_, f)| f).collect(), others)
+}
+
+/// Names joined as a list reads: "A", "A and B", "A, B and C".
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What can be done about rounds that can't follow the drafted walls, by the features that made
+/// them, each list in History order: a later feature's (a Fillet's) rounds come after the draft
+/// once Parting Draft moves before it (`later`); a corner round of the body's own feature or a
+/// join can be drawn square there and rounded after the draft (`square`); a full round of one
+/// (between two walls) must get smaller to follow them, which no advice helps (`full`); a round
+/// whose feature the design doesn't have is told nothing either (`unnamed`).
+#[derive(Default, Debug, Clone, PartialEq)]
+pub(crate) struct RoundsAdvice {
+    pub(crate) later: Vec<String>,
+    pub(crate) square: Vec<String>,
+    pub(crate) full: Vec<String>,
+    pub(crate) unnamed: bool,
+}
+
+/// The [`RoundsAdvice`] for faces `faces` of `mb`: each its name and whether it is a full round
+/// (the kernel's `full_round` fact).
+pub(crate) fn rounds_advice(doc: &Document, mb: &ModelBody, faces: &[(String, bool)]) -> RoundsAdvice {
+    let (mut later, mut square, mut full): (Vec<(usize, String)>, Vec<(usize, String)>, Vec<(usize, String)>) = Default::default();
+    let mut unnamed = false;
+    for (name, full_round) in faces {
+        let list = match made_by(doc, mb, name) {
+            Some((at, feature, true)) => Some((&mut later, at, feature)),
+            Some((at, feature, false)) if *full_round => Some((&mut full, at, feature)),
+            Some((at, feature, false)) => Some((&mut square, at, feature)),
+            None => None,
+        };
+        match list {
+            Some((list, at, feature)) => {
+                if !list.iter().any(|(a, _)| *a == at) {
+                    list.push((at, feature));
+                }
+            }
+            None => unnamed = true,
+        }
+    }
+    let names = |mut l: Vec<(usize, String)>| -> Vec<String> {
+        l.sort();
+        l.into_iter().map(|(_, f)| f).collect()
     };
+    RoundsAdvice { later: names(later), square: names(square), full: names(full), unnamed }
+}
+
+/// [`RoundsAdvice`] `r` as the refusal's words say it, sentence for sentence as its list does.
+fn rounds_words(r: &RoundsAdvice) -> String {
+    let mut said = Vec::new();
+    if !r.later.is_empty() {
+        said.push(format!("move Parting Draft before {} in the History, so the rounds come after it", and_list(&r.later)));
+    }
+    if !r.square.is_empty() {
+        said.push(format!("draw these corners square in {}, then round them after the draft", and_list(&r.square)));
+    }
+    if !r.full.is_empty() || r.unnamed {
+        said.push(if said.is_empty() {
+            "these can't follow the drafted walls yet".to_string()
+        } else if r.full.is_empty() {
+            "the others can't follow the drafted walls yet".to_string()
+        } else {
+            format!("those from {} can't follow the drafted walls yet", and_list(&r.full))
+        });
+    }
+    said.join("; ")
+}
+
+/// What to do about faces `faces` (each its name and whether it is a full round) refused for
+/// `why` (of `mb`, drafted at `angle`): the advice the refusal's list gives under that reason,
+/// sentence for sentence.
+fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], angle: f64) -> String {
+    let names: Vec<String> = faces.iter().map(|(n, _)| n.clone()).collect();
+    let rounds = names.iter().all(|n| crate::naming::blend_sides(n).is_some());
+    match why {
+        Why::Undercut => "keep them undrafted, or check the parting plane".into(),
+        Why::KeptTangent => "take them out of Keep undrafted, or keep the walls they touch too".into(),
+        Why::HoleAcross => "keep them undrafted".into(),
+        Why::DraftedLess => format!("give them at least {} where they're made: their sketch or an earlier draft", degrees(angle)),
+        Why::NearlySquare => "make them exactly along the pull where they're made".into(),
+        Why::TooLittle => rounds_words(&rounds_advice(doc, mb, faces)),
+        // Faces of later rounds (a Fillet's) that can't be checked get the advice the rounds'
+        // other faces get.
+        Why::Unproved => match some_later(doc, mb, &names) {
+            (later, false) if rounds && !later.is_empty() => {
+                format!("move Parting Draft before {} in the History, so the rounds come after it", and_list(&later))
+            }
+            _ => "draft these faces by hand".into(),
+        },
+    }
+}
+
+/// The refusal for faces `refused` of `mb` (faces of the body before the feature), grouped by
+/// why and by the feature that made them, with a few short names and what to do: the same
+/// advice as the refusal's list ([`advice`]).
+fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle: f64, mb_facts: &[FaceFacts]) -> String {
+    let names = crate::naming::face_names(mb);
     let deg = degrees(angle);
     let mut parts = Vec::new();
     for why in [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::TooLittle, Why::Unproved] {
@@ -274,94 +429,120 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
             continue;
         }
         // by feature, in timeline order of first appearance
-        let mut by_feature: Vec<(String, usize, bool)> = Vec::new();
+        let mut by_feature: Vec<(String, usize)> = Vec::new();
         for f in &faces {
-            let (feat, made_body) = feature_of(f).unwrap_or_else(|| ("an earlier feature".to_string(), false));
-            match by_feature.iter_mut().find(|(n, ..)| *n == feat) {
-                Some((_, c, _)) => *c += 1,
-                None => by_feature.push((feat, 1, made_body)),
+            let feat = made_by(doc, mb, f).map_or_else(|| "an earlier feature".to_string(), |(_, n, _)| n);
+            match by_feature.iter_mut().find(|(n, _)| *n == feat) {
+                Some((_, c)) => *c += 1,
+                None => by_feature.push((feat, 1)),
             }
         }
-        let from = by_feature.iter().map(|(f, c, _)| format!("{c} from {f}")).collect::<Vec<_>>().join(", ");
+        let from = by_feature.iter().map(|(f, c)| format!("{c} from {f}")).collect::<Vec<_>>().join(", ");
         let shown = faces.iter().take(3).map(|f| short_name(f)).collect::<Vec<_>>().join(", ");
         let more = if faces.len() > 3 { ", …" } else { "" };
-        // The features a draft could go before, and the one that made the body (if it made any).
-        let later = by_feature.iter().filter(|(.., made)| !made).map(|(f, ..)| f.as_str()).collect::<Vec<_>>().join(", ");
-        let maker = by_feature.iter().find(|(.., made)| *made).map(|(f, ..)| f.as_str());
-        let before = if later.is_empty() { String::new() } else { format!(" (draft before {later}, or suppress, draft, then add them)") };
         let one = faces.len() == 1;
-        // the full-round tip only where a face is shaped as one
-        let full_round = refused.iter().any(|&(k, w)| w == why && mb_facts.get(k).is_some_and(|f| f.full_round));
-        let tip = if full_round { "; a full-round end can be modeled square, drafted, then rounded" } else { "" };
-        // "suppress that draft" only where the design has an earlier draft to suppress
-        let drafted_before =
-            doc.features.iter().any(|f| f.id != this && matches!(f.kind, crate::FeatureKind::Draft { .. } | crate::FeatureKind::PartingDraft { .. }));
-        let (what, advice) = match why {
-            Why::Undercut => (
-                if one { "leans back toward the parting plane (an undercut)" } else { "lean back toward the parting plane (undercuts)" },
-                "keep them undrafted, add them after the draft (holes across the pull are drilled), or move the parting plane".to_string(),
-            ),
-            Why::HoleAcross => (
-                if one { "is a hole or inside round across the pull" } else { "are holes or inside rounds across the pull" },
-                match maker {
-                    None => format!("keep them undrafted, or drill the holes and add the inside rounds after the draft{before}"),
-                    Some(m) if later.is_empty() => {
-                        format!("keep them undrafted, or drill them after the draft: {m} made the body, so take them out of it and add them after")
-                    }
-                    Some(m) => format!(
-                        "keep them undrafted, or drill the holes and add the inside rounds after the draft{before}; those from {m}, which made the body, come out of it and go after"
-                    ),
-                },
-            ),
-            Why::DraftedLess => (
-                if one { "already leans away, but by less than the angle" } else { "already lean away, but by less than the angle" },
-                if drafted_before {
-                    format!(
-                        "drafting a face that's already tilted isn't supported yet: give it at least {deg} where it's made (an earlier draft, or its sketch), or suppress that draft and draft here"
-                    )
+        let what = match why {
+            Why::Undercut => {
+                if one {
+                    "leans back toward the parting plane (an undercut)"
                 } else {
-                    format!("drafting a face that's already tilted isn't supported yet: give it at least {deg} where it's made (its sketch)")
-                },
-            ),
-            Why::TooLittle => (
+                    "lean back toward the parting plane (undercuts)"
+                }
+            }
+            Why::HoleAcross => {
+                if one {
+                    "is a hole or inside round not square to the parting plane"
+                } else {
+                    "are holes or inside rounds not square to the parting plane"
+                }
+            }
+            Why::DraftedLess => {
+                if one {
+                    "already leans away, but by less than the angle"
+                } else {
+                    "already lean away, but by less than the angle"
+                }
+            }
+            Why::TooLittle => {
                 if one {
                     "has less than the draft angle and can't follow the drafted walls yet"
                 } else {
                     "have less than the draft angle and can't follow the drafted walls yet"
-                },
-                match maker {
-                    None => format!("rounds go after the draft{before}{tip}"),
-                    Some(m) if later.is_empty() => {
-                        format!("{m} made the body, so draw those corners square there and round them with a fillet after the draft")
-                    }
-                    Some(m) => format!(
-                        "rounds go after the draft{before}; those from {m}, which made the body, can be drawn square there and rounded with a fillet after the draft"
-                    ),
-                },
-            ),
-            Why::KeptTangent => (
+                }
+            }
+            Why::KeptTangent => {
                 if one {
                     "is kept undrafted but is tangent to a drafted wall, so it can't stay as drawn"
                 } else {
                     "are kept undrafted but are tangent to a drafted wall, so they can't stay as drawn"
-                },
-                "take them out of Keep undrafted, or keep the walls they touch too".to_string(),
-            ),
-            Why::NearlySquare => (
+                }
+            }
+            Why::NearlySquare => {
                 if one {
                     "is within 0.01° of square to the pull, but not exactly"
                 } else {
                     "are within 0.01° of square to the pull, but not exactly"
-                },
-                "the draft takes walls exactly along the pull: square them up where they're made (their sketch)".to_string(),
-            ),
-            Why::Unproved => ("can't be checked for draft", "draft the faces by hand".to_string()),
+                }
+            }
+            Why::Unproved => "can't be checked for draft",
         };
+        let flagged: Vec<(String, bool)> = refused
+            .iter()
+            .filter(|(_, w)| *w == why)
+            .zip(&faces)
+            .map(|(&(k, _), name)| (name.clone(), mb_facts.get(k).is_some_and(|f| f.full_round)))
+            .collect();
+        let advice = advice(doc, mb, why, &flagged, angle);
         parts.push(format!("{} {what} ({from}: {shown}{more}): {advice}", faces.len()));
     }
     let total = refused.len();
     let head = if total == 1 { format!("can't draft one face at {deg}") } else { format!("can't draft {total} faces at {deg}") };
     format!("{head}: {}", parts.join("; "))
+}
+
+/// Error `e` of feature `f`, with the bodies to pick named where it is an unknown body that a
+/// Parting Draft's Split body changed (F3): turned on, the body named is now its two sides;
+/// turned off, a side named is the body again. A later feature aimed at the old name is refused
+/// and told the names there are now (`st`, the bodies before `f`). It never guesses: any other
+/// error, and an unknown body no Parting Draft before `f` split or joined, stays as it is.
+pub(crate) fn name_body_choices(doc: &Document, f: &Feature, st: &ModelState, e: DocError) -> DocError {
+    let DocError::Unknown(what) = &e else { return e };
+    let Some(name) = what.strip_prefix("body `").and_then(|w| w.strip_suffix('`')) else { return e };
+    let partings: Vec<&Feature> = doc
+        .features
+        .iter()
+        .take_while(|g| g.id != f.id)
+        .filter(|g| !g.suppressed && matches!(g.kind, crate::FeatureKind::PartingDraft { .. }))
+        .collect();
+    // Split on: the sides a Parting Draft made from the body named.
+    let mut choices: Vec<String> = st
+        .bodies
+        .iter()
+        .filter(|b| b.split_from.as_deref() == Some(name) && partings.iter().any(|g| g.id == b.feature))
+        .map(|b| b.name.clone())
+        .collect();
+    // Split off: a side's name (as asked, or `<body> (pos)`, `<body> (neg)`) names the body it
+    // was split from, which is whole again.
+    if choices.is_empty() {
+        let base = name.strip_suffix(" (pos)").or_else(|| name.strip_suffix(" (neg)"));
+        for g in &partings {
+            let crate::FeatureKind::PartingDraft { split: false, body, .. } = &g.kind else { continue };
+            let was = match body {
+                Some(b) if g.body_names.iter().any(|n| n == name) || base == Some(b.0.as_str()) => Some(b.0.clone()),
+                None => base.map(str::to_string),
+                Some(_) => None,
+            };
+            if let Some(was) = was.filter(|w| st.body(w).is_some() && !choices.contains(w)) {
+                choices.push(was);
+            }
+        }
+    }
+    let pick = match choices.as_slice() {
+        [] => return e,
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    };
+    DocError::Unknown(format!("{what}: Split body in Parting Draft names the bodies here; pick {pick}"))
 }
 
 /// What Parting Draft did with each face of its body (the body before the feature), by face
@@ -717,7 +898,7 @@ pub(crate) fn evaluate(
         let side = if hi > on_plane { 1.0 } else { -1.0 };
         let sorted = side_of(&input.body, side, &kept_input)?;
         if !sorted.refused.is_empty() {
-            return Err(DocError::Invalid(refusal_message(doc, &mb, &sorted.refused, a, f.id, &mb_facts)));
+            return Err(DocError::Invalid(refusal_message(doc, &mb, &sorted.refused, a, &mb_facts)));
         }
         let done: BTreeMap<usize, Done> = sorted.done.iter().copied().enumerate().collect();
         let faces = report(&mb, &done);
@@ -756,7 +937,7 @@ pub(crate) fn evaluate(
     }
     if !refused.is_empty() {
         let refused: Vec<(usize, Why)> = refused.into_iter().collect();
-        return Err(DocError::Invalid(refusal_message(doc, &mb, &refused, a, f.id, &mb_facts)));
+        return Err(DocError::Invalid(refusal_message(doc, &mb, &refused, a, &mb_facts)));
     }
     // What is done with each face, as faces of the body before the feature (the faces the cut
     // made, in the parting plane, are left out: they are no face of that body).

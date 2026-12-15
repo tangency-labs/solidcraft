@@ -226,7 +226,13 @@ fn a_round_across_the_pull_is_refused_by_name_and_nothing_changes() {
     let (before, ..) = measure(&mut s);
     let features = s.doc.features.len();
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 3})).expect_err("refused").to_string();
-    assert!(e.contains("can't draft one face at 3°") && e.contains("from Fillet") && e.contains("after the draft") && e.contains("blend"), "{e}");
+    assert!(
+        e.contains("can't draft one face at 3°")
+            && e.contains("from Fillet")
+            && e.contains("move Parting Draft before Fillet")
+            && e.contains("blend"),
+        "{e}"
+    );
     assert_eq!(s.doc.features.len(), features, "nothing was added");
     assert_eq!(measure(&mut s).0, before);
 }
@@ -392,7 +398,7 @@ fn a_face_leaning_back_toward_the_parting_plane_is_refused_as_an_undercut() {
     run(&mut s, "solid.draft", json!({"faces": [[20, 0, 10]], "angle": 5, "neutral": "XY"}));
     let features = s.doc.features.len();
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
-    assert!(e.contains("undercut") && e.contains("keep them undrafted") && e.contains("move the parting plane"), "{e}");
+    assert!(e.contains("undercut") && e.contains("keep them undrafted, or check the parting plane"), "{e}");
     assert_eq!(s.doc.features.len(), features, "nothing was added");
 }
 
@@ -489,18 +495,25 @@ fn cones_from_an_earlier_draft_keep_their_taper() {
 fn faces_drafted_at_a_smaller_angle_are_refused_as_already_tilted() {
     let mut s = drafted_block_with_a_new_hole();
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 2})).expect_err("refused").to_string();
-    assert!(e.contains("already lean away, but by less than the angle") && e.contains("already tilted") && !e.contains("rounds go after"), "{e}");
+    assert!(
+        e.contains("already lean away, but by less than the angle")
+            && e.contains("give them at least 2° where they're made")
+            && !e.contains("rounds come after"),
+        "{e}"
+    );
 }
 
 /// A hole drilled across the pull, off the parting plane, is refused as a hole, with the advice
-/// to drill it after the draft.
+/// to keep it undrafted.
 #[test]
 fn a_hole_across_the_pull_is_refused_as_a_hole() {
     let mut s = block(-10.0, 10.0);
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 50, "base": [-25, 0, 5], "axis": "X", "operation": "cut", "targets": ["Part"]}));
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
     assert!(
-        e.contains("is a hole or inside round across the pull") && e.contains("keep them undrafted, or drill") && !e.contains("rounds go after"),
+        e.contains("is a hole or inside round not square to the parting plane (")
+            && e.contains("): keep them undrafted")
+            && !e.contains("rounds come after"),
         "{e}"
     );
 }
@@ -562,7 +575,7 @@ fn the_reply_lists_natural_draft_and_kept_tapers() {
 }
 
 /// A hole across the pull drawn in the sketch that made the body can't be drafted "before" that
-/// feature: the advice says to take it out of the sketch and drill it after.
+/// feature: the advice is the hole group's, to keep it undrafted.
 #[test]
 fn a_hole_from_the_feature_that_made_the_body_gets_advice_it_can_follow() {
     let mut s = Session::default();
@@ -573,11 +586,12 @@ fn a_hole_from_the_feature_that_made_the_body_gets_advice_it_can_follow() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "name": "Plate", "operation": "new"}));
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
-    assert!(e.contains("Plate made the body") && e.contains("take them out of it") && !e.contains("draft before Plate"), "{e}");
+    assert!(e.contains("(1 from Plate: ") && e.contains("): keep them undrafted") && !e.contains("before Plate"), "{e}");
 }
 
-/// Full-round ends drawn in the sketch that made the body (no follow in this build): the advice
-/// is to model them square there, not to draft before that feature.
+/// Full-round ends drawn in the sketch that made the body: a full round must get smaller to
+/// follow the drafted walls, so no advice helps; it can't follow them yet, and no feature is
+/// named to draft before.
 #[test]
 fn round_ends_from_the_feature_that_made_the_body_get_advice_it_can_follow() {
     let mut s = Session::default();
@@ -590,7 +604,10 @@ fn round_ends_from_the_feature_that_made_the_body_get_advice_it_can_follow() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": "8 mm", "name": "Pad", "operation": "new"}));
     let e = s.execute("solid.parting_draft", &json!({"plane": "YZ", "angle": "1 deg"})).expect_err("refused").to_string();
-    assert!(e.contains("Pad made the body") && e.contains("draw those corners square") && !e.contains("draft before Pad"), "{e}");
+    assert!(
+        e.contains("from Pad") && e.contains("): these can't follow the drafted walls yet") && !e.contains("square") && !e.contains("before Pad"),
+        "{e}"
+    );
 }
 
 /// A plate drawn as one sketch, `outline` (closed line points, with an arc from `arc[0]` to
@@ -670,7 +687,7 @@ fn a_top_edge_round_gets_no_full_round_tip() {
     let mut s = block(0.0, 10.0);
     run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 2, "name": "TopRound"}));
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
-    assert!(e.contains("draft before TopRound") && !e.contains("full-round"), "{e}");
+    assert!(e.contains("move Parting Draft before TopRound in the History") && !e.contains("full-round"), "{e}");
 }
 
 /// A side tapered in its sketch, less than the angle, in a design with no earlier draft: the
@@ -757,7 +774,10 @@ fn a_side_within_the_threshold_of_square_is_refused_with_what_to_do() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "name": "Block", "operation": "new"}));
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5})).expect_err("refused").to_string();
-    assert!(e.contains("within 0.01° of square") && e.contains("square them up") && !e.contains("undercut"), "{e}");
+    assert!(
+        e.contains("within 0.01° of square") && e.contains("make them exactly along the pull where they're made") && !e.contains("undercut"),
+        "{e}"
+    );
 }
 
 /// A square window through a wall across the pull is closed inside one side: its top faces back
@@ -1037,4 +1057,125 @@ fn redefining_a_placed_split_of_a_named_body_finds_the_body_before_it() {
     // the two sides are the whole block, drafted at 5 degrees
     let (volume, _, _, count) = measure(&mut s);
     assert!(count == 2 && (volume - 4000.0).abs() < 400.0, "{count} bodies, {volume} mm³");
+}
+
+/// A full round of the body's main shape, made by a join (a barrel between a block's sides, like
+/// a pillow block's housing), must get smaller to follow the drafted walls: it can't follow them
+/// yet, and no feature is named to move before (F2). A later Fillet's round in the same group is
+/// still told to come after the draft, and the barrel's faces apart from it.
+#[test]
+fn a_joined_round_gets_no_advice_to_move_before_it() {
+    let mut s = block(0.0, 10.0);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 20, "height": 30, "base": [0, -15, 10], "axis": "Y", "operation": "join", "targets": ["Part"], "name": "Barrel"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(5.0), "angle": 1})).expect_err("refused").to_string();
+    assert!(e.contains("from Barrel") && e.contains("): these can't follow the drafted walls yet"), "{e}");
+    assert!(!e.contains("before Barrel") && !e.contains("square") && !e.contains("undrafted"), "{e}");
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 2, "name": "BottomRound"}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(5.0), "angle": 1})).expect_err("refused").to_string();
+    assert!(
+        e.contains(
+            "move Parting Draft before BottomRound in the History, so the rounds come after it; those from Barrel can't follow the drafted walls yet"
+        ) && !e.contains("before Barrel"),
+        "{e}"
+    );
+}
+
+/// A hole drilled at a slant to the pull is a hole not square to the parting plane, with the
+/// hole group's advice, not an undercut (F13).
+#[test]
+fn an_angled_hole_is_refused_as_a_hole() {
+    let mut s = block(-10.0, 10.0);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2, "height": 45, "base": [-20, 0, -15], "axis": [1, 0, 1], "operation": "cut", "targets": ["Part"], "name": "AngledHole"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
+    assert!(e.contains("not square to the parting plane") && e.contains("from AngledHole") && e.contains("keep them undrafted"), "{e}");
+    assert!(!e.contains("undercut"), "{e}");
+}
+
+/// Faces of a later Fillet's round that can't be checked for draft (a variable round) get the
+/// advice its other faces would, to move Parting Draft before the Fillet, not "by hand" (F5).
+#[test]
+fn a_fillet_s_faces_that_can_t_be_checked_get_the_fillet_s_advice() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "center": [0, 0, 0], "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, 15, 10]], "radius": 2, "type": "variable", "radius2": 5, "start": [-20, 15, 10], "name": "Round"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5, "body": "B"})).expect_err("refused").to_string();
+    assert!(e.contains("can't be checked for draft") && e.contains("move Parting Draft before Round in the History"), "{e}");
+    assert!(!e.contains("by hand"), "{e}");
+}
+
+/// A later feature aimed at a body whose name Split body changed is refused and told the
+/// bodies to pick, both ways (F3): turned on, the body split into its sides; turned off, the
+/// sides joined into the body again. It never guesses.
+#[test]
+fn a_feature_aimed_at_a_body_split_renamed_names_the_choices() {
+    let failing = |r: &Value| {
+        r["failing"].as_array().map(|f| f.iter().map(|x| x["error"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    let mut s = block(-10.0, 10.0);
+    run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1, "name": "PD"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [0, 0, -15], "operation": "cut", "targets": ["Part"], "name": "Bore"}));
+    let r = run(&mut s, "timeline.edit", json!({"feature": "PD", "set": {"split": true}}));
+    assert!(failing(&r).iter().any(|e| e.contains("unknown body `Part`") && e.contains("pick Part (pos) or Part (neg)")), "{r}");
+
+    let mut s = block(-10.0, 10.0);
+    run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1, "split": true, "name": "PD"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 30, "base": [0, 0, -15], "operation": "cut", "targets": ["Part (pos)"], "name": "Bore"}),
+    );
+    let r = run(&mut s, "timeline.edit", json!({"feature": "PD", "set": {"split": false}}));
+    assert!(failing(&r).iter().any(|e| e.contains("unknown body `Part (pos)`") && e.contains("pick Part")), "{r}");
+}
+
+/// A corner round drawn in the sketch that made the body, between two walls at a right angle (not
+/// a full round), is told to be drawn square there and rounded after the draft (F2).
+#[test]
+fn a_sketch_corner_round_is_told_to_be_drawn_square() {
+    let mut s =
+        plate_with_arc(json!([[-20, 15], [-20, -15], [20, -15], [20, 13]]), [[20.0, 13.0], [18.0, 15.0], [18.0, 13.0]], json!([[18, 15], [-20, 15]]));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XZ", "angle": 1})).expect_err("refused").to_string();
+    assert!(e.contains("from Plate") && e.contains("draw these corners square in Plate, then round them after the draft"), "{e}");
+    assert!(!e.contains("before Plate") && !e.contains("can't follow the drafted walls yet;"), "{e}");
+}
+
+/// A Fillet followed by a join on the same body: moving Parting Draft before the Fillet would
+/// bring the join after the draft too, undrafted, so the Fillet's rounds aren't told to (review
+/// of F2).
+#[test]
+fn a_fillet_before_a_join_is_not_named_to_move_before() {
+    let mut s = block(0.0, 10.0);
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 2, "name": "BottomRound"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "base": [0, 0, 10], "operation": "join", "targets": ["Part"], "name": "Post"}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(5.0), "angle": 1})).expect_err("refused").to_string();
+    assert!(e.contains("from BottomRound") && !e.contains("before BottomRound"), "{e}");
+}
+
+/// An unknown body that no Parting Draft split or joined keeps its plain error, with no bodies
+/// offered, even after a Parting Draft (review of F3).
+#[test]
+fn an_unknown_body_split_never_named_keeps_its_plain_error() {
+    let mut s = block(-10.0, 10.0);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Other", "name": "OtherBox"}));
+    run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1, "body": "Part", "name": "PD"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 30, "base": [45, 5, -10], "operation": "cut", "targets": ["Other"], "name": "Bore"}));
+    let r = s.execute("timeline.suppress", &json!({"feature": "OtherBox"}));
+    let said = match r {
+        Ok(v) => v.to_string(),
+        Err(e) => e.to_string(),
+    };
+    let error = s.model.result(last_feature(&s)).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("unknown body `Other`") && !error.contains("pick"), "{error} / {said}");
 }

@@ -488,11 +488,12 @@ radius.
 Parting Draft drafts every wall of a body away from a parting plane, on both sides, without the
 need to pick faces. It is meant for a pattern or a casting that splits at a parting line. Walls
 are the faces that run along the direction of pull, which is square to the parting plane: flat
-sides, and the round sides of bosses and holes whose axis runs along the pull. Faces across the
-pull are left alone, and so are rounds the parting plane cuts through their axis, which have
-natural draft. Certain shapes are refused, including a face that leans back toward the parting
-plane (an undercut), a hole across the pull and a round across the pull. The refusal, shown in the
-dialog, names the faces and says how to deal with them. **Keep undrafted** leaves a face exactly
+sides, and the round sides of bosses and holes whose axis runs along the pull. Tops and bottoms,
+which face along the pull, are left alone, and so are rounds the parting plane cuts through their
+axis, which have natural draft. Certain shapes are refused, including a face that leans back
+toward the parting plane (an undercut), a hole or inside round not square to the parting plane,
+and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
+and says how to deal with them. **Keep undrafted** leaves a face exactly
 as drawn, which suits a cored bore or a machined face.
 
 **Method** sets where the walls keep the size you designed. **Enlarge at parting line** (the
