@@ -2605,8 +2605,10 @@ fn paste_from_design_rejects_external_body_feature_reference() {
     run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "PartBox"}));
     run(&mut s, "solid.move", json!({"body_features": [root_box], "translate": [0, 0, 15], "copy": true}));
     run(&mut s, "component.activate", json!({"component": "root"}));
-    let mut target = Session::default();
-    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap())),
+        ..Session::default()
+    };
     let err = target.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
     assert!(err.contains("feature reference"), "expected external feature reference refusal, got: {err}");
 }

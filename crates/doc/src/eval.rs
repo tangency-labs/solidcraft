@@ -29512,7 +29512,7 @@ fn replay_planned(
             let tol = val(vals, tolerance, Kind::Length)?;
             let before = inputs.before(sources, src)?;
             let mut stitch_warning = None;
-            let resolved_stitch = resolve_body_inputs(doc, &before, src, bodies, body_features, &mut stitch_warning)?;
+            let resolved_stitch = resolve_body_inputs(doc, before, src, bodies, body_features, &mut stitch_warning)?;
             let Some((first, others)) = resolved_stitch.split_first() else { return Err(DocError::Invalid("pick the surfaces to stitch".into())) };
             // Each body is copied from where the Stitch sewed it: placed from the first body.
             let kept = before.body(first).ok_or_else(|| DocError::Unknown(format!("body `{first}`, sewn by {}", src.name)))?;
