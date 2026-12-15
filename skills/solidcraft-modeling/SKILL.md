@@ -27,6 +27,9 @@ with sc.session() as d:
 
 It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `solidcraft-cli` on `PATH`, the same minor version or newer; without one it downloads its own version's CLI once. `sc.find("fillet")` lists command ids with their parameters. More: [docs/python-api.md](https://github.com/tangency-labs/solidcraft/blob/main/docs/python-api.md).
 
+## Code mode: one script over MCP
+With only the MCP tools, a part with many steps, computed positions or loops goes in one `run_script` call: a TypeScript program whose commands are functions (`solid.box({...})`), with an expectation on any step (`{expect: {bodies: 1, volume_mm3: ...}}`) and `check(ok, "what")` for your own numbers. The run stops at the first wrong step, names its line, and puts the design back. `dry_run: true` tries a change without keeping it. Guide and tested examples: `skill_reference {"skill":"solidcraft-modeling","file":"code-mode.md"}`.
+
 ## Before the first call
 1. In SolidCraft's own chat or any MCP client, call `skill_reference {"skill":"solidcraft-modeling"}`. From a shell with no MCP session, run `solidcraft-cli skill solidcraft-modeling reference.md` and read its "Command scripts" section. Elsewhere, read `reference.md`.
 2. Run `inspect_design {"measure":false,"sketches":false}`, even when you think the session is empty.
