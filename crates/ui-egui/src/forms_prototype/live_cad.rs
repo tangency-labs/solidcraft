@@ -971,7 +971,7 @@ mod tests {
             assert!(query.is_current(&app));
             let prepared = query.prepare().unwrap();
             let exact = selection_geometry(&app).unwrap();
-            let faces = &exact.body.record().faces;
+            let faces = &exact.body.try_record().unwrap().faces;
             let mut found = 0;
             for (native, face) in faces.iter().enumerate().step_by(faces.len().div_ceil(16).max(1)) {
                 let [[u0, u1], [v0, v1]] = face.domain;

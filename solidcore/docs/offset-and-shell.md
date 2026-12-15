@@ -74,7 +74,7 @@ negates it (`OffsetGeometryCreation::faceuse_offset_with_backend`, `offset/offse
 | kind | what the code builds | class | file |
 |---|---|---|---|
 | plane | the plane moved by d along its normal | exact | `surface/plane/p2.rs` |
-| cylinder, cone | radii changed by d cos(semi-angle), origin moved by −d sin(semi-angle) along the axis, each net row moved by its generator's offset; a cone whose one radius passes zero is cut at its new apex; both radii below the tolerance: no surface | exact | `surface/cone/p2.rs` |
+| cylinder, cone | radii changed by d cos(semi-angle), origin moved by −d sin(semi-angle) along the axis, each net row moved by its generator's offset; a cone whose one radius passes zero is cut at its new apex, over its own sweep (a face that is part of a turn takes its own cone moved along the axis instead, which holds the edge past the apex, where its neighbours' offsets cut it at every arc, and is refused where an arc past the apex borders a face that does not: `part_cone_past_its_apex`, `offset/offset_executive/p2.rs`; between two plane faces it is tangent to, where its new apex does not reach the floor's offset, it ends there and the two planes meet in a straight mitre below: `cone_mitre`, `offset/offset_executive/step_gaps.rs`); both radii below the tolerance: no surface | exact | `surface/cone/p2.rs` |
 | sphere | radius r ± d, the net scaled about the centre; below the tolerance: no surface | exact | `surface/sphere.rs` |
 | torus | minor radius ± d, the net scaled and moved back to keep the major radius; below the tolerance: no surface | exact | `surface/torus.rs` |
 | ball patch | the net scaled about the sphere's centre | exact | `surface/ball_patch.rs` |
@@ -300,7 +300,14 @@ isoparameter lines across the certified trim box on a copy. A split can leave a 
 a plane with a much larger UV domain. Line intervals can also reach the narrow arms of a cap.
 The first ball of the climb can also be halved down to the room test's resolution. A plate
 can be too thin for the usual ball across its thickness and still have room along its length.
-Every witness still has to pass the same clearance certificate.
+In a curved wall, such as a cut across an annulus, the inward normal can lead out through
+the bore. The climb uses the closest boundary point and direction away from it to estimate
+where a straight move would meet the boundary. If the estimate falls short of the target,
+the climb can follow the bisector of the inward normal and the direction away from that
+point. In exact arithmetic, the bisector has a positive component along both directions
+when their angle is below 180°. Rounding can erase the depth gain near 180°.
+The search estimates clearance for its trial steps. Certification checks the segments
+between ball centres and the requested inward depth at the last centre.
 
 ## 5. The construction
 
@@ -668,7 +675,12 @@ comparing the two normals. Upstream reads the new normal at the middle of the ne
 domain; for a full cylinder given to a round that point is across the axis, where the normal
 opposes the old round's though both face out, and the round came back inside out. The new normal
 is read where the new surface passes nearest the old face's middle (the domain middle when that
-drop fails or there is no normal at the nearest point, as at a cone's apex).
+drop fails or there is no normal at the nearest point, as at a cone's apex). An old and a new
+cylinder (analytic, or a cone of semi-angle 0) are compared without a shared point, by whether each
+normal points away from its own axis: once a bore moves sideways toward the old face's middle by
+more than its radius, that middle lies across the new axis and the normal at the nearest point
+opposes the old one though both face their axes. Where that sign is not clear (its product with the
+radial offset under half the radius) or a point does not evaluate, the nearest-point rule decides.
 
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
@@ -878,8 +890,14 @@ notch edge whose angles span half a turn or more about the face's axis (a frustu
 a notch's wall round 187° of it) is enclosed piece by piece. Before those turns, two faces on one cone that its seam splits apart (a
 notch's wall crossing its own seam) are joined into one face on the surface turned clear of both:
 one of them can be a sliver whose offset is empty. A joined face the shell keeps is split at its
-seam again. The second shell is the same solid as the first would be, and the first refusal stands
-where the second is refused too. A face that is not such a band is left, and the reason is kept as
+seam again. Last, a sphere whose rims do not run round its axis (a ball halved by a block's side
+that its axis runs along, both poles on the rim) is placed about the axis through its centre along
+the face's area vector, which puts a plane rim on a parallel: the offset's rim no longer meets a
+pole. This is done on a fresh copy, because a turn can run the sphere's seam across its face, pole to
+pole, and split it in two. That sphere is not put back, and that shell is kept only where it passes
+the full check. A shell made with the seam turned so keeps the poles on its rim, and stands only
+where the one with the sphere placed is refused. The second shell is the same solid as the first would be, and the first refusal stands where the
+second is refused too. A face that is not such a band is left, and the reason is kept as
 a value (`Leave`), not as an error. A turn that is tried and fails is a failure: the face keeps
 the seam it had, and the turn's typed cause goes into the shell's `SeamReport`
 (`shell_brep_simple_reporting`). It does not refuse the shell, because a seam turn moves no point
