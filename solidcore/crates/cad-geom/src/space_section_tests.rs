@@ -551,3 +551,31 @@ fn a_part_of_no_length_on_a_closed_span_is_refused() {
         "{whole:?}"
     );
 }
+
+/// The area a section encloses does not hang on how its spans are weighted: a 10 × 10 square of
+/// four rational lines, each with end weights 1 and 1e20 (the same straight edges), encloses
+/// 100, as the square of plain lines does, and has its frame.
+#[test]
+fn a_sections_area_does_not_hang_on_its_spans_weights() {
+    let corners = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(10.0, 10.0, 0.0),
+        Vec3::new(0.0, 10.0, 0.0),
+    ];
+    let square: Vec<PathSpan> = (0..4)
+        .map(|k| {
+            PathSpan::Bezier(
+                SpaceBezier::new(&[
+                    HPoint::weighted(corners[k], 1.0),
+                    HPoint::weighted(corners[(k + 1) % 4], 1e20),
+                ])
+                .unwrap(),
+            )
+        })
+        .collect();
+    let area = vector_area(&square, Vec3::new(5.0, 5.0, 0.0)).unwrap();
+    assert!(area.dist(Vec3::new(0.0, 0.0, 100.0)) < 1e-9, "{area:?}");
+    let frame = section_frame(&square).unwrap();
+    assert!(plane_normal(&frame).dist(Vec3::new(0.0, 0.0, 1.0)) < 1e-12);
+}
