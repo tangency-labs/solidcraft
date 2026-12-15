@@ -1556,8 +1556,10 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
     }
 
     // 4. Negative controls far from origin: a second-stage round genuinely below resolution
-    //    (r_top = 0.04999 on r_upright = 0.05) or past the axis (r_top = 0.051) is still refused.
-    for (tag, r_top) in [("below-resolution", 0.04999), ("past-axis", 0.051)] {
+    //    (r_top = 0.04999 on r_upright = 0.05) or wider than the block allows (r_top = 0.2 on a
+    //    0.4 mm wide block) is still refused. (r_top = 0.051 builds as a valid tight-corner
+    //    bridge at every position; see `issue_33211_over_radius_crown_rounds_far_from_origin`.)
+    for (tag, r_top) in [("below-resolution", 0.04999), ("oversize", 0.2)] {
         let ([x, y, z], a, b, c, r) = ([100_000.0, -200_000.0, 50_000.0], 0.6, 0.4, 0.25, 0.05);
         let body = make_box([x, y, z], [a, b, c]).unwrap();
         let uprights = [
@@ -1673,15 +1675,15 @@ fn issue_33211_over_radius_crown_rounds_far_from_origin() {
             match build_crown(o, 1.0, 0.05, r_top) {
                 Ok(body) => {
                     let report = body.check(CheckLevel::All).unwrap();
-                    if !report.is_valid() {
-                        failures.push(format!("o={o} r_top={r_top}: invalid: {}", report.text));
-                    } else {
+                    if report.is_valid() {
                         let got = volume(&body);
                         if !got.is_finite() || rel(got, origin_vol) > 1e-6 {
                             failures.push(format!(
                                 "o={o} r_top={r_top}: vol={got:.12} vs origin={origin_vol:.12}"
                             ));
                         }
+                    } else {
+                        failures.push(format!("o={o} r_top={r_top}: invalid: {}", report.text));
                     }
                 }
                 Err(e) => failures.push(format!("o={o} r_top={r_top}: refused: {e:?}")),
