@@ -46,9 +46,26 @@ pub fn basis_derivatives(knots: &[f64], degree: usize, count: usize, t: f64, ord
 /// for `k ≤ min(n, MAX_SPLINE_DEGREE)`, the rest zero.
 pub fn local_basis_array(knots: &[f64], u: f64, side: Side, n: usize) -> [f64; MAX_SPLINE_DEGREE + 1] {
     const W: usize = MAX_SPLINE_DEGREE + 1;
-    let mut out = [0.0; W];
+    let out = [0.0; W];
     let Some(p) = knots.len().checked_sub(2) else { return out };
     if p > MAX_SPLINE_DEGREE || !u.is_finite() {
+        return out;
+    }
+    // The table sized to the degree (every index is at most it), so a low-degree basis does
+    // not clear a 17 x 17 table per call: the same arithmetic in the same order, the same bits.
+    if p < 4 {
+        local_basis_table::<4>(knots, u, side, p, n)
+    } else if p < 8 {
+        local_basis_table::<8>(knots, u, side, p, n)
+    } else {
+        local_basis_table::<W>(knots, u, side, p, n)
+    }
+}
+
+/// [`local_basis_array`] on a `T x T` table, for degree `p < T`.
+fn local_basis_table<const T: usize>(knots: &[f64], u: f64, side: Side, p: usize, n: usize) -> [f64; MAX_SPLINE_DEGREE + 1] {
+    let mut out = [0.0; MAX_SPLINE_DEGREE + 1];
+    if p >= T {
         return out;
     }
     let kn = |i: usize| knots.get(i).copied().unwrap_or(0.0);
@@ -57,7 +74,7 @@ pub fn local_basis_array(knots: &[f64], u: f64, side: Side, n: usize) -> [f64; M
     // in place: k descending (level k reads level k−1 of the previous degree), j ascending
     // (N_{j,q} reads N_{j+1,q−1}, not yet overwritten). Derivatives above p are zero.
     let levels = n.min(p);
-    let mut table = [[0.0f64; W]; W];
+    let mut table = [[0.0f64; T]; T];
     for (j, slot) in table[0].iter_mut().enumerate().take(p + 1) {
         let (a, b) = (kn(j), kn(j + 1));
         let inside = match side {

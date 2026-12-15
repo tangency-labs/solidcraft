@@ -5593,3 +5593,92 @@ fn the_running_on_table_compares_each_pair_of_faces_once() {
         }
     }
 }
+
+/// A 4 x 3 x 2 box whose +x wall bulges out as the cubic (4,0) (5,0) (5,3) (4,3), cut into
+/// `n` pieces at the bottom and the top and ruled between them (as `sew`'s own tests build it).
+fn bulged_box_of(n: usize) -> Body {
+    let p = Vec3::new;
+    let bulge = |z: f64| {
+        let b = [(4.0, 0.0), (5.0, 0.0), (5.0, 3.0), (4.0, 3.0)].map(|(x, y)| p(x, y, z));
+        let blossom = |t: [f64; 3]| {
+            let mut w = b.to_vec();
+            for t in t {
+                w = w.windows(2).map(|q| q[0] * (1.0 - t) + q[1] * t).collect();
+            }
+            w[0]
+        };
+        let mut ctrl = vec![b[0]];
+        for i in 0..n {
+            let (s, e) = (i as f64 / n as f64, (i + 1) as f64 / n as f64);
+            ctrl.extend([blossom([s, s, e]), blossom([s, e, e]), blossom([e, e, e])]);
+        }
+        EdgeSpec::Chain { degree: 3, ctrl: ctrl.into() }
+    };
+    let (bottom, top) = (bulge(0.0), bulge(2.0));
+    let (a, b, c, d) = (p(0., 0., 0.), p(4., 0., 0.), p(4., 3., 0.), p(0., 3., 0.));
+    let (e, f, g, h) = (p(0., 0., 2.), p(4., 0., 2.), p(4., 3., 2.), p(0., 3., 2.));
+    let line = |a: Vec3, b: Vec3| EdgeSpec::Line { a, b };
+    let flat = |edges: Vec<EdgeSpec>| FaceSpec { loops: vec![edges], surface: SurfSpec::Plane, probe: None };
+    let quad = |a, b, c, d| flat(vec![line(a, b), line(b, c), line(c, d), line(d, a)]);
+    sew(&[
+        flat(vec![line(a, d), line(d, c), bottom.reversed(), line(b, a)]),
+        flat(vec![line(e, f), top.clone(), line(g, h), line(h, e)]),
+        quad(a, b, f, e),
+        quad(c, d, h, g),
+        quad(d, a, e, h),
+        FaceSpec {
+            loops: vec![vec![bottom.clone(), line(c, g), top.reversed(), line(f, b)]],
+            surface: SurfSpec::Ruled { a: bottom, b: top },
+            probe: Some((p(4.75, 1.5, 1.0), Vec3::X)),
+        },
+    ])
+    .unwrap()
+}
+
+/// The time NURBS-evaluation-heavy operations take: fillets (a box edge, a cylinder's rim, the
+/// top edge of a spline wall), booleans (a cylinder through a filleted box and through a spline
+/// wall) and the sew of a spline wall of 64 pieces, each run a few times (the best time kept).
+/// Each result's record is written to `EVAL_BENCH_DUMP` (a directory) when that is set, to
+/// compare builds byte for byte; `EVAL_BENCH_ONLY=<case>` runs one case (for `perf stat`).
+#[test]
+#[ignore = "timing harness; run with --profile profiling -- --ignored --nocapture"]
+fn bench_nurbs_heavy_ops() {
+    let dump = std::env::var_os("EVAL_BENCH_DUMP").map(std::path::PathBuf::from);
+    let reps: usize = std::env::var("EVAL_BENCH_REPS").ok().and_then(|r| r.parse().ok()).unwrap_or(5);
+    let only = std::env::var("EVAL_BENCH_ONLY").ok();
+    let filleted_box = || fillet(&box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap(), &[Vec3::new(0.0, 0.0, 10.0)], 3.0).unwrap();
+    let cases: Vec<(&str, Box<dyn Fn() -> Body>)> = vec![
+        ("fillet_box_edge", Box::new(filleted_box)),
+        ("fillet_cylinder_rim", Box::new(|| fillet(&cylinder(Vec3::ZERO, Vec3::Z, 10.0, 8.0).unwrap(), &[Vec3::new(10.0, 0.0, 8.0)], 2.0).unwrap())),
+        ("fillet_spline_wall", Box::new(|| fillet(&bulged_box_of(16), &[Vec3::new(4.75, 1.5, 2.0)], 0.3).unwrap())),
+        (
+            "boolean_cylinder_through_filleted_box",
+            Box::new(move || {
+                boolean(&filleted_box(), &cylinder(Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap(), BoolOp::Cut).unwrap().unwrap()
+            }),
+        ),
+        (
+            "boolean_cylinder_through_spline_wall",
+            Box::new(|| boolean(&bulged_box_of(16), &cylinder(Vec3::new(4.6, 1.5, -1.0), Vec3::Z, 0.5, 4.0).unwrap(), BoolOp::Cut).unwrap().unwrap()),
+        ),
+        ("sew_spline_wall_64", Box::new(|| bulged_box_of(64))),
+    ];
+    for (name, run) in cases {
+        if only.as_deref().is_some_and(|o| o != name) {
+            continue;
+        }
+        let body = run();
+        assert!(body.validity().is_empty(), "{name}: {:?}", body.validity());
+        let mut best = f64::INFINITY;
+        for _ in 0..reps {
+            let t = std::time::Instant::now();
+            drop(run());
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("EVALBENCH {name} faces={} best_ms={best:.3}", body.face_count());
+        if let Some(dir) = &dump {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.json")), serde_json::to_string(&brep_record(&body).unwrap()).unwrap()).unwrap();
+        }
+    }
+}
