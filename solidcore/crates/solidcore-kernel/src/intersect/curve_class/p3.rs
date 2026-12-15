@@ -4719,9 +4719,10 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
     Ok(runs)
 }
 
-/// Prove that a trimmed curve runs within `tol` of a stretch of a trimmed edge. The drops of
+/// Prove that a trimmed curve stays within `tol` of a trimmed edge. The drops of
 /// its ends choose the stretch, and [`curve_runs_along`] proves the whole pair on enclosures.
-/// A piece on an open edge can pass this proof even if its ends are within `tol` of each other.
+/// If the ends of a short piece drop onto the same point of an open edge, that point is
+/// used in the proof.
 /// `closed` says the edge has one vertex at both ends, so a stretch may pass through its seam.
 ///
 /// # Errors
@@ -4737,6 +4738,8 @@ pub fn curve_within_edge(
     curve_matches_edge(k, curve, edge_crv, |_| Ok(Some((*edge_ivl, closed))), tol)
 }
 
+/// Resolve the target only after measuring the distance between the curve ends. The
+/// classifier can decline a short open run before it needs the edge interval.
 fn curve_matches_edge(
     k: &Kernel,
     (curve, interval): (&Curve, &Extent1d),
@@ -4771,6 +4774,9 @@ fn curve_matches_edge(
         *s = drop.parameter;
     }
     let [s0, s1] = params;
+    if short && !closed && s0.is_finite() && s0 == s1 {
+        return piece_within_band(k, curve, interval, edge_crv, params, tol);
+    }
     // written so that a NaN parameter refuses
     if !(s0 < s1 || s1 < s0) {
         return Ok(false);

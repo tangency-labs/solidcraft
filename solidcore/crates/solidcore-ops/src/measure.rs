@@ -1368,8 +1368,9 @@ impl Body {
         }))
     }
 
-    /// Whether a trimmed curve lies within `tol` of a stretch of one of the given record
-    /// edges. The kernel proves coverage of the curve's whole interval.
+    /// Whether a trimmed curve lies within `tol` of one of the given record edges. The kernel
+    /// proves coverage of the curve's whole interval, even when a short piece drops onto a
+    /// single point of an open edge.
     ///
     /// # Errors
     ///
