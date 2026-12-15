@@ -209,6 +209,11 @@ impl Painter {
     ///
     /// This is cheap to call every frame.
     pub fn set_surface_config(&mut self, surface_config: SurfaceConfig) {
+        // A runtime choice applies after leaving the fallback too, even when it
+        // happens to match the fallback's current surface settings.
+        if let Some(normal) = &mut self.normal_config {
+            normal.surface = surface_config;
+        }
         if self.config.surface == surface_config {
             return;
         }

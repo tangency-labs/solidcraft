@@ -198,6 +198,25 @@ mod tests {
     }
 
     #[test]
+    fn surface_changes_survive_a_return_from_software() {
+        use crate::painter::Painter;
+        let config = WgpuConfiguration::default();
+        let mut changed = config.surface;
+        changed.present_mode = wgpu::PresentMode::AutoNoVsync;
+        changed.desired_maximum_frame_latency = Some(3);
+        assert_ne!(config.surface, changed);
+        let mut painter = pollster::block_on(Painter::new(egui::Context::default(), config.clone(), false, Default::default()));
+        // No window or device needed. Include a setting already active on the fallback.
+        for surface in [config.surface, changed] {
+            painter.set_surface_config(config.surface);
+            painter.reset_device(Some(WgpuConfiguration { surface, ..config.clone() }));
+            painter.set_surface_config(changed);
+            painter.reset_device(None);
+            assert_eq!(painter.surface_config(), changed);
+        }
+    }
+
+    #[test]
     fn a_software_request_is_not_replaced_by_a_plain_one() {
         let reset = DeviceReset::default();
         assert!(reset.take().is_none() && !reset.pending());
