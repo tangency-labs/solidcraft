@@ -5706,6 +5706,61 @@ fn a_chamfer_wider_than_a_cut_ring_beside_its_edge_is_refused() {
     }
 }
 
+/// As [`a_chamfer_wider_than_a_cut_ring_beside_its_edge_is_refused`], for the ring cut off lower,
+/// level at z = 1. A chamfer of 5 or 6 is wider than the ring takes (the largest is 3, where the
+/// chamfer's line touches the tube), and past the tube's top (4.243 from the edge) the exact
+/// section has no chamfer of it: its line would run through the ring. The straight section's
+/// foot on the ring stands `3 d / (d + 3)` up (1.875 and 2), past the cut at 1, so that size was
+/// measured on the straight section instead, another size; here the executive then failed at
+/// the corner ("Fillet Corner Error"). It is refused at once, as larger than the ring
+/// (`NoRoom`), and the body is left as it was. Made as before (a design saved before), the
+/// straight section's landing still decides, and it fails as main does. One that fits builds
+/// its closed form.
+#[test]
+fn a_chamfer_wider_than_a_low_cut_ring_beside_its_edge_is_refused_as_too_large() {
+    all_fixes();
+    let ring = RoundWall {
+        major: 17.0,
+        tube: 3.0,
+        height: 0.0,
+    };
+    let cut = || {
+        let (b, _) = ring.on_a_plate();
+        let below = make_box([-35.0, -35.0, -30.0], [70.0, 70.0, 31.0]).unwrap();
+        let b = solidcore_ops::boolean::boolean(b, below, solidcore_ops::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let edge = edge_at(&b, [20.0, 0.0, 0.0]);
+        (b, edge)
+    };
+    // 0.8 has its foot 3 sin(2 asin(0.8 / 6)) = 0.79 up, on the cut ring
+    let (b, edge) = cut();
+    let before = volume(&b);
+    blend(&b, Blend::Chamfer, &[edge], &[0.8], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (added, want) = (volume(&b) - before, ring.chamfer_adds(0.8));
+    assert!(rel(added, want) < 1e-7, "0.8: {added} vs {want}");
+    for d in [5.0, 6.0] {
+        let (b, edge) = cut();
+        let before = volume(&b);
+        match blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled) {
+            Err(Error::NoRoom | Error::TooLarge { .. }) => {}
+            other => panic!("{d}: not refused as too large: {other:?}"),
+        }
+        assert_eq!(volume(&b), before, "{d}: refused, yet changed");
+    }
+    let _as_before = solidcore_ops::chamfers_as_before(true);
+    for d in [5.0, 6.0] {
+        let (b, edge) = cut();
+        let before = volume(&b);
+        match blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled) {
+            Err(Error::BlendFailed { .. }) => {}
+            other => panic!("{d} as before: not main's failure at the corner: {other:?}"),
+        }
+        assert_eq!(volume(&b), before, "{d} as before: failed, yet changed");
+    }
+}
+
 /// The slot's seam, where its straight side runs into its round end, has no blend: its faces
 /// meet tangentially all along it. Refused with its index, the body as it came in.
 #[test]

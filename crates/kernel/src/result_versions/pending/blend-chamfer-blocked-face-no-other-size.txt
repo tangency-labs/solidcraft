@@ -1,0 +1,1 @@
+blend: a chamfer whose line would run through a curved face beside its edge is refused as larger than that face, not measured on the straight section where that section's foot lands past the face's end (designs saved before keep the old path)

@@ -1443,9 +1443,10 @@ impl FilletSession<'_> {
                         // fold at this wedge). Where no face is in the way of the one asked
                         // (`chamfer_section::blocked_by`), it is refused: the straight
                         // section's chamfer would be another size. Where a face is in the way,
-                        // it is refused if the straight section's would land on that face all
-                        // the same, at another size than the one asked; otherwise the size is
-                        // measured on the straight section, as before.
+                        // it is refused too, as larger than that face. Made as before (designs
+                        // saved before, `set_chamfers_as_before`), a face in the way refuses it
+                        // only where the straight section's would land on that face all the
+                        // same; otherwise the size is measured on the straight section.
                         match chamfer_section::offsets(wedge, bends, size)? {
                             chamfer_section::Section::Fits(along_first) => {
                                 let r = if on_second {
@@ -1473,6 +1474,21 @@ impl FilletSession<'_> {
                                     self.objects.measure == super::ChamferMeasure::AsBefore;
                                 if blocked.is_none() && !as_before {
                                     return Err(size_invalid(id));
+                                }
+                                // A face is in the way: the chamfer's line of the sizes asked
+                                // runs through it before its foot there, so that chamfer runs
+                                // off its face. Refused, naming that face, wherever the straight
+                                // section's foot would land. Made as before, the straight
+                                // section's foot decides: on that face it is refused the same,
+                                // and past the face's end the size is measured on the straight
+                                // section, another size.
+                                if let (Some(on), false) = (blocked, as_before) {
+                                    let own = if (on == 1) == on_second { u0 } else { u1 };
+                                    let target: &crate::Brep = &*self.objects.target;
+                                    let face = eu1::face(target, own)?.ok_or_else(|| {
+                                        defect(OP_ALONG, "a blendable edge's uses bound faces")
+                                    })?;
+                                    return Err(self.larger_than_face(id, face));
                                 }
                                 let landing =
                                     blocked.zip(asked.offsets().ok()).and_then(|(on, r)| {
