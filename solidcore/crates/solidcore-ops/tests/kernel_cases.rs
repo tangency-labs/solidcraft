@@ -5623,6 +5623,7 @@ fn the_disk_joined_with_its_lofted_blades_passes_the_check() {
 /// a single smooth span. Under a length-based radius tolerance (`mapped_size / 10_000`,
 /// independent of parameter range), every UV trim on every lofted face must clear that bound.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's check of its trims, not ops computing geometry
 fn the_disk_joined_with_its_lofted_blades_uv_trims_clear_length_radius_tolerance() {
     use solidcore::curve::curve::p2::CurvePropertyType;
     use solidcore::curve::curve::p7::PropertyAnalysisOptions;

@@ -323,6 +323,52 @@ impl KnotLines {
         [self.u.contains(&uv.x), self.v.contains(&uv.y)]
     }
 
+    /// Whether this surface has no interior `C0` knot lines in the domain.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.u.is_empty() && self.v.is_empty()
+    }
+
+    /// Any `u = knot` and `v = knot` lines within parameter zero of `uv`.
+    #[must_use]
+    pub fn within_zero(&self, uv: Point2) -> [Option<KnotLine>; 2] {
+        let find = |direction: SurfParamType, x: f64, knots: &[f64], zero: f64| {
+            knots
+                .iter()
+                .copied()
+                .find(|&knot| (x - knot).abs() <= zero)
+                .map(|knot| KnotLine { direction, knot })
+        };
+        [
+            find(SurfParamType::U, uv.x, &self.u, self.zero[0]),
+            find(SurfParamType::V, uv.y, &self.v, self.zero[1]),
+        ]
+    }
+
+    /// All lines with `a` and `b` strictly on opposite sides, sorted by ascending fraction
+    /// along the straight step from `a` to `b`.
+    #[must_use]
+    pub fn crossed_sorted(&self, a: Point2, b: Point2) -> Vec<(f64, KnotLine)> {
+        let mut out = Vec::new();
+        for (direction, knots, from, to) in [
+            (SurfParamType::U, &self.u, a.x, b.x),
+            (SurfParamType::V, &self.v, a.y, b.y),
+        ] {
+            for &knot in knots {
+                let separates = (from < knot && knot < to) || (to < knot && knot < from);
+                if !separates {
+                    continue;
+                }
+                let fraction = (knot - from) / (to - from);
+                if fraction.is_finite() {
+                    out.push((fraction, KnotLine { direction, knot }));
+                }
+            }
+        }
+        out.sort_by(|(fa, _), (fb, _)| fa.total_cmp(fb));
+        out
+    }
+
     /// The line with `a` and `b` strictly on its two sides that the straight step from
     /// `a` to `b` reaches first; `None` when no line separates them (a point on a line is
     /// on neither side of it).
