@@ -14260,52 +14260,104 @@ fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
     }
 }
 
-/// #29606, as reported (T-5707): a contour flange makes a U of walls 400 high joined by R30
-/// bends, on a rule of T 1.5 and R = T. A hem (length 15, flipped) on the walls' top edges beside
-/// one bend, on both edges at once or on one alone, built straight on to the bend's sharp, 30 mm
-/// (R·tan 45°, the sheet's surface lying on the bend's inside) past where the bend starts,
-/// hanging off the part beside the bend, with no error or warning. The wall's edge as the sheet
-/// holds it runs to the sharp. Each hem ends at the bend's tangent line (y = -320 on the left
-/// wall, x = -370 on the back wall), one hem panel per edge, and the feature warns that it
-/// stops there.
+/// #29606's model (T-5707): a contour flange makes a U of walls 400 high joined by R30 bends, on a
+/// rule of T 1.5 and R = T, with a hem (length 15, flipped) on `edges`.
+fn contour_u_with_hems(edges: &Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1.5 mm", "bend_radius": "1.5 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));
+    run(&mut s, "sketch.line", json!({"points": [[-400, 0], [-400, -350], [400, -350], [400, 0]], "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "U", "curves": ["l1", "l2", "l3"], "distance": 400, "radius": 30}));
+    run(&mut s, "sheet.hem", json!({"edges": edges, "length": 15, "flip": true}));
+    s
+}
+
+/// Where each hem of [`contour_u_with_hems`] ends beside the bend the left and back walls share, in
+/// the body's coordinates: the left wall's hem runs along y, the back wall's along x.
+fn contour_u_hem_ends(s: &Session) -> Vec<(&'static str, f64)> {
+    let sh = &s.model.state().surface_sheets[0];
+    let places = sh.folded_places().expect("the sheet folds");
+    // The contour flange's three walls come first.
+    let hems = sh.sheet.panels.iter().enumerate().skip(3);
+    hems.map(|(i, p)| {
+        let place = places.get(i).copied().flatten().unwrap_or_else(|| panic!("hem panel {i} is placed"));
+        let w: Vec<_> = p.region.outer.segs.iter().map(|g| g.start()).map(|v| place.point([v.x, v.y, 0.0].into())).collect();
+        let min = |f: fn(&cad_values::Vec3) -> f64| w.iter().map(f).fold(f64::INFINITY, f64::min);
+        let max = |f: fn(&cad_values::Vec3) -> f64| w.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+        if max(|v| v.x) - min(|v| v.x) < 20.0 { ("left", min(|v| v.y)) } else { ("back", min(|v| v.x)) }
+    })
+    .collect()
+}
+
+/// Asserts that the hems end where `want` says, in order.
+#[track_caller]
+fn assert_hem_ends(s: &Session, want: &[(&str, f64)], what: &str) {
+    let got = contour_u_hem_ends(s);
+    let same = got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() < 1e-6);
+    assert!(same, "{what}: the hems end at {got:?}, not {want:?}");
+}
+
+/// #29606, as reported: a hem on the walls' top edges beside one bend, on both edges at once or on
+/// one alone, built straight on to the bend's sharp, 30 mm (R·tan 45°, the sheet's surface lying
+/// on the bend's inside) past where the bend starts, hanging off the part beside the bend, with no
+/// error or warning. The wall's edge as the sheet holds it runs to the sharp. Each hem ends at the
+/// bend's tangent line (y = -320 on the left wall, x = -370 on the back wall), one hem panel per
+/// edge, and the feature warns that it stops there.
 #[test]
 fn a_hem_beside_a_contour_flanges_bend_stops_where_the_bend_starts() {
     let (left, back) = (json!([-398.5, -159.25, 400]), json!([0, -348.5, 400]));
-    for (name, edges) in [("both edges", json!([left, back])), ("left edge", json!([left])), ("back edge", json!([back]))] {
-        let mut s = Session::default();
-        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1.5 mm", "bend_radius": "1.5 mm", "active": true}));
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "U"}));
-        run(&mut s, "sketch.line", json!({"points": [[-400, 0], [-400, -350], [400, -350], [400, 0]], "ids": ["l1", "l2", "l3"]}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "sheet.flange", json!({"sketch": "U", "curves": ["l1", "l2", "l3"], "distance": 400, "radius": 30}));
-        let walls = s.model.state().surface_sheets[0].sheet.panels.len();
-        let count = edges.as_array().map_or(0, Vec::len);
-        run(&mut s, "sheet.hem", json!({"edges": edges, "length": 15, "flip": true}));
+    let cases = [
+        ("both edges", json!([left, back]), vec![("left", -320.0), ("back", -370.0)]),
+        ("left edge", json!([left]), vec![("left", -320.0)]),
+        ("back edge", json!([back]), vec![("back", -370.0)]),
+    ];
+    for (name, edges, want) in cases {
+        let s = contour_u_with_hems(&edges);
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: {:?}", s.model.results);
-        let sh = &s.model.state().surface_sheets[0];
-        let places = sh.folded_places().expect("the sheet folds");
-        // Each hem's leg, in the body's coordinates: the left wall's runs along y and ends at y =
-        // -320, the back wall's along x and ends at x = -370, the tangent lines.
-        let mut ends = Vec::new();
-        for (i, p) in sh.sheet.panels.iter().enumerate().skip(walls) {
-            let place = places.get(i).copied().flatten().unwrap_or_else(|| panic!("{name}: hem panel {i} is placed"));
-            let w: Vec<_> = p.region.outer.segs.iter().map(|g| g.start()).map(|v| place.point([v.x, v.y, 0.0].into())).collect();
-            let min = |f: fn(&cad_values::Vec3) -> f64| w.iter().map(f).fold(f64::INFINITY, f64::min);
-            let max = |f: fn(&cad_values::Vec3) -> f64| w.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
-            if max(|v| v.x) - min(|v| v.x) < 20.0 {
-                ends.push(("left", min(|v| v.y), -320.0));
-            } else {
-                ends.push(("back", min(|v| v.x), -370.0));
-            }
-        }
-        assert_eq!(ends.len(), count, "{name}: one hem panel per edge: {ends:?}");
-        for (wall, end, want) in &ends {
-            assert!((end - want).abs() < 1e-6, "{name}: the {wall} wall's hem ends at {end}, not at the bend's tangent line {want}");
-        }
+        assert_hem_ends(&s, &want, name);
         // And it says so: the hem stops short of its edge's end.
         let warning = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
         assert!(warning.contains(solidcraft_doc::HEM_STOPS_AT_BEND), "{name}: {warning:?}");
     }
+}
+
+/// Opens `fixture`, [`contour_u_with_hems`] on both edges as a build from before #29606 saved it
+/// with its model, in a window: the hems run on to the bends' sharps, 30 mm past a bend at three
+/// ends (the left wall's at one, the back wall's at both).
+/// A window shows the saved bodies at once and evaluates again only the features whose
+/// fingerprints changed (a script's open evaluates them all). The rebuild beside it says the body
+/// came out differently and keeps it as saved, and Undo shows the rebuilt one, each hem ending
+/// where the bend starts.
+fn opens_hems_saved_past_a_bend(fixture: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let fresh = volume(&mut contour_u_with_hems(&json!([[-398.5, -159.25, 400], [0, -348.5, 400]])));
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    // 90 mm of hem at 23.8 mm³ a mm is 2142 mm³, less what the two share where they cross.
+    assert!((2000.0..2142.0).contains(&(saved - fresh)), "shown as saved at first: {} mm³ more than rebuilt", saved - fresh);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), fresh) < 1e-9, "rebuilt: {} mm³, not {fresh}", volume(&mut s));
+    assert_hem_ends(&s, &[("left", -320.0), ("back", -370.0)], "rebuilt");
+}
+
+/// `sheet-hem-at-bend-0.63.0.sc`, written by the 0.63.0 release CLI. That release is from before
+/// every sheet metal feature was made to rebuild once (#28481), so its hems are evaluated again
+/// whatever the hem's own salt.
+#[test]
+fn hems_saved_past_a_bend_by_0_63_0_say_they_came_out_differently() {
+    opens_hems_saved_past_a_bend("sheet-hem-at-bend-0.63.0.sc");
+}
+
+/// `sheet-hem-at-bend-before-29606.sc`, saved by a 0.64.0 build with main's `crates/doc` from just
+/// before the change: only the salt in the hem's fingerprint has it evaluated again.
+#[test]
+fn hems_saved_past_a_bend_before_29606_say_they_came_out_differently() {
+    opens_hems_saved_past_a_bend("sheet-hem-at-bend-before-29606.sc");
 }
 
 fn u_channel_with_returns(first_pos: &str, second_pos: &str, reverse_returns: bool) -> Session {
