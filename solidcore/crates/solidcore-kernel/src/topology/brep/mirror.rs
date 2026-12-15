@@ -202,9 +202,11 @@ fn mirror_in(
 
         // Copy pTmpSurface for new face, when possible as an analytic surface
         // (not upstream, #26246: a torus from the source's own numbers)
-        let new_surface = match mirrored_torus(k, source, &tmp_surface, mirror_plane)? {
-            Some(torus) => torus,
-            None => tmp_surface.copy_and_add_analytics(k)?,
+        // A proof that cannot be run keeps upstream's copy; only a stop ends the mirror.
+        let new_surface = match mirrored_torus(k, source, &tmp_surface, mirror_plane) {
+            Ok(Some(torus)) => torus,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(None) | Err(_) => tmp_surface.copy_and_add_analytics(k)?,
         };
         drop(tmp_surface);
         let mut modified = Vec::new();
