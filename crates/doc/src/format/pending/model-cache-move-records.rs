@@ -3,9 +3,12 @@
 //! after a Move reads them to carry its copies where the Move took the source (#32379). Nothing
 //! in the timeline changes.
 //!
-//! An older design has no such records and needs no step: its cache is not adopted without the
-//! `move_records` mark, so a design with a Move is evaluated again when it opens, and a design
-//! without one has nothing to keep.
+//! An older design has no such records and needs no step. Only a design with a Mirror or Pattern
+//! of features after an in-place Move reads them: its cache is not adopted without the
+//! `move_records` mark, so it is evaluated again when it opens. Every other design, with a Move or
+//! without, is adopted as before. A copier added later to an adopted model changes the
+//! fingerprint of each in-place Move before it, so the model is evaluated again from the first
+//! such Move, with its record.
 //!
 //! The last release warns about the newer format number and names this change among those it
 //! doesn't know (`crates/doc/src/newer_file.rs`). A model cache is read back only by the build

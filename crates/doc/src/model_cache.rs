@@ -1039,7 +1039,7 @@ impl Model {
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
             }
-            if has_in_place_move(doc) {
+            if has_move_read_by_copier(doc) {
                 records["move_records"] = json!(1);
             }
             if !doc.has_driven_params()
@@ -1974,8 +1974,12 @@ impl Model {
             return Err(bad("saved model: tapped thread records need reevaluation"));
         }
         // A model saved without the Moves' records (#32379), by an older build or another one,
-        // has nothing to place later copies of earlier features by: it is evaluated again.
-        if has_in_place_move(doc) && saved.records.get("move_records").and_then(Json::as_u64) != Some(1) {
+        // has nothing to place later copies of earlier features by: it is evaluated again. Only
+        // a design with a Mirror or Pattern of features after an in-place Move reads them; every
+        // other design is adopted as before. A model of another build is still shown as saved:
+        // the rebuild beside it evaluates the Moves again and says which bodies came out
+        // differently.
+        if fingerprints_match && has_move_read_by_copier(doc) && saved.records.get("move_records").and_then(Json::as_u64) != Some(1) {
             return Err(bad("saved model: Move records need reevaluation"));
         }
         let mut states = saved.states()?;
@@ -2594,9 +2598,10 @@ fn cache_adopted_result(
     key.reached
 }
 
-/// Whether `doc` has a Move that moves bodies in place, which records what it moved (#32379).
-fn has_in_place_move(doc: &Document) -> bool {
-    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Move { copy: false, .. }))
+/// Whether `doc` has an in-place Move whose record a later Mirror or Pattern of features reads
+/// (#32379): only such a design needs the Moves' records in its saved model.
+fn has_move_read_by_copier(doc: &Document) -> bool {
+    doc.features.iter().enumerate().any(|(at, f)| matches!(f.kind, FeatureKind::Move { copy: false, .. }) && crate::eval::copier_after(doc, at))
 }
 
 /// Whether `doc` has a tapped hole whose thread is cut into its wall.

@@ -3942,6 +3942,15 @@ fn param_names(f: &Feature) -> Vec<String> {
 }
 
 /// Hash a feature definition, its referenced values and the timeline prefix it evaluates against.
+/// Whether a Mirror or Pattern of features comes after the feature at `at` in `doc`'s timeline:
+/// such a copier reads the in-place Moves before it (#32379).
+pub(crate) fn copier_after(doc: &Document, at: usize) -> bool {
+    doc.features
+        .iter()
+        .skip(at + 1)
+        .any(|g| matches!(&g.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()))
+}
+
 fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, Value>, rolled_back: bool, steps: &ImportDigests) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     prev.hash(&mut h);
@@ -4169,9 +4178,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // straight chain far from the sketch origin got the other way, rebuild once.
         "thin-chain-side-local".hash(&mut h);
     }
-    if matches!(f.kind, FeatureKind::Move { copy: false, .. }) {
-        // Saved in-place Moves predating their record (`ModelState::moved`) rebuild once, so a
-        // later copy of an earlier feature finds it (#32379).
+    if matches!(f.kind, FeatureKind::Move { copy: false, .. })
+        && doc.features.iter().position(|g| g.id == f.id).is_some_and(|at| copier_after(doc, at))
+    {
+        // Saved in-place Moves predating their record (`ModelState::moved`) rebuild once where a
+        // later Mirror or Pattern of features reads it (#32379), and so does a Move such a copier
+        // is added after: from that Move on, the model is evaluated again with the record. A Move
+        // no copier follows keeps its saved state.
         "move-records-its-motion-32379".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()) {

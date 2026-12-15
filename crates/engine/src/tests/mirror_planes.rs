@@ -427,6 +427,45 @@ fn a_feature_mirrored_after_a_move_is_mirrored_where_the_feature_is_now() {
     assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [30.0, 20.0]]);
 }
 
+/// `mirror-after-move-0.64.0.sc` was saved by SolidCraft 0.64.0 from the design above (#32379),
+/// when the Mirror placed its copy from the hole's drawn spot, at x = -20. Opened now, the saved
+/// model is shown as it was, the rebuild beside the window says the plate came out differently and
+/// keeps it, and Undo shows it rebuilt, with the copy at x = 30.
+#[test]
+fn a_feature_mirrored_after_a_move_saved_by_0_64_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-after-move-0.64.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = hole_centres(&mut opened);
+    assert!(saved.contains(&[-20.0, 20.0]) && !saved.contains(&[30.0, 20.0]), "shown as 0.64.0 saved it at first: {saved:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert_eq!(hole_centres(&mut opened), saved, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(hole_centres(&mut opened), vec![[-30.0, 20.0], [30.0, 20.0]]);
+}
+
+/// Only a design with a Mirror or Pattern of features after an in-place Move needs the Moves'
+/// records in its saved model (#32379): a model cache saved without them (by an older build) is
+/// still adopted for a design with a Move and no such copier, and is evaluated again once a copier
+/// follows the Move.
+#[test]
+fn only_a_copier_after_a_move_needs_the_moves_records_in_the_saved_model() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-50, 0, 0]}));
+    let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+    assert!(saved.records.get("move_records").is_none(), "no copier: no mark");
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_ok(), "a Move alone is adopted as before");
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    let mut old_cache = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+    assert!(old_cache.records.get("move_records").is_some(), "a copier after the Move: marked");
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &old_cache).is_ok());
+    old_cache.records.as_object_mut().unwrap().remove("move_records");
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &old_cache).is_err(), "saved without the records: evaluated again");
+}
+
 /// #32379: the same for a turn. The plate, centred on the origin, is turned a half turn about Z,
 /// so the hole drawn at (20, 10) is at (-20, -10), and mirrored over YZ its copy is at
 /// (20, -10). Before, the copy was the image of the drawn spot, (-20, 10).
