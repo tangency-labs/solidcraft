@@ -2113,6 +2113,301 @@ fn a_lens_whose_offset_is_empty_leaves_the_shell() {
     }
 }
 
+/// The record indices of `b`'s faces on a torus of tube radius `minor`.
+fn ring_faces(b: &Body, minor: f64) -> Vec<usize> {
+    let (record, _) = b.to_record().unwrap();
+    let on = |s: &solidcore_record::brep::Surface| {
+        matches!(
+            s,
+            solidcore_record::brep::Surface::Torus { minor_radius, .. }
+                if (minor_radius - minor).abs() < 1e-9
+        )
+    };
+    let found: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| on(&record.faces[i].surface))
+        .collect();
+    assert!(!found.is_empty(), "no torus face of tube radius {minor}");
+    found
+}
+
+/// A ring R 10 about z through the origin joined to `core`, its tube of radius `minor`.
+fn ringed(core: Body, minor: f64) -> Body {
+    let ring = crate::make_torus([0.0; 3], 10.0, minor).unwrap();
+    crate::boolean::boolean(core, ring, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// Offset Face on a ring that stands out of a pin, a ball and a cone (its tube cut by each at
+/// an angle, not tangent): the ring's faces moved by `d` build the part made again with the
+/// tube `d` wider, valid and at that part's volume. Each read "how far its neighbours extend
+/// to meet it has no certified bound": a torus's move had no bound, nor its meeting with
+/// anything but a plane.
+#[test]
+fn a_ring_on_a_pin_a_ball_and_a_cone_offsets_to_the_part_made_with_its_new_tube() {
+    type Core = fn() -> Body;
+    all_fixes();
+    let cores: [(&str, Core); 3] = [
+        ("pin", || {
+            make_cylinder([0.0, 0.0, -10.0], 10.0, 20.0).unwrap()
+        }),
+        ("ball", || make_sphere([0.0; 3], 10.0).unwrap()),
+        ("cone", || {
+            crate::make_cone([0.0, 0.0, -10.0], 15.0, 5.0, 20.0).unwrap()
+        }),
+    ];
+    for (name, core) in cores {
+        for d in [0.5, -0.5, 1.0] {
+            let body = ringed(core(), 3.0);
+            let o = order(&body);
+            offset_faces(&body, &o, &ring_faces(&body, 3.0), d)
+                .unwrap_or_else(|e| panic!("{name}, d {d}: {e:?}"));
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{name}, d {d}: {}", report.text);
+            let want = volume(&ringed(core(), 3.0 + d));
+            let actual = volume(&body);
+            assert!(
+                rel(actual, want) < 1e-8,
+                "{name}, d {d}: {actual:.12} against {want:.12}"
+            );
+        }
+    }
+}
+
+/// (solidcraft#32412) A ring groove `(8, 2)` in a block, its centre circle `2.2/√2` below
+/// the top and its tube 0.3 from a side wall that is not its neighbour. Grown by 0.5 the
+/// tube would pass through the wall between the wall's edges, which no edge's bound sees:
+/// the new torus is not proved clear of the wall, so the move stays refused and the body is
+/// as it was. Grown by 0.2 it stays 0.1 inside the wall and builds the groove of tube radius
+/// 2.2. The top then cuts that tube's section at 45° from its centre: three quarters of the
+/// disc and the triangle under the chord, `r² (3π/4 + 1/2)`, about the axis at the centre
+/// circle's radius (Pappus; the section is symmetric about it).
+#[test]
+fn a_ring_groove_grows_beside_a_wall_and_stays_refused_where_it_would_break_through() {
+    use std::f64::consts::FRAC_1_SQRT_2;
+    all_fixes();
+    let block = make_box([-22.5, -14.0, 0.0], [45.0, 28.0, 22.0]).unwrap();
+    let groove = crate::make_torus([0.0, 3.7, 22.0 - 2.2 * FRAC_1_SQRT_2], 8.0, 2.0).unwrap();
+    let body = crate::boolean::boolean(block, groove, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&body);
+    let before = volume(&body);
+    match offset_faces(&body, &o, &ring_faces(&body, 2.0), -0.5) {
+        Err(Error::OffsetRefused {
+            why: crate::OffsetRefusal::ReachUncertified,
+            ..
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(rel(volume(&body), before) < 1e-12);
+    offset_faces(&body, &o, &ring_faces(&body, 2.0), -0.2).unwrap();
+    let report = body.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let section = 2.2 * 2.2 * (0.75 * PI + 0.5);
+    let expected = 45.0 * 28.0 * 22.0 - 2.0 * PI * 8.0 * section;
+    assert!(rel(volume(&body), expected) < 1e-9, "{}", volume(&body));
+}
+
+/// A half ball on a block's top with no ring beside it moves as it did before a ring's faces
+/// moved, also with a ring elsewhere on the block: to the half ball of its new radius.
+#[test]
+fn a_half_ball_with_no_ring_beside_it_moves_to_its_new_radius() {
+    all_fixes();
+    for groove in [false, true] {
+        let mut body = make_box([-20.0, -20.0, -10.0], [80.0, 40.0, 10.0]).unwrap();
+        let ball = make_sphere([0.0; 3], 6.0).unwrap();
+        body = crate::boolean::boolean(body, ball, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        if groove {
+            let ring = crate::make_torus([40.0, 0.0, 0.0], 8.0, 2.0).unwrap();
+            body = crate::boolean::boolean(body, ring, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let (record, _) = body.to_record().unwrap();
+        let caps: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| {
+                matches!(
+                    record.faces[i].surface,
+                    solidcore_record::brep::Surface::Sphere { .. }
+                )
+            })
+            .collect();
+        let before = volume(&body);
+        let o = order(&body);
+        offset_faces(&body, &o, &caps, 0.5).unwrap();
+        let grown = 2.0 / 3.0 * PI * (6.5 * 6.5 * 6.5 - 216.0);
+        assert!(
+            rel(volume(&body) - before, grown) < 1e-8,
+            "groove {groove}: {} for {grown}",
+            volume(&body) - before
+        );
+    }
+}
+
+/// (solidcraft#32412) A ball on a block's top beside a ring groove about a hole. Its foot
+/// ends inside the groove; grown by 0.5 it would pass the groove's outer rim onto the part
+/// of the top it did not touch, a face that is not its neighbour, with new edges no bound
+/// sees. The ball is not proved clear of that face, so the move stays refused and the body
+/// is as it was.
+#[test]
+fn a_ball_beside_a_ring_groove_stays_refused_where_it_would_grow_onto_a_face_it_did_not_touch() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let block = make_box([-20.0, -12.0, 0.0], [40.0, 24.0, 24.0]).unwrap();
+    let grooved = cut(
+        block,
+        crate::make_torus([3.0, -1.0, 23.0], 6.5, 2.5).unwrap(),
+    );
+    let drilled = cut(
+        grooved,
+        make_cylinder([3.0, -1.0, -1.0], 3.0, 40.0).unwrap(),
+    );
+    let ball = make_sphere([-2.0, -4.0, 26.0], 3.5).unwrap();
+    let body = crate::boolean::boolean(drilled, ball, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let o = order(&body);
+    let before = volume(&body);
+    let top = through(&body, &o, [-2.0, -4.0, 29.5]);
+    match offset_faces(&body, &o, &[top], 0.5) {
+        Err(Error::OffsetRefused {
+            why: crate::OffsetRefusal::ReachUncertified,
+            ..
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(rel(volume(&body), before) < 1e-12);
+}
+
+/// A ring groove whose tube touches the top face along a circle (a cove at a hole's mouth:
+/// the tube's top circle lies on the top). Grown, the tube crosses the top on both sides of
+/// that circle, and which side the faces keep is not proved: the move stays refused and the
+/// body is as it was, where a ring that meets its neighbours at an angle now moves.
+#[test]
+fn a_ring_that_touches_a_flat_face_stays_refused_when_it_moves() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let block = make_box([-17.5, -19.0, 0.0], [35.0, 38.0, 14.0]).unwrap();
+    let drilled = cut(block, make_cylinder([-2.0, 7.0, 2.0], 4.5, 40.0).unwrap());
+    let body = cut(
+        drilled,
+        crate::make_torus([-2.0, 7.0, 13.0], 4.5, 1.0).unwrap(),
+    );
+    let o = order(&body);
+    let before = volume(&body);
+    for d in [-0.5, 0.3] {
+        match offset_faces(&body, &o, &ring_faces(&body, 1.0), d) {
+            Err(Error::OffsetRefused {
+                why: crate::OffsetRefusal::ReachUncertified,
+                ..
+            }) => {}
+            other => panic!("d {d}: {other:?}"),
+        }
+        assert!(rel(volume(&body), before) < 1e-12, "d {d}");
+    }
+}
+
+/// A pipe elbow: the quarter of the ring R 30, r 8 over x >= 0 and y >= 0, its two end faces
+/// in the planes x = 0 and y = 0 through the ring's axis.
+fn elbow() -> Body {
+    let ring = crate::make_torus([0.0; 3], 30.0, 8.0).unwrap();
+    let quarter = make_box([0.0, 0.0, -10.0], [40.0, 40.0, 20.0]).unwrap();
+    crate::boolean::boolean(ring, quarter, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// An elbow's end face moves along the pipe and turns about the bend. The end's plane holds
+/// the ring's axis, so it runs across the tube's meridians, where the plane's trace on the
+/// torus was not predicted: each read "how far its neighbours extend to meet it has no
+/// certified bound". Moved `d` out it is the ring's part over x >= -d, y >= 0; turned `a`
+/// about the ring's axis it is the bend of a quarter turn and `a`, `pi R r^2 (pi/2 + a)`
+/// (Pappus). The end in y = 0 lies on the torus's own seam, the circle the surface starts
+/// and ends at: moved outward its offset's loops did not close there until the seam is
+/// moved off it.
+#[test]
+fn an_elbows_end_face_moves_along_the_pipe_and_turns_about_the_bend() {
+    all_fixes();
+    // the end in the plane x = 0, or in y = 0 (on the seam)
+    let end = |b: &Body, o: &Order, on_seam: bool| {
+        face(b, o, |bx| {
+            let (lo, hi) = if on_seam {
+                (bx.min().y, bx.max().y)
+            } else {
+                (bx.min().x, bx.max().x)
+            };
+            lo.abs() < 1e-9 && hi.abs() < 1e-9
+        })
+    };
+    for (on_seam, d) in [false, true]
+        .into_iter()
+        .flat_map(|s| [1.0, 4.0, -1.0, -4.0].map(|d| (s, d)))
+    {
+        let body = elbow();
+        let o = order(&body);
+        offset_faces(&body, &o, &[end(&body, &o, on_seam)], d)
+            .unwrap_or_else(|e| panic!("on the seam {on_seam}, d {d}: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "on the seam {on_seam}, d {d}: {}",
+            report.text
+        );
+        let ring = crate::make_torus([0.0; 3], 30.0, 8.0).unwrap();
+        let (x, y) = if on_seam { (0.0, d) } else { (d, 0.0) };
+        let kept = make_box([-x, -y, -10.0], [40.0 + x, 40.0 + y, 20.0]).unwrap();
+        let want = crate::boolean::boolean(ring, kept, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let (actual, want) = (volume(&body), volume(&want));
+        assert!(
+            rel(actual, want) < 1e-8,
+            "on the seam {on_seam}, d {d}: {actual:.12} against {want:.12}"
+        );
+    }
+    for (on_seam, a) in [false, true]
+        .into_iter()
+        .flat_map(|s| [0.2_f64, 0.5, -0.2, -0.5].map(|a| (s, a)))
+    {
+        let body = elbow();
+        let o = order(&body);
+        let turned = transform_face(
+            &body,
+            &o,
+            end(&body, &o, on_seam),
+            [0.0; 3],
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            if on_seam { -a } else { a },
+        )
+        .unwrap_or_else(|e| panic!("on the seam {on_seam}, a {a}: {e:?}"));
+        assert!(turned, "on the seam {on_seam}, a {a}");
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "on the seam {on_seam}, a {a}: {}",
+            report.text
+        );
+        let want = PI * 30.0 * 64.0 * (PI / 2.0 + a);
+        let actual = volume(&body);
+        assert!(
+            rel(actual, want) < 1e-8,
+            "on the seam {on_seam}, a {a}: {actual:.12} against {want:.12}"
+        );
+    }
+}
+
 /// The same incidence graph before the seam disappears: the outer rim is
 /// 37.99 and the grown drill reaches 37.96, so their meridian still survives.
 #[test]
@@ -3565,6 +3860,163 @@ fn a_blind_hole_and_a_boss_move_by_their_rings_either_way() {
     }
 }
 
+/// The block 40 x 40 x 20 with a closed cavity 30 x 30 x 10 from z = 5 (23000 of material), with
+/// `tool` joined into the cavity.
+fn in_a_cavity(tool: Body) -> Body {
+    let hollow = crate::boolean::boolean(
+        make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap(),
+        make_box([-15.0, -15.0, 5.0], [30.0, 30.0, 10.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    crate::boolean::boolean(hollow, tool, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// [`in_a_cavity`] with a pin of radius 4, 5 high, on the cavity's floor.
+fn pin_in_a_cavity() -> Body {
+    in_a_cavity(make_cylinder([0.0, 0.0, 4.0], 4.0, 6.0).unwrap())
+}
+
+/// The record index of the face of `b` whose tight box has the corners `lo` and `hi`.
+fn face_in_box(b: &Body, order: &Order, lo: [f64; 3], hi: [f64; 3]) -> usize {
+    face(b, order, |bx| {
+        let (a, z) = (bx.min(), bx.max());
+        [a.x - lo[0], a.y - lo[1], a.z - lo[2]]
+            .into_iter()
+            .chain([z.x - hi[0], z.y - hi[1], z.z - hi[2]])
+            .all(|gap| gap.abs() < 1e-6)
+    })
+}
+
+/// A pin, a block, a ball or a column standing in a closed cavity moves the way its distance
+/// says (#32517): the block 40 x 40 x 20 with a closed cavity 30 x 30 x 10 (23000 of material),
+/// and on the cavity's floor (z = 5) what stands there. Neither side of such a face is the
+/// outside of the body, and the offset took the material's: +0.5 made the pin's radius 3.5.
+/// The cavity's own floor and wall, with the pin beside them, move as they did.
+#[test]
+fn what_stands_in_a_closed_cavity_moves_its_own_way() {
+    // what moves, the body, the moved face's box (its corners), the distance, the volume after
+    type Row = (&'static str, fn() -> Body, [[f64; 3]; 2], f64, f64);
+    all_fixes();
+    let pin = pin_in_a_cavity;
+    let block = || in_a_cavity(make_box([-4.0, -4.0, 4.0], [8.0, 8.0, 6.0]).unwrap());
+    let ball = || in_a_cavity(make_sphere([0.0, 0.0, 5.0], 4.0).unwrap());
+    let column = || in_a_cavity(make_cylinder([0.0, 0.0, 4.0], 4.0, 12.0).unwrap());
+    let disk = |r: f64| PI * r * r;
+    let half_ball = |r: f64| 2.0 / 3.0 * PI * r * r * r;
+    let rows: [Row; 9] = [
+        (
+            "the pin's side out",
+            pin,
+            [[-4.0, -4.0, 5.0], [4.0, 4.0, 10.0]],
+            0.5,
+            23000.0 + disk(4.5) * 5.0,
+        ),
+        (
+            "the pin's side in",
+            pin,
+            [[-4.0, -4.0, 5.0], [4.0, 4.0, 10.0]],
+            -0.5,
+            23000.0 + disk(3.5) * 5.0,
+        ),
+        (
+            "the pin's top",
+            pin,
+            [[-4.0, -4.0, 10.0], [4.0, 4.0, 10.0]],
+            0.5,
+            23000.0 + disk(4.0) * 5.5,
+        ),
+        (
+            "the block's side",
+            block,
+            [[4.0, -4.0, 5.0], [4.0, 4.0, 10.0]],
+            0.5,
+            23000.0 + 8.5 * 8.0 * 5.0,
+        ),
+        (
+            "the block's top",
+            block,
+            [[-4.0, -4.0, 10.0], [4.0, 4.0, 10.0]],
+            0.5,
+            23000.0 + 8.0 * 8.0 * 5.5,
+        ),
+        (
+            "the ball",
+            ball,
+            [[-4.0, -4.0, 5.0], [4.0, 4.0, 9.0]],
+            0.5,
+            23000.0 + half_ball(4.5),
+        ),
+        (
+            "the column's side",
+            column,
+            [[-4.0, -4.0, 5.0], [4.0, 4.0, 15.0]],
+            0.5,
+            23000.0 + disk(4.5) * 10.0,
+        ),
+        (
+            "the cavity's floor",
+            pin,
+            [[-15.0, -15.0, 5.0], [15.0, 15.0, 5.0]],
+            0.5,
+            23000.0 + 900.0 * 0.5 + disk(4.0) * 4.5,
+        ),
+        (
+            "the cavity's wall",
+            pin,
+            [[15.0, -15.0, 5.0], [15.0, 15.0, 15.0]],
+            0.5,
+            23000.0 + 300.0 * 0.5 + disk(4.0) * 5.0,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, body, [lo, hi], d, want) in rows {
+        let b = body();
+        let o = order(&b);
+        let moved = face_in_box(&b, &o, lo, hi);
+        offset_faces(&b, &o, &[moved], d).unwrap();
+        assert!(
+            b.check(crate::CheckLevel::All).unwrap().is_valid(),
+            "{what}"
+        );
+        let got = volume(&b);
+        // a volume that is not a number is wrong too
+        let right = rel(got, want) <= 1e-9;
+        if !right {
+            wrong.push(format!("{what}: {got}, not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Draft and the side a chamfer's first size goes on read the same outward side (#32517): in the
+/// closed cavity the draft leaned out instead of in, and the pin's top counted as facing down.
+#[test]
+fn a_draft_and_a_chamfers_first_side_face_out_in_a_closed_cavity() {
+    const Z: [f64; 3] = [0.0, 0.0, 1.0];
+    all_fixes();
+    // one side of the 8 x 8 x 5 block leaned in by a fifth about its foot loses 8 (5 * 1) / 2
+    let b = in_a_cavity(make_box([-4.0, -4.0, 4.0], [8.0, 8.0, 6.0]).unwrap());
+    let o = order(&b);
+    let side = face_in_box(&b, &o, [4.0, -4.0, 5.0], [4.0, 4.0, 10.0]);
+    let atan_fifth = 0.197_395_559_849_880_78;
+    super::draft(&b, &o, &[side], [0.0, 0.0, 5.0], Z, Z, atan_fifth).unwrap();
+    assert!(rel(volume(&b), 23300.0) < 1e-9, "{}", volume(&b));
+
+    let b = pin_in_a_cavity();
+    // off the side's seam, which ends on the rim at (4, 0)
+    let rim = edge_at(&b, [0.0, 4.0, 10.0]);
+    let mut up = crate::blend::edge_faces_along(&b, rim, Z)
+        .unwrap()
+        .map(|(_, up)| up);
+    up.sort_by(f64::total_cmp);
+    // the pin's side, level, and its top
+    assert!(up[0].abs() < 1e-12 && (up[1] - 1.0).abs() < 1e-12, "{up:?}");
+}
+
 /// The 30 x 20 x 10 block with a boss of radius 3 and height 10 at (15, 10) on its top, turned
 /// from a block 20 high: everything above z = 10 but the boss taken away, so the boss's top is
 /// the high block's plane.
@@ -4385,6 +4837,104 @@ fn a_bores_wall_moved_through_a_side_leaves_a_slot() {
                 report.text
             );
             b.to_record().unwrap();
+        }
+    }
+}
+
+/// #32076 (cads-last-stand `edit.move_face`): the block and bore of
+/// [`a_bores_wall_moved_through_a_side_leaves_a_slot`] at scale 1000, a 60000 x 40000 x 25000
+/// block with a through bore r 5000 about (30000, 20000), its wall moved `m` along -x and
+/// staying inside the block (by 0.00002 at the largest move): its axis to x = 30000 - m. From
+/// a move of 6000 on, past the radius, the old wall's middle lies across the new axis. Only
+/// the bore's place changes, so the body is the block less the bore,
+/// 6e13 - 25000 * pi * 5000^2, with the bored block's 7 faces, 15 edges and 10 vertices, and
+/// the material is outside the bore's new place and inside its old one. The moved wall keeps
+/// its seam, used on both ends of its period: the body passes the check.
+#[test]
+#[allow(clippy::disallowed_methods)] // placement and closed-form oracle, not ops geometry
+fn a_large_bores_wall_moved_sideways_keeps_its_seam() {
+    all_fixes();
+    // at the origin, and turned 30 degrees about z and moved far off it (the corpus's poses)
+    for (turn, far) in [(0.0, [0.0; 3]), (PI / 6.0, [1.0e6, -7.0e5, 3.0e5])] {
+        let (c, s) = (det::cos(turn), det::sin(turn));
+        let turned = |[x, y, z]: [f64; 3]| [c * x - s * y, s * x + c * y, z];
+        let placed = |p: [f64; 3]| {
+            let [x, y, z] = turned(p);
+            [x + far[0], y + far[1], z + far[2]]
+        };
+        for m in [6000.0, 8000.0, 10000.0, 24999.99998] {
+            let drill = make_cylinder([30000.0, 20000.0, 0.0], 5000.0, 25000.0).unwrap();
+            let b = crate::boolean::boolean(
+                make_box([0.0; 3], [60000.0, 40000.0, 25000.0]).unwrap(),
+                drill,
+                crate::BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(b.counts().unwrap(), [7, 15, 10]);
+            b.transform(&[
+                [c, s, 0.0, 0.0],
+                [-s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [far[0], far[1], far[2], 1.0],
+            ])
+            .unwrap();
+            let o = order(&b);
+            let wall = through(&b, &o, placed([35000.0, 20000.0, 12500.0]));
+            let delta = turned([-m, 0.0, 0.0]);
+            transform_face(&b, &o, wall, delta, [0.0; 3], [0.0, 0.0, 1.0], 0.0)
+                .unwrap_or_else(|e| panic!("turn {turn} m {m}: {e:?}"));
+            let want = 60000.0 * 40000.0 * 25000.0 - 25000.0 * PI * 5000.0 * 5000.0;
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "turn {turn} m {m}: {got} vs {want}");
+            assert_eq!(b.counts().unwrap(), [7, 15, 10], "turn {turn} m {m}");
+            let axis = 30000.0 - m;
+            for ([x, y, z], wanted) in [
+                // on the bore's new axis, and just inside its new wall
+                ([axis, 20000.0, 12500.0], crate::PointClass::Outside),
+                (
+                    [axis + 4999.0, 20000.0, 12500.0],
+                    crate::PointClass::Outside,
+                ),
+                // on its old axis, and just outside its new wall
+                ([30000.0, 20000.0, 12500.0], crate::PointClass::Inside),
+                ([axis + 5001.0, 20000.0, 12500.0], crate::PointClass::Inside),
+            ] {
+                let point = placed([x, y, z]);
+                assert_eq!(
+                    b.classify_point(point).unwrap(),
+                    wanted,
+                    "turn {turn} m {m}: {point:?}"
+                );
+            }
+            assert!(b.is_manifold_solid().unwrap());
+            b.check_solid().unwrap();
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "turn {turn} m {m}: {}", report.text);
+            // one shell, and the moved wall is still the one round face among the block's
+            // planes, written as a cylinder or (at the largest move) a cone of a half angle
+            // the volume above already holds under 3e-9
+            let (record, _) = b.to_record().unwrap();
+            assert_eq!(record.shells.len(), 1, "turn {turn} m {m}");
+            let round = record
+                .faces
+                .iter()
+                .filter(|f| match f.surface {
+                    solidcore_record::brep::Surface::Cylinder { radius, .. } => {
+                        (radius - 5000.0).abs() < 1e-6
+                    }
+                    solidcore_record::brep::Surface::Cone { half_angle, .. } => {
+                        half_angle.abs() < 1e-9
+                    }
+                    _ => false,
+                })
+                .count();
+            let planes = record
+                .faces
+                .iter()
+                .filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Plane { .. }))
+                .count();
+            assert_eq!([round, planes], [1, 6], "turn {turn} m {m}");
         }
     }
 }
@@ -10952,6 +11502,47 @@ fn turned_cylinder(base: [f64; 3], r: f64, h: f64) -> Body {
     ])
     .unwrap();
     c
+}
+
+/// solidcraft#31742: the 60 x 40 x 25 block with its upright edges rounded off by a ball about
+/// its centre, shelled inward open at its top. The ball's face at each upright edge is narrow
+/// half way up, and past a small wall the insets of the two sides meet there before the ball's
+/// inset does: its loop crosses itself, and the piece between the two crossings is none of the
+/// cavity's. The insets of the sides pass through each other along that piece, but both were
+/// carried on past it by a strip as wide as the wall, whose ends fell beside the corners they
+/// meet in, and the merge was refused. The closed shell, which makes no strips, built.
+///
+/// The body is convex, so the cavity is the block and the ball each moved in by the wall, up to
+/// the open top; the volumes are that difference by Simpson's rule over 200 000 slices. The body
+/// goes through its record, as SolidCraft hands it over.
+#[test]
+fn a_block_rounded_by_a_ball_shells_open_at_its_top_past_the_wall_its_sides_meet_at() {
+    all_fixes();
+    let cases = [
+        (35.95, 1.0, 7036.602915),
+        (36.0, 0.5, 3588.964138),
+        (36.0, 1.0, 7040.771951),
+        (36.0, 2.0, 13536.816912),
+    ];
+    for (radius, wall, volume) in cases {
+        let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let ball = make_sphere([0.0, 0.0, 12.5], radius).unwrap();
+        let body = crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let body = Body::from_record(&body.to_record().unwrap().0, true)
+            .unwrap()
+            .0;
+        let o = order(&body);
+        let open = face(&body, &o, |bx| (bx.min().z - 25.0).abs() < 1e-9);
+        let what = format!("ball {radius}, wall {wall}");
+        shell_with(&body, &o, &[open], -wall, Contract::Closed)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let check = body.check(crate::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{what}: {check}");
+        let got = body.volume(1e-9).unwrap();
+        assert!(rel(got, volume) < 1e-8, "{what}: {got} for {volume}");
+    }
 }
 
 /// solidcraft#17882: the box 0 <= x <= 10, |y| <= 6, 0 <= z <= 14, its top edge at y = 6 rounded
