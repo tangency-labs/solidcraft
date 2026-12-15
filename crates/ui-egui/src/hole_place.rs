@@ -402,7 +402,7 @@ pub(crate) fn group_made(app: &mut SolveApp, d: &Dialog, made: Vec<u64>) {
     let made_count = made.len();
     match app.run("timeline.group", serde_json::json!({"name": "Holes", "features": made, "parent": parent})) {
         Ok(reply) => {
-            if let Some(id) = reply.get("group").and_then(serde_json::Value::as_u64) {
+            if let Some(id) = reply.get("group").and_then(solidcraft_engine::doc::ids::ObjectId::from_json) {
                 crate::timeline_folders::set_open(app, id, false);
             }
             // Keep one Undo step for all holes from this dialog, with folder creation after it.

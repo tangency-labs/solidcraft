@@ -957,3 +957,23 @@ fn joint_sweep_same_value_after_cp1_creates_cp2_and_prevents_expr_resurrection()
     assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap"));
     assert!((s.doc.assembly.joints[0].values[0] - 20.0).abs() < 1e-6);
 }
+
+/// A value a motion link sets cannot be driven: a sweep of it reported clear all the way, and a
+/// limit search a full turn, with nothing moving.
+#[test]
+fn a_value_that_follows_a_motion_link_is_not_swept() {
+    let mut s = door();
+    block(&mut s, "Wheel", [-40.0, -40.0, 0.0], [10.0, 10.0, 10.0]);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "a": {"occurrence": 0, "point": [-35, -35, 0]}, "b": {"occurrence": "Wheel", "point": [-35, -35, 0]}, "flip": true, "name": "Turn"}),
+    );
+    run(&mut s, "joint.motion_link", json!({"a": "Turn", "b": "Hinge", "ratio": 2}));
+    for (cmd, params) in [("joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90})), ("joint.find_limits", json!({"joint": "Hinge"}))] {
+        let e = s.execute(cmd, &params).expect_err(cmd).to_string();
+        assert!(e.contains("Hinge's angle follows Turn's angle through a motion link"), "{e}");
+    }
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Turn"}));
+    assert_eq!(r["values"].as_array().map(Vec::len), Some(1), "{r}");
+}

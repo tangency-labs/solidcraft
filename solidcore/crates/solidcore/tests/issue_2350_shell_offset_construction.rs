@@ -4799,3 +4799,542 @@ fn s3_thicken_parabolic_sheet_and_analytic_solids_arrangement() {
     w_tor_inv.sort_unstable();
     assert_eq!(w_tor_inv, vec![(0, 0), (1, -1), (1, 0)]);
 }
+
+#[test]
+fn s4_shell_box_closed_open_top_and_outward_labels_and_shells() {
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::labels::{label_arrangement, CellLabel, PieceRole};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::query::api_queries::face_bounding_box;
+    use solidcore::topology::brep::p1 as bp1;
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+    let mut box_b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0).unwrap();
+    box_b.refresh_cached_topology();
+
+    // 1. Closed box shelled -2.0 -> 2 boundary shells, 1 sealed void, 0 openings.
+    let spec_closed = OffsetSpec::Shell {
+        thickness: -2.0,
+        open_faces: BTreeSet::new(),
+    };
+    let raw_closed =
+        build_raw_offset_surface(&k, &mut box_b, &spec_closed, &MitreOptions::default()).unwrap();
+    let arr_closed = build_arrangement(
+        &mut k,
+        Some(&box_b),
+        &raw_closed,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let lbl_closed = label_arrangement(&k, &arr_closed, Some(&raw_closed), &spec_closed).unwrap();
+    assert_eq!(lbl_closed.boundary_shells.len(), 2);
+    assert_eq!(lbl_closed.sealed_void_count(), 1);
+    assert_eq!(lbl_closed.opening_piece_count(), 0);
+    assert_eq!(lbl_closed.material_components.len(), 1);
+    assert_eq!(lbl_closed.cavity_components.len(), 1);
+    assert!(!lbl_closed.cavity_components[0].is_open);
+
+    // Pick top face z == 20.
+    let mut open_faces = BTreeSet::new();
+    for f in bp1::faces(&box_b, None).unwrap() {
+        let bb = face_bounding_box(&k, &box_b, f, true).unwrap();
+        if bb.min().z > 19.9 && bb.max().z > 19.9 {
+            open_faces.insert(f);
+        }
+    }
+    assert_eq!(open_faces.len(), 1);
+
+    // 2. Open-top box shelled -2.0 -> 1 boundary shell, 0 sealed voids, 1 open cavity + opening.
+    let spec_open = OffsetSpec::Shell {
+        thickness: -2.0,
+        open_faces: open_faces.clone(),
+    };
+    let raw_open =
+        build_raw_offset_surface(&k, &mut box_b, &spec_open, &MitreOptions::default()).unwrap();
+    let arr_open = build_arrangement(
+        &mut k,
+        Some(&box_b),
+        &raw_open,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let lbl_open = label_arrangement(&k, &arr_open, Some(&raw_open), &spec_open).unwrap();
+    assert_eq!(lbl_open.boundary_shells.len(), 1);
+    assert_eq!(lbl_open.sealed_void_count(), 0);
+    assert_eq!(lbl_open.cavity_components.len(), 1);
+    assert!(lbl_open.cavity_components[0].is_open);
+    assert_eq!(lbl_open.opening_piece_count(), 1);
+    assert_eq!(lbl_open.material_components.len(), 1);
+    assert!(lbl_open
+        .cells
+        .iter()
+        .any(|c| c.w_b == 1 && c.w_sigma == 0 && c.label == CellLabel::Material));
+    assert!(lbl_open
+        .cells
+        .iter()
+        .any(|c| c.w_b == 1 && c.w_sigma == 1 && c.label == CellLabel::Cavity));
+    assert!(lbl_open
+        .pieces
+        .iter()
+        .any(|p| matches!(p.role, PieceRole::Opening)));
+
+    // 3. Outward shell +2.0 open at top -> 1 boundary shell, 0 sealed voids, 1 open cavity.
+    let spec_out = OffsetSpec::Shell {
+        thickness: 2.0,
+        open_faces,
+    };
+    let raw_out =
+        build_raw_offset_surface(&k, &mut box_b, &spec_out, &MitreOptions::default()).unwrap();
+    let arr_out = build_arrangement(
+        &mut k,
+        Some(&box_b),
+        &raw_out,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let lbl_out = label_arrangement(&k, &arr_out, Some(&raw_out), &spec_out).unwrap();
+    assert_eq!(lbl_out.boundary_shells.len(), 1);
+    assert_eq!(lbl_out.sealed_void_count(), 0);
+    assert_eq!(lbl_out.cavity_components.len(), 1);
+    assert!(lbl_out.cavity_components[0].is_open);
+    assert_eq!(lbl_out.opening_piece_count(), 1);
+    assert_eq!(lbl_out.material_components.len(), 1);
+    assert!(lbl_out
+        .cells
+        .iter()
+        .any(|c| c.w_b == 0 && c.w_sigma == 1 && c.label == CellLabel::Material));
+}
+
+#[test]
+fn s4_no_room_refusal_cube_and_swallowtail_torus() {
+    use solidcore::error::offset::OffsetFailure;
+    use solidcore::error::{ErrorKind, Reason, SM_ERR_INVALID_INPUT};
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::labels::label_arrangement;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::{create_box, create_torus};
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+    let mut cube = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+    cube.refresh_cached_topology();
+
+    // 1. Cube of side 10 shelled at exact half-width (-5.0) collapses all offset edges to (5,5,5) -> NO_ROOM in S2.
+    {
+        let spec_half = OffsetSpec::Shell {
+            thickness: -5.0,
+            open_faces: BTreeSet::new(),
+        };
+        let err = build_raw_offset_surface(&k, &mut cube, &spec_half, &MitreOptions::default())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OffsetCollapses, "{err:?}");
+        assert_eq!(err.sm_status(), Some(SM_ERR_INVALID_INPUT), "{err:?}");
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { distance }))
+                    if (*distance + 5.0).abs() <= 1e-12
+            ),
+            "{err:?}"
+        );
+    }
+
+    // 2. Cube shelled -6.0 (inverted inner cube, w_Sigma = -1) -> NO_ROOM in S4.
+    {
+        let spec_over = OffsetSpec::Shell {
+            thickness: -6.0,
+            open_faces: BTreeSet::new(),
+        };
+        let raw =
+            build_raw_offset_surface(&k, &mut cube, &spec_over, &MitreOptions::default()).unwrap();
+        let arr =
+            build_arrangement(&mut k, Some(&cube), &raw, &ArrangementOptions::default()).unwrap();
+        let err = label_arrangement(&k, &arr, Some(&raw), &spec_over).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OffsetCollapses, "{err:?}");
+        assert_eq!(err.sm_status(), Some(SM_ERR_INVALID_INPUT), "{err:?}");
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { distance }))
+                    if (*distance + 6.0).abs() <= 1e-12
+            ),
+            "{err:?}"
+        );
+    }
+
+    // 3. Uniform 4 mm thick cup shelled -2.0 closed leaves zero cavity (all walls cancel to (1,0)) -> NO_ROOM in S4.
+    {
+        use solidcore::boolean::api_brep::boolean_difference;
+        let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0).unwrap();
+        let pocket = create_box(&mut k, Point3::new(4.0, 4.0, 4.0), 12.0, 12.0, 8.0).unwrap();
+        let mut cup = boolean_difference(&mut k, outer, pocket).unwrap();
+        cup.refresh_cached_topology();
+        let spec_cup = OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: BTreeSet::new(),
+        };
+        let raw =
+            build_raw_offset_surface(&k, &mut cup, &spec_cup, &MitreOptions::default()).unwrap();
+        let arr =
+            build_arrangement(&mut k, Some(&cup), &raw, &ArrangementOptions::default()).unwrap();
+        let err = label_arrangement(&k, &arr, Some(&raw), &spec_cup).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OffsetCollapses, "{err:?}");
+        assert_eq!(err.sm_status(), Some(SM_ERR_INVALID_INPUT), "{err:?}");
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { distance }))
+                    if (*distance + 2.0).abs() <= 1e-12
+            ),
+            "{err:?}"
+        );
+    }
+
+    // 4. Torus (R = 20, r = 5) shelled -7.0 (swallowtail w_Sigma = -1) -> NO_ROOM in S4.
+    let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+    tor.refresh_cached_topology();
+    let spec_tor = OffsetSpec::Shell {
+        thickness: -7.0,
+        open_faces: BTreeSet::new(),
+    };
+    let raw_tor =
+        build_raw_offset_surface(&k, &mut tor, &spec_tor, &MitreOptions::default()).unwrap();
+    let arr_tor =
+        build_arrangement(&mut k, Some(&tor), &raw_tor, &ArrangementOptions::default()).unwrap();
+    let err_tor = label_arrangement(&k, &arr_tor, Some(&raw_tor), &spec_tor).unwrap_err();
+    assert_eq!(err_tor.kind(), ErrorKind::OffsetCollapses, "{err_tor:?}");
+    assert_eq!(
+        err_tor.sm_status(),
+        Some(SM_ERR_INVALID_INPUT),
+        "{err_tor:?}"
+    );
+    assert!(
+        matches!(
+            err_tor.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::ShellLeavesNoCavity { distance }))
+                if (*distance + 7.0).abs() <= 1e-12
+        ),
+        "{err_tor:?}"
+    );
+}
+
+#[test]
+fn s4_thin_floor_545_and_crossing_plate_labels() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::labels::{label_arrangement, CellLabel, PieceRole};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+
+    // 1. Rig 545 thin floor (4 mm floor, 5 mm side walls shelled -2.0 closed): cancelled floor
+    //    pieces are InternalMaterial; side walls form 1 sealed void; 2 boundary shells.
+    let outer = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+    let pocket = create_box(&mut k, Point3::new(5.0, 5.0, 4.0), 20.0, 10.0, 8.0).unwrap();
+    let mut block = boolean_difference(&mut k, outer, pocket).unwrap();
+    block.refresh_cached_topology();
+    let spec_545 = OffsetSpec::Shell {
+        thickness: -2.0,
+        open_faces: BTreeSet::new(),
+    };
+    let raw_545 =
+        build_raw_offset_surface(&k, &mut block, &spec_545, &MitreOptions::default()).unwrap();
+    let arr_545 = build_arrangement(
+        &mut k,
+        Some(&block),
+        &raw_545,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let lbl_545 = label_arrangement(&k, &arr_545, Some(&raw_545), &spec_545).unwrap();
+    assert_eq!(lbl_545.sealed_void_count(), 1);
+    assert_eq!(lbl_545.boundary_shells.len(), 2);
+    assert!(
+        arr_545
+            .pieces
+            .iter()
+            .zip(&lbl_545.pieces)
+            .any(|(p, lp)| p.sources_sigma.len() == 2
+                && p.mult_sigma == 0
+                && matches!(lp.role, PieceRole::InternalMaterial)),
+        "cancelled z=2 floor pieces must be InternalMaterial"
+    );
+
+    // 2. Plate with hole and crossing offsets shelled -4.0 closed: crossed crescent (1, -1)
+    //    stays Material while main (1, 1) becomes a sealed Cavity; 2 boundary shells.
+    let base = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 12.0).unwrap();
+    let cyl = create_cylinder(&mut k, Point3::new(10.0, 15.0, -2.0), 4.0, 16.0).unwrap();
+    let mut plate = boolean_difference(&mut k, base, cyl).unwrap();
+    plate.refresh_cached_topology();
+    let spec_plate = OffsetSpec::Shell {
+        thickness: -4.0,
+        open_faces: BTreeSet::new(),
+    };
+    let raw_plate =
+        build_raw_offset_surface(&k, &mut plate, &spec_plate, &MitreOptions::default()).unwrap();
+    let arr_plate = build_arrangement(
+        &mut k,
+        Some(&plate),
+        &raw_plate,
+        &ArrangementOptions::default(),
+    )
+    .unwrap();
+    let lbl_plate = label_arrangement(&k, &arr_plate, Some(&raw_plate), &spec_plate).unwrap();
+    assert!(lbl_plate
+        .cells
+        .iter()
+        .any(|c| c.w_b == 1 && c.w_sigma == -1 && c.label == CellLabel::Material));
+    assert!(lbl_plate
+        .cells
+        .iter()
+        .any(|c| c.w_b == 1 && c.w_sigma == 1 && c.label == CellLabel::Cavity));
+    assert_eq!(lbl_plate.sealed_void_count(), 1);
+    assert_eq!(lbl_plate.boundary_shells.len(), 2);
+}
+
+#[test]
+fn s4_walls_touch_rig_4711_and_non_manifold_vertex() {
+    use solidcore::boolean::api_brep::{boolean_difference, piecewise_merge};
+    use solidcore::error::offset::{OffsetFailure, WallContact};
+    use solidcore::error::{ErrorKind, Reason, SM_ERR_OFFSET_WALLS_TOUCH};
+    use solidcore::math::Point3;
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use solidcore::offset::construction::arrangement::{
+        build_arrangement, Arrangement, ArrangementCell, ArrangementOptions, ArrangementPiece,
+        CellId, PieceId,
+    };
+    use solidcore::offset::construction::labels::label_arrangement;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use solidcore::query::api_queries::face_bounding_box;
+    use solidcore::topology::brep::p1 as bp1;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    use solidcore::topology::face::p2 as face2;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. Rig 4711: 60x40x10 block minus r3 hole at (22.5, 7) and 10x10 notch (x=25..35, front),
+    //    shelled open at z == 0. At t = -2.0 the hole wall offset (r=5) touches the front wall
+    //    offset (y=2) along x=22.5 -> WALLS_TOUCH; at -1.5 and -2.5 it succeeds.
+    let make_4711 = |k: &mut Kernel| {
+        let block = create_box(k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
+        let pin = create_cylinder(k, Point3::new(22.5, 7.0, -5.0), 3.0, 20.0).unwrap();
+        let notch = create_box(k, Point3::new(25.0, -5.0, -5.0), 10.0, 10.0, 20.0).unwrap();
+        let holed = boolean_difference(k, block, pin).unwrap();
+        let mut part = boolean_difference(k, holed, notch).unwrap();
+        part.refresh_cached_topology();
+        let mut open = BTreeSet::new();
+        for f in bp1::faces(&part, None).unwrap() {
+            let bb = face_bounding_box(k, &part, f, true).unwrap();
+            if bb.min().z.abs() < 1e-6 && bb.max().z.abs() < 1e-6 {
+                open.insert(f);
+            }
+        }
+        assert_eq!(open.len(), 1);
+        (part, open)
+    };
+
+    {
+        let mut k = Kernel::default();
+        let (mut part, open) = make_4711(&mut k);
+        let spec_touch = OffsetSpec::Shell {
+            thickness: -2.0,
+            open_faces: open,
+        };
+        let raw_touch =
+            build_raw_offset_surface(&k, &mut part, &spec_touch, &MitreOptions::default()).unwrap();
+        let arr_touch = build_arrangement(
+            &mut k,
+            Some(&part),
+            &raw_touch,
+            &ArrangementOptions::default(),
+        )
+        .unwrap();
+        let err = label_arrangement(&k, &arr_touch, Some(&raw_touch), &spec_touch).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OffsetWallsTouch, "{err:?}");
+        assert_eq!(err.sm_status(), Some(SM_ERR_OFFSET_WALLS_TOUCH), "{err:?}");
+        assert!(
+            matches!(
+                err.failure().map(|f| &f.reason),
+                Some(Reason::Offset(OffsetFailure::WallsTouch {
+                    face: Some(_),
+                    contact: WallContact::Touch,
+                }))
+            ),
+            "{err:?}"
+        );
+    }
+
+    for thickness in [-1.5, -2.5] {
+        let mut k = Kernel::default();
+        let (mut part, open) = make_4711(&mut k);
+        let spec = OffsetSpec::Shell {
+            thickness,
+            open_faces: open,
+        };
+        let raw = build_raw_offset_surface(&k, &mut part, &spec, &MitreOptions::default()).unwrap();
+        let arr =
+            build_arrangement(&mut k, Some(&part), &raw, &ArrangementOptions::default()).unwrap();
+        let lbl = label_arrangement(&k, &arr, Some(&raw), &spec).unwrap();
+        assert_eq!(lbl.cavity_components.len(), 1, "t={thickness}");
+        assert!(lbl.cavity_components[0].is_open, "t={thickness}");
+        assert_eq!(lbl.sealed_void_count(), 0, "t={thickness}");
+        assert_eq!(lbl.boundary_shells.len(), 1, "t={thickness}");
+    }
+
+    // 2. Non-manifold vertex pinch: two unit cubes [0,10]^3 and [10,20]^3 merged into one complex
+    //    sharing only the single vertex (10,10,10) and zero edges (every edge has degree 2).
+    let mut k = Kernel::default();
+    let mut b1 = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+    let mut b2 = create_box(&mut k, Point3::new(10.0, 10.0, 10.0), 10.0, 10.0, 10.0).unwrap();
+    b1.set_editing_enabled(true);
+    b2.set_editing_enabled(true);
+    let mut merged = piecewise_merge(&mut k, b1, b2, true).unwrap().result;
+    merged.refresh_cached_topology();
+
+    let regions = bp1::regions(&merged, None).unwrap();
+    let inf = merged.infinite_region().unwrap();
+    let mut reg_to_cell = BTreeMap::new();
+    let mut cells = Vec::new();
+    let mut unbounded = CellId(0);
+    for r in regions {
+        let cid = CellId(cells.len());
+        let is_unb = r == inf;
+        if is_unb {
+            unbounded = cid;
+        }
+        reg_to_cell.insert(r, cid);
+        cells.push(ArrangementCell {
+            id: cid,
+            region: r,
+            is_unbounded: is_unb,
+            boundary_pieces: Vec::new(),
+        });
+    }
+    let mut pieces = Vec::new();
+    for f in bp1::faces(&merged, None).unwrap() {
+        let (fu1, fu2) = face2::faceuses(&merged, f).unwrap();
+        let mut pos = None;
+        let mut neg = None;
+        let mut rev = false;
+        for fu in [fu1, fu2].into_iter().flatten() {
+            let r = eu1::faceuse_region(&merged, fu).unwrap().unwrap();
+            let cid = reg_to_cell[&r];
+            let orient = merged.faceuse(fu).unwrap().orientation;
+            if r == inf {
+                rev = orient == OrientType::Opposite;
+            }
+            match orient {
+                OrientType::Same => pos = Some(cid),
+                OrientType::Opposite => neg = Some(cid),
+                OrientType::Unknown => panic!("unknown faceuse orientation"),
+            }
+        }
+        let pid = PieceId(pieces.len());
+        let (pc, nc) = (pos.unwrap(), neg.unwrap());
+        pieces.push(ArrangementPiece {
+            id: pid,
+            face: f,
+            pos_cell: pc,
+            neg_cell: nc,
+            mult_b: 0,
+            mult_sigma: if rev { -1 } else { 1 },
+            sources_b: Vec::new(),
+            sources_sigma: Vec::new(),
+        });
+        cells[pc.0].boundary_pieces.push(pid);
+        cells[nc.0].boundary_pieces.push(pid);
+    }
+    let mut edge_face_counts: BTreeMap<solidcore::topology::EdgeId, usize> = BTreeMap::new();
+    for p in &pieces {
+        for e in solidcore::topology::face::p4::edges(&merged, p.face, None, false, None).unwrap() {
+            *edge_face_counts.entry(e).or_insert(0) += 1;
+        }
+    }
+    assert!(!edge_face_counts.is_empty());
+    assert!(
+        edge_face_counts.values().all(|&c| c == 2),
+        "every edge in pinch_arr must be strictly 2-manifold so WallsTouch comes from the pinched vertex: {edge_face_counts:?}"
+    );
+    let pinch_arr = Arrangement {
+        complex: merged,
+        unbounded_cell: unbounded,
+        cells,
+        pieces,
+        tolerance: 1e-6,
+    };
+    let err_pinch = label_arrangement(
+        &k,
+        &pinch_arr,
+        None,
+        &OffsetSpec::Thicken { d1: -1.0, d2: 1.0 },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_pinch.kind(),
+        ErrorKind::OffsetWallsTouch,
+        "{err_pinch:?}"
+    );
+    assert_eq!(
+        err_pinch.sm_status(),
+        Some(SM_ERR_OFFSET_WALLS_TOUCH),
+        "{err_pinch:?}"
+    );
+}
+
+#[test]
+fn s4_thicken_parabolic_sheet_and_solid_offset_labels() {
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::labels::label_arrangement;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::create_box;
+
+    let mut k = Kernel::default();
+
+    // 1. Parabolic sheet thicken (-1.0, 1.0) -> 1 material component, 0 cavities, 1 shell, 6 faces.
+    let mut sheet = parabola_sheet(&mut k, false);
+    let spec_thicken = OffsetSpec::Thicken { d1: -1.0, d2: 1.0 };
+    let raw_thicken =
+        build_raw_offset_surface(&k, &mut sheet, &spec_thicken, &MitreOptions::default()).unwrap();
+    let arr_thicken =
+        build_arrangement(&mut k, None, &raw_thicken, &ArrangementOptions::default()).unwrap();
+    let lbl_thicken =
+        label_arrangement(&k, &arr_thicken, Some(&raw_thicken), &spec_thicken).unwrap();
+    assert_eq!(lbl_thicken.material_components.len(), 1);
+    assert_eq!(lbl_thicken.cavity_components.len(), 0);
+    assert_eq!(lbl_thicken.boundary_shells.len(), 1);
+    assert_eq!(lbl_thicken.material_boundary_pieces().count(), 6);
+
+    // 2. SolidOffset both inward (-2.0) and outward (+2.0) on [0, 20]^3.
+    let mut box_b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0).unwrap();
+    box_b.refresh_cached_topology();
+    for distance in [-2.0, 2.0] {
+        let spec = OffsetSpec::SolidOffset { distance };
+        let raw =
+            build_raw_offset_surface(&k, &mut box_b, &spec, &MitreOptions::default()).unwrap();
+        let arr =
+            build_arrangement(&mut k, Some(&box_b), &raw, &ArrangementOptions::default()).unwrap();
+        let lbl = label_arrangement(&k, &arr, Some(&raw), &spec).unwrap();
+        assert_eq!(lbl.material_components.len(), 1, "d={distance}");
+        assert_eq!(lbl.cavity_components.len(), 0, "d={distance}");
+        assert_eq!(lbl.boundary_shells.len(), 1, "d={distance}");
+        assert_eq!(lbl.material_boundary_pieces().count(), 6, "d={distance}");
+    }
+}
