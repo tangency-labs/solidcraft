@@ -249,10 +249,13 @@ pub struct RebuiltEdge {
     /// seam), `inner` (between two rebuilt faces), `followed` (the face beside it took the new
     /// boundary) or `held` (the new net holds it where it was).
     pub kind: String,
-    /// The farthest the edge can have moved, in mm (0 where it was held).
+    /// The farthest the faces' boundary along the edge can have moved, in mm (0 where it was
+    /// held); the edge's stored curve moved at most that plus its tolerance before the rebuild.
     pub moved_at_most_mm: f64,
-    /// The largest angle between its two faces' normals after the rebuild, in degrees, at the
-    /// stations measured along it, with either continuity; null for an edge of one face.
+    /// The largest angle between the normals of its two uses after the rebuild, in degrees, at the
+    /// stations measured along it, with either continuity: the two faces of an edge between two
+    /// faces, or the two sides of a closed face's seam. Null for a free edge (one use), or one no
+    /// station measured.
     pub angle_after_deg: Option<f64>,
 }
 

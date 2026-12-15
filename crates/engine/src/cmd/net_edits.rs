@@ -40,13 +40,14 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.rebuild", "Reb
          body?: name (narrows the picks to its faces); degree: {u, v} (1…16 each); spans: {u, v} (at least 1 each, \
          spans plus degree at most 4096 each way); tolerance: a length, a bare number in the design's unit (0 < t <= 100 mm; \
          inspect.control_net_check's presets: print 0.2 mm, machine 0.05 mm); continuity?: keep (default: an edge that was \
-         tangent or curvature continuous stays so) | g0 (position only); name?. Refits each picked B-spline face to \
-         the degree and spans asked for, keeping its edges and trim, and refuses unless the kernel's certified bound \
-         of how far the face moved is within the tolerance (code past_tolerance), a neighbour that is not rebuilt \
+         tangent or curvature continuous stays so) | g0 (position only); name?. Refits each picked untrimmed B-spline \
+         face to the degree and spans asked for, keeping the body's faces and edges, and refuses where the kernel \
+         cannot certify the refit within the tolerance (code past_tolerance), a neighbour that is not rebuilt \
          cannot keep the edge (held_edge), the face is trimmed, rational or no spline (trimmed, rational, \
          not_spline). → the feature's result, plus body, tolerance_mm, faces [{face, face_name, before {degree {u,v}, \
          count {u,v}}, after {…}, bound_mm, area_mm2_before, area_mm2_after}] and edges [{edge, kind: \
-         free|seam|inner|followed|held, moved_at_most_mm, angle_after_deg (largest normal angle after, null for an edge of one face)}]",
+         free|seam|inner|followed|held, moved_at_most_mm, angle_after_deg (largest normal angle after across its two \
+         uses, a closed face's seam included; null for a free edge)}]",
     )];
 
 /// A net's degree and count for the reply.

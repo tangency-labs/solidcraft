@@ -32,7 +32,7 @@ use crate::nurbs::crv_fit::p1::approx_knots;
 use crate::nurbs::knots::{clamped_uniform, KnotVector, Side, MAX_DEGREE};
 use crate::nurbs::math::CPoint;
 use crate::nurbs::nurbs_crv::is_clamped as clamped;
-use crate::nurbs::srf_basic::{Direction, Surface};
+use crate::nurbs::srf_basic::{clamped_collapsed_side_cpoint, CollapseBound, Direction, Surface};
 use crate::nurbs::srf_deviation::patch_points;
 use crate::nurbs::srf_tool::p1::insert_knots;
 use crate::nurbs::srf_tool::p2::elevate_degree;
@@ -41,6 +41,11 @@ const OP: &str = "nurbs::srf_rebuild";
 
 /// The most control points a refit makes along one direction.
 pub const MAX_COUNT: usize = 4096;
+
+/// The most control points [`uniform_on`] places knots for: a refit's samples along one
+/// direction at [`MAX_COUNT`] control points ([`refit_samples`], four a point and one more), the
+/// most any caller here asks for.
+pub const MAX_PLACED: usize = 4 * MAX_COUNT + 1;
 
 /// The control points a refit of `degree` with `spans` spans makes along one direction,
 /// `spans + degree`; `None` for a degree of 0 or past [`MAX_DEGREE`], no spans, or a count past
@@ -78,10 +83,17 @@ pub fn refit_budget(degree: [usize; 2], spans: [usize; 2]) -> Option<usize> {
 /// `t` ([`clamped_uniform`]).
 ///
 /// # Errors
-/// `InvalidInput` for ends not finite or not rising, the unit vector's refusals, and knots that
-/// do not rise once placed where the unit vector's rise (a domain too narrow for the count: two
-/// inner knots, or an inner knot and an end, one number).
+/// `InvalidInput` for a count past [`MAX_PLACED`] (refused before anything is allocated), ends
+/// not finite or not rising, the unit vector's refusals, and knots that do not rise once placed
+/// where the unit vector's rise (a domain too narrow for the count: two inner knots, or an inner
+/// knot and an end, one number).
 pub fn uniform_on(count: usize, degree: usize, [a, b]: [f64; 2]) -> Result<Vec<f64>> {
+    if count > MAX_PLACED {
+        return Err(SolidError::invalid_input(
+            OP,
+            "more control points than a refit places",
+        ));
+    }
     if !(a.is_finite() && b.is_finite() && a < b) {
         return Err(SolidError::invalid_input(
             OP,
@@ -270,9 +282,9 @@ pub fn refit(
         net.push(fit.cpts().to_vec());
     }
     let mut out = Surface::new(net, du, dv, uk, vk)?;
-    // a side the surface closes to one point (a pole) stays one point: the fit of its constant
-    // samples is that point only to rounding
-    let [u_min, v_min, u_max, v_max] = s.clamped_collapsed_sides(0.0);
+    // a side the surface closes to one point (a pole: its boundary row the very same numbers)
+    // stays one point: the fit of its constant samples is that point only to rounding
+    let [u_min, v_min, u_max, v_max] = exact_poles(s);
     let (n, m) = (out.n(), out.m());
     for (pole, at_u, index) in [
         (u_min, true, 0),
@@ -289,7 +301,48 @@ pub fn refit(
             *out.cpt_mut(i, j)? = CPoint::from_point(p);
         }
     }
+    // a cancel that came during the last fit stops the call, not only the next one
+    k.check_cancelled(OP)?;
     Ok(out)
+}
+
+/// The point each clamped side of `s` closes to, in `[UMin, VMin, UMax, VMax]` order: where
+/// every control point of the side's boundary row is the very same numbers
+/// ([`CollapseBound::ExactReal`]). Not within a tolerance: a distance's square underflows to 0
+/// for rows apart by less than about 1e-154, which are no pole.
+fn exact_poles(s: &Surface) -> [Option<Vec3>; 4] {
+    let (n, m) = (s.n(), s.m());
+    let rational = s.is_rational();
+    let side = |knots: &[f64],
+                degree: usize,
+                at_max: bool,
+                count: usize,
+                at: &dyn Fn(usize) -> Option<CPoint>| {
+        clamped_collapsed_side_cpoint(
+            knots,
+            degree,
+            at_max,
+            None,
+            count,
+            at,
+            rational,
+            CollapseBound::ExactReal,
+        )
+        .map(|c| Vec3::new(c.x, c.y, c.z))
+    };
+    let (rows, columns) = (m.saturating_add(1), n.saturating_add(1));
+    [
+        side(s.u_knots(), s.p(), false, rows, &|j: usize| {
+            s.cpt(0, j).ok()
+        }),
+        side(s.v_knots(), s.q(), false, columns, &|i: usize| {
+            s.cpt(i, 0).ok()
+        }),
+        side(s.u_knots(), s.p(), true, rows, &|j: usize| s.cpt(n, j).ok()),
+        side(s.v_knots(), s.q(), true, columns, &|i: usize| {
+            s.cpt(i, m).ok()
+        }),
+    ]
 }
 
 /// The direction a boundary row along `side` runs in: the u = const sides run along v.
@@ -408,24 +461,35 @@ pub fn held_row(
             None => rounded.push((x, m)),
         }
     }
+    // each rounded own knot, in order, takes the earliest free slot within the slack that holds
+    // it as often as it is there and keeps the placed knots rising: above the knot placed in the
+    // slot before (every slot before it is settled by then) and below the target's next knot (or
+    // the domain's end). The earliest such slot leaves the most room for the knots after it.
     let mut from = 0_usize;
     for (x, m) in rounded {
-        let Some(at) = target
-            .iter()
-            .zip(&matched)
-            .enumerate()
-            .skip(from)
-            .find(|&(_, (&(y, _), slot))| slot.is_none() && (x - y).abs() <= slack)
-            .map(|(at, _)| at)
-        else {
+        let placed_at = |i: usize| -> Option<f64> {
+            let &(y, _) = target.get(i)?;
+            Some(matched.get(i)?.map_or(y, |(own, _)| own))
+        };
+        let fits = |at: usize| -> bool {
+            let (Some(&(y, wanted)), Some(None)) = (target.get(at), matched.get(at)) else {
+                return false;
+            };
+            let before = match at.checked_sub(1) {
+                Some(i) => placed_at(i),
+                None => Some(a),
+            };
+            let after = target
+                .get(at.saturating_add(1))
+                .map_or(b, |&(next, _)| next);
+            (x - y).abs() <= slack && m <= wanted && before.is_some_and(|p| p < x) && x < after
+        };
+        let Some(at) = (from..target.len()).find(|&at| fits(at)) else {
             return Ok(None);
         };
-        let (Some(&(_, wanted)), Some(slot)) = (target.get(at), matched.get_mut(at)) else {
+        let Some(slot) = matched.get_mut(at) else {
             return Ok(None);
         };
-        if m > wanted {
-            return Ok(None);
-        }
         *slot = Some((x, m));
         from = at.saturating_add(1);
     }
@@ -646,6 +710,15 @@ mod tests {
         );
         assert!(uniform_on(7, 3, [1.0, 1.0]).is_err());
         assert!(uniform_on(7, 3, [f64::NAN, 1.0]).is_err());
+        // solidcraft#32569's review: a count is bounded before any knot is allocated; the most a
+        // refit samples along one direction still places
+        assert_eq!(refit_samples(MAX_COUNT), Some(MAX_PLACED));
+        assert_eq!(
+            uniform_on(MAX_PLACED, 1, [0.0, 1.0]).map(|k| k.len()).ok(),
+            Some(MAX_PLACED + 2)
+        );
+        assert!(uniform_on(MAX_PLACED + 1, 1, [0.0, 1.0]).is_err());
+        assert!(uniform_on(usize::MAX, 1, [0.0, 1.0]).is_err());
         // solidcraft#32569's review: a domain one step wide places the inner knots on the end,
         // which repeat where the unit vector's rise
         let narrow = [1.0, 1.0_f64.next_up()];
@@ -742,6 +815,52 @@ mod tests {
             r.cpt(r.n(), 0).unwrap() != r.cpt(r.n(), r.m()).unwrap(),
             "the far side is no pole"
         );
+    }
+
+    /// solidcraft#32569's review: a side is a pole only where its row is the very same numbers.
+    /// A row from the apex to a point 1e-170 off it (whose squared distance underflows to 0) is
+    /// no pole: its far end is fitted, not overwritten with the apex.
+    #[test]
+    fn a_row_a_hair_apart_is_no_pole() {
+        let mut s = bent();
+        let apex = s.cpt(0, 0).unwrap();
+        for j in 0..s.m() {
+            *s.cpt_mut(0, j).unwrap() = apex;
+        }
+        let end = CPoint::new(apex.x, apex.y + 1e-170, apex.z, NOW);
+        assert!(end.y != apex.y);
+        *s.cpt_mut(0, s.m()).unwrap() = end;
+        assert_eq!(exact_poles(&s)[0], None);
+        let r = refit(&Kernel::default(), &s, [2, 3], [3, 2], 1 << 20).unwrap();
+        assert!(
+            r.cpt(0, r.m()).unwrap().y > apex.y,
+            "the far end of the row is its own: {:?}",
+            r.cpt(0, r.m()).unwrap()
+        );
+    }
+
+    /// solidcraft#32569's review: refit polls once more after the last fit, so a cancel that
+    /// comes during it stops the call. Its polls: each sampled row, each column fitted along u,
+    /// each row fitted along v, and that last one; a token cancelled from the last poll on is
+    /// seen, one that never turns is not.
+    #[test]
+    fn a_refit_polls_after_its_last_fit() {
+        let (degree, spans) = ([3, 3], [1, 1]);
+        let count = refit_count(3, 1).unwrap();
+        let samples = refit_samples(count).unwrap();
+        let polls = (samples + samples + count) as u64 + 1;
+        let mut k = Kernel::default();
+        let counting = crate::kernel::CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(counting.clone());
+        let done = refit(&k, &bent(), degree, spans, 1 << 20).unwrap();
+        assert_eq!(counting.polls(), Some(polls));
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(polls));
+        assert!(matches!(
+            refit(&k, &bent(), degree, spans, 1 << 20),
+            Err(SolidError::Cancelled { .. })
+        ));
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(polls + 1));
+        assert_eq!(refit(&k, &bent(), degree, spans, 1 << 20).unwrap(), done);
     }
 
     /// A cubic boundary is held by a cubic space on knots that contain its own (none here, a
@@ -939,6 +1058,32 @@ mod tests {
                 None,
                 "{side:?}"
             );
+        }
+    }
+
+    /// solidcraft#32569's review: a rounded own knot takes the slot that holds it as often as it
+    /// is there and keeps the knots rising, not merely the first within the slack. The space's
+    /// knots 2.5 and 2.5 + 1 ulp: an own knot at 2.5 + 2 ulps is within the slack of both. Twice
+    /// there, it takes the second (twice in the space), not the first (once); once there, it
+    /// takes the second too, since in the first slot it would stand above the second's 2.5 + 1
+    /// ulp. Either way the row is held on its own knot, the space's 2.5 inserted.
+    #[test]
+    fn a_rounded_knot_takes_the_slot_that_holds_it_in_order() {
+        let y2 = 2.5_f64.next_up();
+        let x = y2.next_up();
+        for (own, space) in [(vec![x, x], vec![2.5, y2, y2]), (vec![x], vec![2.5, y2])] {
+            let s = insert_knots(&bent(), &own, Direction::V).unwrap();
+            let knots: Vec<f64> = [1.0; 4]
+                .into_iter()
+                .chain(space.iter().copied())
+                .chain([4.0; 4])
+                .collect();
+            let held = held_row(&s, Boundary::Left, 3, &knots)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{own:?} in {space:?}: held on its own knot"));
+            let refined = insert_knots(&s, &[2.5], Direction::V).unwrap();
+            assert_eq!(held.knots, refined.v_knots(), "{own:?} in {space:?}");
+            assert_eq!(held.points, refined.row(0).unwrap(), "{own:?} in {space:?}");
         }
     }
 

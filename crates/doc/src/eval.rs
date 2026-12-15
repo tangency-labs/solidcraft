@@ -3760,6 +3760,23 @@ impl ModelState {
             + self.threads.len() * 192
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
+            + self.net_edits_bytes()
+    }
+
+    /// The heap the Rebuild Surface reports hold ([`ModelState::net_edits`]): each report's faces
+    /// and edges and its node in the map. Every state after a rebuild holds its own copy (the map
+    /// is cloned, sharing nothing), so [`ModelState::added_bytes`] counts it in full too.
+    fn net_edits_bytes(&self) -> usize {
+        self.net_edits
+            .values()
+            .map(|r| {
+                r.faces
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<kernel::nets::FaceEdited>())
+                    .saturating_add(r.edges.capacity().saturating_mul(std::mem::size_of::<kernel::nets::EdgeEdited>()))
+                    .saturating_add(64)
+            })
+            .fold(0, usize::saturating_add)
     }
 
     /// [`ModelState::retained_bytes`] of what this state holds that `before` does not: bodies
@@ -3786,6 +3803,7 @@ impl ModelState {
             + self.threads.len() * 192
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
+            + self.net_edits_bytes()
     }
 
     pub fn body(&self, name: &str) -> Option<&ModelBody> {

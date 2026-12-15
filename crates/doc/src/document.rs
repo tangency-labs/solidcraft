@@ -4084,12 +4084,16 @@ pub enum FeatureKind {
         tolerance: Expr,
     },
     /// The B-spline faces at `faces` of `body` rebuilt (`surface.rebuild`): each face's surface
-    /// refitted to the `degree` and number of `spans` asked for in u and v, its trim and its
-    /// edges kept, and the result refused unless every point of the new face lies within
-    /// `tolerance` of the old one. `continuity` says what the faces next to a rebuilt face must
-    /// keep with it across their shared edge: the tangent and curvature they had (`keep`), or only
-    /// position (`g0`). The edges of a rebuilt face move with it; a free edge, a seam and an edge
-    /// between two rebuilt faces follow, and a neighbour that cannot follow refuses the feature.
+    /// refitted to the `degree` and number of `spans` asked for in u and v, and the result
+    /// refused unless the kernel certifies that every point of the new face lies within
+    /// `tolerance` of the old one. It takes untrimmed faces only (a face whose boundary is not its
+    /// surface's parameter box is refused, `trimmed`). The body's topology is kept: the same
+    /// faces, edges and vertices, in the same order, though the boundary geometry of a rebuilt
+    /// face can move within the bound. `continuity` says what the faces next to a rebuilt face
+    /// must keep with it across their shared edge: the tangent and curvature they had (`keep`), or
+    /// only position (`g0`). A free edge, a seam and an edge between two rebuilt faces move with
+    /// the faces; an edge to a face not rebuilt is held exactly where the new space holds it,
+    /// else followed where the kernel proves it on that face, else the feature is refused.
     SurfaceRebuild {
         body: BodyName,
         faces: Vec<FacePick>,
