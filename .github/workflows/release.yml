@@ -27,6 +27,14 @@
 # without the release job (packages_only).
 # A dry run from any branch also test-signs the Windows files when SIGNPATH_API_TOKEN exists:
 #   gh workflow run release.yml --ref <branch> -f draft=false [-f signpath_signing_policy=test-signing]
+#
+# Caches. The release-* Actions caches (rust-cache) and the Linux sticky disk are restored from this
+# run's own branch scope (release, or main for the nightly), which only trusted code writes: pushes,
+# the schedule, and dispatches of this repository's branches. Untrusted code never runs in those
+# scopes: a fork PR's test build runs on `pull_request` (its own PR scope) and uses test-build-*
+# keys, and a dispatched test build refuses fork commits (test-build.yml, "Threat model"). Keep it
+# that way: no workflow may run PR code on pull_request_target or workflow_run, and nothing here
+# may restore test-build-* or another workflow's keys.
 name: Release
 
 on:
@@ -75,6 +83,15 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Off until the owner confirms Blacksmith's settings: sticky-disk Branch Protection on, and the
+  # Actions cache's branch scoping enforced by the host. Without the first, any job, a fork PR's
+  # `pull_request` job included, can commit a sticky disk under any key (the action's
+  # `commit: false` is only a request made from inside the job, and the job's own code can make the
+  # other one). For the second, Blacksmith documents branch scoping but not who enforces it. A release
+  # build that restored a poisoned disk or cache would link it into published packages. So release
+  # builds mount no sticky disk and restore no shared cache: fully cold, slower, never poisoned.
+  # Flip to 'true' only once both are confirmed.
+  USE_SHARED_CACHE_RELEASE: 'false'
 
 jobs:
   version:
@@ -150,7 +167,9 @@ jobs:
       # main's entries on Blacksmith, and the store dropped this job's own entries within hours,
       # before the next release. Only pushes to `release` and the nightly on main commit the disk;
       # dry runs from other branches mount a clone and never write back.
+      # Not mounted while USE_SHARED_CACHE_RELEASE is 'false' (see env above); sccache then starts empty.
       - name: Mount the compiler cache
+        if: env.USE_SHARED_CACHE_RELEASE == 'true'
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
         continue-on-error: true
         with:
@@ -449,7 +468,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - if: env.USE_SHARED_CACHE_RELEASE == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: release-macos-${{ matrix.arch }}
       - name: Build
@@ -564,7 +584,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - if: env.USE_SHARED_CACHE_RELEASE == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: release-windows-${{ matrix.arch }}
       - name: Install WiX
@@ -695,7 +716,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - if: env.USE_SHARED_CACHE_RELEASE == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: release-web
       - name: Install trunk
@@ -725,7 +747,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - if: env.USE_SHARED_CACHE_RELEASE == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: release-python
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

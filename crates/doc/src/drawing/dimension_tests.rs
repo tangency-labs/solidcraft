@@ -61,6 +61,7 @@ fn measured() -> (Drawing, [u64; 3]) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     let kinds = [
         DimensionKind::Linear {

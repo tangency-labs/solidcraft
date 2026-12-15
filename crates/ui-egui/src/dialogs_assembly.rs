@@ -5578,10 +5578,20 @@ pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
     let view_len = app.cam.half_height() * 2.0 * GLYPH_VIEW_SHARE;
     let badge = crate::joint_symbols::badge_reach(app.preferences.joint_symbols);
     let at = |m: &solidcraft_engine::doc::Mat, x: f64, y: f64, z: f64| solidcraft_engine::doc::apply_point(m, Vec3::new(x, y, z));
+    // Each joint and its frame by id, looked up once: a search of both lists for every drawn joint
+    // made the plan quadratic in the joint count (#31636). The first of an id wins, as a search does.
+    let mut joints = std::collections::HashMap::with_capacity(app.session.doc.assembly.joints.len());
+    for j in &app.session.doc.assembly.joints {
+        joints.entry(j.id).or_insert(j);
+    }
+    let mut frame_of = std::collections::HashMap::with_capacity(frames.len());
+    for (f, m) in &frames {
+        frame_of.entry(*f).or_insert(m);
+    }
     let mut plan = Vec::new();
     for (id, picked) in drawn {
-        let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { continue };
-        let Some((_, m)) = frames.iter().find(|(f, _)| *f == id) else { continue };
+        let Some(j) = joints.get(&id).copied() else { continue };
+        let Some(m) = frame_of.get(&id).copied() else { continue };
         let Some(centre) = proj.to_screen(at(m, 0.0, 0.0, 0.0)) else { continue };
         let part = [j.a.occurrence, j.b.occurrence]
             .iter()
@@ -5607,15 +5617,47 @@ pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
             .map(|q| q.distance(g.centre))
             .fold(RIGID_MARK, f32::max)
     };
-    let mut placed: Vec<(Pos2, f32)> = Vec::new();
-    for (g, m) in &mut plan {
-        let r = reach(g, m);
-        g.faded = !g.picked && placed.iter().any(|(c, rc)| c.distance(g.centre) < rc.max(r));
-        if !g.faded {
-            placed.push((g.centre, r));
-        }
+    let marks: Vec<(Pos2, f32, bool)> = plan.iter().map(|(g, m)| (g.centre, reach(g, m), g.picked)).collect();
+    // One mark fades another when its centre is nearer than the larger of their two reaches.
+    let fades = |c: Pos2, rc: f32, centre: Pos2, r: f32| c.distance(centre) < rc.max(r);
+    for ((g, _), faded) in plan.iter_mut().zip(faded_marks(&marks, fades)) {
+        g.faded = faded;
     }
     plan.into_iter().map(|(g, _)| g).collect()
+}
+
+/// Which glyphs are faded, for each (centre, reach, picked) in drawing order: one that a glyph
+/// placed before it `fades` (asked with the placed glyph's centre and reach, then its own), unless
+/// it is picked. A faded glyph is not placed, so it fades none after it. `fades` must hold only for
+/// centres nearer than the larger of the two reaches.
+///
+/// The placed glyphs are kept in a grid of cells as wide as the largest reach, so each glyph is
+/// tested against those in its cell and the eight around it: any glyph near enough to fade it is
+/// there. Testing each against every one placed before it was quadratic when few overlap (#31636).
+/// With a reach or a centre that is not a finite number, or no reach above zero, every glyph is
+/// tested against every one placed.
+fn faded_marks(marks: &[(Pos2, f32, bool)], fades: impl Fn(Pos2, f32, Pos2, f32) -> bool) -> Vec<bool> {
+    let cell = marks.iter().map(|(_, r, _)| *r).fold(0.0, f32::max);
+    let finite = marks.iter().all(|(c, r, _)| c.x.is_finite() && c.y.is_finite() && r.is_finite());
+    let gridded = cell > 0.0 && finite;
+    // Saturating casts: a centre far off the screen shares the outermost cell, which is still tested whole.
+    let key = |c: Pos2| if gridded { ((c.x / cell).floor() as i32, (c.y / cell).floor() as i32) } else { (0, 0) };
+    let mut placed: std::collections::HashMap<(i32, i32), Vec<(Pos2, f32)>> = std::collections::HashMap::new();
+    let mut faded = Vec::with_capacity(marks.len());
+    for &(centre, r, picked) in marks {
+        let (i, j) = key(centre);
+        let near = || {
+            (-1..=1).flat_map(|di| (-1..=1).map(move |dj| (di, dj))).any(|(di, dj)| {
+                placed.get(&(i.saturating_add(di), j.saturating_add(dj))).is_some_and(|cell| cell.iter().any(|(c, rc)| fades(*c, *rc, centre, r)))
+            })
+        };
+        let fade = !picked && near();
+        if !fade {
+            placed.entry((i, j)).or_default().push((centre, r));
+        }
+        faded.push(fade);
+    }
+    faded
 }
 
 /// How near (screen points) the pointer must come to a glyph's centre for its tooltip.

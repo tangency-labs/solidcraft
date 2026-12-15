@@ -95,6 +95,7 @@ pub fn check(template: &Drawing) -> Result<()> {
         (!template.balloons.is_empty(), "balloons"),
         (!template.centre_marks.is_empty(), "centre marks"),
         (!template.centre_lines.is_empty(), "centre lines"),
+        (!template.centre_circles.is_empty(), "centre circles"),
         (!template.feature_frames.is_empty(), "feature control frames"),
         (!template.datum_features.is_empty(), "datum features"),
         (template.revisions.ids().next().is_some(), "revision rows"),

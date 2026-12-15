@@ -286,6 +286,10 @@ const MAX_LIST: usize = 10_000;
 /// The longest item key, in characters (as JSON Schema's `maxLength` counts), so that a body
 /// of any name the rename commands take can be named by its key.
 const MAX_KEY_CHARS: usize = 256;
+/// The longest key of `browser.visibility`'s `items`, in characters: a body in a later placement
+/// is named `<body> (<labels joined with />)`, a body name plus up to `MAX_PATH` occurrence names
+/// of `MAX_NAME_CHARS` each (with their `:n` and `/`), so the world name passes 256 (#32032).
+const MAX_ITEM_CHARS: usize = 10_000;
 /// The deepest placement path, in occurrence ids.
 const MAX_PATH: usize = 64;
 /// The longest name `browser.group`, `view.save`, `browser.rename_group`, `view.rename` and
@@ -797,14 +801,14 @@ pub struct BrowserOrdered {
 }
 
 /// A list of item keys (strings or numbers), as `keys` in `cmd/browser.rs` checks one: at most
-/// 10000, no key empty or over 256 characters. `features` reads a number as text; `items` reads it
+/// 10000, no key empty or over `max_chars` characters (256 for `features`, 10000 for `items`). `features` reads a number as text; `items` reads it
 /// as an id and text as a name first (`item_keys` there).
-fn item_keys(value: Value, key: &str) -> Result<Vec<Value>, String> {
+fn item_keys(value: Value, key: &str, max_chars: usize) -> Result<Vec<Value>, String> {
     let list = match value {
         Value::Array(a) if a.iter().all(|x| x.is_string() || x.as_u64().is_some()) => a,
         _ => return Err(whole(format!("`{key}` must be a list of item keys"))),
     };
-    let bad_key = |x: &Value| x.as_str().is_some_and(|k| k.is_empty() || k.chars().count() > MAX_KEY_CHARS);
+    let bad_key = |x: &Value| x.as_str().is_some_and(|k| k.is_empty() || k.chars().count() > max_chars);
     if list.len() > MAX_LIST || list.iter().any(bad_key) { Err(whole(format!("`{key}` has bad keys"))) } else { Ok(list) }
 }
 
@@ -814,7 +818,7 @@ pub struct ShownItems(pub Vec<Value>);
 
 impl<'de> Deserialize<'de> for ShownItems {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        item_keys(Value::deserialize(d)?, "items").map(ShownItems).map_err(D::Error::custom)
+        item_keys(Value::deserialize(d)?, "items", MAX_ITEM_CHARS).map(ShownItems).map_err(D::Error::custom)
     }
 }
 
@@ -824,15 +828,15 @@ pub struct ShownFeatures(pub Vec<Value>);
 
 impl<'de> Deserialize<'de> for ShownFeatures {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        item_keys(Value::deserialize(d)?, "features").map(ShownFeatures).map_err(D::Error::custom)
+        item_keys(Value::deserialize(d)?, "features", MAX_KEY_CHARS).map(ShownFeatures).map_err(D::Error::custom)
     }
 }
 
-fn keys_schema(description: &str) -> Schema {
+fn keys_schema(description: &str, max_chars: usize) -> Schema {
     json_schema!({
         "description": description,
         "type": "array",
-        "items": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": MAX_KEY_CHARS}, {"type": "integer", "minimum": 0}]},
+        "items": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": max_chars}, {"type": "integer", "minimum": 0}]},
         "maxItems": MAX_LIST
     })
 }
@@ -844,6 +848,7 @@ impl JsonSchema for ShownItems {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         keys_schema(
             "Sketches (id as a number, or name), bodies, construction items, joints or origin items (O, X, Y, Z, XY, XZ, YZ), by name. Text is a name first: a body named 1 is that body; text that names nothing is read as an id.",
+            MAX_ITEM_CHARS,
         )
     }
 }
@@ -853,7 +858,7 @@ impl JsonSchema for ShownFeatures {
         "ShownFeatures".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        keys_schema("Feature ids or names.")
+        keys_schema("Feature ids or names.", MAX_KEY_CHARS)
     }
 }
 
@@ -1361,7 +1366,10 @@ pub struct ShownHiddenBody {
 pub struct BrowserVisibilityResult {
     /// What was asked for.
     pub visible: bool,
-    /// How many targets were changed. Not given by an isolate.
+    /// How many hide or show settings the call changed (bodies, placements, sketches,
+    /// construction and origin items, joints, browser folders and groups), each counted once: a
+    /// target already hidden or shown as asked is not counted. Not given by an isolate, nor by an
+    /// unisolate that puts back what isolates hid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<usize>,
     /// What an isolate kept. Only given by an isolate.

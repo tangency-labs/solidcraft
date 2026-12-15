@@ -11,6 +11,7 @@
 //! Deviations: none (no upstream counterpart). Recursion: nested supports are walked at
 //! most [`BLEND_MAX_DEPTH`] deep, with an explicit depth refused past it.
 
+use super::bead::BeadFace;
 use super::chamfer::{ChamferDefinition, ChamferSize};
 use super::corner::{CornerDefinition, SetbackFill};
 use super::exact::{ExactClass, ExactRound};
@@ -2079,13 +2080,26 @@ pub fn foot_blend_to_record(k: &Kernel, surface: &Surface) -> Result<FootBlendRe
     };
     let [e0, e1] = parts.ends;
     let xyz = |p: Point3| [p.x, p.y, p.z];
+    let half =
+        match parts.half {
+            None => None,
+            Some(h) => Some(u8::try_from(h).map_err(|_| {
+                SolidError::invalid_input(OP_FOOT_TO, "a foot blend's half is 0 or 1")
+            })?),
+        };
+    let (sagitta, second_half) = match parts.face {
+        BeadFace::Arc(sagitta) => (sagitta, None),
+        BeadFace::Halves([first, second]) => (first, Some(second)),
+    };
     Ok(FootBlendRecord {
         supports: [support_record(k, s1, 1)?, support_record(k, s2, 1)?],
         sides: parts.sides,
         leader: curve_record(&parts.leader)?,
         interval: parts.interval,
         legs: parts.legs,
-        sagitta: parts.sagitta,
+        sagitta,
+        second_half,
+        half,
         spans: parts.spans,
         ends: [end(e0), end(e1)],
         ramp: parts.ramp.map(|r| FootRampRecord {
@@ -2162,7 +2176,11 @@ pub fn foot_blend_from_record(k: &Kernel, rec: &FootBlendRecord) -> Result<Surfa
         leader: curve_of(&rec.leader)?,
         interval: rec.interval,
         legs: rec.legs,
-        sagitta: rec.sagitta,
+        face: rec
+            .second_half
+            .map_or(BeadFace::Arc(rec.sagitta), |second| {
+                BeadFace::Halves([rec.sagitta, second])
+            }),
         spans: rec.spans.clone(),
         ends: [end(e0), end(e1)],
         ramp: rec.ramp.map(|r| FootRamp {
@@ -2170,6 +2188,7 @@ pub fn foot_blend_from_record(k: &Kernel, rec: &FootBlendRecord) -> Result<Surfa
             tip: r.tip,
             shape: end(r.end),
         }),
+        half: rec.half.map(usize::from),
         tol: rec.tol,
         motions: rec
             .motions

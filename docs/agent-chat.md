@@ -250,6 +250,11 @@ select that tab yourself to continue there. Your own New or Open in a new tab le
 previous tab's running turn going in the background; replacing the active design stops its
 current turn. Stop also cancels a file the agent is still opening.
 
+With **Follow tabs opened by the Assistant** off (Preferences → Assistant, or the eye button in
+the panel's header), a file the agent opens goes in a tab behind the one you are on, and the turn
+goes on with it there. The open's reply tells the agent so (`background: true` and a `note`):
+commands that need the design on screen, such as inserting a design, are refused in that tab.
+
 The input stays enabled during a turn. **Enter** queues the message: it shows in the conversation
 as a **Queued** bubble that you can **Edit** or remove (×) until it is sent. Several queued
 messages go as one prompt, in order, when the turn ends normally.

@@ -116,7 +116,7 @@ fn resolve_plane(s: &Session, v: &Value, cmd: &str) -> Result<ResolvedPlane> {
     }
     // Plane name ("XY", "XZ", "YZ", or construction plane name)
     let pl_ref = super::features::plane_param(s, Some(v), cmd)?;
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let world = s.world_state()?;
     let pl = s.placed_document().resolve_plane_in(&vals, &pl_ref, 0, 0, Some(&*world)).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(ResolvedPlane::Explicit { origin: to_arr(pl.origin), normal: to_arr(pl.normal()) })
@@ -168,7 +168,7 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
             let ep = vec3(edge_val)
                 .filter(|q| q.x.is_finite() && q.y.is_finite() && q.z.is_finite())
                 .ok_or_else(|| bad(cmd, "`direction.edge` must be finite [x, y, z]"))?;
-            let (vals, _) = s.doc.param_values();
+            let vals = s.doc.evaluation_values();
             let world = s.world_state()?;
             let d = solidcraft_doc::construct::straight_direction(
                 &s.placed_document(),

@@ -771,7 +771,7 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
 /// Whether a ref names 3D sketch geometry: a 3D point, a drawn or included 3D curve, or an
 /// included curve's end.
 fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {
-    sk.wire_point(r).is_some() || sk.wire_index(r).is_some() || r.rsplit_once('.').is_some_and(|(id, _)| sk.wire_index(id).is_some())
+    sk.wire_point(r).is_some() || sk.wire_index(r).is_some() || r.rsplit_once(['.', '@']).is_some_and(|(id, _)| sk.wire_index(id).is_some())
 }
 
 /// The plane a 3D constraint of sketch `id` is held to, from a command's value (#10616): an
@@ -991,7 +991,7 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
         e => e.into(),
     };
     let ((curves, constraints, param, virtual_corners, moved), info) = edit(s, p, cmd, true, |sk, doc| {
-        let r = doc.eval(radius, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(cmd, format!("radius: {e}")))?;
+        let r = super::sketch::drawn_value(doc, radius, solidcraft_doc::expr::Kind::Length, false).map_err(|e| bad(cmd, format!("radius: {e}")))?;
         if !(r > 1e-9 && r < 1e8) {
             return Err(bad(cmd, "radius must be positive"));
         }
@@ -1001,7 +1001,7 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
         // geometry of its last edit, from before a parameter changed.
         doc.apply_wire_values(&doc.param_values().0, sk)?;
         sk.solve_wires_with(None, false);
-        let param = doc.new_model_param(radius, "mm")?;
+        let param = doc.new_model_param(radius, &super::sketch::drawn_unit(doc, radius))?;
         let (mut arcs, mut constraints, mut corners, mut moved): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = Default::default();
         for (a, b) in &pairs {
             let made = sk.fillet_drawn_lines(a, b, r).map_err(said)?;
@@ -1675,3 +1675,102 @@ fn edit_drawn(
 #[cfg(test)]
 #[path = "sketch_3d_frame_tests.rs"]
 mod frame_tests;
+
+/// `sketch.insert_dxf` in 3D: the drawing's lines, polylines and points with their Z, as drawn 3D
+/// lines and points of a 3D sketch. With no sketch being edited, a new 3D sketch is made, or with
+/// `by_layer` one per DXF layer named after it; an edited sketch is turned to 3D and takes it all.
+/// `layers` keeps only the named layers. `k` scales, `angle` (radians) turns about Z and `off`
+/// moves in the XY plane.
+pub(super) fn insert_drawing_3d(s: &mut Session, p: &Value, cmd: &str, geom: &[solidcraft_io::Entity3], by_layer: bool) -> Result<Value> {
+    use crate::schema::sketch_import::{DrawingInserted, InsertedLayer};
+    let fresh = s.active_sketch.is_none();
+    let mut groups: Vec<(Option<String>, Vec<&solidcraft_io::Entity3>)> = Vec::new();
+    if by_layer && fresh {
+        for layer in solidcraft_io::layers_3d(geom) {
+            groups.push((Some(layer.clone()), geom.iter().filter(|g| g.layer == layer).collect()));
+        }
+    } else {
+        groups.push((None, geom.iter().collect()));
+    }
+    let (mut first, mut created, mut total_curves, mut info, mut layers) = (None, None, 0usize, None, Vec::new());
+    for (layer, items) in &groups {
+        if fresh {
+            let mut keys = serde_json::Map::new();
+            if let Some(n) = layer.as_ref().map(|l| Value::String(l.clone())).or_else(|| p.get("name").cloned()) {
+                keys.insert("name".into(), n);
+            }
+            let r = create3d(s, &Value::Object(keys))?;
+            let id = r.get("sketch").and_then(Value::as_u64);
+            created = created.or(id);
+        }
+        let (target, curves, solve) = insert_entities_3d(s, p, cmd, items)?;
+        first = first.or(Some(target));
+        total_curves += curves;
+        info = info.or(solve);
+        if let Some(layer) = layer {
+            layers.push(InsertedLayer { layer: layer.clone(), sketch: target, curves });
+        }
+        if fresh {
+            let finish = super::find_command("sketch.finish").ok_or_else(|| bad(cmd, "sketch.finish"))?;
+            (finish.run)(s, &json!({}))?;
+        }
+    }
+    let target = first.ok_or_else(|| bad(cmd, "the drawing has nothing to insert"))?;
+    reply(
+        cmd,
+        DrawingInserted {
+            sketch: target,
+            created_sketch: created,
+            curves: total_curves,
+            texts: 0,
+            fixed: None,
+            group: None,
+            info,
+            created: None,
+            layers,
+            warnings: Vec::new(),
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+/// The entities of one 3D insert into the sketch being edited: returns the sketch, how many curves
+/// and points it took, and its solve.
+fn insert_entities_3d(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    items: &[&solidcraft_io::Entity3],
+) -> Result<(u64, usize, Option<crate::schema::sketch_import::SketchSolve>)> {
+    use solidcraft_io::Geom3;
+    let target = sketch_store::target(s, p, cmd)?;
+    sketch_store::update(s, target, |_, _, sk| {
+        sk.view.three_d = true;
+        Ok(())
+    })?;
+    let inverse = inverse_owner_frame(s, p, cmd)?;
+    let place = |q: Vec3| solidcraft_doc::apply_point(&inverse, q);
+    let (n, info) = edit(s, p, cmd, false, |sk, doc| {
+        needs_3d(sk, cmd)?;
+        let mut ids = Vec::new();
+        for g in items {
+            match &g.geom {
+                Geom3::Point(q) => ids.push(sk.add_drawn_wire_in(&[place(*q)], WireSpace::Component)?),
+                Geom3::Polyline(v) => {
+                    let at: Vec<Vec3> = v.iter().map(|q| place(*q)).collect();
+                    for w in at.windows(2) {
+                        ids.push(sk.add_drawn_wire_in(w, WireSpace::Component)?);
+                    }
+                }
+            }
+        }
+        // Joined end to end where the ends meet, once for the whole layer.
+        join_in(sk, doc, target, &ids)?;
+        Ok(ids.len())
+    })?;
+    let solve = info.get("dof").map(|d| crate::schema::sketch_import::SketchSolve {
+        solved: info.get("solved").and_then(Value::as_bool).unwrap_or(true),
+        dof: d.as_u64().and_then(|d| usize::try_from(d).ok()).unwrap_or(0),
+    });
+    Ok((target, n, solve))
+}

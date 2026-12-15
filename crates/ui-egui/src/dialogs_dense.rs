@@ -82,6 +82,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_surface::Surf::Extrude { .. } => "surface.extrude",
             crate::dialogs_surface::Surf::Revolve { .. } => "surface.revolve",
             crate::dialogs_surface::Surf::Sweep(_) => "surface.sweep",
+            crate::dialogs_surface::Surf::OffsetCurve(_) => "surface.offset_curve",
             crate::dialogs_surface::Surf::Midsurface(_) => "surface.midsurface",
             crate::dialogs_surface::Surf::Loft { .. } => "surface.loft",
             crate::dialogs_surface::Surf::Blend { .. } => "surface.blend",
@@ -1198,12 +1199,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 fields.push(Field::toggle("symmetric_offset", "Symmetric Offset", symmetric_offset));
             }
             let first = taper.clone();
-            let step_first = |text: &str, delta| angle_step(text, delta, 1.0, None);
-            let step_second = |text: &str, delta| angle_step(if text.trim().is_empty() { &first } else { text }, delta, 1.0, None);
+            let step_first = |text: &str, delta| angle_step(if text.trim().is_empty() { "0°" } else { text }, delta, 1.0, None);
+            let step_second = |text: &str, delta| step_first(if text.trim().is_empty() { &first } else { text }, delta);
             if extrude_taper_shown(*direction, *thin, old_start == 1 && symmetric) {
-                fields.push(Field::step("taper", "Taper Angle", taper, "", "1 deg", &step_first));
+                fields.push(Field::step("taper", "Taper Angle", taper, "", "1°", &step_first));
                 if two_sided(*direction) && !*all2 && !object_on(&d.inputs, TO_OBJECT2) {
-                    fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1 deg", &step_second));
+                    fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1°", &step_second));
                 }
             }
             enter |= render(host, [Field::section("extrude_advanced", "Advanced", expanded, fields)]);
@@ -1530,7 +1531,7 @@ pub(super) fn names_when_new(d: &Dialog) -> bool {
     if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
         return false;
     }
-    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. })
+    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Rib { .. })
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body, or a Cut that keeps
@@ -2038,6 +2039,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
             enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
+            // Along the path, or in a straight line from one copy's start on the path to the next
+            // one's: links of a chain on their pins, which stay a pitch apart round a bend.
+            extra_choice(
+                host,
+                &mut d.extra,
+                "pattern.spacing_measured",
+                "pp_spacing_measured",
+                "spacing_measured",
+                &[("pattern.spacing_along_path", "along_path"), ("pattern.spacing_straight", "straight")],
+            );
             // Where along the path the original sits: a distance, or a fraction of the path's
             // length that keeps its place as the path changes. Empty: the path's start.
             let mut mode = usize::from(*fraction);
@@ -2294,14 +2305,18 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Surface(k) => {
             enter |= crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts);
             // Extend's Distance drops a kept plane or face (one the dialog couldn't pick), so
-            // going back to To Object needs a new pick; the null clears it from the feature.
-            if matches!(k, crate::dialogs_surface::Surf::Extend { to_object: false, .. })
-                && d.extra.get("up_to").is_some_and(|v| !v.is_null() && v != "bounds")
+            // going back to To Object needs a new pick, and a stored Each Other; the null clears
+            // it from the feature.
+            if matches!(k, crate::dialogs_surface::Surf::Extend { to_object: false, each_other: false, .. })
+                && d.extra.get("up_to").is_some_and(crate::dialogs_surface::extend_dropped_by_distance)
             {
                 d.extra.insert("up_to".into(), Value::Null);
             }
             if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. })) {
                 enter |= crate::dialogs_new_component::name_row(d, host);
+            }
+            if d.legacy_closed_sheet {
+                keep_as_surface_row(host, &mut d.extra);
             }
         }
         Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, host, k, &mut d.inputs, &d.extra),
@@ -2376,6 +2391,22 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         enter |= crate::loft_handles::rows(app, host, d);
     }
     enter
+}
+
+/// Keep as Surface (#21969), on a surface feature saved while a result that closed became a
+/// solid: ticked, the feature saves `stays_surface: true` and its closed result is a surface body.
+/// Unticked, the feature keeps the solid it made.
+fn keep_as_surface_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
+    let mut keep = extra.get("stays_surface").and_then(Value::as_bool).unwrap_or(false);
+    let before = keep;
+    render(host, [Field::toggle("keep_as_surface", "ui.keep_as_surface", &mut keep)]);
+    if keep != before {
+        if keep {
+            extra.insert("stays_surface".into(), json!(true));
+        } else {
+            extra.remove("stays_surface");
+        }
+    }
 }
 
 /// What the saved-sections list keeps between frames: the name being typed, the saved section

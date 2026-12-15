@@ -126,8 +126,9 @@ still to finish.
 
 **Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
 Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
-those. In Extrude, Revolve, Sweep and Loft it starts with the body the profile is sketched on (or
-whose face it uses) as soon as you pick it, for all three operations. A profile on no body, and
+those. In Extrude, Revolve, Sweep and Loft a Join starts with the body the profile is sketched
+on (or whose face it uses) as soon as you pick it. A Cut or Intersect starts at All, so a cut
+sketched on one body's face still goes through every body it meets. A profile on no body, and
 the other features, leave it empty. Until you pick or remove a body there, the box follows your
 other choices; after that it keeps yours. Left empty, the box says **All**: a Join joins every
 body the feature touches or intersects, a Cut cuts every body it intersects, and an Intersect

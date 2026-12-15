@@ -286,6 +286,8 @@ mod exit_keeps_view {
     fn double_escape_keeps_the_camera_with_or_without_geometry() {
         for line in [true, false] {
             let (mut h, cam) = sketching_in_3d();
+            // Double Esc finishes the sketch only with its preference on (off by default).
+            h.app.preferences.escape_twice_finishes_sketch = true;
             if line {
                 h.app.run("sketch.line", json!({"points": [[0, 0], [30, 10]]})).unwrap();
             }
@@ -607,6 +609,7 @@ mod exit_view_preference {
     #[test]
     fn double_escape_and_cancel_go_back_too() {
         let (mut h, iso) = sketching(SketchExitView::Previous);
+        h.app.preferences.escape_twice_finishes_sketch = true;
         h.app.cam.orbit(60.0, -40.0);
         h.app.cam_anim = None;
         h.step(&json!({"key": "Escape"})).unwrap();

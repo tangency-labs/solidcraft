@@ -547,7 +547,87 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`group` must be true or false")),
     };
+    if !svg && want_3d(p, cmd)? {
+        if group {
+            return Err(bad(cmd, "`group` does not apply with `three_d`: the 3D lines come in ungrouped"));
+        }
+        if num(p, "simplify").is_some_and(|d| d != 0.0) {
+            return Err(bad(cmd, "`simplify` does not apply with `three_d`: every segment comes in as drawn"));
+        }
+        let text = source_text(p, cmd, false)?;
+        let (mut geom3, skipped) = solidcraft_io::read_dxf_3d_counting(&text).map_err(|e| drawing_error(p, false, e.to_string()))?;
+        if let Some(names) = layer_names(p, cmd)? {
+            let have = solidcraft_io::layers_3d(&geom3);
+            let mut keep = Vec::new();
+            for n in &names {
+                match have.iter().find(|h| h.eq_ignore_ascii_case(n)) {
+                    Some(h) => keep.push(h.clone()),
+                    None => return Err(bad(cmd, format!("the drawing has no layer {n:?}; its layers are: {}", have.join(", ")))),
+                }
+            }
+            geom3.retain(|g| keep.contains(&g.layer));
+        }
+        let Some((lo, hi)) = solidcraft_io::xy_bounds_3d(&geom3) else {
+            return Err(drawing_error(p, false, "the DXF has no lines, polylines or points to read in 3D".into()));
+        };
+        // A size in millimetres wins over a factor, as in 2D; the aspect ratio is kept.
+        let sized_by = |key: &str, from: f64, to: f64| -> Result<Option<f64>> {
+            match num(p, key).filter(|v| v.is_finite() && *v > 0.0) {
+                None => Ok(None),
+                Some(_) if !(to - from > 1e-9) => Err(bad(cmd, format!("the drawing has no {key} to size by"))),
+                Some(v) => Ok(Some(v / (to - from))),
+            }
+        };
+        let k = match (sized_by("width", lo[0], hi[0])?, sized_by("height", lo[1], hi[1])?) {
+            (Some(k), _) | (None, Some(k)) => k,
+            (None, None) => num(p, "scale").filter(|k| *k > 1e-9 && *k < 1e6).unwrap_or(1.0),
+        };
+        let angle = p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0).to_radians();
+        let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
+        let pivot = match str_(p, "align") {
+            None | Some("origin") => [0.0, 0.0],
+            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5],
+            Some(_) => return Err(bad(cmd, "`align` must be \"origin\" or \"center\"")),
+        };
+        // Placed in millimetres first, so `flatten` is the distance in the sketch, not in the file.
+        solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y]);
+        let flatten = num(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
+        let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
+        let by_layer = bool_(p, "by_layer").unwrap_or(true);
+        let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer)?;
+        let mut notes: Vec<String> = Vec::new();
+        if !skipped.is_empty() {
+            let parts: Vec<String> = skipped.iter().map(|(name, n)| format!("{n} {name}")).collect();
+            let list = match parts.split_last() {
+                Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+                _ => parts.join(""),
+            };
+            notes.push(format!("{list} entities are not read in 3D (only lines, polylines and points are)"));
+        }
+        if flattened + left > 0 {
+            notes.push(format!(
+                "{flattened} closed loops were snapped onto their best-fit plane (within {flatten} mm); {left} deviate more or do not settle on a plane and stay as measured"
+            ));
+        }
+        // The reply has a `warnings` list only when it has something to say.
+        if let Some(map) = reply.as_object_mut()
+            && !notes.is_empty()
+        {
+            let list = map.entry("warnings").or_insert_with(|| json!([]));
+            if let Some(list) = list.as_array_mut() {
+                list.extend(notes.into_iter().map(Value::from));
+            }
+        }
+        return Ok(reply);
+    }
+    if !svg && let Some(key) = ["layers", "by_layer", "flatten"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, format!("`{key}` needs `three_d: true`: a flat import reads every layer as one drawing")));
+    }
     let (geom, (lo, hi), text, mut warnings) = read_drawing(p, cmd, svg)?;
+    if !svg && solidcraft_io::read_dxf_3d(&text).is_ok_and(|g| solidcraft_io::spans_z(&g, 1e-6)) {
+        warnings
+            .push("the drawing leaves one plane; it was flattened onto the sketch plane. Pass `three_d: true` to keep its Z in a 3D sketch".into());
+    }
     // The drawing's own span, for `simplify`'s cap: `size_from` below may replace `lo` and `hi`
     // with the SVG's sheet, which is not what is simplified.
     let drawing_span = (hi.x - lo.x).max(hi.y - lo.y);
@@ -698,10 +778,34 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             group: made.map(|m| InsertedGroup { id: m.group, axis: m.axis, origin: m.origin }),
             info,
             created: None,
+            layers: Vec::new(),
             warnings,
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The `layers` of a DXF insert: `None` when not given.
+fn layer_names(p: &Value, cmd: &str) -> Result<Option<Vec<String>>> {
+    match p.get("layers") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`layers` must list layer names")))
+            .collect::<Result<Vec<_>>>()
+            .map(Some),
+        Some(_) => Err(bad(cmd, "`layers` must list layer names")),
+    }
+}
+
+/// Whether a DXF insert reads the drawing in 3D: only when `three_d` is `true`, so an insert
+/// that does not ask for it behaves as before.
+fn want_3d(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("three_d") {
+        Some(Value::Bool(b)) => Ok(*b),
+        None | Some(Value::Null) => Ok(false),
+        Some(_) => Err(bad(cmd, "`three_d` must be true or false")),
+    }
 }
 
 fn insert_dxf(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1043,7 +1147,7 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
                 base_layer
             };
             if let Some(style) = style {
-                for shape in curve_dxf_shapes(sk, i, style, scale)? {
+                for shape in curve_dxf_shapes(cmd, sk, i, style, scale)? {
                     shaped.push(DxfEntity { layer: layer.into(), shape });
                 }
                 continue;
@@ -1128,7 +1232,7 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             if let Some(style) = style {
-                for shape in curve_dxf_shapes(sk, i, style, scale)? {
+                for shape in curve_dxf_shapes(cmd, sk, i, style, scale)? {
                     entities.push(DxfEntity { layer: base_layer.into(), shape });
                 }
                 continue;
@@ -1192,7 +1296,13 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
 /// One sketch curve's exact pieces as DXF shapes in `style` (the flat pattern's conversion),
 /// scaled to the file's unit. A curve that ends where it starts goes as a closed path, so a whole
 /// ellipse can be one ELLIPSE.
-fn curve_dxf_shapes(sk: &Sketch, i: usize, style: solidcraft_io::DxfPathStyle, scale: f64) -> Result<Vec<solidcraft_io::DxfShape>> {
+pub(super) fn curve_dxf_shapes(
+    cmd: &str,
+    sk: &Sketch,
+    i: usize,
+    style: solidcraft_io::DxfPathStyle,
+    scale: f64,
+) -> Result<Vec<solidcraft_io::DxfShape>> {
     let pt = |k: usize| sk.point(k).unwrap_or_default() * scale;
     match sk.curves.get(i).map(|c| &c.kind) {
         Some(CurveKind::Line { a, b }) => return Ok(vec![solidcraft_io::DxfShape::Line(pt(*a), pt(*b))]),
@@ -1207,7 +1317,7 @@ fn curve_dxf_shapes(sk: &Sketch, i: usize, style: solidcraft_io::DxfPathStyle, s
         solidcraft_io::path_shapes(solidcraft_io::DxfPath::Open(&segs), style)
     };
     let id = sk.curves.get(i).map_or("?", |c| c.id.as_str());
-    Ok(shapes.map_err(|e| EngineError::Other(format!("sketch.export_dxf: curve {id}: {e}")))?.into_iter().map(|s| s.scaled(scale)).collect())
+    Ok(shapes.map_err(|e| EngineError::Other(format!("{cmd}: curve {id}: {e}")))?.into_iter().map(|s| s.scaled(scale)).collect())
 }
 
 fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1280,6 +1390,55 @@ mod tests {
     use solidcraft_io::Geom2;
 
     use crate::Session;
+
+    #[test]
+    fn a_dxf_that_leaves_the_plane_comes_in_as_a_3d_sketch_when_asked() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n7\n\
+                   0\nPOLYLINE\n70\n8\n0\nVERTEX\n10\n10\n20\n0\n30\n7\n70\n32\n0\nVERTEX\n10\n10\n20\n10\n30\n-3\n70\n32\n0\nSEQEND\n\
+                   0\nPOINT\n10\n5\n20\n5\n30\n5\n0\nENDSEC\n0\nEOF\n";
+        // `three_d: true`: two lines and a point, in a new sketch with 3D Sketch on.
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true})).unwrap();
+        assert_eq!(r["curves"], 3, "{r}");
+        let id = r["sketch"].as_u64().unwrap();
+        assert!(super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
+        // What a 3D import leaves out is counted by type in the reply.
+        let with_extras = dxf.replace(
+            "0\nPOINT",
+            "0\nARC\n10\n0\n20\n0\n40\n1\n50\n0\n51\n90\n0\nCIRCLE\n10\n0\n20\n0\n40\n1\n0\nCIRCLE\n10\n5\n20\n0\n40\n1\n0\nPOINT",
+        );
+        let r = Session::default().execute("sketch.insert_dxf", &json!({"text": with_extras, "three_d": true})).unwrap();
+        assert_eq!(r["curves"], 3, "{r}");
+        let words: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+        assert!(words.iter().any(|w| w.contains("1 ARC and 2 CIRCLE entities are not read in 3D")), "{words:?}");
+        // Without it the drawing is flattened onto the plane as before, and the reply says so.
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        let id = r["sketch"].as_u64().unwrap();
+        assert!(!super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
+        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("three_d")), "{r}");
+    }
+
+    /// Options the 3D import cannot honour are refused, not ignored: a grouped or simplified 3D
+    /// import, and the layer options of a flat one.
+    #[test]
+    fn options_the_import_cannot_honour_are_refused() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n7\n0\nENDSEC\n0\nEOF\n";
+        let refused = |extra: serde_json::Value| {
+            let mut p = json!({"text": dxf});
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            Session::default().execute("sketch.insert_dxf", &p).unwrap_err().to_string()
+        };
+        assert!(refused(json!({"three_d": true, "group": true})).contains("group"));
+        assert!(refused(json!({"three_d": true, "simplify": 0.5})).contains("simplify"));
+        assert!(refused(json!({"layers": ["A"]})).contains("three_d"));
+        assert!(refused(json!({"flatten": 1})).contains("three_d"));
+        // Sized by width, the 3D import takes the same keys as the flat one.
+        let r = Session::default().execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true, "width": 20, "align": "center"})).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+    }
 
     #[test]
     fn dxf_and_svg_round_trip_into_sketches() {
@@ -1920,6 +2079,34 @@ EOF
         // Every point the sketch draws it with lies on the ellipse.
         let worst = sk.polyline(0).iter().map(|p| ((p.x / 10.0).det_powi(2) + (p.y / 5.0).det_powi(2) - 1.0).abs()).fold(0.0, f64::max);
         assert!(worst < 1e-9, "{worst}");
+    }
+
+    /// Bounds count source geometry records, including text and edges collapsed by welding.
+    #[test]
+    fn dxf_block_ellipse_arcs_text_and_welded_lines_account_for_bounds() {
+        // A quarter ellipse needs one exact conic; a whole ellipse stays an ellipse.
+        // The isolated 0.00001 mm line collapses at the default 0.0001 mm weld tolerance.
+        let dxf = format!(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nPROFILE\n10\n0\n20\n0\n\
+             0\nELLIPSE\n10\n0\n20\n0\n11\n10\n21\n0\n40\n0.5\n41\n0\n42\n{}\n\
+             0\nELLIPSE\n10\n30\n20\n0\n11\n10\n21\n0\n40\n0.5\n41\n0\n42\n{}\n\
+             0\nLINE\n10\n50\n20\n0\n11\n50.00001\n21\n0\n\
+             0\nTEXT\n10\n60\n20\n0\n40\n2\n1\nNote\n\
+             0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n\
+             0\nINSERT\n2\nPROFILE\n10\n7\n20\n9\n0\nENDSEC\n0\nEOF\n",
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::TAU,
+        );
+        let mut s = Session::default();
+        let bounds = s.execute("sketch.drawing_bounds", &json!({"text": dxf, "format": "dxf"})).unwrap();
+        assert_eq!(bounds["edges"], 4);
+        let inserted = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        assert_eq!(inserted["curves"], 2);
+        assert_eq!(inserted["texts"], 1);
+        let state = s.model.state();
+        let sk = &state.sketch(inserted["sketch"].as_u64().unwrap()).unwrap().sketch;
+        assert!(sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Conic { .. })));
+        assert!(sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Ellipse { .. })));
     }
 
     const PLATE: &str =

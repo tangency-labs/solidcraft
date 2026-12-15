@@ -4029,6 +4029,28 @@ mod native {
                 assert_eq!(zip["problems"], folder["problems"], "a folder and its zip use the same image checks");
                 actual.push(folder["problems"].clone());
             }
+            // A ribbon group's icon is loaded with the entries' images, so it gets their checks.
+            if kind == "command" {
+                std::fs::write(f.0.join("sample/relative.svg"), br#"<svg viewBox="0 0 64 64"><path d="M8 8H56V56Z"/></svg>"#).unwrap();
+                for (icon, reason) in
+                    [("valid.svg", None), ("relative.svg", Some("path command H is not supported")), ("missing.svg", Some("not found"))]
+                {
+                    m["runtime"]["entries"][0]["input_schema"] = json!({"type":"object"});
+                    m["runtime"]["ribbon_groups"] = json!([{"label":"Group","icon":icon,"entries":["make"]}]);
+                    std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+                    let grouped = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
+                    assert_eq!(grouped["ok"], true, "{grouped}");
+                    let problems = grouped["problems"].as_array().unwrap();
+                    assert_eq!(problems.len(), usize::from(reason.is_some()), "{grouped}");
+                    if let Some(reason) = reason {
+                        assert_eq!(problems[0]["severity"], "warning");
+                        assert_eq!(problems[0]["field"], "runtime.ribbon_groups.0.icon");
+                        assert!(problems[0]["problem"].as_str().unwrap().contains(reason), "{grouped}");
+                    }
+                }
+                m["runtime"].as_object_mut().unwrap().remove("ribbon_groups");
+                std::fs::remove_file(f.0.join("sample/relative.svg")).unwrap();
+            }
             let options: Vec<_> = (0..=images::MAX_IMAGES)
                 .map(|index| {
                     let name = format!("option-{index:02}.svg");
@@ -5019,6 +5041,67 @@ mod importers {
         let refused = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
         assert!(refused.contains("Sample Importer"), "{refused}");
         assert!((total_volume(&mut s) - 1000.0).abs() < 1e-6);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A design's file bytes whose fillet `Round` fails once `broken` suppresses the cut it rounds;
+    /// `Block` and `Extra` (its height `extra`) survive.
+    fn filleted_design(extra: f64, broken: bool) -> Vec<u8> {
+        let mut made = Session::new(solidcraft_doc::Document::new("Bracket"));
+        for (command, params) in [
+            ("solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Block"})),
+            ("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, 15], "operation": "cut", "name": "Pocket"})),
+            ("solid.fillet", json!({"edges": [[2.5, 5, 15]], "radius": 1, "name": "Round"})),
+            ("solid.box", json!({"length": 10, "width": 10, "height": extra, "corner": [40, 0, 0], "operation": "new", "name": "Extra"})),
+        ] {
+            made.execute(command, &params).unwrap();
+        }
+        if broken {
+            made.execute("timeline.suppress", &json!({"feature": "Pocket", "suppressed": true})).unwrap();
+        }
+        assert_eq!(made.model.results.iter().any(|r| r.error.is_some()), broken);
+        solidcraft_io::write_design(&made.doc).unwrap()
+    }
+
+    /// `allow_failing_features` on an importer's link: the opted-in update takes the surviving
+    /// bodies, and neither its read nor the file's digest lets a later default update take them
+    /// unasked, nor keep them once the file is fixed (#31862).
+    #[test]
+    fn update_links_refuses_an_importers_failing_design_again_after_allowing_it() {
+        let (mut s, root) = installed("allow-failing", &[("smp", &["smp"], false)]);
+        let inserted = filleted_design(10.0, false);
+        let file = put(&root, "bracket.smp", &inserted);
+        let comp = s.execute("component.insert_design", &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        let healthy = total_volume(&mut s);
+        assert!(healthy > 8800.0 && healthy < 9000.0, "{healthy}");
+        let changed = |s: &mut Session| s.execute("component.links", &json!({})).unwrap()["links"][0]["changed"].clone();
+        let warned = |reply: &Value| reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("`Round`")));
+        std::fs::write(&file, filleted_design(15.0, true)).unwrap();
+        let refused = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(refused.contains("fix it before linking it"), "{refused}");
+        let allowed = s.execute("component.update_links", &json!({"component": comp, "allow_failing_features": true})).unwrap();
+        assert_eq!(allowed["updated"].as_array().map(Vec::len), Some(1), "{allowed}");
+        assert!(warned(&allowed), "{allowed}");
+        assert!((total_volume(&mut s) - 9500.0).abs() < 1e-6, "{}", total_volume(&mut s));
+        // The link keeps no digest of a file it read with a failing feature: whether the file
+        // changed since is not known.
+        assert_eq!(s.doc.links[&comp].file_sha256, None);
+        assert_eq!(changed(&mut s), Value::Null);
+        let again = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+        assert!(again.contains("fix it before linking it"), "a default update after an opted-in one: {again}");
+        let batch = s.execute("component.update_links", &json!({})).unwrap_err().to_string();
+        assert!(batch.contains("fix it before linking it"), "{batch}");
+        assert!((total_volume(&mut s) - 9500.0).abs() < 1e-6, "the refused update keeps the bodies");
+        let reread = s.execute("component.update_links", &json!({"component": comp, "allow_failing_features": true})).unwrap();
+        assert_eq!(reread["failed"], json!([]), "{reread}");
+        assert!(warned(&reread), "{reread}");
+        // Fixed (back to the very bytes it was inserted from), the design updates by default and
+        // the link takes the file's digest again.
+        std::fs::write(&file, &inserted).unwrap();
+        let fixed = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(fixed["updated"].as_array().map(Vec::len), Some(1), "{fixed}");
+        assert!((total_volume(&mut s) - healthy).abs() < 1e-6, "{}", total_volume(&mut s));
+        assert_eq!(s.doc.links[&comp].file_sha256, Some(solidcraft_doc::DesignLink::file_digest(&inserted)));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6103,6 +6186,9 @@ mod exporters {
         // The flat-face mode is SolidCraft's mesh control too: refused, not dropped (#24520).
         let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "flat_faces": "compact"})).unwrap_err().to_string();
         assert!(e.contains("`flat_faces` is for SolidCraft's own formats"), "{e}");
+        // So is the curved-face mode (#25950): refused, not dropped; absent or null is accepted.
+        let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "curved_faces": "chord"})).unwrap_err().to_string();
+        assert!(e.contains("`curved_faces` is for SolidCraft's own formats"), "{e}");
         assert_eq!(files(&root), ["bracket.smp", "copy.json", "own.json"]);
         // A disabled plugin writes nothing.
         s.disabled_plugins.insert("smp".into());

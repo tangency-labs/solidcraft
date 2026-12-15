@@ -398,3 +398,50 @@ fn tight_corner_face_offsets_in_both_directions() {
         offset_areas[1][0]
     );
 }
+
+/// solidcraft#31383: a 60 x 40 x 25 block with its upright edges and corners rounded off by a
+/// ball, shelled closed. Near the wall at which the insets of two sides first meet, the corner of
+/// the two and the ball's inset was left as two vertices about 2e-5 apart, and at all of these
+/// walls but 1.1 the edge between them was shorter than its tolerance, which the check refuses.
+/// The body is convex, so the cavity is the block and the ball each moved in by the wall; the
+/// volumes are that difference by Simpson's rule over 200 000 slices (`box_ball_volume` in
+/// solidcore's shell tests). The cavity has 36 edges: 8 corners of 3 arcs, 8 straight ones, and
+/// the 4 upright ones where the sides meet. The body goes through its record, as SolidCraft hands
+/// it over; as the boolean leaves it, the two vertices were one.
+#[test]
+fn a_block_rounded_by_a_ball_shells_with_one_vertex_at_each_corner() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::offset::shell_with;
+    use solidcore_ops::{BooleanOp, CheckLevel, Contract};
+    all_fixes();
+    let cases = [
+        (35.75, 1.1, 10073.181115),
+        (35.75, 1.0, 9202.542833),
+        (35.75, 1.2, 10934.874287),
+        (35.5, 1.8, 15868.794726),
+        (36.0, 0.4, 3802.484156),
+        (36.0, 0.5, 4730.023749),
+    ];
+    let mut wrong = Vec::new();
+    for (radius, wall, volume) in cases {
+        let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let ball = make_sphere([0.0, 0.0, 12.5], radius).unwrap();
+        let body = boolean(block, ball, BooleanOp::Intersect).unwrap().unwrap();
+        let body = Body::from_record(&body.to_record().unwrap().0, true)
+            .unwrap()
+            .0;
+        let order = body.to_record().unwrap().1;
+        let [_, skin, _] = body.counts().unwrap();
+        shell_with(&body, &order, &[], -wall, Contract::Closed)
+            .unwrap_or_else(|e| panic!("ball {radius}, wall {wall}: {e}"));
+        let check = body.check(CheckLevel::All).unwrap();
+        let got = body.volume(1e-9).unwrap();
+        let [_, edges, _] = body.counts().unwrap();
+        if !check.is_valid() || (got - volume).abs() > 1e-8 * volume || edges != skin + 36 {
+            wrong.push(format!(
+                "ball {radius}, wall {wall}: {edges} edges, {got} for {volume}, {check}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

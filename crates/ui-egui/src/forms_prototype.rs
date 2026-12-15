@@ -410,6 +410,11 @@ pub(crate) fn resume_document(app: &mut SolveApp) {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(GpuScene::default());
     }
 }
+/// Whether the Form's source curves are being prepared on their worker. Until they are, the
+/// panel's header shows "Updating preview…", and the rows below it move up when that line goes.
+pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
+    curves::busy(app)
+}
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
     selection::drain_region(app);
     repair_entry_tick(app);

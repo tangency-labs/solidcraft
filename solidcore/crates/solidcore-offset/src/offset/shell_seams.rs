@@ -114,8 +114,8 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::torus::Torus;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::seam_turn::{
-    angle_about, control_points, covering_arc, edges_arc, join_across_seam, seam_split, turn_seam,
-    turned_by, widest_gap, SeamSplit,
+    angle_about, control_points, covering_arc, edges_arc, edges_arc_off_axis, join_across_seam,
+    seam_split, turn_seam, turned_by, widest_gap, SeamSplit,
 };
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
@@ -611,12 +611,40 @@ fn placement_with(
         // and cross it when offset inward (e.g. a 270° corner lobe whose concave box-wall edge
         // sits on u = 0°). Turning the surface's seam into the middle of the unused angular gap
         // keeps the offset clear of the seam without creating a seam edge on the face.
+        // On a sphere, an edge to or through a pole (a half ball on a block's side, bounded
+        // by two meridians, one of them on the seam: tangency-labs/solidcraft#31454) has
+        // control points on the axis. A pole is where every meridian meets, the turned seam's
+        // too, as the seam it had: those points hold no angle ([`edges_arc_off_axis`]).
+        // Edges between the poles may cover no more than their meridians, which leave the
+        // face's own half and the other half as gaps of the same width. The seam goes into the
+        // face's own half, as a seam edge runs across any face it has: the shell refuses a face
+        // between two meridians whose seam lies off it (a dimple on the block's +X side, its seam
+        // at 0° outside it) as it does one whose seam is a meridian of its boundary. The point
+        // opposite a point inside the face marks the other half.
+        let sphere = matches!(surface.kind(), SurfaceKind::Sphere(_));
+        let mut off_axis = false;
         for (edges, _) in loop_edges {
             for e in edges {
                 match covered_in_pieces(k, b, &position, e)? {
                     Ok(w) => windows.extend(w),
+                    Err(Leave::LoopNotEnclosed) if sphere => {
+                        match edges_arc_off_axis(k, b, &position, &[e])? {
+                            Some(w) if w.1 < PI => windows.push(w),
+                            Some(_) => return leave(Leave::LoopSpansHalfTurn),
+                            None => return leave(Leave::LoopNotEnclosed),
+                        }
+                        off_axis = true;
+                    }
                     Err(why) => return leave(why),
                 }
+            }
+        }
+        if off_axis {
+            // An error is the caller's to record ([`seams_clear_of_loops`]).
+            let inside = angle_about(&position, face2::calculate_an_internal_point(k, b, f)?);
+            match inside {
+                Some(a) => windows.push(((a + PI).rem_euclid(TURN), 0.0)),
+                None => return leave(Leave::LoopNotEnclosed),
             }
         }
         rim = true;
@@ -1057,5 +1085,65 @@ mod tests {
         let not_restored = seams_back(&mut k, &mut part, &cleared.turned).unwrap();
         assert!(not_restored.is_empty(), "{not_restored:?}");
         assert!(on_cone(&part, cyl_face, &input));
+    }
+
+    /// tangency-labs/solidcraft#31454: a ball of radius 5 with its centre on the side face y =
+    /// -20 of a block, cut from it, leaves a half-ball dimple whose face is bounded by two
+    /// meridians from pole to pole, one of them on the sphere's seam (u = 0°, along +X). The
+    /// meridians' control points at the poles lie on the axis and were not enclosed, so the
+    /// face was left (`LoopNotEnclosed`), and the shell refused the dimple's offset where it met
+    /// the seam (`LoopGapUncertified`). A pole holds no angle: the face covers u in [0°, 180°]
+    /// and its seam is turned into the middle of it, 90°, then back.
+    #[test]
+    fn a_half_ball_dimple_on_a_side_turns_its_seam_onto_the_face() {
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(-30.0, -20.0, 0.0), 60.0, 40.0, 30.0).unwrap();
+        let ball = create_sphere(&mut k, Point3::new(5.0, -20.0, 15.0), 5.0).unwrap();
+        let mut part = boolean_difference(&mut k, block, ball).unwrap();
+        part.refresh_cached_topology();
+        let sphere_face = bp1::faces(&part, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                matches!(
+                    part.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Sphere(_))
+                )
+            })
+            .unwrap();
+        let angle = |part: &Brep| {
+            let Some(SurfaceKind::Sphere(s)) = part
+                .face(sphere_face)
+                .unwrap()
+                .surface
+                .as_ref()
+                .map(Surface::kind)
+            else {
+                panic!("a sphere");
+            };
+            let x = s.base.position().x_axis();
+            crate::math::det::atan2(x.y, x.x).rem_euclid(2.0 * crate::math::PI)
+        };
+        assert!(angle(&part).abs() < 1e-9, "the seam starts along +X");
+
+        let cleared = seams_clear_of_loops(&mut k, &mut part, &[], Clearance::Features).unwrap();
+        assert_eq!(cleared.turned.len(), 1);
+        assert!(cleared.not_cleared.is_empty(), "{:?}", cleared.not_cleared);
+        let want = 0.5 * crate::math::PI; // 90°
+        assert!(
+            (angle(&part) - want).abs() < 1e-3,
+            "turned seam angle {} vs {want}",
+            angle(&part)
+        );
+
+        let not_restored = seams_back(&mut k, &mut part, &cleared.turned).unwrap();
+        assert!(not_restored.is_empty(), "{not_restored:?}");
+        assert!(
+            angle(&part).abs() < 1e-9,
+            "the seam is back along +X: {}",
+            angle(&part)
+        );
     }
 }

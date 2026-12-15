@@ -831,3 +831,20 @@ fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look(
     // Before, it took about 6 s on an Apple M-series laptop; now some milliseconds.
     assert!(took < std::time::Duration::from_secs(2), "the solve took {took:?}");
 }
+
+/// `scope: subassembly` on an occurrence inside a flexible linked subassembly: the slider that
+/// moves the arm joins the base and a copy of the arm, both inside the subassembly, so it moves
+/// as it does for the whole chain (its sides are on the subassembly's occurrence with the base
+/// inside it, and on the arm's copy).
+#[test]
+fn a_subassembly_reach_inside_a_flexible_linked_subassembly_moves_its_joint() {
+    use super::super::{Reach, ReachScope, reach};
+    let doc = two_flexible();
+    let st = ModelState::default();
+    let ask =
+        |scope| Reach { occurrence: 21, point: Vec3::ZERO, to: Vec3::new(105.0, 0.0, 7.0), axis: None, joints: None, path: vec![10, 21], scope };
+    let chain = reach(&doc, &st, &ask(ReachScope::Chain)).expect("the chain moves the arm");
+    let within = reach(&doc, &st, &ask(ReachScope::Subassembly)).expect("so does the subassembly's own joint");
+    assert!(!chain.values.is_empty());
+    assert_eq!(within.values, chain.values);
+}

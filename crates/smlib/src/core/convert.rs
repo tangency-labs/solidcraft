@@ -1038,6 +1038,7 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
                 o.r3(FACE_PLANE_ORIGIN, pos.origin());
                 o.r3(FACE_PLANE_AXIS, pos.z_axis());
                 o.r3(FACE_PLANE_REF_DIRECTION, pos.x_axis());
+                o.r3(FACE_PLANE_Y_AXIS, pos.y_axis());
             }
             SurfaceKind::Cone(c) if c.is_cylinder_class() => {
                 let pos = c.canonical().origin;
@@ -1777,6 +1778,7 @@ fn validate(f: &In<'_>) -> Option<Shape> {
     if !(lens(FACE_PLANE_ORIGIN, 3 * n_p)
         && lens(FACE_PLANE_AXIS, 3 * n_p)
         && lens(FACE_PLANE_REF_DIRECTION, 3 * n_p)
+        && lens(FACE_PLANE_Y_AXIS, 3 * n_p)
         && lens(FACE_CYLINDER_ORIGIN, 3 * n_cy)
         && lens(FACE_CYLINDER_AXIS, 3 * n_cy)
         && lens(FACE_CYLINDER_REF_DIRECTION, 3 * n_cy)
@@ -1800,7 +1802,9 @@ fn validate(f: &In<'_>) -> Option<Shape> {
     }
     let positive = |id: i32, i: usize| f.r(id).get(i).is_some_and(|&r| r > 0.0);
     for i in 0..n_p {
-        if !good_frame(f.r(FACE_PLANE_AXIS), f.r(FACE_PLANE_REF_DIRECTION), i) {
+        if !good_frame(f.r(FACE_PLANE_AXIS), f.r(FACE_PLANE_REF_DIRECTION), i)
+            || !good_frame(f.r(FACE_PLANE_REF_DIRECTION), f.r(FACE_PLANE_Y_AXIS), i)
+        {
             return None;
         }
     }
@@ -2098,11 +2102,37 @@ fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> R
 /// found: the build reads the generator's heights again off the form's ends, and a ring's cone
 /// whose found heights ran from 0 came back from -1e-32, which a round on its edge then refused
 /// ("the fillet is larger than the faces beside its edges allow", #20931's ring at four ribs).
-fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Result<Surface> {
+///
+/// With the cone, whether the form proves it: not where the build refuses it ([`cone_of_arrays`]).
+fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Result<(Surface, bool)> {
     match solidcore_ops::face_surface::analytic_on_written_form(k, nurbs.copy(), &found) {
-        Ok(Some(on_form)) if same_cone(&found, &on_form) => Ok(on_form),
+        Ok(Some(on_form)) if same_cone(&found, &on_form) => Ok((on_form, true)),
         Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
-        Ok(Some(_) | None) | Err(_) => Ok(found),
+        Ok(Some(_)) => Ok((found, true)),
+        Ok(None) | Err(_) => Ok((found, false)),
+    }
+}
+
+/// The cone of the arrays' own numbers (cone `j`'s frame, radius and semi-angle) on the face's
+/// NURBS form, where the kernel proves the form on it
+/// (`solidcore_ops::face_surface::cone_on_written_form`), for a cone
+/// SMLib's test found in the form but the form does not prove ([`cone_on_its_form`]). The test
+/// works the cone back out of the form's points: on a band a hundredth of a millimetre wide 14 m
+/// from the axis (a shell just short of closing a rim chamfer, #29944) its axis came back tilted
+/// 3e-9 rad, 4e-5 off the band's edges at that radius, which the body's own check refused. The
+/// arrays' numbers are the ones the cone was written with. `None` where they name no cone or the
+/// form does not prove it.
+fn cone_of_arrays(k: &Kernel, f: &In<'_>, j: usize, nurbs: &BSplineSurface) -> Result<Option<Surface>> {
+    let numbers = || -> Result<(Axis2Placement, f64, f64)> {
+        // as written: the cone's own placement and signed semi-angle (`Cone::canonical`)
+        let p = placement(get3(f.r(FACE_CONE_ORIGIN), j)?, get3(f.r(FACE_CONE_AXIS), j)?, get3(f.r(FACE_CONE_REF_DIRECTION), j)?)?;
+        Ok((p, get(f.r(FACE_CONE_RADIUS), j)?, rad2deg(get(f.r(FACE_CONE_SEMI_ANGLE), j)?)))
+    };
+    let Ok((placement, base_radius, semi_angle_deg)) = numbers() else { return Ok(None) };
+    match solidcore_ops::face_surface::cone_on_written_form(k, nurbs.copy(), placement, base_radius, semi_angle_deg) {
+        Ok(cone) => Ok(Some(cone)),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
+        Err(_) => Ok(None),
     }
 }
 
@@ -2169,6 +2199,13 @@ fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurf
 fn placement(origin: Point3, z: Vec3, x: Vec3) -> Result<Axis2Placement> {
     let mut p = Axis2Placement::default();
     p.set_canonical(origin, x, z.cross(x)).map_err(|_| bad("a frame that spans no plane"))?;
+    Ok(p)
+}
+
+/// The plane's actual two axes, through the kernel's single canonical-placement policy.
+pub(crate) fn plane_placement(origin: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Result<Axis2Placement> {
+    let mut p = Axis2Placement::default();
+    p.set_canonical(Vec3::from_array(origin), Vec3::from_array(x), Vec3::from_array(y)).map_err(|_| bad("a frame that spans no plane"))?;
     Ok(p)
 }
 
@@ -2450,6 +2487,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
             i_sphere += usize::from(ty == SURFACE_SPHERE_I);
             let j_cyl = i_cyl;
             i_cyl += usize::from(ty == SURFACE_CYLINDER_I);
+            let j_cone = i_cone;
             i_cone += usize::from(ty == SURFACE_CONE_I);
             let j_torus = i_torus;
             i_torus += usize::from(ty == SURFACE_TORUS_I);
@@ -2468,7 +2506,11 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                     None => found,
                 }
             } else if ty == SURFACE_CONE_I {
-                found.map(|cone| cone_on_its_form(k, &nurbs, cone)).transpose()?
+                match found.map(|cone| cone_on_its_form(k, &nurbs, cone)).transpose()? {
+                    // a cone the form does not prove: the arrays' own, where the form proves it
+                    Some((cone, false)) => Some(cone_of_arrays(k, f, j_cone, &nurbs)?.unwrap_or(cone)),
+                    found => found.map(|(cone, _)| cone),
+                }
             } else {
                 found
             };
@@ -2493,7 +2535,11 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         } else if ty == SURFACE_PLANE_I {
             let j = i_plane;
             i_plane += 1;
-            let p = placement(get3(f.r(FACE_PLANE_ORIGIN), j)?, get3(f.r(FACE_PLANE_AXIS), j)?, get3(f.r(FACE_PLANE_REF_DIRECTION), j)?)?;
+            let p = plane_placement(
+                get3(f.r(FACE_PLANE_ORIGIN), j)?.to_array(),
+                get3(f.r(FACE_PLANE_REF_DIRECTION), j)?.to_array(),
+                get3(f.r(FACE_PLANE_Y_AXIS), j)?.to_array(),
+            )?;
             // its domain is restricted below without changing its parameterisation
             Surface::from(Plane::create_canonical(&p).map_err(sc("SmPlane::CreateCanonical"))?)
         } else if ty == SURFACE_CYLINDER_I {

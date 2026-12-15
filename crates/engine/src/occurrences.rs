@@ -250,11 +250,15 @@ pub(crate) struct PlacementIndex {
     components: std::collections::HashSet<u64>,
     /// Each placement path already named: its bodies' world names.
     placed: std::collections::HashMap<Vec<u64>, std::sync::Arc<[OccurrenceBody]>>,
+    /// The design's name index, made when a placement asked for on its own is first named
+    /// ([`PlacementIndex::bodies_alone`]).
+    names: Option<solidcraft_doc::WorldNameIndex>,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// How many name indexes [`PlacementIndex::bodies_at`] has made on this thread (tests).
+    /// How many name indexes [`PlacementIndex::bodies_at`] and [`PlacementIndex::bodies_alone`] have
+    /// made on this thread (tests).
     pub(crate) static NAME_INDEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -323,6 +327,7 @@ impl PlacementIndex {
             bodies,
             components: doc.components.iter().map(|c| c.id).collect(),
             placed: std::collections::HashMap::new(),
+            names: None,
         }
     }
 
@@ -354,6 +359,33 @@ impl PlacementIndex {
             .unwrap_or(&empty)
             .iter()
             .map(|source| OccurrenceBody { source: source.clone(), world: names.name(source, component, path) })
+            .collect();
+        if self.placed.len() < PLACEMENT_PATHS_CACHED {
+            self.placed.insert(path.to_vec(), bodies.clone());
+        }
+        bodies
+    }
+
+    /// [`PlacementIndex::bodies_at`] for one placement asked for on its own (each row of the
+    /// Browser asks for its placement after a change): named with the index's own name index,
+    /// made once for the index, where making one for each placement cost the placements times
+    /// the design (a frame of over 120 ms on a 1000-body assembly).
+    fn bodies_alone(&mut self, path: &[u64], component: u64) -> std::sync::Arc<[OccurrenceBody]> {
+        if let Some(bodies) = self.placed.get(path) {
+            return bodies.clone();
+        }
+        let names = self.names.get_or_insert_with(|| {
+            #[cfg(test)]
+            NAME_INDEXES.with(|n| n.set(n.get() + 1));
+            solidcraft_doc::WorldNameIndex::new(&self.doc, &self.state)
+        });
+        let empty = Vec::new();
+        let bodies: std::sync::Arc<[OccurrenceBody]> = self
+            .bodies
+            .get(&component)
+            .unwrap_or(&empty)
+            .iter()
+            .map(|source| OccurrenceBody { source: source.clone(), world: names.name(&self.doc, source, component, path) })
             .collect();
         if self.placed.len() < PLACEMENT_PATHS_CACHED {
             self.placed.insert(path.to_vec(), bodies.clone());
@@ -774,8 +806,7 @@ impl Session {
             component = o.component;
         }
         let leaf = leaf?;
-        let (doc, state) = (index.doc.clone(), index.state.clone());
-        let bodies = index.bodies_at(path, component, &mut None, &doc, &state).to_vec();
+        let bodies = index.bodies_alone(path, component).to_vec();
         let leaf = &index.doc.occurrences[leaf];
         Some(OccurrencePlacement {
             occurrence: leaf.id,

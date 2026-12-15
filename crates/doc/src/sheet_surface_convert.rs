@@ -1685,15 +1685,20 @@ fn read_surfaces(
                 let n = probe(f).map_or(Vec3::default(), |s| s.out(p));
                 [n.z, n.y, n.x, p.z, p.y, p.x]
             };
-            let larger = |x: usize, y: usize| {
-                let (ax, ay) = (face_area(x), face_area(y));
-                if (ax - ay).abs() > 1e-9 * ax.max(ay) {
-                    ax.total_cmp(&ay)
-                } else {
-                    facing(x).partial_cmp(&facing(y)).unwrap_or(std::cmp::Ordering::Equal)
-                }
-            };
-            (0..count).filter_map(|f| thin(f).map(|d| (f, d))).max_by(|x, y| larger(x.0, y.0))
+            let faces: Vec<(usize, f64)> = (0..count).filter_map(|f| thin(f).map(|d| (f, d))).collect();
+            let keys = faces.iter().map(|&(f, _)| {
+                let [nz, ny, nx, pz, py, px] = facing(f);
+                [face_area(f), nz, ny, nx, pz, py, px]
+            });
+            // Each in turn, a number as far from another as rounding allows: a plate stood on its
+            // edge by a turn of 90 degrees has an up of about 6e-17 on one side and -6e-17 on the
+            // other, which is not a side facing more up.
+            highest(keys.collect(), |i, top| match i {
+                0 => 1e-9 * top.abs(),
+                1..=3 => 1e-9,
+                _ => tol,
+            })
+            .and_then(|i| faces.get(i).copied())
         }
     };
     if recognizing && first_thin.is_none() {
@@ -2256,10 +2261,17 @@ fn read_surfaces(
     }
     refuse_unread()?;
     // Measuring: the body's own thickness, each modelled bend's inside radius, and the face the
-    // walk started on, whose side is the sheet's surface.
+    // walk started on, whose side is the sheet's surface. The point given is inside that face, off
+    // its edges: given back as the face, it names that face and no other (a point of an edge
+    // names whichever of the two faces there rounding puts first).
     let Some(rule) = rule.as_ref() else {
         let radii = modelled.iter().map(|m| m.inside).collect();
-        let surface = crate::apply_point(to_world, face_point(&q, start).unwrap_or_default());
+        let inner = || -> Option<Vec3> {
+            let (chart, _) = charts.get(start)?.as_ref()?;
+            let shape = probe(start)?;
+            Some(chart_point(&shape.surface(), &shape.frame()?, chart.interior_point()))
+        };
+        let surface = crate::apply_point(to_world, inner().or_else(|| face_point(&q, start)).unwrap_or_default());
         return Ok(Reading::Measured(SheetMeasure { thickness: t, radii, surface }));
     };
 
@@ -2918,24 +2930,37 @@ fn read_surfaces(
     // signed area from its own lines and arcs: none, or less, is no material. Refused by name
     // before any solid is sewn from it. A planar panel's outline runs counter-clockwise in the
     // flat as in its chart; a roll's is not read here.
+    // Each face is named as well as given by a point (#29448): the point is on the face's edge,
+    // which the face beside it shares (a thin block's side's is on its corner with the next
+    // side), so given back as `skip` it may leave out that face instead; the name finds this one.
+    let named = |faces: &[usize]| -> String {
+        let names: Vec<String> = faces.iter().filter_map(|f| face_names.get(*f)).map(|n| format!("`{n}`")).collect();
+        if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) }
+    };
     let planar = |i: usize| model.panels.get(i).is_some_and(|p| p.surface == Surface::Plane);
-    let gone: Vec<String> = development
+    let gone: Vec<usize> = development
         .panels
         .iter()
         .enumerate()
         .filter(|(i, flat)| planar(*i) && flat.as_ref().is_some_and(|f| f.region.outer.signed_area() <= 0.0))
-        .map(|(i, _)| format!("the panel from the face at {}", at(order.get(i).and_then(|f| face_point(&q, *f)).unwrap_or_default())))
+        .map(|(i, _)| i)
+        .collect();
+    let gone_faces: Vec<usize> = gone.iter().filter_map(|i| order.get(*i).copied()).collect();
+    let gone: Vec<String> = gone
+        .iter()
+        .map(|i| format!("the panel from the face at {}", at(order.get(*i).and_then(|f| face_point(&q, *f)).unwrap_or_default())))
         .collect();
     if let [rest @ .., last] = gone.as_slice() {
         let list = if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) };
+        let names = named(&gone_faces);
         // A body that is sheet metal already, as a plate (#22938), is Recognize's: said first,
         // with the thickness Recognize reads.
         let advice = match (!recognizing).then(|| measure_sheet_body(mb, None, &[], to_world)) {
             Some(Ok(m)) => format!(
-                "The body is sheet metal {:.3} mm thick already: Recognize it instead, or skip those faces, or use a thinner rule",
+                "The body is sheet metal {:.3} mm thick already: Recognize it instead, or skip those faces{names}, or use a thinner rule",
                 m.thickness
             ),
-            _ => "Skip those faces, or use a thinner rule".to_owned(),
+            _ => format!("Skip those faces{names}, or use a thinner rule"),
         };
         return err(format!(
             "{list}: the rips round each leave it no material, the rule's {t:.3} mm mitred in from its edges past each other. {advice}"
@@ -2974,11 +2999,19 @@ fn read_surfaces(
             Part::Bend(j) => format!("the bend at {}", at(conversion.edges.get(j).copied().unwrap_or_default())),
         };
         if let Some((x, y, m)) = shared {
+            let panels: Vec<usize> = [x, y]
+                .into_iter()
+                .filter_map(|p| match p {
+                    Part::Panel(i) => conversion.faces.get(i).copied(),
+                    Part::Bend(_) => None,
+                })
+                .collect();
             return err(format!(
-                "{} and {} overlap at {}: each is the rule's {t:.3} mm behind its face, and their material meets there. Skip one of the faces, or convert under a thinner rule",
+                "{} and {} overlap at {}: each is the rule's {t:.3} mm behind its face, and their material meets there. Skip one of the faces{}, or convert under a thinner rule",
                 name(x),
                 name(y),
-                at(m)
+                at(m),
+                named(&panels)
             ));
         }
         let said: Vec<String> =
@@ -3777,6 +3810,19 @@ pub(crate) fn cylinder_chart_in(b: &Body, q: &Query, f: usize, host: usize, tol:
     let shape = Shape::Cylinder { origin, axis, e1, e2, radius, inward };
     let sag = (b.size() * 1e-4).max(1e-4);
     face_chart(b, q, &shape, f, sag, tol).ok().map(|(r, _)| r)
+}
+
+/// The place in `keys` of the highest key, compared value by value: at each, the keys within
+/// `slack` of the highest still left stay. Measured from that top value, not from one key to the
+/// next, so the answer does not depend on the order of `keys`; the last of those left.
+fn highest<const N: usize>(keys: Vec<[f64; N]>, slack: impl Fn(usize, f64) -> f64) -> Option<usize> {
+    let mut left: Vec<(usize, [f64; N])> = keys.into_iter().enumerate().collect();
+    for i in 0..N {
+        let value = |k: &[f64; N]| k.get(i).copied().unwrap_or_default();
+        let top = left.iter().map(|(_, k)| value(k)).max_by(f64::total_cmp)?;
+        left.retain(|(_, k)| top - value(k) <= slack(i, top));
+    }
+    left.last().map(|(at, _)| *at)
 }
 
 /// A point of face `f`: halfway along the first edge of its outer loop.
@@ -5871,6 +5917,16 @@ impl SurfaceSheet {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_highest_key_is_the_same_in_any_order() {
+        // Each is within the slack of its neighbour on the first value, the ends are not.
+        let keys = [[0.0, 100.0], [0.75, 50.0], [1.5, 0.0]];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let at = super::highest(order.iter().map(|&k| keys[k]).collect(), |_, _| 1.0);
+            assert_eq!(at.map(|i| order[i]), Some(1), "{order:?}");
+        }
+    }
+
     use cad_geom::det::DetMath;
     use std::cell::Cell;
     use std::f64::consts::PI;

@@ -191,6 +191,22 @@ impl FaceSurface {
     }
 }
 
+/// The points of face `face` of `body`'s exact surface nearest each of `points`, in order: on the
+/// surface as it runs over the face's parameter box, not held to its trims, each searched from
+/// the middle of that box ([`FaceSurface::closest_point`]); `None` for a point with no nearest.
+/// A body another kernel holds is answered by that kernel; its record is read (counted where
+/// this is asked from, [`crate::record_reads`]) only when that kernel gives no answer.
+///
+/// # Errors
+/// The kernel's refusal, in its words: a face past the body's, a record it cannot convert, a
+/// face whose (u, v) are not the kernel's.
+#[track_caller]
+pub fn face_surface_points(body: &crate::Body, face: usize, points: &[[f64; 3]]) -> Result<Vec<Option<[f64; 3]>>, QueryRefused> {
+    match which(OpKind::Query) {
+        Which::Solidcore => body.face_surface_points(face, points).map_err(|e| QueryRefused(e.to_string())),
+    }
+}
+
 /// Whether face `face` of `record` has a NURBS form that turns its normal against the face's own
 /// (a shell's side is then read `forward != turns`). `Some(false)` without a form; `None` where
 /// the form does not evaluate or the record has no such face.
@@ -249,5 +265,31 @@ mod tests {
             assert_eq!(routed.closest_point([1.0, 1.0, 1.0], guess), Solidcore.face_surface_closest(&direct, [1.0, 1.0, 1.0], guess));
         }
         assert_eq!(FaceSurface::of(b.record(), 99).unwrap_err(), Solidcore.face_surface(b.record(), 99).unwrap_err());
+    }
+
+    /// The points of a face's surface nearest given points, on a body a kernel outside the tree
+    /// holds, are that kernel's: each face's answers, for points whose feet lie on the faces, are
+    /// those of a face of solidcore's box of the same corners, and the probe is never asked for a
+    /// record.
+    #[test]
+    fn face_surface_points_of_a_probe_box_are_its_kernels() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let (lo, hi) = ([0.0, 0.0, 0.0], [10.0, 20.0, 30.0]);
+        let held = crate::Body::held(std::sync::Arc::new(ProbeBox::new(lo, hi).unwrap()));
+        let solid = crate::box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
+        // Within the box on every axis, so each point's foot on a face's plane lies on the face: how far
+        // a plane's parameter box reaches past its face is each kernel's own.
+        let points = [[5.0, 10.0, 15.0], [2.0, 3.0, 4.0], [9.0, 19.0, 29.0], [1.0, 18.0, 0.5]];
+        let per_face = |b: &crate::Body| {
+            let mut all: Vec<Vec<[i64; 3]>> = (0..6)
+                .map(|f| face_surface_points(b, f, &points).unwrap().into_iter().map(|p| p.unwrap().map(|x| (x * 1e6).round() as i64)).collect())
+                .collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(per_face(&held), per_face(&solid));
+        assert!(face_surface_points(&held, 6, &points).is_err(), "a face past the body's is refused");
+        let probe = held.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
+        assert_eq!(probe.exports(), 0, "the router asked the probe for a record");
     }
 }

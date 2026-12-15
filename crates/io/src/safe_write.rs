@@ -44,7 +44,6 @@ pub(crate) fn cancelled() -> bool {
 /// written (on Unix it is created no more open than they are), so a private design is never
 /// readable by others part way through a save; failing to set them fails the write.
 fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permissions>) -> std::io::Result<fs::File> {
-    let watch = solidcraft_kernel::watch::current();
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -70,7 +69,7 @@ fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permi
         });
         #[cfg(not(unix))]
         let kept = Ok(());
-        kept.and_then(|_| write_chunks(&mut f, bytes, report, watch.as_deref())).and_then(|_| flush(&f)).map(|()| f)
+        kept.and_then(|_| write_chunks(&mut f, bytes, report, Destination::NewFile)).and_then(|_| flush(&f)).map(|()| f)
     };
     if written.is_err() {
         let _ = fs::remove_file(path);
@@ -78,17 +77,22 @@ fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permi
     written
 }
 
-/// Write `bytes` to `f` a [`CHUNK`] at a time, stopping when `watch` is cancelled and, with
-/// `report`, telling it how far the write is.
-fn write_chunks(f: &mut fs::File, bytes: &[u8], report: bool, watch: Option<&dyn solidcraft_kernel::watch::Watch>) -> std::io::Result<()> {
+enum Destination {
+    NewFile,
+    InPlace,
+}
+
+/// Both destinations report progress. Only a new file can be discarded on Cancel.
+fn write_chunks(f: &mut fs::File, bytes: &[u8], report: bool, destination: Destination) -> std::io::Result<()> {
+    let watch = solidcraft_kernel::watch::current();
     let mut done = 0usize;
     bytes.chunks(CHUNK).try_for_each(|chunk| {
-        if watch.is_some_and(|w| w.cancelled()) {
+        if matches!(destination, Destination::NewFile) && watch.as_ref().is_some_and(|w| w.cancelled()) {
             return Err(cancelled_error());
         }
         f.write_all(chunk)?;
         done = done.saturating_add(chunk.len());
-        if report && let Some(w) = watch {
+        if report && let Some(w) = &watch {
             w.progress("writing", done, bytes.len());
         }
         Ok(())
@@ -395,9 +399,12 @@ fn document_portal_grant_parent(path: &Path, runtime_dir: Option<&Path>) -> bool
 /// Write `bytes` directly to `path`, for virtual filesystems like the XDG document portal
 /// that refuse creating temporary files beside the target (#23097).
 fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<fs::File> {
-    let watch = solidcraft_kernel::watch::current();
+    // Opening the portal file truncates it. This is the last safe point to cancel.
+    if cancelled() {
+        return Err(cancelled_error());
+    }
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
-    write_chunks(&mut f, bytes, report, watch.as_deref())?;
+    write_chunks(&mut f, bytes, report, Destination::InPlace)?;
     f.set_len(bytes.len() as u64)?;
     flush(&f)?;
     Ok(f)
@@ -2046,6 +2053,41 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(fs::read(&path).unwrap(), b"short new content");
         assert!(stale_temps(&path).is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cancelling_before_a_portal_write_keeps_the_previous_file() {
+        let directory = fresh_dir("portal-cancel-before");
+        let path = directory.join("plate.step");
+        fs::write(&path, b"previous export").unwrap();
+        let watch = watched(1);
+        watch.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let result = solidcraft_kernel::watch::watching(watch, || write_atomic(&path, b"replacement", false));
+        SIMULATE_PORTAL.with(|p| p.set(false));
+
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&path).unwrap(), b"previous export");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cancelling_after_the_first_portal_chunk_finishes_the_replacement() {
+        let directory = fresh_dir("portal-cancel-during");
+        let path = directory.join("plate.step");
+        fs::write(&path, b"previous export").unwrap();
+        let bytes = vec![7u8; CHUNK + 1];
+        let watch = watched(CHUNK);
+
+        SIMULATE_PORTAL.with(|p| p.set(true));
+        let result = solidcraft_kernel::watch::watching(watch.clone(), || write_atomic(&path, &bytes, false));
+        SIMULATE_PORTAL.with(|p| p.set(false));
+
+        result.unwrap();
+        assert_eq!(watch.reported.lock().unwrap().first(), Some(&("writing", CHUNK, bytes.len())));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
         fs::remove_dir_all(directory).unwrap();
     }
 

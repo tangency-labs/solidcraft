@@ -107,3 +107,54 @@ fn barrel_shell_opens_either_or_both_caps_and_refuses_a_vanished_cavity() {
         assert!(shell(&barrel, &[Vec3::ZERO], thickness).is_err());
     }
 }
+
+/// Issue #32126: shelling an open box whose cavity is narrow relative to the box size
+/// must succeed across scales and placements with exact analytical volume.
+#[test]
+fn issue_32126_shell_open_narrow_cavity_on_large_block() {
+    let cases = [
+        ("60k far cavity 0.02", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.02),
+        ("60k origin cavity 0.02", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.02),
+        ("60k far cavity 0.03", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.03),
+        ("60k origin cavity 0.03", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.03),
+        ("60k far cavity 0.04", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.04),
+        ("60k origin cavity 0.04", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.04),
+        ("60k far cavity 0.05", [100_000.0, -200_000.0, 50_000.0], [60_000.0, 40_000.0, 25_000.0], 0.05),
+        ("60k origin cavity 0.05", [0.0, 0.0, 0.0], [60_000.0, 40_000.0, 25_000.0], 0.05),
+        ("4k far cavity 0.003", [100_000.0, -200_000.0, 50_000.0], [6_000.0, 4_000.0, 2_500.0], 0.003),
+        ("4k origin cavity 0.003", [0.0, 0.0, 0.0], [6_000.0, 4_000.0, 2_500.0], 0.003),
+    ];
+    let mut failures = Vec::new();
+    for (label, corner, size, cavity) in cases {
+        let [a, b, c] = size;
+        let t = 0.5 * (b - cavity);
+        let lo = Vec3::new(corner[0], corner[1], corner[2]);
+        let hi = Vec3::new(corner[0] + a, corner[1] + b, corner[2] + c);
+        let blk = box_solid(lo, hi).unwrap();
+        let top = Vec3::new(corner[0] + 0.5 * a, corner[1] + 0.5 * b, corner[2] + c);
+        let shelled = match shell(&blk, &[top], t) {
+            Ok(s) => s,
+            Err(e) => {
+                failures.push(format!("{label}: shell failed: {e}"));
+                continue;
+            }
+        };
+        let sb = smlib_body(&shelled).unwrap();
+        let report = sb.check(solidcraft_smlib::CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            failures.push(format!("{label}: check failed: {}", report.text));
+            continue;
+        }
+        let full_vol = a * b * c;
+        let want_cavity = (a - 2.0 * t) * (b - 2.0 * t) * (c - t);
+        let got = sb.volume(1e-7).unwrap();
+        let got_cavity = full_vol - got;
+        let tol = 1e-6 * want_cavity;
+        // Sanity check that an unchanged box cannot pass the cavity-volume bound.
+        assert!(want_cavity > tol, "{label}: tolerance {tol} exceeds cavity {want_cavity}");
+        if !got.is_finite() || (got_cavity - want_cavity).abs() > tol {
+            failures.push(format!("{label}: cavity={got_cavity:.6} vs want={want_cavity:.6} (tol={tol:.6})"));
+        }
+    }
+    assert!(failures.is_empty(), "#32126 failures:\n{}", failures.join("\n"));
+}

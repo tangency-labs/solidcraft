@@ -18,5 +18,6 @@ use crate::{Body, Result};
 /// # Errors
 /// The kernel's refusal (a face it cannot offset, offsets it cannot stitch).
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::OffsetFaces);
     solidcraft_kernel_solidcore::surfaces::offset_faces(body, picked, distance, tolerance)
 }

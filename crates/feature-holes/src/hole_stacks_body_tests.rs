@@ -17,7 +17,7 @@ fn a_mirrored_hole_is_still_a_bore() {
     let mirrored = transform_matrix(&holed, mirror).unwrap();
     let o = crate::hole_stacks_data::Options { touching: 0.05, axis_tolerance: 0.1, slots: false, diameters: Vec::new() };
     for (what, body, x) in [("source", &holed, 20.0), ("mirrored", &mirrored, -20.0)] {
-        let Ok(read) = hole_stacks(&[body.record()], &o) else { panic!("{what}: hole stacks refused") };
+        let Ok(read) = hole_stacks(&[body], &o) else { panic!("{what}: hole stacks refused") };
         assert_eq!(read.lone.len(), 1, "{what}: {:?}", read.lone);
         let h = &read.lone[0];
         assert!((h.at.x - x).abs() < 1e-6 && (h.at.y - 20.).abs() < 1e-6, "{what}: {h:?}");

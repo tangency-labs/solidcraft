@@ -188,6 +188,50 @@ fn faces_and_edges_measure_by_index_without_a_point() {
     }
 }
 
+/// An edge and a face, or an edge and a plane, measure the angle between the edge and the face's
+/// plane: 0° for an edge that runs along it, 90° for one square to it, and the slope's own angle
+/// for a slope, in either order. It was the angle to the face's normal: an edge lying in a face
+/// read 90°.
+#[test]
+fn an_edge_and_a_face_measure_the_angle_between_the_edge_and_the_faces_plane() {
+    let mut s = Session::default();
+    // A wedge 40 long and 30 high under a 3-4-5 slope, extruded 10 deep along Z.
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [0, 30]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10}));
+    // The face on y = 0 and the one on z = 0.
+    let floor = flat(&s, |p| p.y.abs() < 1e-9);
+    let base = flat(&s, |p| p.z.abs() < 1e-9);
+    // On z = 0: the edge along X, the edge along Y and the slope; and the edge along Z at the origin.
+    let along_x = edge(&s, |p| p.z.abs() < 1e-9 && p.y.abs() < 1e-9);
+    let along_y = edge(&s, |p| p.z.abs() < 1e-9 && p.x.abs() < 1e-9);
+    let slope = edge(&s, |p| p.z.abs() < 1e-9 && (3.0 * p.x + 4.0 * p.y - 120.0).abs() < 1e-9);
+    let along_z = edge(&s, |p| p.x.abs() < 1e-9 && p.y.abs() < 1e-9);
+    let xz = json!({"type": "plane", "name": "XZ"});
+    // The slope rises 30 over 40: atan(3/4) from y = 0.
+    let rise = 0.75f64.det_atan().to_degrees();
+    for (face, line, want) in [
+        (&floor, &along_x, 0.0),
+        (&floor, &along_y, 90.0),
+        (&floor, &slope, rise),
+        (&floor, &along_z, 0.0),
+        (&base, &along_x, 0.0),
+        (&base, &along_y, 0.0),
+        (&base, &slope, 0.0),
+        (&base, &along_z, 90.0),
+        (&xz, &along_x, 0.0),
+        (&xz, &along_y, 90.0),
+        (&xz, &slope, rise),
+        (&xz, &along_z, 0.0),
+    ] {
+        for items in [vec![face.clone(), line.clone()], vec![line.clone(), face.clone()]] {
+            let r = measure(&mut s, items);
+            assert!(close(&r["angle_deg"], want, 1e-8), "{face} {line}: {r}");
+        }
+    }
+}
+
 #[test]
 fn separate_and_duplicate_lines_keep_the_undirected_angle() {
     let mut s = Session::default();
@@ -975,6 +1019,114 @@ fn a_sketch_ellipse_measures_its_true_length() {
     let tilted = tilted["curves"][0].as_str().unwrap().to_string();
     let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": tilted})]);
     assert!(close(&r["items"][0]["length_mm"], ellipse_perimeter(7.0, 3.0), 1e-6), "{r}");
+}
+
+/// A sketch ellipse's distance to a line is the ellipse's own, not its drawn polyline's (#22981).
+/// The ellipse has semi-axes 500 and 100; the line has unit normal (cos 30°, sin 30°) at offset
+/// 500, so it lies 500 − √(500²·cos²30° + 100²·sin²30°) = 500 − √190000 from it (the ellipse's
+/// support function). The polyline's corners miss the touching point and read up to 0.26 mm far.
+/// Against a face, whose exact distance the ellipse can't give yet, the reply says it is
+/// approximate.
+#[test]
+fn a_sketch_ellipse_measures_its_exact_distance_to_a_line() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e =
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [500, 0], "minor_radius": 100}))["curves"][0].as_str().unwrap().to_string();
+    let (nx, ny) = (3f64.sqrt() / 2.0, 0.5);
+    let (foot, along) = ([500.0 * nx, 500.0 * ny], [-ny * 300.0, nx * 300.0]);
+    let line = run(&mut s, "sketch.line", json!({"points": [[foot[0] - along[0], foot[1] - along[1]], [foot[0] + along[0], foot[1] + along[1]]]}));
+    let line = line["curves"][0].as_str().unwrap_or_else(|| panic!("{line}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "sketch_curve", "id": line})]);
+    let want = 500.0 - 190_000f64.sqrt();
+    assert!(close(&r["distance_mm"], want, 1e-9), "{r}: want {want}");
+    assert!(r.get("closest_exact").is_none(), "{r}");
+    let from = &r["from"];
+    let (x, y) = (from[0].as_f64().unwrap(), from[1].as_f64().unwrap());
+    assert!((x * x / 250_000.0 + y * y / 10_000.0 - 1.0).abs() < 1e-12, "{r}: the near point lies on the ellipse");
+    // The other way round reads the same.
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": line}), json!({"type": "sketch_curve", "id": e})]);
+    assert!(close(&r["distance_mm"], want, 1e-9), "{r}: want {want}");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [600, -5, -5], "body_name": "Block"}));
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "face", "body": "Block", "point": [600, 0, 0]})]);
+    assert!(close(&r["distance_mm"], 100.0, 0.5), "{r}");
+    assert_eq!(r["closest_exact"], false, "{r}");
+    assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate")), "{r}");
+}
+
+/// A sketch ellipse whose distance is the same all the way round can't have its search's bound
+/// closed within the split cap: a round ellipse of radius 10 against a circle of radius 20 about
+/// the same centre is 10 from it everywhere. The distance is still right, and the reply says it
+/// isn't proved, with how much lower it could be.
+#[test]
+fn a_sketch_ellipse_search_that_cannot_close_says_it_is_approximate() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 10}))["curves"][0].as_str().unwrap().to_string();
+    let c = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    let c = c["curves"][0].as_str().unwrap_or_else(|| panic!("{c}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "sketch_curve", "id": c})]);
+    assert!(close(&r["distance_mm"], 10.0, 1e-9), "{r}");
+    assert_eq!(r["closest_exact"], false, "{r}");
+    assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate") && n.contains("mm less")), "{r}");
+}
+
+/// An arc 0.5e-3 rad short of a full turn is measured as an arc, not as the whole circle. The
+/// ellipse (semi-axes 10 and 4, centred at (5, 0)) comes nearest a whole circle of radius 20
+/// about the origin at (20, 0), 5 away; the arc's missing piece is centred there, so the arc
+/// comes nearest at an end, (20·cos 0.25e-3, ±20·sin 0.25e-3), and the distance is that end's
+/// to the ellipse (Eberly's), a little over 5. Exact.
+#[test]
+fn a_sketch_ellipse_against_an_arc_just_short_of_a_full_turn_measures_the_arc() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center": [5, 0], "major": [15, 0], "minor_radius": 4}))["curves"][0].as_str().unwrap().to_string();
+    let half: f64 = 0.25e-3;
+    let (c, sn) = (cad_geom::det::cos(half), cad_geom::det::sin(half));
+    let (start, end) = ([20.0 * c, 20.0 * sn], [20.0 * c, -20.0 * sn]);
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": start, "end": end}));
+    let arc = arc["curves"][0].as_str().unwrap_or_else(|| panic!("{arc}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "sketch_curve", "id": arc})]);
+    let ellipse = cad_geom::ellipse_distance::Ellipse {
+        center: cad_values::Vec3::new(5.0, 0.0, 0.0),
+        u: cad_values::Vec3::new(10.0, 0.0, 0.0),
+        v: cad_values::Vec3::new(0.0, 4.0, 0.0),
+    };
+    let tip = cad_values::Vec3::new(start[0], start[1], 0.0);
+    let want = cad_geom::vec_geom::Vec3Geom::dist(ellipse.nearest(tip), tip);
+    assert!(want > 5.0 + 1e-9, "{want}: the end is further than the whole circle's 5");
+    assert!(close(&r["distance_mm"], want, 1e-9), "{r}: want {want}");
+    assert!(r.get("closest_exact").is_none(), "{r}");
+}
+
+/// A measure whose ellipse search is cancelled stops promptly and says so. A round sketch
+/// ellipse against a concentric circle is the same distance all round, the search's slowest case
+/// (it runs to its split limit); with the watch over the work saying stop, the measure is
+/// refused as cancelled, well before the search could finish.
+#[test]
+fn a_cancelled_ellipse_measure_returns_promptly() {
+    struct Stop;
+    impl solidcraft_kernel::watch::Watch for Stop {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 10}))["curves"][0].as_str().unwrap().to_string();
+    let c = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    let c = c["curves"][0].as_str().unwrap_or_else(|| panic!("{c}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let items = json!({"items": [{"type": "sketch_curve", "id": e}, {"type": "sketch_curve", "id": c}]});
+    let started = std::time::Instant::now();
+    let r = solidcraft_kernel::watch::watching(std::sync::Arc::new(Stop), || s.execute("inspect.measure", &items));
+    let took = started.elapsed();
+    assert!(matches!(r, Err(crate::EngineError::Cancelled(_))), "{r:?}");
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
 }
 
 /// #2668: a translated plate with an off-centre bore has a mass centre that moves away

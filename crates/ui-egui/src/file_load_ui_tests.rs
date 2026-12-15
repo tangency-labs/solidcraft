@@ -3050,3 +3050,61 @@ fn measure_the_frame_watcher() {
     println!("MEASURE window_frame_us without={frame_off:.0} with={frame_on:.0}");
     println!("MEASURE lines_written_by_ending_frames={written}");
 }
+
+/// Each file kind opens at its own starting point (owner, 2026-12-10), the extension alone
+/// deciding: a `.scasm` in Assemble mode, a `.scprt` in modelling on the MODEL tab, a `.scdwg` on
+/// its drawing's sheet, and a `.sc` as before. Nothing is locked by kind: Finish Assemble leaves
+/// the mode and the assembly takes geometry commands like any design.
+#[test]
+fn each_file_kind_opens_at_its_own_starting_point() {
+    let dir = scratch("file-kind-start");
+    let save = |name: &str| {
+        let path = dir.join(name).to_string_lossy().into_owned();
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        if name.ends_with(".scprt") {
+            s.execute("drawing.create", &json!({})).unwrap();
+            s.execute("drawing.save_file", &json!({"path": dir.join("plate.scdwg").to_string_lossy()})).unwrap();
+            s.execute("file.save", &json!({})).unwrap();
+        }
+        path
+    };
+    let (plain, part, assembly) = (save("plain.sc"), save("plate.scprt"), save("frame.SCASM"));
+    let drawing = dir.join("plate.scdwg").to_string_lossy().into_owned();
+    let open = |path: &str| {
+        let mut w = Win::new();
+        w.app.home.open = false;
+        // Left on another tab, as the design before it may leave the ribbon.
+        w.app.ui.tab = "INSPECT".into();
+        w.app.open_path_async(path);
+        frames_until(&mut w, "the open finishes", |app| !app.file_load.busy());
+        for _ in 0..3 {
+            w.frame(vec![]);
+        }
+        w
+    };
+
+    let w = open(&plain);
+    assert!(!w.app.session.assembling() && !crate::drawing_workspace::active(&w.app), "a .sc starts as before");
+    assert_eq!(w.app.ui.tab, "INSPECT", "a .sc keeps the tab it found");
+
+    let w = open(&part);
+    assert!(!w.app.session.assembling() && !crate::drawing_workspace::active(&w.app));
+    assert_eq!(w.app.ui.tab, "MODEL", "a part starts modelling");
+
+    let mut w = open(&assembly);
+    assert!(w.app.session.assembling(), "an assembly starts in Assemble mode, whatever the extension's case");
+    assert_eq!(w.app.ui.tab, crate::workspace::ASSEMBLE_MODE_TAB);
+    w.app.run("assemble.finish", json!({})).unwrap();
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert_eq!(w.app.ui.tab, "ASSEMBLE", "Finish goes back to the ASSEMBLE tab");
+    w.app.run("solid.box", json!({"length": 2, "width": 2, "height": 2})).expect("nothing is locked by kind");
+
+    let w = open(&drawing);
+    assert!(crate::drawing_workspace::active(&w.app) && w.app.session.open_drawing.is_some(), "a drawing file starts on its sheet");
+    assert!(!w.app.session.assembling());
+    let _ = std::fs::remove_dir_all(&dir);
+}

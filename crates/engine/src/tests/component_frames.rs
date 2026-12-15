@@ -645,3 +645,26 @@ fn primitive_axis_letter_and_vector_agree_in_turned_component() {
         "cone letter axis {cone_letter:?} must match vector axis {cone_vector:?}"
     );
 }
+
+/// #31231: an Extrude From a face whose name two bodies share follows that face when an earlier
+/// height changes, rather than ask for it to be picked again.
+#[test]
+fn extrude_from_a_face_two_bodies_name_follows_it_when_its_height_changes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [-20, 0], "corner": [-10, 5]}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [20, 0], "corner": [30, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "h", "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [-20, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "5", "operation": "join", "from": [-20, 0, 10]}));
+    let top = |s: &Session| s.model.state().bodies.iter().map(|b| b.mesh().bounds().max.z).fold(f64::MIN, f64::max);
+    assert!((top(&s) - 15.0).abs() < 1e-6);
+    for height in [14.0, 8.0] {
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": height.to_string()}));
+        assert!((top(&s) - (height + 5.0)).abs() < 1e-6, "top {} at h {height}", top(&s));
+    }
+}

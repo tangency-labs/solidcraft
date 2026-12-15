@@ -2302,6 +2302,27 @@ fn print_is_the_whole_drawings_pdf() {
     }
 }
 
+/// #31807: a sheet left out of printing (`excluded.print`) is not in Print's PDF, from the command
+/// and from the app's own print; an export still writes every sheet. With every sheet left out,
+/// Print refuses.
+#[test]
+fn print_leaves_out_the_sheets_not_printed() {
+    let (mut s, first, _) = front_and_top();
+    let second = run(&mut s, "drawing.sheet.add", json!({"excluded": {"print": true}}))["sheet"].clone();
+    let folder = Folder::new("drawing-print-excluded");
+    let path = folder.path("Drawing.pdf");
+    let printed = run(&mut s, "drawing.print", json!({"path": path}));
+    assert_eq!(printed["pages"], json!([ids::encode(first)]), "only the printed sheet: {printed}");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(super::print_pdf(&mut s).unwrap().bytes, bytes, "the app's print: the same bytes");
+    let (exported, _) = export_file(&mut s, json!({"format": "pdf"}));
+    assert_eq!(exported["pages"], json!([ids::encode(first), second]), "an export writes every sheet: {exported}");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(first), "excluded": {"print": true}}));
+    let message = s.execute("drawing.print", &json!({"path": path})).unwrap_err().to_string();
+    assert!(message.contains("every sheet is left out of printing"), "{message}");
+    assert!(super::print_pdf(&mut s).unwrap_err().to_string().contains("every sheet is left out of printing"));
+}
+
 /// What `drawing.check` lists as outside the sheet: for one sheet, or for every sheet.
 fn check_outside(s: &mut Session, sheet: Option<u64>) -> Value {
     let reply = run(s, "drawing.check", sheet.map_or_else(|| json!({}), |sheet| json!({"sheet": ids::encode(sheet)})));
