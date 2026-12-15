@@ -631,6 +631,14 @@ impl Drawing {
         })
     }
 
+    /// The effective profile for inspection, with a refusal when a newer file's profile was retained unread.
+    pub fn readable_drafting_profile(&self) -> Result<&DraftingProfile> {
+        if self.newer_file.as_ref().is_some_and(|file| file.has_unread_profile()) {
+            return Err(DocError::Invalid("the drafting profile was saved by a newer SolidCraft; update SolidCraft to read it".into()));
+        }
+        Ok(self.drafting_profile())
+    }
+
     /// Number presentation for dimensions in their resolved length unit.
     pub fn dimension_number_format(&self, units: &str) -> NumberFormat {
         let profile = self.drafting_profile();

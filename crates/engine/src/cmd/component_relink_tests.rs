@@ -4939,6 +4939,70 @@ fn relink_sync_names_batch_updates_placed_combine_tool_after_freeing_label() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A body the linked design renamed is another body to the link, and what was set on it here
+/// goes with the old one. Update Links, Relink and opening a design saved without link bodies say
+/// so, naming the body and what was lost, and say nothing about a body nothing was set on.
+#[test]
+fn update_and_relink_say_which_overrides_a_renamed_linked_body_took_with_it() {
+    for how in ["update", "relink", "open"] {
+        let relink = how == "relink";
+        let dir = folder(&format!("lost-overrides-{how}"));
+        let file = dir.join("src.sc");
+        let mut source = Session::default();
+        for (i, name) in ["Pin", "Cap", "Nut"].into_iter().enumerate() {
+            run(&mut source, "solid.box", json!({"length": 10 + i, "width": 10, "height": 10, "corner": [i * 100, 0, 0], "body_name": name}));
+        }
+        run(&mut source, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let component = run(&mut s, "component.insert_design", json!({"path": file}))["component"].clone();
+        run(&mut s, "material.assign", json!({"bodies": ["Pin"], "material": "Brass"}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Pin"], "color": "#010203"}));
+
+        let host = dir.join("host.sc");
+        if how == "open" {
+            run(&mut s, "file.save", json!({"path": host, "linked_bodies": false}));
+        }
+        run(&mut source, "body.rename", json!({"body": "Pin", "name": "Stud"}));
+        run(&mut source, "body.rename", json!({"body": "Cap", "name": "Lid"}));
+        let changed = dir.join(if relink { "changed.sc" } else { "src.sc" });
+        run(&mut source, "file.save", json!({"path": changed}));
+        let reply = match how {
+            "relink" => run(&mut s, "component.relink", json!({"component": component, "path": changed})),
+            "open" => run(&mut Session::default(), "doc.open", json!({"path": host})),
+            _ => run(&mut s, "component.update_links", json!({})),
+        };
+        let warnings: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let lost: Vec<&&str> = warnings.iter().filter(|w| w.contains("set on it here")).collect();
+        assert_eq!(lost.len(), 1, "{how}: {warnings:?}");
+        assert!(
+            lost[0].contains("no body called `Pin` now") && lost[0].contains("material and appearance set on it here were removed"),
+            "{how}: {warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A linked custom material whose definition was edited here is a local override though its name
+/// is the one the link brought; one left alone is not.
+#[test]
+fn update_links_says_an_edited_custom_material_went_with_a_renamed_linked_body() {
+    for edited in [true, false] {
+        let dir = folder(&format!("lost-custom-{edited}"));
+        let file = dir.join("src.sc");
+        let mut source = properties_part(&file, "Alloy", Some(3.0), [12, 34, 56]);
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": file}));
+        if edited {
+            s.doc_mut().user_materials.iter_mut().find(|m| m.name == "Alloy").unwrap().density = 4.0;
+        }
+        run(&mut source, "body.rename", json!({"body": "Cube", "name": "Block"}));
+        run(&mut source, "file.save", json!({}));
+        let warnings = run(&mut s, "component.update_links", json!({}))["warnings"].to_string();
+        assert_eq!(warnings.contains("the material set on it here was removed"), edited, "edited {edited}: {warnings}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// Bodies the design left unnamed take the file's name, numbered in build order (`src`,
 /// `src (2)`). Deleting one in the design passes its number on, so the numbers say nothing about
 /// which body is which: the host's references must stay on the bodies their faces and design
