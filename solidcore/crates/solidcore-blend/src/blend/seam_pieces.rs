@@ -83,7 +83,8 @@
 //! pieces of any length, 0.0005 mm too, where the form that cuts the rim runs away from it. Only
 //! where that form comes back over the blend's cross-section at the split point ([`section_cut`])
 //! does the blend end on the next piece, and is refused: the plain split point is taken out then,
-//! and the ball's seam turned (solidcraft#32241).
+//! and the ball's seam turned (solidcraft#32241). A plain split point on any other picked rim is
+//! left: a rod's end rounded by its length has the rod's foot just within the cross-section.
 //!
 //! **A piece that is not picked.** Where a picked edge ends at a seam split's vertex and its
 //! curve runs on into a piece that is not picked ([`across_seam_split`]), the split is joined
@@ -708,6 +709,8 @@ fn pieces(
                     Some((n, split)) => (n, Some(split), None),
                     None => match seam_touch(k, b, e, at, tol_deg)? {
                         Some((n, f)) => (n, None, Some(f)),
+                        // on a ball's rim only: a rod's rim holds its pieces (solidcraft#26082)
+                        None if !on_ball(b, e)? => continue,
                         None => match across_split_point(k, b, e, at, tol_deg)? {
                             Some(n) => (n, None, None),
                             None => continue,
@@ -1399,6 +1402,20 @@ fn split_of(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSplit>> {
         Err(c) if c.is_cancelled() => Err(c),
         Err(_) => Ok(None),
     }
+}
+
+/// Whether a face of edge `e` is a ball's.
+///
+/// # Errors
+/// Those of the topology walks.
+fn on_ball(b: &Brep, e: EdgeId) -> Result<bool> {
+    for f in edge::faces(b, e, None)? {
+        let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
+        if matches!(kind, Some(SurfaceKind::Sphere(_))) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether edge `x` lies between two faces on cones, or two on spheres.

@@ -168,3 +168,23 @@ fn a_rim_cut_by_a_ball_blends_past_the_points_the_balls_rim_is_split_at() {
     }
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// A square tongue rounded to a rod as thick as it is long, its end rounded by the rod's radius:
+/// half a ball, a quarter from each of the rod's four faces. No ball's rim, so its pieces are not
+/// joined where the rod's foot comes within the round's reach (#26082).
+#[test]
+fn a_rod_tongues_end_rounds_to_a_quarter_ball_from_each_of_its_faces() {
+    let r = 0.85;
+    let tab = box_solid(Vec3::new(16.5, 5.55, 0.0), Vec3::new(21.1, 11.95, 3.0)).unwrap();
+    let tongue = box_solid(Vec3::new(17.95, 4.7, 0.9), Vec3::new(19.65, 5.55, 2.6)).unwrap();
+    let part = boolean(&tab, &tongue, BoolOp::Union).unwrap().unwrap();
+    let sides = [[19.65, 2.6], [17.95, 2.6], [17.95, 0.9], [19.65, 0.9]].map(|[x, z]| Vec3::new(x, 5.125, z));
+    let rod = fillet(&part, &tangent_chain(&part, &sides).unwrap(), r).unwrap();
+    let end = tangent_chain(&rod, &[Vec3::new(18.8, 4.7, 2.6)]).unwrap();
+    let b = fillet(&rod, &end, r).unwrap();
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+    let (v, want) = (crate::measure(&b).unwrap().volume, 4.6 * 6.4 * 3.0 + 2.0 / 3.0 * PI * r * r * r);
+    assert!((v - want).abs() < 1e-6, "{v} for {want}");
+    // the flat end is gone, the four rod faces are the ball's quarters
+    assert_eq!((rod.face_count(), b.face_count()), (11, 10));
+}

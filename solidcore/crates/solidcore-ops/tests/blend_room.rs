@@ -668,8 +668,7 @@ fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
 /// thousands of polls). With the edge support's spine and normal fan evaluated in closed form:
 /// - the two-cylinder case is refused as `TooLarge` (`RailLeavesFace`) naming the exact
 ///   farthest rim point `(12, 14) + 20 * (1, -14) / sqrt(197)` with few polls;
-/// - the box + two-cylinder case, the same solid (the box lies inside the wide cylinder), is
-///   refused the same way with few polls, wherever its rims are split (#32240);
+/// - the box + two-cylinder case is refused as `TooLarge` (`CornerNotBuilt`) with few polls;
 /// - both leave the body unchanged.
 #[test]
 fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
@@ -779,14 +778,14 @@ fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
             matches!(
                 refused,
                 Err(Error::TooLarge {
-                    why: Some(RoomReason::RailLeavesFace),
+                    why: Some(RoomReason::CornerNotBuilt),
                     ..
                 })
             ),
-            "box+cyl1+cyl2: expected TooLarge(RailLeavesFace), got {refused:?}"
+            "box+cyl1+cyl2: expected TooLarge(CornerNotBuilt), got {refused:?}"
         );
         let polls = counted.polls().unwrap();
-        assert!(polls < 30_000, "box+cyl1+cyl2 refusal made {polls} polls");
+        assert!(polls < 15_000, "box+cyl1+cyl2 refusal made {polls} polls");
         assert_eq!(body.volume(1e-12).unwrap().to_bits(), before.to_bits());
     }
 }
