@@ -155,7 +155,8 @@ per span only where the span counts are what tells the region from another bound
 curves; else it names each curve once, so a parameter that changes how many spans a free curve is
 flattened into keeps the pick, and the pick falls back as a loop of lines, arcs and circles does. A pick saved span by span whose curves
 each make one stretch of its loop, three curves or more, is still found after such a change: by
-the order of those curves round the loop, when exactly one profile has that order. The region
+the order of those curves round the loop, when exactly one profile has that order (also a loop
+with an offset's output, which only older versions saved span by span). The region
 across a free curve, bounded by the same curves the other way round, never stands for it. Any
 other free-curve pick saved span by span (as older versions saved them) keeps its exact meaning:
 after such a change it is an error until the profile is picked again. Commands still check a pick with the exact rule, so a curve list that names no profile is

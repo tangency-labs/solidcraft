@@ -55,8 +55,10 @@ use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
+use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
 use crate::surface::extend::{Continuity, SideExtension};
 use crate::surface::side::BoxSide;
+use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
@@ -91,6 +93,49 @@ pub const GROWTH: f64 = 1.0 + REACH;
 /// sides of the box it crosses: a curve bulging past a side between two samples by less than
 /// its sag there, `(L / 32)^2 / (8 r)` for a curve `L` long curving at radius `r`, is missed.
 const SAMPLES: u32 = 32;
+
+/// A proved bound on how far `piece` (a moved edge's piece, [`offset_by_pieces`]) strays from `s`
+/// over `dom` ([`curve_surface_gap_bound_within`], held to `tol`: past it, infinite), or `None`
+/// where it is not enclosed: a kernel that skips its proofs ("Certify geometry" off), a
+/// procedural blend (its net, which the bound reads, only approximates the definition it
+/// evaluates by), a surface with no net the bound takes, or a piece the bisection cannot
+/// close. Each `None` is counted ([`Kernel::moved_edges_unproved`]).
+fn moved_edge_gap(
+    k: &Kernel,
+    s: &Surface,
+    dom: &Extent2d,
+    piece: &BSplineCurve,
+    tol: f64,
+) -> Result<Option<f64>> {
+    let mut own = s;
+    while let SurfaceKind::OffsetSurface(o) = own.kind() {
+        own = o.base_surface();
+    }
+    let gap = if k.uncertified() || matches!(own.kind(), SurfaceKind::ProceduralBlend(_)) {
+        None
+    } else {
+        let span = piece.natural_interval();
+        curve_surface_gap_bound_within(
+            k,
+            s,
+            dom,
+            piece,
+            [span.min(), span.max()],
+            GAP_BOUND_FLOOR * tol,
+            [tol, tol],
+            true,
+        )?
+    };
+    if gap.is_none() {
+        k.work_counters.add_moved_edge_unproved();
+    }
+    Ok(gap)
+}
+
+/// The fraction of the tolerance below which the proved bound on a moved edge's distance from
+/// its surface stops tightening ([`offset_by_pieces`]: the bound is held to the tolerance, so a
+/// hundredth of it is the scale asked).
+const GAP_BOUND_FLOOR: f64 = 1.0e-2;
 
 fn unsupported(reason: &'static str) -> SolidError {
     SolidError::Unsupported {
@@ -135,7 +180,8 @@ impl Trim {
 ///   that never meets the moved edge within [`REACH`] times the distance (parallel to it, or at
 ///   a shallow angle), neighbours that meet the moved edge the wrong way round, a grown trim
 ///   that crosses the face's own outline, runs past the surface's continuation, or that the
-///   kernel's check refuses;
+///   kernel's check refuses; a moved edge proved farther than the body's tolerance from the
+///   surface;
 /// - `NotConverged`: the offset or a geodesic not within a tenth of the body's tolerance;
 /// - those of the extension ([`Surface::extended_sides`], refused past a pole, an apex or a
 ///   full turn, or a weight that vanishes), of the lifts, the intersections and the face
@@ -357,9 +403,13 @@ fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Result<bool> {
 /// `s` continued past each side of `sides` by `distance` as `how` says, by the kernel's one
 /// entry for it ([`Surface::extended_sides`]: a side that closes or is a point left, a cone,
 /// sphere or torus continued by its own net); where it refuses naming a shorter distance every
-/// side reaches, continued that far (the grown trim is checked against it). Given back its
-/// analytic kind where it has one ([`Surface::copy_and_add_analytics`], as the extension past a
-/// whole side is).
+/// side reaches, continued that far (the grown trim is checked against it). An analytic source
+/// (a plane, cone, sphere, torus, surface of revolution or extrusion, a ball patch, or an
+/// offset of one) is given back its analytic kind where it has one
+/// ([`Surface::copy_and_add_analytics`], as the extension past a whole side is). Any other (a
+/// B-spline) is given back as extended: the recogniser only samples it
+/// ([`crate::surface::plane::Plane::is_nurb_surface_plane`]'s ten points, a 7 by 7 grid of
+/// parameters), so a spline with a bump between the samples would come back a plane without it.
 fn grown(
     k: &Kernel,
     s: &Surface,
@@ -375,13 +425,34 @@ fn grown(
         }) if reach > 0.0 && reach < distance => s.extended_sides(k, sides, how, reach)?,
         Err(e) => return Err(e),
     };
-    if e.sides
-        .iter()
-        .any(|x| matches!(x, SideExtension::Extended(_) | SideExtension::UpToLimit(_)))
+    if analytic_source(s)
+        && e.sides
+            .iter()
+            .any(|x| matches!(x, SideExtension::Extended(_) | SideExtension::UpToLimit(_)))
     {
         e.surface.copy_and_add_analytics(k)
     } else {
         Ok(e.surface)
+    }
+}
+
+/// Whether `s` is of an analytic kind ([`grown`]): a plane, cone, sphere, torus, surface of
+/// revolution or extrusion, a ball patch (a sphere's), or an offset of one.
+fn analytic_source(s: &Surface) -> bool {
+    match s.kind() {
+        SurfaceKind::Plane(_)
+        | SurfaceKind::Cone(_)
+        | SurfaceKind::Sphere(_)
+        | SurfaceKind::Torus(_)
+        | SurfaceKind::SurfOfRevolution(_)
+        | SurfaceKind::SurfOfExtrusion(_)
+        | SurfaceKind::BallPatch(_) => true,
+        SurfaceKind::OffsetSurface(o) => analytic_source(o.base_surface()),
+        SurfaceKind::BSpline(_)
+        | SurfaceKind::ProceduralBlend(_)
+        | SurfaceKind::CurveBounded(_)
+        | SurfaceKind::Step(_)
+        | SurfaceKind::SrfInVolume(_) => false,
     }
 }
 
@@ -603,7 +674,10 @@ fn corner(
 
 /// `curve` over `ivl` offset `distance` along `s` (over `dom`) to `side` ([`geodesic_offset`]),
 /// within a tenth of `tol` (measured at each span's middle and quarter points against the
-/// geodesics shot there, [`geodesic_offset_between`]: not proved): piece by piece between the curve's knots where it is at most once
+/// geodesics shot there, [`geodesic_offset_between`]: not proved), and each piece whose distance
+/// from `s` is enclosed ([`moved_edge_gap`]) proved within `tol` of it over its whole length: the
+/// face is built again from it, so a piece proved off the surface between the points measured
+/// is refused (one not enclosed is taken on the measured gaps, and counted): piece by piece between the curve's knots where it is at most once
 /// differentiable (as many as its degree less one: a rational circle's quarters, a cubic fit's
 /// Hermite joints), each piece interpolated on its own (an interpolating cubic does not converge
 /// across a jump in the curve's second derivative), joined end to end on the curve's own
@@ -666,6 +740,15 @@ fn offset_by_pieces(
         let CurveKind::BSpline(piece) = off.curve.kind() else {
             return Err(unsupported("a geodesic offset that is not a B-spline"));
         };
+        // the face is built again from this curve: proved within the tolerance of the surface
+        // all along, not only where it was measured (a bump of the surface between the
+        // stations and the points read leaves an interpolant through them off it there);
+        // where the gap cannot be enclosed, taken on the measured gaps as before
+        if moved_edge_gap(k, s, dom, piece, tol)?.is_some_and(|g| g > tol) {
+            return Err(unsupported(
+                "a moved edge proved farther than the body's tolerance from the surface",
+            ));
+        }
         pieces.push(piece.clone());
     }
     // consecutive pieces meet: each is within a tenth of the tolerance of the geodesics' ends,
@@ -903,6 +986,86 @@ mod tests {
 
     const TOL: f64 = 1e-6;
     const PI: f64 = std::f64::consts::PI;
+
+    /// The bicubic B-spline sheet over x and y in [0, 10] (its parameters u = x / 10 and
+    /// v = y / 10), 20 even spans each way, each control point at its Greville abscissae (so the
+    /// surface is the plane z = 0: linear precision), the control point (18, 9) raised `bump` in
+    /// z. That point's basis lives on u in [0.75, 0.95] and v in [0.3, 0.5] and peaks at 2/3 each
+    /// way at their middles (a uniform cubic's), so the sheet rises 4/9 of `bump` at (8.5, 4).
+    fn sheet_with_bump(bump: f64) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let spans = 20_u32;
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..spans).map(|i| f64::from(i) / f64::from(spans)));
+        knots.extend([1.0; 4]);
+        let greville: Vec<f64> = (0..knots.len() - 4)
+            .map(|i| (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0)
+            .collect();
+        let pw: Vec<Vec<CPoint>> = greville
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                greville
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &y)| {
+                        let z = if (i, j) == (18, 9) { bump } else { 0.0 };
+                        CPoint::new(10.0 * x, 10.0 * y, z, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let n = greville.len() - 1;
+        let r = knots.len() - 1;
+        Surface::from(BSplineSurface::from_data(n, n, 3, 3, r, r, &pw, &knots, &knots).unwrap())
+    }
+
+    /// [`sheet_with_bump`] with a bump of 1e-3 (the sheet 4.4e-4 above z = 0 at (8.5, 4)),
+    /// continued 3 past every side as itself, as the trim's probe is: the bump lies between
+    /// every point the analytic recogniser samples on the continued box, which read it as the
+    /// plane z = 0. A B-spline is given back as extended, so the continuation keeps the source's
+    /// net and the bump with it; the flat sheet stays a B-spline too.
+    #[test]
+    fn a_spline_with_a_bump_between_the_samples_keeps_it() {
+        let k = Kernel::default();
+        let bumped = sheet_with_bump(1e-3);
+        let top = bumped.evaluate_point(&k, Point2::new(0.85, 0.4)).unwrap();
+        assert!(
+            top.distance(Point3::new(8.5, 4.0, 4.0e-3 / 9.0)) <= 1e-12,
+            "{top:?}"
+        );
+        // what the recogniser makes of the continuation: the plane z = 0, without the bump
+        let e = bumped
+            .extended_sides(&k, &BoxSide::ALL, Continuity::Natural, 3.0)
+            .unwrap();
+        let read = e.surface.copy_and_add_analytics(&k).unwrap();
+        assert!(
+            matches!(read.kind(), SurfaceKind::Plane(_)),
+            "{:?}",
+            read.kind()
+        );
+        let out = grown(&k, &bumped, &BoxSide::ALL, Continuity::Natural, 3.0).unwrap();
+        assert!(
+            matches!(out.kind(), SurfaceKind::BSpline(_)),
+            "{:?}",
+            out.kind()
+        );
+        let (uv, gap) = foot(&k, &out, &out.natural_uv_domain_with_nurb(&k).unwrap(), top).unwrap();
+        assert!(gap <= 1e-12, "{gap} at {uv:?}");
+        let flat = grown(
+            &k,
+            &sheet_with_bump(0.0),
+            &BoxSide::ALL,
+            Continuity::Natural,
+            3.0,
+        )
+        .unwrap();
+        assert!(
+            matches!(flat.kind(), SurfaceKind::BSpline(_)),
+            "{:?}",
+            flat.kind()
+        );
+    }
 
     /// The surface of the half cylinder of radius 10 about z, from (10, 0) over (0, 10) to
     /// (-10, 0) (u 0 to 180 degrees), 20 high (v 0 to 20); as its exact B-spline form with
@@ -1835,5 +1998,145 @@ mod tests {
             }
             other => panic!("{:?}", other.map(|_| ())),
         }
+    }
+
+    /// The cubic B-spline sheet over x in [-2, 18] and y in [0, 10] (its parameters x and y: each
+    /// control point at its Greville abscissae, so the surface is the plane z = 0, linear
+    /// precision), with knots at the integers and a run of knots 0.02 apart at x 8.30 to 8.38
+    /// and 0.04 apart at y 6.92 to 7.08 (7 one of the integers), the one control point whose
+    /// basis lives on exactly that box raised `bump` in z. Its basis peaks at 2/3 in each direction (a
+    /// uniform cubic's), so the surface rises 4/9 of `bump` at (8.34, 7) and is z = 0 off the box.
+    fn narrow_bump_sheet(bump: f64) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let clamped = |lo: f64, hi: f64, extra: &[f64]| {
+            let mut inner: Vec<f64> = ((lo as i32 + 1)..(hi as i32)).map(f64::from).collect();
+            inner.extend_from_slice(extra);
+            inner.sort_by(f64::total_cmp);
+            let mut u = vec![lo; 4];
+            u.extend(inner);
+            u.extend([hi; 4]);
+            u
+        };
+        let u = clamped(-2.0, 18.0, &[8.30, 8.32, 8.34, 8.36, 8.38]);
+        let v = clamped(0.0, 10.0, &[6.92, 6.96, 7.04, 7.08]);
+        let greville = |t: &[f64]| -> Vec<f64> {
+            (0..t.len() - 4)
+                .map(|i| (t[i + 1] + t[i + 2] + t[i + 3]) / 3.0)
+                .collect()
+        };
+        let (gu, gv) = (greville(&u), greville(&v));
+        // the control point whose basis spans 8.30 to 8.38 (and 6.92 to 7.08): its first knot
+        let iu = u.iter().position(|&x| x == 8.30).unwrap();
+        let iv = v.iter().position(|&x| x == 6.92).unwrap();
+        let pw: Vec<Vec<CPoint>> = gu
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                gv.iter()
+                    .enumerate()
+                    .map(|(j, &y)| {
+                        let z = if i == iu && j == iv { bump } else { 0.0 };
+                        CPoint::new(x, y, z, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        Surface::from(
+            BSplineSurface::from_data(
+                gu.len() - 1,
+                gv.len() - 1,
+                3,
+                3,
+                u.len() - 1,
+                v.len() - 1,
+                &pw,
+                &u,
+                &v,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The line y = 5 from x = 0 to 16 on [`narrow_bump_sheet`], moved 2 across it to its left
+    /// (+y about the normal +z): the geodesic offset is the line y = 7, z = 0, built through 17
+    /// stations at the integers and measured at the spans' middles and quarter points, every
+    /// one off the bump's box (8.30 to 8.38). On the flat sheet it is accepted. With a bump of
+    /// 1e-4 (the sheet 4.4e-5 above the line at x = 8.34, 44 tolerances) the measured gaps
+    /// still pass (each within a tenth of the tolerance, which alone accepted it before) but the
+    /// curve is not within the tolerance of the surface: refused, not built into a face off it.
+    #[test]
+    fn a_moved_edge_off_its_surface_between_the_points_read_is_refused() {
+        let k = Kernel::default();
+        let edge = line([0.0, 5.0, 0.0], [16.0, 5.0, 0.0]);
+        let ivl = edge.natural_interval();
+        let flat = narrow_bump_sheet(0.0);
+        let dom = flat.natural_uv_domain_with_nurb(&k).unwrap();
+        let moved = offset_by_pieces(&k, &flat, &dom, &edge, &ivl, 2.0, Side::Left, TOL).unwrap();
+        let p = moved.evaluate_point(&k, 0.52125).unwrap();
+        assert!(p.distance(Point3::new(8.34, 7.0, 0.0)) <= 1e-9, "{p:?}");
+        // its gap was enclosed (proved), not taken on the measured gaps alone
+        assert_eq!(k.work_counters.moved_edges_unproved(), 0);
+
+        let bumped = narrow_bump_sheet(1e-4);
+        let dom = bumped.natural_uv_domain_with_nurb(&k).unwrap();
+        let top = bumped.evaluate_point(&k, Point2::new(8.34, 7.0)).unwrap();
+        assert!((top.z - 4.0e-5 / 0.9).abs() <= 1e-12, "{top:?}");
+        // what was measured passes: the offset through the stations, its gaps at the spans'
+        // middles and quarter points within a tenth of the tolerance
+        let off =
+            geodesic_offset(&k, &bumped, &dom, &edge, &ivl, 2.0, Side::Left, 0.1 * TOL).unwrap();
+        let between = geodesic_offset_between(
+            &k,
+            &bumped,
+            &dom,
+            &edge,
+            &ivl,
+            &off,
+            2.0,
+            Side::Left,
+            0.1 * TOL,
+        )
+        .unwrap();
+        assert!(
+            off.worst.max(between) <= 0.1 * TOL,
+            "{} {between}",
+            off.worst
+        );
+        // the curve runs 4.4e-5 under the bump
+        let under = off.curve.evaluate_point(&k, 0.52125).unwrap();
+        assert!(under.distance(top) >= 40.0 * TOL, "{under:?} {top:?}");
+        assert!(matches!(
+            offset_by_pieces(&k, &bumped, &dom, &edge, &ivl, 2.0, Side::Left, TOL),
+            Err(SolidError::Unsupported { .. })
+        ));
+    }
+
+    /// A moved edge whose bound the bisection stops open (its budget, forced here with
+    /// [`crate::query::curve_surface_gap::with_depth_cap`]) is not enclosed: taken on its
+    /// measured gaps and counted, not refused as proved off the surface (#32004 review). The arch
+    /// `z = h - c (x - 8)^2` over x 0..16 at y = 7 on the flat [`narrow_bump_sheet`], its top a
+    /// picometre under the tolerance, is proved within it; stopped at the first pieces, each still
+    /// open past the tolerance, it is `None`, counted once.
+    #[test]
+    fn a_moved_edge_whose_bound_is_stopped_open_is_unproved_not_refused() {
+        let k = Kernel::default();
+        let flat = narrow_bump_sheet(0.0);
+        let dom = flat.natural_uv_domain_with_nurb(&k).unwrap();
+        let (h, c) = (TOL - 1e-12, 1e-9);
+        let net = [
+            CPoint::new(0.0, 7.0, h - 64.0 * c, 1.0),
+            CPoint::new(8.0, 7.0, h + 64.0 * c, 1.0),
+            CPoint::new(16.0, 7.0, h - 64.0 * c, 1.0),
+        ];
+        let arch =
+            BSplineCurve::from_data(3, 2, 5, 2, &net, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let proved = moved_edge_gap(&k, &flat, &dom, &arch, TOL).unwrap();
+        assert!(proved.is_some_and(|g| g <= TOL), "{proved:?}");
+        assert_eq!(k.work_counters.moved_edges_unproved(), 0);
+        let stopped = crate::query::curve_surface_gap::with_depth_cap(0, || {
+            moved_edge_gap(&k, &flat, &dom, &arch, TOL)
+        });
+        assert_eq!(stopped.unwrap(), None);
+        assert_eq!(k.work_counters.moved_edges_unproved(), 1);
     }
 }

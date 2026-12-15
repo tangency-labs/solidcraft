@@ -1182,8 +1182,18 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         let p = e.params();
         let (a, z) = (rid(p.get(1), "edge start").ok()?, rid(p.get(2), "edge end").ok()?);
-        let curve = entity(self.ex, rid(p.get(3), "edge curve").ok()?).ok()?;
-        (a != z && curve.name() == "LINE" && self.at_one_point(a, z)).then_some((a, z))
+        let mut curve = entity(self.ex, rid(p.get(3), "edge curve").ok()?).ok()?;
+        // Wrapped as `edge_geometry` unwraps it: a surface curve by its 3D curve, a trimmed one by
+        // its basis.
+        for _ in 0..=MAX_NESTING {
+            if curve.is_complex()
+                || !matches!(curve.name(), "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "BOUNDED_SURFACE_CURVE" | "TRIMMED_CURVE")
+            {
+                break;
+            }
+            curve = entity(self.ex, rid(curve.params().get(1), "wrapped curve").ok()?).ok()?;
+        }
+        (a != z && !curve.is_complex() && curve.name() == "LINE" && self.at_one_point(a, z)).then_some((a, z))
     }
 
     /// Whether VERTEX_POINTs `a` and `z` of the file are written at one point (their
