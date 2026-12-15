@@ -846,23 +846,27 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
     let pa = Prepared::new(k, &a, origin)?;
     let pb = Prepared::new(k, &b, origin)?;
     let normals = planar_face_normals(&a, &b)?;
+    let mut ceiling = f64::INFINITY;
     // Both bodies enclose each penetrating point. Along a common normal,
     // the thinner overlap of their supporting slabs limits either directed depth.
     for &normal in &normals {
         k.check_cancelled(OP)?;
         let (Some((a0, a1)), Some((b0, b1))) = (
-            prepared_extent_along(k, &pa, normal)?,
-            prepared_extent_along(k, &pb, normal)?,
+            depth_extent_along(k, &a, &pa, normal)?,
+            depth_extent_along(k, &b, &pb, normal)?,
         ) else {
             continue;
         };
         let overlap = cad_geom::interval::round_up((a1 - b0).min(b1 - a0)).max(0.0);
-        if overlap <= tol {
-            return Ok((0.0, overlap));
+        ceiling = ceiling.min(overlap);
+        if ceiling <= tol {
+            return Ok((0.0, ceiling));
         }
     }
-    let a_depth = directed_penetration(k, &mut a, &pa, &mut b, &pb, &normals, tol, 0.0)?;
-    let b_depth = directed_penetration(k, &mut b, &pb, &mut a, &pa, &normals, tol, a_depth.0)?;
+    let a_depth = directed_penetration(k, &mut a, &pa, &mut b, &pb, &normals, tol, ceiling, 0.0)?;
+    let b_depth = directed_penetration(
+        k, &mut b, &pb, &mut a, &pa, &normals, tol, ceiling, a_depth.0,
+    )?;
     Ok((b_depth.0, a_depth.1.max(b_depth.1)))
 }
 
@@ -1016,6 +1020,7 @@ fn directed_penetration(
     to: &Prepared,
     normals: &[Vec3],
     tol: f64,
+    ceiling: f64,
     mut best: f64,
 ) -> Result<(f64, f64)> {
     // A witness beyond the caller's threshold must lie outside the classification band.
@@ -1026,7 +1031,7 @@ fn directed_penetration(
     let mut slabs = Vec::new();
     for &normal in normals {
         k.check_cancelled("query::contact::penetration")?;
-        if let Some((lo, hi)) = prepared_extent_along(k, to, normal)? {
+        if let Some((lo, hi)) = depth_extent_along(k, target, to, normal)? {
             slabs.push((normal, lo, hi));
         }
     }
@@ -1034,7 +1039,7 @@ fn directed_penetration(
     for (face, fp) in from.faces.iter().enumerate() {
         for piece in &fp.pieces {
             k.check_cancelled("query::contact::penetration")?;
-            let upper = slab_depth(fp, piece, &slabs)?;
+            let upper = ceiling.min(slab_depth(fp, piece, &slabs)?);
             heap.push(DepthPiece {
                 face,
                 piece: piece.clone(),
@@ -1043,35 +1048,6 @@ fn directed_penetration(
         }
     }
     let mut tested = 0;
-    // A deepest point can be a corner. Face midpoints only approach that
-    // corner, and a tiny overlap can be missed before the bound converges.
-    if heap
-        .peek()
-        .is_some_and(|piece| !penetration_decided(best, piece.upper, tol))
-    {
-        for &vertex in source.vertex_list() {
-            if tested >= MAX_PAIRS {
-                break;
-            }
-            k.check_cancelled("query::contact::penetration")?;
-            tested += 1;
-            let vertex = source.vertex(vertex)?;
-            let slack = vertex.tolerance.max(0.0);
-            let (lower, _) = signed_depth_at(
-                k,
-                target,
-                to,
-                &query,
-                vertex.point,
-                class_tol,
-                0.0,
-                width * 0.5,
-                tol + slack,
-                &mut tested,
-            )?;
-            best = best.max(cad_geom::interval::round_down(lower - slack));
-        }
-    }
     while let Some(DepthPiece { face, piece, upper }) = heap.pop() {
         k.check_cancelled("query::contact::penetration")?;
         if penetration_decided(best, upper, tol) || tested >= MAX_PAIRS {
@@ -1289,6 +1265,52 @@ fn prepared_extent_along(k: &Kernel, prepared: &Prepared, n: Vec3) -> Result<Opt
         Ok(Some((lo, hi)))
     } else {
         Ok(None)
+    }
+}
+
+/// The exact trim of a planar solid reaches its projection extrema at the
+/// edges. Straight edges reach them at their endpoints, within the longest
+/// tolerance from the face to an edge and from the edge to its vertices.
+fn depth_extent_along(
+    k: &Kernel,
+    body: &Brep,
+    prep: &Prepared,
+    n: Vec3,
+) -> Result<Option<(f64, f64)>> {
+    if prep
+        .faces
+        .iter()
+        .any(|f| !matches!(f.surface.kind(), SurfaceKind::Plane(_)))
+    {
+        return prepared_extent_along(k, prep, n);
+    }
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let zone = brep_zone_tol_3d(k, body, SmallTopoType::NormalSize);
+    for &id in body.edge_list() {
+        k.check_cancelled("query::contact::penetration")?;
+        let edge = body.edge(id)?;
+        let Some(CurveKind::Line(_)) = edge.curve.as_ref().map(|curve| curve.kind()) else {
+            return prepared_extent_along(k, prep, n);
+        };
+        for vertex in [edge::start_vertex(body, id)?, edge::end_vertex(body, id)?] {
+            let Some(vertex) = vertex else {
+                return prepared_extent_along(k, prep, n);
+            };
+            let vertex = body.vertex(vertex)?;
+            let v = vertex.point - prep.origin;
+            let d = v.dot(n);
+            let pad = zone + vertex.tolerance.abs() + edge.tolerance.abs() + gamma(12) * v.length();
+            if !d.is_finite() || !pad.is_finite() {
+                return prepared_extent_along(k, prep, n);
+            }
+            lo = lo.min(cad_geom::interval::round_down(d - pad));
+            hi = hi.max(cad_geom::interval::round_up(d + pad));
+        }
+    }
+    if lo <= hi && lo.is_finite() && hi.is_finite() {
+        Ok(Some((lo, hi)))
+    } else {
+        prepared_extent_along(k, prep, n)
     }
 }
 
