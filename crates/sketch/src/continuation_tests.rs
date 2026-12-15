@@ -1188,12 +1188,29 @@ fn an_edit_the_old_way_solves_with_its_least_allowance_is_solved_with_the_walk_t
         work *= 2;
     }
     assert!(work < 4_000_000_000 && edit(work, Some(0)).0, "the old way solves it with some allowance");
+    // The doubling gives a pass and the fail before it; the least allowance is found between them
+    // to a hundredth, and the walk is compared at the passing end of that pair.
+    let grid = work;
+    let (mut lo, mut hi) = (work / 2, work);
+    while hi - lo > hi / 100 {
+        let mid = lo + (hi - lo) / 2;
+        if edit(mid, Some(0)).0 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    assert!(!edit(lo, Some(0)).0 && edit(hi, Some(0)).0, "an adjacent fail and pass: {lo} and {hi}");
+    let work = hi;
     for limit in [None, Some(5)] {
         let (ok, walks) = edit(work, limit);
         assert!(ok, "the old way solves it with {work}; with the walk first (limit {limit:?}) it is refused");
-        assert!(walks.iter().any(|w| w.spent > 0), "the walk did work of its own: {walks:?}");
         assert!(walks.iter().all(|w| w.edit_before == w.edit_after), "{walks:?}");
     }
+    // At the least allowance the one-jump solve leaves the walk nothing to spend; at the grid's
+    // pass, which has room, the walk is shown to do work of its own.
+    let (ok, walks) = edit(grid, None);
+    assert!(ok && walks.iter().any(|w| w.spent > 0), "the walk did work of its own at {grid}: {walks:?}");
 }
 
 /// Rule 6: the proof (the reach tests and the halving through zero) has an allowance of its own for
