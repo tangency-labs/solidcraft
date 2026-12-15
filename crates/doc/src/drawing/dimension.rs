@@ -1424,6 +1424,15 @@ impl Document {
         let mut picker = Picker::new(self, model, path);
         let (body, edges) = match pick {
             CornerPick::Point(p) => match picker.corner_if_any(*p, &drawn)? {
+                // A corner only bodies the view leaves out have: on a section, where the cut
+                // crosses an edge the view draws at the same point is the corner it shows.
+                Some(corner) if !picker.state.bodies.get(corner.0).is_some_and(|b| drawn(&b.name)) => match view.and_then(section_plane) {
+                    Some(Ok(plane)) => match self.crossing_at(model, &mut picker, *p, path, plane, &drawn) {
+                        Ok(Some(crossing)) if matches!(&crossing, ModelPoint::Crossing(c) if drawn(&c.crossing.edge.body)) => return Ok(crossing),
+                        _ => corner,
+                    },
+                    _ => corner,
+                },
                 Some(corner) => corner,
                 // No corner of the model: on a section, where an edge crosses its cut.
                 None => {

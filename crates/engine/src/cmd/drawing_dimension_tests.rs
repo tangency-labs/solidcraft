@@ -6296,3 +6296,24 @@ fn a_section_off_the_axis_dimensions_to_its_own_crossings() {
     assert_eq!(wall["status"], json!("ok"), "{wall}");
     assert!((wall["value"].as_f64().unwrap() - (outer - bore)).abs() < 1e-9, "{wall}");
 }
+
+/// A corner only a body the section leaves out has is no corner the section draws: where its cut
+/// crosses a drawn edge at the same point, that crossing is the corner. A box hidden from the
+/// tube's section has a corner where the cut crosses the bore's bottom rim, and the wall still
+/// reads 15, from the tube.
+#[test]
+fn a_crossing_the_section_draws_wins_over_a_hidden_corner() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 60, "height": 40, "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 40, "operation": "cut", "targets": ["Tube"]}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [15, 0, 0], "operation": "new", "body_name": "Box"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [80.0, 150.0]}))["view"].clone();
+    let line = json!({"kind": "full", "points": [[-40.0, 0.0], [40.0, 0.0]], "arrows": "left"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": top, "line": line}))["view"].clone();
+    run(&mut s, "drawing.view.edit", json!({"view": section, "set": {"hide_bodies": [{"path": [], "body": "Box"}]}}));
+    let wall = run(&mut s, ADD, linear(&section, [30.0, 0.0, 0.0], [15.0, 0.0, 0.0], "horizontal"));
+    assert_eq!(wall["record"]["kind"]["linear"]["b"]["crossing"]["edge"]["body"], json!("Tube"), "{wall}");
+    assert!((wall["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{wall}");
+}
