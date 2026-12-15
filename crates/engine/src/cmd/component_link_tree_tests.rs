@@ -3230,3 +3230,39 @@ fn a_linked_quantity_reads_driven_dimensions_as_the_links_parameters_solve_them(
     let length = cable["quantity"].as_f64().unwrap_or_else(|| panic!("{bom}"));
     assert!((length - 9700.0_f64.sqrt()).abs() < 1e-3, "{length}");
 }
+
+/// A design saved with a link made before the values were taken holds the expressions of the
+/// linked design's parts, which this design's parameters work out. The source file has not
+/// changed, and Update Links still settles them: 2 x 500 + 50 = 1050 mm and CAB-500.
+#[test]
+fn update_links_settles_the_expressions_of_a_saved_old_link_whose_source_has_not_changed() {
+    let dir = scratch("old-saved-link");
+    let (unit, saved) = (dir.join("unit.sc"), dir.join("host.sc"));
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "span", "expression": "500 mm"}));
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut source, "component.create", json!({"name": "Cable", "virtual": true, "bom_quantity": "2 * span + 50 mm"}));
+    run(&mut source, "component.metadata.set", json!({"component": "Cable", "part_number_expression": "'CAB-' + number(span, 0)"}));
+    run(&mut source, "file.save", json!({"path": unit}));
+
+    let mut host = Session::default();
+    run(&mut host, "component.insert_design", json!({"path": unit, "structure": true}));
+    // As such a link was saved: the expressions on the part, and a parameter of this design.
+    let cable = host.doc.components.iter().find(|c| c.name == "Cable").map(|c| c.id).unwrap();
+    let doc = host.doc_mut();
+    let part = &mut doc.components.iter_mut().find(|c| c.id == cable).unwrap().metadata.0;
+    part.insert("bom_quantity".into(), json!("2 * span + 50 mm"));
+    part.insert("part_number_expression".into(), json!("'CAB-' + number(span, 0)"));
+    run(&mut host, "parameters.add", json!({"name": "span", "expression": "3000 mm"}));
+    run(&mut host, "file.save", json!({"path": saved}));
+
+    let mut reopened = open(&saved);
+    let listed = |s: &mut Session| {
+        let bom = run(s, "assembly.bom", json!({"levels": "all"}));
+        let row = bom["rows"].as_array().unwrap().iter().find(|r| r["definition"] == "Cable").unwrap().clone();
+        (row["part_number"].clone(), row["quantity"].clone())
+    };
+    assert_eq!(listed(&mut reopened), (json!("CAB-3000"), json!(6050.0)), "the old state");
+    run(&mut reopened, "component.update_links", json!({}));
+    assert_eq!(listed(&mut reopened), (json!("CAB-500"), json!(1050.0)));
+}
