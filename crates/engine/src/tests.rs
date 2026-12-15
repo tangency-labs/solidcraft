@@ -14497,3 +14497,66 @@ fn tangent_cylinder_legs_join_a_half_torus() {
     let got = measured["total"]["volume_mm3"].as_f64().unwrap();
     assert!((got - want).abs() < 1e-4, "{got} vs {want}");
 }
+
+/// A command that sets what is already there is no edit: no undo step, and what was undone can
+/// still be redone.
+#[test]
+fn setting_a_value_it_already_has_adds_no_undo_step_and_keeps_redo() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let values = [
+        ("parameters.change", json!({"name": "w", "expression": "10 mm"})),
+        ("appearance.assign", json!({"bodies": ["Block"], "color": "#20a080"})),
+        ("material.assign", json!({"bodies": ["Block"], "material": "Steel"})),
+        ("occurrence.ground", json!({"occurrence": "Part:1", "grounded": true})),
+        ("body.collision", json!({"body": "Block", "shape": "box"})),
+        ("component.physical_override", json!({"component": "Part", "mass": 3.0})),
+    ];
+    // Once to give each its value; the second time changes nothing.
+    for (command, params) in &values {
+        run(&mut s, command, params.clone());
+    }
+    // A face look keeps its place when a later one follows it in the list.
+    let face = ("appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#ff0000"}));
+    run(&mut s, face.0, face.1.clone());
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 0, 5]], "color": "#0000ff"}));
+    let values = values.into_iter().chain([face]);
+    run(&mut s, "parameters.add", json!({"name": "later", "expression": "1 mm"}));
+    run(&mut s, "edit.undo", json!({}));
+    let (undo, redo, doc) = (s.undo.len(), s.redo.len(), s.doc.clone());
+    for (command, params) in values {
+        run(&mut s, command, params);
+        assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "{command}");
+        assert!(std::sync::Arc::ptr_eq(&s.doc, &doc), "{command}");
+    }
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc.params.iter().any(|p| p.name == "later"));
+}
+
+/// Of two assignments at different points of one face, the later one still wins.
+#[test]
+fn a_face_look_given_again_wins_over_a_later_one_on_the_same_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    for (x, color) in [(5, "#ff0000"), (6, "#0000ff"), (5, "#ff0000")] {
+        run(&mut s, "appearance.assign", json!({"faces": [[x, 5, 10]], "color": color}));
+    }
+    let shown = |s: &Session| {
+        let state = s.model.state();
+        s.doc.face_colors(&state.bodies[0]).into_iter().map(|(_, look)| look.color).collect::<Vec<_>>()
+    };
+    let mut red = Session::default();
+    run(&mut red, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut red, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#ff0000"}));
+    assert_eq!(shown(&s), shown(&red));
+    // A different colour at the first point wins as well, with a step of its own.
+    let mut green = Session::default();
+    run(&mut green, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut green, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
+    assert_eq!(shown(&s), shown(&green));
+}

@@ -2230,11 +2230,11 @@ fn a_cams_profile_is_meshed_once() {
     let work = counted(|| {
         crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
     });
-    assert_eq!(work.cam_meshes, 1, "the cam's body is meshed once: {work:?}");
+    assert_eq!(work.cam_meshes, 1, "the retained curves are sampled once: {work:?}");
     let work = counted(|| {
         crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
     });
-    assert_eq!(work.cam_meshes, 0, "the mesh of the cam's body is kept: {work:?}");
+    assert_eq!(work.cam_meshes, 0, "the retained curve samples are kept: {work:?}");
 }
 
 #[test]
@@ -14927,6 +14927,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         slow_cut: None,
         grown: None,
         tab_slot: None,
+        living_hinge: None,
         mating: None,
         pattern_left_out: None,
         pattern_body_layout: None,
@@ -18732,4 +18733,61 @@ fn a_hole_beside_inserted_parts_measures_none_of_them() {
     assert_eq!(alone, 0);
     assert_eq!(bits, by_itself, "the plate is drilled as it is alone");
     assert_eq!(read, 0, "no part beside the plate is measured");
+}
+
+#[test]
+fn cam_profile_uses_retained_curves() {
+    use crate::joints::cam::CamProfile;
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new("cam");
+    let comp = doc.add_component(Some("Cam"), 0).unwrap();
+    // A 10 by 10 by 10 box has four retained edges in its top loop.
+    let kind = FeatureKind::Box {
+        corner: point_expr(Vec3::ZERO),
+        length: "10".into(),
+        width: "10".into(),
+        height: "10".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let id = doc.add_feature(kind, None).unwrap();
+    doc.feature_mut(id).unwrap().component = comp;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    let st = model.state();
+    let occurrence = doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+    // The joint that turns the cam, and the profile picked on the cam's body.
+    let origin = |occ: u64| JointOrigin::new(occ, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let joint = Joint {
+        id: 1,
+        name: "Cam".into(),
+        kind: JointKind::Revolute,
+        a: origin(0),
+        b: origin(occurrence),
+        values: Vec::new(),
+        limits: Vec::new(),
+        dynamics: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        offset_xy: [0.0; 2],
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+    };
+    let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
+    let (points, placed, _) = crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
+    // Intersecting z = 10 with [0, 10]^3 gives precisely these four vertices.
+    // Subdividing the reference mesh's straight edges would add intermediate
+    // points to the old mesh-derived loop, changing this exact list and its length.
+    assert_eq!(placed, occurrence);
+    let mut points = points;
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    assert_eq!(points, vec![Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0),]);
 }
