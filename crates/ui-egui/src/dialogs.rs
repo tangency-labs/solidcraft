@@ -2362,6 +2362,7 @@ impl Dialog {
                 || (index == 0 && matches!(self.kind, Kind::Align { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::hole_refs::hidden_input(self, index)
+                || crate::dialogs_extremum::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
         };
         if let Some(i) = self.inputs.iter().enumerate().position(|(index, i)| i.items.is_empty() && !optional(index)) {
@@ -8613,9 +8614,14 @@ pub(crate) fn set_combine_offset_faces(inputs: &mut Vec<SelInput>, active: &mut 
     }
 }
 
-/// What an empty pick field says instead of Select: Target Bodies say All ([`targets::empty_prompt`]).
+/// What an empty pick field says instead of Select: Target Bodies say All ([`targets::empty_prompt`]),
+/// an extremum's further directions Optional.
 pub(crate) fn empty_field_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
-    if inp.label == "Edges" { Some(tr!("Select edges")) } else { targets::empty_prompt(d, inp) }
+    if inp.label == "Edges" {
+        Some(tr!("Select edges"))
+    } else {
+        crate::dialogs_extremum::empty_prompt(d, inp).or_else(|| targets::empty_prompt(d, inp))
+    }
 }
 
 /// The plane an extrude's picked profiles lie in: the first pick's sketch plane (a profile's or a

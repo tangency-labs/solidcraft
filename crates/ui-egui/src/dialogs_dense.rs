@@ -851,7 +851,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         // Each direction's pick shows in its own group, with its quantity and spacing (#9634).
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
     } else if matches!(d.kind, Kind::Extremum(_)) {
-        // What is searched, the Type, the measure and its end, then the Then rows (#32752).
+        // The Type, the element, the measure, then the further directions (#32752).
         crate::dialogs_extremum::body_rows(d, host, &app.session);
     } else if matches!(d.kind, Kind::Align { .. }) {
         enter |= align_rows(app, d, host);

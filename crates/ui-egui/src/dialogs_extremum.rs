@@ -1,9 +1,10 @@
 //! Extremum (SOLID ▸ CONSTRUCT, #32752): a construction point where a body, or some of its faces
 //! and edges, is highest along a direction (Linear), or farthest from or nearest to an axis
 //! (Cylindrical) or a point (Spherical). The Type row changes the method, keeping the picks; the
-//! picks never choose it, since a line serves as a direction and as an axis alike. Where several
-//! points tie, the Then rows narrow them, each in turn; the next one shows once the one before
-//! it is filled. A tie that is left is the preview's error, so OK waits for a direction.
+//! picks never choose it, since a line serves as a direction and as an axis alike. The form reads
+//! from the top: the Type, the element searched, the direction, axis or point, then two optional
+//! directions that narrow a tie, each with its Min and Max. A distance can need a third, so one
+//! shows where the two leave a tie. A tie that is left is the preview's error: OK waits.
 
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
@@ -41,11 +42,13 @@ pub struct Extremum {
     /// The tie the form's parameters leave, and the parameters it was found for: worked out
     /// again only when they change.
     pub(crate) tie: Option<(Value, Option<solidcraft_engine::cmd::ExtremumTie>)>,
+    /// The third direction of a distance showed in the last frame.
+    third: bool,
 }
 
 impl Extremum {
     fn new(method: usize) -> Self {
-        Self { method, min: false, then_min: [false; 3], tie: None }
+        Self { method, min: false, then_min: [false; 3], tie: None, third: false }
     }
 
     /// The command the form runs.
@@ -67,6 +70,11 @@ impl Extremum {
     fn most_then(&self) -> usize {
         if self.method == 0 { 2 } else { 3 }
     }
+
+    /// Whether the picks last drawn leave a tie.
+    fn is_tied(&self) -> bool {
+        matches!(self.tie, Some((_, Some(_))))
+    }
 }
 
 /// The key a Then row's saved reference is kept under in an edit.
@@ -86,7 +94,7 @@ fn inputs(e: &Extremum) -> Vec<SelInput> {
         2 => SelInput::new("Center", POINT, false),
         _ => SelInput::new("Direction", DIRECTION, false),
     };
-    let mut out = vec![SelInput::new("Of", OF, true), measure];
+    let mut out = vec![SelInput::new("Element", OF, true), measure];
     // A linear extremum's own direction is its first.
     let labels = if e.method == 0 { ["Direction 2", "Direction 3", ""] } else { ["Direction 1", "Direction 2", "Direction 3"] };
     out.extend(labels.iter().take(e.most_then()).map(|label| SelInput::new(label, DIRECTION, false)));
@@ -146,53 +154,73 @@ fn fits(accept: Accept, sel: &Sel) -> bool {
     crate::dialogs::fits(accept, sel)
 }
 
-/// The form: what is searched, the Type, the measure and its end, then the directions that
-/// narrow a tie, each with its end; the next Then row shows once the one before is filled.
+/// The input of the third direction of a distance.
+const THIRD: usize = 4;
+
+/// Whether the input is the third direction of a distance while nothing asks for it: it shows
+/// once the two before it are filled and still leave a tie, and stays while it holds a pick.
+pub(crate) fn hidden_input(d: &Dialog, index: usize) -> bool {
+    let Kind::Extremum(e) = &d.kind else { return false };
+    if index != THIRD {
+        return false;
+    }
+    let filled = |i: usize| d.inputs.get(i).is_some_and(|input| !input.items.is_empty());
+    let held = filled(THIRD) || d.extra.contains_key(&then_key(2));
+    !held && !(e.is_tied() && filled(2) && filled(3))
+}
+
+/// What an empty direction row says: Optional, or nothing of its own (so Select) where a tie
+/// asks for this one next.
+pub(crate) fn empty_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
+    let Kind::Extremum(e) = &d.kind else { return None };
+    let rows = d.inputs.get(2..)?;
+    let row = rows.iter().position(|i| i.label == inp.label)?;
+    let next = rows.iter().position(|i| i.items.is_empty());
+    (!e.is_tied() || next != Some(row)).then(|| tr!("ui.extremum.optional"))
+}
+
+/// The form from the top: the Type, the element searched, the direction, axis or point, then the
+/// directions that narrow a tie, each pick with its Min and Max under it.
 pub fn body_rows(d: &mut Dialog, host: &mut impl ToolBody, s: &solidcraft_engine::Session) {
     let Kind::Extremum(e) = &d.kind else { return };
     let mut method = e.method;
-    picks_range(host, d, s, 0..1, PickLayout::Inline);
     let labels: Vec<&str> =
         METHODS.iter().map(|id| solidcraft_engine::find_command(id).map_or(*id, |c| solidcraft_ui_text::tr_command(c.id, c.label))).collect();
     render(host, [Field::choice("extremum_method", "Type", &mut method, &labels)]);
-    if let Kind::Extremum(e) = &d.kind
-        && method != e.method
-    {
-        set_method(d, method);
-    }
+    set_method(d, method);
+    picks_range(host, d, s, 0..1, PickLayout::Inline);
     picks_range(host, d, s, 1..2, PickLayout::Inline);
-    let Kind::Extremum(e) = &mut d.kind else { return };
-    let tr = solidcraft_ui_text::tr;
-    let (max, min) = if e.method == 0 { (tr("Highest"), tr("Lowest")) } else { (tr!("ui.extremum.farthest"), tr("Nearest")) };
-    let mut end = usize::from(e.min);
-    render(host, [Field::choice("extremum_end", "End", &mut end, &[max, min])]);
-    e.min = end == 1;
-    let most = e.most_then();
-    for row in 0..most {
+    if let Kind::Extremum(e) = &mut d.kind {
+        end_row(host, "extremum_end", &mut e.min);
+    }
+    // A third direction that a tie brings up is the next to pick.
+    let third = d.inputs.len() > THIRD && !hidden_input(d, THIRD);
+    if let Kind::Extremum(e) = &mut d.kind
+        && std::mem::replace(&mut e.third, third) != third
+        && third
+        && d.inputs.get(THIRD).is_some_and(|i| i.items.is_empty())
+    {
+        d.active = THIRD;
+    }
+    for (row, id) in ["extremum_then_end_1", "extremum_then_end_2", "extremum_then_end_3"].into_iter().enumerate() {
         let input = 2 + row;
-        // A Then row shows once the one before it holds a pick, and stays while it holds one.
-        let before = if row == 0 { 1 } else { input - 1 };
-        let shown = d.inputs.get(before).is_some_and(|i| !i.items.is_empty()) || d.inputs.get(input).is_some_and(|i| !i.items.is_empty());
-        if !shown {
+        if input >= d.inputs.len() || hidden_input(d, input) {
             break;
         }
         picks_range(host, d, s, input..input + 1, PickLayout::Inline);
-        let Kind::Extremum(e) = &mut d.kind else { return };
-        if let Some(flag) = e.then_min.get_mut(row) {
-            let mut end = usize::from(*flag);
-            render(host, [Field::choice(then_end_id(row), "End", &mut end, &[tr("Highest"), tr("Lowest")])]);
-            *flag = end == 1;
+        if let Kind::Extremum(e) = &mut d.kind
+            && let Some(min) = e.then_min.get_mut(row)
+        {
+            end_row(host, id, min);
         }
     }
 }
 
-/// The id of a Then row's End choice.
-fn then_end_id(row: usize) -> &'static str {
-    match row {
-        0 => "extremum_then_end_1",
-        1 => "extremum_then_end_2",
-        _ => "extremum_then_end_3",
-    }
+/// The Min and Max under a pick: which end of its measure is taken.
+fn end_row(host: &mut impl ToolBody, id: &str, min: &mut bool) {
+    let mut max = !*min;
+    render(host, [Field::binary(id, "Extreme", &mut max, ["Min", "Max"]).with_help(tr!("ui.extremum.end_tip"))]);
+    *min = !max;
 }
 
 /// A row's reference: the saved one while the row still shows the pick it was saved with (or

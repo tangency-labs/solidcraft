@@ -6560,4 +6560,30 @@ fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
     assert_eq!(d.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 1, 1, 1]);
     crate::dialogs_extremum::set_method(d, 2);
     assert_eq!(d.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 0, 1, 1, 1], "the centre is left to pick");
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    // From the middle of the box all eight corners are as far: two directions leave two, so only
+    // then does a third row come up, as the next to pick.
+    h.app.run("construct.point.vertex", json!({"point": {"point": [20, 15, 10]}, "name": "Middle"})).unwrap();
+    let made = h.app.session.doc.features.last().unwrap();
+    assert_eq!(made.name, "Middle", "the cancelled edit left the history at its end");
+    let feature = made.id;
+    h.app.start("construct.extremum.spherical");
+    h.frames(4);
+    pick(&mut h, 0, Sel::Body { name: "Box".into() });
+    pick(&mut h, 1, Sel::ConstructionPoint { feature: Some(feature), name: "Middle".into() });
+    assert_eq!(tie(&h), Some((8, 0)), "the corners tie");
+    let hidden = |h: &Harness| crate::dialogs_extremum::hidden_input(h.app.dialog.as_ref().unwrap(), 4);
+    pick(&mut h, 2, face(Vec3::new(0.0, 0.0, 1.0), Vec3::new(20.0, 15.0, 20.0)));
+    assert!(hidden(&h), "the second direction is still free");
+    pick(&mut h, 3, face(Vec3::new(1.0, 0.0, 0.0), Vec3::new(40.0, 15.0, 10.0)));
+    assert_eq!(tie(&h), Some((2, 0)));
+    assert!(!hidden(&h), "two corners still tie");
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 4);
+    pick(&mut h, 4, face(Vec3::new(0.0, 1.0, 0.0), Vec3::new(20.0, 30.0, 10.0)));
+    assert_eq!(h.app.preview.error, None);
+    assert_eq!(tie(&h), None);
+    assert!(!hidden(&h), "a third direction picked stays in sight");
 }
