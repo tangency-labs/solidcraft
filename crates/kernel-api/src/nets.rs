@@ -602,7 +602,7 @@ impl NetSheetRefused {
     /// The refusal's stable code, for a reply a client reads.
     pub const fn code(&self) -> &'static str {
         match self {
-            NetSheetRefused::Net { code, .. } => *code,
+            NetSheetRefused::Net { code, .. } => code,
             NetSheetRefused::Degenerate(_) => "degenerate",
             NetSheetRefused::InternalPole(_) => "internal_pole",
             NetSheetRefused::Invalid(_) => "invalid_sheet",
