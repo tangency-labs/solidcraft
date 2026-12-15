@@ -143,9 +143,9 @@ fn edit_refused(r: EditRefusal) -> NetEditRefused {
         EditRefusal::HeldEdge { edge, neighbour } => NetEditRefused::HeldEdge { edge, neighbour },
         EditRefusal::CornerHeld { edge, faces } => NetEditRefused::CornerHeld { edge, faces },
         EditRefusal::SideSplit { face, edge } => NetEditRefused::SideSplit { face, edge },
-        // not even G0 at a station after reads as G0: the edge is one curve of both faces
+        // `None` after: not even G0 at a station, said so rather than read as G0
         EditRefusal::ContinuityLost { edge, before, after, angle_before_deg, angle_after_deg } => {
-            NetEditRefused::ContinuityLost { edge, before: order(before), after: after.map_or(0, order), angle_before_deg, angle_after_deg }
+            NetEditRefused::ContinuityLost { edge, before: order(before), after: after.map(order), angle_before_deg, angle_after_deg }
         }
         EditRefusal::TooManySamples { samples, max } => NetEditRefused::TooManySamples { samples, max },
         EditRefusal::Argument(why) => NetEditRefused::Argument(why),
@@ -289,5 +289,20 @@ mod tests {
         assert_eq!(Solidcore.check_net(&b, 0, MAX_NET_POINTS, 0.2), Err(NetRefused::NotSpline { kind: "plane" }));
         assert_eq!(Solidcore.check_net(&b, 9, MAX_NET_POINTS, f64::NAN), Err(NetRefused::NoFace { face: 9, faces: 6 }));
         assert_eq!(Solidcore.check_net(&mesh, 0, MAX_NET_POINTS, 0.2), Err(NetRefused::NoRecord));
+    }
+
+    /// solidcraft#32946's review: an edge that would not even meet (no order reached) is passed on
+    /// as such, not as G0; an order reached is passed on as it is.
+    #[test]
+    fn a_continuity_lost_past_g0_is_not_read_as_g0() {
+        use solidcore_ops::surface_cvs::EditRefusal;
+        use solidcraft_kernel_api::nets::NetEditRefused;
+        let lost = |after| EditRefusal::ContinuityLost { edge: 3, before: 1, after, angle_before_deg: 0.0, angle_after_deg: 2.0 };
+        let after = |r: NetEditRefused| match r {
+            NetEditRefused::ContinuityLost { after, .. } => after,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(after(super::edit_refused(lost(None))), None);
+        assert_eq!(after(super::edit_refused(lost(Some(0)))), Some(0));
     }
 }

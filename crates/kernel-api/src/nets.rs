@@ -417,6 +417,11 @@ pub struct NetEdited {
     pub edges: Vec<EdgeEdited>,
 }
 
+/// The continuity an edge would reach, as [`NetEditRefused::ContinuityLost`] names it.
+fn reached(after: Option<u8>) -> String {
+    after.map_or_else(|| "not even G0 (apart)".to_owned(), |order| format!("G{order}"))
+}
+
 /// Why a kernel does not make a control-net edit ([`ControlNets::edit_nets`]). Nothing is changed
 /// when an edit is refused.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -456,10 +461,10 @@ pub enum NetEditRefused {
     SideSplit { face: usize, edge: usize },
     /// An edge that was tangent or curvature continuous would come out less smooth
     /// ([`Continuity::Keep`]); orders are 0 (position), 1 (tangent) and 2 (curvature), angles the
-    /// largest between the faces' normals at the stations measured, in degrees (`after` reads 0
-    /// also where not even G0 was met at a station).
-    #[error("edge {edge} would go from G{before} to G{after} (normals {angle_before_deg:.3}° apart before, {angle_after_deg:.3}° after)")]
-    ContinuityLost { edge: usize, before: u8, after: u8, angle_before_deg: f64, angle_after_deg: f64 },
+    /// largest between the faces' normals at the stations measured, in degrees. `after` is `None`
+    /// where not even G0 was met at a station: the faces would come apart there.
+    #[error("edge {edge} would go from G{before} to {} (normals {angle_before_deg:.3}° apart before, {angle_after_deg:.3}° after)", reached(*.after))]
+    ContinuityLost { edge: usize, before: u8, after: Option<u8>, angle_before_deg: f64, angle_after_deg: f64 },
     /// The fit would sample more points, or its certified bound cut the surfaces into more patch
     /// points, than the kernel takes, for one face or for the whole edit.
     #[error("the fit or its certificate would take {samples} points, more than the {max} it takes")]
@@ -591,7 +596,7 @@ mod tests {
             NetEditRefused::HeldEdge { edge: 1, neighbour: 3 },
             NetEditRefused::CornerHeld { edge: 1, faces: [0, 2] },
             NetEditRefused::SideSplit { face: 0, edge: 1 },
-            NetEditRefused::ContinuityLost { edge: 1, before: 2, after: 0, angle_before_deg: 0.0, angle_after_deg: 3.0 },
+            NetEditRefused::ContinuityLost { edge: 1, before: 2, after: Some(0), angle_before_deg: 0.0, angle_after_deg: 3.0 },
             NetEditRefused::TooManySamples { samples: 10, max: 5 },
             NetEditRefused::Argument("no face"),
             NetEditRefused::Unsupported,
@@ -610,5 +615,17 @@ mod tests {
         kind_codes.dedup();
         assert_eq!(kind_codes.len(), kinds.len());
         assert_eq!(Continuity::default(), Continuity::Keep, "an edit keeps what smoothness it found unless told otherwise");
+    }
+
+    /// solidcraft#32946's review: an edge that would not even meet (G0) says so; it is not read
+    /// as G0. The code is the same either way.
+    #[test]
+    fn continuity_lost_names_an_edge_that_would_come_apart() {
+        let lost = |after| NetEditRefused::ContinuityLost { edge: 3, before: 1, after, angle_before_deg: 0.0, angle_after_deg: 2.0 };
+        let apart = lost(None).to_string();
+        assert!(apart.contains("from G1 to not even G0"), "{apart}");
+        let g0 = lost(Some(0)).to_string();
+        assert!(g0.contains("from G1 to G0 ("), "{g0}");
+        assert_eq!(lost(None).code(), lost(Some(0)).code());
     }
 }

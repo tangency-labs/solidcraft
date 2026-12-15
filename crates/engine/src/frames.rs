@@ -1210,8 +1210,9 @@ struct Pick {
     frame: Mat,
 }
 
-/// How many picks of one command are remembered (a command takes few).
-const MAX_PICKS: usize = 4096;
+/// How many picks of one command are remembered (a command takes few; a rebuild takes at most
+/// this many faces, so each of its picks is remembered).
+pub(crate) const MAX_PICKS: usize = 4096;
 /// How many bodies may meet at one pick (an ambiguous pick names them).
 const MAX_PICK_BODIES: usize = 64;
 

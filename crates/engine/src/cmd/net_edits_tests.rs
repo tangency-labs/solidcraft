@@ -289,6 +289,7 @@ fn hostile_rebuild_parameters_are_refused_and_change_nothing() {
         (with("spans", json!({"u": 4294967296u64, "v": 1})), "spans"),
         (with("spans", json!([4, 1])), "spans"),
         (with("faces", json!([])), "faces"),
+        (with("faces", json!(vec![LENS_WALL; crate::schema::net_edits::MAX_REBUILD_FACES + 1])), "faces"),
         (with("faces", json!([[1, 2]])), "faces"),
         (with("faces", json!([{"index": 0}])), "faces"),
         (with("faces", json!([{"name": ""}])), "faces"),
@@ -311,6 +312,23 @@ fn hostile_rebuild_parameters_are_refused_and_change_nothing() {
     let why = refused(&mut s, with("faces", json!([LENS_WALL, [0, 0, 10]])));
     assert!(why.contains("one body"), "{why}");
     assert_eq!(s.doc.features.len(), features);
+}
+
+/// solidcraft#32946's review: a bare tolerance is a length in the design's unit, as the
+/// contract says. In an inch design, 0.01 is 0.254 mm (and the wall, held exactly by 8 spans, is
+/// rebuilt within it), and a bare 5 is 127 mm, past the 100 mm limit, refused.
+#[test]
+fn a_bare_tolerance_is_in_the_design_s_unit() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let wall = run(&mut s, "model.control_net", json!({"body": "Lens", "face": LENS_WALL}))["face_name"].as_str().unwrap().to_string();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let asked = |tolerance: Value| json!({"faces": [{"name": wall}], "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": tolerance});
+    let why = refused(&mut s, asked(json!(5)));
+    assert!(why.contains("tolerance"), "{why}");
+    let r = run(&mut s, "surface.rebuild", asked(json!(0.01)));
+    let mm = r["tolerance_mm"].as_f64().unwrap();
+    assert!((mm - 0.254).abs() <= 1e-12, "{r}");
 }
 
 /// T13: the rebuild is one feature that replays: picked by the wall's name and rebuilt to 8
