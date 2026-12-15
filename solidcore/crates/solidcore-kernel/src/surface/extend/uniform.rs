@@ -52,9 +52,11 @@ impl Surface {
     ///   a slant, nor for another continuation, whose rows between sections are the generator
     ///   stretched, nor round the axis, whose circles differ in radius;
     /// - a plane: always (its parameter axes square, widened as itself);
-    /// - a surface of extrusion or a B-spline: where the rows across the side of the
-    ///   B-spline form the extension continues are translates of one another, square to the
-    ///   direction they are translated in, proved on the net exactly (the module's
+    /// - a surface of extrusion: both ways where its generator is square to its extrusion,
+    ///   proved exactly on the generator's own net (its rows are that generator translated by
+    ///   construction; the made net's translated points round, so it is not read there);
+    /// - a B-spline: where the rows across the side are translates of one another, square to
+    ///   the direction they are translated in, proved on the net exactly (the module's
     ///   `rows_are_square_translates`); a net that differs from that by any rounding is not
     ///   uniform;
     /// - any other kind (an offset surface, a blend, a ball patch, a STEP or in-volume
@@ -80,7 +82,16 @@ impl Surface {
             SurfaceKind::SurfOfRevolution(r) => {
                 r.planar_generator && along_generator && how == Continuity::Natural
             }
-            SurfaceKind::SurfOfExtrusion(_) | SurfaceKind::BSpline(_) => {
+            // its rows one generator translated by construction: square where the generator's
+            // own net is square to the extrusion (its translated net's sums round, so a
+            // rational generator's would not prove even a right cylinder)
+            SurfaceKind::SurfOfExtrusion(e) => {
+                let along = e.extrusion_vec;
+                e.generator_net().is_some_and(|net| {
+                    legs_square_to(&net, &[vec![along.x], vec![along.y], vec![along.z]])
+                })
+            }
+            SurfaceKind::BSpline(_) => {
                 // the form the extension continues, as `extended_by_distance` reads it
                 match as_b_spline(k, self)? {
                     Some(form) => form
@@ -174,39 +185,45 @@ pub(super) fn square_to_their_translation(rows: &[Vec<H>]) -> bool {
     let Some((first, rest)) = rows.split_first() else {
         return false;
     };
-    let Some(&h00) = first.first() else {
-        return false;
-    };
-    let w00 = h00[3];
-    // `w_00 H_j - w_j H_00`: the point `j` less the first, times `w_00 w_j`
-    let from_first = |h: &H| -> Option<[Vec<f64>; 3]> {
-        Some([
-            cross_diff(w00, h[0], h[3], h00[0])?,
-            cross_diff(w00, h[1], h[3], h00[1])?,
-            cross_diff(w00, h[2], h[3], h00[2])?,
-        ])
-    };
-    let Some(legs) = first
-        .iter()
-        .skip(1)
-        .map(from_first)
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
     rest.iter().all(|row| {
-        let Some(t) = row.first().and_then(from_first) else {
+        row.first()
+            .and_then(|&h| from_first(first, h))
+            .is_some_and(|t| legs_square_to(first, &t))
+    })
+}
+
+/// `w_00 H - w H_00`, coordinate by coordinate, of the homogeneous point `h` and the first of
+/// `row`: the point less the first, times `w_00 w`, in exact expansions; none for an empty row
+/// or a product out of their range.
+fn from_first(row: &[H], h: H) -> Option<[Vec<f64>; 3]> {
+    let &h00 = row.first()?;
+    let w00 = h00[3];
+    Some([
+        cross_diff(w00, h[0], h[3], h00[0])?,
+        cross_diff(w00, h[1], h[3], h00[1])?,
+        cross_diff(w00, h[2], h[3], h00[2])?,
+    ])
+}
+
+/// Whether every leg of `row` (homogeneous; from its first point to each other) is square to
+/// the vector `t` (an exact expansion per coordinate), proved exactly: each dot product, times
+/// the legs' positive weights, zero in exact expansions. A row of no legs is square to anything;
+/// an empty row or a product out of range is not proved.
+fn legs_square_to(row: &[H], t: &[Vec<f64>; 3]) -> bool {
+    if row.is_empty() || !row.iter().all(|h| h[3] > 0.0 && h[3].is_finite()) {
+        return false;
+    }
+    row.iter().skip(1).all(|&h| {
+        let Some(leg) = from_first(row, h) else {
             return false;
         };
-        legs.iter().all(|leg| {
-            let mut dot = Vec::new();
-            for (a, b) in leg.iter().zip(&t) {
-                if add_mul_into(&mut dot, a, b).is_none() {
-                    return false;
-                }
+        let mut dot = Vec::new();
+        for (a, b) in leg.iter().zip(t) {
+            if add_mul_into(&mut dot, a, b).is_none() {
+                return false;
             }
-            sign(&dot) == 0
-        })
+        }
+        sign(&dot) == 0
     })
 }
 

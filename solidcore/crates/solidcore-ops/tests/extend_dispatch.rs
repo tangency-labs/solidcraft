@@ -527,18 +527,24 @@ fn along_edge(body: &Body, e: usize, n: u32) -> Vec<[f64; 3]> {
         .collect()
 }
 
-/// The record edge of `body` whose ends both pass `beyond`.
-fn edge_where(body: &Body, beyond: impl Fn([f64; 3]) -> bool) -> usize {
+/// Points along every record edge of `body` whose ends both pass `beyond` (the new far edge,
+/// in one piece or several: an offset across the surface is built in pieces), `n + 1` evenly in
+/// each one's parameter.
+fn along_edges_where(body: &Body, beyond: impl Fn([f64; 3]) -> bool, n: u32) -> Vec<[f64; 3]> {
     let (r, _) = body.to_record().unwrap();
-    let mut found = (0..r.edges.len()).filter(|&i| {
-        r.edges[i]
-            .vertices
-            .iter()
-            .all(|&v| beyond(r.vertices[v as usize].point))
-    });
-    let e = found.next().expect("an edge past the old one");
-    assert!(found.next().is_none(), "one edge past the old one");
-    e
+    let found: Vec<usize> = (0..r.edges.len())
+        .filter(|&i| {
+            r.edges[i]
+                .vertices
+                .iter()
+                .all(|&v| beyond(r.vertices[v as usize].point))
+        })
+        .collect();
+    assert!(!found.is_empty(), "an edge past the old one");
+    found
+        .into_iter()
+        .flat_map(|e| along_edge(body, e, n))
+        .collect()
 }
 
 /// The straight distance from `p` to the polyline `line`.
@@ -571,10 +577,7 @@ fn a_lofted_sheet_is_extended_the_distance_all_along_its_edge() {
     let (sheet, order) = issue_loft();
     let edge = edge_through(&sheet, &order, [50.0, 120.0, 2.25]);
     let old = along_edge(&sheet, edge, 4000);
-    let far_of = |out: &Body| {
-        let far = edge_where(out, |p| p[1] > 121.0);
-        along_edge(out, far, 40)
-    };
+    let far_of = |out: &Body| along_edges_where(out, |p| p[1] > 121.0, 40);
     for d in [10.0, 20.0] {
         for how in HOWS {
             let (out, note) =
@@ -641,8 +644,7 @@ fn a_cone_is_extended_round_its_axis_the_distance_from_its_line() {
         let (out, note) = extend_sheet_measured(&sheet, &order, edge, 2.0, how, Measure::AllAlong)
             .unwrap_or_else(|e| panic!("{how:?}: {e:?}"));
         assert_eq!(note, None, "{how:?}");
-        let far = edge_where(&out, |p| p[0] < -0.1);
-        for p in along_edge(&out, far, 20) {
+        for p in along_edges_where(&out, |p| p[0] < -0.1, 20) {
             let at = unrolled(p);
             assert!((at - 2.0).abs() < 1e-5, "{how:?}: {at} at {p:?}");
         }
@@ -657,8 +659,7 @@ fn a_cone_is_extended_round_its_axis_the_distance_from_its_line() {
     )
     .unwrap()
     .0;
-    let far = edge_where(&out, |p| p[0] < -0.1);
-    let bottom = along_edge(&out, far, 20)
+    let bottom = along_edges_where(&out, |p| p[0] < -0.1, 20)
         .into_iter()
         .find(|p| p[2].abs() < 1e-6)
         .expect("the far edge's bottom end");
@@ -725,31 +726,30 @@ fn a_side_one_step_extends_all_along_grows_its_surface_as_before() {
 }
 
 /// Where the offset across the surface cannot be built, the surface grows as before, said so
-/// (#32916): a sheet ruled from the line y = 0, z = 0 (x from 0 to 20) to the half circle at
-/// z = 5 about (10, 30) of radius 10 from (0, 30) through (10, 20) to (20, 30), bulging into the
-/// sheet. Its curved edge moved 20 outward runs past the half circle's centre (radius 10): its
-/// offset folds over itself. Measured all along, the sheet grows as measured at the middle,
+/// (#32916): a sheet ruled from the line y = 0, z = 0 (x from 10 to 20) to the quarter circle at
+/// z = 5 about (10, 30) of radius 10 from (10, 20) to (20, 30), bulging into the sheet (one
+/// span: a half circle's double knot would skin two faces). Its curved edge moved 20 outward
+/// runs past the circle's centre (radius 10): its offset folds over itself. Measured all along, the sheet grows as measured at the middle,
 /// bit for bit, with the note, which keeps the offset route's refusal (its fold); nothing that
 /// builds at the middle is refused. A distance within the body's tolerance, whose offset is not
 /// measured, builds as at the middle too, said ([`Error::NoEffect`] in the note), or is refused
 /// as at the middle.
 #[test]
 fn an_offset_that_cannot_be_built_keeps_the_middle_extension_and_says_so() {
-    let line = line([0.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
-    let half = Curve::Nurbs {
+    let line = line([10.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
+    let quarter = Curve::Nurbs {
         degree: 2,
         points: vec![
-            [0.0, 30.0, 5.0, 1.0],
-            [0.0, 20.0, 5.0, W],
             [10.0, 20.0, 5.0, 1.0],
             [20.0, 20.0, 5.0, W],
             [20.0, 30.0, 5.0, 1.0],
         ],
-        knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
     };
-    let (sheet, order) = skin(&[vec![line], vec![half]]);
+    let (sheet, order) = skin(&[vec![line], vec![quarter]]);
     assert_eq!(sheet.counts().unwrap()[0], 1);
-    let edge = edge_through(&sheet, &order, [10.0, 20.0, 5.0]);
+    // the quarter circle's middle, 45° round from (10, 20)
+    let edge = edge_through(&sheet, &order, [17.071_067_8, 22.928_932_2, 5.0]);
     let (along, note) = extend_sheet_measured(
         &sheet,
         &order,

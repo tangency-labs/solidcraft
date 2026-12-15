@@ -109,12 +109,10 @@ pub(crate) fn untrim_face(body: &Body, point: [f64; 3], tol: f64, holes: Option<
 /// is ops' rule for its route: a surface continued past its box measures `distance` across the
 /// side to within 1e-9, while a plane whose trim grows moves a line or arc edge out exactly and a
 /// spline edge to within a tenth of the body's tolerance (the kernel's offset gate).
-pub(crate) fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f64, how: Continuation) -> Result<Body> {
-    extend_sheet_measured(sheet, point, tol, distance, how, Measure::AllAlong).map(|(b, _)| b)
-}
-
-/// [`extend_sheet`] with the distance met where `measure` says, and ops' note on the extension
-/// ([`solidcore_ops::extend::extend_sheet_measured`]).
+///
+/// The distance is met where `measure` says (all along the edge, what
+/// [`crate::Brep::extend_sheet`] asks, or at the middle of its side), with ops' note on the
+/// extension ([`solidcore_ops::extend::extend_sheet_measured`]).
 pub(crate) fn extend_sheet_measured(
     sheet: &Body,
     point: [f64; 3],

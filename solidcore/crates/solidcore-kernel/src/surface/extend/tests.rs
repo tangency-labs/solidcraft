@@ -4485,16 +4485,14 @@ fn distance_is_uniform_on_every_kind_and_side() {
         }
     }
     // a surface of extrusion of a parabolic arc in z = 0 (on 0..1 by 0..1): swept along z,
-    // every side; swept at a slant along (1, 0, 2), none (its rows meet its sides at a slant)
-    let extrusion = |along: Vec3| {
+    // every side; swept at a slant along (1, 0, 2), none (its rows meet its sides at a slant).
+    // A quarter circle of radius 10 in z = 0 (rational, its middle weight 1/sqrt 2) swept 20
+    // along z, a right cylinder: every side, read on the generator (its made net's homogeneous
+    // z, 20 w, rounds, so the net alone would not prove it)
+    let extrusion_of = |pw: Vec<CPoint>, along: Vec3| {
         use crate::nurbs::b_spline_curve::BSplineCurve;
         use crate::nurbs::crv_basic::Curve as NurbCurve;
         use crate::surface::surf_of_extrusion::SurfOfExtrusion;
-        let pw = vec![
-            CPoint::new(0.0, 0.0, 0.0, NOW),
-            CPoint::new(1.0, 1.0, 0.0, NOW),
-            CPoint::new(2.0, 0.0, 0.0, NOW),
-        ];
         let arc = NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
         let generator = crate::curve::curve::Curve::from(BSplineCurve::from_nurb(arc, 3, false));
         let mut e = SurfOfExtrusion::create_canonical(&kk, generator, along).unwrap();
@@ -4502,14 +4500,29 @@ fn distance_is_uniform_on_every_kind_and_side() {
             .unwrap();
         Surface::from(e)
     };
-    let (right, oblique) = (
-        extrusion(Vec3::new(0.0, 0.0, 2.0)),
-        extrusion(Vec3::new(1.0, 0.0, 2.0)),
+    let parabolic = || {
+        vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(1.0, 1.0, 0.0, NOW),
+            CPoint::new(2.0, 0.0, 0.0, NOW),
+        ]
+    };
+    let w = FRAC_1_SQRT_2;
+    let circular = vec![
+        CPoint::new(10.0, 0.0, 0.0, 1.0),
+        CPoint::new(10.0 * w, 10.0 * w, 0.0, w),
+        CPoint::new(0.0, 10.0, 0.0, 1.0),
+    ];
+    let (right, oblique, cylinder) = (
+        extrusion_of(parabolic(), Vec3::new(0.0, 0.0, 2.0)),
+        extrusion_of(parabolic(), Vec3::new(1.0, 0.0, 2.0)),
+        extrusion_of(circular, Vec3::new(0.0, 0.0, 20.0)),
     );
     for side in BoxSide::ALL {
         for how in modes {
             assert!(uniform(&right, side, how), "extrusion {side:?} {how:?}");
             assert!(!uniform(&oblique, side, how), "oblique {side:?} {how:?}");
+            assert!(uniform(&cylinder, side, how), "cylinder {side:?} {how:?}");
         }
     }
     // a sphere and a torus, plain and swapped: along the generator, Natural only
