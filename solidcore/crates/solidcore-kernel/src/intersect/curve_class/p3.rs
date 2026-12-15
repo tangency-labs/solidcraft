@@ -4705,14 +4705,14 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
     interval: &Extent1d,
     tol: f64,
 ) -> Result<bool> {
-    let runs = curve_matches_edge(
-        k,
-        (curve, interval),
-        (edge_crv, &edge_interval(geometry, edge)?),
-        closed_edge(geometry, edge)?,
-        tol,
-        EdgeMatch::Classification,
-    )?;
+    let target = |short| {
+        let closed = closed_edge(geometry, edge)?;
+        if short && !closed {
+            return Ok(None);
+        }
+        Ok(Some((edge_interval(geometry, edge)?, closed)))
+    };
+    let runs = curve_matches_edge(k, (curve, interval), edge_crv, target, tol)?;
     if runs {
         k.work_counters.add_curved_edge_run();
     }
@@ -4730,26 +4730,19 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
 pub fn curve_within_edge(
     k: &Kernel,
     curve: (&Curve, &Extent1d),
-    edge: (&Curve, &Extent1d),
+    (edge_crv, edge_ivl): (&Curve, &Extent1d),
     closed: bool,
     tol: f64,
 ) -> Result<bool> {
-    curve_matches_edge(k, curve, edge, closed, tol, EdgeMatch::Containment)
-}
-
-#[derive(Clone, Copy)]
-enum EdgeMatch {
-    Containment,
-    Classification,
+    curve_matches_edge(k, curve, edge_crv, |_| Ok(Some((*edge_ivl, closed))), tol)
 }
 
 fn curve_matches_edge(
     k: &Kernel,
     (curve, interval): (&Curve, &Extent1d),
-    (edge_crv, edge_ivl): (&Curve, &Extent1d),
-    closed: bool,
+    edge_crv: &Curve,
+    target: impl FnOnce(bool) -> Result<Option<(Extent1d, bool)>>,
     tol: f64,
-    purpose: EdgeMatch,
 ) -> Result<bool> {
     let ends = [
         curve.evaluate_point(k, interval.min())?,
@@ -4760,14 +4753,18 @@ fn curve_matches_edge(
     if apart.is_nan() {
         return Ok(false);
     }
-    if apart <= tol && (closed || matches!(purpose, EdgeMatch::Classification)) {
-        // Close ends can bound a loop. Classification otherwise treats them as one point.
-        return Ok(closed && curve_runs_along(k, curve, interval, edge_crv, edge_ivl, tol)?);
+    let short = apart <= tol;
+    let Some((edge_ivl, closed)) = target(short)? else {
+        return Ok(false);
+    };
+    if short && closed {
+        // Close ends on a closed edge can bound a loop.
+        return curve_runs_along(k, curve, interval, edge_crv, &edge_ivl, tol);
     }
     let mut params = [0.0; 2];
     for (p, s) in ends.into_iter().zip(params.iter_mut()) {
         let drop =
-            edge_crv.drop_point(k, edge_ivl, p, None, tol, None, SolverOperation::Minimize)?;
+            edge_crv.drop_point(k, &edge_ivl, p, None, tol, None, SolverOperation::Minimize)?;
         if !drop.success {
             return Ok(false);
         }
@@ -4787,7 +4784,7 @@ fn curve_matches_edge(
         tol,
     )?;
     if !runs && closed {
-        runs = runs_through_seam(k, (edge_crv, edge_ivl), curve, interval, params, tol)?;
+        runs = runs_through_seam(k, (edge_crv, &edge_ivl), curve, interval, params, tol)?;
     }
     Ok(runs)
 }
@@ -5086,7 +5083,7 @@ mod tests {
         let a = curve.evaluate_point(&k, interval.min()).unwrap();
         let b = curve.evaluate_point(&k, interval.max()).unwrap();
         assert!(a.distance(b).is_nan());
-        assert!(!curve_piece_runs_along_edge(
+        let runs = curve_piece_runs_along_edge(
             &k,
             &geometry,
             (missing_edge, edge_curve),
@@ -5094,7 +5091,8 @@ mod tests {
             &interval,
             1e-5,
         )
-        .unwrap());
+        .unwrap();
+        assert!(!runs);
     }
 
     #[test]
