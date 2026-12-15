@@ -18,7 +18,7 @@ use crate::mcp;
 use crate::protocol::{
     AdapterId, AnyHostNote, AnyHostRequest, CLIPBOARD, Clipboard, DesignChange, DesignOpen, FRAMES, Format, FrameNext, FrameReady, GuestNote,
     HelloFields, HostNote, HostRequest, KeysSet, LookSet, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, SURFACES, SaveOutcome,
-    Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, fields_of, read_fields,
+    Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, codes, fields_of, read_fields,
 };
 use crate::session::{self, AppInfo, CORE, Empty, Features, Hello, Inbound, NoteSender, Peer, Reason, Welcome};
 use crate::surface::{self, POOL_SIZE, SharedTexture};
