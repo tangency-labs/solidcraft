@@ -9,14 +9,14 @@ use crate::error::{EntityRef, Result, SolidError};
 use crate::eval::Frame;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
-use crate::math::{Point2, Vec2, Vec3, det};
-use crate::prism::profile::{Seg2, gamma};
+use crate::math::{det, Point2, Vec2, Vec3};
+use crate::prism::profile::{gamma, Seg2};
 use crate::prism::{extrude::extrude_region, measure, profile};
-use crate::query::face::p1::{Point3dClassifyOptions, point_3d_classify};
+use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::{p1, p2, p3, p5, p7};
 use crate::topology::topology_traverser::Marks;
-use crate::topology::{Brep, EdgeId, FaceId, edge};
+use crate::topology::{edge, Brep, EdgeId, FaceId};
 
 const OP: &str = "blend::paired_riser";
 
