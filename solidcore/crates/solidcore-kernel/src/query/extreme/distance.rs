@@ -151,7 +151,9 @@ impl Measured {
     /// `radius` about it. A circle leaning by the sine `s` from square to the line measured
     /// from has distances from `radius` down to `radius * sqrt(1 - s^2)`, no less than
     /// `radius * (1 - s^2)`, and a centre `e` off the line moves each by up to `e` either way:
-    /// together they range over no more than `2 e + radius s^2`, and the rounding.
+    /// together they range over no more than `2 e + radius s^2`, and the rounding of `e` and
+    /// `s`, which a large radius magnifies. With neither the line is the circle's own axis, and
+    /// every radius is one distance.
     fn about(&self, at: Point3, axis: Vec3, radius: f64, tol: f64) -> bool {
         match self.axis {
             None => {
@@ -160,9 +162,10 @@ impl Measured {
             }
             Some(a) => {
                 let lean = a.cross(axis).length();
+                let apart = self.distance(at);
                 let rounding = 8.0 * f64::EPSILON * radius;
-                lean <= PARALLEL
-                    && one_place(self.distance(at), tol - radius * lean * lean - rounding)
+                (lean == 0.0 && apart == 0.0)
+                    || (lean <= PARALLEL && one_place(apart, tol - radius * lean * lean - rounding))
             }
         }
     }
@@ -977,6 +980,7 @@ pub fn nearest(
     if let Some(a) = c.axis {
         let mut through = found.clone();
         let mut missed: Vec<FaceId> = Vec::new();
+        let mut searched: Vec<(EdgeId, Extent3d)> = Vec::new();
         // Every edge it meets too, not only where a face asked about holds the place.
         for &e in &edges {
             if let Some(t) = edge_along(&*k, b, e, &c, tol)? {
@@ -986,7 +990,8 @@ pub fn nearest(
             } else if let Some(x) = crate::query::edge::calculate_tight_bounding_box(&*k, b, e)? {
                 // (twice: an edge a tolerance farther than the nearest place ties with it)
                 if c.box_least(&x) <= tol * 2.0 {
-                    through.extend(edge_closest(&*k, b, e, &x, &c, tol)?);
+                    through.extend(edge_closest(&*k, b, e, &x, &c, f64::INFINITY, tol)?);
+                    searched.push((e, x));
                 }
             }
         }
@@ -1019,7 +1024,8 @@ pub fn nearest(
                 }
             }
             let best = least(through.iter().map(|(_, d)| *d)).min(lowest);
-            let through = with_feet(through, &feet, best + tol);
+            let mut through = with_feet(through, &feet, best + tol);
+            search_again(&*k, b, &mut through, &searched, &c, best, tol)?;
             return Ok(settled(through, best, tol, |d| d <= best + tol));
         }
     }
@@ -1040,12 +1046,16 @@ pub fn nearest(
         }
     }
     let mut best = least(found.iter().map(|(_, d)| *d)).min(lowest);
+    let mut searched: Vec<(EdgeId, Extent3d)> = Vec::new();
     for (part, x) in solved {
         if c.box_least(&x) > best + tol {
             continue;
         }
         let touches = match part {
-            Part::Edge(e) => edge_closest(&*k, b, e, &x, &c, tol)?,
+            Part::Edge(e) => {
+                searched.push((e, x));
+                edge_closest(&*k, b, e, &x, &c, best, tol)?
+            }
             Part::Face(f) => vec![face_closest(k, b, f, &x, &c)?],
         };
         best = best.min(least(touches.iter().map(|(_, d)| *d)));
@@ -1054,8 +1064,35 @@ pub fn nearest(
     if !best.is_finite() {
         return Err(SolidError::query(OP, QueryFailure::ExtremeUnsettled));
     }
-    let found = with_feet(found, &feet, best + tol);
+    let mut found = with_feet(found, &feet, best + tol);
+    search_again(&*k, b, &mut found, &searched, &c, best, tol)?;
     Ok(settled(found, best, tol, |d| d <= best + tol))
+}
+
+/// Searches again each edge of `searched` that comes within `tol` of the least distance `best`
+/// but not to it, as its places were told apart by the least known when it was searched: what
+/// rises clear of `best` is no part of a place.
+fn search_again(
+    k: &Kernel,
+    b: &Brep,
+    found: &mut Vec<(Touch, f64)>,
+    searched: &[(EdgeId, Extent3d)],
+    c: &Measured,
+    best: f64,
+    tol: f64,
+) -> Result<()> {
+    for (e, x) in searched {
+        let on = |t: &Touch| match t {
+            Touch::Edge { edge } | Touch::EdgePoint { edge, .. } => edge == e,
+            _ => false,
+        };
+        let own = least(found.iter().filter(|(t, _)| on(t)).map(|(_, d)| *d));
+        if own > best && own <= best + tol {
+            found.retain(|(t, _)| !on(t));
+            found.extend(edge_closest(k, b, *e, x, c, best, tol)?);
+        }
+    }
+    Ok(())
 }
 
 /// `found` with the foot of each straight edge offered whole that does not tie whole, as it is
@@ -1450,13 +1487,15 @@ const MOST_NEAREST: usize = 100;
 /// Every place edge `e` (its box `x`) is nearest to `c`, within `tol`, each with its
 /// distance. The closest solve answers one, so the rest of the edge is solved again: what is
 /// left of it on each side once the distance has risen clear of the least, until no stretch
-/// holds a place as near. The whole edge where it never rises.
+/// holds a place as near. The whole edge where it never rises. `known` is the least distance
+/// found elsewhere, infinite for none: nothing farther than `tol` from it is near.
 fn edge_closest(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
     x: &Extent3d,
     c: &Measured,
+    known: f64,
     tol: f64,
 ) -> Result<Vec<(Touch, f64)>> {
     let unsettled = || SolidError::query(OP, QueryFailure::ExtremeUnsettled);
@@ -1490,7 +1529,7 @@ fn edge_closest(
         found.ok_or_else(unsettled)
     };
     let course = Course::of(k, curve, &edge.interval, c)?;
-    let mut best = f64::INFINITY;
+    let mut best = known;
     let mut found: Vec<(Touch, f64)> = Vec::new();
     let mut left = vec![edge.interval];
     while let Some(over) = left.pop() {
@@ -1729,16 +1768,23 @@ impl Course {
         }
         let mut tried = 0usize;
         while let Some(piece) = left.pop() {
+            k.check_cancelled(OP)?;
             if piece.within(most, *slack) {
                 continue;
             }
-            k.check_cancelled(OP)?;
             tried += 1;
             let (lo, hi) = (piece.over.min(), piece.over.max());
             let middle = (lo + hi) * 0.5;
             if hi - lo <= way * NARROW {
                 let (near, far) = if ahead { (lo, hi) } else { (hi, lo) };
-                for t in [near, middle, far] {
+                // (as far on as the start is found to: a rise that starts where a piece ends
+                // leaves that piece at the bound, neither proved within it nor above it)
+                let on = if ahead {
+                    (near + way * NARROW).min(to)
+                } else {
+                    (near - way * NARROW).max(to)
+                };
+                for t in [near, middle, far, on] {
                     if distance(t)? > most {
                         return Ok(Some(t));
                     }
@@ -2612,6 +2658,9 @@ mod tests {
         assert!(off.about(p(0.0, 0.0, 0.0), Z, 12.0, TOL));
         let through = Measured::new(axis(p(0.0, 0.0, 0.0), lean)).unwrap();
         assert!(through.about(p(0.0, 0.0, 0.0), Z, 1.2e6, TOL));
+        // About its own axis a circle is one distance, however large.
+        let own = Measured::new(axis(p(0.0, 0.0, 0.0), Z)).unwrap();
+        assert!(own.about(p(0.0, 0.0, 3.0), Z, 1e9, TOL));
     }
 
     /// A distance that rises as a parabola to 1 + 1e-4 at 1/3 of the way and is above 1 only over
@@ -2648,18 +2697,102 @@ mod tests {
         }
     }
 
-    /// Reading an edge's pieces stops where the kernel is told to.
+    /// Reading an edge's pieces, and proving them level, stop where the kernel is told to.
     #[test]
     fn reading_an_edges_pieces_can_be_cancelled() {
         let mut k = kernel();
         let c = Measured::new(axis(p(0.0, 0.0, 0.0), X)).unwrap();
         let curve = bumped(1.0);
         let all = curve.natural_interval();
+        let course = Course::of(&k, &curve, &all, &c).unwrap();
         let token = crate::kernel::CancelToken::new();
         token.cancel();
         k.cancel = Some(token);
         let stopped = Course::of(&k, &curve, &all, &c).err().unwrap();
         assert!(stopped.is_cancelled(), "{stopped:?}");
+        // Nor is a level edge proved: each piece is within the bound at once.
+        let stopped = course
+            .rises(&k, 0.0, all.max(), 1.0 + TOL, |_| Ok(1.0))
+            .unwrap_err();
+        assert!(stopped.is_cancelled(), "{stopped:?}");
+    }
+
+    /// The distance 1 + t passes 1.5 at t = 0.5, just where the first cut is: the piece before it
+    /// ends at the bound and the rise is found at the start of the next.
+    #[test]
+    fn a_rise_that_starts_where_a_piece_ends_is_found() {
+        let k = kernel();
+        let course = Course::Pieces(
+            vec![Piece {
+                over: Extent1d::from_min_max(0.0, 1.0),
+                controls: vec![(X, 1.0), (X * 2.0, 1.0)],
+            }],
+            1e-15,
+        );
+        let up = course.rises(&k, 0.0, 1.0, 1.5, |t| Ok(1.0 + t)).unwrap();
+        assert!(up.is_some_and(|t| t > 0.5 && t <= 0.5 + 2e-6), "{up:?}");
+        let falling = Course::Pieces(
+            vec![Piece {
+                over: Extent1d::from_min_max(0.0, 1.0),
+                controls: vec![(X * 2.0, 1.0), (X, 1.0)],
+            }],
+            1e-15,
+        );
+        let down = falling.rises(&k, 1.0, 0.0, 1.5, |t| Ok(2.0 - t)).unwrap();
+        assert!(
+            down.is_some_and(|t| (0.5 - 2e-6..0.5).contains(&t)),
+            "{down:?}"
+        );
+    }
+
+    /// A flat face in y = 0 with one side a parabola from (0, 0, 1.5e-6) to (10, 0, 1.5e-6), its
+    /// middle at (0 + 2 * 0 + 1.5e-6 * 2) / 4 = 0.75e-6, and a corner on the x axis. The corner is
+    /// nearest, at 0, so what is within 1e-6 ties: the middle of the parabola, not its ends.
+    #[test]
+    fn a_whole_edge_is_held_to_the_nearest_place_of_all() {
+        let mut k = kernel();
+        let rise = 1.5e-6;
+        let arc = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &[p(0.0, 0.0, rise), p(5.0, 0.0, 0.0), p(10.0, 0.0, rise)],
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[3, 3],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let side = |a, b| Curve::from(create_line_segment(a, b).unwrap());
+        let (corner, low) = (p(20.0, 0.0, 0.0), p(10.0, 0.0, -5.0));
+        let sides = [
+            arc,
+            side(p(10.0, 0.0, rise), corner),
+            side(corner, low),
+            side(low, p(0.0, 0.0, rise)),
+        ];
+        let mut b = create_planar_faces(&mut k, &sides).unwrap();
+        let spline = edge_at(&k, &b, p(5.0, 0.0, rise / 2.0));
+        let line = axis(p(0.0, 0.0, 0.0), X);
+        // By itself the parabola is one place: it rises by 0.75e-6.
+        let alone = nearest(&mut k, &mut b, &only(vec![spline]), line, TOL).unwrap();
+        assert!(
+            alone.touches.contains(&Touch::Edge { edge: spline }),
+            "{alone:?}"
+        );
+        let scope = only(vec![spline, edge_at(&k, &b, p(15.0, 0.0, -2.5))]);
+        let s = nearest(&mut k, &mut b, &scope, line, TOL).unwrap();
+        assert!(s.level <= 1e-12, "{s:?}");
+        assert!(!s.touches.iter().any(Touch::is_continuum), "{s:?}");
+        let mut xs: Vec<f64> = points(&s.touches).iter().map(|q| q.x).collect();
+        xs.sort_by(f64::total_cmp);
+        assert!(
+            xs.len() == 2 && (xs[0] - 5.0).abs() <= 3.0 && near(p(xs[1], 0.0, 0.0), corner),
+            "{s:?}"
+        );
     }
 
     /// A stretch whose only rise is at its very end is not level, and one cut off before it is.
