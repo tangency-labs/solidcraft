@@ -358,9 +358,24 @@ fn sources_through(drawings: &mut [Arc<Drawing>], map: impl Fn(&str) -> String) 
 }
 
 /// Whether two paths name one file: the same path, or (on native hosts) the same file through a
-/// symlink or a path with different case. A design can't link itself under either.
+/// symlink or a path with different case. A design can't link itself under either. Paths come from
+/// design and drawing files, so a path the design-path rules refuse for the other (a network
+/// location not allowed, a device) is compared by its text only and never resolved, as
+/// [`solidcraft_io::vfs::same_file`] does: on Windows resolving it connects to the host.
 pub(super) fn same_file(a: &Path, b: &Path) -> bool {
-    absolute(a) == absolute(b) || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    if absolute(a) == absolute(b) {
+        return true;
+    }
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => solidcraft_io::vfs::same_file(a, b),
+        // A name that is not Unicode: judged on its lossy text, which keeps a network or device
+        // prefix, before the disk is asked.
+        _ => {
+            let (x, y) = (a.to_string_lossy(), b.to_string_lossy());
+            let reachable = |p: &str, other: &str| solidcraft_io::vfs::design_path_refusal(p, Some(other)).is_none();
+            reachable(&x, &y) && reachable(&y, &x) && matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+        }
+    }
 }
 
 /// A component dependency cycle, with the repeated path closing the chain.
@@ -1062,6 +1077,32 @@ mod tests {
             let alias = dir.join("alias.sc");
             std::os::unix::fs::symlink(&file, &alias).unwrap();
             assert!(same_file(&file, &alias));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path stored in a design or drawing file that names a network location not allowed, or a
+    /// device, is never resolved to compare it with another file: on Windows that connects to the
+    /// host before any question. Its text is still compared, and an allowed path still resolves.
+    #[test]
+    fn a_refused_path_is_never_resolved_to_compare_it() {
+        let dir = folder("same-refused");
+        let file = dir.join("a.sc");
+        std::fs::write(&file, b"{}").unwrap();
+        let calls = solidcraft_io::vfs::file_calls();
+        for refused in [r"\\server\share\a.sc", "//server/share/a.sc", r"\\?\UNC\server\share\a.sc", r"\\.\pipe\a.sc"] {
+            assert!(!same_file(Path::new(refused), &file), "{refused}");
+            assert!(!same_file(&file, Path::new(refused)), "{refused}");
+            assert!(same_file(Path::new(refused), Path::new(refused)), "{refused}: equal text is the same file");
+        }
+        assert_eq!(solidcraft_io::vfs::file_calls(), calls, "a refused path asked the file system");
+        #[cfg(unix)]
+        {
+            let alias = dir.join("alias.sc");
+            std::os::unix::fs::symlink(&file, &alias).unwrap();
+            let calls = solidcraft_io::vfs::file_calls();
+            assert!(same_file(&file, &alias));
+            assert!(solidcraft_io::vfs::file_calls() > calls, "an allowed path is resolved");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
