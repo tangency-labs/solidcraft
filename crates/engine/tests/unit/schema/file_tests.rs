@@ -16,12 +16,15 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "persistent_face_names", "pmi", "stamp"]);
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "flat_faces", "path", "quality"]);
+    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality"]);
     assert_keys(
         input_schema_for::<ExportStlParams>(),
-        &["ascii", "bodies", "chord", "flat_faces", "lay_on_print_faces", "path", "quality", "solids"],
+        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids"],
     );
-    assert_keys(input_schema_for::<Export3mfParams>(), &["bodies", "chord", "flat_faces", "lay_on_print_faces", "objects", "path", "quality"]);
+    assert_keys(
+        input_schema_for::<Export3mfParams>(),
+        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality"],
+    );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
         &["chord", "effort", "expand_linked", "images", "mesh_prefix", "mimic", "path", "place_meshes", "pose", "quality", "velocity"],
@@ -36,6 +39,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "bodies",
             "chord",
+            "curved_faces",
             "effort",
             "exact_brep",
             "expand_linked",
@@ -48,6 +52,7 @@ fn schemas_and_the_key_check_agree() {
             "lay_on_print_faces",
             "mesh_prefix",
             "mimic",
+            "model_threads",
             "model_uris",
             "name",
             "objects",
@@ -597,6 +602,16 @@ fn export_replies_match_the_output_schema() {
             "skipped": ["BrokenBody"]
         });
         assert!(conforms(schema, schema, &reply_with_skipped));
+        // #24613: a STEP export with modelled threads says how many it modelled, and the schema
+        // declares that key (it accepts undeclared keys, so conforming alone would not show it).
+        let reply_with_threads = json!({
+            "path": at("n.step"),
+            "bytes": 2048,
+            "format": "Step",
+            "modelled_threads": 2
+        });
+        assert!(conforms(schema, schema, &reply_with_threads), "{reply_with_threads} doesn't match {schema}");
+        assert!(schema.to_string().contains("\"modelled_threads\""), "the export reply declares modelled_threads: {schema}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

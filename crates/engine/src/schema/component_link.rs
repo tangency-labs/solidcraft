@@ -477,6 +477,11 @@ pub struct UpdateLinksKeys {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ComponentList")]
     pub components: Option<ComponentList>,
+    /// Allow linked designs that currently have failing features to update using their surviving
+    /// solid bodies instead of refusing them, reporting those failing features in `warnings`.
+    /// Default `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_failing_features: Option<bool>,
     /// For a linked design that was itself saved without the bodies of its linked designs: which
     /// of those files are read for them. `all` (the default): every file the caller may read.
     /// `folder`: only files in this design's folder or the linked design's own; a linked design
