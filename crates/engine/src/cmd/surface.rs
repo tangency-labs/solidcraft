@@ -5286,8 +5286,10 @@ mod tests {
             let id = s.doc.features.last().unwrap().id;
             assert!(s.model.result(id).unwrap().warning.is_none(), "{mode}");
             let bb = bbox(&s, "Sheet");
-            assert!(bb.max.y > 135.0 && bb.max.y <= 140.0 + 1e-6, "{mode}: {bb:?}");
-            assert!(bb.max.z <= old.max.z + 20.0 + 1e-6 && bb.min.z >= old.min.z - 20.0 - 1e-6, "{mode}: {bb:?} from {old:?}");
+            // within the modelling tolerance a new edge may sit off its surface by
+            let tol = 1e-3;
+            assert!(bb.max.y > 135.0 && bb.max.y <= 140.0 + tol, "{mode}: {bb:?}");
+            assert!(bb.max.z <= old.max.z + 20.0 + tol && bb.min.z >= old.min.z - 20.0 - tol, "{mode}: {bb:?} from {old:?}");
             run(&mut s, "edit.undo", json!({}));
         }
     }

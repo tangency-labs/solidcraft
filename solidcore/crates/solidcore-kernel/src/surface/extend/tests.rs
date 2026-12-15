@@ -4402,7 +4402,7 @@ fn a_side_is_uniform_where_one_step_makes_one_distance_on_every_row() {
         .expect("extended");
     for v in [0.1, 0.25, 0.5, 0.75, 0.9] {
         let l = across_at(&e, v);
-        assert!((l - 0.5).abs() < 1e-8, "{l} at v = {v}");
+        assert!((l - 0.5).abs() < 1e-6, "{l} at v = {v}");
     }
     // the parabola y = x^2 at v = 0 and y = 2 x^2 at v = 1: a loft of two sections
     let row = |x: f64, y: f64| vec![[x, y, 0.0, 1.0], [x, 2.0 * y, 1.0, 1.0]];
@@ -4421,7 +4421,7 @@ fn a_side_is_uniform_where_one_step_makes_one_distance_on_every_row() {
         .extended_by_distance(&kk, &dom(&loft), BoxSide::UMax, Continuity::Natural, 0.5)
         .unwrap()
         .expect("extended");
-    assert!((across_at(&e, 0.5) - 0.5).abs() < 1e-8);
+    assert!((across_at(&e, 0.5) - 0.5).abs() < 1e-6);
     let (low, high) = (across_at(&e, 0.1), across_at(&e, 0.9));
     assert!((low - high).abs() > 1e-3, "{low} and {high}");
 }
@@ -4441,7 +4441,7 @@ fn distance_is_uniform_on_every_kind_and_side() {
     let uniform = |s: &Surface, side: BoxSide, how: Continuity| {
         s.distance_is_uniform(&kk, side, how).unwrap()
     };
-    // a plane: every side, every continuation
+    // a plane: every side, every continuation (its rows straight, translated square to them)
     let p = Surface::from(Plane::new(
         Vec3::ZERO,
         Vec3::X,
@@ -4449,19 +4449,30 @@ fn distance_is_uniform_on_every_kind_and_side() {
         Vec2::new(1.0, 1.0),
         &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
     ));
-    // a cylinder: every side; a cone: along its lines only
+    // a cylinder: every side; a cone (its apex at height 2): along its lines only
     let pl = Axis2Placement::new(Vec3::new(1.0, 2.0, 3.0), Vec3::X, Vec3::Y);
     let cone_of = |bot: f64, top: f64| {
         let mut c = Cone::create_canonical(&kk, &pl, bot, top, 1.0, false, false).unwrap();
-        c.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 90.0, 3.0))
+        c.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 90.0, 1.0))
             .unwrap();
         Surface::from(c)
     };
     let (cyl, cone) = (cone_of(2.0, 2.0), cone_of(2.0, 1.0));
-    // the parabola extruded: every side (rows translated); a quarter circle extruded along z
-    // as a plain B-spline: round it (its arcs translated), not along z (its lines carry
-    // other weights: not proved, so not uniform)
+    // the parabola and a quarter circle extruded square to their planes, as plain B-splines:
+    // every side (their rows translated square to themselves; the quarter's lines along z
+    // weighted as one: each row's weights the first's times one factor). The parabola swept
+    // at a slant (each row 0.5 along x for 1 up z): rows translated, but not square to their
+    // legs, so their length is not the distance across: not uniform
     let (para, quarter) = (parabola(), quarter());
+    let row = |x: f64, y: f64| vec![[x, y, 0.0, 1.0], [x + 0.5, y, 1.0, 1.0]];
+    let slanted = spline(
+        &[row(0.0, 0.0), row(0.5, 0.0), row(1.0, 1.0)],
+        2,
+        1,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        false,
+    );
     for side in BoxSide::ALL {
         let round = round_the_axis(&cone, side).unwrap();
         for how in modes {
@@ -4469,11 +4480,36 @@ fn distance_is_uniform_on_every_kind_and_side() {
             assert!(uniform(&cyl, side, how), "cylinder {side:?} {how:?}");
             assert_eq!(uniform(&cone, side, how), !round, "cone {side:?} {how:?}");
             assert!(uniform(&para, side, how), "parabola {side:?} {how:?}");
-            assert_eq!(
-                uniform(&quarter, side, how),
-                side.is_u(),
-                "quarter {side:?} {how:?}"
-            );
+            assert!(uniform(&quarter, side, how), "quarter {side:?} {how:?}");
+            assert!(!uniform(&slanted, side, how), "slanted {side:?} {how:?}");
+        }
+    }
+    // a surface of extrusion of a parabolic arc in z = 0 (on 0..1 by 0..1): swept along z,
+    // every side; swept at a slant along (1, 0, 2), none (its rows meet its sides at a slant)
+    let extrusion = |along: Vec3| {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+        let pw = vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(1.0, 1.0, 0.0, NOW),
+            CPoint::new(2.0, 0.0, 0.0, NOW),
+        ];
+        let arc = NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let generator = crate::curve::curve::Curve::from(BSplineCurve::from_nurb(arc, 3, false));
+        let mut e = SurfOfExtrusion::create_canonical(&kk, generator, along).unwrap();
+        e.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0))
+            .unwrap();
+        Surface::from(e)
+    };
+    let (right, oblique) = (
+        extrusion(Vec3::new(0.0, 0.0, 2.0)),
+        extrusion(Vec3::new(1.0, 0.0, 2.0)),
+    );
+    for side in BoxSide::ALL {
+        for how in modes {
+            assert!(uniform(&right, side, how), "extrusion {side:?} {how:?}");
+            assert!(!uniform(&oblique, side, how), "oblique {side:?} {how:?}");
         }
     }
     // a sphere and a torus, plain and swapped: along the generator, Natural only

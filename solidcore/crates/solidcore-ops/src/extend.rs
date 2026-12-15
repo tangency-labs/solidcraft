@@ -27,12 +27,12 @@
 //! A curved face that is its surface's whole box, the edge all of one side of it, grows its
 //! surface past that side by one extension parameter, solved so the distance is met at the
 //! side's middle. Asked the distance all along the edge ([`Measure::AllAlong`], what
-//! [`extend_sheet`] asks), it does so only where that parameter makes the same length on every
-//! row across the side ([`Surface::distance_is_uniform`]: a cylinder, a cone along its lines, a
-//! B-spline whose rows are translates); any other grows its trim within the surface as a
-//! trimmed face does (below), and where that cannot be built grows its surface as before, said
-//! so ([`ExtendNote::MiddleOnly`]). A caller that grows a sheet's faces one by one and sews them
-//! asks the middle ([`Measure::AtMiddle`]).
+//! [`extend_sheet`] asks), it does so only where that parameter makes one distance all along the
+//! side ([`Surface::distance_is_uniform`]: a cylinder, a cone along its lines, a B-spline whose
+//! rows are translates square to their translation); any other grows its trim within the
+//! surface as a trimmed face does (below), and where that cannot be built grows its surface as
+//! before, said so ([`ExtendNote::MiddleOnly`]). A caller that grows a sheet's faces one by one
+//! and sews them asks the middle ([`Measure::AtMiddle`]).
 //!
 //! A face on a curved surface that is not its surface's whole box, or whose edge is not all of
 //! one side of it (a trimmed edge), or that has holes, grows its trim within the surface the

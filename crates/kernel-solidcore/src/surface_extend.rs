@@ -309,6 +309,11 @@ fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usiz
 /// extension by its own distance (`exact`): one built long to be trimmed back to a target would
 /// run past that face's edge before it is trimmed, and is refused as not supported yet.
 ///
+/// A single face extended by its own distance (`exact`) meets it all along the side
+/// ([`Measure::AllAlong`]), saying where it could not ([`ExtendNote`]); one built long to be
+/// trimmed back, and each of several faces, meets its length at the middle of its side
+/// ([`Measure::AtMiddle`]), with no note.
+///
 /// A side that runs on free past a corner of the face beside it ([`grown`]) is sewn to that face
 /// along its first part, its edge split where the corner lies on it; the part past the corner is
 /// one new edge. Those faces (of `body`) come third: the caller checks them, as it keeps them
@@ -323,7 +328,10 @@ fn continued(
     exact: bool,
 ) -> Result<(Body, Vec<usize>, BTreeSet<usize>, Vec<ExtendNote>)> {
     if body.face_count() == 1 {
-        let (out, notes) = one_face(body, at, distance, mode, Measure::AllAlong)?;
+        // one built long to be trimmed back to a target is measured at the middle, as before:
+        // the target, not the length, sets where it ends
+        let measure = if exact { Measure::AllAlong } else { Measure::AtMiddle };
+        let (out, notes) = one_face(body, at, distance, mode, measure)?;
         return Ok((out, vec![0], BTreeSet::new(), notes));
     }
     let r = body.record();

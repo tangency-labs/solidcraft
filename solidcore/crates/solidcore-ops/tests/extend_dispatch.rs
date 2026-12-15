@@ -559,10 +559,13 @@ fn to_polyline(p: [f64; 3], line: &[[f64; 3]]) -> f64 {
 /// The issue's loft (#32916), its edge at y = 120 extended 10 and 20 in every continuation:
 /// every point of the new edge lies the distance from the old edge across the surface. Measured
 /// here independently, straight: the chord to the old edge is no longer than the path across
-/// the surface (`<= d`), and no shorter than it by more than `(kappa d)^2 / 24` of it, the
-/// rows across the side bending by under `kappa = 0.02` a mm (heights within 10 over 40 mm):
-/// at most 0.07 % at 20, so within 1 % below. Measured at the middle, as before (and as the
-/// faces of a sheet grown one by one still are), the far edge is the distance there only.
+/// the surface (`<= d`), and short of it by about `(kappa d)^2 / 24` of it, the surface's
+/// continuation bending by `kappa` up to about 0.024 a mm across the side: 0.96 % at 20 at
+/// most, so within 2 % below (the rows' own chords, worked out from the sections' cubic in y,
+/// are within 0.3 %). Measured at the middle, as before (and as the faces of a sheet grown one
+/// by one still are), the far edge is the distance there only: the middle row (heights 0, 1.8,
+/// -1.35, 2.25 at y = 0, 40, 80, 120, sloping 0.27 at 120) reaches 20 across at y = 138.6, so
+/// the flat row at x = 0, every row's y the same, lies 18.6 from the old edge.
 #[test]
 fn a_lofted_sheet_is_extended_the_distance_all_along_its_edge() {
     let (sheet, order) = issue_loft();
@@ -582,7 +585,7 @@ fn a_lofted_sheet_is_extended_the_distance_all_along_its_edge() {
             for p in far_of(&out) {
                 let at = to_polyline(p, &old);
                 assert!(
-                    at <= d * (1.0 + 1e-6) && at >= 0.99 * d,
+                    at <= d * (1.0 + 1e-6) && at >= 0.98 * d,
                     "{d} {how:?}: {at} at {p:?}"
                 );
             }
@@ -602,9 +605,9 @@ fn a_lofted_sheet_is_extended_the_distance_all_along_its_edge() {
     .unwrap();
     assert_eq!(note, None);
     let at: Vec<f64> = far_of(&out).iter().map(|&p| to_polyline(p, &old)).collect();
-    // at the middle 20, but more than a tenth past it elsewhere (the issue measured up to 41.75
-    // on its fit-point sections)
-    assert!(at.iter().any(|&a| a > 22.0), "{at:?}");
+    // at the middle 20, but 18.6 at the flat row (the issue measured up to 41.75 on its own
+    // sections)
+    assert!(at.iter().any(|&a| a < 19.5), "{at:?}");
 }
 
 /// A cone as a loft (#32916): the quarter circles of radius 10 at z = 0 and 5 at z = 10 about
@@ -632,7 +635,9 @@ fn a_cone_is_extended_round_its_axis_the_distance_from_its_line() {
         let theta = solidcore::math::det::atan2(p[1], p[0]) - PI / 2.0;
         rho * solidcore::math::det::sin(theta / 5.0_f64.sqrt())
     };
-    for how in HOWS {
+    // Natural and Curvature continue the cone as itself; Tangent mirrors each control row
+    // normal to its last leg, which leaves the cone, so the closed form is not its
+    for how in [Continuation::Natural, Continuation::Curvature] {
         let (out, note) = extend_sheet_measured(&sheet, &order, edge, 2.0, how, Measure::AllAlong)
             .unwrap_or_else(|e| panic!("{how:?}: {e:?}"));
         assert_eq!(note, None, "{how:?}");
