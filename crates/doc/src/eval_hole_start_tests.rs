@@ -574,3 +574,30 @@ fn one_run_on_column_finds_the_nearest_overhang_across_bodies() {
     assert!((top - 0.4).abs() < 1e-6, "top {top}");
     assert!(near.is_empty());
 }
+
+#[test]
+fn hole_reference_frame_ignores_display_tessellation() {
+    let mut doc = Document::new("exact reference frame");
+    doc.add_feature(feature(serde_json::json!({"type": "box", "corner": [0, 0, 0], "length": "20", "width": "16", "height": "10"})), Some("Plate"))
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mut state = (*model.state()).clone();
+    let at = Vec3::new(4.0, 6.0, 10.0);
+    let references = [(Vec3::new(10.0, 0.0, 10.0), None), (Vec3::new(0.0, 8.0, 10.0), None)];
+    // The top is z = 10; the two reference lines are y = 0 and x = 0, with
+    // material in their positive half-planes. Thus (4, 6, 10) has distances
+    // exactly [6, 4], and distances [3, 2] place the centre at (2, 3, 10).
+    // An empty display tessellation has no edge polylines or triangles: the old
+    // mesh search fails, whereas the exact frame must equal the ordinary one.
+    let ordinary = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &references, true).unwrap();
+    for body in &mut state.bodies {
+        body.mesh = Arc::new(OnceLock::new());
+        body.mesh.set(Arc::new(Mesh::default())).unwrap();
+    }
+    let exact = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &references, true).unwrap();
+    assert_eq!(exact, ordinary);
+    assert_eq!(exact.normal, Vec3::Z);
+    assert_eq!(exact.distances(at), vec![6.0, 4.0]);
+    assert_eq!(exact.place(at, &[3.0, 2.0]).unwrap(), Vec3::new(2.0, 3.0, 10.0));
+}
