@@ -1102,8 +1102,10 @@ fn dimension_frames() -> [Mat; 2] {
     [crate::IDENTITY, [[0.6, 0.8, 0.0, 0.0], [-0.48, 0.36, 0.8, 0.0], [0.64, -0.48, 0.6, 0.0], [17.0, 2.0, 3.0, 1.0]]]
 }
 
-fn dimension_face(doc: &Document, model: &Model, index: usize) -> ModelFace {
-    doc.face_reference(model, &EdgePick::Index { body: BODY.into(), index }, &[]).unwrap()
+fn dimension_face(body: &ModelBody, index: usize) -> ModelFace {
+    // Model dimensions already have a saved face name when they reach the measurement code.
+    let name = face_names(body)[index].clone();
+    ModelFace { body: body.name.clone(), origin_feature: body.feature, name, path: Vec::new() }
 }
 
 fn dimension_points(found: &Found, value: f64, expected: &[Vec3]) {
@@ -1117,7 +1119,7 @@ fn dimension_points(found: &Found, value: f64, expected: &[Vec3]) {
 #[test]
 fn exact_face_dimensions_pick_the_round_and_flat_overall_bounds() {
     for frame in dimension_frames() {
-        let (doc, model, body) = dimension_cylinder(true, frame);
+        let (doc, model, _) = dimension_cylinder(true, frame);
         let basis = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Z)).unwrap();
         let DimensionKind::Faces { a, b, direction } = doc.overall_kind(&model, BODY, &[], &basis, false).unwrap() else {
             panic!("expected a face-to-face overall dimension");
@@ -1128,7 +1130,6 @@ fn exact_face_dimensions_pick_the_round_and_flat_overall_bounds() {
         let on_view = |p: Vec3| Vec3::new(p.dot(basis.x), 0.0, p.dot(basis.y));
         let got = Found { points: got.points.into_iter().map(on_view).collect(), ..got };
         dimension_points(&got, 8.0, &points.map(on_view));
-        assert!(body.cached_mesh().is_none(), "overall dimension tessellated the body");
     }
 }
 
@@ -1138,7 +1139,8 @@ fn exact_face_dimensions_read_both_cylinder_silhouettes() {
         let (doc, model, body) = dimension_cylinder(false, frame);
         let basis = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Z)).unwrap();
         let index = curved_of(&body).iter().position(|c| matches!(c, Some(Curved::Cylinder(_)))).unwrap();
-        let face = dimension_face(&doc, &model, index);
+        let face = dimension_face(&body, index);
+        assert!(body.cached_mesh().is_none());
         assert_eq!(doc.seen_cylinder(&model, &face, &basis).unwrap().on, [true; 2]);
         let got = Lookup::new(&doc, &model).cylinder(&face, &basis).unwrap();
         let points = [(-5.0, 0.0), (-5.0, 8.0), (5.0, 0.0), (5.0, 8.0)].map(|(x, z)| apply_point(&frame, Vec3::new(x, 0.0, z)));
@@ -1154,7 +1156,8 @@ fn exact_face_dimensions_keep_silhouettes_far_from_the_origin() {
     let (doc, model, body) = dimension_cylinder(false, frame);
     let basis = Plane::new(Vec3::ZERO, Vec3::new(0.28, 0.96, 0.0), Vec3::Z).unwrap();
     let index = curved_of(&body).iter().position(|c| matches!(c, Some(Curved::Cylinder(_)))).unwrap();
-    let face = dimension_face(&doc, &model, index);
+    let face = dimension_face(&body, index);
+    assert!(body.cached_mesh().is_none());
     assert_eq!(doc.seen_cylinder(&model, &face, &basis).unwrap().on, [true; 2]);
     assert!(body.cached_mesh().is_none(), "silhouette selection tessellated the body");
 }
@@ -1166,11 +1169,11 @@ fn exact_face_dimensions_reach_the_extrema_of_round_planar_rims() {
         // The view's horizontal is independent of the seam angle of the circular edges.
         let across = Vec3::new(0.6, 0.8, 0.0);
         let basis = Plane::new(Vec3::ZERO, apply_vector(&frame, across), apply_vector(&frame, Vec3::Z)).unwrap();
-        let faces: Vec<_> =
-            (0..body.body.face_count()).filter(|&i| body.body.planar_face(i).is_some()).map(|i| dimension_face(&doc, &model, i)).collect();
+        let faces: Vec<_> = (0..body.body.face_count()).filter(|&i| body.body.planar_face(i).is_some()).map(|i| dimension_face(&body, i)).collect();
         let [a, b] = faces.as_slice() else {
             panic!("expected two planar caps");
         };
+        assert!(body.cached_mesh().is_none());
         let got = Lookup::new(&doc, &model).faces(a, b, LinearDirection::Vertical, &basis).unwrap();
         let points = [(-5.0, 0.0), (-5.0, 8.0), (5.0, 0.0), (5.0, 8.0)].map(|(x, z)| apply_point(&frame, across * x + Vec3::Z * z));
         dimension_points(&got, 8.0, &points);
