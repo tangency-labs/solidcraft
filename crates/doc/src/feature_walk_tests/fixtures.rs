@@ -387,6 +387,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("surface_match", json!({"type": "surface_match", "body": "B", "faces": [o], "target": "C", "edges": [o]})),
         ("surface_fair", json!({"type": "surface_fair", "body": "B", "faces": [o], "tolerance": "sfair.tolerance"})),
         (
+            "surface_rebuild",
+            json!({"type": "surface_rebuild", "body": "B", "faces": [o], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4},
+                "tolerance": "srebuild.tolerance"}),
+        ),
+        (
             "surface_morph",
             json!({"type": "surface_morph", "body": "B", "faces": [o], "base": "B", "base_face": o,
                 "control": "B", "control_face": o, "projection": {"kind": "direction", "dir": [1.0, 0.0, 0.0]},

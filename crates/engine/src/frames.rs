@@ -234,6 +234,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
         // and the command is not taken whole into the active component's frame on top.
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
+        // Rebuild Surface refits its faces in their body's own frame, as Offset Faces does.
+        "surface.rebuild" => &[("faces", Picks), ("body", Body)],
         // A trim cuts its sheet in the sheet's own frame: the points to keep go there (a mutual
         // trim's on the other sheet too: it is cut where the first one is), and so does a cutting
         // plane given by points.
@@ -1316,8 +1318,9 @@ struct Pick {
     frame: Mat,
 }
 
-/// How many picks of one command are remembered (a command takes few).
-const MAX_PICKS: usize = 4096;
+/// How many picks of one command are remembered (a command takes few; a rebuild takes at most
+/// this many faces, so each of its picks is remembered).
+pub(crate) const MAX_PICKS: usize = 4096;
 /// How many bodies may meet at one pick (an ambiguous pick names them).
 const MAX_PICK_BODIES: usize = 64;
 
@@ -1355,6 +1358,20 @@ pub(crate) fn picked_frame(point: Vec3) -> Option<Mat> {
 /// on parts placed apart can be the same point in their own frames).
 pub(crate) fn picked_world(point: Vec3, nth: usize) -> Option<Vec3> {
     PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).map(|p| p.world))
+}
+
+/// `world`, a point where the model shows it, in the frame of the placed body `body` (its world
+/// name), as a pick on that body is read: the frame `Mapper::pick` takes a pick into when that
+/// body is the one under it. For a command that chooses among the bodies under a pick itself (a
+/// shown one, say), so the point is read in the frame of the body it chose. `None` for a body
+/// with no frame.
+pub(crate) fn in_body_frame(s: &Session, body: &str, world: Vec3) -> Option<Vec3> {
+    let frames = s.body_frames();
+    let (_, _, m) = frames.iter().find(|(w, _, _)| w == body)?;
+    if is_identity(m) {
+        return Some(world);
+    }
+    Some(apply_point(&mat_inverse(m)?, world))
 }
 
 /// Start a command with picks from the viewport and map them into their components' frames.
