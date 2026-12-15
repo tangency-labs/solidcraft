@@ -63,6 +63,9 @@ pub struct CheckMemo {
     current: Option<Stars>,
     last_clean: [usize; 3],
     update_skips: usize,
+    /// The orientations the 3D walk of a face loop found (upstream's `SmOrientType` codes), by
+    /// the digest of what it reads ([`crate::topology::face::p3`]'s `loop_walk_key`).
+    walks: HashMap<ContentId, u8>,
 }
 
 impl std::fmt::Debug for CheckMemo {
@@ -235,6 +238,25 @@ pub(crate) fn salt(k: &Kernel, stitched: bool) -> Option<ContentId> {
     kernel.write_debug(k, &mut d);
     d.f64(k.blend_net_tolerance.get());
     Some(d.finish())
+}
+
+/// The most loop orientations [`CheckMemo`] keeps from the 3D walk; past it the map starts
+/// again.
+const MOST_WALKS: usize = 4096;
+
+/// Not upstream: the orientation code the 3D walk of a face loop keyed `key` found before, if
+/// kept.
+pub(crate) fn loop_walk(k: &Kernel, key: ContentId) -> Option<u8> {
+    k.check_memo.borrow().walks.get(&key).copied()
+}
+
+/// Not upstream: keeps the orientation code the 3D walk of a face loop keyed `key` found.
+pub(crate) fn keep_loop_walk(k: &Kernel, key: ContentId, found: u8) {
+    let mut memo = k.check_memo.borrow_mut();
+    if memo.walks.len() >= MOST_WALKS {
+        memo.walks.clear();
+    }
+    memo.walks.insert(key, found);
 }
 
 /// The clean-set key of neighbourhood digest `d` for a check at `level`.
@@ -663,7 +685,7 @@ impl Parts {
     }
 }
 
-fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
+pub(crate) fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0xE6);
     edge_geometry(b, e, &mut d)?;
@@ -681,7 +703,7 @@ fn trim_id(b: &Brep, eu: crate::topology::EdgeuseId) -> Option<ContentId> {
 }
 
 /// Face `f`'s surface, tolerance, parameter domain and whether its domain is its trim.
-fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
+pub(crate) fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0x5F);
     let face = b.face(f).ok()?;

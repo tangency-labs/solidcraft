@@ -46,7 +46,7 @@ fn slab(l: f64, w: f64, r: f64, round: bool) -> f64 {
 #[test]
 fn a_layer_on_a_flat_face_with_each_kind_of_edge() {
     let part = block();
-    let before = part.record().clone();
+    let before = part.try_record().unwrap().clone();
     let square = surfacing(&part, &[TOP], None, &style(3.0, 1, LayerEdges::Square), &WeldSettings::default(), Level::C).unwrap();
     check(&square.layers[0], "square");
     close(volume(&square.layers[0]), 40.0 * 25.0 * 3.0, 1e-9, "square");
@@ -58,7 +58,7 @@ fn a_layer_on_a_flat_face_with_each_kind_of_edge() {
         assert!(s.notices.is_empty(), "{:?}", s.notices);
         close(volume(&s.layers[0]), slab(40.0, 25.0, 3.0, round), 1e-9, "edged");
     }
-    assert_eq!(part.record(), &before, "part changed");
+    assert_eq!(part.try_record().unwrap(), &before, "part changed");
 }
 
 #[test]
