@@ -352,7 +352,7 @@ pub struct EditLimits {
 }
 
 /// A net's degrees and control-point counts along u and v.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NetShape {
     pub degree: [usize; 2],
     pub count: [usize; 2],
@@ -360,7 +360,7 @@ pub struct NetShape {
 
 /// One edited face: its net before and after, and the kernel's certified bound of how far its
 /// surface moved at any parameter.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FaceEdited {
     pub face: usize,
     pub before: NetShape,
@@ -369,7 +369,8 @@ pub struct FaceEdited {
 }
 
 /// How an edge of an edited face went into the result ([`EdgeEdited::kind`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EdgeEdit {
     /// An open edge of a sheet, used by the edited face alone: it is the face's new boundary.
     Free,
@@ -404,7 +405,7 @@ impl EdgeEdit {
 /// where it was held), and the largest angle between its two faces' normals after the edit, in
 /// degrees, at the stations measured (`None` for an edge of one face), under either
 /// [`Continuity`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EdgeEdited {
     pub edge: usize,
     pub kind: EdgeEdit,
@@ -413,8 +414,9 @@ pub struct EdgeEdited {
 }
 
 /// What an edit did: each edited face in the order the edit asked for them, and each edge of one
-/// in record order.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// in record order. Kept with a saved model, so a reopened design keeps each rebuild's certified
+/// bounds without proving them again.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NetEdited {
     pub faces: Vec<FaceEdited>,
     pub edges: Vec<EdgeEdited>,

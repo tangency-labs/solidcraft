@@ -357,6 +357,26 @@ fn a_bare_tolerance_is_in_the_design_s_unit() {
     assert!((mm - 0.254).abs() <= 1e-12, "{r}");
 }
 
+/// solidcraft#32569's review: a rebuild's report, its certified bound with it, is kept with the
+/// saved model. The lens's wall rebuilt to 8 spans, the design written with its saved model and
+/// opened again from it: nothing is evaluated (so nothing is proved again), and the rebuild's
+/// report is the one the rebuild made, bound for bound.
+#[test]
+fn a_rebuild_s_report_is_kept_with_the_saved_model() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": 1e-6}));
+    let id = r["feature"].as_u64().unwrap();
+    let made = s.model.result(id).and_then(|res| res.state.net_edit_report(id)).cloned().expect("the rebuild's report");
+    let saved = s.model.saved(&s.doc).unwrap();
+    let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let (doc, cache) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+    let reopened = solidcraft_doc::Model::adopt(&doc, &cache.expect("the saved model")).unwrap();
+    assert_eq!(reopened.last_recomputed, 0, "nothing evaluated on open");
+    let kept = reopened.result(id).and_then(|res| res.state.net_edit_report(id)).cloned();
+    assert_eq!(kept, Some(made));
+}
+
 /// T13: the rebuild is one feature that replays: picked by the wall's name and rebuilt to 8
 /// spans, whose knots hold the lens's 4 exactly (8 + 3 = 11 control points round), the net is
 /// the extrusion's own again after undo (13 x 2, the periodic section as the extrusion clamps
