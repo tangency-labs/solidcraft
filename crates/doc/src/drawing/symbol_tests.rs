@@ -269,6 +269,7 @@ fn placed() -> (Drawing, [u64; 3], u64) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
     let anchors = [Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None }];
