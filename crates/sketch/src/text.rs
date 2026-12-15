@@ -128,7 +128,7 @@ impl Outline {
                 {
                     cleaned.extend(replacement);
                 } else {
-                    cleaned.push(segment.clone());
+                    cleaned.push(*segment);
                 }
             }
             *contour = cleaned;
@@ -1464,7 +1464,7 @@ mod tests {
             let region =
                 solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2 { segs: ob.loops[0].clone() }, holes: vec![] };
             let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 19.05).unwrap();
-            assert!(solidcraft_kernel::failing_check(&body).unwrap().is_none());
+            assert!(solidcraft_kernel::failing_check(&body).unwrap().passed());
         }
     }
 
