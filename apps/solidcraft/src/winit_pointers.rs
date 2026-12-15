@@ -7,15 +7,16 @@
 //!
 //! What winit 0.30 does not give (for a later native-pen change): it has no pen events. On
 //! Windows a pen's `WM_POINTER` messages arrive as touches (with its pressure as the force), on
-//! macOS and X11 a tablet pen moves the mouse, and Wayland's tablet protocol is not read. Tilt,
-//! twist, barrel buttons, the eraser and hover are therefore missing on the desktop, and on
-//! Windows a pen is reported as a touch.
+//! macOS a tablet pen moves the mouse, and Wayland's tablet protocol is not read. Tilt, twist,
+//! barrel buttons, the eraser and hover are therefore missing there, and on Windows a pen is
+//! reported as a touch. On X11 the mouse and the pen come from `x11_pointers` instead, which
+//! reads each device through XInput2; winit's mouse events are its fallback.
 //! UIKit's separate Pencil hover/double-tap/squeeze stream retains its source and system action.
 
 use std::time::Instant;
 
 use egui::Pos2;
-use solidcraft_ui_egui::input_sources::{MAX_CONTACTS, PenAction, Phase, PointerEvent, PointerFrame, Source, Tilt};
+use solidcraft_ui_egui::input_sources::{MAX_CONTACTS, MAX_SAMPLES, PenAction, Phase, PointerEvent, PointerFrame, Source, Tilt};
 use winit::event::{ElementState, Force, MouseButton, PencilAction, PencilEvent, TouchPhase, WindowEvent};
 
 /// The mouse's id in the stream; touches use winit's own ids.
@@ -25,19 +26,21 @@ const PENCIL_HOVER: i64 = i64::MIN;
 
 /// The window's pointer events since the last frame.
 pub struct WinitPointers {
-    frame: PointerFrame,
-    start: Instant,
+    pub(super) frame: PointerFrame,
+    pub(super) start: Instant,
     /// Where the mouse cursor is, in points.
     cursor: Option<Pos2>,
     /// The mouse buttons held, as a web `buttons` bitmask.
-    buttons: u16,
+    pub(super) buttons: u16,
     /// Contacts in press order, retaining the device source through a lift without force data.
     touches: Vec<(u64, Source)>,
+    /// A native reader is supplying mouse events instead of winit.
+    pub(super) external_mouse: bool,
 }
 
 impl Default for WinitPointers {
     fn default() -> Self {
-        Self { frame: PointerFrame::default(), start: Instant::now(), cursor: None, buttons: 0, touches: Vec::new() }
+        Self { frame: PointerFrame::default(), start: Instant::now(), cursor: None, buttons: 0, touches: Vec::new(), external_mouse: false }
     }
 }
 
@@ -58,6 +61,33 @@ fn button_bits(button: MouseButton) -> Option<(u16, u8)> {
 fn points(x: f64, y: f64, pixels_per_point: f32) -> Option<Pos2> {
     let pos = egui::pos2(x as f32, y as f32) / pixels_per_point;
     (pixels_per_point.is_finite() && pixels_per_point > 0.0 && pos.is_finite()).then_some(pos)
+}
+
+/// Add an event to the frame. A move joins the same pointer's last event in the frame when that
+/// is a move with the same buttons held, as a browser joins a frame's moves: every sample since
+/// then becomes the move's coalesced samples, oldest first and its own last, so the newest
+/// `MAX_SAMPLES` of them are kept.
+pub(super) fn push(frame: &mut PointerFrame, mut event: PointerEvent) {
+    if event.phase == Phase::Move && event.sample.sanitized().is_some() {
+        let last = frame.events.iter().rposition(|e| e.source == event.source && e.id == event.id);
+        let joined = last.filter(|&i| frame.events.get(i).is_some_and(|e| e.phase == Phase::Move && e.buttons == event.buttons));
+        let Some((i, old)) = joined.and_then(|i| Some((i, frame.events.get_mut(i)?))) else {
+            event.coalesced = vec![event.sample];
+            frame.push(event);
+            return;
+        };
+        let mut samples = std::mem::take(&mut old.coalesced);
+        samples.push(event.sample);
+        samples.drain(..samples.len().saturating_sub(MAX_SAMPLES));
+        event.coalesced = samples;
+        // The joined move takes the old one's room, so a frame full of state events keeps it.
+        if let Some(event) = event.sanitized() {
+            frame.events.remove(i);
+            frame.events.push(event);
+        }
+        return;
+    }
+    frame.push(event);
 }
 
 impl WinitPointers {
@@ -83,7 +113,7 @@ impl WinitPointers {
                     e.sample.tilt =
                         Tilt { altitude: altitude_angle.map(|v| v as f32), azimuth: azimuth_angle.map(|v| v as f32), ..Default::default() };
                     e.sample.twist = roll_angle.map(|v| v.to_degrees() as f32);
-                    self.frame.push(e);
+                    push(&mut self.frame, e);
                 }
                 PencilEvent::DoubleTap { action } | PencilEvent::Squeeze { phase: TouchPhase::Ended, action } => {
                     let action = match action {
@@ -101,16 +131,18 @@ impl WinitPointers {
             WindowEvent::CursorMoved { position, .. } => {
                 let Some(pos) = points(position.x, position.y, pixels_per_point) else { return };
                 self.cursor = Some(pos);
-                self.frame.push(mouse(Phase::Move, pos, self.buttons, None));
+                if !self.external_mouse {
+                    push(&mut self.frame, mouse(Phase::Move, pos, self.buttons, None));
+                }
             }
             WindowEvent::CursorEntered { .. } => {
                 if let Some(pos) = self.cursor {
-                    self.frame.push(mouse(Phase::Enter, pos, self.buttons, None));
+                    push(&mut self.frame, mouse(Phase::Enter, pos, self.buttons, None));
                 }
             }
             WindowEvent::CursorLeft { .. } => {
                 if let Some(pos) = self.cursor {
-                    self.frame.push(mouse(Phase::Leave, pos, self.buttons, None));
+                    push(&mut self.frame, mouse(Phase::Leave, pos, self.buttons, None));
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -123,9 +155,9 @@ impl WinitPointers {
                         self.buttons &= !bit;
                     }
                 }
-                let Some(pos) = self.cursor else { return };
+                let Some(pos) = self.cursor.filter(|_| !self.external_mouse) else { return };
                 let phase = if pressed { Phase::Down } else { Phase::Up };
-                self.frame.push(mouse(phase, pos, self.buttons, bits.map(|(_, number)| number)));
+                push(&mut self.frame, mouse(phase, pos, self.buttons, bits.map(|(_, number)| number)));
             }
             WindowEvent::Touch(touch) => {
                 let phase = match touch.phase {
@@ -170,7 +202,7 @@ impl WinitPointers {
                 if let Some(Force::Calibrated { altitude_angle: Some(altitude), .. }) = touch.force {
                     e.sample.tilt = Tilt { altitude: Some(altitude as f32), ..Tilt::default() };
                 }
-                self.frame.push(e);
+                push(&mut self.frame, e);
             }
             WindowEvent::Focused(false) | WindowEvent::Occluded(true) => {
                 self.buttons = 0;
@@ -190,6 +222,7 @@ impl WinitPointers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_ui_egui::input_sources::MAX_EVENTS;
     use winit::dpi::PhysicalPosition;
     use winit::event::{DeviceId, Touch};
 
@@ -309,6 +342,19 @@ mod tests {
         assert!(p.take().is_empty(), "taken once");
     }
 
+    #[test]
+    fn native_mouse_reader_suppresses_duplicate_motion_and_clicks_until_fallback() {
+        let mut p = WinitPointers { external_mouse: true, ..Default::default() };
+        let moved = WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position: PhysicalPosition::new(10.0, 20.0) };
+        let pressed = WindowEvent::MouseInput { device_id: DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Left };
+        p.note(&moved, 1.0);
+        p.note(&pressed, 1.0);
+        assert!(p.take().is_empty());
+        p.external_mouse = false;
+        p.note(&moved, 1.0);
+        assert_eq!(p.take().events[0].source, Source::Mouse);
+    }
+
     /// Touches keep their own ids, the first one down is primary, and the force is kept (with the
     /// pen's altitude where iOS gives it).
     #[test]
@@ -349,9 +395,12 @@ mod tests {
             pointers.begin_frame(frame, &[]);
             assert!(pointers.pen_down());
 
+            p.note_platform(&touch(6, TouchPhase::Moved, 22.0, None), 2.0, true);
             p.note_platform(&touch(6, TouchPhase::Moved, 24.0, None), 2.0, true);
             p.note_platform(&touch(6, end, 24.0, None), 2.0, true);
             let frame = p.take();
+            assert_eq!(frame.events.len(), 2);
+            assert_eq!(frame.events[0].coalesced.iter().map(|sample| sample.pos.x).collect::<Vec<_>>(), [11.0, 12.0]);
             assert!(frame.events.iter().all(|e| e.source == Source::Pen));
             assert_eq!(frame.touch_sources, vec![(egui::TouchId(6), Source::Pen)]);
             pointers.begin_frame(frame, &[]);
@@ -360,6 +409,56 @@ mod tests {
             p.note_platform(&touch(6, TouchPhase::Started, 24.0, None), 2.0, true);
             assert_eq!(p.take().events[0].source, Source::Touch, "reused contact ids do not retain the Pencil source");
         }
+    }
+
+    /// A frame's moves of one pointer become one move carrying every sample, its own last, as a
+    /// browser reports them; another pointer's moves stay its own, and a press starts over.
+    #[test]
+    fn moves_join_per_pointer_like_the_browser() {
+        let mut p = WinitPointers::default();
+        p.note(&touch(1, TouchPhase::Started, 10.0, None), 1.0);
+        p.note(&touch(1, TouchPhase::Moved, 11.0, None), 1.0);
+        p.note(&touch(2, TouchPhase::Started, 50.0, None), 1.0);
+        p.note(&touch(1, TouchPhase::Moved, 12.0, None), 1.0);
+        p.note(&touch(2, TouchPhase::Moved, 51.0, None), 1.0);
+        p.note(&touch(1, TouchPhase::Moved, 13.0, None), 1.0);
+        let f = p.take();
+        let summary: Vec<_> = f.events.iter().map(|e| (e.id, e.phase, e.coalesced.iter().map(|s| s.pos.x).collect::<Vec<_>>())).collect();
+        assert_eq!(
+            summary,
+            vec![(1, Phase::Down, vec![]), (2, Phase::Down, vec![]), (2, Phase::Move, vec![51.0]), (1, Phase::Move, vec![11.0, 12.0, 13.0]),]
+        );
+        assert_eq!(f.events[3].sample.pos.x, 13.0);
+
+        // A held button changes what the move means: the mouse's drag doesn't join its hover.
+        let moved = |x| WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position: PhysicalPosition::new(x, 0.0) };
+        p.note(&moved(1.0), 1.0);
+        p.note(&WindowEvent::MouseInput { device_id: DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Left }, 1.0);
+        p.note(&moved(2.0), 1.0);
+        p.note(&moved(3.0), 1.0);
+        let phases: Vec<_> = p.take().events.iter().map(|e| (e.phase, e.coalesced.len())).collect();
+        assert_eq!(phases, vec![(Phase::Move, 1), (Phase::Down, 0), (Phase::Move, 2)]);
+
+        // Only the newest samples are kept.
+        for x in 0..(MAX_SAMPLES + 10) {
+            p.note(&moved(x as f64), 1.0);
+        }
+        let f = p.take();
+        assert_eq!(f.events.len(), 1);
+        assert_eq!(f.events[0].coalesced.len(), MAX_SAMPLES);
+        assert_eq!(f.events[0].coalesced.last().map(|s| s.pos.x), Some((MAX_SAMPLES + 9) as f32));
+
+        // A frame already full of downs and ups still takes the joined move: it takes the old one's room.
+        p.note(&moved(1.0), 1.0);
+        for _ in 0..MAX_EVENTS {
+            p.note(&touch(1, TouchPhase::Started, 10.0, None), 1.0);
+            p.note(&touch(1, TouchPhase::Ended, 10.0, None), 1.0);
+        }
+        p.note(&moved(2.0), 1.0);
+        let f = p.take();
+        assert!(f.events.len() >= MAX_EVENTS);
+        let mouse: Vec<_> = f.events.iter().filter(|e| e.source == Source::Mouse).map(|e| e.coalesced.len()).collect();
+        assert_eq!(mouse, vec![2]);
     }
 
     /// Unusable scales and positions are dropped; losing the focus loses every contact.
