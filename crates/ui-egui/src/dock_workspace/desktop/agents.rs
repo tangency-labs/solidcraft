@@ -1,16 +1,18 @@
 //! The docked app's MCP tools for SolidCraft's agents (feature `mcp`): a provider in the window's
-//! registry ([`crate::docked_tools`]) whose calls go to the app over its docking session, with
-//! their roots, progress and cancel.
+//! registry ([`crate::docked_tools`]) whose calls go to the app over its docking session. Each
+//! call is a delegated control request ([`solidcraft_control::Delegations`]): its progress is
+//! reported from the first update, a cancel asks the app to stop, and it is answered once.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use craft_dock::AppInfo;
 use craft_dock::envelope::{BAD_PARAMS, Class, Failure, Progress};
 use craft_dock::host::Host;
 use craft_dock::mcp::MCP;
-use serde_json::Value;
+use craft_dock::session::CANCEL_GRACE;
+use serde_json::{Value, json};
+use solidcraft_control::Delegations;
 use solidcraft_control::docked::Ended;
 
 use crate::docked_tools::{Registry, ToolCall, ToolProvider};
@@ -50,15 +52,6 @@ impl ToolProvider for Provider {
     }
 }
 
-/// A call sent to the app, waiting for its answer.
-struct Sent {
-    answer: Box<dyn FnOnce(Ended) + Send>,
-    progress: Box<dyn Fn(solidcraft_control::Progress) + Send + Sync>,
-    cancel: Arc<AtomicBool>,
-    /// The app was asked to stop it.
-    cancel_sent: bool,
-}
-
 /// The docked app's tools as this window serves them to its agents.
 #[derive(Default)]
 pub(super) struct Agents {
@@ -67,7 +60,8 @@ pub(super) struct Agents {
     /// Whether its provider is in the registry.
     registered: bool,
     shared: Arc<Mutex<Shared>>,
-    sent: HashMap<u64, Sent>,
+    /// The calls sent to the app, by the session's request: each one's delegated request.
+    sent: HashMap<u64, u64>,
     /// Its tools changed since the registry was told.
     changed: bool,
 }
@@ -100,23 +94,24 @@ impl Agents {
         }
     }
 
-    /// The answer to call `req`.
-    pub(super) fn called(&mut self, req: u64, result: Result<Value, Failure>) {
-        if let Some(sent) = self.sent.remove(&req) {
-            (sent.answer)(ended(result));
+    /// The answer to call `req`, when it is one of these calls.
+    pub(super) fn called(&mut self, delegated: &mut Delegations, req: u64, result: Result<Value, Failure>) {
+        if let Some(key) = self.sent.remove(&req) {
+            delegated.answer(key, json!({"ok": true, "result": ended(result)}));
         }
     }
 
-    /// How far call `progress.req` is.
-    pub(super) fn progress(&mut self, progress: &Progress) {
-        if let Some(sent) = self.sent.get(&progress.req) {
-            (sent.progress)(solidcraft_control::Progress { done: progress.done, total: progress.total, message: progress.message.clone() });
-        }
+    /// How far call `progress.req` is. Returns whether it is one of these calls.
+    pub(super) fn progress(&self, delegated: &Delegations, progress: Progress) -> bool {
+        let Some(key) = self.sent.get(&progress.req) else { return false };
+        let Progress { done, total, message, .. } = progress;
+        delegated.report(*key, solidcraft_control::Progress { done, total, message })
     }
 
     /// Each frame: the provider joins the registry, which hears of changed tools; the calls the
-    /// agents made go to the app, and the cancels they asked for.
-    pub(super) fn sync(&mut self, host: &mut Host, registry: &mut Registry) {
+    /// agents made go to the app, and the cancels they asked for, each with [`CANCEL_GRACE`] to
+    /// stop before it is answered as cancelled.
+    pub(super) fn sync(&mut self, host: &mut Host, registry: &mut Registry, delegated: &mut Delegations, ctx: &egui::Context) {
         if let Some(app) = self.app.clone().filter(|_| !self.registered) {
             registry.register(Box::new(Provider { app, shared: Arc::clone(&self.shared) }));
             self.registered = true;
@@ -128,17 +123,19 @@ impl Agents {
         for call in calls {
             match host.mcp_call(&call.name, call.arguments, call.roots, call.timeout) {
                 Ok(req) => {
-                    self.sent.insert(req, Sent { answer: call.answer, progress: call.progress, cancel: call.cancel, cancel_sent: false });
+                    self.sent.insert(req, call.key);
                 }
-                Err(e) => (call.answer)(Ended::Failed(e.to_string())),
+                Err(e) => {
+                    delegated.answer(call.key, json!({"ok": true, "result": Ended::Failed(e.to_string())}));
+                }
             }
         }
-        for (req, sent) in &mut self.sent {
-            if !sent.cancel_sent && sent.cancel.load(Ordering::SeqCst) {
-                sent.cancel_sent = true;
-                // An app that does not stop within the grace has the call settled as cancelled.
-                if let Err(e) = host.cancel_within(*req, craft_dock::mcp::CANCEL_GRACE) {
-                    log::warn!("dock: the cancel of tool call {req} was not sent: {e}");
+        for (req, key) in &self.sent {
+            if delegated.take_stop(*key) {
+                match host.cancel_within(*req, CANCEL_GRACE) {
+                    // The frame after the grace settles it, should nothing else wake the window.
+                    Ok(_) => ctx.request_repaint_after(CANCEL_GRACE),
+                    Err(e) => log::warn!("dock: the cancel of tool call {req} was not sent: {e}"),
                 }
             }
         }
@@ -146,17 +143,15 @@ impl Agents {
 
     /// The session is over (`reason`): the provider leaves the registry, and every call still
     /// waiting fails.
-    pub(super) fn end(&mut self, registry: &mut Registry, reason: &str) {
+    pub(super) fn end(&mut self, registry: &mut Registry, delegated: &mut Delegations, reason: &str) {
         if let Some(app) = self.app.take().filter(|_| self.registered) {
             registry.unregister(&app.id);
         }
         self.registered = false;
         let waiting = std::mem::take(&mut lock(&self.shared).outbox);
-        for call in waiting {
-            (call.answer)(Ended::Failed(reason.to_owned()));
-        }
-        for (_, sent) in self.sent.drain() {
-            (sent.answer)(Ended::Failed(reason.to_owned()));
+        let keys: Vec<u64> = waiting.into_iter().map(|call| call.key).chain(self.sent.drain().map(|(_, key)| key)).collect();
+        for key in keys {
+            delegated.answer(key, json!({"ok": true, "result": Ended::Failed(reason.to_owned())}));
         }
     }
 }
