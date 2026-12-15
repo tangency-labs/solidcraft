@@ -17,9 +17,10 @@
 
 use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
 use crate::geom::expansion as ex;
+use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::Vec3;
 use crate::surface::plane::Plane;
-use crate::kernel::Kernel;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::local_operation::FaceMotion;
 use crate::topology::face::p2 as face_ops;
@@ -99,11 +100,13 @@ impl Wave {
     }
 
     fn add(&self, o: &Self) -> Self {
-        Self(std::array::from_fn(|i| ex::add(&self.0[i], &o.0[i])))
+        let ([a0, a1, a2], [b0, b1, b2]) = (&self.0, &o.0);
+        Self([ex::add(a0, b0), ex::add(a1, b1), ex::add(a2, b2)])
     }
 
     fn sub(&self, o: &Self) -> Self {
-        Self(std::array::from_fn(|i| ex::sub(&self.0[i], &o.0[i])))
+        let ([a0, a1, a2], [b0, b1, b2]) = (&self.0, &o.0);
+        Self([ex::sub(a0, b0), ex::sub(a1, b1), ex::sub(a2, b2)])
     }
 
     /// The product, where one factor is constant: `None` otherwise (the product leaves the
@@ -121,7 +124,8 @@ impl Wave {
 
     /// The three coefficients enclosed.
     fn coefficients(&self) -> [Ivl; 3] {
-        std::array::from_fn(|i| enclose(&self.0[i]))
+        let [c0, c1, c2] = &self.0;
+        [enclose(c0), enclose(c1), enclose(c2)]
     }
 
     /// The value at fraction `t` of `basis`, enclosed.
@@ -145,20 +149,26 @@ fn constant_vec(v: Vec3) -> WVec {
 }
 
 fn dot(a: &WVec, b: &WVec) -> Option<Wave> {
-    Some(a[0].mul(&b[0])?.add(&a[1].mul(&b[1])?).add(&a[2].mul(&b[2])?))
+    let ([a0, a1, a2], [b0, b1, b2]) = (a, b);
+    Some(a0.mul(b0)?.add(&a1.mul(b1)?).add(&a2.mul(b2)?))
 }
 
 fn cross(a: &WVec, b: &WVec) -> Option<WVec> {
-    let c = |i: usize, j: usize| -> Option<Wave> { Some(a[i].mul(&b[j])?.sub(&a[j].mul(&b[i])?)) };
-    Some([c(1, 2)?, c(2, 0)?, c(0, 1)?])
+    let ([a0, a1, a2], [b0, b1, b2]) = (a, b);
+    let c = |p: &Wave, q: &Wave, r: &Wave, s: &Wave| -> Option<Wave> {
+        Some(p.mul(q)?.sub(&r.mul(s)?))
+    };
+    Some([c(a1, b2, a2, b1)?, c(a2, b0, a0, b2)?, c(a0, b1, a1, b0)?])
 }
 
 fn scaled(v: &WVec, s: &Wave) -> Option<WVec> {
-    Some([v[0].mul(s)?, v[1].mul(s)?, v[2].mul(s)?])
+    let [v0, v1, v2] = v;
+    Some([v0.mul(s)?, v1.mul(s)?, v2.mul(s)?])
 }
 
 fn sum(a: &WVec, b: &WVec) -> WVec {
-    std::array::from_fn(|i| a[i].add(&b[i]))
+    let ([a0, a1, a2], [b0, b1, b2]) = (a, b);
+    [a0.add(b0), a1.add(b1), a2.add(b2)]
 }
 
 /// A plane along a path: `normal(t) . x = offset(t)`.
@@ -188,16 +198,17 @@ impl PlaneWave {
                 // n(phi) = a (a.n) + (n - a (a.n)) cos phi + (a x n) sin phi
                 let a = path.axis;
                 let an = ex::dot(a, n)?;
-                let along: [Exp; 3] = [ex::scale(&an, a.x)?, ex::scale(&an, a.y)?, ex::scale(&an, a.z)?];
-                let across: [Exp; 3] = [
-                    ex::sub(&[n.x], &along[0]),
-                    ex::sub(&[n.y], &along[1]),
-                    ex::sub(&[n.z], &along[2]),
+                let [along_x, along_y, along_z] = [
+                    ex::scale(&an, a.x)?,
+                    ex::scale(&an, a.y)?,
+                    ex::scale(&an, a.z)?,
                 ];
-                let turn = ex::cross(a, n)?;
-                let normal: WVec = std::array::from_fn(|i| {
-                    Wave([along[i].clone(), across[i].clone(), turn[i].clone()])
-                });
+                let [turn_x, turn_y, turn_z] = ex::cross(a, n)?;
+                let normal: WVec = [
+                    Wave([along_x.clone(), ex::sub(&[n.x], &along_x), turn_x]),
+                    Wave([along_y.clone(), ex::sub(&[n.y], &along_y), turn_y]),
+                    Wave([along_z.clone(), ex::sub(&[n.z], &along_z), turn_z]),
+                ];
                 // offset(phi) = n.q - n.o + n(phi).o: the plane turns about the axis through o
                 let o = constant_vec(path.origin);
                 let at_origin = dot(&normal, &o)?;
@@ -215,7 +226,6 @@ impl PlaneWave {
 /// rule with the coefficients kept exact.
 #[derive(Debug, Clone)]
 pub(crate) struct PlaneTrack {
-    basis: Basis,
     numerator: WVec,
     denominator: Wave,
 }
@@ -223,7 +233,7 @@ pub(crate) struct PlaneTrack {
 impl PlaneTrack {
     /// The meeting point of three plane waves; `None` where it is not of this form (two
     /// planes turning at one vertex) or an exact product leaves its range.
-    fn of(planes: [&PlaneWave; 3], basis: Basis) -> Option<Self> {
+    fn of(planes: [&PlaneWave; 3]) -> Option<Self> {
         let [p1, p2, p3] = planes;
         let n23 = cross(&p2.normal, &p3.normal)?;
         let n31 = cross(&p3.normal, &p1.normal)?;
@@ -234,19 +244,19 @@ impl PlaneTrack {
         );
         let denominator = dot(&p1.normal, &n23)?;
         Some(Self {
-            basis,
             numerator,
             denominator,
         })
     }
 
     /// The point at fraction `t`, enclosed; `None` where the denominator's enclosure holds 0.
-    pub(crate) fn at(&self, t: Ivl) -> Option<[Ivl; 3]> {
-        let d = self.denominator.at(self.basis, t);
-        if !(d.lo > 0.0 || d.hi < 0.0) {
+    #[cfg(test)]
+    fn at(&self, basis: Basis, t: Ivl) -> Option<[Ivl; 3]> {
+        let d = self.denominator.at(basis, t);
+        if d.lo.is_nan() || d.hi.is_nan() || (d.lo <= 0.0 && 0.0 <= d.hi) {
             return None;
         }
-        Some(std::array::from_fn(|i| self.numerator[i].at(self.basis, t) / d))
+        Some(self.numerator.clone().map(|w| w.at(basis, t) / d))
     }
 }
 
@@ -256,25 +266,21 @@ fn plane_parts(p: &Plane) -> (Vec3, Vec3) {
 }
 
 /// The vertex where the moved plane `moved` meets the two planes `fixed`, as a function of the
-/// fraction of `motion`; `None` for a turn and a move together, or where an exact product
-/// leaves its range.
-///
-/// # Errors
-///
-/// None yet: the signature leaves room for the face reads of the classifier.
-pub(crate) fn vertex_track(moved: &Plane, fixed: [&Plane; 2], motion: &FaceMotion) -> Result<Option<PlaneTrack>> {
-    let Some(path) = Path::of(motion) else {
-        return Ok(None);
-    };
+/// fraction of `motion`, with the basis it is in; `None` for a turn and a move together, or
+/// where an exact product leaves its range. The classifier builds its tracks from its own
+/// plane waves; this is the same construction for one vertex.
+#[cfg(test)]
+fn vertex_track(
+    moved: &Plane,
+    fixed: [&Plane; 2],
+    motion: &FaceMotion,
+) -> Option<(PlaneTrack, Basis)> {
+    let path = Path::of(motion)?;
     let (n, q) = plane_parts(moved);
-    let Some(m) = PlaneWave::moved(n, q, &path) else {
-        return Ok(None);
-    };
-    let [a, b] = fixed.map(plane_parts);
-    let (Some(a), Some(b)) = (PlaneWave::fixed(a.0, a.1), PlaneWave::fixed(b.0, b.1)) else {
-        return Ok(None);
-    };
-    Ok(PlaneTrack::of([&m, &a, &b], path.basis))
+    let m = PlaneWave::moved(n, q, &path)?;
+    let [(na, qa), (nb, qb)] = fixed.map(plane_parts);
+    let (a, b) = (PlaneWave::fixed(na, qa)?, PlaneWave::fixed(nb, qb)?);
+    Some((PlaneTrack::of([&m, &a, &b])?, path.basis))
 }
 
 /// What a move of faces does to the topology, as far as L2 can tell.
@@ -367,7 +373,10 @@ pub enum Unclassified {
 /// A vertex's path: where it is at each fraction of the move.
 enum VertexPath {
     /// It moves along a track; `all_moved` when every face there moves, so it moves rigidly.
-    Moving { track: PlaneTrack, all_moved: bool },
+    Moving {
+        track: Box<PlaneTrack>,
+        all_moved: bool,
+    },
     /// It moves, but the classifier has reported why it cannot follow it.
     Unknown,
 }
@@ -400,8 +409,68 @@ fn sign_changes(w: &Wave, basis: Basis) -> Vec<(Ivl, Decision)> {
                 Vec::new()
             }
         }
-        Basis::Turn { .. } => Vec::new(),
+        Basis::Turn { angle } => {
+            if ex::sign(&ex::add(&w.0[0], &w.0[1])) == 0 {
+                return Vec::new();
+            }
+            trig_roots(w.coefficients(), angle)
+        }
     }
+}
+
+/// The half width of the bracket that certifies a root of a turn's wave, in its fraction.
+const BRACKET: f64 = 1e-13;
+
+/// The fractions `t` in `(0, 1]` at which `c0 + c1 cos(t angle) + c2 sin(t angle)` changes sign,
+/// in order. A candidate root comes from the closed form `R cos(phi - psi) = -c0`; it is
+/// [`Decision::Certified`] when the certified enclosures at `t -/+ BRACKET` have opposite
+/// signs, and [`Decision::Ambiguous`] otherwise (a touching root, or one at the end of the
+/// move that the enclosure cannot tell from zero).
+fn trig_roots(c: [Ivl; 3], angle: f64) -> Vec<(Ivl, Decision)> {
+    let at = |t: f64| -> Ivl {
+        let (s, co) = sin_cos_certified(Ivl::from(t).mul_f64(angle));
+        c[0] + c[1] * co + c[2] * s
+    };
+    let [c0, c1, c2] = c.map(Ivl::mid);
+    let r = det::hypot(c1, c2);
+    if r.is_nan() || r <= 0.0 || !angle.is_finite() || angle == 0.0 {
+        return Vec::new();
+    }
+    let ratio = -c0 / r;
+    if ratio.is_nan() || ratio.abs() > 1.0 + 1e-9 {
+        return Vec::new();
+    }
+    let psi = det::atan2(c2, c1);
+    let half = det::acos(ratio.clamp(-1.0, 1.0));
+    let tau = std::f64::consts::TAU;
+    let mut candidates: Vec<f64> = Vec::new();
+    let turns = (angle.abs() / tau).ceil() + 1.0;
+    let mut k = -turns;
+    while k <= turns {
+        for base in [psi + half, psi - half] {
+            let t = (base + k * tau) / angle;
+            if t > 0.0
+                && t <= 1.0 + BRACKET
+                && !candidates.iter().any(|&u| (u - t).abs() <= 2.0 * BRACKET)
+            {
+                candidates.push(t);
+            }
+        }
+        k += 1.0;
+    }
+    candidates.sort_by(f64::total_cmp);
+    let mut out = Vec::new();
+    for t in candidates {
+        let (lo, hi) = ((t - BRACKET).max(0.0), (t + BRACKET).min(1.0));
+        let (a, b) = (at(lo), at(hi));
+        let opposite = (a.hi < 0.0 && b.lo > 0.0) || (a.lo > 0.0 && b.hi < 0.0);
+        if opposite {
+            out.push((Ivl::new(lo, hi), Decision::Certified));
+        } else if a.lo <= 0.0 && 0.0 <= a.hi || b.lo <= 0.0 && 0.0 <= b.hi {
+            out.push((Ivl::new(lo, hi), Decision::Ambiguous));
+        }
+    }
+    out
 }
 
 /// The topology events of moving the planar faces `faces` of `b` by `motion`, without
@@ -411,7 +480,12 @@ fn sign_changes(w: &Wave, basis: Basis) -> Vec<(Ivl, Decision)> {
 /// # Errors
 ///
 /// Those of the face, edge and vertex reads; a cancellation.
-pub fn classify_planar(k: &Kernel, b: &Brep, faces: &[FaceId], motion: &FaceMotion) -> Result<EventReport> {
+pub fn classify_planar(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    motion: &FaceMotion,
+) -> Result<EventReport> {
     const OP: &str = "topology::brep::local_events::classify_planar";
     let mut report = EventReport::default();
     let Some(path) = Path::of(motion) else {
@@ -426,7 +500,9 @@ pub fn classify_planar(k: &Kernel, b: &Brep, faces: &[FaceId], motion: &FaceMoti
         }
         let wave = match face_plane(b, f)? {
             None => {
-                report.unclassified.push(Unclassified::NotPlanar { face: f });
+                report
+                    .unclassified
+                    .push(Unclassified::NotPlanar { face: f });
                 None
             }
             Some((n, q)) if moved.contains(&f) => PlaneWave::moved(n, q, &path),
@@ -453,19 +529,30 @@ pub fn classify_planar(k: &Kernel, b: &Brep, faces: &[FaceId], motion: &FaceMoti
                 paths.insert(v, VertexPath::Unknown);
                 continue;
             };
-            let waves = [plane_wave(f1, &mut report)?, plane_wave(f2, &mut report)?, plane_wave(f3, &mut report)?];
+            let waves = [
+                plane_wave(f1, &mut report)?,
+                plane_wave(f2, &mut report)?,
+                plane_wave(f3, &mut report)?,
+            ];
             let [Some(w1), Some(w2), Some(w3)] = waves else {
                 paths.insert(v, VertexPath::Unknown);
                 continue;
             };
             let all_moved = around.iter().all(|f| moved.contains(f));
-            let track = PlaneTrack::of([&w1, &w2, &w3], path.basis);
+            let track = PlaneTrack::of([&w1, &w2, &w3]);
             let path_of_v = match track {
                 Some(track) => {
-                    if !track.denominator.is_constant() && !sign_changes(&track.denominator, path.basis).is_empty() {
-                        report.unclassified.push(Unclassified::Degenerate { vertex: v });
+                    if !track.denominator.is_constant()
+                        && !sign_changes(&track.denominator, path.basis).is_empty()
+                    {
+                        report
+                            .unclassified
+                            .push(Unclassified::Degenerate { vertex: v });
                     }
-                    VertexPath::Moving { track, all_moved }
+                    VertexPath::Moving {
+                        track: Box::new(track),
+                        all_moved,
+                    }
                 }
                 None => VertexPath::Unknown,
             };
@@ -488,9 +575,11 @@ pub fn classify_planar(k: &Kernel, b: &Brep, faces: &[FaceId], motion: &FaceMoti
         };
         let end = |v: VertexId| -> Result<Option<(WVec, Wave, bool)>> {
             Ok(match paths.get(&v) {
-                Some(VertexPath::Moving { track, all_moved }) => {
-                    Some((track.numerator.clone(), track.denominator.clone(), *all_moved))
-                }
+                Some(VertexPath::Moving { track, all_moved }) => Some((
+                    track.numerator.clone(),
+                    track.denominator.clone(),
+                    *all_moved,
+                )),
                 Some(VertexPath::Unknown) => None,
                 None => {
                     let p = vertex::point(b, v)?;
@@ -508,18 +597,28 @@ pub fn classify_planar(k: &Kernel, b: &Brep, faces: &[FaceId], motion: &FaceMoti
         if rigid1 && rigid2 && moved.contains(&g1) && moved.contains(&g2) {
             continue;
         }
-        let (Some(p1), Some(p2)) = (plane_wave(g1, &mut report)?, plane_wave(g2, &mut report)?) else {
+        let (Some(p1), Some(p2)) = (plane_wave(g1, &mut report)?, plane_wave(g2, &mut report)?)
+        else {
             continue;
         };
         // the signed length along the edge's direction, times the two denominators
-        let length = cross(&p1.normal, &p2.normal).and_then(|dir| {
-            Some(dot(&x1, &dir)?.mul(&d2)?.sub(&dot(&x2, &dir)?.mul(&d1)?))
-        });
+        let length = cross(&p1.normal, &p2.normal)
+            .and_then(|dir| Some(dot(&x1, &dir)?.mul(&d2)?.sub(&dot(&x2, &dir)?.mul(&d1)?)));
         let Some(length) = length else {
-            report.unclassified.push(Unclassified::NotClosedForm { edge: e });
+            report
+                .unclassified
+                .push(Unclassified::NotClosedForm { edge: e });
             continue;
         };
         for (at, decided) in sign_changes(&length, path.basis) {
+            // a zero where an end leaves for infinity is not a length's zero: that vertex is
+            // reported as degenerate
+            if [&d1, &d2].iter().any(|d| {
+                let v = d.at(path.basis, at);
+                v.lo <= 0.0 && 0.0 <= v.hi
+            }) {
+                continue;
+            }
             report.events.push(LocalEvent {
                 kind: EventKind::EdgeVanishes { edge: e },
                 at,
@@ -571,12 +670,19 @@ mod tests {
     /// Whether `at` is inside the box of the face's vertices (enough for boxes).
     fn on_face(b: &Brep, f: FaceId, at: Point3) -> bool {
         let vs = crate::topology::face::p4::vertices(b, f, None, false, None).unwrap();
-        let ps: Vec<Point3> = vs.into_iter().map(|v| vertex::point(b, v).unwrap()).collect();
+        let ps: Vec<Point3> = vs
+            .into_iter()
+            .map(|v| vertex::point(b, v).unwrap())
+            .collect();
         let lo = |g: fn(&Point3) -> f64| ps.iter().map(g).fold(f64::INFINITY, f64::min) - 1e-9;
         let hi = |g: fn(&Point3) -> f64| ps.iter().map(g).fold(f64::NEG_INFINITY, f64::max) + 1e-9;
-        [(lo(|p| p.x), hi(|p| p.x), at.x), (lo(|p| p.y), hi(|p| p.y), at.y), (lo(|p| p.z), hi(|p| p.z), at.z)]
-            .iter()
-            .all(|&(l, h, v)| l <= v && v <= h)
+        [
+            (lo(|p| p.x), hi(|p| p.x), at.x),
+            (lo(|p| p.y), hi(|p| p.y), at.y),
+            (lo(|p| p.z), hi(|p| p.z), at.z),
+        ]
+        .iter()
+        .all(|&(l, h, v)| l <= v && v <= h)
     }
 
     fn plane_at(b: &Brep, at: Point3) -> Plane {
@@ -591,11 +697,14 @@ mod tests {
         let east = plane_at(&b, Point3::new(10.0, 5.0, 7.5));
         let north = plane_at(&b, Point3::new(5.0, 10.0, 7.5));
         let motion = FaceMotion::new(Vec3::new(0.0, 0.0, -20.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
-        let track = vertex_track(&top, [&east, &north], &motion).unwrap().unwrap();
+        let (track, basis) = vertex_track(&top, [&east, &north], &motion).unwrap();
         for t in [0.0, 0.25, 0.75, 1.0] {
-            let p = track.at(Ivl::from(t)).unwrap();
+            let p = track.at(basis, Ivl::from(t)).unwrap();
             for (got, want) in p.iter().zip([10.0, 10.0, 15.0 - 20.0 * t]) {
-                assert!(got.lo <= want && want <= got.hi, "t = {t}: {got:?} misses {want}");
+                assert!(
+                    got.lo <= want && want <= got.hi,
+                    "t = {t}: {got:?} misses {want}"
+                );
                 assert!(got.hi - got.lo <= 1e-12, "t = {t}: {got:?} is too wide");
             }
         }
@@ -618,11 +727,10 @@ mod tests {
             .into_iter()
             .filter(|&e| {
                 let vs = edge::vertices(b, e, None).unwrap();
-                let [Some(v), Some(w)] = vs[..] else { return false };
-                let (p, q) = (
-                    vertex::point(b, v).unwrap(),
-                    vertex::point(b, w).unwrap(),
-                );
+                let [Some(v), Some(w)] = vs[..] else {
+                    return false;
+                };
+                let (p, q) = (vertex::point(b, v).unwrap(), vertex::point(b, w).unwrap());
                 p.x == q.x && p.y == q.y
             })
             .collect();
@@ -642,7 +750,10 @@ mod tests {
         got.sort();
         assert_eq!(got, edges, "{report:?}");
         for e in &report.events {
-            assert!(e.at.lo <= t && t <= e.at.hi && e.at.hi - e.at.lo <= 1e-12, "{e:?} misses {t}");
+            assert!(
+                e.at.lo <= t && t <= e.at.hi && e.at.hi - e.at.lo <= 1e-12,
+                "{e:?} misses {t}"
+            );
             assert_eq!(e.decided, Decision::Exact, "{e:?}");
         }
     }
@@ -657,7 +768,10 @@ mod tests {
     #[test]
     fn a_box_top_moved_less_than_its_height_has_no_event() {
         let (_, report) = box_top_moved(-10.0);
-        assert!(report.events.is_empty() && report.unclassified.is_empty(), "{report:?}");
+        assert!(
+            report.events.is_empty() && report.unclassified.is_empty(),
+            "{report:?}"
+        );
     }
 
     #[test]
@@ -669,12 +783,20 @@ mod tests {
     #[test]
     fn a_vertex_of_four_faces_is_unclassified() {
         let mut k = Kernel::default();
-        let b = crate::primitive::api_primitives::create_pyramid(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0)
-            .unwrap();
+        let b = crate::primitive::api_primitives::create_pyramid(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            10.0,
+        )
+        .unwrap();
         let base = face_plane_at(&b, Point3::new(0.0, 0.0, 0.0)).0;
         let down = FaceMotion::new(Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
         let report = classify_planar(&k, &b, &[base], &down).unwrap();
-        assert!(report.events.is_empty() && report.unclassified.is_empty(), "{report:?}");
+        assert!(
+            report.events.is_empty() && report.unclassified.is_empty(),
+            "{report:?}"
+        );
 
         // the side through (5, 0, 0) and the apex: its middle is the triangle's centroid
         let middle = Point3::new(10.0 / 3.0, 0.0, 10.0 / 3.0);
@@ -689,5 +811,126 @@ mod tests {
                 .any(|u| matches!(u, Unclassified::VertexDegree { degree: 4, .. })),
             "{report:?}"
         );
+    }
+
+    /// The report of turning the box's top by `angle` about the line `x = 0, z = 15`.
+    fn box_top_turned(angle: f64) -> (Brep, EventReport) {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 15.0).unwrap();
+        let top = face_plane_at(&b, Point3::new(5.0, 5.0, 15.0)).0;
+        let motion = FaceMotion::new(
+            Vec3::ZERO,
+            Point3::new(0.0, 0.0, 15.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            angle,
+        )
+        .unwrap();
+        let report = classify_planar(&k, &b, &[top], &motion).unwrap();
+        (b, report)
+    }
+
+    /// The box's vertical edges at `x = 10`.
+    fn far_vertical_edges(b: &Brep) -> Vec<EdgeId> {
+        vertical_edges(b)
+            .into_iter()
+            .filter(|&e| {
+                let Some(v) = edge::vertices(b, e, None).unwrap()[0] else {
+                    return false;
+                };
+                vertex::point(b, v).unwrap().x == 10.0
+            })
+            .collect()
+    }
+
+    fn vanishing(report: &EventReport) -> Vec<(EdgeId, Ivl, Decision)> {
+        let mut out: Vec<_> = report
+            .events
+            .iter()
+            .map(|e| match e.kind {
+                EventKind::EdgeVanishes { edge } => (edge, e.at, e.decided),
+                ref other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        out.sort_by_key(|x| x.0);
+        out
+    }
+
+    #[test]
+    fn a_box_top_turned_about_an_edge_drops_its_far_side_edges() {
+        let angle = det::atan(3.0);
+        let (b, report) = box_top_turned(angle);
+        let want = det::atan(1.5) / angle;
+        let got = vanishing(&report);
+        assert_eq!(
+            got.iter().map(|x| x.0).collect::<Vec<_>>(),
+            far_vertical_edges(&b),
+            "{report:?}"
+        );
+        for (_, at, decided) in got {
+            assert!(
+                at.lo <= want && want <= at.hi && at.hi - at.lo <= 1e-12,
+                "{at:?} misses {want}"
+            );
+            assert_eq!(decided, Decision::Certified);
+        }
+    }
+
+    #[test]
+    fn a_turn_short_of_the_event_has_none() {
+        let (_, report) = box_top_turned(det::atan(1.0));
+        assert!(report.events.is_empty(), "{report:?}");
+        assert!(
+            !report
+                .unclassified
+                .iter()
+                .any(|u| matches!(u, Unclassified::Degenerate { .. })),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn planes_that_become_parallel_are_unclassified() {
+        let angle = 0.6 * std::f64::consts::PI;
+        let (b, report) = box_top_turned(angle);
+        let want = det::atan(1.5) / angle;
+        let got = vanishing(&report);
+        assert_eq!(
+            got.iter().map(|x| x.0).collect::<Vec<_>>(),
+            far_vertical_edges(&b),
+            "{report:?}"
+        );
+        for (_, at, _) in &got {
+            assert!(at.lo <= want && want <= at.hi, "{at:?} misses {want}");
+            assert!(at.lo.is_finite() && at.hi.is_finite());
+        }
+        // the two far top corners leave for infinity at the quarter turn
+        for e in far_vertical_edges(&b) {
+            let far_top = edge::vertices(&b, e, None)
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .find(|&v| vertex::point(&b, v).unwrap().z == 15.0)
+                .unwrap();
+            assert!(
+                report
+                    .unclassified
+                    .contains(&Unclassified::Degenerate { vertex: far_top }),
+                "{report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trig_roots_lists_each_root_in_order() {
+        let tau = std::f64::consts::TAU;
+        let roots = trig_roots([Ivl::from(0.0), Ivl::from(1.0), Ivl::from(0.0)], tau);
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        for ((at, decided), want) in roots.iter().zip([0.25, 0.75]) {
+            assert!(
+                at.lo <= want && want <= at.hi && at.hi - at.lo <= 1e-12,
+                "{at:?} misses {want}"
+            );
+            assert_eq!(*decided, Decision::Certified);
+        }
     }
 }
