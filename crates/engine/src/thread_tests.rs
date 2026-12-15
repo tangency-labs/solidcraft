@@ -1307,7 +1307,7 @@ fn modelled_external_threads_m3_to_m20() {
         // turns, L=4P. This polynomial integral is independent of tessellation.
         let major = d / 2.0;
         let depth = major - r_root;
-        let integral = p / 4.0 * (r_root * depth + depth * depth / 2.0) + 2.0 * slope * (r_root * depth * depth / 2.0 + depth.powi(3) / 3.0);
+        let integral = p / 4.0 * (r_root * depth + depth * depth / 2.0) + 2.0 * slope * (r_root * depth * depth / 2.0 + depth * depth * depth / 3.0);
         let want = 2.0 * PI * integral * len / p;
         let got = before - exact_volume(&s, "Shaft");
         assert!((got - want).abs() < want * 1e-4, "M{d}: removed {got}, ISO profile {want}");
