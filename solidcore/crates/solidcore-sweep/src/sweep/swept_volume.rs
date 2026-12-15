@@ -1169,6 +1169,14 @@ fn screw_prism_embeds(s: &Surface, c: V, a: V, angle: f64, rise: f64, edges: &[C
     }
 }
 
+/// The slide that carries the point `from` onto `to`: a ball carried along a path drawn from
+/// elsewhere ([`Motion`]'s points all move alike under a slide) has its canal built on the path
+/// and then moved by this onto the ball's centre.
+#[must_use]
+pub fn slide_onto(from: V, to: V) -> V {
+    sub(to, from)
+}
+
 /// Whether a solid with faces on `surfaces` is a solid of revolution about one line parallel to
 /// `axis`: planes square to it, and cylinders, cones, spheres and tori about a common line along
 /// it. Such a solid slid without turning round an arc about a line along `axis` (its own line
