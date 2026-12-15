@@ -6740,6 +6740,34 @@ fn a_remove_of_a_named_stitch_result_removes_each_sewn_copy() {
     }
 }
 
+/// `mirror-named-stitch-0.64.0.sc` was saved by SolidCraft 0.64.0, built from its tag, from
+/// [`block_with_a_cap`] with a cap 4 deep and the Stitch's result named `Joined`, and a mirror of
+/// `BlockBox`, `DeleteFace1` and `Stitch1` across x = 50. The copy sewed the mirrored cap into
+/// `Joined` itself, which it left open ("Stitch result `Joined` remains open"), and left the
+/// mirror's copy of the box, `Body1`, open where its face was deleted. Opened now, the rebuild
+/// says they came out differently, keeps them as saved, and Undo shows each cap sewn into the box
+/// on its own side: two closed solids of 16000 + 2656 / 3.
+#[test]
+fn a_mirror_of_a_named_stitch_saved_by_0_64_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-named-stitch-0.64.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(body_names(&opened), ["Joined", "Body1"]);
+    let open = |s: &Session| ["Joined", "Body1"].map(|n| !closed_body(s, n).1);
+    assert_eq!(open(&opened), [true, true], "shown as 0.64.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Joined came out differently") && said.contains("Body1 came out differently"), "{said}");
+    assert_eq!(open(&opened), [true, true], "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(body_names(&opened), ["Joined", "Body1"]);
+    let want = 16000.0 + cap(4.0);
+    for name in ["Joined", "Body1"] {
+        let (v, closed) = closed_body(&opened, name);
+        assert!(closed && rel(v, want) < 1e-6, "{name}: {v} vs {want} (closed: {closed})");
+    }
+    assert!(opened.model.results.iter().all(|r| r.warning.is_none()), "{:?}", opened.model.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
+}
+
 /// #31010: a mirror of the issue's Surface Loft and the Remove of its `Fence` leaves the block
 /// closed at 15820 and no other body.
 #[test]
