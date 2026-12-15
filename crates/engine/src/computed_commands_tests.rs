@@ -1023,3 +1023,23 @@ fn edit_start_component_restore_does_not_evaluate_the_pending_suffix() {
     assert!(Arc::ptr_eq(&model, &s.model.state()));
     assert!(s.needs_sketch_finish_evaluation());
 }
+
+/// A joint hidden before commands run off the window thread stays hidden after them, and one shown
+/// meanwhile stays shown; cancelling the feature editor does the same.
+#[test]
+fn hidden_joints_follow_the_session_through_prepared_commands_and_an_editor_cancel() {
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4, "name": "Block"})).unwrap();
+    session.visibility.hidden_joints = vec![7, 8];
+    let prepared = session.scratch().compute_commands(&[("solid.box".into(), json!({"length": 1, "width": 1, "height": 1}))], None).unwrap();
+    session.visibility.hidden_joints.retain(|joint| *joint != 8);
+    session.accept_commands(prepared).unwrap();
+    assert_eq!(session.visibility.hidden_joints, [7]);
+
+    let (mut session, source, mut original, _commands) = extrusion_editor();
+    original.visibility.hidden_joints = vec![7, 8];
+    original.scratch_visibility = Some(Box::new(original.visibility.clone()));
+    session.visibility.hidden_joints = vec![7];
+    session.restore_editor(&source, original).unwrap();
+    assert_eq!(session.visibility.hidden_joints, [7]);
+}
