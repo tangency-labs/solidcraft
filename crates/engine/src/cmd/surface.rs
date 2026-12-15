@@ -2909,6 +2909,52 @@ mod tests {
         assert!((volume(&s, "Walls") - 180.0).abs() < 1e-9);
     }
 
+    /// Walls extruded to a parameter's height and their top rim patched (#33103). The patch kept
+    /// only the four points picked on the rim, so a taller wall left them on no edge ("no edge at
+    /// [5, 0, 3]"). It keeps the edges' names now and finds them where they are.
+    #[test]
+    fn a_patch_on_picked_edges_follows_them_through_a_parameter_change() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "C", "expression": "3 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 6]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "R", "distance": "C", "body_name": "Walls"}));
+        run(&mut s, "surface.patch", json!({"edges": [[5, 0, 3], [10, 3, 3], [5, 6, 3], [0, 3, 3]], "body": "Walls", "body_name": "Top"}));
+        // The heights the patch lies between.
+        let top_at = |s: &mut Session| {
+            let m = run(s, "inspect.measure", json!({}));
+            let top = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Top").unwrap().clone();
+            (top["bbox"]["min"][2].as_f64().unwrap(), top["bbox"]["max"][2].as_f64().unwrap())
+        };
+        assert_eq!(top_at(&mut s), (3.0, 3.0));
+        for (c, z) in [("20 mm", 20.0), ("5 mm", 5.0), ("3 mm", 3.0)] {
+            let r = run(&mut s, "parameters.change", json!({"name": "C", "expression": c}));
+            assert_eq!(r["errors"], json!([]), "C = {c}: {r}");
+            assert_eq!(top_at(&mut s), (z, z), "C = {c}");
+            assert!((area(&s, "Top") - 60.0).abs() < 1e-9, "C = {c}: {}", area(&s, "Top"));
+        }
+        // Saved and opened again, it still follows.
+        let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let r = run(&mut again, "parameters.change", json!({"name": "C", "expression": "12 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        assert_eq!(top_at(&mut again), (12.0, 12.0));
+        // A design saved before the names were kept has only the points, as before.
+        let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for feature in old["features"].as_array_mut().unwrap() {
+            feature.as_object_mut().unwrap().remove("edge_names");
+        }
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        let r = run(&mut old, "parameters.change", json!({"name": "C", "expression": "12 mm"}));
+        assert!(r["errors"].to_string().contains("no edge at [5, 0, 3]"), "{r}");
+        // Edges picked anew are named anew: the bottom rim, wherever the top goes after.
+        let patch = s.doc.features.iter().find(|f| f.name == "Patch1").unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": patch, "set": {"edges": [[5, 0, 0], [10, 3, 0], [5, 6, 0], [0, 3, 0]]}}));
+        let r = run(&mut s, "parameters.change", json!({"name": "C", "expression": "9 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        assert_eq!(top_at(&mut s), (0.0, 0.0));
+    }
+
     /// Surface Extrude with a taper (#10129): the walls of a closed profile lean by the angle and
     /// have no caps, the side walls of the solid Extrude with the same taper. A square of side
     /// a over a height h at α: four trapezoids, 4 (a + h tan α) h / cos α. A circle of radius r:

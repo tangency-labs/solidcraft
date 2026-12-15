@@ -2344,6 +2344,18 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
         nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
     }
+    // A patch's or a boundary surface's edges picked anew: their names now (#33103). An edit of
+    // anything else leaves the names alone, the picks being where the edges were, not where they are.
+    if let (Some(now), Some(was)) = (surface_edge_picks(&nf.kind), surface_edge_picks(&f.kind))
+        && now != was
+    {
+        if unbuilt_before {
+            nf.edge_names.clear();
+        } else {
+            s.flush_deferred_edits();
+            nf.edge_names = solidcraft_doc::surface_edge_names(&s.model.state_before(id), &nf.kind);
+        }
+    }
     // New or reordered flange edges (or edges re-sent at the same coordinates): their names now, so
     // each edge's own angle and height stay with the edge they were given for.
     if let (FeatureKind::SheetFlange { edges: a, body, .. }, FeatureKind::SheetFlange { edges: b, .. }) = (&nf.kind, &f.kind) {
@@ -3734,6 +3746,22 @@ fn reorder_features(
         return Err(bad(cmd, format!("moving the selected features there breaks {}", list.join("; "))));
     }
     Ok((next, ordered, broken, Some(after)))
+}
+
+/// The edges a patch on edges or a boundary surface picks, each list with the body it is given
+/// on, in the order their names are kept (`solidcraft_doc::surface_edge_names`). `None` for every
+/// other kind.
+fn surface_edge_picks(kind: &FeatureKind) -> Option<Vec<(Option<String>, Vec<cad_values::Vec3>)>> {
+    match kind {
+        FeatureKind::Patch { body, edges, continuity, .. } => {
+            let body = body.as_ref().map(|b| b.0.clone());
+            Some(vec![(body.clone(), solidcraft_doc::plain(edges)), (body, continuity.edges.iter().map(|e| e.edge.0).collect())])
+        }
+        FeatureKind::SurfaceNetwork { u, v, .. } => {
+            Some(u.iter().chain(v).map(|c| (c.body.as_ref().map(|b| b.0.clone()), solidcraft_doc::plain(&c.edges))).collect())
+        }
+        _ => None,
+    }
 }
 
 /// The edge a `sheet.flange` input's key names: the persistent name of the edge its pick stored
