@@ -1038,6 +1038,8 @@ fn directed_penetration(
             if tested >= MAX_PAIRS {
                 break;
             }
+            k.check_cancelled("query::contact::penetration")?;
+            tested += 1;
             let vertex = source.vertex(vertex)?;
             let slack = vertex.tolerance.max(0.0);
             let (lower, _) = signed_depth_at(
