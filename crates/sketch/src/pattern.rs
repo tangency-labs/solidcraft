@@ -1208,6 +1208,21 @@ mod tests {
     }
 
     #[test]
+    fn control_spline_conversion_refuses_a_spline_that_belongs_to_a_pattern() {
+        let mut sketch = Sketch::new();
+        let points =
+            [(0.0, 0.0), (10.0, 4.0), (20.0, -3.0), (30.0, 0.0)].into_iter().map(|(x, y)| sketch.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        let spline = sketch
+            .add_curve(CurveKind::Spline { pts: points, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, Some("c1"))
+            .unwrap();
+        add_pattern(&mut sketch, spline, rectangular(2));
+        let before = sketch.clone();
+
+        assert!(sketch.convert_spline_to_fit_point(spline).is_err());
+        assert_eq!(sketch, before, "a refused conversion leaves the seed, copies and constraints intact");
+    }
+
+    #[test]
     fn fit_parameter_edits_update_existing_and_new_pattern_copies() {
         let mut sketch = Sketch::new();
         let seed = fit_spline(&mut sketch, 2);

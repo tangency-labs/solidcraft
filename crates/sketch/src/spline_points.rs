@@ -489,8 +489,8 @@ impl Sketch {
         let CurveKind::Spline { pts, control: _, degree, periodic: false, handles, .. } = &source.kind else {
             return Err(SketchError::Invalid("conversion requires an open spline".into()));
         };
-        if source.link.is_some() || self.offset_distance(&source.id).is_some() {
-            return Err(SketchError::Invalid("linked or offset splines cannot be converted".into()));
+        if source.link.is_some() || self.offset_distance(&source.id).is_some() || self.patterns.iter().any(|pattern| pattern.contains(&source.id)) {
+            return Err(SketchError::Invalid("linked, offset or patterned splines cannot be converted".into()));
         }
         if !matches!(&source.kind, CurveKind::Spline { control: true, .. }) {
             return Err(SketchError::Invalid("the spline is already a fit-point spline".into()));
