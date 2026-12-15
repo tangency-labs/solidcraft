@@ -5,7 +5,6 @@
 //! on its own), adds each to the host, and for each frame draws into a free one and tells the host
 //! it is ready. The session ([`Peer`]) numbers, answers, cancels and gates the messages.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -271,9 +270,6 @@ pub struct Guest {
     host_gone: bool,
     /// The app's side of feature `commands`: its catalogue and the host's runs of it.
     commands: commands::Side,
-    /// The newest progress on each of the host's open requests not sent yet: the session sends
-    /// at most [`crate::envelope::PROGRESS_PER_SECOND`] a second for one request.
-    progress: HashMap<u64, Progress>,
 }
 
 impl Guest {
@@ -359,7 +355,6 @@ impl Guest {
             closed: false,
             host_gone: false,
             commands: commands::Side::default(),
-            progress: HashMap::new(),
         };
         guest.new_pool(Surface::Panel, false)?;
         Ok(guest)
@@ -895,20 +890,12 @@ impl Guest {
     /// How far the host's open request `progress.req` is (a run of a command, a tool call): the
     /// newest is sent at the session's pace ([`Guest::flush_progress`]).
     pub fn progress(&mut self, progress: Progress) {
-        if self.peer.awaits(progress.req) {
-            self.progress.insert(progress.req, progress);
-        }
+        self.peer.progress(progress);
     }
 
     /// Send the progress that is due; what is not stays for a later call.
     pub fn flush_progress(&mut self) -> Result<()> {
-        let held: Vec<Progress> = self.progress.values().cloned().collect();
-        for progress in held {
-            if self.peer.progress(&progress)? || !self.peer.awaits(progress.req) {
-                self.progress.remove(&progress.req);
-            }
-        }
-        Ok(())
+        self.peer.flush_progress()
     }
 
     /// Answer look request `req`, which a newer look replaced before the app took it.

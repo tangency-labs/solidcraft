@@ -1443,6 +1443,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "js-sys",
  "libc",
  "log",
  "objc2 0.6.5",
@@ -1452,6 +1453,9 @@ dependencies = [
  "pollster 0.4.0",
  "serde",
  "serde_json",
+ "wasm-bindgen",
+ "web-sys",
+ "web-time",
  "wgpu",
  "windows",
  "winit",
@@ -7758,6 +7762,7 @@ dependencies = [
 name = "solidcraft-web"
 version = "0.67.1"
 dependencies = [
+ "craft-dock",
  "eframe",
  "egui",
  "js-sys",

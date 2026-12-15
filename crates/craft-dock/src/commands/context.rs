@@ -172,14 +172,9 @@ impl Runner {
             self.answer(peer, req, result)?;
         }
         for progress in progress {
-            self.side.progress(progress);
+            peer.progress(progress);
         }
-        for progress in self.side.pending_progress() {
-            if peer.progress(&progress)? || !peer.awaits(progress.req) {
-                self.side.progress_sent(progress.req);
-            }
-        }
-        Ok(())
+        peer.flush_progress()
     }
 
     fn answer<S: MessageSender, K>(&mut self, peer: &mut Peer<S, K>, req: u64, result: Result<Value, Failure>) -> crate::Result<()> {
