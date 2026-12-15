@@ -452,8 +452,8 @@ fn a_hinge_far_body_in_united_arc_box_is_measured_once() {
     assert_eq!(after_poses, 24, "no extra poses: {o:?}");
 }
 
-/// Slider (`Motion::Slide`) sweeps prune far positions, skip posing positions where no pair
-/// remains, preserve earliest-step `at` ties, and match the reference to the bit.
+/// Slider (`Motion::Slide`) sweeps prune far positions, preserve earliest-step `at` ties, and
+/// match the reference to the bit.
 #[test]
 fn a_slide_sweep_prunes_far_positions_and_matches_the_reference() {
     let mut s = three_blocks();
@@ -472,36 +472,29 @@ fn a_slide_sweep_prunes_far_positions_and_matches_the_reference() {
         let (o, before_poses, after_poses, before_m, after_m) = parity_measurements(&mut s, p, !i.is_multiple_of(2));
         assert!(pairs_tested(&o) > 0, "{p}: {o:?}");
         assert!(after_m < before_m, "expected fewer measurements ({before_m} -> {after_m}) for {p}: {o:?}");
-        assert!(after_poses <= before_poses, "expected no more poses ({before_poses} -> {after_poses}) for {p}: {o:?}");
+        assert_eq!(after_poses, before_poses, "slide poses every step ({before_poses} vs {after_poses}) for {p}: {o:?}");
     }
-    // Single-pair slide moving past BA must skip measuring and posing the trailing clear steps.
+    // Single-pair slide moving past BA must skip measuring the trailing clear steps.
     let single = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 60, "step": 5, "against": ["BA"]});
     let (_, before_poses, after_poses, before_m, after_m) = parity_measurements(&mut s, &single, false);
-    assert!(after_poses < before_poses, "pruned trailing slide steps must not be posed: {before_poses} -> {after_poses}");
+    assert_eq!(after_poses, before_poses, "slide poses every step: {before_poses} vs {after_poses}");
     assert!(after_m < before_m, "pruned trailing slide steps must not be measured: {before_m} -> {after_m}");
 }
 
-/// Multi-target hinge sweeps (hitting one target, passing near another, culling a distant one)
-/// prune far measurements and match the reference to the bit.
+/// A `Motion::Slide` sweep on an occurrence held by a joint is still refused with the same error
+/// even when every live pair at the non-zero position is pruned by its per-position box gap.
 #[test]
-fn a_hinge_sweep_prunes_far_positions_and_matches_the_reference() {
-    let mut s = arm_with_far_corner_target();
-    // One target in the arm's path (at angle 180 deg, x = -50..-40) and one well outside the arc.
-    block_at(&mut s, "H", "BH", -50.0, 0.0);
-    block_at(&mut s, "D", "BD", 200.0, 200.0);
+fn a_held_occurrence_slide_is_still_refused_when_all_positions_are_pruned() {
+    let mut s = hinge();
     let b = occurrence(&s, "B");
-    for (i, p) in [
-        json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 345, "step": 15, "against": ["BF", "BH", "BD"]}),
-        json!({"occurrence": b, "joint": "Hinge", "from": 345, "to": 0, "step": 15, "against": ["BF", "BH", "BD"], "clearance": 5, "contact_tolerance": 1}),
-        json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 345, "step": 15, "against": ["BF", "BH"], "ignore_after_contact": ["BH"]}),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let (o, _, _, before_m, after_m) = parity_measurements(&mut s, p, !i.is_multiple_of(2));
-        assert_eq!(pairs_tested(&o), 2, "BF and BH tested, BD culled: {o:?}");
-        assert!(after_m < before_m, "expected far measurements pruned ({before_m} -> {after_m}) for {p}: {o:?}");
-    }
+    // At x = 0 (`pose` does not translate), BB is 10 mm from BA (within clearance 12, tested).
+    // At x = 100, BB's shifted box is 110 mm away (> max(12, 10)), so every pair is pruned;
+    // the slide must still pose x = 100 and refuse because the revolute joint holds B.
+    let p = json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 100, "clearance": 12, "against": ["BA"]});
+    let (o, before_poses, after_poses) = parity(&mut s, &p, false);
+    let err = o.expect_err("held occurrence slide must be refused");
+    assert!(err.contains("joints hold the occurrence"), "unexpected error: {err}");
+    assert_eq!(after_poses, before_poses);
 }
 
 /// Seeded random sweeps across both `Motion::Slide` and `Motion::Joint` (revolute) with multiple

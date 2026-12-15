@@ -242,6 +242,7 @@ fn shifted(b: &Aabb3, d: Vec3) -> Aabb3 {
 }
 
 /// The exact box of a body of the world state, which is placed in the world.
+#[cfg(test)]
 fn world_box(b: &solidcraft_doc::ModelBody) -> Aabb3 {
     b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds())
 }
@@ -280,8 +281,7 @@ impl StepBoxes {
         }
         let u = ba.union(&bb);
         let diag = box_gap(&Aabb3 { min: u.min, max: u.min }, &Aabb3 { min: u.max, max: u.max });
-        let half = MAX_CLEARANCE / 2.0;
-        diag.is_finite() && diag < MAX_CLEARANCE - 1.0 && box_gap(&ba.inflated(half), &bb.inflated(half)) <= 0.0
+        diag.is_finite() && diag < MAX_CLEARANCE - 1.0
     }
 }
 
@@ -428,10 +428,11 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             let (lowest, highest) = positions.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
             let mut base_boxes = vec![Aabb3::EMPTY; body_count];
             for b in solid.iter().filter(|b| relevant.contains(b.name.as_str())) {
-                let bx = world_box(b);
-                if let Some(&id) = body_index.get(&b.name) {
-                    base_boxes[id] = bx;
+                let exact = b.body.exact_bounds().ok();
+                if let (Some(&id), Some(eb)) = (body_index.get(&b.name), exact) {
+                    base_boxes[id] = eb;
                 }
+                let bx = exact.unwrap_or_else(|| b.outline_bounds());
                 let reach = if moving_set.contains(b.name.as_str()) {
                     shifted(&bx, *direction * lowest).union(&shifted(&bx, *direction * highest))
                 } else {
@@ -452,10 +453,11 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 let at = t.world_state()?;
                 let mut row = vec![Aabb3::EMPTY; body_count];
                 for b in at.bodies.iter().filter(|b| !b.body.is_mesh() && relevant.contains(b.name.as_str())) {
-                    let bx = world_box(b);
-                    if let Some(&id) = body_index.get(&b.name) {
-                        row[id] = bx;
+                    let exact = b.body.exact_bounds().ok();
+                    if let (Some(&id), Some(eb)) = (body_index.get(&b.name), exact) {
+                        row[id] = eb;
                     }
+                    let bx = exact.unwrap_or_else(|| b.outline_bounds());
                     let entry = swept.entry(b.name.clone()).or_insert(Aabb3::EMPTY);
                     *entry = entry.union(&bx);
                 }
@@ -502,6 +504,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let pair_ids: Vec<(usize, usize)> =
         tested.iter().map(|(a, b)| (*body_index.get(a).unwrap_or(&usize::MAX), *body_index.get(b).unwrap_or(&usize::MAX))).collect();
     let mut measurements = 0usize;
+    let mut budget = 0usize;
     // One copy per position, from the first: the kept copy of position `i` is taken at step `i`.
     let mut kept = kept.into_iter();
     for (step, &x) in positions.iter().enumerate() {
@@ -509,16 +512,26 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, "cancelled"));
         }
         let kept_pose = kept.next();
-        if states.iter().all(|st| st.frozen) {
-            break;
-        }
+        let mut live_count = 0usize;
         let mut to_measure: Vec<usize> = Vec::new();
         for (p, (st, &pair)) in states.iter().zip(&pair_ids).enumerate() {
-            if !st.frozen && !step_boxes.prunes(step, x, pair, st.min, threshold) {
+            if st.frozen {
+                continue;
+            }
+            live_count += 1;
+            if !step_boxes.prunes(step, x, pair, st.min, threshold) {
                 to_measure.push(p);
             }
         }
+        if live_count == 0 {
+            break;
+        }
+        budget += live_count;
         let seen = if to_measure.is_empty() {
+            // A slide has no box-pass pose: still pose it so a held occurrence is refused here.
+            if matches!(step_boxes, StepBoxes::Slide { .. }) {
+                let _ = pose(s, &motion, x, &cache)?;
+            }
             HashMap::new()
         } else {
             let live: Vec<(String, String)> = to_measure.iter().map(|&p| (states[p].a.clone(), states[p].b.clone())).collect();
@@ -585,7 +598,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 if cancelled() {
                     return Err(bad(CMD, "cancelled"));
                 }
-                if measurements >= MAX_MEASUREMENTS {
+                if budget >= MAX_MEASUREMENTS {
                     refinement_truncated = true;
                     break;
                 }
@@ -594,6 +607,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut t = pose(s, &motion, mid, &cache)?;
                 let seen = measure(&mut t, &listed)?;
                 measurements += listed.len();
+                budget += listed.len();
                 for (&i, (a, b)) in members.iter().zip(&listed) {
                     let observed = seen.get(&key(a, b)).copied().unwrap_or(Seen::Unchecked);
                     if let Some(bracket) = brackets.get_mut(i) {
