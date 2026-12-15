@@ -3535,8 +3535,8 @@ fn control_usage_reports_live_budgets_without_spending_host_calls() {
         (type $usage (record (field "fuel-used" u64) (field "fuel-limit" u64)
           (field "host-calls-used" u64) (field "host-calls-limit" u64)
           (field "elapsed-ms" u64) (field "deadline-ms" u64)))
-        (export "run-usage" (type (eq $usage)))
-        (export "usage" (func (result $usage)))))
+        (export "run-usage" (type $run-usage (eq $usage)))
+        (export "usage" (func (result $run-usage)))))
       (alias export $control "usage" (func $usage))
       (core func $usage-lowered (canon lower (func $usage) (memory $memory)))
       (core module $probe
@@ -3569,6 +3569,9 @@ fn control_usage_reports_live_budgets_without_spending_host_calls() {
     );
     let mut manifest = manifest();
     manifest.runtime.as_mut().unwrap().limits.host_calls = 37;
+    // Validate the imported record type before exercising its live values. The
+    // function signature must use the exported type alias, as generated WIT does.
+    crate::check_component(&manifest, &bytes).unwrap();
     let mut app = App::default();
     run(&mut app, &manifest, &bytes, "make", &json!({})).unwrap();
     assert_eq!((app.value, app.commits), (2, 1));
