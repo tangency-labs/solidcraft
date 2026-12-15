@@ -459,7 +459,7 @@ fn hovering_an_offset_row_draws_only_that_offset() {
         h.frames(4);
         let drawn = || ["x", "y", "z"].map(|axis| crate::scenario::rect_of(&format!("measure:label:{axis}")).is_some());
         assert_eq!(drawn(), [true; 3]);
-        let row = if dual { "dialog:report:measure_value_ΔY" } else { "dialog:report:ΔY" };
+        let row = "dialog:report:ΔY";
         let at = crate::scenario::rect_of(row).unwrap().center();
         h.call("ui.move", json!({"x": at.x, "y": at.y}));
         h.frames(3);
@@ -670,12 +670,18 @@ fn dual_measure_toggle_updates_panel_and_viewport_and_can_be_turned_off() {
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
     let text = painted_text(&mut h);
-    assert!(text.iter().filter(|s| s.contains("13.00 mm [0.5118 in]")).count() >= 2, "panel and viewport: {text:?}");
+    assert!(text.iter().any(|s| s.contains("13.00 mm [0.5118 in]")), "viewport: {text:?}");
+    assert!(text.iter().any(|s| s == "13.00 mm"), "panel primary column: {text:?}");
+    assert!(text.iter().any(|s| s == "0.5118 in"), "panel secondary column: {text:?}");
+    let value_col = crate::scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
+    let dual_col = crate::scenario::rect_of("dialog:column:measure_results:in").expect("secondary unit column");
+    assert!(dual_col.left() >= value_col.right(), "secondary column sits right of Value");
     assert_eq!(h.app.session.doc.units, units);
     assert_eq!(*result(&h), before);
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
-    assert!(!painted_text(&mut h).iter().any(|s| s.contains("[0.5118 in]")));
+    assert!(crate::scenario::rect_of("dialog:column:measure_results:in").is_none());
+    assert!(!painted_text(&mut h).iter().any(|s| s.contains("0.5118 in")));
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
     dual_measure_evidence(&mut h, "dual-measure-distance.png");
@@ -707,25 +713,6 @@ fn two_part_lines(h: &mut Harness, needle: &str) -> Vec<(egui::Pos2, egui::text:
 fn colour_of(job: &egui::text::LayoutJob, part: &str) -> egui::Color32 {
     let at = egui::epaint::text::ByteIndex(job.text.find(part).unwrap());
     job.sections.iter().find(|s| s.byte_range.contains(&at)).unwrap().format.color
-}
-
-/// #23600: in the Measure panel the second unit is set apart from the first: the same line,
-/// painted in the weaker hint ink.
-#[test]
-fn dual_measure_panel_paints_the_second_unit_weaker() {
-    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
-    h.app.preferences.length_decimals = 2;
-    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
-    h.frames(3);
-    let t = solidcraft_theme::Tokens::get();
-    let canvas = crate::scenario::rect_of("measure:label").unwrap();
-    let lines: Vec<_> = two_part_lines(&mut h, "13.00 mm [0.5118 in]").into_iter().filter(|(at, _)| !canvas.contains(*at)).collect();
-    assert!(!lines.is_empty(), "the panel's distance line is painted in two parts");
-    for (_, job) in lines {
-        let (primary, secondary) = (colour_of(&job, "13.00 mm"), colour_of(&job, "[0.5118 in]"));
-        assert_ne!(primary, secondary, "{:?}", job.text);
-        assert_eq!((primary, secondary), (t.form_ink, t.form_dim), "{:?}", job.text);
-    }
 }
 
 /// #23600: an item's own line ("Item 2  At 3.00 mm [0.1181 in], …") sets each second unit apart

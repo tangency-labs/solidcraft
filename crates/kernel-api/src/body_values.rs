@@ -2,8 +2,9 @@
 //! bodies ([`BodyDistance`]) and the faces or edges a measurement is on ([`Members`]), where a
 //! point lies against a body ([`PointClass`]), and a face's surface by its kernel's own label
 //! ([`FaceLabel`]), and the sides of a plane through a point that enter its material
-//! ([`MaterialSides`]), and a face or edge as the application sees it ([`FaceInfo`], [`EdgeInfo`]),
-//! and what kind of curve an edge runs on ([`EdgeCurveKind`]).
+//! ([`MaterialSides`]), where a ray first meets it ([`RayPick`]), and a face or edge as the
+//! application sees it ([`FaceInfo`], [`EdgeInfo`]), and what kind of curve an edge runs on
+//! ([`EdgeCurveKind`]), and an edge that runs along one straight line ([`EdgeLine`]).
 //! Moved unchanged from solidcore's adapter, which re-exports them, so a build
 //! with no kernel names them too.
 
@@ -53,6 +54,23 @@ pub enum FaceLabel {
     Spline,
     /// Any other surface, a face of a mesh body, or an index past the body's faces.
     Other,
+}
+
+/// Where a ray first meets a body (a body's `fire_ray`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RayPick {
+    /// The face it meets, by its index in the record (0 for a mesh body).
+    pub face: usize,
+    /// The edge it meets, when it passes through one.
+    pub edge: Option<usize>,
+    /// The vertex it meets, when it passes through one.
+    pub vertex: Option<usize>,
+    /// The point on the ray.
+    pub point: Vec3,
+    /// The face's outward unit normal there.
+    pub normal: Vec3,
+    /// The distance from the ray's origin to the point.
+    pub depth: f64,
 }
 
 /// Which sides of the plane through a point with a given normal immediately enter a body's
@@ -156,6 +174,18 @@ impl EdgeCurveKind {
     }
 }
 
+/// An edge that runs along one straight line: its ends from its start vertex to its end, and the
+/// line's unit direction in the edge's way from its start to its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeLine {
+    /// The edge's start.
+    pub start: Vec3,
+    /// The edge's end.
+    pub end: Vec3,
+    /// The unit direction of the line it runs along.
+    pub direction: Vec3,
+}
+
 /// One use of an edge round a face's loop with its pcurve (a body's `face_pcurves`): the edge
 /// (canonical index), whether the loop runs along it, and the edge in the face's (u, v), on the
 /// edge's own interval and running from its start to its end whatever `forward` says.
@@ -164,4 +194,56 @@ pub struct UsePcurve {
     pub edge: u32,
     pub forward: bool,
     pub pcurve: crate::record::brep::Curve2,
+}
+
+/// The largest normal angle and curvature jump along one seam (a body's `seam_extremes`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeamExtreme {
+    /// The edge, by its index in the record.
+    pub edge: usize,
+    /// G1: the largest angle between the two faces' outward normals, degrees.
+    pub normal_angle_deg: f64,
+    /// G2: the largest jump of the normal sections' curvature across the seam, 1/mm.
+    pub curvature_jump_per_mm: f64,
+    /// Whether every station is within the angle and curvature tolerances. The gap is not
+    /// judged: a fit sewn within its own tolerance may leave one past Inspect Continuity's.
+    pub smooth_at_stations: bool,
+    /// Whether the kernel proves the normals part by more than the angle tolerance somewhere.
+    pub kink_proved: bool,
+}
+
+/// Every seam between two faces of a body, each with its extremes (a body's `seam_extremes`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeamExtremes {
+    /// The seams measured, in record order.
+    pub seams: Vec<SeamExtreme>,
+    /// Seams between two faces of which no station measured, in record indices.
+    pub unmeasured: Vec<usize>,
+}
+
+/// A body's edges as polylines (a body's `edge_lines`), by record edge index.
+#[derive(Clone, Debug, Default)]
+pub struct EdgeLines(Vec<(usize, Vec<Vec3>)>);
+
+impl EdgeLines {
+    /// The polylines, each with its record edge index.
+    #[must_use]
+    pub fn new(lines: Vec<(usize, Vec<Vec3>)>) -> EdgeLines {
+        EdgeLines(lines)
+    }
+
+    /// The edge nearest `p` (the first of equally near ones), or `None` when there is none or
+    /// `p` is not a finite point.
+    #[must_use]
+    pub fn nearest(&self, p: Vec3) -> Option<usize> {
+        use cad_geom::vec_geom::Vec3Geom as _;
+        if !p.is_finite() {
+            return None;
+        }
+        self.0
+            .iter()
+            .map(|(i, pts)| (pts.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::MAX, f64::min), *i))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, i)| i)
+    }
 }

@@ -133,7 +133,7 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{rad_to_deg, EFF_ZERO, EFF_ZERO_SQRT, PI};
+use crate::math::{rad_to_deg, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BoundingBoxRequest as CurveBoxRequest};
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, IsoCurveOptions, SurfParamType,
@@ -845,14 +845,41 @@ impl SurfOfRevolution {
         };
         // The circle is the whole sweep iso: where the angles the iso curve measured from
         // the NURB are the sweep interval's to rounding, they are the sweep interval
-        // (#18461; upstream keeps the measured angles).
+        // (#18461; upstream keeps the measured angles). When the NURB is a whole turn and
+        // the sweep interval differs from 360 degrees only by coordinate rounding, keep
+        // the closed whole turn on both the polar curve and `anal_uv_domain` so the seam
+        // stays closed (solidcraft#29879) and the surface's STEP domain still agrees with
+        // its polar curve (solidcraft#32292).
         let sweep = self.anal_uv_domain.u_interval();
         let measured = circle.step_interval();
         let scale = circle.position().origin().max_dimension() + circle.radius().abs();
+        let whole_turn = measured.length() >= 360.0 - EFF_ZERO;
         if same_point_angles(circle, measured.min(), sweep.min(), scale)
             && same_point_angles(circle, measured.max(), sweep.max(), scale)
         {
-            circle.set_step_interval(sweep);
+            if whole_turn && (sweep.length() - 360.0).abs() > EFF_ZERO {
+                let closed = if sweep.min() <= 0.0 {
+                    Extent1d::from_min_max(sweep.min(), sweep.min() + 360.0)
+                } else if sweep.max() <= 360.0 {
+                    Extent1d::from_min_max(sweep.max() - 360.0, sweep.max())
+                } else {
+                    Extent1d::from_min_max(0.0, 360.0)
+                };
+                if closed.min() >= -360.0 - EFF_ZERO_DEG
+                    && closed.max() <= 360.0 + EFF_ZERO_DEG
+                    && same_point_angles(circle, measured.min(), closed.min(), scale)
+                    && same_point_angles(circle, measured.max(), closed.max(), scale)
+                {
+                    circle.set_step_interval(closed);
+                    let d = self.anal_uv_domain;
+                    self.anal_uv_domain =
+                        Extent2d::from_bounds(closed.min(), d.min().y, closed.max(), d.max().y);
+                } else {
+                    circle.set_step_interval(sweep);
+                }
+            } else {
+                circle.set_step_interval(sweep);
+            }
         }
         let r = set_up_polar_conversion(&mut self.polar, circle, k);
         self.polar_curve = Some(sweep_iso);
@@ -2925,6 +2952,94 @@ mod tests {
         let r = test_for_iso_circles(&k, &s, SurfParamType::V, 1e-9, 1e-9).unwrap();
         assert!(r.found_circles);
         assert!(!r.common_axis);
+    }
+
+    /// solidcraft#32292: a small cylinder far from the origin whose STEP sweep domain is
+    /// adjusted to an interval differing from 360 degrees only by coordinate rounding
+    /// (so its rebuilt NURB is a closed whole turn) keeps the closed whole turn on both
+    /// `anal_uv_domain` and `polar_curve`, passing `surface_assert_valid`, while a genuinely
+    /// partial sweep stays open.
+    #[test]
+    fn issue_32292_far_cylinder_adjust_step_uv_domain_short_by_rounding_stays_valid() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::surface::cone::Cone;
+        use crate::surface::surface::Surface;
+
+        let k = k();
+        let origin = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let mut placement = Axis2Placement::default();
+        placement.set_canonical(origin, Vec3::X, Vec3::Y).unwrap();
+
+        for radius in [0.15_f64, 0.01] {
+            for u_max in [359.999_999_987_709_54, 360.0, 360.0 + 1.0e-10] {
+                let mut cone = Cone::create_canonical_cylinder(&k, &placement, radius).unwrap();
+                let domain = Extent2d::from_bounds(0.0, 0.05, u_max, 0.30);
+                cone.adjust_step_uv_domain(&k, &domain).unwrap();
+
+                let step_u = cone.rev().step_uv_domain().u_interval();
+                let polar_u = cone.rev().polar_curve().unwrap().step_interval();
+                assert!(
+                    step_u.min().abs() < 1e-12 && (step_u.max() - 360.0).abs() < 1e-12,
+                    "radius {radius}, u_max {u_max}: step_u=[{}, {}]",
+                    step_u.min(),
+                    step_u.max()
+                );
+                assert!(
+                    polar_u.min().abs() < 1e-12 && (polar_u.max() - 360.0).abs() < 1e-12,
+                    "radius {radius}, u_max {u_max}: polar_u=[{}, {}]",
+                    polar_u.min(),
+                    polar_u.max()
+                );
+
+                let surf = Surface::from(cone);
+                let mut report = AssertArray::new();
+                let valid = surf
+                    .assert_valid(&k, Some(&mut report), 3, ObjectKey(1))
+                    .unwrap();
+                assert!(valid, "radius {radius}, u_max {u_max}: {report:?}");
+            }
+
+            // Negative control: a genuinely partial sweep stays open and valid.
+            let mut partial = Cone::create_canonical_cylinder(&k, &placement, radius).unwrap();
+            let domain = Extent2d::from_bounds(0.0, 0.05, 359.0, 0.30);
+            partial.adjust_step_uv_domain(&k, &domain).unwrap();
+            let step_u = partial.rev().step_uv_domain().u_interval();
+            assert!(
+                step_u.min().abs() < 1e-9 && (step_u.max() - 359.0).abs() < 1e-9,
+                "radius {radius}: partial step_u=[{}, {}]",
+                step_u.min(),
+                step_u.max()
+            );
+            let surf = Surface::from(partial);
+            let mut report = AssertArray::new();
+            let valid = surf
+                .assert_valid(&k, Some(&mut report), 3, ObjectKey(1))
+                .unwrap();
+            assert!(valid, "radius {radius} partial: {report:?}");
+        }
+
+        // Fallback control: when the measured sweep iso is a whole turn and the
+        // sweep endpoints match within coordinate rounding, but the closed 360°
+        // interval fails its endpoint check, fall back to main's
+        // `circle.set_step_interval(sweep)` instead of keeping the measured interval.
+        let fallback = Cone::create_canonical_cylinder(&k, &placement, 0.01).unwrap();
+        let mut rev = fallback.rev().clone_exact();
+        let mut iso_curve = rev.polar_curve.take().unwrap();
+        if let CurveKind::Ellipse(c) = iso_curve.kind_mut() {
+            c.set_step_interval(Extent1d::from_min_max(0.0, 360.000_05));
+        }
+        rev.anal_uv_domain = Extent2d::from_bounds(-0.000_08, 0.05, 360.000_08, 0.30);
+        let iso = std::cell::RefCell::new(Some(iso_curve));
+        rev.rebuild_polar_converter(&k, &|_, _, _, _| Ok(iso.borrow_mut().take().unwrap()))
+            .unwrap();
+        let polar_u = rev.polar_curve().unwrap().step_interval();
+        assert!(
+            (polar_u.min() - (-0.000_08)).abs() < 1e-12
+                && (polar_u.max() - 360.000_08).abs() < 1e-12,
+            "fallback polar_u=[{}, {}]",
+            polar_u.min(),
+            polar_u.max()
+        );
     }
 }
 

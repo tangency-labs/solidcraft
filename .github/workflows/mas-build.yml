@@ -30,6 +30,11 @@ concurrency:
   group: mas-build
   cancel-in-progress: false
 
+env:
+  # Off until the owner confirms Blacksmith's cache settings (see release.yml's USE_SHARED_CACHE_RELEASE):
+  # this workflow ships compiled code to users, so it restores no shared cache until then.
+  USE_SHARED_CACHE_RELEASE: 'false'
+
 jobs:
   mode:
     name: Decide what runs
@@ -71,7 +76,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - if: env.USE_SHARED_CACHE_RELEASE == 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: mas-${{ matrix.arch }}
       - name: Version

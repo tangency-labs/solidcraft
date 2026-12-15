@@ -302,7 +302,22 @@ fn each_script_has_its_list() {
         ('\u{fb1d}', "Hebrew"),
         ('\u{628}', "Arabic"),
         ('\u{fefc}', "Arabic"),
+        ('\u{0915}', "Devanagari"),
+        ('\u{a8e0}', "Devanagari"),
+        ('\u{11b00}', "Devanagari"),
+        ('\u{0995}', "Bengali"),
+        ('\u{0a15}', "Gurmukhi"),
+        ('\u{0a95}', "Gujarati"),
+        ('\u{0b15}', "Oriya"),
+        ('\u{0b95}', "Tamil"),
+        ('\u{11fc0}', "Tamil"),
+        ('\u{0c15}', "Telugu"),
+        ('\u{0c95}', "Kannada"),
+        ('\u{0d15}', "Malayalam"),
+        ('\u{0d95}', "Sinhala"),
+        ('\u{111e1}', "Sinhala"),
         ('\u{e01}', "Thai"),
+        ('\u{0e81}', "Lao"),
         ('\u{1100}', "Hangul"),
         ('\u{d55c}', "Hangul"),
         ('\u{3042}', "Kana"),
@@ -316,6 +331,47 @@ fn each_script_has_its_list() {
     }
     assert_eq!(crate::fonts::fallback::script_name('\u{4e2d}', han).1, Some("Korean"));
     assert_eq!(crate::fonts::fallback::script_name('\u{3042}', han).1, None);
+}
+
+#[test]
+fn indic_and_lao_lists_precede_directory_scan_and_name_the_script() {
+    let cases = [
+        ('\u{0915}', "NotoSansDevanagari-Regular.ttf", "Devanagari"),
+        ('\u{0995}', "NotoSansBengali-Regular.ttf", "Bengali"),
+        ('\u{0a15}', "NotoSansGurmukhi-Regular.ttf", "Gurmukhi"),
+        ('\u{0a95}', "NotoSansGujarati-Regular.ttf", "Gujarati"),
+        ('\u{0b15}', "NotoSansOriya-Regular.ttf", "Oriya"),
+        ('\u{0b95}', "NotoSansTamil-Regular.ttf", "Tamil"),
+        ('\u{0c15}', "NotoSansTelugu-Regular.ttf", "Telugu"),
+        ('\u{0c95}', "NotoSansKannada-Regular.ttf", "Kannada"),
+        ('\u{0d15}', "NotoSansMalayalam-Regular.ttf", "Malayalam"),
+        ('\u{0d95}', "NotoSansSinhala-Regular.ttf", "Sinhala"),
+        ('\u{0e81}', "NotoSansLao-Regular.ttf", "Lao"),
+    ];
+    let glyphs: Vec<_> = cases
+        .iter()
+        .map(|(ch, _, _)| crate::font_tests::Glyph { ch: *ch, advance: 600, contours: vec![crate::font_tests::block(0, 0, 500, 700)] })
+        .collect();
+    let bytes = crate::font_tests::build_font("Test Indic", &glyphs);
+    for (ch, file, name) in cases {
+        let folder = std::env::temp_dir().join(format!("solidcraft-fallback-indic-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("aaa.ttf"), &bytes).unwrap();
+        std::fs::write(folder.join(file), &bytes).unwrap();
+        let dirs = vec![folder.clone()];
+        let answer = crate::fonts::fallback::answers(&[Query::new(&dirs, Han::SimplifiedChinese, false, false, ch)], true).unwrap().remove(0);
+        assert_eq!(answer.map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned()).as_deref(), Some(file), "{name}");
+        let text = ch.to_string();
+        assert_eq!(paper_fallback_notes(&dirs, "", "", [text.as_str()]), [format!("{name} set in Test Indic")]);
+        let (runs, fonts) = mixed(paper_text_in(&dirs, &text, None, "", AT, 5.0, 0.0, &TextStyle::default()).unwrap().unwrap());
+        assert_eq!(runs.len(), 1, "{name}");
+        assert_eq!(fonts.len(), 1, "{name}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+    // Web has no bundled Indic or Lao fonts: refused with WEB_COVERS instead of returning FontPending.
+    let e = paper_text_in(&[], "\u{0915}", None, "hi", AT, 5.0, 0.0, &TextStyle::default()).unwrap_err().to_string();
+    assert!(e.contains("no glyph for") && e.contains(crate::fonts::fallback::WEB_COVERS), "{e}");
 }
 
 /// A right-to-left line in a font with no Hebrew: its letters come from one that has them, shaped,

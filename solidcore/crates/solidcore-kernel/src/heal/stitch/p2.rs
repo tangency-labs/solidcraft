@@ -441,6 +441,55 @@ pub struct SplitEdges {
     pub min_unstitched_vert_gap: f64,
 }
 
+/// Not upstream: whether an edge of the body runs from `v`, or from a vertex standing on it,
+/// to `other` or a vertex standing on it, the edge longer than its own tolerance. `gap` is the
+/// distance from `v` to `other`, and `near` the vertices the stitch found within its tolerance
+/// of `v` with their distances from it; a vertex stands on `v` (on `other`) within a quarter of
+/// `gap`. A stitch keeping edge ends ([`Stitch::keep_edge_ends`], the offset executive's) asks
+/// it of a pair within the two vertices' tolerances added and not within its own tolerance,
+/// when it does not squeeze small edges: glued, `v` and `other` would close that edge up to
+/// nothing, though nothing but their own tolerances puts them together, and the edge says they
+/// are its two ends. Each is glued to the vertices standing on it on its own turn; a pair
+/// within the stitch's own tolerance is glued as asked. Glued together, four sides
+/// drafted until the top face is two tolerances wide had a corner across the face glued to the
+/// one on this side, the face's short edges joining their copies as long as the tolerances
+/// added, to rounding (a top face 0.00002 wide).
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn edge_joins(
+    b: &Brep,
+    v: VertexId,
+    other: VertexId,
+    gap: f64,
+    near: &[(usize, VertexId, f64)],
+) -> Result<bool> {
+    let stands = gap / 4.0;
+    let there = vertex::point(b, other)?;
+    let ends = std::iter::once(v).chain(
+        near.iter()
+            .filter(|&&(_, u, d)| u != other && d < stands)
+            .map(|&(_, u, _)| u),
+    );
+    for a in ends {
+        let here = vertex::point(b, a)?;
+        for e in vertex::edges(b, a, None)? {
+            let Some(c) = edge::other_vertex(b, e, Some(a))? else {
+                continue;
+            };
+            if c == a {
+                continue;
+            }
+            let p = vertex::point(b, c)?;
+            if p.distance(there) < stands && here.distance(p) > edge::tolerance(b, e)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 impl Stitch<'_> {
     /// `DoStitching`: glues coincident vertex and edge pairs of the B-rep. Optionally
     /// first removes lamina sliver faces and squeezes out open edges shorter than the
@@ -806,6 +855,7 @@ impl Stitch<'_> {
 
                 // load sCoinVertices with all vertices coincident with pV
                 coin_vertices.clear();
+                let mut near: Vec<(usize, VertexId, f64)> = Vec::new();
                 for jj in ii + 1..sorted.len() {
                     let s_jj = at(&sorted, jj)?;
                     let tv_param = at(&sort_param, s_jj)?;
@@ -832,15 +882,33 @@ impl Stitch<'_> {
 
                     // when vertices are within tolerance
                     if dist < test_tol {
-                        coin_vertices.push(test_v);
-                        set_none(&mut vertices, s_jj)?;
-                        if dist > out.max_vertex_gap {
-                            out.max_vertex_gap = dist;
-                        }
+                        near.push((s_jj, test_v, dist));
                     } else if let Some(min_gap) = out.min_unstitched_vert_gap.as_mut() {
                         if dist < *min_gap {
                             *min_gap = dist;
                         }
+                    }
+                }
+                for &(s_jj, test_v, dist) in &near {
+                    // Not upstream: a vertex an edge of the body joins pV to, nearer than the two
+                    // vertices' tolerances added but not within the stitch's own, is not glued to it
+                    // ([`edge_joins`]); it is left for its own turn
+                    if self.keep_edge_ends
+                        && !self.squeeze_small_edges
+                        && dist >= tol_3d
+                        && edge_joins(b, v, test_v, dist, &near)?
+                    {
+                        if let Some(min_gap) = out.min_unstitched_vert_gap.as_mut() {
+                            if dist < *min_gap {
+                                *min_gap = dist;
+                            }
+                        }
+                        continue;
+                    }
+                    coin_vertices.push(test_v);
+                    set_none(&mut vertices, s_jj)?;
+                    if dist > out.max_vertex_gap {
+                        out.max_vertex_gap = dist;
                     }
                 }
 
@@ -1448,6 +1516,7 @@ impl Stitch<'_> {
 
             // load sCoinVertices with all vertices coincident with pV
             coin_vertices.clear();
+            let mut near: Vec<(usize, VertexId, f64)> = Vec::new();
             for jj in ii + 1..sorted.len() {
                 let s_jj = at(&sorted, jj)?;
                 let Some(test_v) = at(list, s_jj)? else {
@@ -1470,13 +1539,29 @@ impl Stitch<'_> {
 
                 // when vertices are within tolerance
                 if dist < test_tol {
-                    coin_vertices.push(test_v);
-                    set_none(list, s_jj)?;
-                    if dist > out.max_vertex_gap {
-                        out.max_vertex_gap = dist;
-                    }
+                    near.push((s_jj, test_v, dist));
                 } else if dist < out.min_unstitched_vert_gap {
                     out.min_unstitched_vert_gap = dist;
+                }
+            }
+            for &(s_jj, test_v, dist) in &near {
+                // Not upstream: a vertex an edge of the body joins pV to, nearer than the two
+                // vertices' tolerances added but not within the stitch's own, is not glued to it
+                // ([`edge_joins`]); it is left for its own turn
+                if self.keep_edge_ends
+                    && !self.squeeze_small_edges
+                    && dist >= tol_3d
+                    && edge_joins(b, v, test_v, dist, &near)?
+                {
+                    if dist < out.min_unstitched_vert_gap {
+                        out.min_unstitched_vert_gap = dist;
+                    }
+                    continue;
+                }
+                coin_vertices.push(test_v);
+                set_none(list, s_jj)?;
+                if dist > out.max_vertex_gap {
+                    out.max_vertex_gap = dist;
                 }
             }
 
@@ -1653,9 +1738,19 @@ impl Stitch<'_> {
                     }
 
                     // First set the position of the surviving vertex to the midpoint
-                    // of the two, to keep tolerances from growing excessively.
-                    let mid = (vertex::point(b, v)? + vertex::point(b, new_v)?) * 0.5;
-                    self.edit_set_point(k, b, v, mid)?;
+                    // of the two, to keep tolerances from growing excessively — unless
+                    // exactly one sits on a closed face's singular pole, in which case
+                    // keep the pole position so gluing does not expose an unedged seam stub.
+                    let p_v = vertex::point(b, v)?;
+                    let p_new = vertex::point(b, new_v)?;
+                    let v_pole = !vertex::poles_at(k, b, v, p_v)?.is_empty();
+                    let new_pole = !vertex::poles_at(k, b, new_v, p_new)?.is_empty();
+                    if new_pole && !v_pole {
+                        self.edit_set_point(k, b, v, p_new)?;
+                    } else if !v_pole || new_pole {
+                        let mid = (p_v + p_new) * 0.5;
+                        self.edit_set_point(k, b, v, mid)?;
+                    }
 
                     // (status not checked upstream; passed on here, WR-658)
                     self.edit_glue_vertices(k, b, v, new_v, None)?;
@@ -1672,7 +1767,7 @@ impl Stitch<'_> {
                         Some(TopologyToUpdate::Vertex(v)),
                         dist_to_edge,
                         0.0,
-                        false,
+                        v_pole != new_pole,
                     )?;
                     update_object_tolerance(
                         k,
@@ -1791,12 +1886,13 @@ pub fn solid_stitch_start(k: &Kernel, b: &Brep) -> Result<(f64, f64)> {
 /// [`SolidError::InvalidInput`] past [`MAX_TOL_DOUBLINGS`]; those of
 /// `FindAndSetInfiniteRegion`.
 pub fn stitch_into_solid(k: &mut Kernel, b: &mut Brep) -> Result<AdvancedStitch> {
-    stitch_into_solid_with(k, b, None)
+    stitch_into_solid_with(k, b, None, false)
 }
 
 /// [`stitch_into_solid`] whose edits notify through `edits` (the caller's stores and
 /// identities of `b`'s objects, as upstream's notify the objects themselves) instead
-/// of the default call-local records.
+/// of the default call-local records. Not upstream: `keep_edge_ends` keeps two vertices an
+/// edge joins apart where only their own tolerances put them together (`Stitch::keep_edge_ends`).
 ///
 /// # Errors
 ///
@@ -1805,6 +1901,7 @@ pub fn stitch_into_solid_with(
     k: &mut Kernel,
     b: &mut Brep,
     mut edits: Option<&mut dyn super::p1::StitchEditContext>,
+    keep_edge_ends: bool,
 ) -> Result<AdvancedStitch> {
     let mut out = AdvancedStitch {
         produces_a_solid: false,
@@ -1832,6 +1929,7 @@ pub fn stitch_into_solid_with(
         stitch.fast_edge_compare = true;
         stitch.split_edges_with_vertices = false;
         stitch.making_manifold_solid = true;
+        stitch.keep_edge_ends = keep_edge_ends;
         stitch.edits = edits
             .as_mut()
             .map(|e| &mut **e as &mut dyn super::p1::StitchEditContext);

@@ -138,12 +138,19 @@ const UP_Y: OptionSpec = OptionSpec {
     kind: OptionKind::Choice { choices: &[("y", "The file has Y up"), ("z", "Keep the file's axes (Z up)")], default: 0 },
 };
 
-/// What imported bodies are named after (see [`crate::StepNames`]).
+/// What imported bodies are named after (see [`crate::StepNames`]). The first choice is the
+/// command's own default (`auto`), which the dialog shows and, untouched, leaves the command to
+/// use; each other choice is then sent when picked.
 const STEP_NAMES: OptionSpec = OptionSpec {
     param: "names",
     label: "Body names",
     kind: OptionKind::Choice {
-        choices: &[("solid", "The solid's own name"), ("product", "The part that holds it"), ("instance", "The assembly occurrence")],
+        choices: &[
+            ("auto", "Automatic"),
+            ("solid", "The solid's own name"),
+            ("product", "The part that holds it"),
+            ("instance", "The assembly occurrence"),
+        ],
         default: 0,
     },
 };

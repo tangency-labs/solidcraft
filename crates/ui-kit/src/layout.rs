@@ -1175,12 +1175,6 @@ pub fn text(ui: &mut Ui, text: &str, style: Text<'_>) -> Response {
     text_impl(ui, text, style, CellTooltip::Own)
 }
 
-/// A `Text::Report(key, false)` line followed by a weaker aside in the hint ink (Measure's
-/// second unit, #23600): one wrapping label, so the line still reads as one text.
-pub fn report_with_aside(ui: &mut Ui, text: &str, aside: &str, key: &str) -> Response {
-    report_parts(ui, &[(text, false), (&format!(" {aside}"), true)], key)
-}
-
 /// A `Text::Report(key, false)` line in runs: each in the report ink, or in the weaker hint ink
 /// when its flag is set (each second unit of a Measure item line, #23600). One wrapping label.
 pub fn report_parts(ui: &mut Ui, parts: &[(&str, bool)], key: &str) -> Response {
