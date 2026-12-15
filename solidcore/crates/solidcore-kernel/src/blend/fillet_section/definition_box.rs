@@ -131,6 +131,11 @@ pub struct GnDefFace<'a> {
     /// Not the fork's (#13644): a G^n section's form at its fixed thumbweight
     /// ([`gn_form`]), `None` for the ball's circle.
     form: Option<Arc<GnSectionForm>>,
+    /// Not upstream (#20432): a probe box is cut to the net and the leader's ends before its
+    /// partials are enclosed ([`net_box_st`], [`leader_parts`]). Only the gap check of an
+    /// offset's loops sets it ([`gn_chord_or_arc_face_of`]); the certificate, the section and
+    /// the other queries read every box as `main` does.
+    ends_cut: bool,
 }
 
 /// `sm_GnDefs`: the enclosed definitions among a blend's two faces (`None`: a NURBS
@@ -252,7 +257,11 @@ pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<
 /// `SM_ERR_INVALID_INPUT` for a definition that is neither; those of [`gn_def_face_of`].
 pub fn gn_chord_or_arc_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<'a>> {
     match surface.kind() {
-        SurfaceKind::ProceduralBlend(d) if definition_enclosable_chord_or_arc(surface) => def_face(k, d),
+        SurfaceKind::ProceduralBlend(d) if definition_enclosable_chord_or_arc(surface) => {
+            let mut face = def_face(k, d)?;
+            face.ends_cut = true;
+            Ok(face)
+        }
         _ => Err(SolidError::invalid_input(
             OP,
             "a blend by its definition that is not enclosed (only the ball's circle or the chord between its rails, of one radius between NURBS faces, is)",
@@ -325,6 +334,7 @@ fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
         ends: [EndContinuation::of(s0), EndContinuation::of(s1)],
         n,
         form: (n >= 2).then(|| Arc::new(gn_form(n, def.def.thumbweight))),
+        ends_cut: false,
     })
 }
 
@@ -596,6 +606,9 @@ fn net_box_st(
     va: f64,
     vb: f64,
 ) -> Result<(Ivl, Ivl)> {
+    if !d.ends_cut {
+        return box_st(d, ua, ub, va, vb);
+    }
     let [ua, ub, va, vb] = onto_net(net, [ua, ub, va, vb]);
     let (mut s, t) = box_st(d, ua, ub, va, vb)?;
     let (lo, hi, knots, p, n) = if d.swapped {
@@ -652,7 +665,11 @@ fn box_st(d: &GnDefFace<'_>, ua: f64, ub: f64, va: f64, vb: f64) -> Result<(Ivl,
 /// that of one polynomial piece of the leader, exact (#2570).
 fn leader_parts(d: &GnDefFace<'_>, s: Ivl) -> Result<Vec<(Ivl, usize)>> {
     let l = &d.leader;
-    let s = onto_leader_ends(l, s);
+    let s = if d.ends_cut {
+        onto_leader_ends(l, s)
+    } else {
+        s
+    };
     Ok(knot_cuts(&l.u, l.p, l.n, s.lo, s.hi, 0)?
         .into_iter()
         .map(|(a, b, k)| (Ivl::new(a, b), k))
@@ -1239,7 +1256,11 @@ pub(crate) fn definition_partials_over_box_centred(
     }
     let kk = if d.swapped { kv } else { ku };
     let (s, t) = net_box_st(d, net, ua, ub, va, vb)?;
-    let [ua, ub, va, vb] = onto_net(net, [ua, ub, va, vb]);
+    let [ua, ub, va, vb] = if d.ends_cut {
+        onto_net(net, [ua, ub, va, vb])
+    } else {
+        [ua, ub, va, vb]
+    };
     let parts = leader_parts(d, s)?;
     let single_mid = (parts.len() == 1).then_some((0.5 * (ua + ub), 0.5 * (va + vb)));
     let mut out: Option<Partials<Ivl>> = None;

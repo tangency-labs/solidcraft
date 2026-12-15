@@ -401,7 +401,6 @@ pub fn leader_series_piecewise(
             }
         }
     };
-    let s = onto_leader_ends(leader, s);
     let mut out: Option<(VSer<Ivl>, VSer<Ivl>)> = None;
     for (a, b, k) in knot_cuts(&leader.u, leader.p, leader.n, s.lo, s.hi, 0)? {
         let (l, t) = leader_series_over(leader, Ivl::new(a, b), tr, Some(k))?;
