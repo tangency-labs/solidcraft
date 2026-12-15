@@ -3223,7 +3223,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         reoffer(app, id, dir.as_deref());
                         let shown = crate::i18n::tr_diagnostic(&e);
                         app.set_localized_status(format!("could not recover {}: {shown}. Discard it or choose Later", request.path), true);
-                    } else if interactive_import_prompt(&request) {
+                    } else if interactive_import_prompt(request) {
                         // Opening a launch file can fail behind the splash. Keep the refusal
                         // visible until dismissed, as well as in the run's messages.
                         app.set_status_sticky(e);
@@ -3899,7 +3899,7 @@ mod tests {
         assert_eq!(h.app.docs.count(), 1);
         assert_eq!(h.app.session.doc.name, "Untitled");
         let later = h.ctx.input(|i| i.time) + 15.0;
-        let _ = h.ctx.run(egui::RawInput { time: Some(later), ..Default::default() }, |_| {});
+        h.ctx.run_ui(egui::RawInput { time: Some(later), ..Default::default() }, |_| {}).drop_without_applying_deltas();
         h.frames(1);
         assert!(h.app.status_now_ms() >= at + 15_000.0);
         assert_eq!(h.app.status_sticky_at, Some(at), "the warning survives the 15-second startup observation");
