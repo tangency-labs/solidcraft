@@ -60,6 +60,8 @@ mod watchdog;
 #[cfg(any(target_os = "windows", test))]
 mod window_fit;
 mod winit_pointers;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod x11_pointers;
 
 use solidcraft_engine::{Session, io};
 use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
@@ -355,6 +357,9 @@ impl eframe::App for App {
             None => &*frame,
         };
         self.come_forward.tick(ctx, window);
+        // X11: the pen and mouse devices for the raw input stream, once the window is there.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.pointers.attach_x11(window);
         #[cfg(target_os = "macos")]
         for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {
             self.solve.open_chosen_file(&f);
@@ -470,7 +475,7 @@ impl eframe::App for App {
         if let Some(seen) = self.nav_bridge.buttons().or_else(|| self.openaxis.buttons()).or(read) {
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, seen, raw);
         }
-        self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take());
+        self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take(ctx.pixels_per_point()));
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
@@ -1346,6 +1351,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             Box::pin(async move { folder.answer(kind, future.await) })
         })),
         graphics_adapters: Vec::new(),
+        graphics_adapter_at_start: None,
         graphics_backend: None,
         graphics_backend_override: std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty()),
         graphics_restart: graphics_restart_program(
@@ -2840,6 +2846,11 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samp
             (info.name.clone(), format!("{} ({:?}, {:?})", info.name, info.device_type, info.backend))
         })
         .collect();
+    // The card saved when the window's adapter was chosen: read at the first setup and kept for
+    // a new device after a lost one.
+    if app.services.graphics_adapter_at_start.is_none() {
+        app.services.graphics_adapter_at_start = Some(app.preferences.graphics_adapter.clone());
+    }
     let info = rs.adapter.get_info();
     app.services.graphics_backend = match info.backend {
         eframe::wgpu::Backend::Vulkan => Some("vulkan"),
