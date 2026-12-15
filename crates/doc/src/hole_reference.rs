@@ -6,6 +6,7 @@
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
+use crate::kernel::KernelError;
 use crate::{DocError, ModelBody, ModelState, Result};
 
 /// The most reference edges a hole takes.
@@ -189,6 +190,7 @@ pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&s
             let reach = if exact { (size * 1e-2).max(1e-3) } else { size * 0.25 };
             match b.body.nearest_edge(p, (size * 1e-4).max(1e-6)) {
                 Ok(Some((i, d))) if d <= reach => i,
+                Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
                 _ if exact => return Err(DocError::Invalid(format!("reference circle: no edge at [{}, {}, {}]", p.x, p.y, p.z))),
                 _ => return Err(DocError::Invalid("the reference circle no longer exists".into())),
             }
@@ -380,7 +382,13 @@ fn face_side(b: &ModelBody, face: usize, mid: Vec3, across: Vec3, normal: Vec3, 
 fn nearest_exact_face(b: &ModelBody, p: Vec3) -> Result<Option<(f64, usize)>> {
     let mut near: Option<(f64, usize)> = None;
     for f in 0..b.body.face_count() {
-        if let Some(hit) = b.body.closest_to_point(&[f], &[], p.into())?
+        let hit = match b.body.closest_to_point(&[f], &[], p.into()) {
+            Ok(hit) => hit,
+            Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
+            // A face that cannot be measured does not take the others' place.
+            Err(_) => None,
+        };
+        if let Some(hit) = hit
             && near.is_none_or(|(d, _)| hit.distance < d)
         {
             near = Some((hit.distance, f));
