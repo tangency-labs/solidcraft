@@ -159,6 +159,23 @@ form_case!(chamfer_two, "sketch.chamfer.two_distance", ["Chamfer Type", "Distanc
 form_case!(chamfer_angle, "sketch.chamfer.distance_angle", ["Chamfer Type", "Distance 1", "Angle"]);
 form_case!(equation_curve, "sketch.equation_curve", ["Form", "x(t)", "y(t)", "Start", "End", "Tolerance"]);
 
+/// #32977: the Equation Curve window is two cards wide, so a formula with a few parameter names
+/// in it can be read; the other sketch windows keep a card's width.
+#[test]
+fn equation_curve_window_is_wide_enough_for_a_long_formula() {
+    let card = Tokens::get().form_card_width;
+    let mut h = fixture();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    assert_eq!(card_width(h.app.dialog.as_ref().expect("the equation window")), 2.0 * card);
+    scenario::check(&mut h, &json!({"windows_fit": {"max_width": card * 2.5}})).expect("the window is drawn about two cards wide");
+    assert!(scenario::check(&mut h, &json!({"windows_fit": {"max_width": card * 1.5}})).is_err(), "and wider than a card");
+    h.app.dialog = None;
+    h.app.start("sketch.offset");
+    h.settle();
+    assert_eq!(card_width(h.app.dialog.as_ref().expect("the offset window")), card);
+}
+
 /// Equation Curve (#8352): OK draws the curve from the window's formulas; its context menu
 /// reopens the window on them, and OK then edits that curve instead of drawing another.
 #[test]

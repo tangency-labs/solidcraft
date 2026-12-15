@@ -6,6 +6,7 @@ use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
 use cad_geom::det::DetMath;
+use cad_geom::plane_geom::FaceOntoPlane;
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
@@ -136,7 +137,6 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
             let tp = doc.resolve_plane_in(vals, target, 0, f.component, Some(st))?;
-            let tn = tp.normal();
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             // Each face moved is a step of the body's lineage, as Offset Face's is: without it no face of
@@ -145,12 +145,18 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             for p in faces {
                 let n = planar_normal_at(&b.body, p.0)
                     .ok_or_else(|| DocError::Invalid("not supported yet: replacing a face that is not planar".into()))?;
-                if n.dot(tn).abs() < 1.0 - 1e-9 {
-                    return Err(DocError::Invalid("not supported yet: a target that is not parallel to the face".into()));
-                }
-                let d = (tp.origin - p.0).dot(n);
-                if d.abs() > 1e-9 {
-                    b = Traced::step(kernel::offset_faces(&b.body, &[p.0], d)?, &[&b]);
+                // A parallel target moves the face along its normal (Offset Face); a target at an
+                // angle turns it, then moves it, onto the plane (Transform Face's kernel call).
+                match cad_geom::plane_geom::face_onto_plane(p.0, n, &tp) {
+                    Some(FaceOntoPlane::Offset(d)) => {
+                        if d.abs() > 1e-9 {
+                            b = Traced::step(kernel::offset_faces(&b.body, &[p.0], d)?, &[&b]);
+                        }
+                    }
+                    Some(FaceOntoPlane::Turn { origin, axis, angle, translate }) => {
+                        b = Traced::step(kernel::transform_face(&b.body, p.0, translate, origin, axis, angle)?, &[&b]);
+                    }
+                    None => return Err(DocError::Invalid("not supported yet: replacing a face that is not planar".into())),
                 }
             }
             if let Some(slot) = st.bodies.get_mut(i) {
@@ -2490,7 +2496,22 @@ pub(super) fn sheet_eval(
                 found.push((edge, before.hole_corners(&whole, &edge)));
             }
             let n0 = sk.sheet.panels.len();
-            for (edge, corners) in found {
+            for ((edge, corners), p) in found.into_iter().zip(edges) {
+                // An end at a bend across the edge: the hem stops where the bend starts (#29606).
+                let back = sk.bend_setbacks_at_ends(&edge);
+                if back.iter().any(|&s| s > 1e-9) {
+                    append_warning(
+                        warning,
+                        format!(
+                            "the hem on the edge at ({:.3}, {:.3}, {:.3}) {} ({:.3} mm short of the edge's end)",
+                            p.0.x,
+                            p.0.y,
+                            p.0.z,
+                            crate::HEM_STOPS_AT_BEND,
+                            back[0].max(back[1])
+                        ),
+                    );
+                }
                 sk.add_hem_on(edge, corners, l, g, *flip)?;
             }
             tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], 0.0));
