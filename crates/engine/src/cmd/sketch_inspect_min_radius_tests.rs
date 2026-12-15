@@ -12,7 +12,7 @@ use serde_json::json;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
-use super::{TRIANGLES_READ, exact_or_mesh, face_min_radius};
+use super::{TRIANGLES_READ, face_min_radius};
 use crate::Session;
 
 thread_local! {
@@ -311,17 +311,19 @@ fn a_rounds_radius_is_its_definitions() {
     assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 1.0).abs() < 1e-9), "{r}");
 }
 
-/// A face whose exact reading is refused keeps its mesh reading, and the listing goes on: one
-/// face never fails the reply. A reading the exact search gives is kept, and the mesh not read.
+/// A box cap is planar (both principal curvatures zero), hence has no finite radius.
+/// A coarse cylinder chord joining (1.9, +/-sqrt(4 - 1.9*1.9), z) passes
+/// through the pick, making the old mesh selection choose the cylinder. Refining
+/// it towards the exact wall puts it 0.1 mm away, beyond the cap at 0.01 mm.
+/// The exact cylinder radius is 2 mm (k = 1/2), but the nearer cap stays flat.
 #[test]
-fn a_refused_exact_reading_falls_back_to_the_mesh() {
-    let mesh = Some((2.5, Vec3::new(1.0, 2.0, 3.0)));
-    let refused: Result<Option<(f64, Vec3)>, &str> = Err("a surface the kernel cannot read");
-    assert_eq!(exact_or_mesh(refused, || mesh), mesh);
-    let exact: Result<Option<(f64, Vec3)>, &str> = Ok(Some((2.0, Vec3::ZERO)));
-    assert_eq!(exact_or_mesh(exact, || panic!("the mesh is read only for a refused face")), Some((2.0, Vec3::ZERO)));
-    let flat: Result<Option<(f64, Vec3)>, &str> = Ok(None);
-    assert_eq!(exact_or_mesh(flat, || mesh), None, "a face found flat stays flat");
+fn minimum_radius_picks_exact_faces_between_display_chords() {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"radius": 2, "height": 4})).unwrap();
+    s.execute("solid.box", &json!({"corner": [1.89, -0.01, 2.01], "length": 0.02, "width": 0.02, "height": 1})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({"faces": [[1.9, 0, 2]]})).unwrap();
+    // The box cap is 0.01 mm away, the exact cylinder wall 0.1 mm away.
+    assert_eq!(r["min_radius"], serde_json::Value::Null, "{r}");
 }
 
 /// A pick 0.8 mm off a small cylinder's side still finds the side, as the mesh pick did (within
