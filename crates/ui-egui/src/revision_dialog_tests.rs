@@ -184,3 +184,19 @@ fn the_zone_file_gives_the_local_offset() {
     }
     assert_eq!(tzif_offset(b"not a zone file at all, not even close to one", 0), None);
 }
+
+/// Today's date in the window is the date the system itself reports (`date`, in the local zone),
+/// not the UTC date: read before and after, in case midnight passes between.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn todays_date_is_the_systems_local_date() {
+    let system = || {
+        let out = std::process::Command::new("date").arg("+%Y %m %d").output().unwrap();
+        let parts: Vec<i64> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(|p| p.parse().unwrap()).collect();
+        Date { year: parts[0], month: parts[1], day: parts[2] }
+    };
+    let before = system();
+    let today = Date::today();
+    let after = system();
+    assert!(today == before || today == after, "window {today:?}, system {before:?} / {after:?}");
+}

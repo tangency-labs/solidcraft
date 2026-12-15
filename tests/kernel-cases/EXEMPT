@@ -202,12 +202,14 @@ drawing.properties                a drawing: its tests in crates/engine/src/cmd/
 drawing.properties.remove         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.properties.set            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revise                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.revision                  a drawing: Add Drawing Revision, tested in crates/ui-egui/src/revision_dialog_tests.rs
 drawing.revision.add              a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.delete           a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.edit             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.tag.add          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.tag.delete       a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.tag.edit         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.revision_table            a drawing: tested in crates/engine/src/cmd/drawing_table_tests.rs
 drawing.save_file                 a drawing file (.scdwg): tested in crates/engine/src/cmd/drawing_tests.rs (a_drawing_file_opens_*)
 drawing.scene                     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.scene.hit                 a drawing: its tests in crates/engine/src/drawing_scene_tests.rs

@@ -30,15 +30,32 @@ pub struct Date {
 }
 
 impl Date {
-    /// Today on this computer: the clock in the local time zone where the system says what it is
-    /// (Linux, macOS and the BSDs, from the zone file), else in UTC.
+    /// Today on this computer: the clock in the local time zone. The app gives the zone's offset
+    /// where the system has its own call for it (Windows, and the browser on the web, through
+    /// [`set_local_offset_source`]); Linux, macOS and the BSDs read the zone file. UTC only when
+    /// neither can say.
     pub fn today() -> Self {
         let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let now = i64::try_from(now).unwrap_or(0);
-        let local = now.saturating_add(local_offset(now).unwrap_or(0)).max(0);
+        let local = now.saturating_add(offset_at(now).unwrap_or(0)).max(0);
         let (year, month, day) = civil_from_days(local.div_euclid(86_400));
         Self { year, month, day }
     }
+}
+
+/// The app's way of reading the local zone's offset (seconds east of UTC at a time in seconds since
+/// 1970), on a system with no zone file to read.
+static LOCAL_OFFSET: std::sync::OnceLock<fn(i64) -> Option<i64>> = std::sync::OnceLock::new();
+
+/// Gives the window the system's own reading of the local zone's offset: the app calls it once at
+/// start on Windows and on the web, where there is no zone file. A second call changes nothing.
+pub fn set_local_offset_source(source: fn(i64) -> Option<i64>) {
+    let _ = LOCAL_OFFSET.set(source);
+}
+
+/// Seconds east of UTC at `now`: the app's source when it gave one, else the zone file.
+fn offset_at(now: i64) -> Option<i64> {
+    LOCAL_OFFSET.get().and_then(|source| source(now)).or_else(|| local_offset(now))
 }
 
 /// (year, month, day) of `days` since 1970-01-01 (Howard Hinnant's civil_from_days).

@@ -1239,3 +1239,17 @@ fn revision_table_puts_the_revision_table_on_the_sheet() {
     assert!(s.execute(REVISION_TABLE, &json!({"sheet": sheet, "kind": "revision"})).is_err(), "it takes only the sheet");
     assert_eq!(*s.drawing("test").unwrap().clone(), *before);
 }
+
+/// The ribbon's Revision Table (`drawing.revision_table`) puts a revision table on the sheet named,
+/// at the bottom left, as one undo step.
+#[test]
+fn the_ribbons_revision_table_goes_on_the_sheet() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let steps = s.undo.len();
+    let placed = run(&mut s, "drawing.revision_table", json!({"sheet": sheet}));
+    assert_eq!(placed["record"]["kind"], json!("revision"), "{placed}");
+    assert_eq!(placed["record"]["place"]["anchor"]["corner"], json!("bottom_left"), "{placed}");
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
+}
