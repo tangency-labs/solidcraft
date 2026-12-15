@@ -18,6 +18,33 @@ pub mod recovery;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runner;
 
+/// Optional platform-provided presentation target for a native window's [`wgpu::Surface`].
+///
+/// On Windows with OpenGL, hosting the WGL surface inside a borderless child `HWND` prevents
+/// drivers that ignore `WM_NCCALCSIZE` on `WS_CAPTION` windows from offsetting the image by a
+/// system title bar's height. Returning `None` attaches the surface directly to the window.
+pub trait SurfaceHost: Send + Sync {
+    /// Returns the [`wgpu::SurfaceTarget`] to attach a [`wgpu::Surface`] to for `window` on
+    /// `backend`, or `None` to present directly on `window`.
+    fn create_target(
+        &self,
+        viewport_id: egui::ViewportId,
+        window: &std::sync::Arc<winit::window::Window>,
+        backend: wgpu::Backend,
+    ) -> Option<wgpu::SurfaceTarget<'static>>;
+
+    /// Synchronises the host target's geometry after `window` resized to `width` x `height` physical pixels.
+    fn resize(&self, _viewport_id: egui::ViewportId, _width: u32, _height: u32) {}
+
+    /// Releases any host target for `viewport_id` after its [`wgpu::Surface`] has been dropped.
+    fn release(&self, _viewport_id: egui::ViewportId) {}
+
+    /// Releases every host target after all [`wgpu::Surface`]s have been dropped.
+    /// `surfaces_released` is `false` when dropping a lost device's surfaces timed out, so the
+    /// host must not destroy native handles that the background release thread may still touch.
+    fn release_all(&self, _surfaces_released: bool) {}
+}
+
 /// The [`FrameCompositor`] the painter hands whole frames to, kept in egui's renderer's callback
 /// resources by whatever composes them (`renderer.callback_resources.insert(Compositor(..))`, and
 /// `remove` to take frames back).

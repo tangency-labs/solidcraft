@@ -144,6 +144,8 @@ pub struct RunOptions {
     /// The main window's size and place from the last run, restored when it opens (clamped to
     /// the monitors there are now), as eframe's `persist_window` does.
     pub window_settings: Option<egui_winit::WindowSettings>,
+    /// Optional platform surface host (e.g. Windows OpenGL borderless child `HWND`).
+    pub surface_host: Option<Arc<dyn crate::SurfaceHost>>,
 }
 
 /// An error running the window.
@@ -204,7 +206,8 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
         // The loop is gone once the main window has closed: nothing to wake.
         let _ = proxy.send_event(UserEvent::Repaint { viewport: info.viewport_id, when, cumulative_pass_nr });
     });
-    let painter = pollster::block_on(Painter::new(ctx.clone(), options.wgpu, options.transparent, options.renderer));
+    let painter =
+        pollster::block_on(Painter::new(ctx.clone(), options.wgpu, options.transparent, options.renderer)).with_surface_host(options.surface_host);
     let mut viewports = ViewportIdMap::default();
     viewports.insert(ViewportId::ROOT, Viewport::new(ViewportIdPair::ROOT, ViewportClass::Root, options.viewport, None));
     let shared = Rc::new(RefCell::new(Shared {

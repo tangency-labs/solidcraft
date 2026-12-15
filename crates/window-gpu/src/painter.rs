@@ -150,6 +150,7 @@ pub struct Painter {
     depth_texture_view: ViewportIdMap<wgpu::TextureView>,
     msaa_texture_view: ViewportIdMap<wgpu::TextureView>,
     surfaces: ViewportIdMap<SurfaceState>,
+    surface_host: Option<Arc<dyn crate::SurfaceHost>>,
 }
 
 impl Painter {
@@ -183,7 +184,34 @@ impl Painter {
             depth_texture_view: Default::default(),
             surfaces: Default::default(),
             msaa_texture_view: Default::default(),
+            surface_host: None,
         }
+    }
+
+    /// Attach a platform-provided [`crate::SurfaceHost`] for creating and sizing window surfaces.
+    pub fn with_surface_host(mut self, host: Option<Arc<dyn crate::SurfaceHost>>) -> Self {
+        self.surface_host = host;
+        self
+    }
+
+    fn create_surface_for(
+        &self,
+        viewport_id: ViewportId,
+        window: &Arc<winit::window::Window>,
+        backend: Option<wgpu::Backend>,
+    ) -> Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError> {
+        if let (Some(host), Some(backend)) = (&self.surface_host, backend)
+            && let Some(target) = host.create_target(viewport_id, window, backend)
+        {
+            match self.instance.create_surface(target) {
+                Ok(surface) => return Ok(surface),
+                Err(error) => {
+                    log::warn!("Hosted surface creation failed ({error}); falling back to window surface");
+                    host.release(viewport_id);
+                }
+            }
+        }
+        self.instance.create_surface(Arc::clone(window))
     }
 
     /// Get the [`RenderState`].
@@ -267,9 +295,12 @@ impl Painter {
         let Some(old_state) = self.surfaces.remove(&viewport_id) else {
             return Ok(());
         };
+        let (requested_w, requested_h, resizing) = (old_state.requested.0, old_state.requested.1, old_state.resizing);
+        drop(old_state);
 
-        let surface = self.instance.create_surface(Arc::clone(window))?;
-        self.install_surface(surface, viewport_id, old_state.requested.0, old_state.requested.1, old_state.resizing);
+        let backend = self.render_state.as_ref().map(|rs| rs.adapter.get_info().backend);
+        let surface = self.create_surface_for(viewport_id, window, backend)?;
+        self.install_surface(surface, viewport_id, requested_w, requested_h, resizing);
         Ok(())
     }
 
@@ -299,24 +330,47 @@ impl Painter {
         if let Some(window) = window {
             let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
-                let surface = self.instance.create_surface(window).map_err(WgpuError::from)?;
-                self.add_surface(surface, viewport_id, size).await?;
+                let backend = self.render_state.as_ref().map(|rs| rs.adapter.get_info().backend);
+                let surface = self.create_surface_for(viewport_id, &window, backend).map_err(WgpuError::from)?;
+                self.add_surface(surface, viewport_id, &window, size).await?;
             }
         } else {
             log::warn!("No window - clearing all surfaces");
             self.surfaces.clear();
+            if let Some(host) = &self.surface_host {
+                host.release_all(true);
+            }
         }
         Ok(())
     }
 
     async fn add_surface(
         &mut self,
-        surface: wgpu::Surface<'static>,
+        mut surface: wgpu::Surface<'static>,
         viewport_id: ViewportId,
+        window: &Arc<winit::window::Window>,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> Result<(), OpenError> {
         if self.render_state.is_none() {
-            self.render_state = Some(open_render_state(&self.config, &self.instance, Some(&surface), self.options).await?);
+            let render_state = open_render_state(&self.config, &self.instance, Some(&surface), self.options).await?;
+            let backend = render_state.adapter.get_info().backend;
+            self.render_state = Some(render_state);
+            // Once the adapter's backend is known, let the platform surface host replace the
+            // initial unconfigured surface with a hosted target (e.g. a borderless child HWND
+            // for Windows OpenGL).
+            if let Some(host) = &self.surface_host
+                && let Some(target) = host.create_target(viewport_id, window, backend)
+            {
+                drop(surface);
+                match self.instance.create_surface(target) {
+                    Ok(hosted) => surface = hosted,
+                    Err(error) => {
+                        log::warn!("Hosted surface creation failed ({error}); falling back to window surface");
+                        host.release(viewport_id);
+                        surface = self.instance.create_surface(Arc::clone(window)).map_err(WgpuError::from)?;
+                    }
+                }
+            }
         }
         self.install_surface(surface, viewport_id, size.width, size.height, false);
         Ok(())
@@ -415,6 +469,9 @@ impl Painter {
         surface_state.requested = requested;
         surface_state.scale = scale;
 
+        if let Some(host) = &self.surface_host {
+            host.resize(viewport_id, requested.0, requested.1);
+        }
         Self::configure_surface(surface_state, render_state, &self.config.surface);
 
         if let Some(depth_format) = self.options.depth_stencil_format {
@@ -822,9 +879,15 @@ impl Painter {
     }
 
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
+        let dropped: Vec<ViewportId> = self.surfaces.keys().copied().filter(|id| !active_viewports.contains(id)).collect();
         self.surfaces.retain(|id, _| active_viewports.contains(id));
         self.depth_texture_view.retain(|id, _| active_viewports.contains(id));
         self.msaa_texture_view.retain(|id, _| active_viewports.contains(id));
+        if let Some(host) = &self.surface_host {
+            for id in dropped {
+                host.release(id);
+            }
+        }
     }
 
     /// The device was lost: forget it and every window's surface, so the next
@@ -865,6 +928,9 @@ impl Painter {
             let _ = done.send(());
         });
         let released = spawned.is_ok() && finished.recv_timeout(crate::recovery::SURFACE_RELEASE).is_ok();
+        if let Some(host) = &self.surface_host {
+            host.release_all(released);
+        }
         if let Some(config) = config {
             let instance = pollster::block_on(config.wgpu_setup.new_instance());
             std::mem::forget(std::mem::replace(&mut self.instance, instance));
@@ -875,7 +941,10 @@ impl Painter {
     }
 
     pub fn destroy(&mut self) {
-        // TODO(emilk): something here?
+        self.surfaces.clear();
+        if let Some(host) = &self.surface_host {
+            host.release_all(true);
+        }
     }
 }
 
