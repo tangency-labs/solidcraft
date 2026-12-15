@@ -126,7 +126,7 @@ impl Agents {
         }
         let calls = std::mem::take(&mut lock(&self.shared).outbox);
         for call in calls {
-            match host.mcp_call(&call.name, call.arguments, call.roots) {
+            match host.mcp_call(&call.name, call.arguments, call.roots, call.timeout) {
                 Ok(req) => {
                     self.sent.insert(req, Sent { answer: call.answer, progress: call.progress, cancel: call.cancel, cancel_sent: false });
                 }
@@ -136,7 +136,8 @@ impl Agents {
         for (req, sent) in &mut self.sent {
             if !sent.cancel_sent && sent.cancel.load(Ordering::SeqCst) {
                 sent.cancel_sent = true;
-                if let Err(e) = host.cancel(*req) {
+                // An app that does not stop within the grace has the call settled as cancelled.
+                if let Err(e) = host.cancel_within(*req, craft_dock::mcp::CANCEL_GRACE) {
                     log::warn!("dock: the cancel of tool call {req} was not sent: {e}");
                 }
             }

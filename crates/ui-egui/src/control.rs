@@ -1051,6 +1051,7 @@ fn docked_call(app: &mut SolveApp, req: &ControlRequest, scope: Option<vfs::Path
         name: q.name,
         arguments: q.arguments,
         roots,
+        timeout: q.timeout_ms.map_or(solidcraft_control::LONG_WAIT, std::time::Duration::from_millis),
         answer: Box::new(move |ended| {
             let _ = sender.send(json!({"ok": true, "result": ended}));
         }),

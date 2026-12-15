@@ -807,12 +807,12 @@ impl Host {
         self.peer.request(Asked::McpTools, &mcp::HostRequest::Tools(Empty {}), None)
     }
 
-    /// Call the guest's tool `name` with `arguments`, its files kept to `roots` (feature `mcp`):
-    /// its answer is [`HostEvent::McpCalled`] for the returned request, its progress
-    /// [`HostEvent::Progress`]; [`Host::cancel`] asks the guest to stop it.
-    pub fn mcp_call(&mut self, name: &str, arguments: Value, roots: Option<Vec<String>>) -> Result<u64> {
+    /// Call the guest's tool `name` with `arguments`, its files kept to `roots`, waiting at most
+    /// `timeout` (feature `mcp`): its answer is [`HostEvent::McpCalled`] for the returned request,
+    /// its progress [`HostEvent::Progress`]; [`Host::cancel_within`] asks the guest to stop it.
+    pub fn mcp_call(&mut self, name: &str, arguments: Value, roots: Option<Vec<String>>, timeout: Duration) -> Result<u64> {
         let call = mcp::Call { name: name.to_owned(), arguments, roots };
-        self.peer.request(Asked::McpCall, &mcp::HostRequest::Call(call), None)
+        self.peer.request(Asked::McpCall, &mcp::HostRequest::Call(call), Some(timeout))
     }
 
     /// Stop the guest's work on request `req` (`core.cancel`): it still answers, with its result or
