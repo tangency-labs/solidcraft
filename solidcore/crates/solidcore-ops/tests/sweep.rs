@@ -884,6 +884,69 @@ fn a_joined_screw_wall_hugging_the_other_body_past_half_a_turn_is_refused() {
     }
 }
 
+/// A box and a short bar screwed about a rod's axis, everything they pass through
+/// (`swept_volume` under a screw), cut from the rod: brep-bench's swept/box-screwed-inside-a-rod
+/// and swept/short-bar-screwed-through-rod, whose values cad-kernel and OCCT agree on. The swept
+/// volume unites the tool with the screw prism of each face it carries out, and neighbouring
+/// prisms share their screw walls exactly (one definition, one net), walls of many turns read
+/// as coincident with surfaces of extrusion. That coincidence is correct, and these cuts are
+/// built, not refused as the hugging wall above is.
+#[test]
+fn screw_prisms_sharing_their_walls_are_cut_not_refused() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::swept_volume::{swept_volume, Motion};
+    let screwed = |body: &Body, from: f64, to: f64, per_turn: f64| {
+        let turn = |d: f64| d * PI / 180.0;
+        body.transform(&solidcore_ops::affine::rotation([0.0; 3], Z, turn(from)).unwrap())
+            .unwrap();
+        body.transform(
+            &solidcore_ops::affine::translation([0.0, 0.0, per_turn * from / 360.0]).unwrap(),
+        )
+        .unwrap();
+        swept_volume(
+            body,
+            &Motion::Screw {
+                point: [0.0; 3],
+                axis: Z,
+                angle: turn(to - from),
+                rise: per_turn * (to - from) / 360.0,
+            },
+        )
+        .unwrap()
+    };
+    for (name, tool, from, to, per_turn, volume, area) in [
+        (
+            "box screwed inside a rod",
+            make_box([2.5, -0.5, 2.0], [1.0, 1.0, 1.0]).unwrap(),
+            0.0,
+            720.0,
+            4.0,
+            1_522.316_218_895,
+            961.137_488_154_5,
+        ),
+        (
+            "short bar screwed through a rod",
+            make_box([4.0, -1.5, -1.0], [8.0, 3.0, 2.0]).unwrap(),
+            -90.0,
+            1350.0,
+            6.0,
+            1_326.863_560_359_268_4,
+            882.290_972_524_117,
+        ),
+    ] {
+        let rod = solidcore_ops::make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+        let swept = screwed(&tool, from, to, per_turn);
+        let r = boolean(rod, swept, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+            .unwrap();
+        let (v, a) = (r.volume(1e-10).unwrap(), r.area(1e-10).unwrap());
+        assert!(
+            rel(v, volume) < 1e-6 && rel(a, area) < 1e-6,
+            "{name}: volume {v} (bench {volume}), area {a} (bench {area})"
+        );
+    }
+}
+
 /// #22577: a thread's V along a whole rod, pitch 1.25 at SolidCraft's tolerance (a
 /// ten-thousandth of the pitch). 1000 turns are within the turns' bound but take more spans
 /// than the kernel allows (eight a half turn at this tolerance), and the refusal is the

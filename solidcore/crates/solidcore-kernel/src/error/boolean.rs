@@ -284,7 +284,7 @@ pub enum BooleanFailure {
     /// failed step's error is the cause. Class `failed`.
     OverlapGroupNotReplaced,
     /// The radial sector at a common edge reads a screw-swept wall that turns more than half a
-    /// turn about the screw's axis there as coincident with a face on an analytic surface (a
+    /// turn about the screw's axis there as coincident with a face on a plane or a quadric (a
     /// joined wall hugging a cylinder beside its helix): the merge was measured to classify
     /// such a case wrong, a result off its closed form that the check passes, so the Boolean is
     /// refused (`boolean::screw_edge_run`). Class `unsupported`.

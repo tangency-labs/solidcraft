@@ -1,6 +1,6 @@
 //! Not upstream (solid sweep's thread spike, 2026-12-15): a screw-swept wall that turns more
 //! than half a turn about its screw axis along a common edge, read by the radial sector as
-//! coincident with a face on an analytic surface, is refused ([`refuse_coincident_screw_wall`],
+//! coincident with a face on a plane or a quadric, is refused ([`refuse_coincident_screw_wall`],
 //! [`BooleanFailure::ScrewWallEdgeRun`]).
 //!
 //! **The case.** A screw sweep with joined walls (`sweep::screw::Walls::Joined`) makes each
@@ -27,10 +27,13 @@
 //!
 //! **The rule.** Where the sector gives a coincidence that `faces_coincide` lets through, and
 //! one of the two faces is a screw-swept wall (a B-spline net keeping its screw definition)
-//! while the other lies on an analytic surface, the angle the wall's definition spans (its
+//! while the other lies on a plane or a quadric (a cone, cylinder, sphere or torus), the angle the wall's definition spans (its
 //! first station to its last) is read. Past half a turn the Boolean is refused, naming the
 //! angle. Half a turn and less, and every other coincidence, pass as before; a wall laid out in
-//! half turns (`Walls::Pieces`) never reaches the rule.
+//! half turns (`Walls::Pieces`) never reaches the rule. Nor does a wall's coincidence with a
+//! surface of extrusion or revolution: a swept volume's screw prisms share their walls exactly,
+//! a correct coincidence, and their walls along the axis are surfaces of extrusion
+//! (`swept_volume`'s box and bar screwed through a rod).
 //!
 //! What is not known: why the steps of the sector read the long joined wall as coincident
 //! where they read its half-turn pieces apart. The rule refuses the case measured wrong; it
@@ -38,6 +41,7 @@
 
 use crate::error::boolean::BooleanFailure;
 use crate::error::{Result, SolidError};
+use crate::surface::surface::SurfaceKind;
 use crate::topology::face::p2 as face;
 use crate::topology::{Brep, FaceId};
 
@@ -48,8 +52,8 @@ const OP: &str = "boolean::screw_edge_run::refuse_coincident_screw_wall";
 pub const MOST_TURN: f64 = core::f64::consts::PI + 1e-6;
 
 /// Refuses ([`BooleanFailure::ScrewWallEdgeRun`]) where face `pf` of `primary` and face `of`
-/// of `other`, read as coincident at a common edge, are a screw-swept wall and a face on an
-/// analytic surface, and the wall spans more than [`MOST_TURN`] about the screw's axis (module
+/// of `other`, read as coincident at a common edge, are a screw-swept wall and a face on a
+/// plane or a quadric (a cone, cylinder, sphere or torus), and the wall spans more than [`MOST_TURN`] about the screw's axis (module
 /// docs).
 ///
 /// # Errors
@@ -71,7 +75,15 @@ pub fn refuse_coincident_screw_wall(
         let Some(partner_surface) = face::surface(partner_b, partner)? else {
             continue;
         };
-        if !partner_surface.is_analytic()? {
+        // a plane or a quadric only: a surface of extrusion or revolution may be another screw
+        // wall's (a swept volume's prisms share their walls exactly) and coincide with it
+        if !matches!(
+            partner_surface.kind(),
+            SurfaceKind::Plane(_)
+                | SurfaceKind::Cone(_)
+                | SurfaceKind::Sphere(_)
+                | SurfaceKind::Torus(_)
+        ) {
             continue;
         }
         let turn = match (sweep.stations().first(), sweep.stations().last()) {
