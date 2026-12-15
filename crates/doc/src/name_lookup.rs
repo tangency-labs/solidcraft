@@ -2409,6 +2409,37 @@ pub fn coplanar_level_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceH
     (held.len() > 1 && held.iter().all(|(_, other)| solidcraft_kernel::planar::same_plane(plane, other))).then_some(*first)
 }
 
+/// For a plane read from a face whose name several bodies' faces carry, saved without its body
+/// (before #33219): the first of those faces, when every one is flat, all lie on one plane and
+/// all face the same way, so each of them gives the same plane. The halves of a split box share
+/// their side faces so; their cut faces face each other and are not told apart. The hit's point
+/// is the saved point `p`, which need not lie on the face. `None` for fewer than two such faces.
+pub(crate) fn same_plane_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() {
+        return None;
+    }
+    let mut first: Option<(FaceHit, _)> = None;
+    let mut several = false;
+    for (body, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        for face in (0..names.faces.len()).filter(|&f| crate::history_names::matches(&names, f, name).is_some_and(exactly)) {
+            let plane = b.body.planar_face(face)?;
+            match &first {
+                None => first = Some((FaceHit { body, face, point: p, verified: names.verified(face), on_point: false }, plane)),
+                Some((_, one)) => {
+                    let normal = |plane| solidcraft_kernel::planar::plane_normal(plane).into();
+                    if !solidcraft_kernel::planar::same_plane(one, &plane) || !solidcraft_kernel::points::same_direction(normal(one), normal(&plane))
+                    {
+                        return None;
+                    }
+                    several = true;
+                }
+            }
+        }
+    }
+    first.filter(|_| several).map(|(hit, _)| hit)
+}
+
 /// For a surface-level reference saved under a numbered piece (`stem#k`, `stem#[…]#k`: only its
 /// number told it from pieces nothing else told apart): the one face of that stem the saved point
 /// `p` lies on. An edit can leave the face whole again, or split it otherwise, so the number ranks
@@ -2931,6 +2962,12 @@ pub fn face_has_name(b: &ModelBody, index: usize, name: &str) -> bool {
 fn body_has_exact_face_named(b: &ModelBody, name: &str) -> bool {
     let names = naming::names(b);
     (0..names.faces.len()).any(|i| crate::history_names::matches(&names, i, name).is_some_and(exactly))
+}
+
+/// Whether several solid bodies have a face the stored name matches directly, as the halves of a
+/// split do: only the saved point or the saved body tells those faces apart.
+pub(crate) fn several_bodies_have_face(st: &ModelState, name: &str) -> bool {
+    legacy_name(name).is_none() && st.bodies.iter().filter(|b| !b.body.is_mesh() && body_has_exact_face_named(b, name)).nth(1).is_some()
 }
 
 /// Whether some face of a body is exactly the face a stored name names (see [`face_has_name`]).
