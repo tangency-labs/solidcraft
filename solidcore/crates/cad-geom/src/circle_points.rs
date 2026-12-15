@@ -696,8 +696,10 @@ mod tests {
 
         let point = Vec2::new(3.0, 4.0);
         assert_eq!(cross_turn([point, point], TOL), None, "end on");
+        // From the origin, so the edge is exactly `tol` long: from `point`, (3 + TOL) - 3 rounds
+        // to a hair over it.
         assert_eq!(
-            cross_turn([point, point + Vec2::new(TOL, 0.0)], TOL),
+            cross_turn([Vec2::ZERO, Vec2::new(TOL, 0.0)], TOL),
             None,
             "tol long"
         );
