@@ -16325,50 +16325,55 @@ fn edge_within_reach(b: &ModelBody, p: Vec3) -> Option<f64> {
 /// diagonal follows it with a warning. Otherwise points with no matching edge are skipped with a
 /// warning, never moved onto an unrelated edge.
 fn resolve_edges(b: &Body, pts: &[Vec3], refs: &[Option<&EdgeRef>], allow_nearest: bool, warning: &mut Option<String>) -> Result<Vec<(usize, Vec3)>> {
-    let size = b.size();
-    let edges = b.edges((size * 1e-3).max(1e-3))?;
+    let now = b.exact_bounds()?;
+    let size = now.diagonal();
+    let edges = 0..b.edge_count();
     let tight = (size * 2e-3).max(1e-3);
     let reach = blend_edge_reach(size);
-    let dist = |p: Vec3, e: &kernel::EdgeInfo| e.points.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
-    let now = b.mesh(&solidcraft_kernel::MeshTolerance::chord((size * 1e-2).max(1e-2))).map(|m| m.bounds()).ok();
+    let dist = |p, e| kernel::edge_distance(b, e, p).map(|d| d.unwrap_or(f64::INFINITY));
     let (mut out, mut moved, mut lost) = (Vec::new(), 0usize, 0usize);
     for (k, &p) in pts.iter().enumerate() {
-        let on = edges.iter().any(|e| dist(p, e) <= tight);
+        let distances = edges.clone().map(|e| dist(p, e)).collect::<kernel::Result<Vec<_>>>()?;
+        let on = distances.iter().any(|&d| d <= tight);
         if on {
             out.push((k, p));
             continue;
         }
-        if let (Some(Some(r)), Some(nb)) = (refs.get(k), now.as_ref())
+        if let Some(Some(r)) = refs.get(k)
             && in_ref_box(r, p)
-            && boxes_overlap(r.min, r.max, nb.min, nb.max, tight)
+            && boxes_overlap(r.min, r.max, now.min, now.max, tight)
         {
             // The same place in the body as it is now.
             let map = |v: f64, a0: f64, a1: f64, b0: f64, b1: f64| {
                 if (a1 - a0).abs() > 1e-9 { b0 + (v - a0) * (b1 - b0) / (a1 - a0) } else { v + (b0 - a0) }
             };
             let q = Vec3::new(
-                map(p.x, r.min.x, r.max.x, nb.min.x, nb.max.x),
-                map(p.y, r.min.y, r.max.y, nb.min.y, nb.max.y),
-                map(p.z, r.min.z, r.max.z, nb.min.z, nb.max.z),
+                map(p.x, r.min.x, r.max.x, now.min.x, now.max.x),
+                map(p.y, r.min.y, r.max.y, now.min.y, now.max.y),
+                map(p.z, r.min.z, r.max.z, now.min.z, now.max.z),
             );
-            let fits = |e: &kernel::EdgeInfo| {
-                let d = edge_dir(e);
-                dist(q, e) <= tight && (r.dir.len() < 0.5 || d.cross(r.dir).len() < 1e-3)
-            };
-            if edges.iter().any(fits) {
+            let mut fits = false;
+            for e in edges.clone() {
+                let d = b.edge_line(e).map_or(Vec3::ZERO, |line| line.direction);
+                if dist(q, e)? <= tight && (r.dir.len() < 0.5 || d.cross(r.dir).len() < 1e-3) {
+                    fits = true;
+                    break;
+                }
+            }
+            if fits {
                 out.push((k, q));
                 continue;
             }
         }
         let mut best: Option<(f64, Vec3)> = None;
         let mut second = f64::INFINITY;
-        for e in &edges {
-            let d = dist(p, e);
+        for (e, d) in distances.into_iter().enumerate() {
+            let Some(mid) = kernel::edge_middle(b, e)? else { continue };
             if best.is_none_or(|(bd, _)| d < bd) {
                 if let Some((bd, _)) = best {
                     second = second.min(bd);
                 }
-                best = Some((d, e.mid));
+                best = Some((d, mid));
             } else if d < second {
                 second = d;
             }
@@ -38164,6 +38169,18 @@ mod blend_reference_hardening_tests {
         let moved = resolve_edges(&solid, &[Vec3::new(44.0, 15.0, 10.0)], &[], true, &mut warn).unwrap();
         assert_eq!(moved, vec![(0, Vec3::new(40.0, 15.0, 10.0))]);
         assert!(warn.as_deref().is_some_and(|w| w.contains("re-found on the nearest edge")), "{warn:?}");
+    }
+
+    #[test]
+    fn resolve_edges_keeps_exact_circular_rim_pick() {
+        let solid = kernel::cylinder(Vec3::ZERO, Vec3::Z, 100.0, 10.0).unwrap();
+        // 60² + 80² = 100²: this point lies exactly on the bottom circular rim.
+        // A coarse reference tessellation replaces the rim with chords, moving this pick
+        // off the edge; its distance can exceed the tight tolerance and return a midpoint.
+        let pick = Vec3::new(60.0, 80.0, 0.0);
+        let mut warning = None;
+        assert_eq!(resolve_edges(&solid, &[pick], &[], false, &mut warning).unwrap(), vec![(0, pick)]);
+        assert_eq!(warning, None);
     }
 
     /// #4341: `edge_maker_ids` extracts direct face makers (base, nested blend/inner, and copies)
