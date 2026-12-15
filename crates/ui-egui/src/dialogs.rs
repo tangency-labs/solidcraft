@@ -8161,6 +8161,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *from = fresh_from.clone();
             *to = fresh_to.clone();
         }
+        // The rule comes back with its own value; the Offset under it starts in this design's unit.
+        (Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(f)), Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(fresh))) => {
+            f.offset.clone_from(&fresh.offset);
+        }
         (Kind::Sweep { opts, .. }, Kind::Sweep { opts: fresh, .. }) => opts.direction = fresh.direction,
         (
             Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis, .. }),
