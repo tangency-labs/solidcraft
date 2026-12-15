@@ -1927,8 +1927,11 @@ fn update_max_version_check_keeps_status_alongside_approval() {
         h.app.updater.open = true;
         h.frames(3);
         for label in [expected, tr!("update.approved_up_to", version = "2.0.0")] {
-            assert!(h.shapes.iter().any(|shape| matches!(&shape.shape,
-                egui::Shape::Text(text) if text.galley.job.text == label)), "missing {label}");
+            assert!(
+                h.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text == label)),
+                "missing {label}"
+            );
         }
     }
 }

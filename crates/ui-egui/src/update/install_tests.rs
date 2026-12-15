@@ -631,8 +631,8 @@ fn update_max_version_failed_tag_refresh_keeps_approved_selection() {
         let progress = Progress::default();
         let target = PathBuf::from("unused.AppImage");
         // No assets: selection is recorded before package lookup fails, without any I/O.
-        let error = run(&release, &InstallKind::AppImage(target.clone()), &Method::AppImage(target),
-            "x86_64", &network, Path::new("."), &progress).unwrap_err();
+        let error = run(&release, &InstallKind::AppImage(target.clone()), &Method::AppImage(target), "x86_64", &network, Path::new("."), &progress)
+            .unwrap_err();
         assert!(error.contains("no package"));
         assert_eq!(progress.selection().unwrap().0.tag, release.tag);
     }
