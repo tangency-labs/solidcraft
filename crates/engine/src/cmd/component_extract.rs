@@ -22,7 +22,8 @@ use std::path::Path;
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_doc::{DesignLink, Document, FeatureKind, ModelBody, ModelState, PlaneRef};
+use solidcraft_doc::metadata::{DESCRIPTION, FINISH, MATERIAL, PART_NUMBER, PART_NUMBER_EXPRESSION, REVISION};
+use solidcraft_doc::{DesignLink, Document, FeatureKind, Metadata, ModelBody, ModelState, PlaneRef};
 
 use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
@@ -188,6 +189,27 @@ fn unmatched(a: &[&ModelBody], b: &[&ModelBody]) -> Result<Option<String>> {
     Ok((!pieces.is_empty()).then(|| format!("{} more pieces of bodies", pieces.len())))
 }
 
+/// The new design is the component `comp` of `source`, so what a design says about its own part
+/// comes from that component, not from the assembly around it: part number, description,
+/// revision, material, finish and free properties. The rest (author, license and the like) stays.
+fn take_part_properties(source: &Document, comp: u64, metadata: &mut Metadata) {
+    let Some(c) = source.components.iter().find(|c| c.id == comp) else { return };
+    for key in [PART_NUMBER, PART_NUMBER_EXPRESSION, DESCRIPTION, REVISION, MATERIAL, FINISH] {
+        match c.metadata.0.get(key) {
+            Some(value) => metadata.0.insert(key.to_string(), value.clone()),
+            None => metadata.0.remove(key),
+        };
+    }
+    // A design holds no free properties of its own: they go where an imported part's are kept,
+    // which a design that links or inserts this one reads.
+    if c.properties.is_empty() {
+        metadata.0.remove("step.properties");
+    } else {
+        let properties: serde_json::Map<String, Value> = c.properties.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+        metadata.0.insert("step.properties".to_string(), Value::Object(properties));
+    }
+}
+
 /// Remove the parameters nothing in `doc` uses any more, directly or through other parameters.
 fn prune_params(doc: &mut Document) {
     use solidcraft_doc::expr::references;
@@ -288,8 +310,23 @@ fn compatible_face_surface(old: &ModelBody, old_face: usize, new: &ModelBody, ne
 /// face of the other body too (a post whose end butts against a rail). When the other body came
 /// first in `new`, it took the name, and the joint then looked for its face on the wrong body.
 fn renamed(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3) -> Option<String> {
+    renamed_with(old, new, name, near, false)
+}
+
+/// How far from a face of `b` a point may lie and still be on it for [`renamed_with`]: 1e-4 of
+/// the body's size (10 µm on a 100 mm part), at least 0.1 µm. Far above the kernel's own
+/// tolerance and the rounding a saved or re-imported point carries, far below any change a
+/// design makes on purpose.
+fn at_point_tolerance(b: &ModelBody) -> f64 {
+    (b.body.size() * 1e-4).max(1e-4)
+}
+
+/// [`renamed`]; `in_place` takes a face only when it holds the point the face named had (within
+/// [`at_point_tolerance`]), and an edge only when it runs as near that point as the edge named
+/// did. A face that moved (a block made 1 mm taller) is not the face, however near it is.
+fn renamed_with(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3, in_place: bool) -> Option<String> {
     use solidcraft_doc::{
-        appearance::{face_index_at, faces_within},
+        appearance::{face_index_at, faces_within, pick_tolerance},
         naming,
     };
     // `new` with the bodies called `body` first, each group in its order.
@@ -300,15 +337,22 @@ fn renamed(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3) -> Opti
     if let Some(hit) = naming::locate_face(old, name, near) {
         let old_body = old.bodies.get(hit.body);
         let ranked = old_body.is_some_and(|ob| has_a_lie(ob, hit.face));
+        // In place, the point the face named had, on its exact surface (`hit.point` is on its
+        // display mesh, off a curved face by the mesh's sag).
+        let exact = |ob: &ModelBody| ob.body.point_lies_on_face(hit.face, hit.point, pick_tolerance(ob)).ok().flatten();
+        let was = if in_place { old_body.and_then(exact).unwrap_or(hit.point) } else { hit.point };
         return same_first(old_body.map_or("", |b| b.name.as_str())).into_iter().find_map(|b| {
             let i = face_index_at(b, hit.point)?;
+            // In place, only the faces that still hold that point can be the face.
+            let held = in_place.then(|| faces_within(b, was, at_point_tolerance(b)));
+            let holds = |j: usize| held.as_ref().is_none_or(|h| h.contains(&j));
             let Some(ob) = old_body else {
-                return naming::face_names(b).get(i).cloned();
+                return holds(i).then(|| naming::face_names(b).get(i).cloned()).flatten();
             };
             let agreement = |j: usize| surface_agreement(ob, hit.face, b, j);
             // A face within 60° of the face named that lies just as it did, or any such face when
             // the face named has no lie to compare: no other face at the point can do better.
-            if compatible_face_surface(ob, hit.face, b, i) && (!ranked || agreement(i) >= 1.0 - 1e-12) {
+            if holds(i) && compatible_face_surface(ob, hit.face, b, i) && (!ranked || agreement(i) >= 1.0 - 1e-12) {
                 return naming::face_names(b).get(i).cloned();
             }
             // A point on an edge (an edge snap's) lies on both faces of the edge, and `face_index_at`
@@ -316,16 +360,24 @@ fn renamed(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3) -> Opti
             // normal or axis agrees best is the face: the other face of the edge can be within 60°
             // too (the end of a tube mitred at 45°), and the first of them used to take the name.
             // Faces that agree equally (a cylinder and a cone on one axis) keep the first.
-            let tol = (b.body.size() * 1e-4).max(1e-4);
-            let at = std::iter::once(i).chain(faces_within(b, hit.point, tol).into_iter().filter(|&j| j != i));
-            let fits: Vec<(usize, f64)> = at.filter(|&j| compatible_face_surface(ob, hit.face, b, j)).map(|j| (j, agreement(j))).collect();
+            let at: Vec<usize> = match held {
+                Some(held) => held,
+                None => std::iter::once(i).chain(faces_within(b, hit.point, at_point_tolerance(b)).into_iter().filter(|&j| j != i)).collect(),
+            };
+            let fits: Vec<(usize, f64)> =
+                at.into_iter().filter(|&j| compatible_face_surface(ob, hit.face, b, j)).map(|j| (j, agreement(j))).collect();
             let most = fits.iter().map(|&(_, a)| a).fold(f64::NEG_INFINITY, f64::max);
             let (best, _) = fits.into_iter().find(|&(_, a)| a >= most - 1e-9)?;
             naming::face_names(b).get(best).cloned()
         });
     }
     let (from, p) = old.bodies.iter().find_map(|b| naming::find_edge(b, name, near).ok().map(|p| (b, p)))?;
-    same_first(&from.name).into_iter().find(|b| face_index_at(b, p).is_some()).and_then(|b| naming::edge_names_at(b, &[p]).pop())
+    // In place, the edge must run as near the point as the edge named did (`p` can be a point of
+    // its display line, off a curved edge by the line's sag).
+    let reach = |b: &ModelBody| solidcraft_kernel::comb_edge_near(&b.body, p).ok().flatten().map(|(d, _)| d);
+    let was = if in_place { reach(from) } else { None };
+    let runs_there = |b: &ModelBody| !in_place || was.zip(reach(b)).is_some_and(|(was, now)| now <= was + at_point_tolerance(b));
+    same_first(&from.name).into_iter().find(|b| face_index_at(b, p).is_some() && runs_there(b)).and_then(|b| naming::edge_names_at(b, &[p]).pop())
 }
 
 /// What the bodies `new` call the face or edge `name` of one of the `old_bodies`, if it is one.
@@ -435,21 +487,37 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
 /// Joints on the placements `own` name faces of features that are gone: give them the names of
 /// the same faces of the linked bodies (Import feature `import`).
 pub(super) fn rename_joint_faces(s: &mut Session, old: &ModelState, import: u64, own: &BTreeSet<u64>) {
-    rename_joint_faces_on(s, old, &|b| b.feature == import, own);
+    rename_joint_faces_on(s, old, &|b| b.feature == import, own, false);
 }
 
-/// [`rename_joint_faces`] onto the bodies `new` picks.
-fn rename_joint_faces_on(s: &mut Session, old: &ModelState, new: &dyn Fn(&ModelBody) -> bool, own: &BTreeSet<u64>) {
+/// The joints and joint origins on the placements `own` that no longer find their face or edge
+/// on the bodies of Import feature `import` (the linked design names it otherwise now: its
+/// feature was made again, a STEP imported again) take the name of the face or edge at the same
+/// place, as [`rename_joint_faces`] gives them, but only a face that holds the point the old face
+/// had (see [`renamed_with`]). One that still finds its face is left as it is, and one with no
+/// face at that place (none there, or one that moved) stays in error. Returns the names of those
+/// moved.
+pub(super) fn recover_lost_joint_faces(s: &mut Session, old: &ModelState, import: u64, own: &BTreeSet<u64>) -> Vec<String> {
+    rename_joint_faces_on(s, old, &|b| b.feature == import, own, true)
+}
+
+/// [`rename_joint_faces`] onto the bodies `new` picks; with `lost_only`, only for the origins that
+/// no longer resolve. Returns the joints, joint origins and motion links whose names changed.
+fn rename_joint_faces_on(s: &mut Session, old: &ModelState, new: &dyn Fn(&ModelBody) -> bool, own: &BTreeSet<u64>, lost_only: bool) -> Vec<String> {
     use solidcraft_doc::joints::{Coupling, JointOrigin, Size, Snap, cam::CamProfile};
     let state = s.model.state();
     let linked: Vec<&ModelBody> = state.bodies.iter().filter(|b| new(b)).collect();
+    // Recovering a lost origin takes only a face or edge where the old one was: one that moved
+    // is not it, and the joint stays in error.
     let rename = |name: &mut String, near: Vec3| {
-        if let Some(new) = renamed(old, &linked, name, near) {
+        if let Some(new) = renamed_with(old, &linked, name, near, lost_only) {
             *name = new;
         }
     };
+    let doc = s.doc.clone();
+    let resolves = |o: &JointOrigin| solidcraft_doc::joints::resolve_origin(&doc, &state, o).is_ok();
     let fix = |o: &mut JointOrigin| {
-        if own.contains(&o.part()) {
+        if own.contains(&o.part()) && !(lost_only && resolves(o)) {
             let near = match &o.snap {
                 Snap::FaceCenter { pick, .. } | Snap::CircleCenter { pick, .. } | Snap::Edge { pick, .. } => *pick,
                 _ => Vec3::ZERO,
@@ -481,15 +549,31 @@ fn rename_joint_faces_on(s: &mut Session, old: &ModelState, new: &dyn Fn(&ModelB
                 && own.contains(occurrence)
             {
                 for name in names.iter_mut() {
-                    rename(name, Vec3::ZERO);
+                    if !(lost_only && linked.iter().any(|b| solidcraft_doc::naming::find_edge(b, name, Vec3::ZERO).is_ok())) {
+                        rename(name, Vec3::ZERO);
+                    }
                 }
             }
         }
     }
+    let joints = asm.joints.iter().filter(|j| doc.assembly.joints.iter().any(|was| was.id == j.id && was != *j)).map(|j| format!("joint {}", j.name));
+    let origins = asm.origins.iter().filter(|o| !doc.assembly.origins.iter().any(|was| was == *o)).map(|o| format!("joint origin {}", o.name));
+    // A motion link whose gear or rack circle, cam tip or cam profile was renamed, by its joints.
+    let joint_name = |id: u64| asm.joints.iter().find(|j| j.id == id).map_or_else(|| format!("#{id}"), |j| j.name.clone());
+    let links = asm
+        .links
+        .iter()
+        .zip(&doc.assembly.links)
+        .filter(|(now, was)| now != was)
+        .map(|(l, _)| format!("motion link {} -> {}", joint_name(l.a), joint_name(l.b)));
+    let moved: Vec<String> = joints.chain(origins).chain(links).collect();
+    // Let go of the copy before the design is written, so it is not copied again.
+    drop(doc);
     if asm != s.doc.assembly {
         s.doc_mut().assembly = asm;
         super::super::joints::resolve(s);
     }
+    moved
 }
 
 /// A component that can leave the design, and what goes with it.
@@ -869,6 +953,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let mut part = (**source).clone();
     part.name = stem.to_string();
     part.marker = None;
+    take_part_properties(source, comp, &mut part.metadata);
     part.features.retain(|f| sc.inside.contains(&f.id) || sc.carried.contains(&f.id));
     // A name may be used again after Remove. Follow each body from the feature that created it.
     let results = &s.model.results;
@@ -1934,7 +2019,7 @@ fn bring_history(
     next.refresh();
     let own: BTreeSet<u64> = next.doc.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect();
     let ids: BTreeSet<u64> = new_ids.iter().copied().collect();
-    rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own);
+    rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own, false);
     rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &ids);
     next.refresh();
     number_the_only_part(&mut next, s, comp, &new_ids);
@@ -4330,5 +4415,35 @@ mod tests {
         assert_eq!(out["history"], true, "{out}");
         assert_eq!(skipped(&mut s), Some(1), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn the_new_design_has_the_components_part_properties_not_the_assemblys() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-properties-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "document.metadata.set", json!({"values": {"part_number": "ASSY-1", "description": "Whole assembly", "author": "Jane"}}));
+        let unit = run(&mut s, "component.create", json!({"name": "Unit"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(
+            &mut s,
+            "component.metadata.set",
+            json!({"component": unit, "part_number": "UNIT-7", "revision": "B", "finish": "zinc plate", "properties": {"vendor": "Acme"}}),
+        );
+        let path = dir.join("unit.solidcraft");
+        run(&mut s, "component.extract", json!({"component": unit, "path": path}));
+
+        let mut new = Session::default();
+        run(&mut new, "doc.open", json!({"path": path}));
+        let m = run(&mut new, "component.metadata", json!({"component": 0}));
+        assert_eq!((&m["part_number"], &m["revision"], &m["finish"]), (&json!("UNIT-7"), &json!("B"), &json!("zinc plate")), "{m}");
+        assert_eq!(m["description"], Value::Null, "the component has none: {m}");
+        assert_eq!(m["metadata"]["author"], "Jane");
+
+        let mut other = Session::default();
+        run(&mut other, "component.insert_design", json!({"path": path}));
+        let bom = run(&mut other, "assembly.bom", json!({}));
+        let row = &bom["rows"][0];
+        assert_eq!((&row["part_number"], &row["description"], &row["properties"]["vendor"]), (&json!("UNIT-7"), &json!(""), &json!("Acme")), "{bom}");
     }
 }

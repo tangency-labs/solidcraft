@@ -11,7 +11,7 @@
 //! (#18568).
 
 use super::Body;
-use super::blend::{Miss, points_ok, tolerance_ok};
+use super::blend::{pick_miss, points_ok, tolerance_ok};
 use super::call::ops_as;
 use crate::{Error, Result};
 
@@ -45,14 +45,6 @@ fn distance_ok(x: f64) -> bool {
     x.is_finite() && x != 0.0 && x.abs() <= 1e6
 }
 
-/// A face pick's failure as `pick_error` (ops.rs) reads it.
-pub(super) fn face_miss(m: Miss) -> Error {
-    match m {
-        Miss::None(point) => Error::NoMatch { point },
-        Miss::Ambiguous(point) => Error::Ambiguous { point },
-    }
-}
-
 /// solidcore-ops' refusal of an offset as this crate's error: the moves and walls that have
 /// kinds of their own as those kinds, a kernel status as the kernel's words for it, a result
 /// that is not a solid as [`Error::NotSolid`] (with the kernel's words where the kernel said
@@ -82,14 +74,11 @@ fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Stri
 
 /// The faces of `body` nearest `points` (each within `tolerance`), each once, in the order its
 /// first point picked it, as indices of the body's own list; a point that picks none, or is as
-/// near two faces, refused ([`face_miss`]).
+/// near two faces, refused ([`pick_miss`]).
 fn picked_faces(call: &'static str, body: &Body, points: &[[f64; 3]], tolerance: f64) -> Result<Vec<usize>> {
     let each = ops_as(call, &[("brep", body)], offset_error, || solidcore_ops::pick::faces(body, points, tolerance))?;
     let each = each.map_err(|m| {
-        let e = face_miss(match m {
-            solidcore_ops::pick::Miss::None(point) => Miss::None(point),
-            solidcore_ops::pick::Miss::Ambiguous(point) => Miss::Ambiguous(point),
-        });
+        let e = pick_miss(m);
         super::dump::failed_ops(call, &e.to_string(), &[("brep", body)]);
         e
     })?;
