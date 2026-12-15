@@ -3437,6 +3437,67 @@ fn a_docked_plugin_dialog_widens_for_its_longest_choice() {
     }
 }
 
+/// #32575: the card widens for its longest choice also when a long field label widens the label
+/// column. The width settles, stays within its limit and the window, and needs no more frames at
+/// rest than a form without the label; a form with a short label keeps the width it has without it.
+#[test]
+fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
+    let place = ["centred on the drawing", "corner at the sketch origin"];
+    let long = ["Carve into the face of the body, all the way to the far side of it", "Raise"];
+    let t = solidcraft_theme::Tokens::get();
+    // The settled card, its dropdown's width and the frames drawn in a second at rest.
+    let drawn = |size: [f32; 2], label: Option<&str>, choices: [&str; 2]| {
+        let mut properties = json!({"place":{"type":"string","title":"Stock position","enum":choices,"default":choices[0]}});
+        if let Some(label) = label {
+            properties["safe_z"] = json!({"type":"number","title":label,"default":10,"unit":"mm"});
+        }
+        let mut form = entry("pocket", "edit", json!([]));
+        form.input_schema = json!({"type":"object","properties":properties});
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":size[0],"height":size[1]}));
+        h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
+        h.app.plugin_menu.loaded = true;
+        open_entry(&mut h.app, 0, 0);
+        h.frames(6);
+        let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+        let card = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
+        let field = || crate::scenario::rect_of("plugin_dialog:field:place").expect("the dropdown is drawn").width();
+        let settled = (card(&h), field());
+        for _ in 0..8 {
+            h.frame();
+            let now = (card(&h), field());
+            assert!(
+                (now.0.width() - settled.0.width()).abs() < 0.5 && (now.1 - settled.1).abs() < 0.5,
+                "{size:?} {label:?}: the width settles: {settled:?}, then {now:?}"
+            );
+        }
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+        assert!(settled.0.left() >= window.left() && settled.0.right() <= window.right(), "{size:?} {label:?}: within the window: {settled:?}");
+        (settled.0.width(), settled.1, h.frames_at_rest(1.0, 0.016))
+    };
+    for size in [[1600.0, 1000.0], [1280.0, 720.0], [640.0, 480.0], [420.0, 700.0]] {
+        let (card, full, rest) = drawn(size, None, place);
+        let (short_card, short_field, _) = drawn(size, Some("Safe height"), place);
+        assert!((short_card - card).abs() < 0.5 && (short_field - full).abs() < 0.5, "{size:?}: a short label changes nothing: {short_card}, {card}");
+        for label in ["Safe height above stock", "Safe height above the raw stock"] {
+            let (wide, field, frames) = drawn(size, Some(label), place);
+            // In the narrowest window the card already fills the window beside its margins.
+            let fills = wide > size[0] - t.space_24 - 4.0;
+            assert!(field > full - 0.5 || fills, "{size:?} {label}: the dropdown ({field}) has the room it has without the label ({full}): {wide}");
+            assert!(wide > card, "{size:?} {label}: the card also has room for the label: {wide}, {card} without it");
+            assert!(frames <= rest + 2, "{size:?} {label}: no endless redraw: {frames} frames at rest, {rest} without the label");
+            let (widest, cut, _) = drawn(size, Some(label), long);
+            assert!(widest <= t.form_card_width * 2.0 + t.form_label_width, "{size:?} {label}: within the limit: {widest}");
+            assert!(cut > field - 0.5, "{size:?} {label}: a longer choice gets at least as much room: {cut}, {field}");
+        }
+        // A long label and a short choice: the label's growth alone, and no endless redraw.
+        for label in ["Safe height above stock", "Safe height above the top of the raw"] {
+            let (_, _, frames) = drawn(size, Some(label), ["In", "Out"]);
+            assert!(frames <= rest + 2, "{size:?} {label}: {frames} frames at rest, {rest} without the label");
+        }
+    }
+}
+
 /// While Redefine Sketch Plane's card holds the docked place, a plugin dialog floats beside it
 /// rather than over it.
 #[test]

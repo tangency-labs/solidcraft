@@ -3302,23 +3302,40 @@ fn docked_card<'a>(
     let grow_key = window_id.with("label_grow");
     let label_grow = ctx.data(|d| d.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - t.form_card_width).max(0.0));
     // The card also widens so its dropdowns show their longest choice in full, up to twice a
-    // card (#30979). The dropdowns say each frame how much they lack (or have to spare) at the
-    // width they were drawn; that is added to the growth given then, so the card settles a
-    // frame later and narrows again when the long choices go.
-    let choice_key = window_id.with("choice_grow");
-    let given = ctx.data(|d| d.get_temp::<f32>(choice_key)).unwrap_or(0.0);
+    // card (#30979). The dropdowns say each pass how much they lack (or have to spare) at the
+    // width they were drawn; that is added to all the growth the card had then, so the card
+    // settles a frame later and narrows again when the long choices go. All of it, not the
+    // choices' part alone: a wider card has a wider basis for its label column and asks for less
+    // label growth, and the choices' part then makes up the difference (#32575).
+    let grown_key = window_id.with(CARD_GROWN);
+    let grown = ctx.data(|d| d.get_temp::<f32>(grown_key)).unwrap_or(0.0);
     let shortfall = ctx.data_mut(|d| d.remove_temp::<f32>(ui_kit::Panel::choice_shortfall_key(grow_key)));
     let room = (vp.width() - t.space_24 - t.form_card_width - label_grow).max(0.0);
-    let choice_grow = shortfall.map_or(0.0, |lacking| (given + lacking).clamp(0.0, t.form_card_width.min(room)));
-    if (choice_grow - given).abs() > 0.5 {
-        ctx.request_repaint();
-    }
-    ctx.data_mut(|d| d.insert_temp(choice_key, choice_grow));
+    let choice_grow = shortfall.map_or(0.0, |lacking| (grown + lacking - label_grow).clamp(0.0, t.form_card_width.min(room)));
     let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let width = (t.form_card_width + label_grow + choice_grow).min(max_width);
+    ctx.data_mut(|d| d.insert_temp(grown_key, width - t.form_card_width));
     let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
-        .width((t.form_card_width + label_grow + choice_grow).min(max_width))
+        .width(width)
         .grow_label(grow_key);
     Some((panel, drag_key, moved, docked))
+}
+
+/// Where a docked card keeps how much wider than a plain card it was last drawn.
+const CARD_GROWN: &str = "card_grown";
+
+/// After a docked card is drawn: ask for another frame while its width still changes from frame
+/// to frame. Only the pass that is shown counts: one that egui draws again can have another width.
+fn settle_docked_card(ctx: &egui::Context, window_id: egui::Id) {
+    if ctx.will_discard() {
+        return;
+    }
+    let shown_key = window_id.with("card_grown_shown");
+    let (grown, shown) = ctx.data(|d| (d.get_temp::<f32>(window_id.with(CARD_GROWN)).unwrap_or(0.0), d.get_temp::<f32>(shown_key)));
+    if shown.is_none_or(|shown| (grown - shown).abs() > 0.5) {
+        ctx.data_mut(|d| d.insert_temp(shown_key, grown));
+        ctx.request_repaint();
+    }
 }
 
 /// Draw one dialog. Returns whether it stays open, whether Run was pressed, and a selection field
@@ -3445,6 +3462,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
                     ui_kit::ComputeStatus { text: None, busy: false, applying: running }
                 });
             });
+            settle_docked_card(ctx, window_id);
             // Under the name a built-in tool's docked card goes by.
             if let Some(card) = card {
                 crate::scenario::publish_rect("dialog:outer", card.response.rect);

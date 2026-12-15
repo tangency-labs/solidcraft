@@ -1816,9 +1816,13 @@ const PIECES_BESIDE: usize = 4;
 /// order the sum takes them: listed by the sum itself on a kernel of its own (its counts not
 /// kept), each integrated by [`integrate_piece`] as the sum would. A piece's integral reads
 /// the surface, the trims and the iso line's inputs only, so it is the same on any thread.
+/// A face integrated on a worker as one of a body's faces beside each other
+/// ([`summands_beside`]) shares its pieces over the same workers, taken by those with no face
+/// left ([`crate::beside::work_beside_within`]): a body's one long face no longer integrates
+/// on one thread while the others wait.
 /// `None`, before anything is listed, where the helper declines
-/// ([`crate::beside::declines`]: a face integrated on a worker already, as a body's faces
-/// beside each other are, a cancel token that counts its polls, one core); for fewer than
+/// ([`crate::beside::declines_within`]: a face integrated on a worker already other than as
+/// one of those faces, a cancel token that counts its polls, one core); for fewer than
 /// [`PIECES_BESIDE`] pieces or a face whose trim pieces are all one 3-point Gauss
 /// piece each (a plane's: cheaper than a worker's start), where nothing is worked out beside
 /// each other, or where the listing or any piece fails: the caller then integrates every
@@ -1829,7 +1833,7 @@ fn pieces_beside(
     trims: &[Curve],
     bands: &Bands<'_>,
 ) -> Option<Vec<(Piece, Vec<f64>, crate::kernel::Counted)>> {
-    if crate::beside::declines(k)
+    if crate::beside::declines_within(k)
         || (iso.polynomial && trims.iter().all(straight) && bands.floors.len() <= 1)
     {
         return None;
@@ -1845,7 +1849,7 @@ fn pieces_beside(
         return None;
     }
     let n = iso.layout.num_components;
-    let made = crate::beside::work_beside(k, pieces.len(), |wk, i| {
+    let made = crate::beside::work_beside_within(k, pieces.len(), |wk, i| {
         let mut out = vec![0.0; n];
         integrate_piece(wk, iso, trims, pieces.get(i)?, &mut out).ok()?;
         Some(out)
@@ -2920,7 +2924,9 @@ const FACES_BESIDE: usize = 4;
 /// owning its surface, and its closure a copy of it) and the kernel's caches, whose hits are
 /// what working them out gives; each worker has its own kernel ([`Kernel::metadata_view`]).
 /// Each face's summands are then what [`face_summands`] makes of it alone, and
-/// [`properties_in_box`] adds them in face order, so the total is the same, bit for bit.
+/// [`properties_in_box`] adds them in face order, so the total is the same, bit for bit. A
+/// face's trim pieces are shared over the same workers once more ([`pieces_beside`],
+/// [`crate::beside::work_beside_nesting`]), each piece's integral the same on any thread.
 /// `None` where any of that does not hold, or making the trims or any face fails (a
 /// cancellation, a failure of its own): the caller then integrates every face itself, one
 /// after another, and fails where it fails.
@@ -2959,7 +2965,7 @@ fn summands_beside(
         }
     }
     let read: &Brep = b;
-    let made = crate::beside::work_beside(k, faces.len(), |wk, i| {
+    let made = crate::beside::work_beside_nesting(k, faces.len(), |wk, i| {
         let &f = faces.get(i)?;
         face_summands(
             wk,
@@ -5109,7 +5115,8 @@ mod tests {
 
     /// A plate with four holes, all of it turned to splines (ten curved faces, curved edges),
     /// a sphere and a torus: what a measure works out beside each other (the box's edges and
-    /// faces, a body's faces, a face's pieces: `crate::beside`) is what it works out one
+    /// faces, a body's faces, a face's pieces within its body's faces or alone:
+    /// `crate::beside`) is what it works out one
     /// after another with a cancel token that counts its polls, which works nothing out
     /// beside each other. The box and every mass property are the same bit for bit, and so is
     /// every work count.
