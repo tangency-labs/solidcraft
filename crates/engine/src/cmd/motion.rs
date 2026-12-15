@@ -909,6 +909,17 @@ enum Drive {
     Apply { stop_at_budget: bool },
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local!(static DRIVES_SOLVED: Cell<usize> = const { Cell::new(0) });
+
+/// Tests only: how many joint drives this thread has solved (`joint.drive`, a contact or motion
+/// drive). An app's tests count the ones its window thread solves.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn drives_solved() -> usize {
+    DRIVES_SOLVED.with(Cell::get)
+}
+
 /// [`drive_with_contact`], which with `stop_at_budget` stops at the last placement checked clear
 /// where a contact check runs out of samples or work, rather than failing (#5963):
 /// `stopped_by_budget` {budget, fraction}.
@@ -918,6 +929,8 @@ fn drive_with_contact_within(
     given: &BTreeSet<(u64, usize)>,
     drive: Drive,
 ) -> Result<(Value, joints::Solution)> {
+    #[cfg(any(test, feature = "test-support"))]
+    DRIVES_SOLVED.with(|n| n.set(n.get() + 1));
     let apply = matches!(drive, Drive::Apply { .. });
     let stop_at_budget = matches!(drive, Drive::Apply { stop_at_budget: true });
     let baseline = s.doc.clone();

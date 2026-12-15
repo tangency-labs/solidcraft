@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! solidcraft-cli run <script.json|-|design.sc|part.step|mesh.3mf> [--in design|part.step|mesh.3mf] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--json-out FILE] [--allow-errors]
-//!                    [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--script-relative]
+//!                    [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord] [--script-relative]
 //!                    [--param NAME=EXPR]... [--params-file FILE.json]
 //! solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] (alias: inspect) measurements as JSON
 //! solidcraft-cli check <design.sc|script.json> [--drawing ID|NAME] [--sheet ID|NAME] [--json-out FILE] Check Drawing on its drawings; exit 1 on findings
@@ -75,7 +75,7 @@ struct Command {
 }
 
 /// `run`'s lines in the usage.
-const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (a timeline feature that fails fails the run and nothing is written; --allow-errors writes anyway)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written, and --results\n       gives {results: those of the steps before it, error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
+const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (a timeline feature that fails fails the run and nothing is written; --allow-errors writes anyway)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written, and --results\n       gives {results: those of the steps before it, error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--flat-faces compact: the faces on a plane of an STL, OBJ or 3MF --out meshed from their boundary alone, so a box is 12\n       triangles; --curved-faces chord: the curved faces refined to the chord alone, not shaped to a 25° smallest angle; as\n       file.export's flat_faces and curved_faces, default shaped for both; a --out in another format is written as before,\n       and with no mesh --out at all either is refused)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
 /// `eval`'s lines in the usage.
 const USAGE_SKILL: &str = "  solidcraft-cli skill [NAME [FILE]]\n      (the guides for AI agents that ship in this build, the ones the MCP server's skill_reference serves. An agent that\n       writes command scripts for run reads the solidcraft-modeling guide and its reference.md before its first command.\n       Alone: each guide, when to use it and its files. NAME prints that guide's SKILL.md; FILE names another of its\n       files, such as reference.md)\n";
 
@@ -1131,6 +1131,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "--validation",
             "--quality",
             "--chord",
+            "--flat-faces",
+            "--curved-faces",
             "--param",
             "--params-file",
         ],
@@ -1143,6 +1145,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if quality.is_some() && chord.is_some() {
         return Err("run: give --quality or --chord, not both: --chord sets the tolerance --quality would".into());
     }
+    let face_modes = export_face_modes("run", args)?;
     // The file check comes before `--params-file` is read, so a second file is named, not a read error.
     let path = one_positional("run", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     let overrides = param_overrides("run", args)?;
@@ -1242,6 +1245,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         }
         if let Some(c) = chord {
             params["chord"] = json!(c);
+        }
+        if writes_mesh(out) {
+            for (key, mode) in &face_modes {
+                params[*key] = json!(mode);
+            }
         }
         let reply = s.execute("file.export", &params).map_err(|e| e.to_string())?;
         // What the export noted (a mesh that is not a clean closed surface, a face short of its
@@ -1555,6 +1563,37 @@ fn export_chord(cmd: &str, args: &[String]) -> Result<Option<f64>, String> {
         }),
         None => Ok(None),
     }
+}
+
+/// `--flat-faces shaped|compact` and `--curved-faces shaped|chord`: how the meshes `--out` writes
+/// (STL, OBJ, 3MF) mesh flat and curved faces, as `file.export`'s `flat_faces` (#24520) and
+/// `curved_faces` (#25950), as `(key, mode)` pairs for those exports. Checked before anything runs.
+/// A `--out` in another format takes neither, as it ignores `--quality`; with no mesh `--out` at
+/// all, either is refused, since it would change nothing.
+fn export_face_modes<'a>(cmd: &str, args: &'a [String]) -> Result<Vec<(&'static str, &'a str)>, String> {
+    let mut modes = Vec::new();
+    for (option, key, modes_taken) in [("--flat-faces", "flat_faces", ["shaped", "compact"]), ("--curved-faces", "curved_faces", ["shaped", "chord"])]
+    {
+        match flag(args, option) {
+            Some(m) if modes_taken.contains(&m) => modes.push((key, m)),
+            Some(m) => return Err(format!("{cmd}: {option} must be {} or {}, not `{m}`", modes_taken[0], modes_taken[1])),
+            None => {}
+        }
+    }
+    if let Some((key, _)) = modes.first()
+        && !flags(args, "--out").iter().any(|out| writes_mesh(out))
+    {
+        let option = if *key == "flat_faces" { "--flat-faces" } else { "--curved-faces" };
+        return Err(format!("{cmd}: {option} is for an STL, OBJ or 3MF --out, and no --out here writes one"));
+    }
+    Ok(modes)
+}
+
+/// Whether `file.export` writes `out` as a triangle mesh it meshes itself (STL, OBJ, 3MF), the
+/// files `flat_faces` and `curved_faces` apply to.
+fn writes_mesh(out: &str) -> bool {
+    use solidcraft_engine::io::Format;
+    matches!(Format::from_name(out), Ok(Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj))
 }
 
 /// `--validation MODE` (`diagnostics.validation`): the default, each_feature, when not given.
@@ -2166,6 +2205,9 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
         Some(t) => serde_json::from_str(t).map_err(|e| format!("params: {e}"))?,
         None => json!({}),
     };
+    if !p.is_object() && !p.is_null() {
+        return Err("exec: params must be a JSON object, such as '{\"plane\": \"XZ\"}'".into());
+    }
     let mut s = match input {
         Some(path) => load(path)?,
         None => Session::default(),
@@ -2527,7 +2569,7 @@ fn bench_ops(mut s: Session, script: &str) -> Result<Session, String> {
     };
     for op in ops {
         let id = op.get("command").and_then(Value::as_str).ok_or("--ops: each step needs a `command`")?;
-        let p = op.get("params").cloned().unwrap_or(Value::Null);
+        let p = solidcraft_engine::step_params(op).map_err(|e| format!("{id}: {e}"))?;
         let steps = s.undo.len();
         time(&mut s, id, &p)?;
         // Commands that are no undo step (showing and hiding) have nothing to undo.

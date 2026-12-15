@@ -2028,6 +2028,42 @@ fn path_pattern_editor(params: serde_json::Value) -> crate::scenario::Harness {
     h
 }
 
+/// #32876: the window has a Distance Type choice. Extent sends the length as `distance`, the
+/// way from the first copy to the last; Spacing sends it as `spacing` again.
+#[test]
+fn path_pattern_window_switches_between_spacing_and_extent() {
+    let mut h = path_pattern_editor(json!({"bodies":["Pin"],"spacing":"pitch"}));
+    let id = h.app.session.doc.find_feature("Copies").unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(4);
+    let sent = |h: &crate::scenario::Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"].clone();
+    assert_eq!(sent(&h)["spacing"], "pitch");
+    assert!(sent(&h).get("distance").is_none());
+    h.step(&json!({"widget":"Extent"})).unwrap();
+    h.frames(3);
+    assert_eq!(sent(&h)["distance"], "pitch", "{}", sent(&h));
+    assert!(sent(&h).get("spacing").is_none(), "{}", sent(&h));
+    h.step(&json!({"widget":"Spacing"})).unwrap();
+    h.frames(3);
+    assert_eq!(sent(&h)["spacing"], "pitch");
+    assert!(sent(&h).get("distance").is_none());
+    // Extent, then OK: three copies over 10 mm, the last 10 mm from the first.
+    h.step(&json!({"widget":"Extent"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let saved = h.app.session.doc.find_feature("Copies").unwrap();
+    assert!(
+        matches!(
+            &saved.kind,
+            solidcraft_engine::doc::FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Path { extent: true, .. }, .. }
+        ),
+        "{:?}",
+        saved.kind
+    );
+}
+
 #[test]
 fn path_pattern_editor_restores_sources_path_expressions_and_options() {
     for as_features in [false, true] {
@@ -5337,6 +5373,92 @@ fn offset_plane_picks_a_3d_spline_tip_and_keeps_its_reference() {
 fn offset_plane_picks_a_3d_spline_interior_point_and_keeps_its_reference() {
     check_offset_plane_wire_point(1, Vec3::new(30., 25., 10.));
 }
+
+/// #2606: a construction axis alone places the plane and survives Edit Feature.
+#[test]
+fn plane_at_angle_from_one_preselected_axis_applies_and_reopens() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let made = h.app.run("construct.axis.two_points", json!({"a": {"point": [0, 0, 10]}, "b": {"point": [40, 0, 10]}, "name": "Bore axis"})).unwrap();
+    let axis = Sel::Axis { name: "Bore axis".into(), feature: Some(made["feature"].as_u64().unwrap()) };
+    h.app.session.selection = vec![axis.clone()];
+    h.app.start("construct.plane.at_angle");
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let (id, _, plane) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().unwrap();
+    assert!(plane.height(Vec3::new(0.0, 0.0, 10.0)).abs() < 1e-6);
+    h.app.edit_feature(id);
+    let reopened = h.app.dialog.as_mut().unwrap();
+    assert!(reopened.inputs[0].items.is_empty(), "the automatic reference is not a picked plane");
+    assert_eq!(reopened.inputs[1].items, vec![axis]);
+    let Kind::AnglePlane { angle, .. } = &mut reopened.kind else { panic!("expected Plane at Angle") };
+    *angle = "60 deg".into();
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    let (edited, _, turned) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().unwrap();
+    assert_eq!(edited, id);
+    assert!(turned.height(Vec3::new(40.0, 0.0, 10.0)).abs() < 1e-6 && (turned.normal().z - 0.5).abs() < 1e-6, "{turned:?}");
+    h.app.run("timeline.edit", json!({"feature": "Bore axis", "set": {"def.b": {"type": "point", "p": [0, 0, 50]}}})).unwrap();
+    let (_, _, vertical) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().unwrap();
+    assert!(vertical.normal().dist(Vec3::new(-3.0_f64.sqrt() / 2.0, 0.5, 0.0)) < 1e-6, "{vertical:?}");
+}
+
+/// A hidden component datum picked in the Browser keeps its placement and Plane at Angle's
+/// canvas controls, both when starting the command and when editing the plane.
+#[test]
+fn plane_at_angle_from_one_preselected_component_axis_contains_the_moved_datum() {
+    use solidcraft_engine::origins;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    let occurrence = h.app.session.doc.occurrences.iter().find(|o| o.component != 0).unwrap().id;
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [30, 20, 10]})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("browser.visibility", json!({"tree_folders": [origins::folder(&[occurrence])], "visible": false})).unwrap();
+    let key = origins::key(&[occurrence], "Z");
+    assert!(!h.app.session.construction_visible(&key), "the Origin folder stays hidden");
+    h.app.session.selection = vec![Sel::Axis { name: key.clone(), feature: None }];
+    h.app.start("construct.plane.at_angle");
+    h.frames(4);
+    let (anchor, direction) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).expect("the hidden datum anchors the angle box");
+    assert!(anchor.dist(Vec3::new(30.0, 20.0, 10.0)) < 1e-6, "{anchor:?}");
+    assert_eq!(direction, None);
+    assert!(h.ctx.read_response(egui::Id::unique("sc_canvas_value")).is_some(), "the angle box is shown");
+    assert!(crate::scenario::handle_at("angle_plane").is_some(), "the rotation handle is shown");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let (id, _, plane) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().expect("the plane is created");
+    for z in [10.0, 40.0] {
+        assert!(plane.height(Vec3::new(30.0, 20.0, z)).abs() < 1e-6, "{plane:?}");
+    }
+    h.app.edit_feature(id);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, vec![Sel::Axis { name: key.clone(), feature: None }]);
+    h.frames(4);
+    assert!(!h.app.session.construction_visible(&key), "editing does not reveal the Origin folder");
+    assert!(h.ctx.read_response(egui::Id::unique("sc_canvas_value")).is_some(), "editing keeps the angle box");
+    assert!(crate::scenario::handle_at("angle_plane").is_some(), "editing keeps the rotation handle");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none());
+}
+
+#[test]
+fn plane_at_angle_from_one_axis_turns_with_the_handle() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.session.selection = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    h.app.start("construct.plane.at_angle");
+    if let Kind::AnglePlane { angle, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *angle = "0 deg".into();
+    }
+    h.frames(4);
+    assert!(h.ctx.read_response(egui::Id::unique("sc_canvas_value")).is_some());
+    h.step(&json!({"drag": [{"handle": "angle_plane"}, {"world": [0, 10, 0]}]})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let (_, _, plane) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().unwrap();
+    assert!(plane.normal().dist(-Vec3::X) < 1e-6, "{plane:?}");
+}
+
 /// Plane at Angle from one sketch line (#17274): a quarter turn from upright lays the plane on the
 /// line's sketch, and Edit Feature reopens with the line in Axis.
 #[test]
@@ -5509,12 +5631,12 @@ fn plane_at_angle_from_a_body_edge_shows_the_angle_box() {
     assert!(h.ctx.read_response(egui::Id::unique("sc_canvas_value")).is_some(), "the angle box stands beside the edge");
 }
 
-/// With Plane empty, Plane at Angle asks for a plane, as guidance, when the axis is no sketch line or
-/// body edge, or when Use axis direction only is on with a sketch line (#17274). The Plane tool
+/// With Plane empty, Plane at Angle asks for a plane when Use axis direction only is on,
+/// whether an axis or a sketch line is picked (#17274). The Plane tool
 /// keeps choosing Plane Along Path for one sketch line, as the engine's `construct.plane` does
 /// without an angle.
 #[test]
-fn plane_at_angle_with_no_plane_asks_for_one_and_the_plane_tool_keeps_along_path() {
+fn plane_at_angle_direction_only_needs_a_plane_and_the_plane_tool_keeps_along_path() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
     let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
@@ -5525,13 +5647,12 @@ fn plane_at_angle_with_no_plane_asks_for_one_and_the_plane_tool_keeps_along_path
     let hinge = Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) };
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
-    let refusal = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).err();
-    assert_eq!(refusal(&h).as_deref(), Some("select a plane first"));
-    let d = h.app.dialog.as_mut().unwrap();
-    d.inputs[1].items = vec![hinge.clone()];
     if let Kind::AnglePlane { direction_only, .. } = &mut d.kind {
         *direction_only = true;
     }
+    let refusal = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).err();
+    assert_eq!(refusal(&h).as_deref(), Some("pick a plane: Use axis direction only projects the axis onto it"));
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![hinge.clone()];
     assert_eq!(refusal(&h).as_deref(), Some("pick a plane: Use axis direction only projects the axis onto it"));
     crate::dialogs::cancel(&mut h.app);
     h.app.session.selection = vec![hinge];
