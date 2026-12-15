@@ -727,6 +727,10 @@ fn between_faces_param(app: &SolveApp, inputs: &[SelInput], start: usize) -> Res
 fn between_faces_snap_pt(app: &SolveApp, param: &Value) -> Option<SnapPt> {
     let origin = app.session.joint_origin_for_alignment(param).ok()?;
     let m = app.session.doc.origin_world(&app.session.model.state(), &origin).ok()?;
+    let m = match origin_placement(&app.session, &origin).and_then(|path| shown_to_design(&app.session, &path)) {
+        Some(to_design) => solidcraft_kernel::affine::then(&m, &solidcraft_kernel::affine::inverse(&to_design).ok()?).ok()?,
+        None => m,
+    };
     Some(SnapPt {
         at: Vec3::new(m[3][0], m[3][1], m[3][2]),
         z: Vec3::new(m[2][0], m[2][1], m[2][2]),
@@ -911,9 +915,9 @@ fn between_snap_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
 }
 
 fn placed_geometry_pick(s: &Session, o: &JointOrigin, pick: Vec3, face: Option<&str>, edge: Option<&str>) -> Option<Sel> {
-    // The pick is in its part's coordinates; the placed bodies are in the world.
+    // The pick is in its part's coordinates; the placed bodies are in the world, where they show.
     let path = origin_placement(s, o)?;
-    let (_, at) = s.doc.path_placement(&path)?;
+    let at = if moves_shown(s) && !path.is_empty() { s.occurrence_placement(&path).ok()?.world } else { s.doc.path_placement(&path)?.1 };
     let p = solidcraft_engine::doc::apply_point(&at, pick);
     let st = crate::open_meshing::session_world(s);
     let own = bodies_placed_at(s, &st, &path);
@@ -1402,6 +1406,23 @@ fn origin_placement(s: &Session, o: &JointOrigin) -> Option<Vec<u64>> {
     Some(path)
 }
 
+/// Whether parts may show away from where the design has them: an exploded view, a move not
+/// captured yet or a previewed motion.
+fn moves_shown(s: &Session) -> bool {
+    !s.pending_moves.is_empty() || s.pending_poses.is_some()
+}
+
+/// Takes a world point of the placement `path` from where the part shows to where the design has
+/// it, which is where commands read a pick (#32223). `None` where the two are the same.
+fn shown_to_design(s: &Session, path: &[u64]) -> Option<solidcraft_engine::doc::Mat> {
+    if path.is_empty() || !moves_shown(s) {
+        return None;
+    }
+    let shown = s.occurrence_placement(path).ok()?.world;
+    let (_, placed) = s.doc.path_placement(path)?;
+    solidcraft_kernel::affine::then(&solidcraft_kernel::affine::inverse(&shown).ok()?, &placed).ok()
+}
+
 /// Centre and unit normal of the circle through a polyline's points, if it lies on one.
 pub fn circle_of(pts: &[Vec3]) -> Option<(Vec3, Vec3)> {
     let n = pts.len();
@@ -1460,7 +1481,8 @@ pub(crate) fn snap_tag(s: &SnapPt) -> &'static str {
     }
 }
 
-/// The snap a picked item stands for (world coordinates, as the viewport shows them).
+/// The snap a picked item stands for: `at` and `z` in world coordinates as the viewport shows
+/// them, `param` where the design has the part.
 pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
     let model_st = s.model.state();
     let st = crate::open_meshing::session_world(s);
@@ -1687,9 +1709,29 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
     // The placement picked on, so a part in a sub-assembly placed more than once is found on the
     // copy it was picked on (#11426).
     if let Some(path) = placement_of_body(s, body) {
+        // A vertex's z is its part's own +Z, read from the design already.
+        let directions: &[&str] = if matches!(sel, Sel::Vertex { .. }) { &[] } else { &["z"] };
+        param_to_design(s, &mut snap.param, &path, directions);
         placed_on(&mut snap, &path);
     }
     Some(snap)
+}
+
+/// The points of a snap's `param`, and its `directions`, taken from where the placement `path`
+/// shows to where the design has it ([`shown_to_design`]).
+fn param_to_design(s: &Session, param: &mut Value, path: &[u64], directions: &[&str]) {
+    let Some(to_design) = shown_to_design(s, path) else { return };
+    let vec3 = solidcraft_engine::params::vec3;
+    for key in ["face", "circle", "edge", "corner", "point", "on"] {
+        if let Some(at) = param.get(key).and_then(vec3) {
+            param[key] = pt(solidcraft_engine::doc::apply_point(&to_design, at));
+        }
+    }
+    for key in directions {
+        if let Some(d) = param.get(*key).and_then(vec3) {
+            param[*key] = pt(solidcraft_engine::doc::apply_vector(&to_design, d));
+        }
+    }
 }
 
 /// `snap` held by the placement `path` (occurrence ids from the root), not the one found nearest
@@ -1839,6 +1881,7 @@ fn face_tied(s: &Session, sel: &Sel, kind: solidcraft_engine::snap::SnapKind, fr
     };
     let mut snap = SnapPt { at: *point, z: normal, kind, param };
     if let Some(path) = placement_of_body(s, body) {
+        param_to_design(s, &mut snap.param, &path, &["z"]);
         placed_on(&mut snap, &path);
     }
     Some(snap)
@@ -4040,9 +4083,9 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     Some(build_world_scene(&mut preview, colors, joint_motion).map(|mut built| {
         if cmds.iter().any(|(id, _)| matches!(id.as_str(), "joint.create" | "joint.edit")) {
             let raw = s.model.state();
-            let before_frames = s.doc.body_frames_with_source(&raw);
+            let before_frames = s.placed_document().body_frames_with_source(&raw);
             let mut to_document = std::collections::HashMap::new();
-            for (name, _, _, _, frame) in preview.doc.body_frames_with_source(&raw) {
+            for (name, _, _, _, frame) in preview.shown_doc.body_frames_with_source(&raw) {
                 if let Some((_, _, _, _, before)) = before_frames.iter().find(|(old, ..)| old == &name)
                     && let Ok(inverse) = solidcraft_kernel::affine::inverse(&frame)
                     && let Ok(mapping) = solidcraft_kernel::affine::then(&inverse, before)
@@ -4570,7 +4613,7 @@ pub(crate) const FOLDER_JOINTS_KEY: &str = "timeline_joints:";
 #[derive(Clone, Copy)]
 pub(crate) enum JointRun<'a> {
     Loose,
-    Folder { id: u64, name: &'a str },
+    Folder { id: solidcraft_engine::doc::ids::ObjectId, name: &'a str },
 }
 
 impl JointRun<'_> {
@@ -5578,10 +5621,20 @@ pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
     let view_len = app.cam.half_height() * 2.0 * GLYPH_VIEW_SHARE;
     let badge = crate::joint_symbols::badge_reach(app.preferences.joint_symbols);
     let at = |m: &solidcraft_engine::doc::Mat, x: f64, y: f64, z: f64| solidcraft_engine::doc::apply_point(m, Vec3::new(x, y, z));
+    // Each joint and its frame by id, looked up once: a search of both lists for every drawn joint
+    // made the plan quadratic in the joint count (#31636). The first of an id wins, as a search does.
+    let mut joints = std::collections::HashMap::with_capacity(app.session.doc.assembly.joints.len());
+    for j in &app.session.doc.assembly.joints {
+        joints.entry(j.id).or_insert(j);
+    }
+    let mut frame_of = std::collections::HashMap::with_capacity(frames.len());
+    for (f, m) in &frames {
+        frame_of.entry(*f).or_insert(m);
+    }
     let mut plan = Vec::new();
     for (id, picked) in drawn {
-        let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { continue };
-        let Some((_, m)) = frames.iter().find(|(f, _)| *f == id) else { continue };
+        let Some(j) = joints.get(&id).copied() else { continue };
+        let Some(m) = frame_of.get(&id).copied() else { continue };
         let Some(centre) = proj.to_screen(at(m, 0.0, 0.0, 0.0)) else { continue };
         let part = [j.a.occurrence, j.b.occurrence]
             .iter()
@@ -5607,15 +5660,47 @@ pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
             .map(|q| q.distance(g.centre))
             .fold(RIGID_MARK, f32::max)
     };
-    let mut placed: Vec<(Pos2, f32)> = Vec::new();
-    for (g, m) in &mut plan {
-        let r = reach(g, m);
-        g.faded = !g.picked && placed.iter().any(|(c, rc)| c.distance(g.centre) < rc.max(r));
-        if !g.faded {
-            placed.push((g.centre, r));
-        }
+    let marks: Vec<(Pos2, f32, bool)> = plan.iter().map(|(g, m)| (g.centre, reach(g, m), g.picked)).collect();
+    // One mark fades another when its centre is nearer than the larger of their two reaches.
+    let fades = |c: Pos2, rc: f32, centre: Pos2, r: f32| c.distance(centre) < rc.max(r);
+    for ((g, _), faded) in plan.iter_mut().zip(faded_marks(&marks, fades)) {
+        g.faded = faded;
     }
     plan.into_iter().map(|(g, _)| g).collect()
+}
+
+/// Which glyphs are faded, for each (centre, reach, picked) in drawing order: one that a glyph
+/// placed before it `fades` (asked with the placed glyph's centre and reach, then its own), unless
+/// it is picked. A faded glyph is not placed, so it fades none after it. `fades` must hold only for
+/// centres nearer than the larger of the two reaches.
+///
+/// The placed glyphs are kept in a grid of cells as wide as the largest reach, so each glyph is
+/// tested against those in its cell and the eight around it: any glyph near enough to fade it is
+/// there. Testing each against every one placed before it was quadratic when few overlap (#31636).
+/// With a reach or a centre that is not a finite number, or no reach above zero, every glyph is
+/// tested against every one placed.
+fn faded_marks(marks: &[(Pos2, f32, bool)], fades: impl Fn(Pos2, f32, Pos2, f32) -> bool) -> Vec<bool> {
+    let cell = marks.iter().map(|(_, r, _)| *r).fold(0.0, f32::max);
+    let finite = marks.iter().all(|(c, r, _)| c.x.is_finite() && c.y.is_finite() && r.is_finite());
+    let gridded = cell > 0.0 && finite;
+    // Saturating casts: a centre far off the screen shares the outermost cell, which is still tested whole.
+    let key = |c: Pos2| if gridded { ((c.x / cell).floor() as i32, (c.y / cell).floor() as i32) } else { (0, 0) };
+    let mut placed: std::collections::HashMap<(i32, i32), Vec<(Pos2, f32)>> = std::collections::HashMap::new();
+    let mut faded = Vec::with_capacity(marks.len());
+    for &(centre, r, picked) in marks {
+        let (i, j) = key(centre);
+        let near = || {
+            (-1..=1).flat_map(|di| (-1..=1).map(move |dj| (di, dj))).any(|(di, dj)| {
+                placed.get(&(i.saturating_add(di), j.saturating_add(dj))).is_some_and(|cell| cell.iter().any(|(c, rc)| fades(*c, *rc, centre, r)))
+            })
+        };
+        let fade = !picked && near();
+        if !fade {
+            placed.entry((i, j)).or_default().push((centre, r));
+        }
+        faded.push(fade);
+    }
+    faded
 }
 
 /// How near (screen points) the pointer must come to a glyph's centre for its tooltip.

@@ -31,6 +31,7 @@ use cad_geom::det::DetMath;
 mod detail_region;
 mod view_tools;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -232,6 +233,8 @@ pub struct Page {
     cam: Camera,
     /// Points per paper millimetre: the zoom, kept as the canvas changes size.
     scale: f64,
+    /// Host zoom used to calibrate the paper on the last sheet frame.
+    host_zoom: f32,
     /// The sheet and the size it was last fitted to: Fit sheet again when either changes.
     fitted: Option<(u64, [u64; 2])>,
     /// The canvas size the sheet was fitted on, while nothing has moved it since: the sheet is
@@ -260,6 +263,7 @@ impl Default for Page {
         Page {
             cam,
             scale: true_size(1.0, 1.0),
+            host_zoom: 1.0,
             fitted: None,
             fitted_on: None,
             sheet: None,
@@ -431,6 +435,12 @@ pub(crate) fn line_under(app: &mut SolveApp, at: Pos2) -> Option<(u64, solidcraf
     drawing_scene::line_at(&mut app.session, sheet, point, band).ok().flatten().map(|hit| (hit.view, hit.body))
 }
 
+/// The sheet shown and the point on its paper under screen point `at`, as the page last drew it.
+pub(crate) fn paper_under(app: &SolveApp, at: Pos2) -> Option<(u64, Vec2)> {
+    let (sheet, on_screen) = app.drawing_workspace.page.drawn_at?;
+    Some((sheet, on_screen.paper(at)))
+}
+
 /// Fit Sheet: the sheet is framed again on the next frame.
 pub fn fit(app: &mut SolveApp) {
     app.drawing_workspace.page.fitted = None;
@@ -457,16 +467,28 @@ pub(crate) fn selected_drawing_view(app: &SolveApp) -> Option<u64> {
 
 /// The sheet at true size, about the canvas's centre.
 pub fn actual_size(app: &mut SolveApp, ctx: &egui::Context) {
-    app.drawing_workspace.page.fitted_on = None;
-    app.drawing_workspace.page.scale = true_size_now(app, ctx);
+    set_zoom(app, ctx, 1.0);
 }
 
 /// The sheet at `zoom` (1 is 100 %), about the canvas's centre, within [`ZOOM`].
 pub fn set_zoom(app: &mut SolveApp, ctx: &egui::Context, zoom: f64) {
+    set_zoom_at(app, ctx.zoom_factor(), zoom);
+}
+
+fn set_zoom_at(app: &mut SolveApp, host_zoom: f32, zoom: f64) {
     if zoom.is_finite() {
         app.drawing_workspace.page.fitted_on = None;
-        app.drawing_workspace.page.scale = true_size_now(app, ctx) * zoom.clamp(*ZOOM.start(), *ZOOM.end());
+        app.drawing_workspace.page.scale = true_size(app.preferences.drawing_calibration, host_zoom) * zoom.clamp(*ZOOM.start(), *ZOOM.end());
     }
+}
+
+pub(crate) fn set_navigation_zoom(app: &mut SolveApp, zoom: f64) {
+    set_zoom_at(app, app.drawing_workspace.page.host_zoom, zoom);
+}
+
+pub(crate) fn navigation_percent(app: &SolveApp) -> f32 {
+    let page = &app.drawing_workspace.page;
+    shown_percent(page.scale / true_size(app.preferences.drawing_calibration, page.host_zoom))
 }
 
 /// The current zoom readout, measured against the calibrated paper scale.
@@ -668,6 +690,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let owns_tools = app.drawing_workspace.page_view == 0 || app.session.view_context.focused() == app.drawing_workspace.page_view;
     let key = (sheet, [size.x.to_bits(), size.y.to_bits()]);
     let page = &mut app.drawing_workspace.page;
+    page.host_zoom = ui.ctx().zoom_factor();
     if page.fitted_on.is_some_and(|size| size != canvas.size()) {
         page.fitted = None;
     }
@@ -746,10 +769,20 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let placement_painter = painter.with_clip_rect(sheet_rect.intersect(painter.clip_rect()));
     let placing =
         owns_tools && crate::drawing_workspace::placement::on_sheet(app, &placement_painter, at, &drawing, sheet, on_paper, response.clicked());
-    if owns_tools && crate::drawing_workspace::placing_detail(app) {
+    // Each tool's hold on the click is read before it runs: Detail and Section put themselves away
+    // on the click that makes their view, and that click is still theirs, never a pick.
+    let placing_detail = owns_tools && crate::drawing_workspace::placing_detail(app);
+    if placing_detail {
         crate::drawing_workspace::detail::follow_sheet(app, sheet);
         if let Some(point) = on_paper {
             crate::drawing_workspace::detail::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, response.clicked());
+        }
+    }
+    let placing_section = owns_tools && crate::drawing_workspace::placing_section(app);
+    if placing_section {
+        crate::drawing_workspace::section::follow_sheet(app, sheet);
+        if let Some(point) = on_paper {
+            crate::drawing_workspace::section::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, response.clicked());
         }
     }
     let placing_break = owns_tools && crate::drawing_workspace::placing_break(app);
@@ -808,6 +841,34 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicks = crate::drawing_workspace::dimension::Clicks::of_frame(response.clicked(), response.double_clicked());
         crate::drawing_workspace::dimension::on_sheet(app, &placement_painter, at, sheet, point, HOVER_BAND / at.scale, clicks);
     }
+    let placing_balloon = owns_tools && crate::drawing_workspace::placing_balloon(app);
+    if placing_balloon && let Some(point) = on_paper {
+        // As the Dimension tool's: the second click of a double-click is not one of the tool's.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::balloon::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
+    let placing_image = owns_tools && crate::drawing_workspace::placing_image(app);
+    if placing_image && let Some(point) = on_paper {
+        crate::drawing_workspace::insert_image::on_sheet(app, &placement_painter, at, sheet, point, response.clicked());
+    }
+    let placing_centre_mark = owns_tools && crate::drawing_workspace::placing_centre_mark(app);
+    if placing_centre_mark && let Some(point) = on_paper {
+        // One mark for a double-click, not one for each of its clicks.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::centre_mark::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
+    let placing_centre_line = owns_tools && crate::drawing_workspace::placing_centre_line(app);
+    if placing_centre_line && let Some(point) = on_paper {
+        // One pick for a double-click, not a pick and a drop.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::centre_line::on_sheet(app, &placement_painter, at, sheet, point, band, clicked);
+    }
+    let placing_tag = owns_tools && crate::drawing_workspace::placing_revision_tag(app);
+    if placing_tag && let Some(point) = on_paper {
+        // One tag for a double-click, not one for each of its clicks.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::revision_tag::on_sheet(app, &placement_painter, at, point, sheet, clicked);
+    }
     // With the tool in hand a double-click on a placed dimension's text edits it where it is, as
     // the sketch's Dimension tool does, and the tool stays in hand; anywhere else it changes nothing.
     if response.double_clicked()
@@ -817,12 +878,18 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
     let placing = placing
+        || placing_detail
+        || placing_section
         || placing_break
         || placing_note
         || placing_parts_list
         || placing_dimension
-        || gdt_clicks
-        || (owns_tools && crate::drawing_workspace::placing_detail(app));
+        || placing_balloon
+        || placing_image
+        || placing_centre_mark
+        || placing_centre_line
+        || placing_tag
+        || gdt_clicks;
     view_tools::Canvas {
         interactive: owns_tools,
         at,
@@ -870,8 +937,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             ObjectKind::View
                 | ObjectKind::Dimension
                 | ObjectKind::Note
+                | ObjectKind::Balloon
                 | ObjectKind::PartsList
                 | ObjectKind::RevisionTable
+                | ObjectKind::RevisionTag
                 | ObjectKind::FeatureFrame
                 | ObjectKind::DatumFeature
         );
@@ -1315,6 +1384,12 @@ pub(crate) enum Mark {
         width_mm: f64,
         bounds: Aabb2,
     },
+    /// A patterned stroke keeps its octave-flattened source for the pixel-width cap floor.
+    Dashed {
+        stroke: DashedStroke,
+        width_mm: f64,
+        bounds: Aabb2,
+    },
     /// Triangles, and the outlines they fill, stroked a hair wide so their edges are smooth.
     Fill {
         triangles: Vec<[Vec2; 3]>,
@@ -1331,6 +1406,71 @@ pub(crate) enum Mark {
         clip: Option<Clip>,
         within: Aabb2,
     },
+}
+
+/// Each run keeps its cheap culling box, just as an ordinary line mark does.
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
+struct DashRun {
+    points: Vec<Vec2>,
+    bounds: Aabb2,
+}
+
+impl DashRun {
+    fn new(points: Vec<Vec2>) -> Self {
+        Self { bounds: bounds_of(&points), points }
+    }
+}
+
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
+struct ScaledDashes {
+    width_mm: f64,
+    runs: Vec<DashRun>,
+}
+
+/// Geometry stays cached per octave; only below-pixel dashes need an exact-width
+/// cache. Normal, highlighted, moving and preview paint all reuse these runs.
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
+pub(crate) struct DashedStroke {
+    points: Vec<Vec2>,
+    closed: bool,
+    pattern: Dashes,
+    ordinary: Vec<DashRun>,
+    scaled: RefCell<Option<ScaledDashes>>,
+}
+
+impl DashedStroke {
+    fn with_runs(&self, paper_width: f64, painted_width: f64, budget: &mut usize, mut draw: impl FnMut(&DashRun)) -> Result<(), Fault> {
+        if painted_width <= paper_width {
+            for run in &self.ordinary {
+                draw(run);
+            }
+            return Ok(());
+        }
+        let mut cache = self.scaled.try_borrow_mut().map_err(|_| Fault::Invalid("the sheet's dash cache is already in use".into()))?;
+        if cache.as_ref().is_none_or(|cached| cached.width_mm != painted_width) {
+            // Wider caps only shrink the original centreline intervals. Limit each
+            // cache to its prevalidated ordinary point count, so all cached runs
+            // together stay within the original aggregate MAX_POINTS budget.
+            let ordinary_count: usize = self.ordinary.iter().map(|run| run.points.len()).sum();
+            let allowed = (*budget).min(ordinary_count);
+            let mut left = allowed;
+            let runs = dashed(&self.points, self.closed, &self.pattern.under_round_caps(painted_width), &mut left)?;
+            *budget = budget.checked_sub(allowed - left).ok_or(Fault::TooMany)?;
+            *cache = Some(ScaledDashes { width_mm: painted_width, runs: runs.into_iter().map(DashRun::new).collect() });
+        } else if let Some(cached) = cache.as_ref() {
+            let count: usize = cached.runs.iter().map(|run| run.points.len()).sum();
+            *budget = budget.checked_sub(count).ok_or(Fault::TooMany)?;
+        }
+        if let Some(cached) = cache.as_ref() {
+            for run in &cached.runs {
+                draw(run);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Marks {
@@ -1437,9 +1577,10 @@ impl Marks {
         let hair = 1.0 / ppp.max(0.1);
         let mut shapes = Vec::new();
         let mut mesh = egui::Mesh::default();
+        let mut dash_budget = MAX_POINTS;
         let groups = self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|owners| owners.contains(&group.owner)));
         for (mark, ink) in groups.flat_map(|group| group.inked(colours)) {
-            ink_mark(&mut shapes, &mut mesh, mark, at, visible, ink, hair);
+            ink_mark(&mut shapes, &mut mesh, mark, at, visible, ink, hair, &mut dash_budget);
         }
         flush(&mut shapes, &mut mesh);
         shapes
@@ -1498,11 +1639,14 @@ impl Marks {
         let hair = 1.0 / ppp.max(0.1);
         let mut shapes = Vec::new();
         let mut mesh = egui::Mesh::default();
+        let mut dash_budget = MAX_POINTS;
         let visible_groups =
             self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|owners| owners.contains(&group.owner)));
         for (mark, ink) in visible_groups.flat_map(|group| group.inked(colours)) {
             match mark {
-                Mark::Line { .. } | Mark::Fill { .. } => ink_mark(&mut shapes, &mut mesh, mark, at, visible, ink, hair),
+                Mark::Line { .. } | Mark::Dashed { .. } | Mark::Fill { .. } => {
+                    ink_mark(&mut shapes, &mut mesh, mark, at, visible, ink, hair, &mut dash_budget)
+                }
                 Mark::Picture { source, rect, opacity, clip, within } => {
                     // The fills before it lie under it, as in the scene; those after it, on it.
                     flush(&mut shapes, &mut mesh);
@@ -1560,7 +1704,17 @@ impl Marks {
 
 /// The shapes of `mark`, a line or a fill, in `ink`, added to `shapes`; a fill's triangles go into
 /// `mesh`, which [`flush`] adds in its place. A mark outside `visible` adds nothing.
-fn ink_mark(shapes: &mut Vec<egui::Shape>, mesh: &mut egui::Mesh, mark: &Mark, at: &OnScreen, visible: Aabb2, ink: Color32, hair: f32) {
+#[allow(clippy::too_many_arguments)]
+fn ink_mark(
+    shapes: &mut Vec<egui::Shape>,
+    mesh: &mut egui::Mesh,
+    mark: &Mark,
+    at: &OnScreen,
+    visible: Aabb2,
+    ink: Color32,
+    hair: f32,
+    dash_budget: &mut usize,
+) {
     match mark {
         Mark::Line { points, closed, width_mm, bounds } => {
             if !bounds.inflated(*width_mm).meets(&visible) {
@@ -1584,6 +1738,28 @@ fn ink_mark(shapes: &mut Vec<egui::Shape>, mesh: &mut egui::Mesh, mark: &Mark, a
             for outline in outlines {
                 let points: Vec<Pos2> = outline.iter().map(|p| at.screen(*p)).collect();
                 round_line(shapes, &points, true, Stroke::new(hair * 0.5, ink));
+            }
+        }
+        Mark::Dashed { stroke, width_mm, bounds } => {
+            let scaled_width = (*width_mm * at.scale) as f32;
+            let width = scaled_width.max(hair);
+            let cap_width = if scaled_width < hair { f64::from(hair) / at.scale } else { *width_mm };
+            if !bounds.inflated(cap_width).meets(&visible) {
+                return;
+            }
+            // The dash intervals use the width actually painted, including the floor.
+            // Flattened curves, glyphs and fills retain their octave cache.
+            let mut draw = |run: &DashRun| {
+                if !run.bounds.inflated(cap_width).meets(&visible) {
+                    return;
+                }
+                let points: Vec<Pos2> = run.points.iter().map(|p| at.screen(*p)).collect();
+                round_line(shapes, &points, false, Stroke::new(width, ink));
+            };
+            if stroke.with_runs(*width_mm, cap_width, dash_budget, &mut draw).is_err() {
+                // A busy or over-budget cache must not remove existing paint.
+                // These ordinary runs were already checked when the marks were built.
+                stroke.ordinary.iter().for_each(draw);
             }
         }
         Mark::Picture { .. } => {}
@@ -1870,10 +2046,19 @@ fn mark_group(
                 let points = flatten(path, tol, budget)?;
                 match pattern {
                     Some(dashes) => {
-                        // Each dash's round caps lie within its length, as the writers draw it.
-                        for points in dashed(&points, *closed, &dashes.under_round_caps(*width_mm), budget)? {
-                            marks.push(line(points, false, *width_mm));
+                        let ordinary = dashed(&points, *closed, &dashes.under_round_caps(*width_mm), budget)?;
+                        if ordinary.is_empty() {
+                            continue;
                         }
+                        let bounds = bounds_of(&points);
+                        let stroke = DashedStroke {
+                            points,
+                            closed: *closed,
+                            pattern: dashes.clone(),
+                            ordinary: ordinary.into_iter().map(DashRun::new).collect(),
+                            scaled: RefCell::new(None),
+                        };
+                        marks.push(Mark::Dashed { stroke, width_mm: *width_mm, bounds });
                     }
                     None => marks.push(line(points, *closed, *width_mm)),
                 }

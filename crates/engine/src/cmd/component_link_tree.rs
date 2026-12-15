@@ -978,10 +978,13 @@ fn sync_doc_inner(
             let slots = d.feature(feat).map(|f| f.body_name_slots(built.len())).unwrap_or_default();
             built.iter().map(|name| (*name).to_string()).zip(slots).collect()
         };
+        // A suppressed feature builds nothing, so the names it kept may now be the names of bodies
+        // another feature builds: those are not this link's to move or to re-place (#30982).
+        let by_slot = by_slot.into_iter().filter(|(name, _)| state.is_none_or(|st| st.body(name).is_none_or(|b| b.feature == feat))).collect();
         (built, by_slot)
     };
     let (built, by_slot) = slots_for(d, feature, source.bodies.len());
-    let mesh_feature = super::link_mesh_feature_in(d, top, feature).map(|(id, _)| id);
+    let mesh_feature = d.links.get(&top).and_then(|link| super::link_mesh_feature_in(d, top, link)).map(|(id, _)| id);
     let (mesh_built, mesh_by_slot) = mesh_feature.map_or_else(Default::default, |mf| slots_for(d, mf, source.mesh_bodies.len()));
     let linked: BTreeSet<&str> = built
         .iter()

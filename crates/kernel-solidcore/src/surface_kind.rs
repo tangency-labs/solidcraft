@@ -476,6 +476,27 @@ pub fn common_axis(faces: &[(&Body, usize)]) -> Result<CommonAxis> {
     Ok(solidcore_ops::axial_section::common_axis(&surfaces, tol))
 }
 
+/// The axis `b` is a whole solid of revolution about, as a point on it and its unit direction
+/// ([`solidcore_ops::axial_section::whole_revolution`]): every face turned about it or a plane
+/// square to it, and the shell closed. `Ok(None)` for any other body: one turned only part of
+/// the way round, a sheet, a body with a face of another shape.
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for a mesh body, the zone tolerance and the kernel's failure to box
+/// the body.
+pub fn revolution_axis(b: &Body) -> Result<Option<([f64; 3], [f64; 3])>> {
+    if b.is_mesh() {
+        return Err(KernelError::Failed("revolution axis: a mesh body".into()));
+    }
+    let tol = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("revolution axis: zone tolerance: {e}")))?;
+    let corners = box_corners(b)?;
+    let record = b.record();
+    let faces: Vec<(Option<Revolved>, Vec<[f64; 3]>)> =
+        (0..record.faces.len()).map(|face| (revolved(surface_of(record, face)), corners.clone())).collect();
+    Ok(solidcore_ops::axial_section::whole_revolution(&faces, !b.is_surface(), tol))
+}
+
 /// A whole round hole or boss of a body: solidcore's
 /// [`solidcore_ops::like_features::RoundFeature`], its faces the body's face indices.
 pub use solidcore_ops::like_features::RoundFeature;
@@ -1092,6 +1113,30 @@ mod tests {
         assert_eq!(planes.len(), 2, "the land and the far end");
         assert_eq!(common_axis(&planes).unwrap(), CommonAxis::Undetermined);
         assert!(common_axis(&[(&left, 99)]).is_err());
+    }
+
+    /// A tube turned a whole turn is whole about its axis; the same section turned half a turn
+    /// (its two end faces planes through the axis) is not, though its other faces share the axis.
+    #[test]
+    fn only_a_tube_turned_all_round_has_a_revolution_axis() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let turned = |angle: f64| {
+            let pts = [Vec2::new(0.0, 20.0), Vec2::new(30.0, 20.0), Vec2::new(30.0, 28.0), Vec2::new(0.0, 28.0)];
+            let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+            let mut made = crate::revolve(&Plane::XY, &[region], Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), angle).unwrap();
+            assert_eq!(made.len(), 1);
+            made.remove(0)
+        };
+        match revolution_axis(&turned(std::f64::consts::TAU)).unwrap() {
+            Some((origin, axis)) => {
+                assert!(origin[1].abs() < 1e-9 && origin[2].abs() < 1e-9, "{origin:?}");
+                assert!((axis[0].abs() - 1.0).abs() < 1e-12, "{axis:?}");
+            }
+            None => panic!("a whole tube has its axis"),
+        }
+        let half = turned(std::f64::consts::PI);
+        assert!(matches!(common_axis(&every_face(&[&half])).unwrap(), CommonAxis::NotAbout { .. }));
+        assert_eq!(revolution_axis(&half).unwrap(), None, "half a tube");
     }
 
     /// A tube's land (a plane square to its axis) cut by a plane through the axis: its two lines,
