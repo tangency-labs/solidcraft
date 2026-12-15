@@ -14556,6 +14556,10 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     inp.accept = FACES;
                     inp.label = objects_label(inp.accept);
                     let on = faces_body.as_ref().map(|b| b.0.as_str());
+                    // A pattern made in a component has its picks in the world already
+                    // (`pattern_to_world`), so they are not placed again. One made in the root keeps
+                    // them in the frame of the body they were picked on, which places them.
+                    let _world = (f.component != 0).then(WorldRefill::start);
                     inp.items = body_face_sels(s, on, faces);
                 } else if as_features {
                     inp.accept = selection::FEATURES;

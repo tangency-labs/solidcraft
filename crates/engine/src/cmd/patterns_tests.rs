@@ -11726,3 +11726,128 @@ fn a_face_pattern_copies_faces_of_a_body_in_a_moved_component() {
         assert_solid(&mut s, Some(16), 144000.0 - 2.0 * 800.0);
     }
 }
+
+/// A 120 x 120 x 10 plate with a 20 x 10 pocket 4 deep at (40, 0) in a new component, left
+/// active; the root is active again after.
+fn a_part_with_a_pocket(s: &mut Session, part: &str, plate: &str, pocket: &str) {
+    run(s, "component.create", json!({"name": part, "grounded": false}));
+    run(s, "solid.box", json!({"length": 120, "width": 120, "height": 10, "center": [0, 0, 5], "body_name": plate}));
+    run(s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+    run(s, "sketch.rectangle.center", json!({"center": [40, 0], "corner": [50, 5]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"distance": 4, "direction": "reverse", "operation": "cut", "name": pocket}));
+    run(s, "component.activate", json!({"component": "root"}));
+}
+
+/// The volume of the body called `name`.
+fn body_volume(s: &mut Session, name: &str) -> f64 {
+    let m = run(s, "inspect.measure", json!({}));
+    m["bodies"].as_array().and_then(|bodies| bodies.iter().find(|b| b["name"] == name)).and_then(|b| b["volume_mm3"].as_f64()).unwrap_or(f64::NAN)
+}
+
+/// A face pattern follows the placement of the component its body is in, made in that component
+/// or in the root. Turned a quarter about its middle, the pocket at (240, 0) is at (200, 40): the
+/// pattern made in the root still copies along the world's -X, so its third copy, 80 mm from the
+/// pocket, is off the plate and changes nothing, where one made in the part turns with it. Before,
+/// the root's pattern was served as built before the turn, with all three copies.
+#[test]
+fn a_face_pattern_is_built_again_when_the_component_of_its_body_is_turned() {
+    for active in ["Part", "root"] {
+        let mut s = Session::default();
+        a_part_with_a_pocket(&mut s, "Part", "Plate", "Pocket");
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [200, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": active}));
+        let faces = json!([[240, 0, 6], [230, 0, 8], [250, 0, 8], [240, -5, 8], [240, 5, 8]]);
+        let p = json!({"faces": faces, "dir1": [-1, 0, 0], "count1": 3, "spacing1": 40});
+        let r = run(&mut s, "solid.pattern.rectangular", p);
+        assert!(r["warning"].is_null(), "{active}: {r}");
+        assert_solid(&mut s, Some(21), 144000.0 - 3.0 * 800.0);
+
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "axis": [0, 0, 1], "angle": "90 deg", "origin": [200, 0, 0]}));
+        if active == "root" {
+            assert_solid(&mut s, Some(16), 144000.0 - 2.0 * 800.0);
+        } else {
+            assert_solid(&mut s, Some(21), 144000.0 - 3.0 * 800.0);
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(rel(volume(&mut reopened), volume(&mut s)) < 1e-9, "{active}: a reopened design builds the same");
+
+        // Edit Feature picks the faces where they are shown now.
+        let id = s.doc.features.last().unwrap().id;
+        let faces = json!([[200, 40, 6], [200, 30, 8], [200, 50, 8], [195, 40, 8], [205, 40, 8]]);
+        let params = json!({"faces": faces, "dir1": [-1, 0, 0], "count1": 2, "spacing1": 40});
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.pattern.rectangular", "params": params}));
+        assert_solid(&mut s, Some(16), 144000.0 - 2.0 * 800.0);
+    }
+}
+
+/// Two picks on bodies of different components can be one point in their own frames: (40, 0, 6)
+/// is the pocket floor of both plates, picked at (40, 0, 6) and (240, 0, 6). They are two bodies.
+#[test]
+fn a_face_pattern_refuses_picks_on_two_bodies_that_are_one_point_in_their_own_frames() {
+    let mut s = Session::default();
+    a_part_with_a_pocket(&mut s, "A", "PlateA", "PocketA");
+    a_part_with_a_pocket(&mut s, "B", "PlateB", "PocketB");
+    run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [200, 0, 0]}));
+    let before = s.doc.to_json();
+    for command in ["solid.pattern.circular", "solid.pattern.rectangular"] {
+        let faces = json!([[40, 0, 6], [240, 0, 6]]);
+        let p = if command == "solid.pattern.circular" {
+            json!({"faces": faces, "axis": "Z", "count": 3})
+        } else {
+            json!({"faces": faces, "dir1": [0, 1, 0], "count1": 2, "spacing1": 30})
+        };
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        assert!(error.contains("the picked faces are on PlateA and PlateB: pick faces of one body"), "{command}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{command}");
+    }
+    // The same picks twice, on the one body, are one body.
+    let faces = json!([[240, 0, 6], [240, 0, 6], [230, 0, 8], [250, 0, 8], [240, -5, 8], [240, 5, 8]]);
+    run(&mut s, "solid.pattern.rectangular", json!({"faces": faces, "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}));
+    assert!(rel(body_volume(&mut s, "PlateB"), 144000.0 - 2.0 * 800.0) < 1e-9, "{}", body_volume(&mut s, "PlateB"));
+    assert!(rel(body_volume(&mut s, "PlateA"), 144000.0 - 800.0) < 1e-9, "{}", body_volume(&mut s, "PlateA"));
+}
+
+/// A face picked by name is on the body that name finds: the pattern keeps that body and copies
+/// its pocket, not the pocket of the plate of the same shape, and names from two plates are refused.
+#[test]
+fn a_face_pattern_by_name_is_on_the_body_the_name_finds() {
+    let mut s = Session::default();
+    a_part_with_a_pocket(&mut s, "A", "PlateA", "PocketA");
+    a_part_with_a_pocket(&mut s, "B", "PlateB", "PocketB");
+    run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [200, 0, 0]}));
+    let pocket_names = |s: &mut Session, body: &str| -> Vec<String> {
+        let listed = run(s, "model.faces", json!({"body": body}));
+        // The pocket's floor and walls are the faces with their middles between the plate's faces.
+        let middle = |face: &Value| face["centroid"][2].as_f64().unwrap();
+        listed["faces"].as_array().unwrap().iter().filter(|f| middle(f) > 5.5 && middle(f) < 9.5).map(|f| f["name"].as_str().unwrap().to_string()).collect()
+    };
+    let (names_a, names_b) = (pocket_names(&mut s, "PlateA"), pocket_names(&mut s, "PlateB"));
+    assert_eq!((names_a.len(), names_b.len()), (5, 5), "{names_a:?} {names_b:?}");
+    let mixed = json!({"faces": [names_a[0], names_b[1]], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30});
+    let before = s.doc.to_json();
+    let error = s.execute("solid.pattern.rectangular", &mixed).unwrap_err().to_string();
+    assert!(error.contains("pick faces of one body, or make one pattern per body"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+
+    run(&mut s, "solid.pattern.rectangular", json!({"faces": names_b, "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}));
+    let Some(solidcraft_doc::FeatureKind::Pattern { faces_body, .. }) = s.doc.features.last().map(|f| &f.kind) else { panic!("no pattern") };
+    assert_eq!(faces_body.as_deref(), Some("PlateB"));
+    assert!(rel(body_volume(&mut s, "PlateB"), 144000.0 - 2.0 * 800.0) < 1e-9, "{}", body_volume(&mut s, "PlateB"));
+    assert!(rel(body_volume(&mut s, "PlateA"), 144000.0 - 800.0) < 1e-9, "{}", body_volume(&mut s, "PlateA"));
+}
+
+/// A pick is read by the kernel's exact distance to a face: one far from every face of the body
+/// finds none, and one a little off the pocket's floor is still the floor.
+#[test]
+fn a_face_pattern_pick_is_a_face_by_exact_distance() {
+    let mut s = a_plate_with_a_pocket();
+    let before = s.doc.to_json();
+    let far = json!([[40, 0, 6], [30, 0, 8], [50, 0, 8], [40, -5, 8], [40, 5, 8], [40, 0, 80]]);
+    let error = s.execute("solid.pattern.circular", &json!({"faces": far, "axis": "Z", "count": 6})).unwrap_err().to_string();
+    assert!(!error.is_empty());
+    assert_eq!(s.doc.to_json(), before);
+    let near = json!([[40, 0, 6.05], [30.05, 0, 8], [49.95, 0, 8], [40, -4.95, 8], [40, 4.95, 8]]);
+    run(&mut s, "solid.pattern.circular", json!({"faces": near, "axis": "Z", "count": 6}));
+    assert_solid(&mut s, Some(36), 144000.0 - 6.0 * 800.0);
+}

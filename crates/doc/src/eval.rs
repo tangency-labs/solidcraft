@@ -9063,6 +9063,15 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 reads.body(doc, st, body);
             }
         }
+        // A pattern of picked faces moves its copies into the frame of the body the faces are on
+        // (`eval_pattern_faces::evaluate`): moving that body's component, or the pattern's own,
+        // relative to the other builds it again. With no body named it takes the one nearest the
+        // faces, so every body's placement is read.
+        FeatureKind::Pattern { faces, faces_body, .. } if !faces.is_empty() => match (st, faces_body) {
+            (_, Some(name)) => reads.placed_body(st, name),
+            (Some(st), None) => reads.bodies.extend(st.bodies.iter().map(|b| b.name.clone())),
+            (None, None) => reads.all = true,
+        },
         // A pattern of bodies copies them along its directions or about its axis in its own
         // component's frame, so it follows where each body it copies is placed relative to that
         // frame: copies of a root block, patterned in a component, move with the component.

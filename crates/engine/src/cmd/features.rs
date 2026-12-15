@@ -5351,26 +5351,33 @@ fn picks_faces(p: &Value) -> bool {
 }
 
 /// The body the picked `faces` of a pattern are on, saved with them: `body` when given, else the
-/// one body the points lie on (`None` for face names, or a point on several touching bodies:
-/// evaluation then takes the nearest).
+/// one body every pick lies on (`None` for a pick on several touching bodies or on none:
+/// evaluation then takes the nearest). A pick by face name is on the body that name finds, as
+/// [`super::face::face_ref`] finds its point; picks seen at one point in the frames of different
+/// bodies are told apart by the order they were made in. Picks on two bodies are refused.
 fn pattern_faces_body(s: &Session, p: &Value, faces: &[Vec3], cmd: &str) -> Result<Option<String>> {
     if let Some(body) = str_(p, "body") {
         return Ok(Some(body.to_string()));
     }
     let st = s.model.state();
+    let refs = p.get("faces").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let mut found: Option<String> = None;
-    let names_a_face = p.get("faces").and_then(Value::as_array).is_some_and(|a| a.iter().any(Value::is_string));
-    if !names_a_face {
-        for &point in faces {
-            let mut on = super::face::bodies_on_boundary(&st, point);
-            let (Some(name), true) = (on.pop(), on.is_empty()) else { continue };
-            match &found {
-                Some(first) if *first != name => {
-                    let why = format!("the picked faces are on {first} and {name}: pick faces of one body, or make one pattern per body");
-                    return Err(bad(cmd, why));
-                }
-                _ => found = Some(name),
+    for (k, &point) in faces.iter().enumerate() {
+        let owner = match refs.get(k).and_then(Value::as_str) {
+            Some(name) => solidcraft_doc::naming::locate_one(&st, None, name).ok().and_then(|hit| st.bodies.get(hit.body)).map(|b| b.name.clone()),
+            None => {
+                let nth = faces.iter().take(k).filter(|q| **q == point).count();
+                let mut on = super::face::bodies_on_boundary_nth(&st, point, nth);
+                on.pop().filter(|_| on.is_empty())
             }
+        };
+        let Some(name) = owner else { continue };
+        match &found {
+            Some(first) if *first != name => {
+                let why = format!("the picked faces are on {first} and {name}: pick faces of one body, or make one pattern per body");
+                return Err(bad(cmd, why));
+            }
+            _ => found = Some(name),
         }
     }
     let only = || match st.bodies.as_slice() {

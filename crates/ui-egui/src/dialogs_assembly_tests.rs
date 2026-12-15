@@ -3717,6 +3717,41 @@ fn joint_origin_triads_follow_occurrence_visibility() {
     assert!(origin_drawn(&app.session, "Top of B"));
 }
 
+/// #32080: Edit Feature on a pattern of picked faces whose body is in a component moved since it
+/// was made selects the faces where they are shown, whether the pattern was made in that component
+/// or in the root. Before, the picks of the component's own were placed twice and found no face.
+#[test]
+fn edit_feature_on_a_face_pattern_in_a_moved_component_selects_its_faces() {
+    for active in ["Part", "root"] {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+        s.execute("solid.box", &json!({"length":120,"width":120,"height":10,"center":[0,0,5],"body_name":"Plate"})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY","offset":10})).unwrap();
+        s.execute("sketch.rectangle.center", &json!({"center":[40,0],"corner":[50,5]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"distance":4,"direction":"reverse","operation":"cut","name":"Pocket"})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[200,0,0]})).unwrap();
+        s.execute("component.activate", &json!({"component":active})).unwrap();
+        let faces = json!([[240, 0, 6], [230, 0, 8], [250, 0, 8], [240, -5, 8], [240, 5, 8]]);
+        let made = s.execute("solid.pattern.rectangular", &json!({"faces":faces,"dir1":[0,1,0],"count1":2,"spacing1":30})).unwrap();
+        let id = made["feature"].as_u64().unwrap();
+        // Moved again since: the faces are 30 further along y.
+        s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[0,30,0]})).unwrap();
+        let app = SolveApp::new(s, Services::default());
+        let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+        assert!(d.pattern_uses_faces(), "{active}");
+        let items = &d.inputs[0].items;
+        assert_eq!(items.len(), 5, "{active}: {items:?}");
+        for item in items {
+            let Sel::Face { body, point, .. } = item else { panic!("{active}: {item:?}") };
+            assert_eq!(body, "Plate", "{active}");
+            assert!((point.x - 240.0).abs() < 11.0 && (point.y - 30.0).abs() < 6.0, "{active}: {point:?} is not on the pocket where it is shown");
+        }
+        let commands = apply_commands(&app, &d).unwrap();
+        assert_eq!(commands.last().and_then(|(_, p)| p["params"]["faces"].as_array()).map(Vec::len), Some(5), "{active}: {commands:?}");
+    }
+}
+
 /// Edit Feature on a moved component: the dialog shows the feature's picks where the
 /// component is (its stored points are in the component's frame).
 #[test]

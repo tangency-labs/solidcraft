@@ -28,7 +28,12 @@ pub(super) fn evaluate(
     }
     let mut picked: Vec<usize> = Vec::new();
     for p in &points {
-        let face = crate::appearance::face_index_at(&mb, *p)
+        // The face nearest the pick by the kernel's exact distance, not by the display mesh.
+        let face = mb
+            .body
+            .nearest_face(*p)
+            .filter(|(far, _)| *far <= crate::appearance::pick_tolerance(&mb))
+            .map(|(_, face)| face)
             .ok_or_else(|| DocError::Invalid(format!("Pattern: no face of {} at {p}: edit the pattern and pick the faces again", mb.name)))?;
         if !picked.contains(&face) {
             picked.push(face);
