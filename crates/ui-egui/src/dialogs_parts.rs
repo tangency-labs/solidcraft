@@ -322,7 +322,7 @@ fn dimension_text(value: &Value, mm: &dyn Fn(f64) -> String) -> String {
     match value {
         Value::String(s) => s.clone(),
         Value::Array(items) => items.iter().map(|v| dimension_text(v, mm)).collect::<Vec<_>>().join(", "),
-        v => v.as_f64().map(&mm).unwrap_or_else(|| v.to_string()),
+        v => v.as_f64().map(mm).unwrap_or_else(|| v.to_string()),
     }
 }
 
