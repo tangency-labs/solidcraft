@@ -828,7 +828,7 @@ mod tests {
             *s.cpt_mut(0, j).unwrap() = apex;
         }
         let end = CPoint::new(apex.x, apex.y + 1e-170, apex.z, NOW);
-        assert!(end.y != apex.y);
+        assert_ne!(end.y, apex.y);
         *s.cpt_mut(0, s.m()).unwrap() = end;
         assert_eq!(exact_poles(&s)[0], None);
         let r = refit(&Kernel::default(), &s, [2, 3], [3, 2], 1 << 20).unwrap();
