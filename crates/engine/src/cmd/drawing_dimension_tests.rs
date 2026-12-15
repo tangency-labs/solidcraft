@@ -6051,6 +6051,21 @@ fn a_flat_pattern_view_dimensions_its_flat() {
     }
 }
 
+/// A flat pattern dimension placed with no offset lies outside the flat, 10 mm on paper past its
+/// outline on the nearer side, at 1:1 and 1:2: the blank's length between the flat's bottom and top
+/// edges, measured at their middle (x = 50 of a flat 100 wide), sits 50 + 10 mm from there at
+/// 1:1 and 25 + 10 at 1:2, never across the flat.
+#[test]
+fn a_flat_dimension_goes_outside_the_flat() {
+    for (scale, factor) in [("1:1", 1.0), ("1:2", 0.5)] {
+        let (mut s, view, _) = flat_plate(scale, 0);
+        let o = flat_oracle(&mut s);
+        let blank = add_flat(&mut s, view, json!({"flat_distance": {"a": {"edge": [50, o.low]}, "b": {"edge": [50, o.high]}}}));
+        let offset = blank["record"]["offset_mm"].as_f64().unwrap_or_else(|| panic!("{blank}"));
+        assert!((offset.abs() - (50.0 * factor + 10.0)).abs() < 1e-6, "{scale}: {offset}");
+    }
+}
+
 /// A flat pattern dimension follows the flat: a taller flange moves the free edge, a smaller
 /// K-factor moves the bend line, and each reads what `sheet.flat_pattern` reports then; saved and
 /// opened again it reads the same. A second flange elsewhere leaves it on its own bend line;
@@ -6092,6 +6107,68 @@ fn a_flat_pattern_dimension_follows_its_flat() {
     in_the_model(&mut s, "timeline.suppress", json!({"feature": flange, "suppressed": true}));
     assert_eq!(read(&mut s, &to_bend)["status"], "lost", "{}", read(&mut s, &to_bend));
     assert_eq!(read(&mut s, &hole)["status"], "ok", "{}", read(&mut s, &hole));
+}
+
+/// A plate with a flange, and two Ø8 and Ø4 holes cut through its base 8 mm apart, each by its own
+/// cut (`solid.extrude` cutting a sketch circle): the session, the flat pattern view, and the two
+/// cuts' feature ids.
+fn cut_plate() -> (Session, u64, [Value; 2]) {
+    let mut s = Session::default();
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20}));
+    let mut cuts = Vec::new();
+    for (name, x, r) in [("Big", 70, 4), ("Small", 78, 2)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 35], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        let cut = run(&mut s, "solid.extrude", json!({"sketch": name, "profiles": "all", "distance": "6 mm", "direction": "symmetric", "operation": "cut"}));
+        cuts.push(cut["feature"].clone());
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let reply = run(&mut s, "drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::decode(reply["view"].as_str().unwrap()).unwrap();
+    (s, view, [cuts[0].clone(), cuts[1].clone()])
+}
+
+/// The centre of the round cut-out of `radius` on the flat, as `sheet.flat_pattern` reports it.
+fn cut_out_centre(s: &mut Session, radius: f64) -> [f64; 2] {
+    let flat = in_the_model(s, "sheet.flat_pattern", json!({}));
+    let shapes = flat["cutout_shapes"].as_array().unwrap();
+    let circle = shapes.iter().find(|c| (c["circle"]["radius"].as_f64().unwrap_or(0.0) - radius).abs() < 1e-9).unwrap();
+    [circle["circle"]["center"][0].as_f64().unwrap(), circle["circle"]["center"][1].as_f64().unwrap()]
+}
+
+/// A flat pattern diameter on a hole a cut made saves the cut that made it, and reads it saved and
+/// opened again and after a K-factor change. With its cut suppressed the dimension is lost, though
+/// the other cut's hole is 8 mm from where it was, inside the 10 mm reach: it is never measured
+/// instead. A dimension to a bend line saves the flange its bend makes.
+#[test]
+fn a_flat_dimension_on_a_cut_hole_follows_its_cut() {
+    let (mut s, view, [big, _]) = cut_plate();
+    let centre = cut_out_centre(&mut s, 4.0);
+    let diameter = add_flat(&mut s, view, json!({"flat_radial": {"hole": {"hole": centre}}}));
+    assert!((value_of(&diameter) - 8.0).abs() < 1e-9, "{diameter}");
+    let made = &diameter["record"]["kind"]["flat_radial"]["hole"]["hole"]["made"];
+    assert_eq!(made["Hole"]["feature"].as_u64(), big.as_u64(), "{}", diameter["record"]["kind"]);
+    let to_bend = add_flat(&mut s, view, json!({"flat_distance": {"a": {"hole": centre}, "b": {"bend": 1}}}));
+    assert!(to_bend["record"]["kind"]["flat_distance"]["b"]["bend"]["made"].is_string(), "{to_bend}");
+    let (diameter, to_bend) = (diameter["dimension"].clone(), to_bend["dimension"].clone());
+    let read = |s: &mut Session, d: &Value| run(s, INSPECT, json!({"dimension": d}));
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.3, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    in_the_model(&mut s, "sheet.manage_rules", rule);
+    assert!((value_of(&read(&mut s, &diameter)) - 8.0).abs() < 1e-9);
+    assert_eq!(read(&mut s, &to_bend)["status"], "ok", "{}", read(&mut s, &to_bend));
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "cut-hole-dimension.sc");
+    assert_eq!(read(&mut s, &diameter)["value"], read(&mut opened, &diameter)["value"]);
+    in_the_model(&mut s, "timeline.suppress", json!({"feature": big, "suppressed": true}));
+    assert_eq!(read(&mut s, &diameter)["status"], "lost", "{}", read(&mut s, &diameter));
+    assert_eq!(read(&mut s, &to_bend)["status"], "lost", "{}", read(&mut s, &to_bend));
 }
 
 /// A stepped plate, the review's case: an L-shaped 2 mm base, 100 wide to y = 40 and 50 wide to
@@ -6171,11 +6248,11 @@ fn flat_pattern_dimensions_refuse_what_the_flat_has_not() {
     assert_eq!(far["status"], "ok", "{far}");
     // A record saved by hand with a direction longer than a unit, or a place not finite, is refused.
     use solidcraft_doc::drawing::flat_ref::FlatRef;
-    for bad in [FlatRef::Edge { at: [0.0, 0.0], away: [5.0, 0.0] }, FlatRef::Hole { apart: None, at: [f64::INFINITY, 0.0] }] {
+    for bad in [FlatRef::Edge { at: [0.0, 0.0], away: [5.0, 0.0] }, FlatRef::Hole { apart: None, made: None, at: [f64::INFINITY, 0.0] }] {
         let mut d = (**s.drawing("test").unwrap()).clone();
         let at = d.dimensions.len() - 1;
         Arc::make_mut(&mut d.dimensions[at]).kind =
-            DimensionKind::FlatLength { body: "Plate".into(), line: bad, direction: LinearDirection::Aligned };
+            DimensionKind::FlatLength { body: "Plate".into(), line: bad.clone(), direction: LinearDirection::Aligned };
         assert!(d.validate().is_err(), "{bad:?}");
     }
 }

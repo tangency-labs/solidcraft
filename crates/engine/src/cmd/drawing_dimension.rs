@@ -444,6 +444,13 @@ pub(crate) fn placed(
     {
         dimension.offset_mm = DEFAULT_OFFSET_MM * side_by_default(from, record, new.view, *direction, &r.points);
     }
+    if new.offset_mm.is_none()
+        && let DimensionKind::FlatDistance { direction, .. } | DimensionKind::FlatLength { direction, .. } = &dimension.kind
+        && let Some(r) = read.first()
+        && let Some(offset) = outside_the_flat(from, record, new.view, *direction, &r.points)
+    {
+        dimension.offset_mm = offset;
+    }
     if fit_sheet
         && let Some(r) = read.first()
         && let Some(offset) = fitting_offset(s, record, &dimension, r, cmd)
@@ -904,6 +911,23 @@ fn side_by_default(s: &Session, drawing: &Drawing, view: u64, direction: LinearD
             if from_centre < -ON_CENTRE_MM { -1.0 } else { 1.0 }
         }
     }
+}
+
+/// A new flat pattern dimension's offset on view `view`: its line [`DEFAULT_OFFSET_MM`] past the
+/// flat's outline on the side the measured places are nearer, so it never lies across the flat. None
+/// where the view or its flat can't be read.
+fn outside_the_flat(s: &Session, drawing: &Drawing, view: u64, direction: LinearDirection, points: &[Vec3]) -> Option<f64> {
+    let resolved = crate::drawing_view::drawn_view(s, drawing, view).ok()?;
+    let (_, flat) = flat_of_view(s, drawing, view).ok()?;
+    let basis = resolved.basis;
+    let (a, b) = (basis.to_local(*points.first()?), basis.to_local(*points.last()?));
+    let n = LineCoords::forward(direction, b - a)?.normal;
+    let middle = ((a + b) * 0.5).dot(n);
+    let across = flat.edges.iter().flat_map(|e| [e.a, e.b]).map(|p| basis.to_local(p.extend(0.0)).dot(n) - middle);
+    let (low, high) = across.fold((0.0_f64, 0.0_f64), |(low, high), d| (low.min(d), high.max(d)));
+    // The view's paper only scales and shifts its own axes.
+    let factor = resolved.scale.value.factor();
+    Some(if high <= -low { high * factor + DEFAULT_OFFSET_MM } else { low * factor - DEFAULT_OFFSET_MM })
 }
 
 /// `set` made on dimension `id` of `d`, `targets` being a set's whole new list of targets when it

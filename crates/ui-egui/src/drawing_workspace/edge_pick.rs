@@ -71,7 +71,7 @@ pub(crate) struct Picked {
 /// their index among the body's edges or faces. A cylinder seen side on shows two outline lines. On
 /// a flat pattern view, for the Dimension tool only, a place of the body's flat: a straight edge, a
 /// bend line or a round cut-out (#19754).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Of {
     Edge(usize),
     Outline(usize),
@@ -176,7 +176,7 @@ impl Picked {
 
     /// Its place on a flat pattern view's flat, as `drawing.dimension.add`'s flat kinds take one.
     pub(super) fn flat_place(&self) -> Option<Value> {
-        let Of::Flat(place) = self.of else { return None };
+        let Of::Flat(place) = &self.of else { return None };
         Some(json!({ place.kind().name(): place.at() }))
     }
 

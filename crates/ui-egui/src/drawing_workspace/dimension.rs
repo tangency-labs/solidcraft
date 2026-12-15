@@ -296,7 +296,7 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
 /// two holes along the axis the pointer is off them. Two lines at an angle measure nothing.
 fn flat_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
     match picks {
-        [one] => match (one.of, one.on_view()) {
+        [one] => match (&one.of, one.on_view()) {
             (Of::Flat(FlatRef::Hole { .. }), _) => Some(json!({"flat_radial": {"hole": one.flat_place()?}})),
             (Of::Flat(_), Shape::Straight([a, b])) => {
                 Some(json!({"flat_length": {"line": one.flat_place()?, "direction": axis_name(linear_axis(a, b, at))}}))
@@ -556,7 +556,7 @@ pub(crate) fn picked_shapes(app: &SolveApp) -> Vec<Shape> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::edge_pick::{Of, shape_of};
+    use super::super::edge_pick::{Of, pick, shape_of};
     use cad_geom::det;
     use cad_geom::det::DetMath;
     use cad_values::Vec3;
