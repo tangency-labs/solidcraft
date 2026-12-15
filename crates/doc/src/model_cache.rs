@@ -1490,6 +1490,8 @@ impl SavedModel {
                 named_faces,
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
+                // Nor a living hinge's report: its result is read from the evaluation that cut it.
+                living_hinges: BTreeMap::new(),
                 // Older saved models have none: their joins named no piece they split off.
                 split_off: match s.get("split_off") {
                     Some(v) => {

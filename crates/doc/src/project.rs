@@ -1057,8 +1057,8 @@ fn resolve_uncached(
                             Vec::new()
                         } else {
                             let (g, names) = projected_edges_named(target, &mesh, plane, &edges)?;
+                            let (g, names) = closed_by_silhouettes(target, plane, f as usize, g, names);
                             let before = g.len();
-                            let g = closed_by_silhouettes(target, plane, f as usize, g);
                             let g = if certified_planar_construction(target, f as usize) { merge_family_lines(g)? } else { g };
                             edge_names = names_kept(names, before, &g);
                             g
@@ -2562,8 +2562,8 @@ fn resolve_named_face(
             Vec::new()
         } else {
             let (geom, names) = projected_edges_named(target, &mesh, plane, &edges)?;
+            let (geom, names) = closed_by_silhouettes(target, plane, index as usize, geom, names);
             let before = geom.len();
-            let geom = closed_by_silhouettes(target, plane, index as usize, geom);
             let geom = merge_split_circles(geom);
             let geom = if certified_planar_construction(target, index as usize) { merge_family_lines(geom)? } else { geom };
             edge_names = names_kept(names, before, &geom);
@@ -2790,9 +2790,8 @@ pub fn resolve_face_indices(
             let (pieces, names) = projected_edges_named(body, &mesh, plane, &edges)?;
             // Only a single face's pieces are named: a family's edges are its outline, not one face's.
             let pieces = if let [index] = indices {
-                let before = pieces.len();
-                let pieces = closed_by_silhouettes(body, plane, *index, pieces);
-                edge_names = names_kept(names, before, &pieces);
+                let (pieces, names) = closed_by_silhouettes(body, plane, *index, pieces, names);
+                edge_names = names;
                 pieces
             } else {
                 pieces
@@ -5024,26 +5023,74 @@ fn piece_ends(g: &LinkGeom) -> Option<[Vec2; 2]> {
     }
 }
 
+/// Indexes of the straight pieces of `geom` whose ends lie strictly inside two different other
+/// pieces, in order. `None` when nothing is removed.
+///
+/// A partial cylinder seen edge-on projects each rim as the line between its true extremes, so
+/// one real end of the wall sits across the inside of that outline. The sketch then refuses the
+/// boundary and stops following the face (#32007). That line is removed. Which line that is, and
+/// the distances that decide it, are the kernel's ([`solidcraft_kernel::projection::interior_line_indexes`]).
+fn interior_line_drops(geom: &[LinkGeom], tol: f64) -> Option<Vec<usize>> {
+    let pieces: Vec<_> = geom.iter().cloned().map(outline_piece).collect();
+    solidcraft_kernel::projection::interior_line_indexes(&pieces, tol)
+}
+
+/// `geom` without the pieces [`interior_line_drops`] names, and those indexes when any were removed.
+fn without_interior_lines(geom: Vec<LinkGeom>, tol: f64) -> (Vec<LinkGeom>, Option<Vec<usize>>) {
+    let Some(dropped) = interior_line_drops(&geom, tol) else {
+        return (geom, None);
+    };
+    let kept = geom.into_iter().enumerate().filter(|(index, _)| dropped.binary_search(index).is_err()).map(|(_, g)| g).collect();
+    (kept, Some(dropped))
+}
+
+/// `names`, one per piece of a list `before` long, after the sorted `dropped` indexes are removed.
+/// Empty when `names` is not one per piece: a name then cannot be put on the piece it came from.
+fn names_after_drops(names: Vec<String>, before: usize, dropped: Option<&[usize]>) -> Vec<String> {
+    if names.len() != before {
+        return Vec::new();
+    }
+    let Some(dropped) = dropped else {
+        return names;
+    };
+    names.into_iter().enumerate().filter(|(index, _)| dropped.binary_search(index).is_err()).map(|(_, name)| name).collect()
+}
+
 /// `geom`, the projected edges of curved face `face` of `body`, closed with the face's exact
 /// silhouettes where its edges leave the outline open: a cylinder's side seen across its axis
 /// projects its rims as two lines, and the silhouettes are the sides between them (#21295). Only
 /// a silhouette both of whose ends close open ends of `geom` is taken: the kernel traces one
 /// silhouette for all the faces on a surface, and one that lies on a neighbouring face meets
 /// this face's edges nowhere. `geom` as it is when it has no open end, the face is planar or
-/// meshed, or the kernel cannot trace its silhouette exactly.
-fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, geom: Vec<LinkGeom>) -> Vec<LinkGeom> {
+/// meshed, or the kernel cannot trace its silhouette exactly. A line across the inside of the
+/// outline is dropped on every path ([`without_interior_lines`]). `names` is one per piece of
+/// `geom`, the edge each piece was projected from. A dropped line loses its name. A silhouette
+/// is a new piece, and the pieces are then joined and drawn once, which can reorder them, so
+/// that path keeps no names: a name indexed by the pieces that went in would land on another.
+fn closed_by_silhouettes(
+    body: &crate::ModelBody,
+    plane: &Plane,
+    face: usize,
+    geom: Vec<LinkGeom>,
+    names: Vec<String>,
+) -> (Vec<LinkGeom>, Vec<String>) {
     use solidcraft_kernel::hlr;
     let size = body.body.size().max(1e-9);
     let tol = size * 1e-6;
+    let outline = |geom: Vec<LinkGeom>, names: Vec<String>| {
+        let before = geom.len();
+        let (geom, dropped) = without_interior_lines(geom, tol);
+        (geom, names_after_drops(names, before, dropped.as_deref()))
+    };
     let ends: Vec<Vec2> = geom.iter().filter_map(piece_ends).flatten().collect();
     let open: Vec<Vec2> = ends.iter().copied().filter(|p| ends.iter().filter(|q| q.dist(*p) <= tol).count() == 1).collect();
     // A face bounded by seams alone (a sphere, a whole revolved spline) projects no edge: its
     // outline is its silhouettes, every one of them (#27331).
     let whole = geom.is_empty();
     if (open.is_empty() && !whole) || body.body.is_mesh() || body.body.planar_face(face).is_some() {
-        return geom;
+        return outline(geom, names);
     }
-    let Some(def) = body.body.outline_prepared() else { return geom };
+    let Some(def) = body.body.outline_prepared() else { return outline(geom, names) };
     // A free-form face's silhouette is contoured, its ends within the trim's chords of the edges.
     let freeform = def.report.freeform_faces.contains(&face);
     let opts =
@@ -5051,7 +5098,7 @@ fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, ge
     let reach = if freeform { tol.max(8.0 * def.report.max_trim_chord + size * 1e-7) } else { tol };
     let view = hlr::View { x: plane.x, y: plane.y, d: plane.normal() };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
-    let Ok(silhouettes) = hlr::silhouettes(def, &placed, &view, &opts) else { return geom };
+    let Ok(silhouettes) = hlr::silhouettes(def, &placed, &view, &opts) else { return outline(geom, names) };
     let closes = |p: Vec2| open.iter().any(|q| q.dist(p) <= reach);
     let mut sides = Vec::new();
     for s in silhouettes {
@@ -5070,12 +5117,16 @@ fn closed_by_silhouettes(body: &crate::ModelBody, plane: &Plane, face: usize, ge
         }
     }
     if sides.is_empty() {
-        return geom;
+        return outline(geom, names);
     }
     let mut out: Vec<_> = geom.into_iter().map(outline_piece).collect();
     out.extend(sides.into_iter().map(outline_piece));
     let out = solidcraft_kernel::projection::meet_at_shared_ends(out, reach);
-    solidcraft_kernel::projection::drop_coincident(out, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect()
+    let (geom, _) = without_interior_lines(
+        solidcraft_kernel::projection::drop_coincident(out, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect(),
+        tol,
+    );
+    (geom, Vec::new())
 }
 
 /// The outline of a body seen along the sketch normal: mesh edges between triangles facing the
