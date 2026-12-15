@@ -2271,6 +2271,129 @@ fn a_right_handed_coil_cut_on_a_rod_builds_like_its_twin() {
     assert_eq!(cut(false), twin);
 }
 
+/// tangency-labs/solidcraft#30859: a modelled M4 thread in a cross hole of an imported tube. A
+/// tube along x (outer radius 10, bore radius 4, x 0 to 40) has a hole of radius 1.65 drilled
+/// along z at x = 26, from its outside into its bore. The groove SolidCraft cuts for an M4x0.7
+/// internal thread is the screw sweep about the hole's axis (pitch 0.7, right-handed about +z)
+/// of a trapezoid in the plane x = 26: 60° flanks, a flat of P/8 = 0.0875 at radius 2.01858
+/// (half-width b = 0.04375) widening by tan 30° per mm inwards to radius 1.579 inside the hole
+/// (half-width a = 0.29754). It starts 1.05617 below the bore's top, in the bore's air, and
+/// runs 0.7 past the tube's top, in the outside air, so neither end cap meets material.
+///
+/// The tube's rim where the hole meets its outside is a saddle whose slope along the hole's
+/// circumference reaches r² / 2R = 0.136 mm per radian; the groove's flanks rise 0.7 / 2π =
+/// 0.111. So the rim runs nearly parallel to a flank over tens of degrees. A STEP import gives
+/// every edge of the tube the file's tolerance of 0.01, and at that width the rim lies in the
+/// flank's band over that whole stretch: the cut was refused, the intersection loop left open
+/// across the cut. At 0.005 it built.
+///
+/// The cut's volume is the groove's part inside the tube's wall: over the hole's polar
+/// coordinates (ρ from 1.65 to 2.01858, φ), the length in z of the wall (z from √(16 − y²) to
+/// √(100 − y²), y = ρ sin φ) that the groove's band (half-width b + (2.01858 − ρ) tan 30°
+/// about the helix of each turn) covers, integrated with ρ dρ dφ: 10.9022944 mm³ (Gauss
+/// quadrature, stable to 3e-7 from 64 to 128 points in ρ and 2000 to 8000 in φ). The groove's
+/// walls lie within the sweep's tolerance of their screw surfaces, so the cut is within the
+/// groove's area times that tolerance of it. The tube read at the import's tolerance is the
+/// same exact geometry as the tube built at the kernel's, so both cuts give one valid solid of
+/// the same face, edge and vertex counts.
+#[test]
+fn a_thread_in_a_cross_hole_of_a_tube_imported_at_a_loose_tolerance_cuts() {
+    use solidcore_ops::sweep::{screw_sweep_with, ScrewSweepOptions, ScrewWalls};
+    all_fixes();
+    // z to x: a quarter turn about y
+    let along_x = |b: Body| {
+        b.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        b
+    };
+    let tube = |tolerance: Option<f64>| {
+        let outer = along_x(solidcore_ops::make_cylinder([0.0; 3], 10.0, 40.0).unwrap());
+        let bore = along_x(solidcore_ops::make_cylinder([0.0, 0.0, -1.0], 4.0, 42.0).unwrap());
+        let tube = boolean(outer, bore, BooleanOp::Subtract).unwrap().unwrap();
+        // the walls' seams to y = -10 and y = -4, away from the hole
+        tube.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let hole = solidcore_ops::make_cylinder([26.0, 0.0, 2.0], 1.65, 10.0).unwrap();
+        let drilled = boolean(tube, hole, BooleanOp::Subtract).unwrap().unwrap();
+        let (mut record, _) = drilled.to_record().unwrap();
+        // as a STEP import reads it: the file's tolerance on the body, every edge and vertex
+        if let Some(t) = tolerance {
+            record.tolerance = t;
+            record.edges.iter_mut().for_each(|e| e.tolerance = t);
+            record.vertices.iter_mut().for_each(|v| v.tolerance = t);
+        }
+        Body::from_record(&record, true).unwrap().0
+    };
+    let (r1, r2) = (1.578_999_985_516_339_2, 2.018_581_654_009_754_5);
+    let (a, b) = (0.297_542_594_635_495, 0.043_75);
+    let (pitch, below, tolerance) = (0.7, 1.056_169_603_019_37, 7e-5);
+    let z0 = 4.0 - below;
+    let turns = (10.0 - 4.0 + below + pitch) / pitch;
+    let groove = || {
+        let corners = [
+            [26.0, r1, z0 - a],
+            [26.0, r2, z0 - b],
+            [26.0, r2, z0 + b],
+            [26.0, r1, z0 + a],
+        ];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance,
+            walls: ScrewWalls::Joined,
+        };
+        let swept = screw_sweep_with(
+            &profile,
+            [26.0, 0.0, z0],
+            [0.0, 0.0, 1.0],
+            pitch,
+            turns,
+            &options,
+        );
+        // as SolidCraft hands it to the cut: through its record
+        Body::from_record(&swept.unwrap().to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    let exact = 10.902_294_4;
+    let cut = |at: Option<f64>| {
+        let stock = tube(at);
+        let before = volume(&stock);
+        let coil = groove();
+        let bound = coil.area(1e-8).unwrap() * tolerance + 1e-6;
+        let r = boolean(stock, coil, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("tolerance {at:?}: {e:?}"))
+            .unwrap();
+        let report = r.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "tolerance {at:?}: {}", report.text);
+        assert_eq!(r.solid_count().unwrap(), 1, "tolerance {at:?}");
+        let removed = before - volume(&r);
+        assert!(
+            (removed - exact).abs() <= bound,
+            "tolerance {at:?}: {removed} vs {exact} (bound {bound})"
+        );
+        r.counts().unwrap()
+    };
+    // the twin first: it built before this change too
+    let twin = cut(None);
+    assert_eq!(cut(Some(0.01)), twin);
+}
+
 /// tangency-labs/solidcore#3446: a helical groove cut into a shaft from its end face. A circle
 /// of radius 1 on the top face of a cylinder of radius 10 and height 30, centred on the rim at
 /// (10, 0), is carried 6 turns at pitch 3 down the axis by a screw motion (`s = -1`: the axis
@@ -14303,5 +14426,229 @@ fn issue_32310_trimmed_surf_of_extrusion_union_within_boundary_tol() {
     assert!(
         (v_direct2 - v_rec2).abs() < 1e-4,
         "arch+arch vol={v_direct2} vs record={v_rec2}"
+    );
+}
+
+/// SolidCraft #32272: cutting a scale-1000 torus (`R = 30000, r = 8000`) with a plane a
+/// small distance `g` (`-0.00002` to `+0.001`) off its seam meridian plane `y = 0` must
+/// succeed and pass `CheckLevel::All` without tying the cut curve onto the seam circle.
+#[test]
+fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
+    use solidcore_ops::{make_box, make_torus};
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    // Exact volume of the torus `(R, r)` on the half-space `y <= g` for `|g| << R - r`:
+    // half-torus `pi^2 R r^2` plus the two near-meridian slices `2 pi r^2 g` (quadratic
+    // correction is `O(g^2 / (R - r)^2) < 1e-13`).
+    let exact_vol = |big_r: f64, small_r: f64, g: f64| -> f64 {
+        PI * PI * big_r * small_r * small_r + 2.0 * PI * small_r * small_r * g
+    };
+
+    let apply_pt = |m: &[[f64; 4]; 4], p: [f64; 3]| -> [f64; 3] {
+        [
+            m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+            m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+            m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+        ]
+    };
+    let apply_dir = |m: &[[f64; 4]; 4], d: [f64; 3]| -> [f64; 3] {
+        [
+            m[0][0] * d[0] + m[1][0] * d[1] + m[2][0] * d[2],
+            m[0][1] * d[0] + m[1][1] * d[1] + m[2][1] * d[2],
+            m[0][2] * d[0] + m[1][2] * d[1] + m[2][2] * d[2],
+        ]
+    };
+
+    // Verify the cut actually lies at local plane `y = g` (and was not collapsed onto `y = 0`):
+    // both planar cut faces and all of their loop vertices must sit on `y_local = g` within
+    // `1e-6`, with vertex tolerances staying at normal intersection tolerance (`<= 2.5e-5`,
+    // not bloated onto the seam vertex).
+    let check_cut_plane =
+        |res: &Body, origin: [f64; 3], y_axis: [f64; 3], g: f64| -> Result<(), String> {
+            use solidcore_record::brep::{Loop, Surface};
+            let (rec, _) = res.to_record().unwrap();
+            let y_local = |p: [f64; 3]| -> f64 {
+                (p[0] - origin[0]) * y_axis[0]
+                    + (p[1] - origin[1]) * y_axis[1]
+                    + (p[2] - origin[2]) * y_axis[2]
+            };
+            let mut planar_faces = 0usize;
+            for face in &rec.faces {
+                let (Surface::Plane {
+                    origin: plane_origin,
+                    ..
+                }
+                | Surface::PlaneThrough {
+                    origin: plane_origin,
+                    ..
+                }) = face.surface
+                else {
+                    continue;
+                };
+                planar_faces += 1;
+                let py = y_local(plane_origin);
+                if (py - g).abs() > 1e-6 {
+                    return Err(format!("planar cut face at y_local={py:.9} vs g={g}"));
+                }
+                for lp in &face.loops {
+                    let Loop::Edges { edges } = lp else {
+                        continue;
+                    };
+                    for oe in edges {
+                        let edge = &rec.edges[oe.edge as usize];
+                        for &vi in &edge.vertices {
+                            let v = &rec.vertices[vi as usize];
+                            let vy = y_local(v.point);
+                            if (vy - g).abs() > 1e-6 {
+                                return Err(format!("cut vertex {vi} at y_local={vy:.9} vs g={g}"));
+                            }
+                            if v.tolerance > 2.5e-5 {
+                                return Err(format!(
+                                    "cut vertex {vi} tolerance bloated to {:e}",
+                                    v.tolerance
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if planar_faces != 2 {
+                return Err(format!("expected 2 planar cut faces, got {planar_faces}"));
+            }
+            Ok(())
+        };
+
+    let mut failures = Vec::new();
+    let big_r = 30_000.0_f64;
+    let small_r = 8_000.0_f64;
+    let half = 46_000.0_f64;
+
+    // Origin pose: all failing offsets from #32272 plus neighbouring controls.
+    for &g in &[
+        -0.0001_f64,
+        -0.00002,
+        0.0,
+        0.00002,
+        0.0001,
+        0.0002,
+        0.0005,
+        0.001,
+        0.003,
+    ] {
+        let torus = make_torus([0.0, 0.0, 0.0], big_r, small_r).unwrap();
+        let cutter = make_box([-half, g, -half], [2.0 * half, half - g, 2.0 * half]).unwrap();
+        match boolean(torus, cutter, BooleanOp::Subtract) {
+            Ok(Some(res)) => {
+                let res = rt(&res);
+                let report = res.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = res.volume(1e-7).unwrap();
+                    let want = exact_vol(big_r, small_r, g);
+                    if !got.is_finite() || (got - want).abs() > 1e-7 * want {
+                        failures.push(format!("origin g={g}: vol={got:.6} vs want={want:.6}"));
+                    }
+                    if let Err(msg) = check_cut_plane(&res, [0.0; 3], [0.0, 1.0, 0.0], g) {
+                        failures.push(format!("origin g={g}: {msg}"));
+                    }
+                } else {
+                    failures.push(format!("origin g={g}: invalid: {}", report.text));
+                }
+            }
+            Ok(None) => failures.push(format!("origin g={g}: empty result")),
+            Err(e) => failures.push(format!("origin g={g}: boolean failed: {e:?}")),
+        }
+    }
+
+    // Turned, far, and turned+far poses matching all 12 rows of #32272's affected table.
+    let rot_a = solidcore_ops::affine::rotation([0.0, 0.0, 0.0], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let rot_b = solidcore_ops::affine::rotation([0.0, 0.0, 0.0], [-2.0, 1.0, 0.5], 1.1).unwrap();
+    let shift = solidcore_ops::affine::translation([100_000.0, -200_000.0, 50_000.0]).unwrap();
+    for &(pose, do_turn, do_shift) in &[
+        ("turned", true, false),
+        ("far", false, true),
+        ("turned+far", true, true),
+    ] {
+        let mut pose_origin = [0.0_f64; 3];
+        let mut pose_y = [0.0_f64, 1.0, 0.0];
+        if do_turn {
+            pose_origin = apply_pt(&rot_b, apply_pt(&rot_a, pose_origin));
+            pose_y = apply_dir(&rot_b, apply_dir(&rot_a, pose_y));
+        }
+        if do_shift {
+            pose_origin = apply_pt(&shift, pose_origin);
+        }
+        for &g in &[-0.00002_f64, 0.00002, 0.0001] {
+            let torus = make_torus([0.0, 0.0, 0.0], big_r, small_r).unwrap();
+            let cutter = make_box([-half, g, -half], [2.0 * half, half - g, 2.0 * half]).unwrap();
+            if do_turn {
+                torus.transform(&rot_a).unwrap();
+                torus.transform(&rot_b).unwrap();
+                cutter.transform(&rot_a).unwrap();
+                cutter.transform(&rot_b).unwrap();
+            }
+            if do_shift {
+                torus.transform(&shift).unwrap();
+                cutter.transform(&shift).unwrap();
+            }
+            match boolean(torus, cutter, BooleanOp::Subtract) {
+                Ok(Some(res)) => {
+                    let res = rt(&res);
+                    let report = res.check(CheckLevel::All).unwrap();
+                    if report.is_valid() {
+                        let got = res.volume(1e-7).unwrap();
+                        let want = exact_vol(big_r, small_r, g);
+                        if !got.is_finite() || (got - want).abs() > 1e-7 * want {
+                            failures.push(format!("{pose} g={g}: vol={got:.6} vs want={want:.6}"));
+                        }
+                        if let Err(msg) = check_cut_plane(&res, pose_origin, pose_y, g) {
+                            failures.push(format!("{pose} g={g}: {msg}"));
+                        }
+                    } else {
+                        failures.push(format!("{pose} g={g}: invalid: {}", report.text));
+                    }
+                }
+                Ok(None) => failures.push(format!("{pose} g={g}: empty result")),
+                Err(e) => failures.push(format!("{pose} g={g}: boolean failed: {e:?}")),
+            }
+        }
+    }
+
+    // Scale 1 and scale 0.01 controls matching #32272's table.
+    for &(scale_name, s) in &[("scale1", 1.0_f64), ("scale0.01", 0.01_f64)] {
+        let sr_big = 30.0 * s;
+        let sr_small = 8.0 * s;
+        let sh = 46.0 * s;
+        for &g in &[-0.00002_f64, 0.00002, 0.0001] {
+            let torus = make_torus([0.0, 0.0, 0.0], sr_big, sr_small).unwrap();
+            let cutter = make_box([-sh, g, -sh], [2.0 * sh, sh - g, 2.0 * sh]).unwrap();
+            let res = boolean(torus, cutter, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let res = rt(&res);
+            assert!(
+                res.check(CheckLevel::All).unwrap().is_valid(),
+                "{scale_name} g={g} invalid"
+            );
+            let got = res.volume(1e-7).unwrap();
+            let want = exact_vol(sr_big, sr_small, g);
+            assert!(
+                (got - want).abs() <= 1e-7 * want,
+                "{scale_name} g={g}: vol={got} vs want={want}"
+            );
+            if let Err(msg) = check_cut_plane(&res, [0.0; 3], [0.0, 1.0, 0.0], g) {
+                failures.push(format!("{scale_name} g={g}: {msg}"));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32272 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
     );
 }
