@@ -164,6 +164,17 @@ pub fn prepare_unless_freeform(b: &Brep, opts: &Options, cancel: &dyn Fn() -> bo
     k::prepare_unless_freeform(b, &kernel_options(opts), cancel).map_err(error)
 }
 
+/// [`prepare_unless_freeform`] of `body`'s record. A body another kernel holds has its record
+/// made, and that read counted where this is asked from ([`crate::record_reads`]), until a kernel
+/// answers hidden lines of the bodies it holds itself.
+///
+/// # Errors
+/// As [`prepare_unless_freeform`].
+#[track_caller]
+pub fn prepare_body_unless_freeform(body: &crate::Body, opts: &Options, cancel: &dyn Fn() -> bool) -> Result<Option<Prepared>, HlrError> {
+    prepare_unless_freeform(body.record(), opts, cancel)
+}
+
 /// Apply the clips before tracing and resolving coincident hidden lines
 /// ([`solidcore_ops::hlr::clip_silhouettes`]).
 pub fn clip_silhouettes(prepared: &mut Prepared, clips: &[SilhouetteClip]) {
@@ -261,5 +272,34 @@ mod tests {
         let bounded = CurveAccuracy::Bounded { max_deviation_mm: 0.01 };
         assert_eq!(super::accuracy_on_paper(&frame, bounded), CurveAccuracy::Bounded { max_deviation_mm: 0.02 });
         assert_eq!(super::accuracy_on_paper(&frame, CurveAccuracy::Analytic), CurveAccuracy::Analytic);
+    }
+
+    /// A body another kernel holds is prepared from the record it exports, the same as
+    /// solidcore's body of that record, and the read is counted where the preparing was asked.
+    #[test]
+    fn a_held_body_is_prepared_from_its_record_counted_where_asked() {
+        use solidcraft_kernel_api::{BackendError, BackendId, Exported, HeldBody};
+        #[derive(Debug)]
+        struct Gives(solidcore_record::brep::Brep);
+        impl HeldBody for Gives {
+            fn backend(&self) -> BackendId {
+                BackendId("gives")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let solid = crate::box_solid(solidcore_record::Vec3::new(0.0, 0.0, 0.0), solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let held = crate::Body::held(std::sync::Arc::new(Gives(solid.record().clone())));
+        let opts = super::Options::default();
+        let want = super::prepare_unless_freeform(solid.record(), &opts, &|| false).unwrap().unwrap();
+        let got = super::prepare_body_unless_freeform(&held, &opts, &|| false).unwrap().unwrap();
+        let line = line!() - 1;
+        assert_eq!(got.report.edges, want.report.edges);
+        let here = crate::record_reads().sites.into_iter().find(|s| s.file == file!() && s.line == line);
+        assert!(here.is_some_and(|s| s.reads == 1), "the read is counted where it was asked");
     }
 }

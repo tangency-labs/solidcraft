@@ -167,15 +167,15 @@ const SAMPLES: u32 = 16;
 
 /// What a solver rolls over with: its filleted edge, the face of each rail's edge use, each
 /// rail's signed offset and the tangency tolerance.
-struct Inputs {
-    edge: EdgeId,
-    faces: [FaceId; 2],
-    offsets: [f64; 2],
-    tangency: f64,
+pub(super) struct Inputs {
+    pub(super) edge: EdgeId,
+    pub(super) faces: [FaceId; 2],
+    pub(super) offsets: [f64; 2],
+    pub(super) tangency: f64,
     /// A chamfer's linear section: it rolls over a smooth far edge only, never onto a sharp
     /// one, where a concave chamfer keeps the cliff edge and ends flush with the wall continued
     /// (docs/generic-blend.md §3.4).
-    chamfer: bool,
+    pub(super) chamfer: bool,
 }
 
 impl FilletSession<'_> {
@@ -474,7 +474,7 @@ impl FilletSession<'_> {
 
     /// The edge, faces, offsets and tangency of solver `id` when it is a constant round of
     /// circular section, or a chamfer's linear one, with an edge use on each side, else `None`.
-    fn rollover_inputs(&self, id: FilletSolverId) -> Result<Option<Inputs>> {
+    pub(super) fn rollover_inputs(&self, id: FilletSolverId) -> Result<Option<Inputs>> {
         let object = self.objects.solver(id)?;
         let base = object.base();
         // a chamfer is the linear section between the feet of the same point, a fixed offset
