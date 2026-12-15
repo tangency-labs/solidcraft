@@ -2098,6 +2098,39 @@ fn s2b_plane_intersections_global_closest_point_and_strict_branch_selection() {
         .is_err(),
         "collapsed line trim must be rejected"
     );
+    // A span longer than `tol` on a long line is kept: collapse is judged in model units, not
+    // by the line's parameter (an 80-long `[0, 1]` line puts a 5 tol span at 6.25e-7 in `t`).
+    let long = Curve::from(Line::from_points(
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(80.0, 0.0, 0.0),
+        3,
+    ));
+    let (short, short_ivl) = trim_curve_between_points(
+        &k,
+        &long,
+        long.natural_interval(),
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(10.0 + 5.0 * tol, 0.0, 0.0),
+        None,
+        tol,
+    )
+    .unwrap();
+    let s0 = short.evaluate_point(&k, short_ivl.min()).unwrap();
+    let s1 = short.evaluate_point(&k, short_ivl.max()).unwrap();
+    assert!(
+        (s0.distance(s1) - 5.0 * tol).abs() < 1e-9,
+        "{s0:?} -> {s1:?}"
+    );
+    assert!(trim_curve_between_points(
+        &k,
+        &long,
+        long.natural_interval(),
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(10.0 + 0.5 * tol, 0.0, 0.0),
+        None,
+        tol,
+    )
+    .is_err());
 
     // 7. Full-loop trim re-anchors a closed curve when the requested vertex sits off the seam.
     let top_v = Point3::new(0.0, r, 0.0);
@@ -6057,6 +6090,57 @@ fn slanted_l_sheet(k: &mut Kernel, slant: bool) -> Brep {
 /// has an L whose tops slant alike: there the rails cross the mitre at one point, which is the
 /// corner's vertex. (Whether the thickened solids' volumes are right is checked through
 /// Surface Offset's sheet route, #32027's second PR.)
+/// A corner step from a straight segment to an apex is a plane through the segment and the
+/// apex (tangency-labs/solidcraft#32027): its ruled net collapses a rail onto the apex, which
+/// the plane recogniser cannot read, so the plane is made from the three points. The plane's
+/// domain covers the triangle.
+#[test]
+fn s2c_corner_step_from_a_straight_segment_to_an_apex_is_a_plane() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::geom::vector2d::Point2;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::edges::{
+        build_corner_step_surface, CornerStepRail,
+    };
+    use solidcore::surface::surface::p2::SurfaceKind;
+    let k = Kernel::default();
+    let tol = 1e-6;
+    let (p0, p1, apex) = (
+        Point3::new(0.0, 0.0, 10.0),
+        Point3::new(2.0, 2.0, 10.0),
+        Point3::new(1.0, -1.0, 9.5),
+    );
+    let curve = Curve::from(Line::from_points(p0, p1, 3));
+    let segment = CornerStepRail::Segment {
+        interval: curve.natural_interval(),
+        curve,
+    };
+    for (one, two) in [
+        (segment.clone(), CornerStepRail::Apex(apex)),
+        (CornerStepRail::Apex(apex), segment),
+    ] {
+        let surface = build_corner_step_surface(&k, &one, &two, tol).unwrap();
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            panic!("{:?}", surface.kind());
+        };
+        let (o, n) = (plane.position().origin(), plane.position().z_axis());
+        for q in [p0, p1, apex] {
+            assert!((q - o).dot(n).abs() <= 1e-12, "{q:?} off the plane");
+        }
+        // unit scales: a point's (u, v) is its offset along the frame's axes
+        let dom = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let (x, y) = (plane.position().x_axis(), plane.position().y_axis());
+        for q in [p0, p1, apex] {
+            let uv = Point2::new((q - o).dot(x), (q - o).dot(y));
+            assert!(
+                dom.contains_point(uv, 0.0),
+                "{q:?} at {uv:?} outside {dom:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
     use solidcore::math::Point3;
