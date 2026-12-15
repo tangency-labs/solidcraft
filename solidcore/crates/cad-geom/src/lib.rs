@@ -81,7 +81,7 @@ pub mod prelude {
     pub use crate::vec_geom::Vec3Geom as _;
 }
 
-pub use aabb2::Aabb2;
+pub use aabb2::{Aabb2, EdgeSnap};
 pub use box2::Box2;
 pub use values::{Aabb3, UnitVec3};
 
