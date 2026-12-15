@@ -23,7 +23,10 @@
 //! checks and echoes them (`cmd/dock.rs`). FieldCraft draws into textures it shares with this
 //! window's GPU device, and gets the pointer and keys over the area it fills.
 //!
-//! Desktop only: the web has no child processes.
+//! In the browser FieldCraft is its own page in an `iframe` over the viewport (`WebDock`, which
+//! the web app gives), with its own ribbon and no 3D layer (docs/docking-protocol.md, "On the
+//! web"); its session agrees only the presentation, so `app.dock.close` and `app.dock.run`
+//! refuse there.
 
 use serde_json::Value;
 
@@ -48,6 +51,62 @@ pub fn app_info() -> craft_dock::AppInfo {
 pub struct State {
     #[cfg(not(target_arch = "wasm32"))]
     desktop: desktop::State,
+    #[cfg(target_arch = "wasm32")]
+    web: web::State,
+}
+
+/// The browser's docking, which the web app gives ([`crate::Services::web_dock`]): the other app's
+/// own page in an `iframe` of this page, offered the docking's port when it asks
+/// (docs/docking-protocol.md, "Transport › Web", "Web: the iframe").
+pub trait WebDock {
+    /// Load the other app's page, hidden, ready to hand it the port. Nothing while it is loaded.
+    fn open(&self) -> Result<(), String>;
+    /// Where the other app's page is.
+    fn state(&self) -> WebDockState;
+    /// Act on what the other app's session said since the last call (it ended, it closed). Called
+    /// every frame, shown or not; the session wakes the window when it says something.
+    fn update(&self);
+    /// Place it over a rectangle of this page, in CSS pixels (`[x, y, width, height]`); `scale` is
+    /// the device pixels in a CSS pixel and `dark` the host's theme, for the session's welcome.
+    fn place(&self, rect: [f32; 4], scale: f32, dark: bool);
+    /// This page's own overlays over the page (menus, dialogs, tooltips), in CSS pixels: the page
+    /// is clipped around them so they show; under a modal dialog it takes no pointer.
+    fn cover(&self, overlays: &[[f32; 4]], modal: bool);
+    /// Show or hide it; hidden, its page runs on.
+    fn show(&self, shown: bool);
+    /// Ask the other app to end (it keeps its work), then remove its page.
+    fn close(&self);
+    /// Run one of the other app's commands (feature `commands`), waiting at most `timeout`; returns
+    /// the request, whose answer [`WebDock::take_heard`] brings.
+    fn run(&self, run: craft_dock::commands::Run, timeout: std::time::Duration) -> Result<u64, String>;
+    /// Ask for the other app's catalogue, waiting at most `timeout`.
+    fn list_commands(&self, timeout: std::time::Duration) -> Result<u64, String>;
+    /// Ask the other app to stop request `req`; past `grace` it is settled as cancelled.
+    fn cancel_within(&self, req: u64, grace: std::time::Duration) -> Result<(), String>;
+    /// What the other app answered, and how far its work is, since the last call.
+    fn take_heard(&self) -> Vec<WebHeard>;
+}
+
+/// What the other app said about a request of [`WebDock`].
+#[derive(Debug)]
+pub enum WebHeard {
+    /// The reply of run `req`.
+    Ran { req: u64, result: Result<Value, craft_dock::envelope::Failure> },
+    /// The answer to catalogue request `req`.
+    Catalogue { req: u64, result: Result<craft_dock::commands::Catalogue, craft_dock::envelope::Failure> },
+    /// How far its work on a request is.
+    Progress(craft_dock::envelope::Progress),
+}
+
+/// Where the other app's page is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebDockState {
+    /// No page, or it is being closed.
+    Closed,
+    /// Loaded, docked or about to be.
+    Open,
+    /// It left (its session ended and docking it again failed), and why.
+    Left(String),
 }
 
 /// Whether the FieldCraft workspace is the one shown.
@@ -58,10 +117,7 @@ pub fn active(app: &SolveApp) -> bool {
         state.shown && state.hosted.is_some()
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        false
-    }
+    web::active(app)
 }
 
 /// The workspace's options while it is shown: open FieldCraft in a window of its own, or dock it
@@ -85,10 +141,7 @@ pub(crate) fn enter(app: &mut SolveApp) -> Result<(), String> {
         desktop::enter(app)
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        Err("FieldCraft opens inside SolidCraft only in the desktop app".to_owned())
-    }
+    web::enter(app)
 }
 
 /// The Workspace menu's Simulation row (`id` and label), when FieldCraft is on this computer.
@@ -98,10 +151,7 @@ pub(crate) fn menu_rows(app: &SolveApp) -> Vec<(String, String)> {
         desktop::menu_rows(app)
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        Vec::new()
-    }
+    web::menu_rows(app)
 }
 
 /// The workspace id shown now ([`WORKSPACE`]), while the Simulation workspace is.
@@ -111,10 +161,7 @@ pub(crate) fn current_id(app: &SolveApp) -> Option<String> {
         desktop::current_id(app)
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        None
-    }
+    web::active(app).then(|| WORKSPACE.to_owned())
 }
 
 /// The workspace's name in the switcher and the menu.
@@ -129,7 +176,7 @@ pub(crate) fn hide(app: &mut SolveApp) {
         app.dock_workspace.desktop.shown = false;
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = app;
+    web::hide(app);
 }
 
 /// The user saved: the app running inside saves its own work too.
@@ -158,10 +205,7 @@ pub(crate) fn command(app: &mut SolveApp, command: &str, v: Value) -> Result<Val
         desktop::command(app, command, v)
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (app, v);
-        Err(format!("{command}: another app opens inside SolidCraft only in the desktop app"))
-    }
+    web::command(app, command, v)
 }
 
 /// Delegate control request `req` (`app.dock.run`, `app.dock.commands`, a move `app.dock.undock` or
@@ -181,10 +225,7 @@ pub(crate) fn start_control(
         desktop::start_control(app, id, params, roots, level, req)
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (app, params, roots, level, req);
-        Err(format!("{id}: another app opens inside SolidCraft only in the desktop app"))
-    }
+    web::start_control(app, id, params, roots, level, req)
 }
 
 /// Every frame, shown or not: keep the window's context (the other app's messages wake it from
@@ -193,7 +234,9 @@ pub(crate) fn frame(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     desktop::frame(app, ctx);
     #[cfg(target_arch = "wasm32")]
-    let _ = (app, ctx);
+    {
+        web::frame(app, ctx);
+    }
 }
 
 /// The workspace's ribbon, beside the switcher: FieldCraft's own, which SolidCraft places there.
@@ -218,7 +261,179 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     #[cfg(not(target_arch = "wasm32"))]
     desktop::show(app, ui);
     #[cfg(target_arch = "wasm32")]
-    let _ = (app, ui);
+    web::show(app, ui);
+}
+
+/// Control requests delegated to the app inside (`app.dock.run`, `app.dock.commands`), the same
+/// on the desktop and the web: only how a request reaches the app differs ([`Inside`]).
+mod delegate {
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use crate::SolveApp;
+
+    /// How a request reaches the app inside: its process on the desktop, its page on the web.
+    pub(super) trait Inside {
+        fn run(&mut self, run: craft_dock::commands::Run, timeout: Duration) -> Result<u64, String>;
+        fn list_commands(&mut self, timeout: Duration) -> Result<u64, String>;
+        fn cancel_within(&mut self, req: u64, grace: Duration) -> Result<(), String>;
+        /// Move the app into a window of its own, or back (`docked`): `app.dock.undock`,
+        /// `app.dock.dock`.
+        fn place(&mut self, docked: bool) -> Result<u64, String>;
+    }
+
+    /// A control request for the app inside, answered when the app answers.
+    pub(super) struct Asking {
+        /// Its key in the window's delegated requests.
+        key: u64,
+        /// The host's request to the app.
+        req: u64,
+        command: &'static str,
+        /// The engine's reply to the request, which the app's answer completes.
+        echo: Value,
+        /// The level the caller's params were checked at, which the reply names.
+        param_check: Option<&'static str>,
+    }
+
+    /// How long `app.dock.commands` waits for the inside app's catalogue.
+    const LIST_WAIT: Duration = Duration::from_secs(30);
+
+    /// Delegate control request `req` (`id` with `params`) to the app `label` reached through
+    /// `inside`, its files kept to `roots` and its params checked at `level`; `wake` wakes the window
+    /// when the request is cancelled. Returns what waits for the app's answer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start(
+        app: &mut SolveApp,
+        inside: &mut dyn Inside,
+        label: &str,
+        id: &'static str,
+        params: Value,
+        roots: Option<Vec<String>>,
+        level: Option<solidcraft_engine::schema::ParamCheck>,
+        req: &crate::control::ControlRequest,
+        wake: Option<egui::Context>,
+    ) -> Result<Asking, String> {
+        // What the engine checks (at the caller's level) and echoes, which the app's answer completes.
+        let own = app.session.param_check;
+        if let Some(level) = level {
+            app.session.param_check = level;
+        }
+        let echo = app.session.execute(id, &params);
+        app.session.param_check = own;
+        let echo = echo.map_err(|e| e.to_string())?;
+        let asked = match id {
+            "app.dock.undock" | "app.dock.dock" => inside.place(id == "app.dock.dock"),
+            "app.dock.run" => {
+                let run = craft_dock::commands::Run {
+                    name: echo.get("command").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    params: echo.get("params").cloned().unwrap_or(Value::Null),
+                    // Every control request is an agent's or a script's; SolidCraft counts them as an agent's.
+                    origin: Some(craft_dock::commands::Origin::Agent),
+                    roots,
+                };
+                let timeout = params.get("timeout_ms").and_then(Value::as_u64).map(Duration::from_millis);
+                inside.run(run, timeout.map_or(solidcraft_control::LONG_WAIT, |t| t.min(solidcraft_control::LONG_WAIT)))
+            }
+            _ => inside.list_commands(LIST_WAIT),
+        };
+        let asked = asked.map_err(|e| format!("{id}: {label}: {e}"))?;
+        let what = format!("{label}: {}", echo.get("command").and_then(Value::as_str).unwrap_or(id));
+        let key = app.delegated.hand(req, what, move || {
+            if let Some(ctx) = &wake {
+                ctx.request_repaint();
+            }
+        });
+        Ok(Asking { key, req: asked, command: id, echo, param_check: level.map(|level| level.name()) })
+    }
+
+    /// Answer the control request in `asking` waiting for request `req`'s answer, if one is: the
+    /// engine's reply, completed with what the app `label` answered.
+    pub(super) fn answer(
+        delegated: &mut solidcraft_control::Delegations,
+        asking: &mut Vec<Asking>,
+        label: &str,
+        req: u64,
+        answer: Result<(&str, Value), craft_dock::envelope::Failure>,
+    ) -> bool {
+        let Some(index) = asking.iter().position(|asking| asking.req == req) else { return false };
+        let Asking { key, command, mut echo, param_check, .. } = asking.remove(index);
+        let mut response = match answer {
+            Ok((field, value)) => {
+                if let Some(fields) = echo.as_object_mut() {
+                    fields.insert(field.into(), value);
+                }
+                json!({"ok": true, "result": echo})
+            }
+            Err(failure) => json!({"ok": false, "error": format!("{command}: {label}: {failure}"), "failure": failure}),
+        };
+        if let (Some(level), Some(fields)) = (param_check, response.as_object_mut()) {
+            fields.insert("param_check".into(), json!(level));
+        }
+        delegated.answer(key, response)
+    }
+
+    /// Whether a control request in `asking` waits for the app's answer to request `req`.
+    pub(super) fn waits(asking: &[Asking], req: u64) -> bool {
+        asking.iter().any(|asking| asking.req == req)
+    }
+
+    /// The app's progress on a request, for the control request waiting for it; the progress when
+    /// none in `asking` waits for it.
+    pub(super) fn progress(
+        delegated: &mut solidcraft_control::Delegations,
+        asking: &[Asking],
+        progress: craft_dock::envelope::Progress,
+    ) -> Option<craft_dock::envelope::Progress> {
+        let Some(asking) = asking.iter().find(|asking| asking.req == progress.req) else { return Some(progress) };
+        let craft_dock::envelope::Progress { done, total, message, .. } = progress;
+        delegated.report(asking.key, solidcraft_control::Progress { done, total, message });
+        None
+    }
+
+    /// Answer each control request still waiting for the app `label`: it will not answer, as it
+    /// `why`.
+    pub(super) fn unanswered(delegated: &mut solidcraft_control::Delegations, asking: &mut Vec<Asking>, label: &str, why: &str) {
+        for asking in asking.drain(..) {
+            delegated.answer(asking.key, json!({"ok": false, "error": format!("{}: {label} {why}", asking.command)}));
+        }
+    }
+
+    /// Tell the app to stop each request the control channel or the operations panel cancelled;
+    /// one it does not stop within [`craft_dock::session::CANCEL_GRACE`] is answered as cancelled.
+    /// A move into the app's own window that is stopped is undone, as one that times out is: the
+    /// app is docked back, and the request answered as stopped.
+    pub(super) fn cancel_stopped(
+        delegated: &mut solidcraft_control::Delegations,
+        asking: &mut Vec<Asking>,
+        inside: &mut dyn Inside,
+        label: &str,
+        ctx: &egui::Context,
+    ) {
+        let mut at = 0;
+        while let Some(open) = asking.get(at) {
+            if !delegated.take_stop(open.key) {
+                at += 1;
+                continue;
+            }
+            match open.command {
+                "app.dock.undock" => {
+                    let Asking { key, command, .. } = asking.remove(at);
+                    let undone = inside.place(true).map_or_else(|e| format!("; it was not docked back: {e}"), |_| String::new());
+                    delegated.answer(key, json!({"ok": false, "error": format!("{command}: stopped{undone}")}));
+                    continue;
+                }
+                // A move back has nothing to undo: it is answered once it is done.
+                "app.dock.dock" => {}
+                _ => match inside.cancel_within(open.req, craft_dock::session::CANCEL_GRACE) {
+                    // The frame after the grace settles it, should nothing else wake the window.
+                    Ok(()) => ctx.request_repaint_after(craft_dock::session::CANCEL_GRACE),
+                    Err(e) => log::warn!("dock: {label}'s {} was not cancelled: {e}", open.command),
+                },
+            }
+            at += 1;
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -248,17 +463,34 @@ mod desktop {
         said: Vec<(String, bool)>,
     }
 
-    /// A control request for the app inside, answered when the app answers.
-    struct Asking {
-        /// Its key in the window's delegated requests.
-        key: u64,
-        /// The host's request to the app.
-        req: u64,
-        command: &'static str,
-        /// The engine's reply to the request, which the app's answer completes.
-        echo: Value,
-        /// The level the caller's params were checked at, which the reply names.
-        param_check: Option<&'static str>,
+    /// The app's process, as the delegated control requests reach it, and where its panel was last
+    /// shown, where its own window opens.
+    struct Desktop<'a> {
+        host: &'a mut Host,
+        panel_at: Option<egui::Rect>,
+    }
+
+    impl super::delegate::Inside for Desktop<'_> {
+        fn run(&mut self, run: craft_dock::commands::Run, timeout: std::time::Duration) -> Result<u64, String> {
+            self.host.run(run, Some(timeout)).map_err(|e| e.to_string())
+        }
+
+        fn list_commands(&mut self, timeout: std::time::Duration) -> Result<u64, String> {
+            self.host.list_commands(Some(timeout)).map_err(|e| e.to_string())
+        }
+
+        fn cancel_within(&mut self, req: u64, grace: std::time::Duration) -> Result<(), String> {
+            self.host.cancel_within(req, grace).map(|_| ()).map_err(|e| e.to_string())
+        }
+
+        fn place(&mut self, docked: bool) -> Result<u64, String> {
+            let moved = if docked {
+                self.host.dock()
+            } else {
+                self.host.undock(self.panel_at.map(|rect| [rect.min.x, rect.min.y, rect.width(), rect.height()]))
+            };
+            moved.map_err(|e| e.to_string())
+        }
     }
 
     pub(super) struct Hosted {
@@ -286,7 +518,7 @@ mod desktop {
         /// The app's runs of SolidCraft's commands, waiting for this frame (feature `commands`).
         guest_runs: Vec<(u64, String, Value)>,
         /// The control channel's requests for the app, waiting for its answers.
-        asking: Vec<Asking>,
+        asking: Vec<super::delegate::Asking>,
         /// Whether each command offered to the app can run, as last told to it.
         offered_enabled: Option<Vec<craft_dock::commands::Enabled>>,
         /// A design changed while the app's workspace is hidden, and since when it has held still:
@@ -301,8 +533,8 @@ mod desktop {
     impl Hosted {
         /// Move the app into a window of its own, where its panel was, or back into this window
         /// (feature `undock`). Returns the request, whose answer comes as an event.
-        fn place(&mut self, docked: bool) -> craft_dock::Result<u64> {
-            if docked { self.host.dock() } else { self.host.undock(self.panel_at.map(|rect| [rect.min.x, rect.min.y, rect.width(), rect.height()])) }
+        fn place(&mut self, docked: bool) -> Result<u64, String> {
+            super::delegate::Inside::place(&mut Desktop { host: &mut self.host, panel_at: self.panel_at }, docked)
         }
     }
 
@@ -467,111 +699,32 @@ mod desktop {
         level: Option<solidcraft_engine::schema::ParamCheck>,
         req: &crate::control::ControlRequest,
     ) -> Result<(), String> {
-        // What the engine checks (at the caller's level) and echoes, which the app's answer completes.
-        let own = app.session.param_check;
-        if let Some(level) = level {
-            app.session.param_check = level;
-        }
-        let echo = app.session.execute(id, &params);
-        app.session.param_check = own;
-        let echo = echo.map_err(|e| e.to_string())?;
-        let Some(hosted) = &mut app.dock_workspace.desktop.hosted else {
+        let Some(mut hosted) = app.dock_workspace.desktop.hosted.take() else {
             return Err(format!("{id}: no app is open inside SolidCraft (app.dock.open first)"));
         };
         let label = hosted.known.label;
-        let asked = match id {
-            "app.dock.undock" | "app.dock.dock" => hosted.place(id == "app.dock.dock"),
-            "app.dock.run" => {
-                let run = craft_dock::commands::Run {
-                    name: echo.get("command").and_then(Value::as_str).unwrap_or_default().to_owned(),
-                    params: echo.get("params").cloned().unwrap_or(Value::Null),
-                    // Every control request is an agent's or a script's; SolidCraft counts them as an agent's.
-                    origin: Some(craft_dock::commands::Origin::Agent),
-                    roots,
-                };
-                let timeout = params.get("timeout_ms").and_then(Value::as_u64).map(std::time::Duration::from_millis);
-                hosted.host.run(run, Some(timeout.map_or(solidcraft_control::LONG_WAIT, |t| t.min(solidcraft_control::LONG_WAIT))))
-            }
-            _ => hosted.host.list_commands(Some(LIST_WAIT)),
-        };
-        let asked = asked.map_err(|e| format!("{id}: {label}: {e}"))?;
-        let what = format!("{label}: {}", echo.get("command").and_then(Value::as_str).unwrap_or(id));
-        let ctx = app.dock_workspace.desktop.ctx.clone();
-        let key = app.delegated.hand(req, what, move || {
-            if let Some(ctx) = &ctx {
-                ctx.request_repaint();
-            }
-        });
-        if let Some(hosted) = &mut app.dock_workspace.desktop.hosted {
-            hosted.asking.push(Asking { key, req: asked, command: id, echo, param_check: level.map(|level| level.name()) });
-        }
-        Ok(())
+        let wake = app.dock_workspace.desktop.ctx.clone();
+        let mut inside = Desktop { host: &mut hosted.host, panel_at: hosted.panel_at };
+        let started = super::delegate::start(app, &mut inside, label, id, params, roots, level, req, wake);
+        let result = started.map(|asking| hosted.asking.push(asking));
+        app.dock_workspace.desktop.hosted = Some(hosted);
+        result
     }
 
     /// Answer each control request still waiting for the app: it will not answer, as it `why`.
     fn unanswered(delegated: &mut solidcraft_control::Delegations, hosted: &mut Hosted, why: &str) {
-        for asking in hosted.asking.drain(..) {
-            delegated.answer(asking.key, json!({"ok": false, "error": format!("{}: {} {why}", asking.command, hosted.known.label)}));
-        }
+        super::delegate::unanswered(delegated, &mut hosted.asking, hosted.known.label, why);
     }
 
-    /// Tell the app to stop each request the control channel or the operations panel cancelled;
-    /// one it does not stop within [`craft_dock::session::CANCEL_GRACE`] is answered as cancelled.
-    /// A move into the app's own window that is stopped is undone, as one that times out is: the
-    /// app is docked back, and the request answered as stopped.
-    fn cancel_stopped(delegated: &mut solidcraft_control::Delegations, hosted: &mut Hosted, ctx: &egui::Context) {
-        let mut at = 0;
-        while let Some(asking) = hosted.asking.get(at) {
-            if !delegated.take_stop(asking.key) {
-                at += 1;
-                continue;
-            }
-            match asking.command {
-                "app.dock.undock" => {
-                    let Asking { key, command, .. } = hosted.asking.remove(at);
-                    let undone = hosted.place(true).map_or_else(|e| format!("; it was not docked back: {e}"), |_| String::new());
-                    delegated.answer(key, json!({"ok": false, "error": format!("{command}: stopped{undone}")}));
-                    continue;
-                }
-                // A move back has nothing to undo: it is answered once it is done.
-                "app.dock.dock" => {}
-                _ => match hosted.host.cancel_within(asking.req, craft_dock::session::CANCEL_GRACE) {
-                    // The frame after the grace settles it, should nothing else wake the window.
-                    Ok(_) => ctx.request_repaint_after(craft_dock::session::CANCEL_GRACE),
-                    Err(e) => log::warn!("dock: {}'s {} was not cancelled: {e}", hosted.known.label, asking.command),
-                },
-            }
-            at += 1;
-        }
-    }
-
-    /// Answer the control request waiting for request `req`'s answer, if one is: the engine's
-    /// reply, completed with what the app answered.
+    /// Answer the control request waiting for request `req`'s answer, if one is.
     fn answer_asking(
         delegated: &mut solidcraft_control::Delegations,
         hosted: &mut Hosted,
         req: u64,
         answer: Result<(&str, Value), craft_dock::envelope::Failure>,
     ) -> bool {
-        let Some(index) = hosted.asking.iter().position(|asking| asking.req == req) else { return false };
-        let Asking { key, command, mut echo, param_check, .. } = hosted.asking.remove(index);
-        let mut response = match answer {
-            Ok((field, value)) => {
-                if let Some(fields) = echo.as_object_mut() {
-                    fields.insert(field.into(), value);
-                }
-                json!({"ok": true, "result": echo})
-            }
-            Err(failure) => json!({"ok": false, "error": format!("{command}: {}: {failure}", hosted.known.label), "failure": failure}),
-        };
-        if let (Some(level), Some(fields)) = (param_check, response.as_object_mut()) {
-            fields.insert("param_check".into(), json!(level));
-        }
-        delegated.answer(key, response)
+        super::delegate::answer(delegated, &mut hosted.asking, hosted.known.label, req, answer)
     }
-
-    /// How long `app.dock.commands` waits for the inside app's catalogue.
-    const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// The commands SolidCraft lets the app inside run (feature `commands`,
     /// [`solidcraft_engine::CommandSpec::docked_app_may_run`]). Their fixed parts are made once;
@@ -689,7 +842,8 @@ mod desktop {
         offer_commands(app);
         run_for_guest(app);
         if let Some(hosted) = &mut app.dock_workspace.desktop.hosted {
-            cancel_stopped(&mut app.delegated, hosted, ctx);
+            let mut inside = Desktop { host: &mut hosted.host, panel_at: hosted.panel_at };
+            super::delegate::cancel_stopped(&mut app.delegated, &mut hosted.asking, &mut inside, hosted.known.label, ctx);
         }
         share_look(app);
         if !shown {
@@ -913,7 +1067,7 @@ mod desktop {
                 // The answer to a control request's move completes its reply; one the window made
                 // itself says only a refusal.
                 HostEvent::Undocked { req, result } | HostEvent::Docked { req, result } => {
-                    if hosted.asking.iter().any(|asking| asking.req == req) {
+                    if super::delegate::waits(&hosted.asking, req) {
                         let undocked = hosted.host.is_undocked();
                         answer_asking(delegated, hosted, req, result.map(|()| ("undocked", json!(undocked))));
                     } else if let Err(failure) = result {
@@ -928,10 +1082,7 @@ mod desktop {
                 }
                 // A control request's progress goes to it: an `app.dock.run`'s, or an agent's tool call's.
                 HostEvent::Progress(progress) => {
-                    if let Some(asking) = hosted.asking.iter().find(|asking| asking.req == progress.req) {
-                        let craft_dock::envelope::Progress { done, total, message, .. } = progress;
-                        delegated.report(asking.key, solidcraft_control::Progress { done, total, message });
-                    } else {
+                    if let Some(progress) = super::delegate::progress(delegated, &hosted.asking, progress) {
                         hosted.agents.progress(delegated, progress);
                     }
                 }
@@ -1223,6 +1374,210 @@ mod desktop {
             for left in ["view.next_tab", "view.previous_tab", "view.layout", "view.toolbar_reset_all", "document.close", "view.frame"] {
                 assert!(!offered.contains(&left), "{left} is not offered");
             }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use serde_json::{Value, json};
+
+    use super::{WebDockState, WebHeard};
+    use crate::SolveApp;
+
+    #[derive(Default)]
+    pub(super) struct State {
+        /// Whether the workspace is the one shown (the page runs on, hidden, when it is not).
+        shown: bool,
+        asking: Vec<super::delegate::Asking>,
+        /// The window's context, which a delegated request wakes.
+        ctx: Option<egui::Context>,
+        /// The overlays and the modal flag last given to the page, so it is clipped only on a
+        /// change.
+        covered: (Vec<[f32; 4]>, bool),
+    }
+
+    /// Every frame: what the app's session said (it ended, it closed), the answers and progress
+    /// of the control requests delegated to the app, and their cancels.
+    pub(super) fn frame(app: &mut SolveApp, ctx: &egui::Context) {
+        app.dock_workspace.web.ctx = Some(ctx.clone());
+        let Some(dock) = app.services.web_dock.as_deref() else { return };
+        dock.update();
+        let label = super::LABEL;
+        let web = &mut app.dock_workspace.web;
+        for heard in dock.take_heard() {
+            match heard {
+                WebHeard::Ran { req, result } => {
+                    if !super::delegate::answer(&mut app.delegated, &mut web.asking, label, req, result.map(|value| ("result", value))) {
+                        log::warn!("dock: {label} answered command request {req}, which nobody waits for");
+                    }
+                }
+                WebHeard::Catalogue { req, result } => {
+                    let answer = result.map(|catalogue| ("commands", json!(catalogue.commands)));
+                    if !super::delegate::answer(&mut app.delegated, &mut web.asking, label, req, answer) {
+                        log::warn!("dock: {label} sent its catalogue for request {req}, which nobody waits for");
+                    }
+                }
+                WebHeard::Progress(progress) => super::delegate::progress(&mut app.delegated, &web.asking, progress),
+            }
+        }
+        super::delegate::cancel_stopped(&mut app.delegated, &mut web.asking, &mut Page(dock), label, ctx);
+        if dock.state() != WebDockState::Open {
+            super::delegate::unanswered(&mut app.delegated, &mut web.asking, label, "is not open");
+        }
+    }
+
+    /// The app's page, as the delegated control requests reach it.
+    struct Page<'a>(&'a dyn super::WebDock);
+
+    impl super::delegate::Inside for Page<'_> {
+        fn run(&mut self, run: craft_dock::commands::Run, timeout: std::time::Duration) -> Result<u64, String> {
+            self.0.run(run, timeout)
+        }
+
+        fn list_commands(&mut self, timeout: std::time::Duration) -> Result<u64, String> {
+            self.0.list_commands(timeout)
+        }
+
+        fn cancel_within(&mut self, req: u64, grace: std::time::Duration) -> Result<(), String> {
+            self.0.cancel_within(req, grace)
+        }
+
+        fn place(&mut self, _docked: bool) -> Result<u64, String> {
+            Err("an app inside the web app has no window of its own".into())
+        }
+    }
+
+    /// Hand `app.dock.run` or `app.dock.commands` to the app inside, answered when it answers
+    /// ([`super::delegate`]), as the desktop does.
+    pub(super) fn start_control(
+        app: &mut SolveApp,
+        id: &'static str,
+        params: Value,
+        roots: Option<Vec<String>>,
+        level: Option<solidcraft_engine::schema::ParamCheck>,
+        req: &crate::control::ControlRequest,
+    ) -> Result<(), String> {
+        let Some(dock) = app.services.web_dock.take() else {
+            return Err(format!("{id}: this page cannot open {}", super::LABEL));
+        };
+        let started = if dock.state() == WebDockState::Open {
+            let wake = app.dock_workspace.web.ctx.clone();
+            super::delegate::start(app, &mut Page(dock.as_ref()), super::LABEL, id, params, roots, level, req, wake)
+        } else {
+            Err(format!("{id}: {} is not open inside SolidCraft (app.dock.open first)", super::LABEL))
+        };
+        app.services.web_dock = Some(dock);
+        started.map(|asking| app.dock_workspace.web.asking.push(asking))
+    }
+
+    fn state(app: &SolveApp) -> WebDockState {
+        app.services.web_dock.as_ref().map_or(WebDockState::Closed, |dock| dock.state())
+    }
+
+    pub(super) fn active(app: &SolveApp) -> bool {
+        app.dock_workspace.web.shown && state(app) != WebDockState::Closed
+    }
+
+    pub(super) fn enter(app: &mut SolveApp) -> Result<(), String> {
+        app.run("app.dock.open", json!({})).map(|_| ())
+    }
+
+    pub(super) fn menu_rows(app: &SolveApp) -> Vec<(String, String)> {
+        if app.services.web_dock.is_some() { vec![(super::WORKSPACE.to_owned(), super::switcher_name())] } else { Vec::new() }
+    }
+
+    pub(super) fn hide(app: &mut SolveApp) {
+        app.dock_workspace.web.shown = false;
+        if let Some(dock) = &app.services.web_dock {
+            dock.show(false);
+        }
+    }
+
+    pub(super) fn command(app: &mut SolveApp, command: &str, v: Value) -> Result<Value, String> {
+        let dock = app.services.web_dock.as_ref().ok_or_else(|| format!("{command}: this page cannot open FieldCraft"))?;
+        match command {
+            "app.dock.open" => {
+                dock.open().map_err(|e| format!("{command}: {e}"))?;
+                app.dock_workspace.web.shown = true;
+                Ok(v)
+            }
+            "app.dock.close" => {
+                dock.close();
+                app.dock_workspace.web.shown = false;
+                Ok(v)
+            }
+            other => Err(format!("{other}: not in the browser")),
+        }
+    }
+
+    /// The page goes over the part of the viewport SolidCraft's cards, panels and bars leave
+    /// uncovered: they are drawn in SolidCraft's canvas, under the `iframe`. SolidCraft's menus,
+    /// dialogs and tooltips over the page are cut out of it, so they show.
+    pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        app.viewport.rect = Some(rect);
+        let free = crate::viewport_layout::free_rect(rect, &crate::shell::persistent_rects(app));
+        let t = solidcraft_theme::Tokens::get();
+        solidcraft_viewport_egui::paint_background(ui.painter(), rect, t.viewport_top, t.viewport_middle, t.viewport_bottom);
+        if let WebDockState::Left(reason) = state(app) {
+            left(app, ui, rect, &reason);
+            return;
+        }
+        let Some(dock) = &app.services.web_dock else { return };
+        if !free.is_positive() {
+            // The cards cover the whole viewport: nothing of the page would show.
+            dock.show(false);
+            return;
+        }
+        // A point is `zoom_factor` CSS pixels: eframe's web runner takes the device's pixel ratio
+        // as the native scale.
+        let css = ui.ctx().zoom_factor();
+        let device = ui.ctx().pixels_per_point() / css;
+        let page = |r: egui::Rect| [r.left() * css, r.top() * css, r.width() * css, r.height() * css];
+        dock.place(page(free), device, ui.visuals().dark_mode);
+        let (overlays, modal) = overlays(ui.ctx(), free);
+        let covered = (overlays.iter().copied().map(page).collect::<Vec<_>>(), modal);
+        if covered != app.dock_workspace.web.covered {
+            dock.cover(&covered.0, covered.1);
+            app.dock_workspace.web.covered = covered;
+        }
+        dock.show(true);
+    }
+
+    /// SolidCraft's areas drawn above the view that meet `over` (popups, menus, tooltips, windows,
+    /// the pop-out ribbon), from the last frame, in a stable order; and whether a modal is open.
+    fn overlays(ctx: &egui::Context, over: egui::Rect) -> (Vec<egui::Rect>, bool) {
+        ctx.memory(|memory| {
+            let mut rects: Vec<egui::Rect> = memory
+                .areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|layer| layer.order > egui::Order::Background)
+                .filter_map(|layer| memory.area_rect(layer.id))
+                .filter(|r| r.is_positive() && r.intersects(over))
+                .collect();
+            rects.sort_by(|a, b| {
+                (a.min.x, a.min.y, a.max.x, a.max.y).partial_cmp(&(b.min.x, b.min.y, b.max.x, b.max.y)).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            rects.dedup();
+            (rects, memory.top_modal_layer().is_some())
+        })
+    }
+
+    /// The other app left: say why and offer to open it again.
+    fn left(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, reason: &str) {
+        let label = super::LABEL;
+        let mut again = false;
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("dock-workspace-left").max_rect(rect));
+        child.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() / 3.0);
+            ui.label(tr!("ui.dock_stopped", app = label, reason = reason));
+            ui.add_space(8.0);
+            again = crate::ui_kit::button(ui, tr!("ui.dock_restart", app = label), crate::ui_kit::Button::Primary).clicked();
+        });
+        if again && let Err(error) = app.run("app.dock.open", json!({})) {
+            app.set_status(error, true);
         }
     }
 }
