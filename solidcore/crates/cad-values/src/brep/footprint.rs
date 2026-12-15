@@ -9,7 +9,7 @@
 use std::mem::size_of;
 
 use super::sweep::{SweepDefinition, SweepMotion};
-use super::{Brep, Curve, Curve2, Face, Loop, Shell, Surface, blend};
+use super::{blend, Brep, Curve, Curve2, Face, Loop, Shell, Surface};
 
 /// The bytes a list of `T` holds on the heap, by its capacity.
 fn list<T>(v: &Vec<T>) -> usize {

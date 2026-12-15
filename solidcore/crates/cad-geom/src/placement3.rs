@@ -190,7 +190,11 @@ pub fn arc_extremes(start: Vec3, through: Vec3, end: Vec3) -> Vec<Vec3> {
     let tau = std::f64::consts::TAU;
     let sweep = {
         let a = dot(cross(u, w), n).det_atan2(dot(u, w));
-        if a <= 0.0 { a + tau } else { a }
+        if a <= 0.0 {
+            a + tau
+        } else {
+            a
+        }
     };
     // A coordinate along the arc is `c + u cos t + v sin t`, so it turns where tan t = v / u.
     for (ux, vx) in [(u.x, v.x), (u.y, v.y), (u.z, v.z)] {

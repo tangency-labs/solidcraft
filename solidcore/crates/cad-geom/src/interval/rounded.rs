@@ -31,13 +31,21 @@ pub fn gamma(n: usize) -> f64 {
 /// `std::min(a, b)`: `(b < a) ? b : a` (a NaN `a` is kept).
 #[inline]
 pub fn cmin(a: f64, b: f64) -> f64 {
-    if b < a { b } else { a }
+    if b < a {
+        b
+    } else {
+        a
+    }
 }
 
 /// `std::max(a, b)`: `(a < b) ? b : a` (a NaN `a` is kept).
 #[inline]
 pub fn cmax(a: f64, b: f64) -> f64 {
-    if a < b { b } else { a }
+    if a < b {
+        b
+    } else {
+        a
+    }
 }
 
 /// `sm_Dn`: moved down by twice the rounding error of an operation that gave `x`
@@ -142,7 +150,11 @@ fn grid_rounded(p: f64, e: f64) -> f64 {
     const INTEGER: f64 = 4_503_599_627_370_496.0;
     let n = (p + INTEGER) - INTEGER;
     if e != 0.0 && (p - n).abs() == 0.5 {
-        if e > 0.0 { p + 0.5 } else { p - 0.5 }
+        if e > 0.0 {
+            p + 0.5
+        } else {
+            p - 0.5
+        }
     } else {
         n
     }
@@ -831,7 +843,11 @@ mod tests {
         let bits = x.to_bits();
         let e = (bits >> 52) & 0x7ff;
         let f = bits & ((1 << 52) - 1);
-        if e == 0 { (f, 1) } else { (f | (1 << 52), e) }
+        if e == 0 {
+            (f, 1)
+        } else {
+            (f | (1 << 52), e)
+        }
     }
 
     /// The inverse of an odd `m` modulo `2^64` (Newton's iteration, each step doubling the
