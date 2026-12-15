@@ -908,6 +908,53 @@ fn an_extruded_box_shelled_closed_keeps_a_cavity_two_tolerances_thick() {
     assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
 }
 
+/// #33152: a rounded offset rounds a corner where four edges meet (it was refused: "the body
+/// built is not a manifold solid"). Everything within d = 1 of a convex polyhedron has the volume
+/// V + S d + sum over edges of L (theta / 2) d^2 + (4 pi / 3) d^3, theta the angle between the
+/// outward normals of the edge's two faces (Steiner's formula).
+///
+/// The square pyramid, base 8 x 8 in z = 0, apex (0, 0, 4): V = 8 * 8 * 4 / 3 = 256 / 3; four
+/// sides of base 8 and slant height 4 sqrt 2, so S = 64 + 64 sqrt 2; four base edges of length 8
+/// between the normals (0, 0, -1) and (1, 0, 1) / sqrt 2, theta = 3 pi / 4; four slant edges of
+/// length 4 sqrt 3 between (1, 0, 1) / sqrt 2 and (0, 1, 1) / sqrt 2, theta = pi / 3: 296.241298.
+///
+/// The octahedron |x| + |y| + |z| <= 4: V = 4 * 4^3 / 3 = 256 / 3; eight equilateral triangles of
+/// side 4 sqrt 2, S = 64 sqrt 3; twelve edges of length 4 sqrt 2 between normals whose dot
+/// product is 1 / 3: 242.153523.
+///
+/// The grown body's faces: one plane a face, one cylinder an edge, one ball piece a vertex.
+#[test]
+fn a_rounded_offset_rounds_corners_where_four_edges_meet() {
+    let n = |x: f64, y: f64, z: f64, d: f64| {
+        let l = (x * x + y * y + z * z).sqrt();
+        HalfSpace { n: Vec3::new(x / l, y / l, z / l), d: d / l }
+    };
+    let ball = 4.0 * PI / 3.0;
+    let pyramid = [n(0.0, 0.0, -1.0, 0.0), n(1.0, 0.0, 1.0, 4.0), n(-1.0, 0.0, 1.0, 4.0), n(0.0, 1.0, 1.0, 4.0), n(0.0, -1.0, 1.0, 4.0)];
+    let pyramid_volume =
+        256.0 / 3.0 + (64.0 + 64.0 * 2f64.sqrt()) + 4.0 * 8.0 * (3.0 * PI / 4.0) / 2.0 + 4.0 * (4.0 * 3f64.sqrt()) * (PI / 3.0) / 2.0 + ball;
+    assert!((pyramid_volume - 296.241298).abs() < 1e-6, "{pyramid_volume}");
+    let mut octahedron = Vec::new();
+    for sx in [-1.0, 1.0] {
+        for sy in [-1.0, 1.0] {
+            for sz in [-1.0, 1.0] {
+                octahedron.push(n(sx, sy, sz, 4.0));
+            }
+        }
+    }
+    let octahedron_volume = 256.0 / 3.0 + 64.0 * 3f64.sqrt() + 12.0 * (4.0 * 2f64.sqrt()) * (1.0f64 / 3.0).det_acos() / 2.0 + ball;
+    assert!((octahedron_volume - 242.153523).abs() < 1e-6, "{octahedron_volume}");
+    for (name, faces, volume, counts) in
+        [("pyramid", &pyramid[..], pyramid_volume, [5, 8, 5]), ("octahedron", &octahedron[..], octahedron_volume, [8, 12, 6])]
+    {
+        let body = convex_polyhedron(faces).unwrap();
+        let grown = offset_solid(&body, 1.0, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let m = measure(&grown).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(rel(m.volume, volume) < 1e-9, "{name}: {} vs {volume}", m.volume);
+        assert_eq!(m.merged.faces, counts.iter().sum::<usize>(), "{name}: {:?}", m.merged.face_types);
+    }
+}
+
 /// #27213: a 60 x 40 x 25 block shelled closed with a wall of 12.49 keeps a sealed cavity
 /// 35.02 x 15.02 x 0.02 (it was refused as leaving no room): 60000 - 35.02 * 15.02 * 0.02 =
 /// 59989.479992, the cavity a void shell of its own. A wall of 12.5, half the height, closes the
