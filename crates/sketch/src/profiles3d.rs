@@ -196,7 +196,8 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
             .iter()
             .filter_map(|&(id, arc, a, b)| {
                 let fits = a != b && arc.radius.is_finite() && arc.radius > MERGE_TOL && on(arc.center) && edges_on.iter().any(|e| e.id == id);
-                let (parallel, against) = cad_geom::vector::parallel_sense(arc.normal.into(), plane_normal.into(), ARC_PLANE_DEG, cad_geom::vector::EFF_ZERO_SQ);
+                let (parallel, against) =
+                    cad_geom::vector::parallel_sense(arc.normal.into(), plane_normal.into(), ARC_PLANE_DEG, cad_geom::vector::EFF_ZERO_SQ);
                 (fits && parallel).then_some((id, arc, a, b, against?))
             })
             .collect();
