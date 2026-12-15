@@ -473,11 +473,11 @@ fn an_arc_slot_is_drawn_without_a_redundant_constraint() {
     }
 }
 
-/// The height of a line, as the sketch holds it.
+/// The height of a line, as the sketch measures it.
 fn line_height(sk: &solidcraft_sketch::Sketch, id: &str) -> f64 {
     let c = sk.curve_index(id).unwrap();
     let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[c].kind else { panic!() };
-    (sk.points[b].pos.y - sk.points[a].pos.y).abs()
+    solidcraft_sketch::measure_dimension(sk, &solidcraft_sketch::ConstraintKind::DistanceY { p: a, q: b, value: 0. }).unwrap().abs()
 }
 
 /// #32863: after a source dimension is deleted, the offset side still takes a driving
