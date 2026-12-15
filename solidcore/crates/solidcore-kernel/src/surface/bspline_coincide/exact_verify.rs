@@ -1102,7 +1102,7 @@ fn sort_and_dedup_exact(vals: &mut Vec<ExactRat>) -> Option<()> {
     // insertion sort before the dedup was quadratic in that input. Values are canonical, so
     // `Ordering::Equal` is the `==` the old dedup used.
     let mut out: Vec<ExactRat> = Vec::new();
-    for v in vals.drain(..) {
+    for v in core::mem::take(vals) {
         let (mut lo, mut hi) = (0, out.len());
         let mut found = false;
         while lo < hi {
