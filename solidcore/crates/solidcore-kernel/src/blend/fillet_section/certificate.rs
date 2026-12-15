@@ -1106,7 +1106,7 @@ pub(crate) fn gn_enclose_over_using(
     }
 }
 
-/// The feet over `at` (piecewise, no definitions, order `order_s` in s and 0 in tau) where
+/// The feet over `at` (piecewise, no definitions, order `order_s` in s and `n` in tau) where
 /// their first box crosses a face's knot line below [`FEET_BOX_CONTINUITY`] (T-4812): each
 /// face whose part of the box crosses such a line taken on the one polynomial piece the
 /// point `held` (its `(u, v)`) lies in, continued over the box; the other face as
@@ -1134,6 +1134,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     at: &SpanAt,
     r: [f64; 2],
     side: [f64; 2],
+    n: usize,
     order_s: usize,
     ends: [EndContinuation; 2],
     held: [[f64; 2]; 2],
@@ -1155,7 +1156,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     let [l0, l1] = low;
     let cells = [cell(n0, l0, u0, v0), cell(n1, l1, u1, v1)];
     match enclose_over_cells(
-        k, faces_n, leader_n, at, r, side, 0, order_s, None, None, ends, cells, None, false,
+        k, faces_n, leader_n, at, r, side, n, order_s, None, None, ends, cells, None, false,
     )? {
         Inner::Proved(e) => {
             let (enc, b) = *e;
@@ -2352,17 +2353,20 @@ fn piece_ahead(
 /// The fewest pieces a level has for [`PiecesAhead`] to work them out beside each other.
 const PIECES_AHEAD_FROM: usize = 2;
 
-/// The most pieces [`PiecesAhead`] works out together: about one round of the side-by-side
-/// workers, so a level that stops early (a piece not proved, or its least values over the
-/// target) throws away at most one round of pieces it never reaches.
-const PIECES_AHEAD_BATCH: usize = 8;
+/// The most pieces [`PiecesAhead`] works out together: one round of the side-by-side
+/// workers ([`crate::beside::one_round`]), so a level that stops early (a piece not proved,
+/// or its least values over the target) throws away at most one round of pieces it never
+/// reaches.
+fn pieces_ahead_batch() -> usize {
+    crate::beside::one_round()
+}
 
 /// A piece's enclosures worked out ahead, with the work it counted.
 type AheadMade = (Result<AheadPiece>, crate::kernel::Counted);
 
 /// Not upstream: the enclosures of a level's pieces ([`gn_certify_span_reusing`]) worked out
 /// ahead on worker threads beside each other ([`crate::beside::work_beside`]), a batch of up
-/// to [`PIECES_AHEAD_BATCH`] from the piece the level needs next. A piece's enclosures read
+/// to [`pieces_ahead_batch`] from the piece the level needs next. A piece's enclosures read
 /// the faces, the leader, the law and its two end stations alone, so a worker works out
 /// the ones the level would, bit for bit: the level takes them in its own order, adds the
 /// work each counted as it takes it, and decides every piece as before. The pieces of a
@@ -2383,14 +2387,15 @@ struct PiecesAhead<'a> {
 impl<'a> PiecesAhead<'a> {
     /// The ahead of a level of `pieces` pieces; working nothing out ahead where `allowed` is
     /// not, for fewer than [`PIECES_AHEAD_FROM`] pieces, or where the helper declines
-    /// ([`crate::beside::declines`]).
+    /// ([`crate::beside::declines_within`]: a span worked out ahead beside others shares its
+    /// pieces over the same workers, [`crate::beside::work_beside_within`]).
     fn new(
         k: &'a Kernel,
         pieces: usize,
         allowed: bool,
         work: &'a (dyn Fn(&Kernel, usize) -> Result<AheadPiece> + Sync + 'a),
     ) -> Self {
-        let on = allowed && pieces >= PIECES_AHEAD_FROM && !crate::beside::declines(k);
+        let on = allowed && pieces >= PIECES_AHEAD_FROM && !crate::beside::declines_within(k);
         Self {
             k,
             work,
@@ -2408,9 +2413,10 @@ impl<'a> PiecesAhead<'a> {
             return None;
         }
         if i < self.from || i >= self.from + self.held.len() {
-            let count = self.pieces.saturating_sub(i).min(PIECES_AHEAD_BATCH);
+            let count = self.pieces.saturating_sub(i).min(pieces_ahead_batch());
             let work = self.work;
-            let Some(made) = crate::beside::work_beside(self.k, count, |wk, j| work(wk, i + j))
+            let Some(made) =
+                crate::beside::work_beside_within(self.k, count, |wk, j| work(wk, i + j))
             else {
                 self.on = false;
                 return None;
@@ -2523,6 +2529,17 @@ pub struct GnVarying {
     /// ([`gn_certify_span`]: the union of its pieces' [`GnRowTerms::w`] at each level whose
     /// bound it returns); `[inf, -inf]` before any. Not upstream.
     pub w: [f64; 2],
+}
+
+impl GnVarying {
+    /// Takes in what `other`, a copy of this one that certified other spans, worked out: the
+    /// enclosures of I it computed that this one has not ([`GnAreaCells::absorb`]), and its
+    /// thumbweight's enclosure (the union). Not upstream.
+    pub fn absorb(&mut self, other: &GnVarying) {
+        self.cells.absorb(&other.cells);
+        let ([lo, hi], [olo, ohi]) = (self.w, other.w);
+        self.w = [cmin(lo, olo), cmax(hi, ohi)];
+    }
 }
 
 /// `sm_GnRowTerms`: the largest `|(sum_ik dg_ikj c'_ik)|` (`x`) and `|W_j|` (`y`),
@@ -3432,12 +3449,13 @@ type FeetMade = (Result<Option<Enclosure>>, crate::kernel::Counted);
 
 /// Not upstream: the feet's Taylor models of a level's pieces ([`take_tight`], each from the
 /// piece's inputs alone) worked out ahead on worker threads beside each other
-/// ([`crate::beside::work_beside`]), a batch of up to [`PIECES_AHEAD_BATCH`] of the pieces
+/// ([`crate::beside::work_beside`]), a batch of up to [`pieces_ahead_batch`] of the pieces
 /// `which` lists from the one the level needs next. A worker's are the ones the level would
 /// take, bit for bit: the level takes them in its own order, adds the work each counted as
 /// it takes it, and decides every piece as before; those past a piece where it stops are
 /// dropped, their work not counted. Nothing is worked out ahead for fewer than
-/// [`PIECES_AHEAD_FROM`] pieces or where the helper declines ([`crate::beside::declines`]).
+/// [`PIECES_AHEAD_FROM`] pieces or where the helper declines
+/// ([`crate::beside::declines_within`], as for [`PiecesAhead`]).
 struct FeetAhead<'a, 'l> {
     k: &'a Kernel,
     ft: FeetTm<'a, 'l>,
@@ -3451,8 +3469,9 @@ impl<'a, 'l> FeetAhead<'a, 'l> {
     fn new<'c: 'a>(k: &'a Kernel, fc: &FeetCtx<'c, 'l>, which: Vec<usize>) -> Self {
         // a blend by its definition caches the stations it solves in its own copy, one
         // for the span: its models are taken in the level's order, not ahead
-        let on =
-            which.len() >= PIECES_AHEAD_FROM && fc.defs.is_none() && !crate::beside::declines(k);
+        let on = which.len() >= PIECES_AHEAD_FROM
+            && fc.defs.is_none()
+            && !crate::beside::declines_within(k);
         Self {
             k,
             ft: FeetTm::of(fc),
@@ -3474,11 +3493,11 @@ impl<'a, 'l> FeetAhead<'a, 'l> {
             .which
             .iter()
             .skip(from)
-            .take(PIECES_AHEAD_BATCH)
+            .take(pieces_ahead_batch())
             .copied()
             .collect();
         let ft = self.ft;
-        let made = crate::beside::work_beside(self.k, batch.len(), |wk, b| {
+        let made = crate::beside::work_beside_within(self.k, batch.len(), |wk, b| {
             let inp = pieces.get(*batch.get(b)?)?.inputs.as_deref()?;
             Some(feet_tm(wk, &ft, inp, [None, None]))
         });
@@ -3538,6 +3557,16 @@ fn covering(level: &CertifiedLevel, a: f64, b: f64) -> Option<Vec<&CertifiedPiec
     });
     let covers = joined && first.s[0] <= a && last.s[1] >= b;
     covers.then_some(meet)
+}
+
+impl SpanReuse<'_> {
+    /// Whether [`gn_certify_span_reusing`] reads `start` for the span from `a` to `b`: not
+    /// where `inherit`'s pieces cover the span, whose levels then go on from that level
+    /// whatever `start` is (the same test it makes).
+    #[must_use]
+    pub fn reads_start(&self, a: f64, b: f64) -> bool {
+        self.inherit.and_then(|l| covering(l, a, b)).is_none()
+    }
 }
 
 /// What [`gn_certify_span_reusing`] knows of a span for every level: its length, the jets
@@ -4666,6 +4695,8 @@ pub fn gn_certify_span_reusing(
     // a halved span's pieces over this half: its level one coarser than theirs
     let mut start = reuse.start.min(SPAN_MAX_LEVEL);
     let inherit = reuse.inherit;
+    // (`SpanReuse::reads_start` makes the same test: the section build takes a span worked
+    // out ahead from another start where this one does not read it)
     if let Some(pieces) = inherit.and_then(|l| covering(l, a.s, b.s)) {
         start = inherit.map_or(1, |l| l.level.max(1));
         let mut acc = LevelAcc::new(bar.w.len());
@@ -7694,6 +7725,7 @@ mod tests {
                 &at,
                 rr,
                 side,
+                0,
                 2,
                 ends,
                 [[x(0.5), r], [u, 0.0]],
@@ -7730,6 +7762,7 @@ mod tests {
             &piece(0.0, 0.25),
             rr,
             side,
+            0,
             2,
             ends,
             [[x(0.1), r], [x(0.1), 0.0]],
@@ -7817,6 +7850,7 @@ mod tests {
             &at,
             [r, r],
             [-1.0, 1.0],
+            0,
             2,
             [EndContinuation::default(); 2],
             [[x(0.5), r], [x(0.5), 0.0]],

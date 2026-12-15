@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use solidcraft_doc::BrowserEntry;
+use solidcraft_doc::ids::ObjectId;
 
 use super::canvas::CanvasPlane;
 use super::check::{located, whole};
@@ -540,7 +541,7 @@ fn browser_entries(value: Value, key: &str) -> Result<Vec<BrowserEntry>, String>
             .into_iter()
             .map(|x| match x {
                 Value::String(s) => Some(BrowserEntry::Item(s)),
-                _ => x.as_u64().map(BrowserEntry::Group),
+                _ => x.as_u64().map(|id| BrowserEntry::Group(ObjectId::numbered(id))),
             })
             .collect::<Option<Vec<_>>>(),
         _ => None,
@@ -630,7 +631,10 @@ impl<'de> Deserialize<'de> for BeforeEntry {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
             Value::String(k) => Ok(BeforeEntry(BrowserEntry::Item(k))),
-            v => v.as_u64().map(|id| BeforeEntry(BrowserEntry::Group(id))).ok_or_else(|| D::Error::custom("must be an item key or a group id")),
+            v => v
+                .as_u64()
+                .map(|id| BeforeEntry(BrowserEntry::Group(ObjectId::numbered(id))))
+                .ok_or_else(|| D::Error::custom("must be an item key or a group id")),
         }
     }
 }
@@ -682,10 +686,12 @@ pub struct BrowserGroupParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserGroupMade {
     /// The new group's id.
-    pub group: u64,
+    #[schemars(with = "u64")]
+    pub group: ObjectId,
     pub name: String,
     /// The group it is in, or `null` at the folder's top level.
-    pub parent: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub parent: Option<ObjectId>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -707,7 +713,8 @@ pub struct BrowserUngroupParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserUngrouped {
     /// The group that is gone.
-    pub group: u64,
+    #[schemars(with = "u64")]
+    pub group: ObjectId,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -729,7 +736,8 @@ pub struct BrowserRenameGroupParams {
 /// What `browser.rename_group` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserGroupRenamed {
-    pub group: u64,
+    #[schemars(with = "u64")]
+    pub group: ObjectId,
     /// The name now, without surrounding spaces.
     pub name: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -767,7 +775,8 @@ pub struct BrowserMoved {
     #[schemars(with = "Vec<EntryKey>")]
     pub items: Vec<BrowserEntry>,
     /// The group they went into, or `null` for the folder's top level.
-    pub group: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub group: Option<ObjectId>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

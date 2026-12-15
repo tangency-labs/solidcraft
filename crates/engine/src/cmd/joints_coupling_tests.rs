@@ -321,6 +321,27 @@ fn couplings_refuse_what_they_cannot_couple() {
     assert_eq!(s.doc.assembly, before);
 }
 
+/// `ib: 0.7` was cut to value 0, and `joint.delete` with `link: 0.7` deleted motion link 0.
+#[test]
+fn a_fraction_is_not_the_index_of_a_value_or_a_link() {
+    let mut s = gear_train();
+    let before = s.doc.assembly.clone();
+    for (id, p, key) in [
+        ("joint.motion_link", json!({"a": "G1", "b": "G2", "ratio": 1, "link": 0, "ia": 0.5}), "ia"),
+        ("joint.motion_link", json!({"a": "G1", "b": "G2", "ratio": 1, "link": 0, "ib": 0.7}), "ib"),
+        ("joint.limits", json!({"joint": "G1", "index": 0.7, "min": 0, "max": 10}), "index"),
+        ("joint.delete", json!({"link": 0.7}), "link"),
+    ] {
+        let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(&format!("`{key}` must be a whole number")), "{id} {p}: {e}");
+    }
+    assert_eq!(s.doc.assembly, before);
+    // A whole number written with a point is the same index.
+    run(&mut s, "joint.limits", json!({"joint": "G1", "index": 0.0, "min": 0, "max": 10}));
+    run(&mut s, "joint.delete", json!({"link": 1.0}));
+    assert_eq!(s.doc.assembly.links.len(), 1);
+}
+
 /// Gears of radii 10 and 20 on the grounded base, turned to 30° and 40° before they are coupled.
 fn meshed_at_30_and_40() -> Session {
     let mut s = Session::default();

@@ -670,6 +670,7 @@ fn circles_drawn_twice_are_cut_once() {
     assert_eq!(faces_twice, faces_once);
 }
 
+#[cfg(feature = "solidcore")]
 /// #1985: the STEP export of a small enclosure never finished. The export reads its own file
 /// back, and meshing the screw hole's seam cylinder never ended: the boundary walk took
 /// projected angles millions of turns apart. The file is written, reads back cleanly, and holds
@@ -686,6 +687,7 @@ fn step_export_of_an_enclosure_with_a_screw_hole_finishes_and_reads_back() {
     assert_eq!(file_faces, 27);
 }
 
+#[cfg(feature = "solidcore")]
 /// #1985, the reporter's second reproduction: the same walk on a standoff of a flanged
 /// enclosure without a screw hole.
 #[test]
@@ -710,6 +712,7 @@ fn a_flanged_enclosure_s_near_coplanar_walls_merge_and_the_body_is_valid() {
     assert!(v.ok(), "{v:?}");
 }
 
+#[cfg(feature = "solidcore")]
 /// The body's STEP text, which reads back without warnings as one closed solid of the same
 /// volume and area, and the number of faces the file holds.
 fn read_back(s: &Session, body: &solidcraft_kernel::Body) -> (String, usize) {
@@ -1726,6 +1729,7 @@ fn cut_of_a_whole_face_beside_round_corners_after_a_chamfer() {
     assert!((top - 15.0).abs() < 1e-6, "top at {top}");
 }
 
+#[cfg(feature = "solidcore")]
 /// The display tessellation of loft bodies joined into a bike frame plans at every display
 /// quality and every refinement step. The edge nodes on an intersection of two lofts once
 /// stepped back along the curve (the edge's fit rang where truck's parameter changes speed, and
@@ -3581,6 +3585,7 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize)
     ]
 }
 
+#[cfg(feature = "solidcore")]
 /// #15701: arches offset to 97 points lofted to arches offset to 193. The loft split the small
 /// section to 200 segments and paired the vertices in turn from the start that lined up best: the
 /// small arch started near its crown, the large ones at a foot, so the side faces ran through each
@@ -5093,6 +5098,119 @@ fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_pocket_split_at_an_arc_b
     let pocket = area / R * (R * R - (R - DEPTH).det_powi(2)) / 2.0;
     let fill_bound = DEPTH * DEPTH / 2.0 * (2.0 * length + std::f64::consts::PI * width);
     assert!(band < pocket && band > pocket - fill_bound, "band {band} outside ({}, {pocket})", pocket - fill_bound);
+}
+
+/// A circular pocket of radius 0.36 mm debossed 0.2 mm into a radius-30 cylinder and
+/// chamfered 0.2 mm (the full depth), cut from a revolved band (radii 29 to 30) whose flat
+/// ends sit at z = 14.64 and z = 15.36, tangent to the pocket's rim (#29753). Before
+/// merging adjacent same-edge intervals whose common split point lies on a neighbour edge,
+/// both ends left an unmated vertex ~0.003 mm off the apex and failed in `make_faceuse`
+/// ("no radial sector lies between the faces") or in `create_line_segment` for a wider band.
+#[test]
+fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_round_pocket_builds() {
+    const R: f64 = 30.0;
+    const HEIGHT: f64 = 40.0;
+    const RADIUS: f64 = 0.36;
+    const DEPTH: f64 = 0.2;
+    const ZC: f64 = 15.0;
+
+    fn run_round_pocket(z_lo: f64, z_hi: f64, chamfer: f64) -> (solidcraft_kernel::BodyMeasure, f64) {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.cylinder", json!({"radius": R, "height": HEIGHT, "body_name": "Sleeve"})),
+            ("sketch.create", json!({"plane": {"origin": [0, R, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Dots"})),
+            ("sketch.circle.center", json!({"center": [0.0, ZC], "radius": RADIUS})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.emboss",
+                json!({"sketch": "Dots", "profiles": "all", "face": [0, R, ZC], "depth": DEPTH, "mode": "deboss", "targets": ["Sleeve"]}),
+            ),
+            ("solid.chamfer", json!({"body": "Sleeve", "edges": [[-0.0, R - DEPTH, ZC + RADIUS]], "distance": format!("{chamfer} mm")})),
+            ("sketch.create", json!({"plane": "XZ", "name": "Ring"})),
+            ("sketch.line", json!({"points": [[R - 1.0, -z_lo], [R, -z_lo], [R, -z_hi], [R - 1.0, -z_hi]], "closed": true})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.revolve",
+                json!({"sketch": "Ring", "axis": "y", "angle": "360 deg", "operation": "new", "body_name": "Band", "profiles": [{"point": [R - 0.5, -(z_lo + z_hi) / 2.0]}]}),
+            ),
+            ("solid.combine", json!({"operation": "cut", "target": "Band", "tools": ["Sleeve"], "keep_tools": true})),
+        ] {
+            let result = s.execute(command, &params);
+            assert!(result.is_ok(), "z=[{z_lo}, {z_hi}] chamfer={chamfer} {command}: {result:?}");
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(errors.is_empty(), "z=[{z_lo}, {z_hi}] chamfer={chamfer}: {errors:?}");
+        let state = s.model.state();
+        for name in ["Band", "Sleeve"] {
+            let body = &state.body(name).unwrap().body;
+            let validity = body.validity();
+            assert!(validity.is_empty(), "z=[{z_lo}, {z_hi}] chamfer={chamfer} {name}: {validity:?}");
+            assert_eq!(body.shell_count(), 1, "z=[{z_lo}, {z_hi}] chamfer={chamfer} {name}");
+        }
+        let band_body = &state.body("Band").unwrap().body;
+        let sleeve_body = &state.body("Sleeve").unwrap().body;
+        let m_band = solidcraft_kernel::measure(band_body).unwrap();
+        assert!(
+            m_band.bbox.min.x >= -RADIUS - 1e-3 && m_band.bbox.max.x <= RADIUS + 1e-3,
+            "z=[{z_lo}, {z_hi}] chamfer={chamfer} Band x bbox outside pocket: {:?}",
+            m_band.bbox
+        );
+        assert!(
+            m_band.bbox.min.y >= R - DEPTH - 1e-2 && m_band.bbox.max.y <= R + 1e-3,
+            "z=[{z_lo}, {z_hi}] chamfer={chamfer} Band y bbox outside pocket: {:?}",
+            m_band.bbox
+        );
+        assert!(
+            m_band.bbox.min.z >= ZC - RADIUS - 1e-3 && m_band.bbox.max.z <= ZC + RADIUS + 1e-3,
+            "z=[{z_lo}, {z_hi}] chamfer={chamfer} Band z bbox outside pocket: {:?}",
+            m_band.bbox
+        );
+        let tol = solidcraft_kernel::MeshTolerance::chord(0.001);
+        let band_mesh = band_body.mesh(&tol).unwrap();
+        let sleeve_mesh = sleeve_body.mesh(&tol).unwrap();
+        let in_pocket = Vec3::new(0.0, R - 0.05, ZC);
+        assert!(band_mesh.contains(in_pocket) && !sleeve_mesh.contains(in_pocket), "pocket interior should stay in Band");
+        for outside in [Vec3::new(1.0, R - 0.5, ZC), Vec3::new(0.0, R - 0.5, ZC), Vec3::new(0.0, -(R - 0.5), ZC)] {
+            assert!(!band_mesh.contains(outside) && sleeve_mesh.contains(outside), "point {outside:?} should be removed from Band");
+        }
+        if (chamfer - DEPTH).abs() < 1e-9 {
+            let in_chamfer = Vec3::new(0.30, R - DEPTH + 0.03, ZC);
+            assert!(!band_mesh.contains(in_chamfer) && sleeve_mesh.contains(in_chamfer), "full chamfer bevel should be outside Band");
+        }
+        let sleeve = volume(&s, "Sleeve");
+        (m_band, sleeve)
+    }
+
+    let cylinder = std::f64::consts::PI * R * R * HEIGHT;
+    let area = std::f64::consts::PI * RADIUS * RADIUS;
+    let pocket = area / R * (R * R - (R - DEPTH).det_powi(2)) / 2.0;
+    let fill_bound = DEPTH * DEPTH / 2.0 * (2.0 * std::f64::consts::PI * RADIUS);
+
+    let (m_band, sleeve) = run_round_pocket(ZC - RADIUS, ZC + RADIUS, DEPTH);
+    let band = m_band.volume;
+    assert_eq!(m_band.faces, 6, "touching full-chamfer Band faces: {:?}", m_band);
+    assert!((band + sleeve - cylinder).abs() < 1e-6 * cylinder, "band {band} + sleeve {sleeve} vs cylinder {cylinder}");
+    assert!(band < pocket && band > pocket - fill_bound, "band {band} outside ({}, {pocket})", pocket - fill_bound);
+    assert!(m_band.centroid.x.abs() < 1e-5, "Band centroid x not symmetric: {:?}", m_band.centroid);
+    assert!((m_band.centroid.z - ZC).abs() < 1e-5, "Band centroid z not centered at {ZC}: {:?}", m_band.centroid);
+
+    let (m_wide, sleeve_wide) = run_round_pocket(14.5, 15.5, DEPTH);
+    let band_wide = m_wide.volume;
+    assert_eq!(m_wide.faces, 6, "wide full-chamfer Band faces: {:?}", m_wide);
+    assert!((band_wide + sleeve_wide - cylinder).abs() < 1e-6 * cylinder, "band_wide {band_wide} + sleeve_wide {sleeve_wide} vs cylinder {cylinder}");
+    assert!((band_wide - band).abs() < 1e-6, "band_wide {band_wide} vs touching band {band}");
+
+    let (m_half, sleeve_half_chamfer) = run_round_pocket(ZC - RADIUS, ZC + RADIUS, 0.1);
+    let band_half_chamfer = m_half.volume;
+    assert_eq!(m_half.faces, 8, "half-chamfer Band faces: {:?}", m_half);
+    assert!(
+        (band_half_chamfer + sleeve_half_chamfer - cylinder).abs() < 1e-6 * cylinder,
+        "half chamfer conservation failed: {band_half_chamfer} + {sleeve_half_chamfer} vs {cylinder}"
+    );
+    assert!(
+        band < band_half_chamfer && band_half_chamfer < pocket,
+        "expected band ({band}) < half_chamfer ({band_half_chamfer}) < pocket ({pocket})"
+    );
 }
 
 /// #28719: cutting a revolved ring with a coaxial cylinder whose debossed slot's floor chamfer
