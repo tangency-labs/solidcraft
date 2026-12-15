@@ -15,23 +15,17 @@ pub struct FileStat {
 }
 
 /// What tells one content of a regular file from another without reading it ([`version`]): its
-/// size and modification time, and what else the system keeps that a rewrite changes (on Unix
-/// its device, inode and change time, which nothing sets back; on Windows its creation time, new
-/// when a save replaces the file).
-#[derive(Clone, Debug)]
+/// size and modification time, and what else the system keeps that a rewrite changes. On Unix
+/// that includes its device, inode and change time, which nothing sets back; on Windows the
+/// creation time is recorded too, though NTFS tunnels creation times when a file is replaced
+/// under the same name within 15 s (as `safe_write::write_atomic` does), so in practice the key
+/// on Windows comes down to `(size, modified)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileVersion {
     size: u64,
     modified: std::time::SystemTime,
     identity: (u64, u64, i64, i64),
 }
-
-impl PartialEq for FileVersion {
-    fn eq(&self, other: &FileVersion) -> bool {
-        (self.size, self.modified, self.identity) == (other.size, other.modified, other.identity)
-    }
-}
-
-impl Eq for FileVersion {}
 
 impl FileVersion {
     /// The file's size in bytes.

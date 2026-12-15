@@ -1677,7 +1677,6 @@ pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
         #[serde(default)]
         path: String,
     }
-    LINK_READS.with(|n| n.set(n.get().saturating_add(1)));
     let mut source = open_regular_file(path)?;
     let links: Links = if is_container_source(&mut source)? {
         let mut reader = PackageReader::new(source)?;
@@ -1696,24 +1695,6 @@ pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
         serde_json::from_slice(&bytes).map_err(invalid)?
     };
     Ok(links.links.into_values().map(|link| link.path).filter(|path| !path.is_empty()).collect())
-}
-
-thread_local! {
-    /// Designs [`read_design_link_paths`] read on this thread, for tests.
-    static LINK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Designs [`read_design_link_paths`] read on this thread, and those added back with
-/// [`add_design_link_reads`] (tests: a design that did not change is not read again).
-#[doc(hidden)]
-pub fn design_link_reads() -> usize {
-    LINK_READS.with(std::cell::Cell::get)
-}
-
-/// Count on this thread `n` reads made for it on worker threads.
-#[doc(hidden)]
-pub fn add_design_link_reads(n: usize) {
-    LINK_READS.with(|c| c.set(c.get().saturating_add(n)));
 }
 
 /// What [`read_design_link_paths`] answers for `path` depends on: the file's version

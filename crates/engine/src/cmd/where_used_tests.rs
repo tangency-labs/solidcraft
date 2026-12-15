@@ -182,9 +182,9 @@ fn a_scan_reads_again_only_the_designs_that_changed() {
     }
     let mut s = Session::default();
     let ask = |s: &mut Session, path: &Path| {
-        let before = solidcraft_io::design_link_reads();
+        let before = super::design_link_reads();
         let r = run(s, "inspect.where_used", json!({"path": path, "root": t.root}));
-        (solidcraft_io::design_link_reads() - before, r)
+        (super::design_link_reads() - before, r)
     };
     let (reads, first) = ask(&mut s, &t.child);
     assert_eq!(reads, 4, "{first}");
