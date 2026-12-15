@@ -624,7 +624,7 @@ pub fn offset_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
             .collect::<Result<Vec<_>>>()?;
         return arc_corners(lp, moved).map(|arcs| arcs.into_iter().map(Some).collect());
     }
-    offset_segments(lp, d, false)
+    offset_segments(lp, d, None, &mut Vec::new())
 }
 
 /// A loop's section where its walls have moved `d` (to the right), for checks of where the walls
@@ -633,11 +633,26 @@ pub fn offset_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
 /// the old corner, and the arc is cut there. At one height a cone's wall is that circle and a
 /// plane's that line, so the section is exact there; the wall between them is a conic, which is
 /// why [`offset_loop`] refuses such corners for the walls themselves (#32786).
-pub(crate) fn section_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
-    if d == 0.0 || lp.segs.iter().all(|s| matches!(s, Seg2::Arc { .. })) {
-        return offset_loop(lp, d);
+///
+/// A corner the walls open out at (not one they run into) is built as the draft's `corner` mode
+/// says, so the section follows it there: [`DraftCorner::Round`] puts an arc of radius `|d|` about
+/// the old corner between the two pieces' moved ends, as the wall's cone about the corner does,
+/// and [`DraftCorner::Tangent`] runs each moved piece on along its end tangent until the two
+/// meet, as the flat faces do. [`DraftCorner::PreserveCurvature`] continues each wall as itself,
+/// as above. Each piece is followed by the corner pieces after it, in the loop's order.
+pub(crate) fn section_loop(lp: &Loop2, d: f64, corner: DraftCorner) -> Result<Vec<Seg2>> {
+    let all_arcs = lp.segs.iter().all(|s| matches!(s, Seg2::Arc { .. }));
+    if d == 0.0 || (all_arcs && corner == DraftCorner::PreserveCurvature) {
+        return Ok(offset_loop(lp, d)?.into_iter().flatten().collect());
     }
-    offset_segments(lp, d, true)
+    let mut extra = Vec::new();
+    let pieces = offset_segments(lp, d, Some(corner), &mut extra)?;
+    let mut out = Vec::with_capacity(pieces.len() + extra.len());
+    for (i, piece) in pieces.into_iter().enumerate() {
+        out.extend(piece);
+        out.extend(extra.iter().filter(|(after, _)| *after == i).map(|&(_, s)| s));
+    }
+    Ok(out)
 }
 
 /// The moved arcs of an all-arc loop made to meet again: where two arcs of different circles meet
@@ -860,7 +875,12 @@ fn offset_curve(s: &Seg2, a: Vec2, b: Vec2, d: f64) -> Option<Seg2> {
 /// moved neighbours (the flat tip of a letter's stroke): it goes, and its neighbours meet. An arc
 /// has to meet its neighbours tangentially: at a corner its side would meet the next one along a
 /// conic, not a straight ruling.
-fn offset_segments(lp: &Loop2, d: f64, arc_corners: bool) -> Result<Vec<Option<Seg2>>> {
+///
+/// `section` is `None` for the walls ([`offset_loop`]); for a section ([`section_loop`]) it is the
+/// draft's corner mode, and a corner the walls open out at gets that mode's corner pieces, pushed
+/// to `extra` with the index of the piece they follow.
+fn offset_segments(lp: &Loop2, d: f64, section: Option<DraftCorner>, extra: &mut Vec<(usize, Seg2)>) -> Result<Vec<Option<Seg2>>> {
+    let arc_corners = section.is_some();
     let closes = || KernelError::Invalid("the taper closes the profile".into());
     let at_corner = || KernelError::Failed("not supported yet: tapered profiles where an arc meets another edge at a corner".into());
     let bad = || KernelError::Failed("taper: profile loop".into());
@@ -912,6 +932,24 @@ fn offset_segments(lp: &Loop2, d: f64, arc_corners: bool) -> Result<Vec<Option<S
                 (None, None) if turn * d < 0.0 => {
                     into.push((k, i));
                     (prev.end() + right(tin) * d, s.start() + right(tout) * d)
+                }
+                // A corner the walls open out at, built round or with flat faces: each piece
+                // keeps its own moved end, and the corner pieces join them.
+                _ if adjacent && turn * d > 0.0 && matches!(section, Some(DraftCorner::Round | DraftCorner::Tangent)) => {
+                    let (end, start) = (prev.end() + right(tin) * d, s.start() + right(tout) * d);
+                    let v = s.start();
+                    if section == Some(DraftCorner::Round) {
+                        let from = end - v;
+                        extra.push((
+                            k,
+                            Seg2::Arc { center: v, radius: d.abs(), start: from.y.det_atan2(from.x), sweep: turn.det_atan2(tin.dot(tout)) },
+                        ));
+                    } else {
+                        let m = mitre(prev.end(), tin, s.start(), tout, d);
+                        extra.push((k, Seg2::Line { a: end, b: m }));
+                        extra.push((k, Seg2::Line { a: m, b: start }));
+                    }
+                    (end, start)
                 }
                 (None, None) => {
                     let m = mitre(prev.end(), tin, s.start(), tout, d);
@@ -1148,7 +1186,7 @@ fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64,
         if at == 0.0 || taper == 0.0 {
             return Ok(ccw);
         }
-        let segs: Vec<Seg2> = section_loop(&ccw.lp, at * taper.det_tan())?.into_iter().flatten().collect();
+        let segs = section_loop(&ccw.lp, at * taper.det_tan(), corner)?;
         Ok(NumberedLoop { lp: Loop2 { segs }, from: ccw.from })
     };
     // The sections where the walls are farthest moved, the two ends: each hole stays inside the

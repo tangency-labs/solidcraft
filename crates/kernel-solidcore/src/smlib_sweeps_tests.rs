@@ -425,7 +425,7 @@ fn half_disc() -> Loop2 {
 /// walls themselves are still refused at such a corner (their meeting is a conic).
 #[test]
 fn a_section_of_an_arc_meeting_a_line_at_a_corner_meets_where_circle_and_line_cross() {
-    let segs: Vec<Seg2> = crate::build::section_loop(&half_disc(), 1.0).unwrap().into_iter().flatten().collect();
+    let segs = crate::build::section_loop(&half_disc(), 1.0, crate::DraftCorner::PreserveCurvature).unwrap();
     let x = (121.0f64 - 1.0).sqrt();
     let (left, right) = (Vec2::new(-x, -1.0), Vec2::new(x, -1.0));
     let [arc, line] = segs.as_slice() else { panic!("{segs:?}") };
@@ -453,6 +453,37 @@ fn a_tapered_face_with_a_hole_and_arc_line_corners_is_the_outline_less_the_hole(
     let (s1, s2) = (4.0, 4.0 - 2.0 * 10.0 * taper.det_tan());
     let frustum = 10.0 / 3.0 * (s1 * s1 + s2 * s2 + s1 * s2);
     close(holed, plain - frustum, 1e-9, "half disc less the hole");
+}
+
+/// The section follows the draft's corner mode where the walls open out (#32786, CodeRabbit's
+/// finding on the hole check): moved 1 out, the half disc's two arc-line corners get an arc of
+/// radius 1 about the old corner with Round, two tangent runs to the tangents' crossing with
+/// Tangent, and the circle-line crossing with PreserveCurvature. Each section's farthest point
+/// along the corner's bisector at (10, 0) tells the three apart: 10 + 1 (Round), 11 along x with
+/// the tangent run down to y = -1 (Tangent), and sqrt(120) at y = -1 (PreserveCurvature).
+#[test]
+fn a_sections_open_corners_follow_the_drafts_corner_mode() {
+    let section = |corner| crate::build::section_loop(&half_disc(), 1.0, corner).unwrap();
+    let pts = |segs: &[Seg2]| segs.iter().flat_map(|s| s.polyline(1e-4)).collect::<Vec<Vec2>>();
+    // The farthest point towards the lower right corner (1, -1)/sqrt 2.
+    let reach = |segs: &[Seg2]| pts(segs).iter().map(|p| (p.x - p.y) / 2f64.sqrt()).fold(f64::MIN, f64::max);
+    let round = section(crate::DraftCorner::Round);
+    let tangent = section(crate::DraftCorner::Tangent);
+    let carrier = section(crate::DraftCorner::PreserveCurvature);
+    assert_eq!(round.len(), 4, "{round:?}");
+    assert!(round.iter().filter(|s| matches!(s, Seg2::Arc { radius, center, .. } if (radius - 1.0).abs() < 1e-12 && center.y.abs() < 1e-12 && (center.x.abs() - 10.0).abs() < 1e-12)).count() == 2, "{round:?}");
+    assert_eq!(tangent.len(), 6, "{tangent:?}");
+    // Round: the arc about (10, 0) of radius 1 reaches 10/sqrt 2 + 1; Tangent: the corner (11, -1)
+    // reaches 12/sqrt 2; PreserveCurvature: (sqrt 120, -1) reaches (sqrt 120 + 1)/sqrt 2.
+    close(reach(&round), 10.0 / 2f64.sqrt() + 1.0, 1e-6, "round reach");
+    close(reach(&tangent), 12.0 / 2f64.sqrt(), 1e-9, "tangent reach");
+    close(reach(&carrier), (120f64.sqrt() + 1.0) / 2f64.sqrt(), 1e-9, "carrier reach");
+    // Each is a closed loop.
+    for segs in [&round, &tangent, &carrier] {
+        for (a, b) in segs.iter().zip(segs.iter().cycle().skip(1)) {
+            assert!(a.end().dist(b.start()) < 1e-9, "{segs:?}");
+        }
+    }
 }
 
 #[test]
