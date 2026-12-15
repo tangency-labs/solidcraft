@@ -892,6 +892,16 @@ fn an_extruded_box_shelled_closed_keeps_a_cavity_two_tolerances_thick() {
     assert_eq!(record.faces.len(), 12);
     assert_eq!(record.edges.len(), 24);
     assert_eq!(record.vertices.len(), 16);
+    assert!(record.faces.iter().all(|face| matches!(face.surface, solidcore_record::brep::Surface::Plane { .. })));
+    for x in [12.49999, 47.50001] {
+        for y in [12.49999, 27.50001] {
+            for z in [12.49999, 12.50001] {
+                let present =
+                    record.vertices.iter().any(|vertex| vertex.point.into_iter().zip([x, y, z]).all(|(got, want)| (got - want).abs() < 1e-6));
+                assert!(present, "missing inset corner [{x}, {y}, {z}]");
+            }
+        }
+    }
     assert!(shelled.validity().is_empty(), "{:?}", shelled.validity());
     let volume = measure(&shelled).unwrap().volume;
     let expected = 60_000.0 - 35.00002 * 15.00002 * 0.00002;
