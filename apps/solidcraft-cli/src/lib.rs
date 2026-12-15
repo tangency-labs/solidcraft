@@ -2446,7 +2446,7 @@ fn serve_mcp(
         .with_path_scope(scope)
         .with_options(options)
         .with_step_log(step_log)
-        .serve(stdin, stdout)
+        .serve_stdio(stdin, stdout)
         .map_err(|e| e.to_string())
 }
 

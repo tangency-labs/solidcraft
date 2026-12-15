@@ -9890,3 +9890,118 @@ fn inspect_design_and_measure_count_and_page() {
         }
     }
 }
+
+/// #32652: `Remote` surfaces the connected client PIDs, names and idle durations returned in a
+/// `too many connections` refusal so the caller knows which processes hold the slots.
+#[test]
+fn too_many_connections_error_names_holding_clients() {
+    use std::io::{BufRead, BufReader, Write};
+
+    use crate::backend::Backend;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["client"]["name"], "solidcraft-mcp");
+        assert_eq!(req["client"]["pid"], std::process::id());
+        let reply = json!({
+            "ok": false,
+            "error": "too many connections",
+            "limit": 16,
+            "clients": [
+                {"pid": 32430, "client": "solidcraft-mcp", "subscribed": true, "idle_s": 3720},
+                {"pid": 50470, "client": "solidcraft-mcp", "idle_s": 82},
+            ],
+        });
+        writeln!(&stream, "{reply}").unwrap();
+    });
+    let mut remote = crate::Remote::new(&addr, Some("0123456789abcdef0123456789abcdef"));
+    let err = remote.call("engine.execute", json!({"command": "solid.box"})).unwrap_err();
+    assert!(err.contains("refused this call without running it"), "{err}");
+    assert!(err.contains("Holding connections (2):"), "{err}");
+    assert!(err.contains("solidcraft-mcp (PID 32430, subscribed, idle 1h 2m)"), "{err}");
+    assert!(err.contains("solidcraft-mcp (PID 50470, idle 1m 22s)"), "{err}");
+    app.join().unwrap();
+}
+
+/// #32652: if an MCP client closes stdout while leaving stdin open, `serve_stdio` exits promptly
+/// instead of blocking forever on stdin, and releases both its subscribe and request connections.
+#[test]
+fn serve_stdio_exits_and_disconnects_when_stdout_closes_with_stdin_open() {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct TrackedBackend {
+        disconnected: Arc<AtomicBool>,
+        sub_dropped: Arc<AtomicBool>,
+        push_tx: std::sync::mpsc::Sender<Box<dyn FnMut(crate::ChangeEvent) + Send>>,
+    }
+
+    struct SubGuard(Arc<AtomicBool>);
+    impl Drop for SubGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl crate::backend::Backend for TrackedBackend {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn describe(&self) -> String {
+            "tracked".into()
+        }
+        fn in_process(&self) -> bool {
+            false
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(crate::ChangeEvent) + Send>) -> crate::SubscribeOutcome {
+            let _ = self.push_tx.send(on_event);
+            crate::SubscribeOutcome::Subscribed {
+                initial: Some(crate::DesignState { document_id: "doc-1".into(), revision: 1, structure: None }),
+                guard: Box::new(SubGuard(Arc::clone(&self.sub_dropped))),
+            }
+        }
+        fn disconnect(&mut self) {
+            self.disconnected.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let sub_dropped = Arc::new(AtomicBool::new(false));
+    let (push_tx, push_rx) = std::sync::mpsc::channel();
+    let backend = TrackedBackend { disconnected: Arc::clone(&disconnected), sub_dropped: Arc::clone(&sub_dropped), push_tx };
+
+    let (stdin_r, mut stdin_w) = std::io::pipe().unwrap();
+    let (stdout_r, stdout_w) = std::io::pipe().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut server = crate::Server::new(Box::new(backend)).with_poll_interval(Duration::from_millis(10));
+        server.serve_stdio(std::io::BufReader::new(stdin_r), stdout_w)
+    });
+
+    writeln!(stdin_w, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
+    writeln!(stdin_w, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
+    stdin_w.flush().unwrap();
+    let mut on_event = push_rx.recv_timeout(Duration::from_secs(5)).expect("subscribed");
+
+    // Client drops its stdout reader while keeping stdin open (the stale-process pattern).
+    drop(stdout_r);
+    on_event(crate::ChangeEvent::Changed(crate::DesignState { document_id: "doc-1".into(), revision: 2, structure: None }));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(handle.is_finished(), "serve_stdio must exit when stdout breaks even if stdin stays open");
+    let _ = handle.join().unwrap();
+    assert!(sub_dropped.load(Ordering::SeqCst), "control.subscribe guard must be dropped");
+    assert!(disconnected.load(Ordering::SeqCst), "backend control connection must be disconnected");
+    drop(stdin_w);
+}
