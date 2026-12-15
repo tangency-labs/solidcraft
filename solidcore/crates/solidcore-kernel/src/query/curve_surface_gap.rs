@@ -235,7 +235,7 @@ impl PairEvaluation {
 /// parameters correspond, and the evaluation's flags or digests; the net by its digest,
 /// [`TrimPair::net_digest`]). `None` for a net carrying a cone apex, a failed fallible
 /// reservation, or a kernel that keeps no memo.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn trim_bound_key(
     k: &Kernel,
     correspondence: Correspondence,
@@ -248,6 +248,7 @@ fn trim_bound_key(
     collapse_unproved: bool,
     any_within_enough: bool,
     leap: bool,
+    verdict: bool,
     evaluation: PairEvaluation,
 ) -> Option<crate::geom::content::ContentId> {
     if pair.net.ends.apex.is_some() {
@@ -281,7 +282,8 @@ fn trim_bound_key(
         | (u64::from(any_within_enough) << 5)
         | (u64::from(correspondence == Correspondence::SameParameter) << 6)
         | (eval_flags << 7)
-        | (u64::from(leap) << 12);
+        | (u64::from(leap) << 12)
+        | (u64::from(verdict) << 13);
     bits.extend([
         r0.to_bits(),
         r1.to_bits(),
@@ -1689,6 +1691,93 @@ fn gap_at(sides: &Sides<'_>, s: &NetSurface, at: Ivl, t: f64) -> Result<Option<f
     Ok(norm_upper(minus(c0, surf)))
 }
 
+/// Not upstream: how many equal pieces of the range [`gap_shown_past`] looks at the ends of:
+/// each end of the bisection's first pieces ([`FIRST_PIECES`]) is one.
+const SHOWN_PAST_PIECES: usize = 4 * FIRST_PIECES;
+
+/// Not upstream: how many equal pieces of each knot span of the trim, and of the curve with its
+/// knots taken as trim parameters, inside the range [`gap_shown_past`] looks at the ends of
+/// besides: a fitted trim's gap swings once or twice a span. Only where the parameters are
+/// looked at changes; each one still gives a proved lower bound.
+const SHOWN_PAST_SPAN_PIECES: usize = 4;
+
+/// Not upstream: the most parameters [`gap_shown_past`] looks at (the spans' pieces are left
+/// out past it).
+const SHOWN_PAST_MOST: usize = 4096;
+
+/// Not upstream: whether the gap at one of the parameters looked at, rounded down, and `slack`
+/// with it, is past `over`: the ends of [`SHOWN_PAST_PIECES`] equal pieces of the range, then
+/// of [`SHOWN_PAST_SPAN_PIECES`] equal pieces of each knot span of the trim and of the curve.
+/// Every bound of the gap over the range is then past `over` too. A parameter whose gap is not
+/// enclosed, or whose evaluation fails, shows nothing. The kernel's cancel token is polled
+/// before each parameter.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn gap_shown_past(
+    k: &Kernel,
+    sides: &Sides<'_>,
+    s: &NetSurface,
+    slack: f64,
+    over: f64,
+) -> Result<bool> {
+    let [lo, hi] = sides.range;
+    let mut ts: Vec<f64> = (0..=SHOWN_PAST_PIECES)
+        .map(|j| {
+            if j == SHOWN_PAST_PIECES {
+                hi
+            } else {
+                lo + (hi - lo) * (j as f64) / (SHOWN_PAST_PIECES as f64)
+            }
+        })
+        .collect();
+    for knots in [&sides.trim.u, &sides.curve.u] {
+        let mut breaks = vec![lo];
+        breaks.extend(knots.iter().copied().filter(|&x| lo < x && x < hi));
+        breaks.push(hi);
+        breaks.dedup();
+        if ts.len() + breaks.len() * SHOWN_PAST_SPAN_PIECES > SHOWN_PAST_MOST {
+            continue;
+        }
+        for w in breaks.windows(2) {
+            let &[a, b] = w else {
+                continue;
+            };
+            ts.extend(
+                (1..SHOWN_PAST_SPAN_PIECES)
+                    .map(|j| a + (b - a) * (j as f64) / (SHOWN_PAST_SPAN_PIECES as f64)),
+            );
+        }
+    }
+    let at_least = |t: f64| -> Result<Option<f64>> {
+        let Some(r) = psi_over(sides.psi, Ivl::from(t), 0, sides.range)? else {
+            return Ok(None);
+        };
+        let Some(&at) = r.first() else {
+            return Ok(None);
+        };
+        let c = curve_derivs_over(sides.curve, at, 0, None)?;
+        let w = curve_derivs_over(sides.trim, Ivl::from(t), 0, None)?;
+        let (Some(c0), Some(_)) = (c.first().copied(), w.first()) else {
+            return Ok(None);
+        };
+        Ok(norm_lower(minus(c0, s.partials(&w, 0, 0)?.0.at(0, 0))))
+    };
+    for t in ts {
+        k.check_cancelled(OP)?;
+        let g = match at_least(t) {
+            Ok(g) => g,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        };
+        if g.is_some_and(|g| (Ivl::from(g) + Ivl::from(slack)).lo > over) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// How far the curve `cn` jumps at its knot `y` ([`jumps`]), rounded up: from its points
 /// over the last units in the last place before `y`, which are the span's that ends there
 /// and hold that span's limit at `y` (an interval that ends on a knot is the span it lies
@@ -2613,7 +2702,7 @@ fn bisect_core_with(
 /// (it stops early, or a piece closes whose halves were worked out) are dropped.
 ///
 /// The pieces worked out together are the one the bisection needs now, those next on its
-/// stack not yet worked out, and, while that is fewer than [`AHEAD_LEAST`], the halves of
+/// stack not yet worked out, and, while that is fewer than [`ahead_least`], the halves of
 /// those (the pieces it reaches next where they do not close). Halves are only a guess: they
 /// are added while at least a third of those worked out so far were taken, as a bisection
 /// that closes most of its pieces would only wait for halves it throws away. The first
@@ -2648,8 +2737,11 @@ pub(crate) struct Ahead<'a> {
 type AheadPiece<'p> = dyn Fn(&Kernel, f64, f64) -> Option<Result<Option<PieceBound>>> + Sync + 'p;
 
 /// The fewest pieces [`Ahead`] works out together where the stack holds fewer (halves added):
-/// one piece for each of the side-by-side workers, so a batch is one round of them.
-const AHEAD_LEAST: usize = 8;
+/// one piece for each of the side-by-side workers, so a batch is one round of them
+/// ([`crate::beside::one_round`]), at most [`AHEAD_MOST`].
+fn ahead_least() -> usize {
+    crate::beside::one_round().min(AHEAD_MOST)
+}
 
 /// The most pieces [`Ahead`] works out together.
 const AHEAD_MOST: usize = 64;
@@ -2712,8 +2804,9 @@ impl<'a> Ahead<'a> {
         // (halves only while at least a third of the halves worked out ahead were taken:
         // where the bisection closes most pieces, their halves are work thrown away that it
         // waits for)
-        let guess = self.guesses < AHEAD_LEAST || 3 * self.guessed_taken >= self.guesses;
-        while guess && batch.len() < AHEAD_LEAST {
+        let least = ahead_least();
+        let guess = self.guesses < least || 3 * self.guessed_taken >= self.guesses;
+        while guess && batch.len() < least {
             let Some(&(x, y, d)) = batch.get(next) else {
                 break;
             };
@@ -2758,6 +2851,106 @@ impl<'a> Ahead<'a> {
         self.k.work_counters.add_counted(&counted);
         Some(bound)
     }
+}
+
+/// Not upstream: the pieces on [`bisected_surface_gap_bound`]'s stack worked out ahead on
+/// worker threads beside each other ([`crate::beside::work_beside`]), as [`Ahead`] does for
+/// [`bisect_core_with`]. A piece's bound ([`surface_piece`]) is a function of its two ends and
+/// their nearest points alone, read from the curve and the net (no kernel, no counts), and a
+/// worker reads its own copy of the net ([`NetCopies`]), whose memo gives the enclosure worked
+/// out afresh: so a bound worked out ahead is the one the bisection would work out itself, bit
+/// for bit. The bisection takes them in its own order and decides every cut and close as before.
+/// A piece's halves are not guessed: their ends' nearest points are dropped by the bisection
+/// when it cuts the piece. The first [`AHEAD_AFTER`] pieces are worked out one after another,
+/// as most bisections end within them.
+struct StackAhead {
+    /// Bounds worked out ahead, by the piece's ends and their nearest points' bits.
+    ready: std::collections::HashMap<[u64; 6], Result<Option<PieceBound>>>,
+    /// Whether pieces are worked out ahead (not where [`crate::beside::work_beside`]
+    /// declines).
+    on: bool,
+    /// The pieces worked out one after another so far.
+    serial: usize,
+}
+
+/// A piece of [`StackAhead`]: its ends and their nearest points.
+type StackPiece = (f64, f64, [Point2; 2]);
+
+/// [`StackAhead`]'s bound of a piece against a net (the caller's, or a worker's copy).
+type StackPieceOn<'p> =
+    dyn Fn(&NetSurface, f64, f64, [Point2; 2]) -> Result<Option<PieceBound>> + Sync + 'p;
+
+impl StackAhead {
+    fn new(k: &Kernel) -> Self {
+        Self {
+            ready: std::collections::HashMap::new(),
+            on: !crate::beside::declines(k),
+            serial: 0,
+        }
+    }
+
+    fn key((a, b, [wa, wb]): StackPiece) -> [u64; 6] {
+        [a, b, wa.x, wa.y, wb.x, wb.y].map(f64::to_bits)
+    }
+
+    /// The bound of `piece` against `net`: worked out ahead, or by `piece_on` itself. With it,
+    /// the pieces next on `stack` (top last) not worked out yet, at most [`AHEAD_MOST`].
+    fn take(
+        &mut self,
+        k: &Kernel,
+        piece: StackPiece,
+        stack: &[(f64, f64, [Point2; 2], u32, f64)],
+        net: &NetSurface,
+        copies: &NetCopies,
+        piece_on: &StackPieceOn<'_>,
+    ) -> Result<Option<PieceBound>> {
+        let (a, b, ends) = piece;
+        if let Some(found) = self.ready.remove(&Self::key(piece)) {
+            #[cfg(test)]
+            STACK_AHEAD_TAKEN.with(|t| t.set(t.get() + 1));
+            return found;
+        }
+        if !self.on || self.serial < AHEAD_AFTER {
+            self.serial += 1;
+            return piece_on(net, a, b, ends);
+        }
+        let mut batch = vec![piece];
+        for &(x, y, e, _, _) in stack.iter().rev() {
+            if batch.len() >= AHEAD_MOST {
+                break;
+            }
+            if !self.ready.contains_key(&Self::key((x, y, e))) {
+                batch.push((x, y, e));
+            }
+        }
+        if batch.len() < 2 {
+            return piece_on(net, a, b, ends);
+        }
+        copies.prime(net);
+        // (`surface_piece` reads no kernel: the workers' counts are empty)
+        let made = crate::beside::work_beside(k, batch.len(), |_, j| {
+            let &(x, y, e) = batch.get(j)?;
+            copies.with(|net| piece_on(net, x, y, e))
+        });
+        let Some(made) = made else {
+            self.on = false;
+            return piece_on(net, a, b, ends);
+        };
+        for (&p, (answer, _)) in batch.iter().zip(made) {
+            if let Some(answer) = answer {
+                self.ready.insert(Self::key(p), answer);
+            }
+        }
+        self.ready
+            .remove(&Self::key(piece))
+            .unwrap_or_else(|| piece_on(net, a, b, ends))
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The pieces [`StackAhead`] took worked out ahead, on this thread.
+    static STACK_AHEAD_TAKEN: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The most levels of halves [`bisect_core`] cuts a piece into at once with `leap` (16
@@ -5442,6 +5635,13 @@ fn bisected_surface_gap_bound(
         let mut worst = 0.0_f64;
         let mut made = stack.len();
         let mut seen = f64::NEG_INFINITY;
+        // (the pieces on the stack worked out ahead beside each other, on copies of the net:
+        // the same bounds, bit for bit, [`StackAhead`])
+        let copies = NetCopies::new();
+        let mut ahead = StackAhead::new(k);
+        let piece_on = |net: &NetSurface, a: f64, b: f64, ends: [Point2; 2]| {
+            surface_piece(cn, [a, b], net, ends, a, b, centre)
+        };
         while let Some((a, b, ends, depth, parent)) = stack.pop() {
             k.check_cancelled(OP)?;
             let mid = 0.5 * (a + b);
@@ -5450,7 +5650,7 @@ fn bisected_surface_gap_bound(
                 || made + 2 > MAX_PIECES;
             let mut slack = f64::INFINITY;
             pieces.set(pieces.get() + 1);
-            match surface_piece(cn, [a, b], net, ends, a, b, centre) {
+            match ahead.take(k, (a, b, ends), &stack, net, &copies, &piece_on) {
                 Ok(Some(p)) => {
                     let bound = (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi;
                     seen = seen.max(p.ends);
@@ -7344,6 +7544,7 @@ impl MovedTrimPair {
             any_within_enough,
             false,
             true,
+            false,
             &self.before,
         )
     }
@@ -7377,6 +7578,7 @@ impl MovedTrimPair {
             any_within_enough,
             false,
             true,
+            false,
             &self.after,
         )
     }
@@ -7565,6 +7767,7 @@ pub fn trim_image_gap_bound_within(
         Correspondence::Fitted,
         false,
         false,
+        false,
     )
 }
 
@@ -7601,7 +7804,43 @@ pub(crate) fn trim_image_gap_bound_within_any(
         Correspondence::Fitted,
         enough.is_finite() && enough > 0.0,
         leap,
+        false,
     )
+}
+
+/// Not upstream: whether the trim's image is proved within `tol` of the curve, for a caller
+/// that asks nothing else of the bound. It is `matches!(b, Some(b) if b <= tol)` for the `b` of
+/// [`trim_image_gap_bound_within_any`] with `[tol; 2]` and no budget, without bisecting a trim
+/// whose image lies past `tol` at a parameter ([`gap_shown_past`]): no bound of it is within
+/// `tol`.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+pub(crate) fn trim_image_gap_within(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    uv: &Curve,
+    range: [f64; 2],
+    floor: f64,
+    tol: f64,
+) -> Result<bool> {
+    let bound = trim_gap_bound_with(
+        k,
+        surface,
+        curve,
+        uv,
+        range,
+        floor,
+        [tol, tol],
+        None,
+        Correspondence::Fitted,
+        tol.is_finite() && tol > 0.0,
+        false,
+        true,
+    )?;
+    Ok(bound.is_some_and(|b| b <= tol))
 }
 
 /// Not upstream (WR-450, #18923): a proved upper bound on the same-parameter gap
@@ -7650,6 +7889,7 @@ pub fn trim_same_parameter_gap_bound_within(
         [enough, over],
         budget,
         Correspondence::SameParameter,
+        false,
         false,
         false,
     )
@@ -7701,6 +7941,7 @@ pub(crate) fn trim_image_gap_bound_for_move(
         true,
         false,
         true,
+        false,
         &pair,
     )?;
     Ok(match outcome {
@@ -7725,6 +7966,7 @@ fn trim_gap_bound_with(
     correspondence: Correspondence,
     any_within_enough: bool,
     leap: bool,
+    verdict: bool,
 ) -> Result<Option<f64>> {
     let fitted = correspondence == Correspondence::Fitted;
     if !(floor.is_finite() && floor >= 0.0) {
@@ -7747,6 +7989,7 @@ fn trim_gap_bound_with(
         any_within_enough,
         leap,
         false,
+        verdict,
         &pair,
     )?;
     let bound = match outcome {
@@ -7767,8 +8010,11 @@ fn trim_gap_bound_with(
 /// to [`bisect_core`], `any_within_enough` enables fast proofs (`structured_pair_bound` at equal
 /// parameters and identity-correspondence bisection) that are only valid when the caller treats
 /// every proved bound at most `enough` identically, `leap` lets a pass capped at the target run
-/// near the origin too, leaping ([`trim_image_gap_bound_within_any`]), and `count_move_pieces`
-/// adds evaluated pieces to [`crate::kernel::WorkCounters::move_trim_bisection_pieces`].
+/// near the origin too, leaping ([`trim_image_gap_bound_within_any`]), `count_move_pieces`
+/// adds evaluated pieces to [`crate::kernel::WorkCounters::move_trim_bisection_pieces`], and
+/// `verdict` tells that the caller only asks whether a bound is at most `over`
+/// ([`trim_image_gap_within`]): a pair that cannot have one is then `ExceedsOver`, where the
+/// bisection may call it not enclosed.
 #[allow(clippy::fn_params_excessive_bools)]
 fn bound_trim_pair(
     k: &Kernel,
@@ -7784,6 +8030,7 @@ fn bound_trim_pair(
     any_within_enough: bool,
     leap: bool,
     count_move_pieces: bool,
+    verdict: bool,
     pair: &TrimPair,
 ) -> Result<TrimBoundOutcome> {
     let fitted = correspondence == Correspondence::Fitted;
@@ -7835,6 +8082,7 @@ fn bound_trim_pair(
                 collapse_unproved,
                 any_within_enough,
                 leap,
+                verdict,
                 evaluation,
             )
         })
@@ -7931,6 +8179,7 @@ fn bound_trim_pair(
                 any_within_enough,
                 leap,
                 count_move_pieces,
+                verdict,
                 &moved,
             )?;
             if let TrimBoundOutcome::Proved(bound) = outcome {
@@ -8050,6 +8299,23 @@ fn bound_trim_pair(
     };
     if !kinks(&psi, r0, r1).is_empty() {
         return finish(memo_key, TrimBoundOutcome::Unproved);
+    }
+    // (every bound below is at least the gap at any one parameter, `ψ` the same: one seen past
+    // `over` there has none within it. Two curves of degree 1 have another `ψ` tried below)
+    if verdict && !(fitted && cn.p == 1 && wn.p == 1) {
+        let sides = Sides {
+            curve: cn,
+            trim: wn,
+            psi: &psi,
+            curve_kinks: curve_kinks.clone(),
+            trim_kinks: trim_kinks.clone(),
+            curve_jumps: curve_jumps.clone(),
+            trim_jumps: trim_jumps.clone(),
+            range,
+        };
+        if gap_shown_past(k, &sides, net, c_slack, over)? {
+            return finish(memo_key, TrimBoundOutcome::ExceedsOver);
+        }
     }
     // (solidcore#3578: every bound below is the bisection's gap, at least 0, plus `c_slack`,
     // rounded up, and the outcome is `ExceedsOver` for one past `over`. Where `c_slack` alone,
@@ -11522,6 +11788,55 @@ mod tests {
         }
     }
 
+    /// The pieces on the surface bisection's stack worked out ahead beside each other
+    /// ([`StackAhead`]) give its bound bit for bit, and its piece count: a circle in its cap's
+    /// plane (over 1000 pieces, within `enough`) and one `2e-5` off it (past `enough`), with
+    /// and without `over`, each bounded by a kernel that works pieces out ahead and by one that
+    /// declines to (its cancel token counts its polls).
+    #[test]
+    fn surface_pieces_worked_out_ahead_are_the_pieces_one_by_one() {
+        let (k, b, caps) = cap_circles();
+        let (f, circle, range) = caps.first().unwrap();
+        let off = moved(&NurbsCurve::of(circle).unwrap(), 2e-5);
+        let mut alone = Kernel::default();
+        alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+        assert!(crate::beside::declines(&alone));
+        let bound = |k: &Kernel, curve: &BSplineCurve, within: [f64; 2]| {
+            let cut = Cell::new(0);
+            STACK_AHEAD_TAKEN.with(|t| t.set(0));
+            let g = bisected_face_gap_bound(k, &b, *f, curve, *range, 1e-8, within, &cut).unwrap();
+            (
+                (g.map(f64::to_bits), cut.get()),
+                STACK_AHEAD_TAKEN.with(Cell::get),
+            )
+        };
+        let mut most = 0;
+        for (i, curve) in [circle, &off].into_iter().enumerate() {
+            for within in [[1e-5, f64::INFINITY], [1e-5, 1e-5]] {
+                let (one_by_one, taken) = bound(&alone, curve, within);
+                assert_eq!(taken, 0);
+                // (again while another test's call holds the kept pool, which leaves the
+                // pieces one by one)
+                for _ in 0..100 {
+                    let (worked_ahead, taken) = bound(&k, curve, within);
+                    assert_eq!(worked_ahead, one_by_one, "{within:?}");
+                    if taken > 0 || crate::beside::declines(&k) {
+                        most = most.max(taken);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if i == 0 && within[1].is_infinite() {
+                    assert!(one_by_one.1 > 1000, "{} pieces", one_by_one.1);
+                }
+            }
+        }
+        assert!(
+            crate::beside::declines(&k) || most > 100,
+            "{most} pieces worked out ahead"
+        );
+    }
+
     /// A circle `2e-5` off its cap's plane is `2e-5` from it everywhere: the plane bound is at
     /// least that, above `enough = 1e-5`, so the bisection decides, exactly as without the
     /// plane bound, and the gap is still caught.
@@ -14723,6 +15038,129 @@ mod tests {
         .unwrap();
         assert!(bound <= 1e-5, "far sphere iso trim bound {bound:e}");
     }
+    /// [`trim_image_gap_within`] answers as the bound does, whatever the tolerance: a trim that
+    /// leaves a sphere's parallel by `4e-4` in its middle, asked about within `1e-8` to `1e-2`.
+    /// Where it lies past the tolerance it bisects nothing.
+    #[test]
+    fn a_trim_past_its_tolerance_is_answered_without_a_bisection() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::Vec3;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::sphere::Sphere;
+
+        let k = Kernel::default();
+        let place = Axis2Placement::new(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+        let sphere = Sphere::create_canonical(&k, &place, 4.0).unwrap();
+        let curve = sphere
+            .create_iso_parametric_curve(&k, SurfParamType::V, 0.5, None, true)
+            .unwrap()
+            .curve;
+        let surface = Surface::from(sphere);
+        let points = [[0.0, 0.5], [0.5, 0.5 + 1e-4], [1.0, 0.5]];
+        let uv = Curve::from(
+            BSplineCurve::from_data(
+                2,
+                2,
+                5,
+                2,
+                &points.map(|[u, v]| CPoint::new(u, v, 0.0, NOW)),
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let (mut past, mut within, mut pieces) = (0, 0, [0, 0]);
+        let mut tol = 1e-8;
+        while tol < 1e-2 {
+            tol *= 1.7;
+            let k = Kernel::default();
+            let bound = trim_image_gap_bound_within_any(
+                &k,
+                &surface,
+                &curve,
+                &uv,
+                [0.0, 1.0],
+                1e-9,
+                [tol, tol],
+                None,
+                false,
+            )
+            .unwrap();
+            let old = matches!(bound, Some(b) if b <= tol);
+            let old_pieces = k.work_counters.trim_bisection_pieces();
+            let k = Kernel::default();
+            let new =
+                trim_image_gap_within(&k, &surface, &curve, &uv, [0.0, 1.0], 1e-9, tol).unwrap();
+            let new_pieces = k.work_counters.trim_bisection_pieces();
+            assert_eq!(new, old, "within {tol:e}");
+            assert!(
+                new_pieces <= old_pieces,
+                "{tol:e}: {new_pieces} {old_pieces}"
+            );
+            if old {
+                within += 1;
+            } else {
+                past += 1;
+                pieces = [pieces[0] + old_pieces, pieces[1] + new_pieces];
+            }
+        }
+        assert!(past > 5 && within > 5, "{past} past, {within} within");
+        assert_eq!(pieces[1], 0, "pieces before {}", pieces[0]);
+        assert!(pieces[0] > 0);
+    }
+
+    /// [`gap_shown_past`] polls the kernel's cancel token before each parameter it looks at, and
+    /// a cancellation there is the kernel's cancelled status, not a gap that shows nothing: a
+    /// line lifted `lift` to `2 lift` off its trim's image, looked at end to end against a far
+    /// tolerance, is cancelled from any of its polls. Against half `lift` it is past at its first
+    /// parameter.
+    #[test]
+    fn a_cancel_while_looking_for_a_gap_past_the_tolerance_cancels_it() {
+        use crate::kernel::CancelToken;
+        let t = Top::new();
+        let lift = 1.0 / 4096.0;
+        let (a, b) = ([0.2, 0.3], [0.7, 0.6]);
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let trim = Top::curve(&[t.uv(a), t.uv(b)], 1, knots.clone(), true);
+        let curve = Top::curve(&[t.point(a, lift), t.point(b, 2.0 * lift)], 1, knots, false);
+        let net = NetSurface::of(&t.k, &t.surface, &[]).unwrap().unwrap();
+        let (cn, _) = exact_curve_data(&curve, false).unwrap().unwrap();
+        let (wn, _) = exact_curve_data(&trim, true).unwrap().unwrap();
+        let range = [0.0, 1.0];
+        let psi = identity_psi(range);
+        let sides = Sides {
+            curve: &cn,
+            trim: &wn,
+            psi: &psi,
+            curve_kinks: vec![],
+            trim_kinks: vec![],
+            curve_jumps: vec![],
+            trim_jumps: vec![],
+            range,
+        };
+        let shown = |token: CancelToken, over: f64| {
+            let mut k = Kernel::default();
+            k.set_cancel_token(token);
+            gap_shown_past(&k, &sides, &net, 0.0, over)
+        };
+        let counting = CancelToken::after_polls(u64::MAX);
+        assert!(!shown(counting.clone(), 1.0).unwrap());
+        let polls = counting.polls().unwrap();
+        assert!(
+            polls > u64::try_from(SHOWN_PAST_PIECES).unwrap(),
+            "{polls} polls"
+        );
+        for n in 1..=polls {
+            let r = shown(CancelToken::after_polls(n), 1.0);
+            assert!(
+                matches!(&r, Err(e) if e.is_cancelled()),
+                "cancelled from poll {n} of {polls}: {r:?}"
+            );
+        }
+        let counting = CancelToken::after_polls(u64::MAX);
+        assert!(shown(counting.clone(), 0.5 * lift).unwrap());
+        assert_eq!(counting.polls(), Some(1));
+    }
+
     /// A ruled triangle with one side collapsed to one point: between the curves `a` and `b`,
     /// cubic along them and linear across, both starting at that point (the patch a loft
     /// between two curves that meet at one end gives, as Surface › Boundary builds it, at the
