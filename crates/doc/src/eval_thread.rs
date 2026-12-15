@@ -182,8 +182,11 @@ pub(super) struct ThreadAsk<'a> {
     /// A Thread saved with `start_on_face`: a modelled groove starts on the frame the face's
     /// cylinder was built on ([`kernel::cylinder_start_at`]), round the axis on its y axis and along
     /// the axis at the end its own axis starts from, turning with the part; not where the axis
-    /// crossed with a world axis points ([`thread_grooves`]).
+    /// crossed with a world axis points ([`thread_grooves`]). Only on a face whose making the
+    /// document knows ([`face_seam`]); any other keeps the world start.
     pub start_on_face: bool,
+    /// The document, where [`face_seam`] reads how a face was made. `None`: no face's is known.
+    pub doc: Option<&'a Document>,
 }
 
 /// How one end of a thread's length meets its face.
@@ -335,6 +338,28 @@ pub(super) const NO_CYLINDER: &str = "no cylindrical face there to thread";
 /// A thread on the cylindrical face at `p`: its size, and the part of the face it runs over.
 pub(super) fn thread_on(st: &ModelState, feature: u64, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
     thread_on_in(st, feature, None, p, ask)
+}
+
+/// The angle the circle a cylindrical face named `name` was made from starts at, round from the x
+/// axis of the plane it was made on: the angle its cylinder's record frame is turned by
+/// ([`kernel::cylinder_start_at`]). Known for the side of a Cylinder ([`kernel::SEAM_ANGLE`]) and
+/// for the side of a sketch circle's Extrude (0: a sketch circle starts on its sketch's x axis).
+/// `None` for any other face, such as one imported or revolved, or a hole's wall:
+/// its thread starts on the world axes, as before (#16875). A record cylinder's frame alone cannot
+/// tell: an imported Cylinder's is turned as a Cylinder's is, an imported sketch circle's is not.
+fn face_seam(doc: &Document, name: &str) -> Option<f64> {
+    let (id, role) = name.strip_prefix('F')?.split_once(':')?;
+    let id: u64 = id.parse().ok()?;
+    match &doc.feature(id)?.kind {
+        FeatureKind::Cylinder { .. } if role == "side" => Some(kernel::SEAM_ANGLE),
+        FeatureKind::Extrude { sketch, thin: None, .. } => {
+            let curve = role.strip_prefix("side:")?;
+            let sk = doc.sketch(sketch.0).ok()?;
+            let circle = sk.curves.get(sk.curve_index(curve)?).is_some_and(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. }));
+            circle.then_some(0.0)
+        }
+        _ => None,
+    }
 }
 
 /// [`thread_on`] for a feature of `component`: a cylindrical face of one of that component's own
@@ -776,7 +801,13 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     // (`solidcraft_kernel::threads::groove_start_major`): an internal one at its gauge diameter, at
     // its face; an external one at its small end's, its gauge length before the gauge plane.
     let taper_start = groove.filter(|_| taper).map(|g| kernel::threads::groove_start_major(&g));
-    let start = (ask.start_on_face && ask.modeled).then(|| kernel::cylinder_start_at(&mb.body, p, &cyl)).flatten();
+    let start = match ask.doc.filter(|_| ask.start_on_face && ask.modeled) {
+        Some(doc) => {
+            let names = crate::naming::face_names(mb);
+            kernel::cylinder_start_at(&mb.body, p, &cyl, |face| names.get(face).and_then(|name| face_seam(doc, name)))
+        }
+        None => None,
+    };
     Ok(ThreadOn {
         info,
         thread,
@@ -1442,6 +1473,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         old_auto_size: *old_auto_size,
         face_as_drawn: *face_as_drawn,
         start_on_face: *start_on_face,
+        doc: Some(doc),
     };
     if ease_out.is_some() && !*modeled {
         return Err(DocError::Invalid("a runout is cut only on a modelled thread".into()));
@@ -2351,6 +2383,7 @@ mod tests {
             old_auto_size: false,
             face_as_drawn: false,
             start_on_face: false,
+            doc: None,
         }
     }
 

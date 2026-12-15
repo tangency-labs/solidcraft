@@ -379,6 +379,7 @@ pub use bridge::sample_grid;
 pub use bridge::tangent_face_chain_of_faces;
 pub use build::BUILD_PARAMETER_LIMIT;
 pub use build::PathSeg;
+pub use build::SEAM_ANGLE;
 pub use build::canonical_revolve_axis;
 pub use build::half_planes_about;
 pub use build::level_on_plane;

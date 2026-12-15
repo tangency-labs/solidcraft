@@ -5067,6 +5067,110 @@ fn a_modelled_threads_groove_turns_with_the_part() {
     assert_eq!(saved_start_on_face(&old_turned.2), None, "an older thread saves no start_on_face");
 }
 
+/// #16875: a new thread starts on its face's own frame only where the document knows how far round
+/// that frame's circle starts (`face_seam`): on a Cylinder's side, and on an extruded sketch
+/// circle's, whose circle starts on its sketch's x axis. An M10 rod 8 long on Z, made as a sketch
+/// circle on XY extruded, as a Cylinder written to STEP and read back, and as the extruded circle
+/// written to STEP and read back. On each, unturned, a new thread is the solid an older one is
+/// (`start_on_face: false`, on the world axes): the same volume and centre of mass. Offset Face
+/// then moves its first flank exactly, as a sweep, with no approximate-flank warning (#14683). The
+/// extruded circle's thread turns with it too: threaded and then turned 90° about Z, it is the rod
+/// turned and then threaded. An imported rod's thread starts on the world axes, as an older one.
+#[test]
+fn a_thread_on_an_extruded_circle_or_an_imported_rod_starts_where_it_did_and_offsets_exactly() {
+    const NOTE: &str = "such as a thread's flank, was moved approximately";
+    fn sketch_rod(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY"}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"distance": 8, "body_name": "T"}));
+    }
+    fn imported(source: &Session) -> Session {
+        let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::Step, "T").unwrap();
+        let imported = solidcraft_io::step_import_feature(&step, "rod.step").unwrap();
+        let mut doc = solidcraft_doc::Document::new("Imported rod");
+        let import = doc.add_feature(imported.kind, None).unwrap();
+        doc.feature_mut(import).unwrap().body_names = imported.body_names;
+        Session::new(doc)
+    }
+    let make = |what: &str| {
+        let mut s = Session::default();
+        match what {
+            "a sketch circle extruded" => sketch_rod(&mut s),
+            "a Cylinder read back from STEP" => {
+                run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 8, "body_name": "T"}));
+                s = imported(&s);
+            }
+            _ => {
+                sketch_rod(&mut s);
+                s = imported(&s);
+            }
+        }
+        s
+    };
+    let measured = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let b = &m["bodies"][0];
+        let c = |i: usize| b["center_of_mass"][i].as_f64().unwrap();
+        (b["volume_mm3"].as_f64().unwrap(), Vec3::new(c(0), c(1), c(2)))
+    };
+    let same = |a: (f64, Vec3), b: (f64, Vec3), what: &str| {
+        assert!((a.0 - b.0).abs() <= 1e-9 * a.0 && a.1.dist(b.1) <= 1e-8, "{what}: {} {:?} vs {} {:?}", a.0, a.1, b.0, b.1);
+    };
+    let thread = |s: &mut Session, face: Value, start_on_face: Option<bool>| {
+        let mut p = json!({"face": face, "designation": "M10", "modeled": true, "from": [0, 0, 0]});
+        if let Some(on) = start_on_face {
+            p["start_on_face"] = json!(on);
+        }
+        run(s, "solid.thread", p);
+    };
+    for what in ["a sketch circle extruded", "a Cylinder read back from STEP", "a sketch circle read back from STEP"] {
+        let mut new = make(what);
+        thread(&mut new, json!([5, 0, 4]), None);
+        let mut old = make(what);
+        thread(&mut old, json!([5, 0, 4]), Some(false));
+        let made = measured(&mut new);
+        assert!(made.1.x.det_hypot(made.1.y) > 1e-3, "{what}: {:?}", made.1);
+        same(made, measured(&mut old), &format!("{what}: a new thread and an older one"));
+        let body = new.model.state().bodies[0].name.clone();
+        let flank = {
+            let state = new.model.state();
+            let b = state.body(&body).unwrap();
+            let i = b.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+            solidcraft_doc::naming::face_names(b)[i].clone()
+        };
+        run(&mut new, "solid.offset_face", json!({"faces": [flank], "distance": "-0.05"}));
+        let warned = new.model.results.last().and_then(|r| r.warning.as_deref()).is_some_and(|w| w.contains(NOTE));
+        assert!(!warned, "{what}: Offset Face moved the flank approximately");
+        let state = new.model.state();
+        let exact = state
+            .body(&body)
+            .unwrap()
+            .body
+            .record()
+            .faces
+            .iter()
+            .any(|f| matches!(&f.surface, Surface::Sweep { definition } if definition.normal_offset.is_some()));
+        assert!(exact, "{what}: the moved flank keeps its exact definition");
+    }
+    // The extruded circle's thread turns with the rod.
+    let turned = |first: bool| {
+        let mut s = make("a sketch circle extruded");
+        let turn = |s: &mut Session| {
+            run(s, "solid.move", json!({"bodies": ["T"], "axis": [0, 0, 1], "angle": "90 deg"}));
+        };
+        if first {
+            turn(&mut s);
+            thread(&mut s, json!([0, 5, 4]), None);
+        } else {
+            thread(&mut s, json!([5, 0, 4]), None);
+            turn(&mut s);
+        }
+        measured(&mut s)
+    };
+    same(turned(false), turned(true), "a sketch circle extruded: threaded then turned, and turned then threaded");
+}
+
 /// #16875: on a rod built as a primitive along a world axis, a new thread's groove starts on the y
 /// axis of the plane the rod was built on (its record frame, turned by the seam's angle, turned
 /// back with the same sine and cosine, with no rounding across that axis), at the rod's base. Along

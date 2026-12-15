@@ -208,8 +208,14 @@ keeps them.
 
 A Thread's modelled groove starts round the axis on the y axis of the frame the face's cylinder was
 built on (`solidcraft_kernel::cylinder_start_at`), and a taper thread's crest cone has its seam
-there too. A cylinder or hole built as a primitive puts its seam a little over a third of a right
-angle round from that frame's x axis (`SEAM_ANGLE`), so the groove starts clear of the seam's edge.
+there too. A cylinder's frame has its x axis where the circle it was made from starts: a Cylinder
+starts its circle a little over a third of a right angle round from its plane's x axis
+(`SEAM_ANGLE`), a sketch circle on its sketch's x axis. The frame is turned back by that angle, so
+the groove starts on the plane's y axis, clear of the seam's edge. This is done on the side of a
+Cylinder and of an extruded sketch circle, whose making the document reads from the face's name
+(`face_seam` in `crates/doc/src/eval_thread.rs`). On any other face, such as an imported or
+revolved one or a hole's wall, the groove starts on the world axes, as a Thread
+saved before does.
 Along the axis the groove starts at the end the frame's own axis starts from. A thread reads every
 cylinder's axis pointing one way, so on a part turned end over end the frame's axis points against
 it (`CylinderStart::reversed`): the groove is then built along the frame's axis, from that end, with
@@ -217,7 +223,8 @@ every end, runout and taper read from there. The frame moves and turns with the 
 threaded and then turned is the same solid as the shaft turned and then threaded, turned about its
 own axis or end over end (#16875). On a cylinder built as a primitive along Z or X, the groove
 starts exactly where threads started before; along Y it starts half a turn round from there. One
-along -Z, -X or -Y is the one along Z, X or Y turned end over end, and so is its thread. Offset
+along -Z, -X or -Y is the one along Z, X or Y turned end over end, and so is its thread. A sketch
+circle extruded from XY starts its groove where threads started before too. Offset
 Face moves a flank exactly only when its thread runs along a world axis and its groove starts in a
 world plane (#14683). On a part turned about the thread's axis and then threaded, the groove starts
 off those planes, so Offset Face moves the flank as a spline fitted to its offset and warns that it

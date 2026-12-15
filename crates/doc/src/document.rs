@@ -1945,7 +1945,9 @@ pub enum FeatureKind {
         /// A modelled thread's groove starts on the frame the face's cylinder was built on
         /// (`solidcraft_kernel::cylinder_start_at`): round the axis on its y axis, and along the
         /// axis at the end its own axis starts from. The frame moves and turns with the part
-        /// (#16875). Missing in older designs: their groove starts where the thread's axis crossed
+        /// (#16875). Only on the side of a Cylinder or of an extruded sketch circle, where the
+        /// document knows how far round the frame's circle starts; on any other face the groove
+        /// starts on the world axes, as without this. Missing in older designs: their groove starts where the thread's axis crossed
         /// with world X (world Y for an axis near X) points, as it was made.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         start_on_face: bool,
