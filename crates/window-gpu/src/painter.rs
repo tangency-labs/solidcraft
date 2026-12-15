@@ -139,6 +139,9 @@ pub struct Painter {
     screen_capture_state: Option<CaptureState>,
 
     instance: wgpu::Instance,
+    // Keep the normal configuration while an explicit software fallback is in use.
+    normal_config: Option<WgpuConfiguration>,
+    retry_hardware: bool,
     render_state: Option<RenderState>,
     /// egui's textures as the device has them, to give a new one after a loss
     /// ([`Self::reset_device`]).
@@ -176,6 +179,8 @@ impl Painter {
             screen_capture_state: None,
 
             instance,
+            normal_config: None,
+            retry_hardware: false,
             render_state: None,
             shadow: Default::default(),
             restore_textures: false,
@@ -299,26 +304,31 @@ impl Painter {
         if let Some(window) = window {
             let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
-                let surface = self.instance.create_surface(window).map_err(WgpuError::from)?;
-                self.add_surface(surface, viewport_id, size).await?;
+                let surface = if self.render_state.is_none() {
+                    let config = &self.config;
+                    let open = async |instance: wgpu::Instance| {
+                        let surface = instance.create_surface(Arc::clone(&window)).map_err(WgpuError::from)?;
+                        let state = open_render_state(config, &instance, Some(&surface), self.options).await?;
+                        Ok::<_, OpenError>((instance, surface, state))
+                    };
+                    let first = open(self.instance.clone()).await;
+                    let (instance, surface, state) =
+                        crate::recovery::prefer_hardware(self.retry_hardware, first, |(_, _, state)| state.adapter.get_info().device_type, async {
+                            open(config.wgpu_setup.new_instance().await).await
+                        })
+                        .await?;
+                    self.instance = instance;
+                    self.render_state = Some(state);
+                    surface
+                } else {
+                    self.instance.create_surface(window).map_err(WgpuError::from)?
+                };
+                self.install_surface(surface, viewport_id, size.width, size.height, false);
             }
         } else {
             log::warn!("No window - clearing all surfaces");
             self.surfaces.clear();
         }
-        Ok(())
-    }
-
-    async fn add_surface(
-        &mut self,
-        surface: wgpu::Surface<'static>,
-        viewport_id: ViewportId,
-        size: winit::dpi::PhysicalSize<u32>,
-    ) -> Result<(), OpenError> {
-        if self.render_state.is_none() {
-            self.render_state = Some(open_render_state(&self.config, &self.instance, Some(&surface), self.options).await?);
-        }
-        self.install_surface(surface, viewport_id, size.width, size.height, false);
         Ok(())
     }
 
@@ -845,6 +855,11 @@ impl Painter {
         let views = (std::mem::take(&mut self.depth_texture_view), std::mem::take(&mut self.msaa_texture_view));
         let capture = self.screen_capture_state.take();
         let render_state = self.render_state.take();
+        // A reset can briefly leave only the software adapter visible (#32896). Retry only
+        // when replacing hardware in the normal configuration, never a requested fallback.
+        self.retry_hardware = config.is_none()
+            && matches!(self.config.wgpu_setup, WgpuSetup::CreateNew(_))
+            && render_state.as_ref().is_some_and(|rs| rs.adapter.get_info().device_type != wgpu::DeviceType::Cpu);
         let resources = render_state.as_ref().map(|rs| std::mem::take(&mut rs.renderer.write().callback_resources));
         let (done, finished) = std::sync::mpsc::channel();
         // The crash hook knows this thread by its name: a lost device's poll that panics on it is
@@ -865,7 +880,11 @@ impl Painter {
             let _ = done.send(());
         });
         let released = spawned.is_ok() && finished.recv_timeout(crate::recovery::SURFACE_RELEASE).is_ok();
-        if let Some(config) = config {
+        // A fallback may use different backends. Restore the launch setup on a normal request.
+        if config.is_some() && self.normal_config.is_none() {
+            self.normal_config = Some(self.config.clone());
+        }
+        if let Some(config) = config.or_else(|| self.normal_config.take()) {
             let instance = pollster::block_on(config.wgpu_setup.new_instance());
             std::mem::forget(std::mem::replace(&mut self.instance, instance));
             self.config = config;
