@@ -692,6 +692,7 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
     assert!(near(saved, 18296.0), "shown as 0.64.0 saved it at first: {saved}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("Part came out differently"), "{said}");
+    assert_eq!(opened.model.state().bodies.len(), 1, "only the saved whole remains");
     let kept = volume(&opened);
     assert!(near(kept, 18296.0), "kept as saved: {kept}");
     run(&mut opened, "edit.undo", json!({}));

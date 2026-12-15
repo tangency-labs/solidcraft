@@ -15553,7 +15553,9 @@ fn apply_piece_offset(pieces: &mut [ModelBody], offset: Option<&Mat>) -> Result<
     if let Some(m) = offset.filter(|m| !crate::is_identity(m)) {
         for piece in pieces.iter_mut().skip(1) {
             let traced = piece.traced();
+            let split_from = piece.split_from.clone();
             *piece = piece.remade(Traced::step(kernel::transform_matrix(&piece.body, *m)?, &[&traced]));
+            piece.split_from = split_from;
             piece.source_transform = crate::mat_mul(m, &piece.source_transform).into();
             piece.support_frame = piece.support_frame.as_ref().map(|frame| std::sync::Arc::new(crate::mat_mul(m, frame)));
         }
