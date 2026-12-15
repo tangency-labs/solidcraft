@@ -1706,8 +1706,9 @@ fn a_request_open_when_the_guest_goes_fails() {
 const APP_START: Duration = Duration::from_secs(180);
 
 /// The real FieldCraft, named by `CRAFT_DOCK_FIELDCRAFT`, docks: it says hello as `fieldcraft` with
-/// its tool sets and features, draws its panel and its ribbon placed on its own, answers a command
-/// it does not have with a failure, and leaves on `session.close`. Skipped without the variable.
+/// its tool sets and features, lists its catalogue (commands and jobs), draws its panel and its
+/// ribbon placed on its own, answers a command it does not have with a failure, and leaves on
+/// `session.close`. Skipped without the variable.
 #[test]
 fn fieldcraft_docks() {
     if craft_dock::is_docked() {
@@ -1737,6 +1738,17 @@ fn fieldcraft_docks() {
         poll(&mut host, &mut seen);
         host.frame().map(|_| ())
     });
+    let listed = host.list_commands(None).expect("list");
+    let catalogue = until("FieldCraft's catalogue", || {
+        poll(&mut host, &mut seen);
+        seen.iter().find_map(|event| match event {
+            HostEvent::Catalogue { req, result } if *req == listed => Some(result.clone()),
+            _ => None,
+        })
+    })
+    .expect("a catalogue");
+    let long: Vec<&str> = catalogue.commands.iter().filter(|command| command.long).map(|command| command.name.as_str()).collect();
+    assert!(catalogue.commands.len() > long.len() && !long.is_empty(), "FieldCraft's catalogue has commands and jobs: {long:?}");
     host.place_part(Role::Ribbon, 1200, 80, 1.0);
     until("FieldCraft's ribbon on its own", || {
         poll(&mut host, &mut seen);
