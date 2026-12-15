@@ -3487,6 +3487,14 @@ fn a_placed_drag_moves_nothing_until_release_then_moves_once() {
     }
 }
 
+/// Which meshes a sheet drag shows, by the address of its first: the same address frame after frame
+/// is the same meshes, made once and moved.
+fn dragged_mesh(h: &Harness) -> Option<usize> {
+    let marks = h.app.drawing_workspace.page.marks.as_ref()?;
+    let ink = marks.dragged.lock().ok()?;
+    ink.as_ref()?.meshes.iter().find_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(std::sync::Arc::as_ptr(mesh) as usize) } else { None })
+}
+
 /// Every kind of table drags the one way (#30731): shown where it goes, its marks tessellated once
 /// and moved, and one move on release. Nothing in the drag asks a table's kind, so a new kind gets
 /// the same drag with no code of its own; `added_as` names each kind, and a kind it doesn't name
@@ -3516,9 +3524,14 @@ fn every_table_kind_drags_as_a_placed_preview_with_its_marks_tessellated_once() 
         drag_in_frames(&mut h, from, by, 30);
         assert!(crate::dim_view::preview().is_some(), "{name}: the drag shows where it goes");
         assert_eq!(h.app.session.doc.to_json(), original, "{name}: nothing has moved before the pointer lets go");
-        let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
-        let tessellated = marks.dragged.lock().unwrap().as_ref().is_some_and(|ink| !ink.meshes.is_empty());
-        assert!(tessellated, "{name}: its marks were tessellated once and are moved each frame");
+        let kept = dragged_mesh(&h);
+        assert!(kept.is_some(), "{name}: its marks were tessellated");
+        // The pointer keeps moving, so nothing rests: each frame shows the same meshes moved.
+        for k in 1..=10 {
+            h.frame_with(vec![egui::Event::PointerMoved(from + by + egui::vec2(k as f32, 0.0))]);
+            assert_eq!(dragged_mesh(&h), kept, "{name}: frame {k} reuses the meshes made once");
+        }
+        let by = by + egui::vec2(10.0, 0.0);
         release(&mut h, from + by);
         assert_eq!(h.app.session.undo.len(), undo + 1, "{name}: one command, one undo step");
         assert_ne!(h.app.session.doc.to_json(), original, "{name}: it moved on release");
