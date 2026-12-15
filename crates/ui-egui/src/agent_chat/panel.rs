@@ -63,6 +63,8 @@ pub enum PanelAction {
     },
     /// Stop the agent and send the queued messages now.
     SendNow,
+    /// The microphone button or its shortcut: start recording, or stop and transcribe (#10883).
+    Dictate,
     Cancel,
     RemovePending(usize),
     /// Undo the changes of the message at this index.
@@ -152,6 +154,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         }
         PanelAction::SendNow => send_now(app, ctx),
         PanelAction::Continue => super::continue_task(app),
+        PanelAction::Dictate => super::dictation::toggle(app, ctx),
         PanelAction::Cancel => cancel(app),
         PanelAction::RemovePending(n) => remove_pending(app, n),
         PanelAction::UndoChanges(n) => undo_changes(app, n),
@@ -279,6 +282,9 @@ pub struct PanelView {
     pub shared: bool,
     /// The composer's height the shared host measured last time, if it has.
     pub composer_height: Option<f32>,
+    /// The microphone button (#10883): None hides it (no microphone or no endpoint set);
+    /// otherwise whether it records and whether a recording is being transcribed.
+    pub dictation: Option<(bool, bool)>,
     /// The host's file dialog chooses files and folders together (macOS): the + menu offers a
     /// coding agent one Choose files or folders… instead of Choose files… and Choose folders….
     pub mixed_picker: bool,
@@ -322,6 +328,10 @@ impl PanelView {
             rtl: crate::i18n::panel_direction(&app.preferences.language) == solidcraft_engine::panels::Direction::Rtl,
             shared: crate::panel_runtime::shared_content_measurement(ctx),
             composer_height: crate::panel_runtime::shared_content_composer_height(ctx),
+            dictation: {
+                let d = &app.agent_chat.dictation;
+                (super::dictation::available(app) || !matches!(d, super::dictation::State::Idle)).then(|| (d.recording(), d.transcribing()))
+            },
             mixed_picker: app.services.pick_files_or_folders.is_some(),
             busy_other_tab: super::busy_other_tab(app),
             entity_index,
@@ -537,6 +547,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     #[cfg(not(target_arch = "wasm32"))]
     if visible {
         new_chat_shortcut(&mut app.agent_chat, &ctx);
+        dictate_shortcut(app, &ctx);
         if app.agent_chat.detection.is_none() && app.agent_chat.detecting.is_none() {
             refresh(app, &ctx);
         }
@@ -561,6 +572,7 @@ pub(crate) fn prepare_shared(app: &mut SolveApp, ctx: &egui::Context) {
     app.agent_chat.hovered = None;
     if shown(app) {
         new_chat_shortcut(&mut app.agent_chat, ctx);
+        dictate_shortcut(app, ctx);
         run_actions(app, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         if app.agent_chat.open && app.agent_chat.detection.is_none() && app.agent_chat.detecting.is_none() {
@@ -946,6 +958,20 @@ pub(crate) fn request_new_chat(app: &mut SolveApp) {
         app.agent_chat.confirm_new = true;
     } else {
         new_chat(app);
+    }
+}
+
+/// Start or stop dictating (when the chat has focus or the pointer is on it, #10883).
+pub const DICTATE_SHORTCUT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::Space);
+
+fn dictate_shortcut(app: &mut SolveApp, ctx: &egui::Context) {
+    let chat = &app.agent_chat;
+    let in_chat = ctx.memory(|m| m.has_focus(Id::unique("sc_agent_chat_input")))
+        || ctx.pointer_hover_pos().is_some_and(|p| chat.panel_rect.is_some_and(|r| r.contains(p)));
+    let ready = super::dictation::available(app) || !matches!(chat.dictation, super::dictation::State::Idle);
+    if chat.open && in_chat && ready && ctx.input_mut(|i| i.consume_shortcut(&DICTATE_SHORTCUT)) {
+        app.agent_chat.actions.push(PanelAction::Dictate);
     }
 }
 
@@ -1388,6 +1414,7 @@ fn top_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state
 struct ComposerOutcome {
     height: f32,
     send_clicked: bool,
+    mic_clicked: bool,
     stop_clicked: bool,
     enter: bool,
     steer: bool,
@@ -1425,7 +1452,7 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
     } else {
         (false, false)
     };
-    let (mut send_clicked, mut stop_clicked, mut enter, mut pick_clicked) = (false, false, false, false);
+    let (mut send_clicked, mut stop_clicked, mut enter, mut pick_clicked, mut mic_clicked) = (false, false, false, false, false);
     let frame = Container::new(ui.ctx(), Surface::Viewport).edge_frame(egui::Color32::TRANSPARENT);
     let composer = Container::new(ui.ctx(), Surface::Viewport).edge("sc_agent_chat_composer", Edge::Bottom);
     let composer = composer.resizable(false).show_separator_line(false).frame(frame).show(ui, |ui| {
@@ -1469,11 +1496,10 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                 let gap = ui.spacing().item_spacing.x;
                 let avail_w = ui.available_width().max(0.0);
                 let right_w_id = egui::Id::unique("sc_agent_chat_composer_right_w");
-                let right_w = if busy || compact_setup {
-                    ui.ctx().data(|d| d.get_temp::<f32>(right_w_id)).unwrap_or(min_row_h).max(min_row_h)
-                } else {
-                    min_row_h
-                };
+                // Stop with Queue, the setup button and the microphone widen the buttons right of the text.
+                let wide_right = busy || compact_setup || view.dictation.is_some();
+                let right_w =
+                    if wide_right { ui.ctx().data(|d| d.get_temp::<f32>(right_w_id)).unwrap_or(min_row_h).max(min_row_h) } else { min_row_h };
                 let text_w = (avail_w - min_row_h - right_w - 2.0 * gap).max(40.0);
                 let row_top = ui.cursor().min;
                 let text_rect = egui::Rect::from_min_size(egui::pos2(row_top.x + min_row_h + gap, row_top.y), vec2(text_w, edit_max));
@@ -1547,8 +1573,18 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                             chat.actions.push(PanelAction::AddAgent);
                         }
                     }
+                    if let Some((recording, transcribing)) = view.dictation {
+                        let tip = format!(
+                            "{} ({})",
+                            solidcraft_ui_text::tr(if recording { "ui.dictation_stop_tip" } else { "ui.dictation_tip" }),
+                            if cfg!(target_os = "macos") { "Cmd+Shift+Space" } else { "Ctrl+Shift+Space" }
+                        );
+                        let mic = ui_kit::assistant_mic(ui, recording, transcribing, &tip);
+                        solidcraft_ui_registry::publish_handle("agent_chat:mic", mic.rect.center());
+                        mic_clicked = mic.clicked();
+                    }
                 });
-                if busy || compact_setup {
+                if wide_right {
                     ui.ctx().data_mut(|d| d.insert_temp(right_w_id, right_child.response.rect.width().max(min_row_h)));
                 }
                 ui.advance_cursor_after_rect(egui::Rect::from_min_size(row_top, vec2(avail_w, row_h)));
@@ -1647,7 +1683,7 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
         // The pill goes where the caret is in the box.
         chat.actions.push(PanelAction::StartPick { at: caret(ui.ctx()) });
     }
-    ComposerOutcome { height: composer.inner, send_clicked, stop_clicked, enter, steer, esc, no_agent, locked: !input_enabled }
+    ComposerOutcome { height: composer.inner, send_clicked, mic_clicked, stop_clicked, enter, steer, esc, no_agent, locked: !input_enabled }
 }
 
 /// Compact human-readable token count (`850`, `12.4k`, `200k`, `1.2M`).
@@ -1889,7 +1925,10 @@ fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) ->
 
 #[cfg(not(target_arch = "wasm32"))]
 fn finish_composer(chat: &mut AgentChat, outcome: ComposerOutcome) {
-    let ComposerOutcome { send_clicked, stop_clicked, enter, steer, esc, no_agent, locked, .. } = outcome;
+    let ComposerOutcome { send_clicked, stop_clicked, enter, steer, esc, mic_clicked, no_agent, locked, .. } = outcome;
+    if mic_clicked {
+        chat.actions.push(PanelAction::Dictate);
+    }
     if esc || stop_clicked {
         chat.actions.push(PanelAction::Cancel);
     }
@@ -4180,6 +4219,7 @@ mod tests {
             ComposerOutcome {
                 height: 0.0,
                 send_clicked: false,
+                mic_clicked: false,
                 stop_clicked: false,
                 enter: true,
                 steer: true,
@@ -4315,6 +4355,7 @@ mod tests {
             rtl: false,
             shared,
             composer_height: None,
+            dictation: None,
             mixed_picker: false,
             busy_other_tab: None,
             entity_index: Default::default(),

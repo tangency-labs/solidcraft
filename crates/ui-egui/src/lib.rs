@@ -818,6 +818,9 @@ pub struct Services {
     /// Open a dialog asking for a program (a slicer or an app), titled as given; `None` when the
     /// host has no such dialog.
     pub pick_program: Option<Box<dyn Fn(&str) -> FilePickerFuture>>,
+    /// The microphone, for dictating a message in the Assistant (#10883); None: no microphone
+    /// button (the browser build).
+    pub recorder: Option<std::sync::Arc<dyn agent_chat::dictation::Recorder>>,
     pub pick_save: Option<Box<dyn Fn(&str, &[&str]) -> FilePickerFuture>>,
     /// Lazy background observation; `needed` arms polling, the return is cached only.
     pub reduce_transparency: Option<Box<dyn Fn(bool) -> Option<bool>>>,

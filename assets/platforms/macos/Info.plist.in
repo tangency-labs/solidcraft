@@ -39,6 +39,8 @@
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>SolidCraft records your voice only while you dictate a message to the Assistant.</string>
   <!-- solidcraft:// links (a Workshop page's Open in SolidCraft button, docs/workshop-links.md):
        AppKit hands them to application:openURLs: (apps/solidcraft/src/open_documents.rs). -->
   <key>CFBundleURLTypes</key>
