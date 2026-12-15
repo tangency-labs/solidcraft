@@ -13,14 +13,12 @@ use solidcraft_doc::{apply_point, apply_vector};
 use solidcraft_geom::{Aabb3, Mesh};
 
 use super::Refused;
-use super::meshes::{Placement, Scene, WORKERS, claim, transformed_bounds};
+use super::meshes::{Placement, Scene, WORKERS, claim, mesh_budget, transformed_bounds};
 use super::progress::Stage;
 use super::projection::{Drawing, Line, Origin, Owner, Part, Path, View, bounds, clip, key, merge_lines, occluded, overlap, xy};
 
 const MAX_LINES: usize = 1_000_000;
 const MAX_SEGMENTS: usize = 4_000_000;
-const VIEW_NODES_MIB: usize = 256;
-const MAX_VIEW_NODES: usize = VIEW_NODES_MIB * 1024 * 1024 / std::mem::size_of::<Aabb3>();
 const WORK: usize = 200_000_000;
 /// The occlusion work each projected segment adds to [`WORK`]: a scene of many bodies makes many
 /// segments, each tested against what lies in front of it (about 100 to 200 each in an assembly
@@ -642,9 +640,11 @@ pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -
         progress.advance(1)?;
         Ok(shared)
     })?;
+    // Each placement's projected tree bounds: half what the meshes may take ([`mesh_budget`]).
+    let nodes_bytes = mesh_budget() / 2;
     let count = scene.placements.iter().try_fold(0usize, |n, p| n.checked_add(shared.get(p.mesh)?.tree.nodes.len()));
-    if count.is_none_or(|n| n > MAX_VIEW_NODES) {
-        return Err(Refused::ViewNodes(VIEW_NODES_MIB));
+    if count.is_none_or(|n| n > nodes_bytes / std::mem::size_of::<Aabb3>()) {
+        return Err(Refused::ViewNodes(nodes_bytes >> 20));
     }
     let bytes = scene.meshes.iter().map(|m| super::meshes::buffer_bytes(m)).fold(0usize, usize::saturating_add);
     kept.kept = if bytes <= KEPT_INDEX_BYTES { shared.iter().map(|s| (eps.to_bits(), s.clone())).collect() } else { Vec::new() };
