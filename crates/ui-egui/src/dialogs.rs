@@ -723,6 +723,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Dogbone(crate::dialogs_dogbone::Dogbone),
             /// Tab and Slot (`dialogs_tab_slot`).
             TabSlot(crate::dialogs_tab_slot::TabSlot),
+            /// Living Hinge (`dialogs_living_hinge`).
+            LivingHinge(crate::dialogs_living_hinge::LivingHinge),
             /// Cell Grid (`dialogs_cell_grid`).
             CellGrid(crate::dialogs_cell_grid::CellGrid),
             /// Rotate Member (`dialogs_rotate_member`).
@@ -1914,6 +1916,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_dogbone::start(app, id))
                     .or_else(|| crate::dialogs_tab_slot::start(app, id))
                     .or_else(|| crate::dialogs_cell_grid::start(app, id))
+                    .or_else(|| crate::dialogs_living_hinge::start(app, id))
                     .or_else(|| crate::dialogs_rotate_member::start(app, id))
                     .or_else(|| crate::dialogs_gusset::start(app, id))
                     .or_else(|| crate::dialogs_frame_plate::start(app, id))
@@ -1975,7 +1978,8 @@ impl Dialog {
                 .flat_map(|sel| match sel {
                     Sel::Feature { id } if s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })) => {
                         sketch_preselected = true;
-                        sketch_profiles(s, id)
+                        let profiles = sketch_profiles(s, id);
+                        if profiles.is_empty() && matches!(d.kind, Kind::Revolve { .. }) { vec![Sel::Feature { id }] } else { profiles }
                     }
                     sel => vec![sel],
                 })
@@ -2007,6 +2011,15 @@ impl Dialog {
                 })
                 .flatten();
             let sel = as_construction.as_ref().unwrap_or(sel);
+            if matches!(d.kind, Kind::Revolve { .. })
+                && let Sel::Feature { id } = sel
+            {
+                d.active = 0;
+                if d.pick_sketch(s, *id) {
+                    continue;
+                }
+            }
+
             // A sketch line drawn over a body edge is what a click there picks; a command that
             // takes edges and no sketch curves takes it as that edge (#8927).
             let as_edge = (!d.inputs.iter().any(|i| fits(i.accept, sel)) && d.inputs.iter().any(|i| i.accept & EDGES != 0))
@@ -2384,6 +2397,7 @@ impl Dialog {
             | Kind::EndPlate(_)
             | Kind::Dogbone(_)
             | Kind::CellGrid(_)
+            | Kind::LivingHinge(_)
             | Kind::RotateMember(_)
             | Kind::FramePlate(_)
             | Kind::FrameTrim(_)
@@ -3162,6 +3176,12 @@ impl Dialog {
         }
         let profiles = sketch_profiles(s, id);
         if profiles.is_empty() {
+            if matches!(self.kind, Kind::Revolve { .. })
+                && let Some(input) = self.inputs.first_mut()
+            {
+                input.items = vec![Sel::Feature { id }];
+                return true;
+            }
             return false;
         }
         // Selecting a sketch from Browser or History also changes the context for Invert,
@@ -3933,6 +3953,7 @@ fn retain_profile_list_sketch(kind: &Kind, input: &mut SelInput, sel: &Sel) {
             | Kind::Frame(_)
             | Kind::Sheet(_)
             | Kind::CellGrid(_)
+            | Kind::LivingHinge(_)
     ) {
         retain_profile_sketch(kind, input, sel);
     }
@@ -4617,7 +4638,7 @@ fn sketch_plane(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Option<Op
     }
 }
 
-/// The fillet or chamfer feature whose blend a body face is (a piece or copy of one too).
+/// The fillet, chamfer or vertex chamfer feature whose blend a body face is (a piece or copy of one too).
 pub fn blend_feature(s: &Session, body: &str, face: usize) -> Option<u64> {
     use solidcraft_engine::doc::persistent_name;
     let st = crate::open_meshing::session_world(s);
@@ -4625,7 +4646,7 @@ pub fn blend_feature(s: &Session, body: &str, face: usize) -> Option<u64> {
     let names = solidcraft_engine::doc::naming::face_names(b);
     let name = names.get(face).filter(|n| persistent_name::is_blend(n))?;
     let f = s.doc.feature(persistent_name::made_by(name)?)?;
-    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }).then_some(f.id)
+    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. }).then_some(f.id)
 }
 
 thread_local! {
@@ -4751,6 +4772,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Dogbone(_) => "ui.dogbone_title",
         Kind::TabSlot(_) => "ui.tab_slot_title",
         Kind::CellGrid(_) => "ui.cell_grid_title",
+        Kind::LivingHinge(_) => "ui.living_hinge_title",
         Kind::RotateMember(_) => "ui.rotate_member_title",
         Kind::FrameTrim(_) => "TRIM/EXTEND",
         Kind::Gusset(_) => "ui.gusset_title",
@@ -6126,6 +6148,10 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     if let Some(key) = stored_input_reference_key(d, i) {
         d.extra.remove(key);
     }
+    // A cleared Living Hinge Anchor (input 2) drops the anchor an edit loaded with it.
+    if matches!(d.kind, Kind::LivingHinge(_)) && i == 2 {
+        d.extra.remove("anchor");
+    }
     crate::dialogs_cell_grid::input_touched(&d.kind, &mut d.extra, i);
     clear_hole_saved_targets(d, i);
     if d.listed == Some(i) {
@@ -6578,7 +6604,9 @@ fn update_fill_cells(app: &SolveApp, d: &mut Dialog) {
     let names: Vec<String> = tools.body_names();
     // Editing: the tools as they were before this feature (it may have removed them).
     let st = match d.editing {
-        Some((id, _)) => app.session.model.state_before(id),
+        Some((id, _)) => {
+            solidcraft_engine::doc::world_state(&app.session.doc, &app.session.model.state_before(id)).map(std::sync::Arc::new).unwrap_or_default()
+        }
         None => crate::open_meshing::session_world(&app.session),
     };
     let planes = fill_planes(&app.session, &tools);
@@ -7132,7 +7160,7 @@ const CONFIGURATIONS_SIZE: crate::card_resize::CardSize =
     crate::card_resize::CardSize { width: "sc_configurations_width", height: "sc_configurations_height", handle: "config" };
 
 /// The width a dialog's card asks for: the managers' wider form, a study's table, Frame Member's
-/// corner rows, or a card.
+/// corner rows, Equation Curve's formulas, or a card.
 pub(crate) fn card_width(d: &Dialog) -> f32 {
     let t = Tokens::get();
     if matches!(d.kind, Kind::Appearance(_) | Kind::Material { .. }) {
@@ -7141,12 +7169,19 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
         t.form_card_width * 3.0
     } else if matches!(d.kind, Kind::Weld(_)) {
         t.form_card_width + 2.0 * (t.space_24 + t.space_16)
+    } else if matches!(d.kind, Kind::Measure { dual_units: true, .. }) {
+        // Room for the second unit column beside Name, Value and Copy.
+        t.form_card_width + 2.0 * (t.space_24 + t.space_16)
     } else if matches!(d.kind, Kind::Frame(_)) {
         // Room for a corner override's type, Flip and bin on one row.
         t.form_card_width + 2.0 * t.space_24
     } else if matches!(d.kind, Kind::ShaftSpline(_)) {
         // Room for a chamfer's type ("Distance and Angle") beside the dialog's long labels.
         t.form_card_width + 2.0 * t.space_24
+    } else if matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { .. })) {
+        // Room to read a formula with a few parameter names in it (#32977): a card showed
+        // about its first 15 characters.
+        t.form_card_width * 2.0
     } else {
         t.form_card_width
     }
@@ -8041,6 +8076,7 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::Dogbone(_)
             | Kind::TabSlot(_)
             | Kind::CellGrid(_)
+            | Kind::LivingHinge(_)
     )
 }
 
@@ -8147,6 +8183,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *from = fresh_from.clone();
             *to = fresh_to.clone();
         }
+        // The rule comes back with its own value; the Offset under it starts in this design's unit.
+        (Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(f)), Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(fresh))) => {
+            f.offset.clone_from(&fresh.offset);
+        }
         (Kind::Sweep { opts, .. }, Kind::Sweep { opts: fresh, .. }) => opts.direction = fresh.direction,
         (
             Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis, .. }),
@@ -8176,6 +8216,11 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook, .. }), Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook: fresh, .. })) => {
             *hook = *fresh;
+        }
+        // The Plate and the Bend axis follow the new area, so the next dialog starts from its own.
+        (Kind::LivingHinge(previous), Kind::LivingHinge(fresh)) => {
+            previous.plate_filled = fresh.plate_filled;
+            previous.axis_set = fresh.axis_set;
         }
         // The points an edit loaded belonged to that edit, and the tubes picked to that dialog.
         // Ghost Frame Members is unticked whenever the dialog opens. Corner Type and Flip come
@@ -9934,6 +9979,10 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
                 && !d.profile_selection_changed
                 && let Some(ss) = crate::open_meshing::session_world(&app.session).sketch(sketch.0)
             {
+                let mut ss = ss.clone();
+                if let FeatureKind::Revolve { axis, .. } = &feature.kind {
+                    solidcraft_engine::doc::revolve_axis_profiles(&mut ss, sketch, axis);
+                }
                 let mut selected: Vec<usize> = sels(d, 0)
                     .iter()
                     .filter_map(|item| match item {
@@ -10423,7 +10472,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         }
         Kind::Revolve { angle, operation, axis: stored_axis } => {
             need(0, "profiles")?;
-            let (sketch, idx) = profiles();
+            let (mut sketch, mut idx) = profiles();
+            if let Some(id) = sels(d, 0).iter().find_map(|sel| match sel {
+                Sel::Feature { id } => Some(*id),
+                _ => None,
+            }) {
+                sketch = json!(id);
+                idx = json!("all");
+            }
             // A sketch line is kept by id only when that id on the profile sketch is the
             // highlighted line. Ids repeat across sketches (#3726); the highlight and the angle
             // handle follow the pick's sketch, and a bare id would revolve about whatever line
@@ -10432,6 +10488,19 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 Some(pick) => selected_axis_param(app, pick, sketch.as_u64())?,
                 None => stored_axis.clone().ok_or("select an axis")?,
             };
+            if idx == json!("all") {
+                let id = sketch.as_u64().ok_or("select profiles first")?;
+                let state = crate::open_meshing::session_world(s);
+                let mut ss = state.sketch(id).cloned().ok_or("select profiles first")?;
+                let axis_ref = match sels(d, 1).first() {
+                    Some(Sel::SketchCurve { id, sketch }) => solidcraft_engine::doc::AxisRef::SketchLine { curve: id.clone(), sketch: *sketch },
+                    _ => return Err("select profiles first".into()),
+                };
+                solidcraft_engine::doc::revolve_axis_profiles(&mut ss, solidcraft_engine::doc::SketchId(id), &axis_ref);
+                if ss.profiles.is_empty() {
+                    return Err("select profiles first".into());
+                }
+            }
             let mut p = json!({"axis": axis, "angle": angle, "operation": OPS.get(*operation).copied().unwrap_or("new")});
             // A planar body face revolves like a profile (#2747); profiles win when both are picked.
             let face = sels(d, 0).iter().find_map(|x| match x {
@@ -11756,6 +11825,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
         Kind::TabSlot(k) => return crate::dialogs_tab_slot::commands(app, k, &d.inputs, &d.extra),
         Kind::CellGrid(k) => return crate::dialogs_cell_grid::commands(app, k, &d.inputs, &d.extra),
+        Kind::LivingHinge(k) => return crate::dialogs_living_hinge::commands(app, k, &d.inputs, &d.extra),
         Kind::RotateMember(k) => return crate::dialogs_rotate_member::commands(app, k, &d.inputs, &d.extra, d.editing.is_some()),
         Kind::FrameTrim(k) => return crate::dialogs_frame::trim_commands(app, k, &d.inputs, &d.extra),
         Kind::Gusset(k) => return crate::dialogs_gusset::commands(app, k, &d.inputs, &d.extra),
@@ -13535,7 +13605,14 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     input.items = vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: shown })];
                 }
             }
-            let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
+            let items = st
+                .sketch(sketch.0)
+                .map(|ss| {
+                    let mut ss = ss.clone();
+                    solidcraft_engine::doc::revolve_axis_profiles(&mut ss, *sketch, axis);
+                    profile_indices(&ss, profiles)
+                })
+                .unwrap_or_default();
             if let Some(inp) = d.inputs.get_mut(0) {
                 inp.items = items.into_iter().map(|index| Sel::Profile { sketch: sketch.0, index }).collect();
             }
@@ -14300,8 +14377,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
         }
         FeatureKind::BoundaryFill { tools, planes, cells, operation, remove_tools } => {
             let mut d = start("solid.boundary_fill")?;
-            // The cells again, ticked where a stored cell point lies in the same cell.
-            let before = s.model.state_before(f.id);
+            // The cells again, ticked where a stored cell point lies in the same cell. Cells are
+            // picked where the tools are shown; the feature keeps them in its component's frame.
+            let before = solidcraft_engine::doc::world_state(&s.doc, &s.model.state_before(f.id)).unwrap_or_default();
             let mut items: Vec<Sel> = tools.iter().map(|n| Sel::Body { name: n.to_string() }).collect();
             // A component's origin plane is kept by its datum key, as Offset Plane refills it.
             items.extend(planes.iter().filter_map(|pl| match pl {
@@ -14311,7 +14389,10 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             let tool_names = solidcraft_engine::doc::plain(tools);
             let fill_on = fill_planes(s, &items);
             let found = fill_cells(&before, &tool_names, &fill_on);
-            let stored: Vec<Vec3> = cells.iter().map(|c| c.0).collect();
+            // The stored points are in the first tool's frame.
+            let placed = s.model.state_before(f.id);
+            let shown = tools.first().and_then(|t| placed.body(t)).and_then(|b| s.doc.body_frame_at(b, &[]).ok());
+            let stored: Vec<Vec3> = cells.iter().map(|c| shown.map_or(c.0, |m| solidcraft_engine::doc::apply_point(&m, c.0))).collect();
             let filled: Vec<String> = fill_cells_holding(&before, &tool_names, &fill_on, &stored, &found);
             d.kind = Kind::BoundaryFill {
                 operation: op_index(operation),
@@ -15177,6 +15258,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 .or_else(|| crate::dialogs_dogbone::for_feature(app, &f))
                 .or_else(|| crate::dialogs_tab_slot::for_feature(app, other))
                 .or_else(|| crate::dialogs_cell_grid::for_feature(app, other))
+                .or_else(|| crate::dialogs_living_hinge::for_feature(app, other))
                 .or_else(|| crate::dialogs_rotate_member::for_feature(app, id, other))
                 .or_else(|| crate::dialogs_frame::trim_for_feature(app, other))
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))

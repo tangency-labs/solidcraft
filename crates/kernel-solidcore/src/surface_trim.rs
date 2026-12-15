@@ -493,8 +493,8 @@ fn face_sides(body: &Body, side: &ToolSide) -> Result<Vec<f64>> {
 /// face is: two pieces of a long plane cut from one corner share that corner, and a point inside
 /// the short piece can lie as near the long one's corners.
 fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usize>> {
-    let exact: Option<Vec<usize>> = at.iter().map(|p| exact_nearest_face(body, *p)).collect();
-    if let Some(faces) = exact {
+    let exact = at.iter().map(|p| exact_nearest_face(body, *p)).collect::<Result<Vec<_>>>()?;
+    if let Some(faces) = exact.into_iter().collect::<Option<Vec<usize>>>() {
         return Ok(faces);
     }
     let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
@@ -518,12 +518,29 @@ fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usiz
 /// is the point's distance to the far corner of the body's box (past which no face lies), with
 /// room to spare. A fixed reach would leave a far point measured to some faces only, the nearest
 /// of those perhaps not the nearest face. `None` for a body without solidcore form, or one the
-/// kernel can't measure.
-fn exact_nearest_face(body: &Body, p: Vec3) -> Option<usize> {
-    let form = body.ops_body()?;
-    let (lo, hi) = form.0.bounds().ok()?;
-    let far = solidcore_ops::measure::box_max_distance_to_point(lo, hi, [p.x, p.y, p.z]).ok()?;
-    body.face_within(p, far + body.size().max(1.0)).ok().flatten()
+/// kernel can't measure: the caller has the display triangles for those. An error only for a call
+/// stopped part way ([`stopped_part_way`]), which says nothing of the body.
+pub(crate) fn exact_nearest_face(body: &Body, p: Vec3) -> Result<Option<usize>> {
+    let form = match body.ops_body_result("nearest face", || KernelError::Invalid("nearest face: a mesh body".into())) {
+        Ok(form) => form,
+        Err(_) if body.ops_settled() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let bounds = match form.0.bounds() {
+        Ok(bounds) => bounds,
+        Err(e) if stopped_part_way(&e) => return Err(crate::body::ops_failure("nearest face", e)),
+        Err(_) => return Ok(None),
+    };
+    let Ok(far) = solidcore_ops::measure::box_max_distance_to_point(bounds.0, bounds.1, [p.x, p.y, p.z]) else { return Ok(None) };
+    let reach = far + body.size().max(1.0);
+    let measured = body.measured_face_distances(p, reach)?.unwrap_or_default();
+    Ok(measured.into_iter().filter(|&(_, d)| d <= reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(face, _)| face))
+}
+
+/// Whether a solidcore call was stopped rather than refused: cancelled, made from inside another
+/// kernel call, or out of the fuel its caller gave it.
+pub(crate) fn stopped_part_way(e: &solidcore_ops::Error) -> bool {
+    matches!(e, solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })
 }
 
 /// For each point, the face of `body` nearest it, by each face's exact closest point. A point as

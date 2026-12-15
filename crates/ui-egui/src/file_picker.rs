@@ -579,6 +579,28 @@ mod tests {
         assert_eq!(h.app.session.path.as_deref(), path.to_str());
     }
 
+    /// Export DXF and SVG of a sketch from the window say what the flat file leaves out.
+    #[test]
+    fn a_sketch_export_shows_what_it_leaves_out() {
+        for (command, name) in [("sketch.export_dxf", "mixed.dxf"), ("sketch.export_svg", "mixed.svg")] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create3d", json!({})).unwrap();
+            h.app.run("sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 5]]})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[0, 0], [40, 10]]})).unwrap();
+            let sketch = h.app.session.active_sketch.unwrap();
+            let answer = picker(&mut h.app, true);
+            let path = h.dir.join(name);
+            h.app.pick_save_command(name, &[], command, json!({"sketch": sketch}));
+            finish(&mut h.app, &answer, Some(path.to_string_lossy().into_owned()));
+            assert!(path.is_file(), "{command}");
+            assert!(
+                h.app.status.as_ref().is_some_and(|(text, _, error)| text.contains("leaves out the sketch's 1 3D curve") && !error),
+                "{command}: {:?}",
+                h.app.status
+            );
+        }
+    }
+
     /// The sheet-metal Output buttons must ask where to save, not discard the headless
     /// command's returned text (#6847). Cancelling must not export or change the design.
     #[test]
