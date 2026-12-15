@@ -339,6 +339,10 @@ fn executed(params: &Value) -> Option<(&str, Value)> {
     Some((command, params.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}))))
 }
 
+fn writes_on_a_copy(id: &str, params: &Value) -> bool {
+    ANSWERED_ON_A_COPY.contains(&id) || (id == "inspect.parameter_variants" && params.get("export").is_some_and(|v| !v.is_null()))
+}
+
 /// A request that only reads design data or an inert package and can take long ([`READ_ON_A_COPY`]): an
 /// `engine.execute` of such a command, or the `document.inspect` method. The command and its
 /// parameters.
@@ -347,7 +351,7 @@ fn reading(req: &ControlRequest) -> Option<(&'static str, Value)> {
         "document.inspect" => Some(("document.inspect", req.params.clone())),
         "engine.execute" | "command" => {
             let (command, params) = executed(&req.params)?;
-            spec_id(command).filter(|id| READ_ON_A_COPY.contains(id)).map(|id| (id, params))
+            spec_id(command).filter(|id| READ_ON_A_COPY.contains(id) && !writes_on_a_copy(id, &params)).map(|id| (id, params))
         }
         _ => None,
     }
@@ -1695,7 +1699,7 @@ impl SolveApp {
         if matches!(req.method.as_str(), "engine.execute" | "command")
             && answering_len < MAX_ANSWERING
             && let Some((command, params)) = executed(&req.params)
-            && let Some(id) = spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id))
+            && let Some(id) = spec_id(command).filter(|id| writes_on_a_copy(id, &params))
         {
             return self.answer_on_a_copy_into(req, id, params, target);
         }
@@ -1725,6 +1729,7 @@ impl SolveApp {
     /// there: at once when it is done within the app's wait, otherwise once it is in. `None`: it
     /// is taken care of; `Some`: it runs here (no threads).
     fn answer_on_a_copy_into(&mut self, req: ControlRequest, id: &'static str, params: Value, target: JobTarget) -> Option<ControlRequest> {
+        let writes = writes_on_a_copy(id, &params);
         let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
@@ -1766,7 +1771,7 @@ impl SolveApp {
             Some(reply) => self.answered(job, reply),
             None => {
                 // Stopped, an export's worker may still write its file; a reading writes none.
-                job.req.ticket.computing(ANSWERED_ON_A_COPY.contains(&id));
+                job.req.ticket.computing(writes);
                 match target {
                     JobTarget::App => self.control_answering.push(job),
                     JobTarget::Chat => self.chat_jobs.answering.push(job),
@@ -2606,7 +2611,7 @@ fn answered_on(
     if job.req.refuse_cancelled_chat() {
         return;
     }
-    let export = executed(&job.req.params).and_then(|(command, _)| spec_id(command)).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id));
+    let export = executed(&job.req.params).is_some_and(|(command, params)| spec_id(command).is_some_and(|id| writes_on_a_copy(id, &params)));
     if !job.req.ticket.back() {
         let _ = job.req.reply.send(stopped_reply(&job.label, export));
         return;
@@ -2679,6 +2684,7 @@ fn answer_on_a_copy_for(
     apply_off_thread: Option<std::time::Duration>,
     #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
 ) -> Option<ControlRequest> {
+    let writes = writes_on_a_copy(id, &params);
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
     let mut copy = copy_session_for_read(&slot.session, id);
@@ -2723,7 +2729,7 @@ fn answer_on_a_copy_for(
     match within_wait_duration(apply_off_thread, &job.done) {
         Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
         None => {
-            job.req.ticket.computing(ANSWERED_ON_A_COPY.contains(&id));
+            job.req.ticket.computing(writes);
             slot.jobs.chat_jobs.answering.push(job);
         }
     }
@@ -2840,7 +2846,7 @@ fn offload_background_chat_control(
     if matches!(req.method.as_str(), "engine.execute" | "command")
         && slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING
         && let Some((command, params)) = executed(&req.params)
-        && let Some(id) = spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id))
+        && let Some(id) = spec_id(command).filter(|id| writes_on_a_copy(id, &params))
     {
         return answer_on_a_copy_for(
             slot,
