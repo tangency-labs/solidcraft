@@ -29,8 +29,8 @@ fn a_saved_library_keeps_only_custom_threads_of_numbers() {
     for refused in ["printed m10", "Parametric", "Standard", "Too coarse", " padded"] {
         assert!(!names.contains(&refused), "{refused} must be dropped");
     }
-    // 64 rows were read: the two kept above, then S0 to S56 (the first six rows refused).
-    assert_eq!(names.len(), 2 + 57);
+    // 64 rows were read: eight before S0 (two of them kept), then S0 to S55.
+    assert_eq!(names.len(), 2 + 56);
     let saved = serde_json::to_value(&library).unwrap();
     assert_eq!(saved[1]["fit"], "loose", "a newer version's field survives a round trip");
     assert_eq!(library.recall("Newer"), Err(UNSUPPORTED));
@@ -59,8 +59,8 @@ fn saving_renaming_and_overwriting_keep_the_library_readable() {
 }
 
 /// The rows of a parametric custom thread are saved as the numbers they come to now, so the size
-/// is the same thread in a design without that parameter; rows the service reads as no thread
-/// (a pitch too coarse for the diameter) give nothing to save.
+/// is the same thread in a design without that parameter; a row that is no length (a parameter
+/// the design lacks) gives nothing to save.
 #[test]
 fn rows_with_a_parameter_are_saved_as_their_numbers() {
     let mut doc = Document::default();
@@ -69,6 +69,6 @@ fn rows_with_a_parameter_are_saved_as_their_numbers() {
     rows.diameter = "D".into();
     rows.pitch = "1.5 mm".into();
     assert_eq!(rows.portable(&doc).as_deref(), Some("Custom 10x1.5x60"));
-    rows.pitch = "6 mm".into();
+    rows.pitch = "P".into();
     assert_eq!(rows.portable(&doc), None);
 }
