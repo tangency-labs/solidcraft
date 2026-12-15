@@ -302,6 +302,7 @@ mod measure_exact;
 pub(crate) mod measure_sel;
 mod measure_shape;
 mod mesh;
+pub(crate) use mesh::nearest_facet;
 mod metadata;
 pub mod mode;
 mod model_select;
