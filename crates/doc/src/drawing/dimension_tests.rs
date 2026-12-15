@@ -88,6 +88,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             tolerance: None,
             last_good: None,
             from_model: None,
+            between_mm: None,
             text_height: None,
             length_format: None,
         })]);
@@ -398,6 +399,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: None,
         length_format: None,
     })]);
@@ -441,6 +443,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: None,
         length_format: None,
     })]);
@@ -498,6 +501,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: None,
         length_format: None,
     };
@@ -560,6 +564,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: None,
         length_format: None,
     };
@@ -613,6 +618,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             tolerance: None,
             last_good: None,
             from_model: None,
+            between_mm: None,
             text_height: None,
             length_format: None,
         })]);
@@ -757,6 +763,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: None,
         length_format: None,
     })]);
@@ -1404,6 +1411,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: None,
         length_format: None,
     })]);
