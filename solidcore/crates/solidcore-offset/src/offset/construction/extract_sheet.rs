@@ -198,10 +198,10 @@ pub fn construct_offset_sheet(
             e.offset_failure(),
             Some(OffsetFailure::ShellLeavesNoCavity { .. })
         ) {
-            // The sheet's own reason, the labelling's refusal kept as its cause and status.
-            let status = e.sm_status().unwrap_or(SM_ERR);
+            // The sheet's own reason and status (offset routines read no status), the
+            // labelling's refusal kept as its cause.
             Failure::new(OP, OffsetFailure::SheetOffsetEmpty { distance })
-                .with_status(status)
+                .with_status(SM_ERR)
                 .caused_by(e)
                 .into_error()
         } else {
@@ -246,6 +246,20 @@ fn thicken_and_extract(
             return Err(failed(OffsetFailure::SheetNotJoined { defect, face, edge }));
         }
     };
+    // A face whose `d`-side sheet S1 found turned inside out (past its centre of curvature)
+    // keeps no piece: (ii) refuses every piece of that sheet, and (i) the face without one.
+    // So it is refused here, as `extract_sheet` would refuse it, before S3 cuts the sheet up.
+    for f in bp1::faces(source, None)? {
+        let turned = raw.sheets.iter().any(|s| {
+            d_side_source(&raw, s.id, distance).is_some_and(|(of, turned)| of == f && turned)
+        });
+        if turned {
+            return Err(failed(OffsetFailure::SheetFaceVanishes {
+                face: f,
+                distance,
+            }));
+        }
+    }
     let report = raw.verify_closed(k)?;
     if let Some(defect) = report.defects.first() {
         let (face, edge) = defect_place(source, &raw, defect).unwrap_or((None, None));
@@ -541,7 +555,7 @@ pub fn extract_sheet(
         }
     }
 
-    finish_extracted(k, &mut brep, options, Some(&keep_edges))?;
+    finish_extracted(k, &mut brep, *options, Some(&keep_edges))?;
     brep.refresh_cached_topology();
     Ok(brep)
 }

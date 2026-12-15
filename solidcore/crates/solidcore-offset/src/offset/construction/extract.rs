@@ -234,7 +234,7 @@ pub fn extract_solid(
     options: &ExtractOptions,
 ) -> Result<Brep> {
     let (mut brep, _) = extract_material(k, arrangement, labelled)?;
-    finish_extracted(k, &mut brep, options, None)?;
+    finish_extracted(k, &mut brep, *options, None)?;
 
     brep.refresh_cached_topology();
     if !brep_is_manifold_solid(&brep)? {
@@ -361,7 +361,7 @@ pub(super) fn set_void_flags(k: &mut Kernel, brep: &mut Brep) -> Result<()> {
 pub(super) fn finish_extracted(
     k: &mut Kernel,
     brep: &mut Brep,
-    options: &ExtractOptions,
+    options: ExtractOptions,
     keep_edges: Option<&[EdgeId]>,
 ) -> Result<()> {
     if options.canonicalize_planes {

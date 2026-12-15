@@ -440,7 +440,8 @@ fn extend_step_rail(
         (ivl.min() - natural.min()).abs() <= slack && (ivl.max() - natural.max()).abs() <= slack;
     let start = curve.evaluate_point(k, ivl.min())?;
     let end = curve.evaluate_point(k, ivl.max())?;
-    if !whole || !(reach.is_finite() && reach > 0.0) || start.distance(end) <= tol {
+    let reaches = reach.is_finite() && reach > 0.0;
+    if !(whole && reaches) || start.distance(end) <= tol {
         return Ok((curve.clone(), ivl));
     }
     let both = bsp
