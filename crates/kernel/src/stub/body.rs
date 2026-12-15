@@ -1059,6 +1059,11 @@ impl Body {
         unanswered("Body::face_edge_polylines", Vec::new())
     }
 
+    /// Exact boundary queries require the geometry backend.
+    pub fn planar_boundary_openings(&self, _face: usize, _plane: &cad_values::Plane, _eps: f64) -> Result<Vec<(f64, bool)>> {
+        Err(KernelError::Invalid("pick the planar rim face".into()))
+    }
+
     /// The face within `reach` of `p`.
     ///
     /// # Errors

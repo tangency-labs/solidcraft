@@ -12082,6 +12082,35 @@ fn a_profile_added_later_is_named_after_body_name() {
     assert_eq!(names, ["Ribs", "Ribs (2)", "Ribs (3)", "Ribs (4)"]);
 }
 
+/// A multi-profile extrude given one `body_name` is built once: the numbered names it stores on
+/// the feature after it is evaluated are the ones its bodies already have, so the refresh at the
+/// end of the command rebuilds (and checks) nothing again. Before, every such extrude from a
+/// script or an agent was built and its bodies checked twice. The names stay `Peg`, `Peg (2)`…
+#[test]
+fn a_named_multi_profile_extrude_is_built_once() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pegs"}));
+    for i in 0..64 {
+        let (x, y) = (f64::from(i % 8) * 6.0, f64::from(i / 8) * 6.0);
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, y], "p1": [x + 2.0, y + 2.0]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "solid.extrude", json!({"sketch": "Pegs", "distance": "1", "profiles": "all", "operation": "new_body", "body_name": "Peg"}));
+    assert_eq!(s.model.last_recomputed, 0, "the refresh after the extrude built features again");
+    let mut expected = vec!["Peg".to_string()];
+    expected.extend((2..=64).map(|k| format!("Peg ({k})")));
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, expected);
+    assert_eq!(r["created_bodies"], json!(expected), "{r}");
+    // stored on the feature, and an evaluation from scratch gives the same names
+    let stored = s.doc.features.iter().find(|f| f.body_names.first().is_some_and(|n| n == "Peg")).map(|f| f.body_names.clone());
+    assert_eq!(stored, Some(expected.clone()));
+    s.model = solidcraft_doc::Model::new();
+    s.refresh();
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, expected);
+}
+
 /// The reply names the bodies the feature created, apart from the ones already there (#374).
 #[test]
 fn extrude_reply_lists_the_bodies_it_created() {

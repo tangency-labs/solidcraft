@@ -2446,6 +2446,7 @@ impl SolveApp {
             && params.get("path").and_then(Value::as_str).is_some_and(|path| documents::uses_file(self, path));
         // The file the design had before a save, for the `design.saved` event.
         let saved_from = if matches!(id, "file.save" | "file.save_as") { self.session.path.clone() } else { None };
+        let sketch_picks = (id == "sketch.create").then(|| plugin_menu::before_sketch(self));
         let r = if removes_open_file {
             Err("Close designs using this file before renaming, moving, or trashing it".into())
         } else {
@@ -2461,6 +2462,11 @@ impl SolveApp {
             })
         };
         self.big_operation |= now_ms() - t0 >= recovery_ui::BIG_OPERATION_MS;
+        if let Some(picks) = sketch_picks
+            && r.is_ok()
+        {
+            plugin_menu::pause_for_sketch(self, picks);
+        }
         if matches!(id, "file.save" | "file.save_as") && r.is_ok() {
             let document_id = self.session.document_id.clone();
             control::post_design_saved(self, &document_id, saved_from);
