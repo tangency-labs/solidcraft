@@ -597,6 +597,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                 && active_run.is_none()
                 && let Some(save) = save_command(step)
                 && !save_waits(app)
+                && let Ok(params) = step_params(step)
                 && let Some(caller) = app.batch_save_caller.take()
             {
                 let tail = BatchTail {
@@ -608,7 +609,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                     checkpoint,
                     failing_before,
                 };
-                match crate::save_job::start_batch_save(app, save, step_params(step), caller, tail) {
+                match crate::save_job::start_batch_save(app, save, params, caller, tail) {
                     Ok(()) => return Outcome::Deferred,
                     Err(tail) => (results, failing_before) = (tail.results, tail.failing_before),
                 }
