@@ -13,7 +13,9 @@
 //! List sizes and live edges are checked before changing session state. A knife edge's
 //! chamfer of distances has no wedge for its definition: it is the linear section on the
 //! offsets whose feet are those distances along the faces' curves from the edge
-//! ([`crate::blend::chamfer_section::knife`], #2793's rig cases). No recursion.
+//! ([`crate::blend::chamfer_section::knife`]); or, for designs saved before, the linear
+//! section on the ball of radius the distance (#2793,
+//! `FilletSession::set_chamfers_as_before`). No recursion.
 
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
@@ -1307,6 +1309,7 @@ impl FilletSession<'_> {
         // each edge's chamfers (`None` for a knife)
         let mut built: Vec<Option<Prepared>> = Vec::new();
         let mut knife_sizes: Vec<Option<[f64; 2]>> = Vec::new();
+        let mut knives = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
             let u0 = self.blendable_edgeuse(k, id)?;
             let target: &crate::Brep = &*self.objects.target;
@@ -1339,16 +1342,29 @@ impl FilletSession<'_> {
             // a knife edge has no wedge: its distances are straight lines from the edge to
             // their feet on the faces' curves, as on any other edge, and the chamfer is the
             // linear section on the offsets that stand off both faces at those feet
-            // (`chamfer_section::knife`); an angle or a chord has no wedge to be read at
+            // (`chamfer_section::knife`); an angle or a chord has no wedge to be read at. By
+            // the ball (`set_chamfers_as_before`), equal distances are the chord between
+            // the contacts of the ball of that radius, the linear section on those offsets.
             if knife.get(index).copied().unwrap_or(false) {
                 let ChamferSize::Distances([d1, d2]) = size else {
                     return Err(size_invalid(id));
                 };
-                if conic || !([d1, d2].iter().all(|d| d.is_finite() && *d > 0.0)) {
+                // by the ball (designs saved before the distances were measured along the
+                // faces): equal distances only, the offsets the distance
+                let by_ball = self.objects.measure == super::ChamferMeasure::AsBefore;
+                if conic
+                    || !([d1, d2].iter().all(|d| d.is_finite() && *d > 0.0))
+                    || (by_ball && d1 != d2)
+                {
                     return Err(size_invalid(id));
                 }
                 setback_below_resolution(OP_ALONG, id, [d1, d2], self.objects.target.tolerance())?;
-                let r = self.knife_offsets(k, id, [u0, u1], [d1, d2], on_second)?;
+                let r = if by_ball {
+                    knives.push(id);
+                    [d1, d2]
+                } else {
+                    self.knife_offsets(k, id, [u0, u1], [d1, d2], on_second)?
+                };
                 built.push(None);
                 knife_sizes.push(Some(r));
                 continue;
@@ -1554,6 +1570,7 @@ impl FilletSession<'_> {
         }
         let offsets: Vec<[f64; 2]> = first.iter().zip(&second).map(|(&a, &b)| [a, b]).collect();
         self.prepare_two_offsets(k, edges, &first, &second, &[generator], &chamfers)?;
+        self.objects.knife_chamfers.extend(knives);
         Ok(offsets)
     }
 }

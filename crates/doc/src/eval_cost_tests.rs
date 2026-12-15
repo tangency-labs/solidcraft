@@ -11360,6 +11360,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 flip: false,
                 body: Some("BasePlate".into()),
                 tangent_chain: false,
+                measure: crate::ChamferMeasure::NEW,
             },
             Some("BaseChamfer"),
         )
@@ -11486,6 +11487,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 flip: false,
                 body: Some("ArmBar".into()),
                 tangent_chain: false,
+                measure: crate::ChamferMeasure::NEW,
             },
             Some("ArmChamfer"),
         )
@@ -12100,6 +12102,7 @@ fn bench_placement_reuse_parametric() {
                     flip: false,
                     body: Some(body_name.into()),
                     tangent_chain: false,
+                    measure: crate::ChamferMeasure::NEW,
                 },
                 Some(&format!("Chamfer{i}")),
             )
@@ -17962,6 +17965,7 @@ fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times(
                 flip: false,
                 body: None,
                 tangent_chain: false,
+                measure: crate::ChamferMeasure::NEW,
             },
             Some("Chamfer1"),
         )
