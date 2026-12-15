@@ -3317,8 +3317,20 @@ fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Opti
     if !round {
         return None;
     }
-    let nearest = solidcraft_kernel::point_closest(pick, &body.body, solidcraft_kernel::Members::Faces(&[face])).ok()??;
-    Some((face, nearest.to))
+    if let Some(hit) = on_face(body, face, pick) {
+        return Some(hit);
+    }
+    // A pick on another face is contradictory evidence, not a stale diameter.
+    // In particular, do not pull a pick on a boss's outside wall into its bore.
+    if !faces_at_saved_point(body, pick).is_empty() {
+        return None;
+    }
+    // Project onto the supporting surface, then check the actual trimmed face.
+    // A closest-point query on the face would clamp a pick beyond a shaft's end
+    // onto its rim and silently accept a reference outside the threaded wall.
+    let surface = solidcraft_kernel::face_surface(&body.body, face)?;
+    let (foot, _) = solidcraft_kernel::datum::surface_foot_and_normal(surface, pick).ok()?;
+    on_face(body, face, foot)
 }
 
 /// The one face a numbered name's stem finds on `body`, and that stem.
