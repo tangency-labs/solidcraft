@@ -1326,7 +1326,7 @@ pub fn build_raw_offset_surface(
         }
 
         let meet = match lamina_corners.get(ckey) {
-            Some(corner) => corners::split_lamina_corner(
+            Some(corner) => Some(corners::split_lamina_corner(
                 k,
                 corner,
                 &plan.sheets,
@@ -1334,7 +1334,7 @@ pub fn build_raw_offset_surface(
                 &shared_edges,
                 orig_pt,
                 tol,
-            )?,
+            )?),
             None => None,
         };
         let sol = match &meet {
