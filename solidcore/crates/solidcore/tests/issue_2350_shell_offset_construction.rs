@@ -5566,7 +5566,7 @@ fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
             "({d1}, {d2}): one free mitre segment"
         );
         let pts = step_points(&raw);
-        let c = if same_points(&pts, &tri(2.0)) {
+        let c: f64 = if same_points(&pts, &tri(2.0)) {
             2.0
         } else if same_points(&pts, &tri(-2.0)) {
             -2.0
