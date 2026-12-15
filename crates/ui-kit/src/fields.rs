@@ -835,6 +835,7 @@ fn searchable_dropdown_with(
                 .hint_text(solidcraft_ui_text::tr_label("Search"))
                 .desired_width(f32::INFINITY),
         );
+        super::text_menu::keep_clipped_mobile_ime(ui, &search, true, false);
         if !ui.data(|data| data.get_temp::<bool>(state.with("focused"))).unwrap_or(false) {
             if search.has_focus() {
                 ui.data_mut(|data| data.insert_temp(state.with("focused"), true));
@@ -1089,6 +1090,7 @@ fn search_picker_popup(ui: &mut Ui, p: &SearchPicker<'_>, state: egui::Id) -> Op
             .background_color(t.input_fill())
             .desired_width(f32::INFINITY),
     );
+    super::text_menu::keep_clipped_mobile_ime(ui, &search, true, false);
     t.input_bevel(ui, &search);
     solidcraft_ui_registry::publish_target(&format!("{}:search", p.handles), search.rect);
     // Asked until it has it: over a modal window egui drops the request of the opening's first frame.
@@ -2482,6 +2484,7 @@ pub fn menu_filter(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) ->
             )
         })
         .inner;
+    super::text_menu::keep_clipped_mobile_ime(ui, &response, true, false);
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), hint_text);
         info.current_text_value = Some(value.clone());

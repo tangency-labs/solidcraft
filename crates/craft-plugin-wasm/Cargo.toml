@@ -12,6 +12,8 @@ workspace = true
 # A test host may stop the clock a call's time limit reads (`PluginHost::time_limit_clock_stopped`).
 # Enable it only as a dev-dependency.
 test-support = ["craft-plugin/test-support"]
+# Exercise the iPad interpreter on a desktop host as well.
+interpreter = ["wasmtime/pulley"]
 
 [dependencies]
 craft-plugin = { path = "../craft-plugin" }
@@ -22,8 +24,15 @@ cap-std = "4"
 log = { workspace = true }
 wasmtime = { version = "48.0.8", default-features = false, features = ["call-hook", "component-model", "cranelift", "runtime", "cache", "parallel-compilation", "reexport-wasmparser", "std", "winch"] }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+wasmtime = { version = "48.0.8", default-features = false, features = ["pulley"] }
+
 [dev-dependencies]
 craft-plugin = { path = "../craft-plugin", features = ["test-support"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
 wat = "1"
+
+# The native fixture creates a FIFO directly; iOS has no external mkfifo utility.
+[target.'cfg(target_os = "ios")'.dev-dependencies]
+nix = { version = "0.31", default-features = false, features = ["fs"] }

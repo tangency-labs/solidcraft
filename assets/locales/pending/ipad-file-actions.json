@@ -1,0 +1,82 @@
+{
+  "ar": {
+    "ipad.files.continue": "متابعة",
+    "ipad.files.exported": "تم حفظ نسخة في تطبيق الملفات",
+    "ipad.files.name_help": "اختر اسمًا. ستختار مكان الحفظ في تطبيق الملفات بعد ذلك.",
+    "ipad.files.name_title": "اسم الملف",
+    "ipad.files.new_window": "نافذة جديدة",
+    "ipad.files.share": "مشاركة نسخة التصميم…",
+    "ipad.files.shared": "تمت مشاركة التصميم",
+    "ipad.files.waiting": "بانتظار تطبيق الملفات…"
+  },
+  "de": {
+    "ipad.files.continue": "Weiter",
+    "ipad.files.exported": "Kopie in Dateien gespeichert",
+    "ipad.files.name_help": "Wähle einen Namen. Den Speicherort wählst du anschließend in Dateien.",
+    "ipad.files.name_title": "Datei benennen",
+    "ipad.files.new_window": "Neues Fenster",
+    "ipad.files.share": "Designkopie teilen…",
+    "ipad.files.shared": "Design geteilt",
+    "ipad.files.waiting": "Warte auf Dateien…"
+  },
+  "en": {
+    "ipad.files.continue": "Continue",
+    "ipad.files.exported": "Copy saved to Files",
+    "ipad.files.name_help": "Choose a name. You will choose where to save in Files next.",
+    "ipad.files.name_title": "Name file",
+    "ipad.files.new_window": "New Window",
+    "ipad.files.share": "Share Design Copy…",
+    "ipad.files.shared": "Design shared",
+    "ipad.files.waiting": "Waiting for Files…"
+  },
+  "he": {
+    "ipad.files.continue": "המשך",
+    "ipad.files.exported": "העותק נשמר בקבצים",
+    "ipad.files.name_help": "בחר שם. לאחר מכן תבחר היכן לשמור ביישום קבצים.",
+    "ipad.files.name_title": "שם הקובץ",
+    "ipad.files.new_window": "חלון חדש",
+    "ipad.files.share": "שיתוף עותק של העיצוב…",
+    "ipad.files.shared": "העיצוב שותף",
+    "ipad.files.waiting": "ממתין לקבצים…"
+  },
+  "ja": {
+    "ipad.files.continue": "続ける",
+    "ipad.files.exported": "コピーを「ファイル」に保存しました",
+    "ipad.files.name_help": "名前を選んでください。次に「ファイル」で保存先を選択します。",
+    "ipad.files.name_title": "ファイル名",
+    "ipad.files.new_window": "新しいウインドウ",
+    "ipad.files.share": "設計のコピーを共有…",
+    "ipad.files.shared": "設計を共有しました",
+    "ipad.files.waiting": "「ファイル」の完了を待っています…"
+  },
+  "ko": {
+    "ipad.files.continue": "계속",
+    "ipad.files.exported": "파일 앱에 사본을 저장했습니다",
+    "ipad.files.name_help": "이름을 정하세요. 다음 단계에서 파일 앱의 저장 위치를 선택합니다.",
+    "ipad.files.name_title": "파일 이름",
+    "ipad.files.new_window": "새 윈도우",
+    "ipad.files.share": "설계 사본 공유…",
+    "ipad.files.shared": "설계를 공유했습니다",
+    "ipad.files.waiting": "파일 앱의 완료를 기다리는 중…"
+  },
+  "vi": {
+    "ipad.files.continue": "Tiếp tục",
+    "ipad.files.exported": "Đã lưu bản sao vào Tệp",
+    "ipad.files.name_help": "Chọn tên. Tiếp theo, bạn sẽ chọn nơi lưu trong ứng dụng Tệp.",
+    "ipad.files.name_title": "Đặt tên tệp",
+    "ipad.files.new_window": "Cửa sổ mới",
+    "ipad.files.share": "Chia sẻ bản sao thiết kế…",
+    "ipad.files.shared": "Đã chia sẻ thiết kế",
+    "ipad.files.waiting": "Đang chờ ứng dụng Tệp…"
+  },
+  "zh": {
+    "ipad.files.continue": "继续",
+    "ipad.files.exported": "副本已保存到“文件”",
+    "ipad.files.name_help": "请选择名称。接下来将在“文件”中选择保存位置。",
+    "ipad.files.name_title": "文件命名",
+    "ipad.files.new_window": "新建窗口",
+    "ipad.files.share": "共享设计副本…",
+    "ipad.files.shared": "设计已共享",
+    "ipad.files.waiting": "正在等待“文件”…"
+  }
+}

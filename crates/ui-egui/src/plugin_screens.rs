@@ -218,6 +218,16 @@ pub(crate) fn run_command(app: &mut SolveApp, v: &serde_json::Value) {
 /// `{title} on Face`: the one selected face becomes the plugin's screen, and the screen starts or
 /// goes on with the keys. With nothing selected it goes on on the face it already has.
 fn play(app: &mut SolveApp, ctx: &egui::Context, plugin: &crate::plugins::Plugin, spec: &ScreenSpec, file: Option<std::path::PathBuf>) {
+    if !solidcraft_engine::plugin::available() {
+        app.set_status(
+            solidcraft_ui_text::format(
+                "ui.screen_failed",
+                &[("title", &spec.title), ("error", &solidcraft_ui_text::format("ui.screen_desktop_only", &[]))],
+            ),
+            true,
+        );
+        return;
+    }
     let picked = match app.session.selection.as_slice() {
         [Sel::Face { body, point, index, .. }] => Some((body.clone(), *point, *index)),
         _ => None,
@@ -258,6 +268,9 @@ fn start(
     spec: &ScreenSpec,
     file: Option<std::path::PathBuf>,
 ) -> Result<(), String> {
+    if !solidcraft_engine::plugin::available() {
+        return Err(solidcraft_ui_text::format("ui.screen_desktop_only", &[]));
+    }
     let shared = Arc::new(Shared::default());
     shared.shown_at.store(clock_ms(), Ordering::Relaxed);
     let (tx, rx) = mpsc::channel();
