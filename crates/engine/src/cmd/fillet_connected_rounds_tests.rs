@@ -31,6 +31,20 @@ fn volume(s: &mut Session) -> f64 {
     value["total"]["volume_mm3"].as_f64().unwrap()
 }
 
+/// Refs #9582: replay the reported two vertical edges, rather than a different round.
+#[test]
+fn reported_two_edge_round_on_a_74_by_50_by_45_block() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[74,50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":45,"body_name":"Block"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[74,0,22.5],[0,0,22.5]],"radius":5}));
+    // Each vertical round removes a 5² square less a quarter-disc, over 45 mm.
+    let expected = 74.0 * 50.0 * 45.0 - 2.0 * 25.0 * (1.0 - std::f64::consts::PI / 4.0) * 45.0;
+    assert!((volume(&mut s) - expected).abs() < 1e-6);
+}
+
 #[test]
 fn issue1557_fillet_recomputes_and_survives_undo_and_reload() {
     for edges in [json!([[25, 0, 6]]), json!([[25, 0, 6], [24.287266336668306, 0.7127336633316916, 0.48266373325510686]])] {
@@ -1289,4 +1303,65 @@ fn cylinder_rim_round_with_a_boss_on_its_top() {
     let expected = pi * radius * radius * 10.0 + 500.0 - removed;
     let measured = volume(&mut s);
     assert!((measured - expected).abs() < 1e-4, "{measured} != {expected}");
+}
+
+/// #29568: with "Certify geometry" off, a fillet whose fast preview fails in a way the certified
+/// run builds reports an unretried refusal (`EngineError::is_unretried`), while a settled refusal
+/// (too large) does not. The certified preview pass builds the same round OK builds (adding about
+/// `(1 - pi/4) * 1^2 * 198 ≈ 42.5 mm^3` along the inside floor loop) and hands its unchecked build
+/// to OK.
+#[test]
+fn fillet_preview_retries_certified_after_unretried_fast_refusal() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry, "default design has Certify geometry off");
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({
+                "periodic": true,
+                "points": [[-9.5, 23.5], [17.5, 34.0], [39.5, 11.0], [51.0, 4.0], [52.0, -7.0], [-5.0, -25.0], [3.5, -8.5], [-5.0, 12.5]]
+            }),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 20}));
+        run(&mut s, "solid.shell", json!({"body": "Body1", "faces": [[17.37, 1.27, 20]], "thickness": "2 mm"}));
+        let before_vol = valid_volume(&mut s, "Body1");
+
+        let edge = [38.655569946935735, -18.957436919846305, 2.0];
+        let fillet_params = json!({"body": "Body1", "edges": [edge], "radius": "1 mm"});
+        let cmds = vec![("solid.fillet".to_string(), fillet_params.clone())];
+
+        // Fast preview fails with an unretried refusal (not a settled refusal).
+        let fast = s.preview_world_evaluated(&cmds);
+        match fast {
+            Err(ref e) => assert!(e.is_unretried(), "fast preview refusal must be marked unretried: {e}"),
+            Ok(_) => {
+                // If the kernel fast pass ever learns to build this round directly, still verify
+                // the certified pass and OK match it cleanly.
+            }
+        }
+
+        // A settled refusal (radius far too large for the 2 mm wall) is not marked unretried.
+        let huge = vec![("solid.fillet".to_string(), json!({"body": "Body1", "edges": [edge], "radius": "50 mm"}))];
+        let Err(huge_err) = s.preview_world_evaluated(&huge) else { panic!("50 mm fillet must fail") };
+        assert!(!huge_err.is_unretried(), "a settled TooLarge refusal must not trigger certified retry: {huge_err}");
+
+        // Certified preview builds the exact round and records an unchecked build for OK.
+        let mut scratch = s.scratch();
+        scratch.model.set_preview_certified(true);
+        let (preview, evaluated) = scratch.preview_world_evaluated(&cmds).expect("certified preview must build the 1 mm fillet");
+        let preview_body = preview.after.body("Body1").expect("preview keeps Body1");
+        let preview_measure = solidcraft_kernel::measure(&preview_body.body).expect("measure preview");
+        assert_eq!(preview_body.body.face_count(), 6, "preview adds the fillet face");
+        let preview_added = preview_measure.volume - before_vol;
+        assert!(preview_added > 40.0 && preview_added < 45.0, "expected ~42.5 mm^3 added, got {preview_added}");
+
+        // OK primed with the certified preview's evaluation builds the exact same valid body.
+        s.prime_also(&evaluated);
+        run(&mut s, "solid.fillet", fillet_params);
+        let ok_vol = valid_volume(&mut s, "Body1");
+        assert!((ok_vol - preview_measure.volume).abs() < 1e-4, "OK {ok_vol} vs preview {}", preview_measure.volume);
+    });
 }
