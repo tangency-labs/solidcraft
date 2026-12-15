@@ -124,7 +124,7 @@ export interface ChamferProps extends Placement, Children {
 export interface HoleProps extends Placement {
   d?: number;
   diameter?: number;
-  /** A clearance hole for this screw ("M3"), ISO 273. */
+  /** A clearance hole for this screw: "M3" (ISO 273), or an inch size "1/4", "#10" (ASME B18.2.8). */
   size?: string;
   fit?: "close" | "normal" | "loose";
   /** Default: through all. */

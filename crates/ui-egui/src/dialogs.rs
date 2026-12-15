@@ -13744,7 +13744,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 let clearance = clearance
                     .as_ref()
                     .filter(|_| thread.is_none())
-                    .filter(|c| fit_of(c).is_some() && solidcraft_engine::cmd::clearance_sizes().contains(&c.size));
+                    .filter(|c| fit_of(c).is_some() && crate::dialogs_hole::clearance_size_list(false).contains(&c.size));
                 if let Some(c) = clearance {
                     opts.clearance = true;
                     opts.clearance_size.clone_from(&c.size);
