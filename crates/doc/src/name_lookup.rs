@@ -1729,9 +1729,9 @@ impl FaceHit {
         b.body.face_line_hit(self.face, p, dir)
     }
 
-    /// A point that picks the face found again by itself: the point of the face nearest `p` that
-    /// keeps clear of every edge of it, which is [`point`](Self::point) when the reference's
-    /// point still lies on the face clear of its edges. The nearest point of a face the
+    /// A point that picks the face found again by itself: a point of the face near `p` that keeps
+    /// clear of every edge of it (the nearest one past an edge or a square corner), the face's
+    /// point nearest `p` when that is clear already. The nearest point of a face the
     /// reference's point no longer lies on is on the face's boundary (a parameter moved the face
     /// away from the pick), where a pick by point finds the face beside it as well (#2531).
     /// Clear means a few pick tolerances from the face's edges, or less on a face narrower than
