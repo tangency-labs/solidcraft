@@ -492,6 +492,8 @@ External MCP clients connected to the desktop app can also use:
 - `documents {}` lists tabs. `action: "switch"` selects `index`; `"close"` closes it
   (the active tab if omitted); `"new"` opens an empty design.
 - `quit_app {}` exits cleanly, avoiding crash recovery on the next launch.
+- `app_versions {}` lists the published releases and the pin (Help > Versions). `version` opens that
+  window with the version picked and returns the switch plan; the person confirms it in the app.
 - `preferences {}` reads the display and unit preferences: `default_units`, `theme`, `language`, `up_axis`, `ui_scale`, `zoom_to_cursor`, `smooth_wheel_zoom` and `show_frame_rate`. Named keys set them and return the updated values.
 - `agent_cursor {}` reads cursor settings; `show`, `speed` (1–5 or `"instant"`), and `follow_camera` change them.
 
@@ -1306,7 +1308,7 @@ or `config.table` without `reply: "short"` when the full records are needed.
   string (such as `"width / 2"`) when a dimension must follow a parameter. If an imported STEP
   model lies on its back, reopen it with `open {"path": "...", "up": "y"}`.
 - **Headless vs. desktop GUI differences.**
-  - `documents`, `quit_app`, `preferences`, `agent_cursor` and the `assistant_*` tools require a connected desktop app and
+  - `documents`, `quit_app`, `app_versions`, `preferences`, `agent_cursor` and the `assistant_*` tools require a connected desktop app and
     return an error in headless mode.
   - `screenshot` with `source: "window"` and `execute` `view.pick` with `pixels` require a
     connected desktop app (`view.pick` with world `rays` works headless too; headless screenshots

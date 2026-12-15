@@ -89,7 +89,7 @@ fn policy_line_for(policy: &crate::policy::Policy) -> String {
 pub fn listed(item: &str) -> bool {
     match item {
         "install_cli" => cfg!(target_os = "macos"),
-        "updates" => !crate::update::STORE_BUILD,
+        "updates" | "versions" => !crate::update::STORE_BUILD,
         _ => true,
     }
 }
@@ -97,13 +97,13 @@ pub fn listed(item: &str) -> bool {
 /// Whether a Help menu item can run now: behind an open bug report, the items that open a
 /// window would cover it (#7188). Report an Issue… shows the report.
 pub fn available(app: &SolveApp, item: &str) -> bool {
-    if item == "updates" && crate::update::STORE_BUILD {
+    if matches!(item, "updates" | "versions") && crate::update::STORE_BUILD {
         return false;
     }
-    app.issue_report.draft.is_none() || !matches!(item, "about" | "shortcuts" | "messages" | "crashes" | "connect" | "updates")
+    app.issue_report.draft.is_none() || !matches!(item, "about" | "shortcuts" | "messages" | "crashes" | "connect" | "updates" | "versions")
 }
 
-/// Run a Help menu item: `docs`, `about`, `updates`, `version` (the release notes), `shortcuts`, `messages`, `report`, `crashes`,
+/// Run a Help menu item: `docs`, `about`, `updates`, `versions` (Versions…), `version` (the release notes), `shortcuts`, `messages`, `report`, `crashes`,
 /// `connect`, `install_cli` (macOS).
 pub fn run(app: &mut SolveApp, ctx: &egui::Context, item: &str) {
     app.help.menu = false;
@@ -117,6 +117,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, item: &str) {
             ctx.open_url(egui::OpenUrl::new_tab(crate::update::release_notes_url(crate::update::current_version(), crate::update::release_build())))
         }
         "updates" => crate::update::check_now(app, ctx),
+        "versions" => crate::update::versions::open(app, ctx),
         "shortcuts" => {
             app.keymap.open = true;
         }
@@ -287,6 +288,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context, anchor: egui::Pos2) {
             ("docs", "Documentation", "library"),
             ("about", "About SolidCraft", "help"),
             ("updates", tr!("update.check_for_updates"), "update"),
+            ("versions", tr!("versions.menu"), "update"),
             ("shortcuts", "Keyboard Shortcuts", "list"),
             ("messages", "Messages…", "list"),
             ("report", "Report an Issue…", "bug_report"),
