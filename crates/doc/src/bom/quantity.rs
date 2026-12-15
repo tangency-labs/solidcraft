@@ -54,7 +54,7 @@ pub fn amount(doc: &Document, text: &str) -> Result<Amount> {
 
 /// [`amount`] with the parameters' values shared between calls, evaluated only when an expression
 /// names one.
-pub(super) fn amount_in(doc: &Document, values: &OnceCell<BTreeMap<String, Value>>, text: &str) -> Result<Amount> {
+pub(crate) fn amount_in(doc: &Document, values: &OnceCell<BTreeMap<String, Value>>, text: &str) -> Result<Amount> {
     let value = expr::eval_with(text, &|name| match values.get_or_init(|| doc.param_values().0).get(name) {
         Some(v) => Ok(*v),
         None if MASS_AND_VOLUME.contains(&name) => Err(mass_and_volume()),

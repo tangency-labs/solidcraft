@@ -885,6 +885,19 @@ fn pick_to_plane(s: &Session, p: &Value, cmd: &str, pick: solidcraft_sketch::Wir
 }
 
 /// Trim the picked piece and release eligible offset extents in the same undo step.
+/// The sketch as it is before a cut, when a loft's connectors have to follow the pieces
+/// ([`solidcraft_doc::Document::follow_loft_connectors`]).
+fn connector_watch(sk: &Sketch, doc: &solidcraft_doc::Document, sketch: Option<u64>) -> Option<(u64, Sketch)> {
+    let sketch = sketch.filter(|&id| doc.has_loft_connectors_on(id))?;
+    Some((sketch, sk.clone()))
+}
+
+fn follow_cut(doc: &mut solidcraft_doc::Document, watch: Option<(u64, Sketch)>, after: &Sketch) {
+    if let Some((sketch, before)) = watch {
+        doc.follow_loft_connectors(sketch, &before, after);
+    }
+}
+
 fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.trim";
     let pick = req_pick_point(cmd, p, "at")?;
@@ -906,13 +919,17 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         let released = release_trim_offsets(sk, doc, ci, at, cmd)?;
+        let watch = connector_watch(sk, doc, sketch);
         let cut = sk.curves.get(ci).map(|c| c.id.clone()).unwrap_or_default();
         let before_ids = curve_ids(sk);
         let (out, _) = remove_piece(sk, ci, at, cmd)?;
-        if let Some(sketch) = sketch {
-            if let Some(pieces) = cut_pieces(sk, &cut, &before_ids) {
-                doc.follow_split_curve(sketch, &cut, &pieces);
-            }
+        if let Some(sketch) = sketch
+            && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
+        {
+            doc.follow_split_curve(sketch, &cut, &pieces);
+        }
+        follow_cut(doc, watch, sk);
+        if model_edit {
             doc.prune_model_params();
         }
         Ok(out.released(released))
@@ -1398,6 +1415,7 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     let model_edit = !s.sheet_sketching();
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
+        let watch = connector_watch(sk, doc, sketch);
         let mut cuts = Vec::new();
         let before_ids = curve_ids(sk);
         let trims = trim_along(sk, doc, &mut cuts, &path, cmd)?;
@@ -1410,6 +1428,7 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
                 doc.follow_split_curve(sketch, gone, &[]);
             }
         }
+        follow_cut(doc, watch, sk);
         if model_edit {
             #[cfg(test)]
             trim_path_counts::prune();
@@ -1561,6 +1580,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
+        let watch = connector_watch(sk, doc, sketch);
         let cut = sk.curves.get(ci).map(|c| c.id.clone()).unwrap_or_default();
         let before_ids = curve_ids(sk);
         if points.is_none()
@@ -1597,10 +1617,13 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 let at = req_vec2(cmd, p, "at")?;
                 super::sketch_freeform::trim_or_break(sk, ci, at, false, cmd)?
             };
-            if let Some(sketch) = sketch {
-                if let Some(pieces) = cut_pieces(sk, &cut, &before_ids) {
-                    doc.follow_split_curve(sketch, &cut, &pieces);
-                }
+            if let Some(sketch) = sketch
+                && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
+            {
+                doc.follow_split_curve(sketch, &cut, &pieces);
+            }
+            follow_cut(doc, watch, sk);
+            if model_edit {
                 doc.prune_model_params();
             }
             return Ok(r["curves"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default());
@@ -1729,6 +1752,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         {
             doc.follow_split_curve(sketch, &cut, &pieces);
         }
+        follow_cut(doc, watch, sk);
         Ok(ids_of(sk, &pieces))
     })?;
     let follows = out.iter().find_map(|id| source_of(s, p, cmd, id));
