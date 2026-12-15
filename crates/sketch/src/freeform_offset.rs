@@ -39,7 +39,7 @@ fn too_many_pieces(pieces: usize, curves: usize) -> SketchError {
     const REFIT: &str = "Fit Spline Within Tolerance, `sketch.spline.fit_tolerance`";
     if curves > 1 {
         bad(&format!(
-            "offset: the chain has {pieces} pieces in all, and at most {MAX_PIECES} can be offset together. With Chain off, pick fewer curves or refit the splines with fewer points ({REFIT})"
+            "offset: the chain has {pieces} pieces in all, and at most {MAX_PIECES} can be offset together. If Chain is on, turn it off to offset only the selected curves. If it is already off, pick fewer curves. You can also refit the splines with fewer points ({REFIT})"
         ))
     } else {
         bad(&format!("offset: the curve has {pieces} pieces, at most {MAX_PIECES} can be offset; refit it with fewer points first ({REFIT})"))
