@@ -1271,6 +1271,60 @@ impl<O: ClassObject> CurveClassification<O> {
         Ok(reach.map_or(SourceReach::Unbounded, SourceReach::Across))
     }
 
+    /// Crossing reach of the curve's two intersecting surfaces localized to the ball about
+    /// `point` ([`crate::surface::normal_cone::intersection_reach_at_point`]) when the
+    /// whole-curve reach ([`Self::source_reach_in`]) is wider than the local crossing reach
+    /// beyond [`crate::surface::normal_cone::FINE`]'s piece-cone slack. Keeping a whole-curve
+    /// bound that is already within that discretization slack of the local reach keeps
+    /// pole/seam vertex contacts consistent with seam edge intersections (`edge_solutions`);
+    /// localizing when the curve bends toward tangency elsewhere (e.g. a Viviani equator)
+    /// recovers the tight local reach at the pole.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::source_reach_in`].
+    pub fn source_reach_at_point(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        working: &Curve,
+        point: Point3,
+    ) -> Result<SourceReach> {
+        let curve_reach = self.source_reach_in(k, geometry, working)?;
+        if matches!(curve_reach, SourceReach::Boundary | SourceReach::Own) {
+            return Ok(curve_reach);
+        }
+        let surface_of = |h: O| -> Option<&Surface> {
+            geometry.surface(h).or_else(|| {
+                let (b, EntityRef::Face(f)) = geometry.topology_entity(h)? else {
+                    return None;
+                };
+                b.face(f).ok()?.surface.as_ref()
+            })
+        };
+        let pair = self
+            .surface1
+            .zip(self.surface2)
+            .or_else(|| self.face.zip(self.tangency_partner));
+        if let Some((h1, h2)) = pair {
+            if let (Some(s1), Some(s2)) = (surface_of(h1), surface_of(h2)) {
+                let tolerance = xsect_tol3d(k, src_zone_tol_3d_of(k, Some(self)));
+                if let Some(local) = crate::surface::normal_cone::intersection_reach_at_point(
+                    s1, s2, point, tolerance,
+                ) {
+                    let slack = 1.0 + 2.0 * crate::surface::normal_cone::FINE;
+                    if let SourceReach::Across(whole) = curve_reach {
+                        if whole <= local * slack {
+                            return Ok(curve_reach);
+                        }
+                    }
+                    return Ok(SourceReach::Across(local));
+                }
+            }
+        }
+        Ok(curve_reach)
+    }
+
     /// Sets the fillet data (`SetFilletData`; upstream default `bDoingFillets = TRUE`).
     pub fn set_fillet_data(&mut self, other_classification: Option<O>, doing_fillets: bool) {
         self.other_classification = other_classification;

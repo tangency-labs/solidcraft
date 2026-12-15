@@ -17,7 +17,6 @@
 
 use solidcore::SolidError;
 use solidcore::blend::fillet_corner::p3::MIXED_CORNER_RAILS_CROSS;
-use solidcore::error::nurbs::NurbsFailure;
 
 use super::Body;
 use crate::{Blend, ChamferSecond, Error, Hole, HoleEdge, MAX_POINTS, Result, Turn};
@@ -35,59 +34,25 @@ pub(super) fn status(e: SolidError) -> Error {
     if let Some(failed) = solidcore_ops::blend::failure(&e) {
         return Error::Refused(failed);
     }
+    if let Some(code) = solidcore_ops::error::passed_status(&e) {
+        return Error::Status(code);
+    }
     match e {
-        SolidError::Upstream { code, .. } => Error::Status(code),
-        e if stands_for_status(&e) => Error::Status(e.sm_status().unwrap_or(solidcore::error::SM_ERR)),
         SolidError::InvalidInput { operation, reason } => Error::Rejected { operation, reason },
         SolidError::Unsupported { reason, .. } if reason == MIXED_CORNER_RAILS_CROSS => Error::Unported(MIXED_CORNER_UNSUPPORTED),
-        e if is_boolean_failure(&e) => boolean_status(e),
+        // A Boolean stage without a status can wrap an unported call or a cancellation.
+        SolidError::Failed(ref f) if f.operation.starts_with("boolean::") => {
+            if e.root_cause().is_unported() {
+                Error::Unsupported
+            } else {
+                Error::Solidcore(e.to_string())
+            }
+        }
         e if e.is_unported() => Error::Unsupported,
         e => match solidcore_ops::offset::refusal(&e) {
             Some(r @ solidcore_ops::Error::OffsetRefused { .. }) => Error::Refused(r),
             _ => Error::Solidcore(e.to_string()),
         },
-    }
-}
-
-/// The kernel failures SolidCraft still passes on as the status they stand for ([`Error::Status`]),
-/// because solidcore-ops gives them no type of their own yet: each replaced a status its routine
-/// returned (`Upstream` before solidcore described it), whether or not it names an entity. A
-/// B-spline method's (`NurbsFailure::BSpline`); an intersection or classification, primitive
-/// (extrusion, revolution, skin, taper), mass-property, healing, geometry-utility, query,
-/// topology or surface routine's; and a sweep, curve or offset routine's that replaced a status
-/// (a railed loft's, a length bracket's and an offset's refusals replaced none and pass on
-/// otherwise). A blend routine's is solidcore-ops' blend failure ([`status`]). `tests::status_sites_only_shrink` counts the sites that make a status, a set that only shrinks.
-fn stands_for_status(e: &SolidError) -> bool {
-    matches!(e.nurbs_failure(), Some(NurbsFailure::BSpline(_)))
-        || e.intersect_failure().is_some()
-        || e.primitive_failure().is_some()
-        || e.mass_failure().is_some()
-        || e.heal_failure().is_some()
-        || e.geom_failure().is_some()
-        || e.sweep_failure().is_some_and(|w| w.replaces_upstream_status())
-        || e.query_failure().is_some()
-        || e.topology_failure().is_some()
-        || e.curve_failure().is_some_and(|c| c.replaces_upstream_status())
-        || e.surface_failure().is_some()
-        || e.offset_failure().is_some_and(|o| o.replaces_upstream_status())
-}
-
-/// A failure of the Boolean engine (which slice, sweep and the other users of the merge engine
-/// run), which solidcore names in its own terms as a [`SolidError::Failed`] from a
-/// `boolean::` stage where it once returned [`SolidError::Upstream`].
-fn is_boolean_failure(e: &SolidError) -> bool {
-    matches!(e, SolidError::Failed(f) if f.operation.starts_with("boolean::"))
-}
-
-/// The status of a Boolean failure as the capi passes it on: the status the failure stands for
-/// ([`Error::Status`]), as the `Upstream` it replaced gave. A stage that failed because a call is
-/// not ported is not that status ([`SolidError::is_status_answer`]): it is as unported code is,
-/// not supported.
-fn boolean_status(e: SolidError) -> Error {
-    match e.sm_status() {
-        Some(code) if e.is_status_answer() => Error::Status(code),
-        _ if e.root_cause().is_unported() => Error::Unsupported,
-        _ => Error::Solidcore(e.to_string()),
     }
 }
 
@@ -781,7 +746,7 @@ mod tests {
     #[test]
     fn b_spline_failures_pass_on_as_their_status() {
         use solidcore::error::Failure;
-        use solidcore::error::nurbs::BSplineFailure;
+        use solidcore::error::nurbs::{BSplineFailure, NurbsFailure};
         let op = "nurbs::b_spline_surface::p2::BSplineSurface::split_at";
         let failed = |b| Failure::new(op, NurbsFailure::BSpline(b)).into_error();
         assert!(matches!(status(failed(BSplineFailure::NoNurbsForm)), Error::Status(1001)));
