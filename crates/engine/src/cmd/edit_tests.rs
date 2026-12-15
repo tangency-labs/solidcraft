@@ -102,6 +102,22 @@ fn select_geometry_curved_picks_round_trip_and_add_without_duplicates() {
     }
 }
 
+/// An edge picked by its index is given the middle of its exact curve, and a point on the exact
+/// curve between the display mesh's vertices picks it: a cylinder of radius 5 and height 10 has
+/// its top rim on x² + y² = 25 at z = 10; 7° round is on the rim, where a chord of the display
+/// mesh cuts inside it.
+#[test]
+fn select_edge_reads_the_exact_curve() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"body_name":"Round", "radius":5, "height":10}));
+    let a = 7.0_f64.to_radians();
+    run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Round","point":[5.0 * a.det_cos(), 5.0 * a.det_sin(), 10.0]}]}));
+    let Some(Sel::Edge { index, .. }) = s.selection.first().cloned() else { panic!("no edge selected: {:?}", s.selection) };
+    run(&mut s, "select.set", json!({"items":[{"type":"edge","body":"Round","index":index}]}));
+    let Some(Sel::Edge { point, .. }) = s.selection.first().cloned() else { panic!("no edge selected: {:?}", s.selection) };
+    assert!((point.x.det_hypot(point.y) - 5.0).abs() < 1e-9 && (point.z - 10.0).abs() < 1e-9, "on the rim: {point:?}");
+}
+
 #[test]
 fn select_geometry_uses_the_placed_body_in_world_coordinates() {
     let mut s = Session::default();
@@ -5930,4 +5946,53 @@ fn timeline_edit_box_accepts_center_and_guards_centred_corner() {
     // Non-boolean `centred` alongside `center` is rejected instead of being overwritten.
     let bad_flag = s.execute("timeline.edit", &json!({"feature": "Foot", "set": {"center": [0, 0, 0], "centred": "false"}})).unwrap_err().to_string();
     assert!(bad_flag.contains("true or false"), "{bad_flag}");
+}
+
+/// Materials, looks and the other records kept by body name go with a deleted body: the next
+/// body takes its name and starts without them. Undo brings them back with the body.
+#[test]
+fn a_new_body_takes_nothing_recorded_for_a_deleted_body() {
+    for command in ["timeline.delete", "component.delete"] {
+        let mut s = Session::default();
+        let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+        if command == "timeline.delete" {
+            run(&mut s, "component.activate", json!({"component": 0}));
+        }
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "name": "Old"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Body1"], "material": "Steel"}));
+        run(&mut s, "body.print_face", json!({"body": "Body1", "point": [0, 0, 5]}));
+        run(&mut s, "plastic.manage_rules", json!({"name": "Thin", "thickness": "1.2 mm"}));
+        run(&mut s, "plastic.assign_rule", json!({"bodies": ["Body1"], "rule": "Thin"}));
+        run(&mut s, "body.collision", json!({"body": "Body1", "shape": "box"}));
+        run(&mut s, "body.edge_lines", json!({"bodies": ["Body1"], "show": false}));
+        run(&mut s, "config.row", json!({"name": "a"}));
+        run(&mut s, "config.column", json!({"material": "Body1"}));
+        run(&mut s, "config.column", json!({"appearance": "Body1"}));
+        let records = |s: &Session| {
+            let d = &s.doc;
+            (
+                d.materials.len(),
+                d.print_faces.len(),
+                d.plastic.assigned.len(),
+                d.collision_shapes.len(),
+                d.edgeless_bodies.len(),
+                d.configs.columns.len(),
+                d.configs.rows.iter().map(|r| r.cells.len()).sum::<usize>(),
+            )
+        };
+        let before = records(&s);
+        assert_eq!(before, (1, 1, 1, 1, 1, 2, 2));
+        match command {
+            "timeline.delete" => run(&mut s, command, json!({"features": ["Old"]})),
+            _ => run(&mut s, command, json!({"component": component})),
+        };
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [20, 0, 0]}));
+        assert_eq!(s.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1"], "{command}");
+        assert_eq!(records(&s), (0, 0, 0, 0, 0, 0, 0), "{command}");
+        while s.doc.features.iter().all(|f| f.name != "Old") {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_eq!(records(&s), before, "{command}: undo gives the deleted body its records back");
+    }
 }
