@@ -209,9 +209,34 @@ pub fn chord_label_for_platform(key: &str, mac: bool) -> String {
         .join("+")
 }
 
+/// Whether the modifiers held with a key are exactly a shortcut's `pattern`: Shift and Alt as they
+/// are, the platform's command key (Command on macOS, Control elsewhere), and Control besides it on
+/// macOS. egui's own matching takes a Control the pattern leaves out on macOS, and an extra Shift
+/// or Alt anywhere.
+pub fn exact_modifiers(pressed: egui::Modifiers, pattern: egui::Modifiers) -> bool {
+    let normal = |m: egui::Modifiers| (m.command || m.mac_cmd, m.ctrl && (m.mac_cmd || !m.command), m.alt, m.shift);
+    normal(pressed) == normal(pattern)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shortcut is taken with exactly its modifiers: the command key as Control elsewhere and as
+    /// Command on macOS, and Control besides Command on macOS only when the shortcut has it.
+    #[test]
+    fn a_shortcut_is_taken_with_exactly_its_modifiers() {
+        use egui::Modifiers as M;
+        let mac_cmd = M { mac_cmd: true, command: true, ..M::NONE };
+        let mac_cmd_ctrl = M { ctrl: true, ..mac_cmd };
+        let elsewhere_ctrl = M { ctrl: true, command: true, ..M::NONE };
+        assert!(super::exact_modifiers(elsewhere_ctrl, M::COMMAND) && super::exact_modifiers(mac_cmd, M::COMMAND));
+        assert!(!super::exact_modifiers(mac_cmd_ctrl, M::COMMAND), "Control besides Command is another shortcut");
+        assert!(super::exact_modifiers(mac_cmd_ctrl, mac_cmd_ctrl));
+        assert!(!super::exact_modifiers(elsewhere_ctrl | M::SHIFT, M::COMMAND), "an extra Shift");
+        assert!(!super::exact_modifiers(M::ALT, M::NONE) && super::exact_modifiers(M::NONE, M::NONE));
+        assert!(!super::exact_modifiers(M::NONE, M::COMMAND));
+    }
 
     #[test]
     fn search_field_pill_names_the_shortcut_as_the_platform_names_it() {

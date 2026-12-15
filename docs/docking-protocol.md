@@ -566,9 +566,11 @@ guest  note  input.cursor   { shape: String }
   `move`, `crosshair`, `not-allowed`, `ew-resize`, `ns-resize`, …), the same names as Wayland's
   `wp_cursor_shape_v1`. The host shows that cursor while the pointer is over a guest surface.
 
-The host does not act on a key it sends to a focused guest. Keys the host keeps for itself (its
-window's close and quit shortcuts) are not sent. With `keys`, the guest's shortcuts for the actions both apps
-have are the host's ([Keys](#keys)).
+The host does not act on a key it sends to a focused guest. Keys the host keeps for itself are not
+sent, and the host acts on them: its window's (close, settings) and those of the commands it owns
+([Commands the host owns](#commands-the-host-owns)), so its Save saves while the guest has the
+keyboard. With `keys`, the guest's shortcuts for the actions both apps have are the host's
+([Keys](#keys)). A hidden guest has no keyboard.
 
 #### Input methods
 
@@ -988,8 +990,8 @@ theme, one the user imported or follows on disk, a plugin's, a settings profile'
 | Field | What |
 |---|---|
 | `dark` | whether the interface is dark |
-| `colors` | every colour of the shared kit's tokens (`solidcraft_theme::Tokens`) by the name a theme file gives it (`accent`, `panel`, `text`, `grid`, …), each `#rrggbbaa` with its alpha not premultiplied, a list for the tokens that hold several: the host's tokens after its theme file, the user's accent and the colour vision mode |
-| `radii` | every corner radius a theme file may set, by its name (`radius_sm`, `radius_md`, `radius_lg`, `radius_xl`, `control_radius`, `sketch_mode_radius`), in points |
+| `colors` | every colour of the shared kit's tokens (`solidcraft_theme::Tokens`) by the name a theme file gives it (`accent`, `panel`, `text`, `grid`, …), each `#rrggbb` or `#rrggbbaa` (alpha not premultiplied) as a theme file writes it, a list for the tokens that hold several: the host's tokens after its theme file, the user's accent and the colour vision mode |
+| `radii` | every corner radius a theme file may set, by its name (`radius_sm`, `radius_md`, `radius_lg`, `radius_xl`, `control_radius`, `sketch_mode_radius`), a whole number of points |
 | `borders` | the border roles the theme draws (`primary`, `secondary`, `tertiary`, `container`, `control`, `primary_inset`, `bevel`), each as a theme file writes it; a role absent is not drawn |
 | `icon_palette` | the theme's icon colours (its SVG roles and semantic ramps) as a theme file writes them; empty for the built-in icon colours |
 
@@ -999,8 +1001,8 @@ theme, one the user imported or follows on disk, a plugin's, a settings profile'
   before it took this one (it takes the newer).
 - Everything travels by name, so neither side needs the other's build of the token set: a guest
   takes the names it knows, keeps its own value for one it was not sent, and ignores a name it does
-  not know. A value it knows that does not read (a colour that is not one, a radius past the kit's
-  largest, a border without its width) refuses the whole look, which the guest then does not take.
+  not know. A value it knows that does not read (a colour that is not one, a radius that is not a
+  whole number up to the kit's largest, a border without its width) refuses the whole look, which the guest then does not take.
 - The other sizes (spacing, fonts) are not sent: a theme file cannot set them, and both apps take
   them from the same theme crate.
 - Colours a guest has of its own and the kit has no token for (FieldCraft's result scale) stay the
@@ -1074,11 +1076,14 @@ for. New actions are added here, never renamed:
   There are no deltas.
 - While docked, an action the guest applied runs from the host's keys only: its own keys for it no
   longer do it. An action the host did not send keeps the guest's own keys. On its own again the
-  guest's own keys come back; it never saves the host's.
+  guest's own keys come back; it never saves the host's. An action none of whose keys the guest
+  can read is refused, with why.
 - The feature changes what a key does, never where it goes: on the desktop the keys reach the
   guest as `input.key` while it has the keyboard ([Input](#input)), and on the web the browser
-  gives them to the `iframe`. A command whose role the host owns ([Commands the host
-  owns](#commands-the-host-owns)) stays out of the guest's interface with its keys.
+  gives them to the `iframe`.
+- An action whose command the host owns ([Commands the host owns](#commands-the-host-owns)) is the
+  host's: the guest refuses it and does not run it from any key, whenever the host comes to own
+  it. On the desktop the host keeps its keys ([Input](#input)).
 
 ### Settings
 
@@ -1215,6 +1220,10 @@ one leaves out on purpose:
   (the guest's window is one more window of the host's app, with no Dock icon of its own, and may
   open behind the host), Windows, and GNOME's Wayland (no server-side decorations: the guest's
   window may have no title bar).
+- **The host's keys on the web.** The browser gives every key to the focused `iframe`, so a key of
+  a command the host owns (its Save) pressed in the guest reaches neither app. The candidates: the
+  guest sends such a key to the host as a note, or the host runs the action when the guest asks
+  with `commands.run`.
 - **A docked guest's catalogue before it runs.** An agent could find `fieldcraft_` tools before
   FieldCraft starts if the host kept a copy of the catalogue from the last session; version 2 lists
   them only while the guest runs.

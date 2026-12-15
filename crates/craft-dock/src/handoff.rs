@@ -54,22 +54,34 @@ pub struct Sent {
 }
 
 impl Sent {
-    /// Send `value` through `peer` (its request remembered as `kind`) when the session agreed its
-    /// feature and it differs from the last one sent. Returns the request's id; `None` when nothing
-    /// was sent.
-    pub fn give<S: MessageSender, K>(&mut self, peer: &mut Peer<S, K>, kind: K, value: ToApp) -> Option<u64> {
-        let due = match &value {
-            ToApp::Look(look) => self.look.as_ref() != Some(look),
-            ToApp::Keys(bindings) => self.keys.as_ref() != Some(bindings),
-        };
-        if !due || !peer.speaks(value.feature()) {
+    /// Send `look` through `peer` (its request remembered as `kind`) when the session agreed
+    /// feature `look` and it differs from the last look sent. Returns the request's id; `None`
+    /// when nothing was sent.
+    pub fn give_look<S: MessageSender, K>(&mut self, peer: &mut Peer<S, K>, kind: K, look: &Look) -> Option<u64> {
+        Self::give(&mut self.look, peer, kind, look, ToApp::Look)
+    }
+
+    /// [`Sent::give_look`] for the keys (feature `keys`).
+    pub fn give_keys<S: MessageSender, K>(&mut self, peer: &mut Peer<S, K>, kind: K, bindings: &Bindings) -> Option<u64> {
+        Self::give(&mut self.keys, peer, kind, bindings, ToApp::Keys)
+    }
+
+    fn give<S: MessageSender, K, T: Clone + PartialEq>(
+        last: &mut Option<T>,
+        peer: &mut Peer<S, K>,
+        kind: K,
+        value: &T,
+        wrap: fn(T) -> ToApp,
+    ) -> Option<u64> {
+        if last.as_ref() == Some(value) {
             return None;
         }
-        let req = peer.request(kind, &value.request(), None).ok()?;
-        match value {
-            ToApp::Look(look) => self.look = Some(look),
-            ToApp::Keys(bindings) => self.keys = Some(bindings),
+        let request = wrap(value.clone());
+        if !peer.speaks(request.feature()) {
+            return None;
         }
+        let req = peer.request(kind, &request.request(), None).ok()?;
+        *last = Some(value.clone());
         Some(req)
     }
 }

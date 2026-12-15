@@ -22,6 +22,13 @@ pub fn chord_of(shortcut: egui::KeyboardShortcut) -> Chord {
     }
 }
 
+/// Whether `pressed` is one of `shortcuts`: the same key with exactly the same modifiers, as their
+/// chords say ([`chord_of`]). egui's own matching takes extra modifiers.
+pub fn is_one_of(pressed: egui::KeyboardShortcut, shortcuts: &[egui::KeyboardShortcut]) -> bool {
+    let pressed = chord_of(pressed);
+    shortcuts.iter().any(|shortcut| chord_of(*shortcut) == pressed)
+}
+
 /// The wire's chord as an egui shortcut on this platform; `None` for a key egui does not know.
 /// Match it with [`egui::Modifiers::matches_exact`], so that a chord without Shift or Alt is not
 /// also taken with them.
@@ -296,6 +303,19 @@ mod tests {
         let ctrl = egui::KeyboardShortcut::new(egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }, egui::Key::Y);
         assert_eq!(chord_of(ctrl), Chord { key: "y".into(), command: true, ..Chord::default() });
         assert_eq!(shortcut_of(&Chord { key: "NoSuchKey".into(), ..Chord::default() }), None);
+    }
+
+    /// A pressed key is one of the shortcuts only with exactly their modifiers.
+    #[test]
+    fn a_pressed_key_is_one_of_the_shortcuts_with_exactly_their_modifiers() {
+        let save = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+        let on_mac = egui::Modifiers { mac_cmd: true, command: true, ..egui::Modifiers::NONE };
+        let elsewhere = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+        assert!(is_one_of(egui::KeyboardShortcut::new(on_mac, egui::Key::S), &[save]));
+        assert!(is_one_of(egui::KeyboardShortcut::new(elsewhere, egui::Key::S), &[save]));
+        assert!(!is_one_of(egui::KeyboardShortcut::new(elsewhere | egui::Modifiers::SHIFT, egui::Key::S), &[save]));
+        assert!(!is_one_of(egui::KeyboardShortcut::new(egui::Modifiers { ctrl: true, ..on_mac }, egui::Key::S), &[save]));
+        assert!(!is_one_of(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::D), &[save]));
     }
 
     /// A press, a scroll and a copy go over and come back as the egui events they were, the copy

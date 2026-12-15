@@ -14,7 +14,6 @@ use serde_json::Value;
 
 use crate::commands::{self, Catalogue, CommandSpec, Origin, Taken};
 use crate::envelope::{Class, Envelope, Failure, Progress};
-use crate::handoff::ToApp;
 use crate::protocol::{
     ALL, AdapterId, AnyGuestNote, AnyGuestRequest, Bindings, COMMANDS, Camera, Clipboard, DESIGN, DESKTOP_PRESENTATION, DOCUMENT, DesignChange,
     DesignOpen, Display, FrameNext, FrameReady, GuestNote, HelloFields, HostNote, HostRequest, KeysTaken, LAYER3D, Look, POPUPS, Part, PartPlaced,
@@ -282,6 +281,8 @@ pub struct Host {
     panel_fresh: bool,
     /// The surfaces that have the keyboard; the guest has it while any does.
     focused: HashSet<Surface>,
+    /// The keys the host keeps for itself while the guest has the keyboard ([`Host::keep_keys`]).
+    kept: Vec<egui::KeyboardShortcut>,
     /// Whether the guest was last told it has the keyboard.
     focus_sent: bool,
     /// The modifiers held, as the host's input last said.
@@ -354,6 +355,7 @@ impl Host {
             shown: true,
             panel_fresh: false,
             focused: HashSet::new(),
+            kept: Vec::new(),
             focus_sent: false,
             modifiers: egui::Modifiers::NONE,
             commands: commands::Side::default(),
@@ -763,7 +765,19 @@ impl Host {
     /// Whether the guest has the keyboard: the keys go to it, and the host does not act on them
     /// itself (docs/docking-protocol.md, Input).
     pub fn guest_has_keyboard(&self) -> bool {
-        !self.focused.is_empty()
+        self.peer.is_running() && self.shown && !self.focused.is_empty()
+    }
+
+    /// The keys the host keeps for itself while the guest has the keyboard: its window's and the
+    /// commands it owns (docs/docking-protocol.md, Input). They are not sent to the guest; the host
+    /// acts on them. Cheap to call every frame.
+    pub fn keep_keys(&mut self, keys: Vec<egui::KeyboardShortcut>) {
+        self.kept = keys;
+    }
+
+    /// Whether the host keeps `key` pressed with `modifiers` for itself ([`Host::keep_keys`]).
+    pub fn keeps(&self, key: egui::Key, modifiers: egui::Modifiers) -> bool {
+        crate::input::is_one_of(egui::KeyboardShortcut::new(modifiers, key), &self.kept)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -946,18 +960,14 @@ impl Host {
     /// Returns the request's id; `None` when nothing was sent (the same look, or a session that did
     /// not agree [`crate::protocol::LOOK`] or has not started). Cheap to call every frame.
     pub fn set_look(&mut self, look: &Look) -> Option<u64> {
-        self.give(Asked::Look, ToApp::Look(look.clone()))
+        self.sent.give_look(&mut self.peer, Asked::Look, look)
     }
 
     /// Give the guest the host's keys for the actions both apps have (feature `keys`) when they
     /// differ from the last ones sent. Returns the request's id; `None` when nothing was sent (the
     /// same keys, or a session that did not agree [`crate::protocol::KEYS`] or has not started).
     pub fn set_keys(&mut self, bindings: &Bindings) -> Option<u64> {
-        self.give(Asked::Keys, ToApp::Keys(bindings.clone()))
-    }
-
-    fn give(&mut self, kind: Asked, value: ToApp) -> Option<u64> {
-        self.sent.give(&mut self.peer, kind, value)
+        self.sent.give_keys(&mut self.peer, Asked::Keys, bindings)
     }
 
     /// Give the guest the host's view (feature `view`), when it differs from the last one sent or
@@ -995,6 +1005,11 @@ impl Host {
     pub fn set_shown(&mut self, shown: bool) {
         if self.shown != shown {
             self.shown = shown;
+            // A hidden guest has no keyboard: the next show takes it only with a click.
+            if !shown {
+                self.focused.clear();
+                self.set_focused(Surface::Panel, false);
+            }
             self.panel_fresh &= !shown;
             self.note_quietly(HostNote::Shown(Shown { shown }));
         }
