@@ -5,8 +5,8 @@
 use solidcraft_kernel_api::{ControlNets, OpKind};
 
 pub use solidcraft_kernel_api::nets::{
-    CreaseRun, FaceNet, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetRefused, RemovedKnot,
-    RunGap,
+    CreaseRun, FaceNet, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetFalloff,
+    NetFalloffShape, NetMove, NetMoveRefused, NetPicks, NetRefused, RemovedKnot, RunGap,
 };
 
 use crate::{Which, which};
@@ -33,5 +33,18 @@ pub fn face_net(body: &crate::Body, face: usize, max_points: usize) -> Result<Fa
 pub fn check_net(body: &crate::Body, face: usize, max_points: usize, tolerance: f64) -> Result<NetCheck, NetRefused> {
     match which(OpKind::ControlNets) {
         Which::Solidcore => Solidcore.check_net(body, face, max_points, tolerance),
+    }
+}
+
+/// `body` with the control points `mv` picks on one of its faces moved by its offset (and the
+/// points around them by their falloff weight), the body's faces and edges kept, each in its place
+/// ([`ControlNets::move_net_points`]).
+///
+/// # Errors
+/// [`NetMoveRefused`]: a face whose net cannot be edited, picks past the net, an offset not
+/// finite, a neighbour that cannot follow the move.
+pub fn move_net_points(body: &crate::Body, mv: &NetMove) -> Result<crate::Body, NetMoveRefused> {
+    match which(OpKind::ControlNets) {
+        Which::Solidcore => Solidcore.move_net_points(body, mv),
     }
 }

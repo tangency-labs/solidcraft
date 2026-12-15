@@ -5,8 +5,10 @@ use solidcore_ops::surface_cvs::{
     CreaseRun as OpsRun, Direction, FaceNet as OpsNet, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck,
     NetRefusal, RemovedKnot as OpsRemoved, face_net_check, face_surface_net,
 };
+use solidcore_ops::surface_cvs::{Falloff as OpsFalloff, Picks as OpsPicks, Shape as OpsShape, move_face_net};
 use solidcraft_kernel_api::nets::{
-    CreaseRun, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, RemovedKnot, RunGap,
+    CreaseRun, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, NetFalloffShape, NetMove, NetMoveRefused, NetPicks,
+    RemovedKnot, RunGap,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -127,7 +129,69 @@ fn net_check(c: OpsCheck) -> NetCheck {
     }
 }
 
+/// The interface's picks as solidcore's.
+fn picks(p: &NetPicks) -> OpsPicks {
+    match p {
+        NetPicks::Points(v) => OpsPicks::Cvs(v.iter().map(|&[i, j]| (i, j)).collect()),
+        NetPicks::Rows(v) => OpsPicks::Rows(v.clone()),
+        NetPicks::Columns(v) => OpsPicks::Columns(v.clone()),
+    }
+}
+
+/// `body` with the control points `mv` picks moved (`surface_cvs::move_face_net` on its record),
+/// taken back as a body whose faces and edges are the input's, each in its place: its history the
+/// identity, each face whose record the move changed (the moved face, a neighbour whose edge or
+/// pcurves followed it) modified.
+fn move_body(body: &Body, mv: &NetMove) -> Result<Body, NetMoveRefused> {
+    if body.is_mesh() {
+        return Err(NetMoveRefused::Net(NetRefused::NoRecord));
+    }
+    // the face's own refusal first (not a spline, trimmed, periodic), in the interface's words
+    let read = crate::guard("control net", || Ok(face_surface_net(body.record(), mv.face, usize::MAX)))
+        .map_err(|_| NetMoveRefused::Net(NetRefused::Unreadable))?;
+    let read = read.map_err(|r| NetMoveRefused::Net(refused(r)))?;
+    if let Some(why) = read.edit_refusal() {
+        return Err(NetMoveRefused::Net(refused(why)));
+    }
+    let falloff = mv.falloff.map(|f| OpsFalloff {
+        radius: f.radius,
+        shape: match f.shape {
+            NetFalloffShape::Linear => OpsShape::Linear,
+            NetFalloffShape::Smooth => OpsShape::Smooth,
+        },
+    });
+    let ops_picks = picks(&mv.picks);
+    let made = crate::guard("control point move", || Ok(move_face_net(body.record(), mv.face, &ops_picks, mv.offset, falloff)))
+        .map_err(|e| NetMoveRefused::Refused(e.to_string()))?;
+    let record = made.map_err(|e| match e {
+        solidcore_ops::Error::Argument => NetMoveRefused::Argument,
+        e => NetMoveRefused::Refused(e.to_string()),
+    })?;
+    let failed = |e: crate::KernelError| NetMoveRefused::Refused(e.to_string());
+    let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| failed(crate::smlib_error("control point move: SMLib", e)))?;
+    let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
+    // The topology is the body's own, so the order is the body's: anything else is a failure,
+    // not a result with no history.
+    let kept = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
+    if !kept || result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
+        return Err(NetMoveRefused::Refused("the moved body's faces or edges are not the input's".into()));
+    }
+    let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
+    for (i, (before, after)) in body.record().faces.iter().zip(&record.faces).enumerate() {
+        if before != after
+            && let Some(f) = history.faces.get_mut(i)
+        {
+            f.change = crate::history::Change::Modified;
+        }
+    }
+    result.with_history(history, &[body]).map_err(failed)
+}
+
 impl ControlNets for Solidcore {
+    fn move_net_points(&self, body: &Body, mv: &NetMove) -> Result<Body, NetMoveRefused> {
+        move_body(body, mv)
+    }
+
     fn face_net(&self, body: &Body, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {
         if body.is_mesh() {
             return Err(NetRefused::NoRecord);

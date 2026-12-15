@@ -74,6 +74,7 @@ pub mod component_link;
 pub mod config;
 pub mod construct;
 pub mod control_net;
+pub mod control_points;
 pub mod delete;
 pub mod diagnostics;
 pub mod documents;

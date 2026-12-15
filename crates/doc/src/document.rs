@@ -3997,6 +3997,24 @@ pub enum FeatureKind {
         #[serde(default = "match_order")]
         order: Continuity,
     },
+    /// Control points of the B-spline face at `face` of `body` moved
+    /// (`surface.move_control_points`): the points `points` picks (single points, whole rows or
+    /// columns, or a rectangular region of the net) move by `offset` in the body's frame, and with
+    /// a `falloff` the points around them by a weight that falls with their index distance. The
+    /// points tied to a moved one (a closed surface's seam, a pole) move with it, and the edges and
+    /// neighbouring faces a moved boundary row touches follow it, so the body stays closed. `net`
+    /// is the net's size when the feature was made: when an earlier step changes the face's
+    /// control net to another size, the feature refuses rather than move other points.
+    SurfaceMoveControlPoints {
+        body: BodyName,
+        face: FacePick,
+        net: NetCounts,
+        points: ControlPointPicks,
+        #[walk(length = ["X offset", "Y offset", "Z offset"])]
+        offset: [Expr; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        falloff: Option<ControlPointFalloff>,
+    },
     /// The B-spline faces at `faces` of `body` faired (`surface.fair`): each face's interior
     /// control vertices move to flatten the thin-plate (curvature-variation) energy of the face,
     /// `strength` of the full least-squares step at a time, for at most `iterations` steps.
@@ -4391,6 +4409,48 @@ impl FilletTurn {
             FilletTurn::Auto => solidcraft_kernel::FilletTurn::MitreFirst,
         }
     }
+}
+
+/// A count in each direction of a surface's control net: how many control points along u and v.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetCounts {
+    pub u: u32,
+    pub v: u32,
+}
+
+/// Which control points of a face's net Move Control Points takes, by index: `u` is the point's
+/// index along u (its row), `v` along v (its column), each from 0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ControlPointPicks {
+    /// These points, each `[u, v]`.
+    Points { points: Vec<[u32; 2]> },
+    /// Every point of these rows (u indices).
+    Rows { rows: Vec<u32> },
+    /// Every point of these columns (v indices).
+    Columns { columns: Vec<u32> },
+    /// Every point from `u[0]` to `u[1]` and from `v[0]` to `v[1]`, both ends included.
+    Region { u: [u32; 2], v: [u32; 2] },
+}
+
+/// How the weight of a soft selection falls from 1 at the picked points to 0 past its radius.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FalloffShape {
+    /// Straight down.
+    Linear,
+    /// Flat at the picks and at the radius's edge.
+    #[default]
+    Smooth,
+}
+
+/// A soft selection: the points within `radius` index steps of the picked ones move too, by a
+/// weight that falls by `shape`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlPointFalloff {
+    pub radius: u32,
+    #[serde(default)]
+    pub shape: FalloffShape,
 }
 
 /// How Extend continues a surface past its edges.
@@ -5705,6 +5765,7 @@ impl FeatureKind {
             FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => "BoundaryFeature",
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
+            FeatureKind::SurfaceMoveControlPoints { .. } => "MoveControlPointsFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
             FeatureKind::Thicken { .. } => "ThickenFeature",
@@ -5823,6 +5884,7 @@ impl FeatureKind {
             FeatureKind::SurfaceNetwork { .. } => "surface_network",
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
+            FeatureKind::SurfaceMoveControlPoints { .. } => "surface_move_control_points",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
             FeatureKind::SurfaceFillet { .. } => "surface_fillet",
@@ -5928,6 +5990,7 @@ impl FeatureKind {
             "BoundaryFeature" => "surface_boundary",
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
+            "MoveControlPointsFeature" => "surface_move_control_points",
             "MorphFeature" => "surface_morph",
             "StitchFeature" => "stitch",
             "ThickenFeature" => "thicken",
@@ -6053,6 +6116,7 @@ impl FeatureKind {
             FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => DefaultFeatureKind::Boundary,
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
+            FeatureKind::SurfaceMoveControlPoints { .. } => DefaultFeatureKind::MoveControlPoints,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
             FeatureKind::Thicken { .. } => DefaultFeatureKind::Thicken,
@@ -6208,6 +6272,7 @@ define_default_feature_kinds!(
     Boundary => ("Boundary", "feature_name.Boundary", None),
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
+    MoveControlPoints => ("Move Control Points", "feature_name.MoveControlPoints", Some("cmd.surface_move_control_points")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
     Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),

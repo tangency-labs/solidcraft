@@ -327,3 +327,121 @@ fn a_shown_net_follows_a_rename_and_leaves_the_count_with_its_body() {
     assert!(s.control_net_overlay().is_empty());
     assert!(s.status_items().iter().all(|i| i.id != StatusId::ControlNet), "no pill for a deleted body's face");
 }
+
+/// The control points of `Sheet`'s face, flat, as `model.control_net` reads them.
+fn net_points(s: &mut Session) -> Vec<[f64; 3]> {
+    let r = run(s, "model.control_net", json!({"body": "Sheet", "face": {"index": 0}}));
+    let rows = r["control_points"].as_array().cloned().unwrap_or_default();
+    rows.iter().flat_map(|row| row.as_array().cloned().unwrap_or_default()).filter_map(|p| serde_json::from_value(p).ok()).collect()
+}
+
+fn holds(points: &[[f64; 3]], want: [f64; 3]) -> bool {
+    points.iter().any(|p| p.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9))
+}
+
+/// The extruded cubic's net index of its second point (the one at [10, 10]): which of u and v
+/// runs along the cubic, as the kernel laid the net out.
+fn second_line(s: &mut Session) -> Value {
+    let r = run(s, "model.control_net", json!({"body": "Sheet", "face": {"index": 0}}));
+    if n(&r["count"]["u"]) == 4 { json!({"kind": "rows", "rows": [1]}) } else { json!({"kind": "columns", "columns": [1]}) }
+}
+
+/// #26034 step 3: moving the cubic's second control line by an offset moves both its points (at
+/// z = 0 and z = 20) and nothing else; the move is a timeline feature, undone in one step, saved
+/// in the design and run again when it reopens; an offset that names a parameter follows it when
+/// the parameter changes.
+#[test]
+fn moved_control_points_are_a_feature_that_reruns_on_rebuild() {
+    let mut s = crate::session();
+    sheet(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "lift", "expression": "5 mm"}));
+    let line = second_line(&mut s);
+    let before = net_points(&mut s);
+    run(&mut s, "surface.move_control_points", json!({"body": "Sheet", "face": [0, 0, 10], "points": line, "offset": [0, "lift", 0]}));
+    let moved = net_points(&mut s);
+    assert_eq!(moved.len(), before.len());
+    for z in [0.0, 20.0] {
+        assert!(holds(&moved, [10.0, 15.0, z]) && !holds(&moved, [10.0, 10.0, z]), "{moved:?}");
+        for [x, y] in [[0.0, 0.0], [20.0, -10.0], [30.0, 0.0]] {
+            assert!(holds(&moved, [x, y, z]), "[{x}, {y}, {z}] stays: {moved:?}");
+        }
+    }
+    let saved = s.doc.to_json();
+    assert!(saved.contains("surface_move_control_points"), "the design saves the move");
+
+    // a parameter the offset names moves the points again on rebuild
+    run(&mut s, "parameters.change", json!({"name": "lift", "expression": "8 mm"}));
+    let lifted = net_points(&mut s);
+    assert!(holds(&lifted, [10.0, 18.0, 0.0]) && holds(&lifted, [10.0, 18.0, 20.0]), "{lifted:?}");
+
+    // reopened, the design runs the move again
+    let mut again = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(net_points(&mut again), lifted, "reopened");
+
+    // one undo step back to the parameter's change, two to before the move
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(net_points(&mut s), moved);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(net_points(&mut s), before);
+}
+
+/// A falloff of one step moves the picked point by the whole offset and its neighbours by part
+/// of it, and the points past the radius not at all.
+#[test]
+fn a_falloff_moves_the_neighbours_by_part_of_the_offset() {
+    let mut s = crate::session();
+    sheet(&mut s);
+    let r = run(&mut s, "model.control_net", json!({"body": "Sheet", "face": {"index": 0}}));
+    let cubic_is_u = n(&r["count"]["u"]) == 4;
+    let at = |cubic: u32, straight: u32| if cubic_is_u { json!([cubic, straight]) } else { json!([straight, cubic]) };
+    let points = json!({"kind": "points", "points": [at(1, 0)]});
+    run(
+        &mut s,
+        "surface.move_control_points",
+        json!({"body": "Sheet", "face": [0, 0, 10], "points": points, "offset": [0, 0, -4], "falloff": {"radius": 1, "shape": "linear"}}),
+    );
+    let moved = net_points(&mut s);
+    assert!(holds(&moved, [10.0, 10.0, -4.0]), "the pick moves the whole offset: {moved:?}");
+    // its neighbours one step away (along the cubic and across) move by part of it
+    let part = |x: f64, y: f64, z: f64| moved.iter().any(|p| (p[0] - x).abs() < 1e-9 && (p[1] - y).abs() < 1e-9 && p[2] < z && p[2] > z - 4.0);
+    assert!(part(0.0, 0.0, 0.0) && part(20.0, -10.0, 0.0) && part(10.0, 10.0, 20.0), "{moved:?}");
+    assert!(holds(&moved, [30.0, 0.0, 0.0]) && holds(&moved, [30.0, 0.0, 20.0]), "two steps away stays: {moved:?}");
+}
+
+/// A plane has no net to edit; picks past the net, an empty pick, a turned-round region, a
+/// falloff past its limit and offsets that are not three lengths are each refused, and nothing is
+/// added to the timeline.
+#[test]
+fn moves_the_net_cannot_take_are_refused() {
+    let mut s = crate::session();
+    sheet(&mut s);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box", "corner": [100, 0, 0]}));
+    let features = s.doc.features.len();
+    let e = error(&mut s, "surface.move_control_points", json!({"body": "Box", "face": [105, 5, 10], "points": {"kind": "rows", "rows": [0]}, "offset": [0, 0, 1]}));
+    assert!(e.contains("plane"), "{e}");
+    let e = error(&mut s, "surface.move_control_points", json!({"body": "Sheet", "face": [0, 0, 10], "points": {"kind": "points", "points": [[9, 0]]}, "offset": [0, 0, 1]}));
+    assert!(e.contains("[9, 0]") && e.contains("past"), "{e}");
+    let mut base = json!({"body": "Sheet", "face": [0, 0, 10], "points": {"kind": "rows", "rows": [0]}, "offset": [0, 0, 1]});
+    for (key, hostile) in [
+        ("points", json!({"kind": "rows", "rows": []})),
+        ("points", json!({"kind": "region", "u": [1, 0], "v": [0, 0]})),
+        ("points", json!({"kind": "lasso"})),
+        ("points", json!({"kind": "points", "points": [[-1, 0]]})),
+        ("points", Value::Null),
+        ("offset", json!([0, 0])),
+        ("offset", json!([0, 0, "nope"])),
+        ("offset", json!([0, 0, 1e300])),
+        ("offset", json!("up")),
+        ("falloff", json!({"radius": 5000})),
+        ("falloff", json!({"radius": 1, "shape": "spiky"})),
+        ("face", json!([500, 500, 500])),
+        ("body", json!("Nope")),
+    ] {
+        let mut p = base.clone();
+        p[key] = hostile;
+        error(&mut s, "surface.move_control_points", p);
+    }
+    base["body"] = Value::Null;
+    error(&mut s, "surface.move_control_points", base);
+    assert_eq!(s.doc.features.len(), features, "a refused move adds nothing");
+}

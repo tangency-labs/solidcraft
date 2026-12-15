@@ -301,6 +301,71 @@ pub struct NetCheck {
     pub knots: KnotCheck,
 }
 
+/// Which control points of a net a move takes ([`ControlNets::move_net_points`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetPicks {
+    /// These points, each `[u index, v index]`.
+    Points(Vec<[usize; 2]>),
+    /// Every point of these u indices.
+    Rows(Vec<usize>),
+    /// Every point of these v indices.
+    Columns(Vec<usize>),
+}
+
+/// How a soft selection's weight falls from 1 at the picks ([`NetFalloff`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetFalloffShape {
+    /// Straight down to 0 past the radius.
+    Linear,
+    /// Flat at the picks and at the radius's edge.
+    Smooth,
+}
+
+/// A soft selection: the points within `radius` index steps of the picks move too, by a weight
+/// that falls by `shape`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetFalloff {
+    /// The most index steps from a pick a point moves at: 0 moves the picks alone.
+    pub radius: u32,
+    pub shape: NetFalloffShape,
+}
+
+/// A move of a face's control points ([`ControlNets::move_net_points`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetMove {
+    /// The face, by its index in the body's record.
+    pub face: usize,
+    pub picks: NetPicks,
+    /// How far the picked points move, in the body's frame and units.
+    pub offset: [f64; 3],
+    pub falloff: Option<NetFalloff>,
+}
+
+/// Why a move of control points was refused ([`ControlNets::move_net_points`]).
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum NetMoveRefused {
+    /// The face's net cannot be edited: not a B-spline face, trimmed, periodic, ...
+    #[error("{0}")]
+    Net(NetRefused),
+    /// A pick past the net, no picks, or an offset that is not finite or too large.
+    #[error("the picked control points or the offset are not valid for this net")]
+    Argument,
+    /// The kernel refused the move (a seam that cannot follow it, a neighbour it cannot rebuild).
+    #[error("the control points could not be moved: {0}")]
+    Refused(String),
+}
+
+impl NetMoveRefused {
+    /// The refusal's stable code, for a reply a client reads.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            NetMoveRefused::Net(why) => why.code(),
+            NetMoveRefused::Argument => "argument",
+            NetMoveRefused::Refused(_) => "refused",
+        }
+    }
+}
+
 /// A kernel's control nets ([`crate::OpKind::ControlNets`]).
 pub trait ControlNets: Backend {
     /// The control net of the B-spline surface face `face` of `body` lies on (its index in the
@@ -318,6 +383,16 @@ pub trait ControlNets: Backend {
     /// # Errors
     /// As [`ControlNets::face_net`].
     fn check_net(&self, body: &Self::Form, face: usize, max_points: usize, tolerance: f64) -> Result<NetCheck, NetRefused>;
+
+    /// `body` with the control points `mv` picks on its face moved by its offset (and the points
+    /// around them by their falloff weight), the points tied to a moved one moving with it. The
+    /// body keeps its faces and edges, each in its place; the edges and neighbours a moved
+    /// boundary row touches follow it.
+    ///
+    /// # Errors
+    /// [`NetMoveRefused`]: a face whose net cannot be edited, picks past the net, an offset not
+    /// finite, a neighbour that cannot follow the move.
+    fn move_net_points(&self, body: &Self::Form, mv: &NetMove) -> Result<Self::Form, NetMoveRefused>;
 }
 
 #[cfg(test)]

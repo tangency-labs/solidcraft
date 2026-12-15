@@ -284,6 +284,7 @@ pub use eval::blend_target;
 pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
+pub use eval::control_point_picks_problem;
 pub use eval::curve_pick_error;
 pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;

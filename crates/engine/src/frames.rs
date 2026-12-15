@@ -305,6 +305,7 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
             | "surface.ruled"
             | "surface.match"
             | "surface.fair"
+            | "surface.move_control_points"
             | "surface.morph"
             | "surface.extend"
             | "surface.untrim"
