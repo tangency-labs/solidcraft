@@ -816,6 +816,10 @@ impl Writer {
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
         }
+        // The pieces a join split off, so a rename of one finds the join that names it (#30840).
+        if !st.split_off.is_empty() {
+            r["split_off"] = serde_json::to_value(&st.split_off).ok()?;
+        }
         // A modelled thread is the body's groove, not a cosmetic marking: keep its record so
         // `model.threads` lists it after the design is opened again (#26387).
         if !st.modelled_threads.is_empty() {
@@ -1271,7 +1275,7 @@ impl SavedModel {
         let (mut surface_sheets, mut surface_weight) = (Vec::new(), Vec::new());
         if records.get("surface_sheets").is_some() {
             for s in list("surface_sheets")? {
-                surface_sheets.push(decode::<crate::SurfaceSheet>(s).map_err(|_| bad("saved model: sheet"))?);
+                surface_sheets.push(Arc::new(decode::<crate::SurfaceSheet>(s).map_err(|_| bad("saved model: sheet"))?));
                 surface_weight.push(1usize.saturating_add(serde_json::to_vec(s).map_or(usize::MAX, |b| b.len()) / 64));
             }
         }
@@ -1420,6 +1424,7 @@ impl SavedModel {
                 named_faces.insert(*feature, points.clone());
             }
             let mut st = ModelState {
+                first_box_pick: false,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
@@ -1443,8 +1448,8 @@ impl SavedModel {
                         .map(|i| {
                             index(Some(i), surface_sheets.len()).and_then(|i| surface_sheets.get(i).cloned().ok_or_else(|| bad("saved model: sheet")))
                         })
-                        .collect::<Result<Vec<_>>>()?,
-                    None => Vec::new(),
+                        .collect::<Result<crate::SurfaceSheets>>()?,
+                    None => crate::SurfaceSheets::default(),
                 },
                 construct: decode(field("construct")?).map_err(invalid)?,
                 threads: ids("threads", threads.len())?.into_iter().filter_map(|i| threads.get(i).cloned()).collect(),
@@ -1485,6 +1490,17 @@ impl SavedModel {
                 named_faces,
                 // A join's notice is for the evaluation that made it, not kept with the cache.
                 kept_separate: BTreeMap::new(),
+                // Older saved models have none: their joins named no piece they split off.
+                split_off: match s.get("split_off") {
+                    Some(v) => {
+                        let map: BTreeMap<u64, Vec<String>> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        if map.values().any(|names| names.len() > MAX_ITEMS) {
+                            return Err(bad("saved model: split pieces"));
+                        }
+                        map
+                    }
+                    None => BTreeMap::new(),
+                },
                 // So is a Delete Face's: the notice and highlight are for the pick just made.
                 grown_pick: BTreeMap::new(),
                 // A Tab and Slot's report is for the evaluation that made it too.
@@ -1503,6 +1519,8 @@ impl SavedModel {
                 hole_start_moved: BTreeMap::new(),
                 // Like the hole's note, read from the evaluation that made the cut.
                 cut_splits: BTreeMap::new(),
+                // Said by the command that made the grid, not on opening.
+                slow_cuts: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
@@ -1887,6 +1905,7 @@ impl Model {
                 unkept_error: false,
                 state: state.clone(),
                 unchecked: None,
+                unretried: false,
             })
             .collect();
         Model { results, shown_only: true, ..Model::default() }
@@ -2019,8 +2038,13 @@ impl Model {
         let mut stepper = super::CaptureStepper::new(doc, &vals);
         let mut resolved_joints = std::collections::BTreeMap::new();
         // Populate the evaluation cache in pass 1 while every state is kept and unposed, avoiding
-        // a second full timeline/capture-step walk when `unkept == 0 && !posed`.
-        let mut pass1_cache = Some(EvalCache::default());
+        // a second full timeline/capture-step walk when `unkept == 0 && !posed`. A record without
+        // its state (left out by a thinned file, or a failure saved without it) is a feature left
+        // unkept below, which drops this cache: then none is filled, the results being cached
+        // after the evaluation (or not at all when the final state alone is taken).
+        let any_unkept =
+            features.iter().any(|r| r.get("state").is_none() || (r.get("errored").and_then(Json::as_bool) == Some(true) && r.get("error").is_none()));
+        let mut pass1_cache = (!any_unkept).then(EvalCache::default);
         let feature_components = super::FeatureComponents::new(doc);
         let component_digests = super::ComponentDigests::of(doc);
         let mut pass1_component_keys = HashMap::new();
@@ -2126,6 +2150,7 @@ impl Model {
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
                 unchecked: None,
+                unretried: false,
             };
             skipped_matches_doc &= result.skipped == (f.suppressed || i >= marker);
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
@@ -2162,6 +2187,7 @@ impl Model {
                         &import_digests,
                         &constructions,
                         &component_digests,
+                        &feature_components,
                     );
                     pass1_component_keys.insert(f.id, reached);
                 }
@@ -2190,6 +2216,10 @@ impl Model {
         // A failing feature's warning is as it failed: evaluating adds no notes to it either.
         for (f, r) in doc.features.iter().zip(results.iter_mut()).filter(|(_, r)| !r.skipped && !r.unkept && r.error.is_none()) {
             r.warning = crate::eval::with_retained_notes(doc, r.warning.take(), f, &r.state);
+            // A Cell Grid saved up to 0.64.0 kept its size note as a warning (#32143).
+            if matches!(f.kind, crate::FeatureKind::CellGrid { .. }) {
+                r.warning = crate::eval::without_slow_cut_note(r.warning.take());
+            }
         }
         let has_capture_position = stepper.is_some();
         let resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&before)).unwrap_or_default();
@@ -2269,6 +2299,7 @@ impl Model {
                             &model.import_digests,
                             &constructions,
                             &component_digests,
+                            &feature_components,
                         );
                         model.component_keys.insert(f.id, reached);
                     }
@@ -2410,7 +2441,6 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         | FeatureKind::SurfaceSweep { .. }
         | FeatureKind::SurfaceLoft { .. }
         | FeatureKind::SurfaceRuled { .. }
-        | FeatureKind::SurfaceExtend { .. }
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. } => Some(Family::Make),
@@ -2419,9 +2449,12 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         }
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.
         FeatureKind::Combine { .. } => Some(Family::Boolean),
-        FeatureKind::SurfaceOffset { .. } | FeatureKind::SurfaceMatch { .. } | FeatureKind::SurfaceFair { .. } | FeatureKind::SurfaceMorph { .. } => {
-            Some(Family::Offset)
-        }
+        // Surface Extend moves a face's edges out along its surface (`kernel::extend_surface`).
+        FeatureKind::SurfaceOffset { .. }
+        | FeatureKind::SurfaceMatch { .. }
+        | FeatureKind::SurfaceFair { .. }
+        | FeatureKind::SurfaceMorph { .. }
+        | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),
         // Meshes read and remade, and parts repaired: bodies built from records.
         FeatureKind::MeshConvert { .. } | FeatureKind::MeshReduce { .. } | FeatureKind::Repair { .. } => Some(Family::Exchange),
         _ => None,
@@ -2491,8 +2524,24 @@ fn cache_adopted_result(
     import_digests: &ImportDigests,
     constructions: &[usize],
     component_digests: &super::ComponentDigests,
+    feature_components: &super::FeatureComponents,
 ) -> u64 {
-    let key = EvalKey::new(eval_doc, vals, f, r.fingerprint, ctx, shared, before, import_digests, constructions, component_digests);
+    // The pass's one map of the timeline: a set built for each feature mapped the whole timeline
+    // again for every feature that read a body, so adopting a large design cost its features
+    // squared.
+    let key = EvalKey::with_components(
+        eval_doc,
+        vals,
+        f,
+        r.fingerprint,
+        ctx,
+        shared,
+        before,
+        import_digests,
+        constructions,
+        component_digests,
+        feature_components,
+    );
     // A failing feature taken from the file is no result to store: its key is where it was
     // evaluated, and an evaluation finds it in the model's results.
     if r.error.is_some() {
@@ -2639,9 +2688,9 @@ mod tests {
         assert_eq!(sheet_pos, sheet_neg, "PartialEq treats 0.0 and -0.0 as equal");
         assert_ne!(neg_zero_positions(&sheet_pos), neg_zero_positions(&sheet_neg));
 
-        let st_pos = Arc::new(ModelState { surface_sheets: vec![sheet_pos], ..ModelState::default() });
-        let st_neg = Arc::new(ModelState { surface_sheets: vec![sheet_neg.clone()], ..ModelState::default() });
-        let st_neg_again = Arc::new(ModelState { surface_sheets: vec![sheet_neg], ..ModelState::default() });
+        let st_pos = Arc::new(ModelState { surface_sheets: vec![sheet_pos].into(), ..ModelState::default() });
+        let st_neg = Arc::new(ModelState { surface_sheets: vec![sheet_neg.clone()].into(), ..ModelState::default() });
+        let st_neg_again = Arc::new(ModelState { surface_sheets: vec![sheet_neg].into(), ..ModelState::default() });
 
         let mut w = Writer::default();
         assert_eq!(w.surface_sheets(&st_pos), Some(vec![0]));
