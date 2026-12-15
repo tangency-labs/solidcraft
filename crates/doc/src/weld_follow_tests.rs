@@ -896,11 +896,11 @@ fn a_weld_s_notices_follow_a_feature_rename_that_replaces_the_state() {
         model.weld_notices(7).is_some_and(|n| n.iter().filter_map(crate::weld_build::WeldNotice::told).any(|t| t.code == "stops_at_gap"))
     };
     assert!(gap_told(&model));
-    let before = model.state_without_beads();
+    let before = model.state();
     let mut renamed = doc.clone();
     renamed.feature_mut(4).unwrap().name = "Datum A".into();
     assert!(model.rename_feature(&renamed, 4), "followed without evaluating");
-    assert!(!std::sync::Arc::ptr_eq(&before, &model.state_without_beads()), "the rename replaced the state");
+    assert!(!std::sync::Arc::ptr_eq(&before, &model.state()), "the rename replaced the state");
     assert!(gap_told(&model), "after the rename");
 }
 
