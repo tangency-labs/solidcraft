@@ -245,7 +245,7 @@ pub fn run(
             (latest, false)
         }
         Ok(_) if release.from_feed => (release.clone(), true),
-        Ok(latest) if super::is_newer(&latest.tag, &release.tag) => (latest, false),
+        Ok(latest) if super::approved(&latest, net.cap.as_ref()) && super::is_newer(&latest.tag, &release.tag) => (latest, false),
         Ok(_) => (release.clone(), false),
         Err(e) if net.feed_url.is_some() && net.feed.is_none() => return Err(format!("the update feed failed ({e}); nothing was installed")),
         Err(_) => (release.clone(), true),

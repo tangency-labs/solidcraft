@@ -1889,3 +1889,62 @@ fn update_max_version_fetches_approved_tag_only_for_github() {
     assert!(!approved(&release, Some(&semver::Version::new(0, 0, 1))));
     assert_eq!(asked.lock().unwrap().last().unwrap(), FEED);
 }
+
+#[test]
+fn update_max_version_bar_paints_approval_notice() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+    let mut latest = release();
+    latest.tag = "v9.0.0".into();
+    h.app.updater.release = Some(latest);
+    h.call("ui.resize", json!({"width": 2200, "height": 900}));
+    h.frames(3);
+    let notice = tr!("update.approved_up_to", version = "2.0.0");
+    assert!(crate::scenario::rect_of("titlebar:update").is_some());
+    assert!(h.shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::Text(text) if text.galley.job.text == notice)));
+}
+
+#[test]
+fn update_max_version_check_keeps_status_alongside_approval() {
+    for (status, expected) in [
+        (Status::Checking, tr!("update.checking").to_string()),
+        (Status::UpToDate, tr!("update.up_to_date").to_string()),
+        (Status::Failed("rate limited".into()), tr!("update.failed", error = "rate limited")),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.check_updates = false;
+        h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+        h.app.services.http_get = Some(Arc::new(|_| Err(FetchError::Failed("unused".into()))));
+        let mut latest = release();
+        latest.tag = "v9.0.0".into();
+        h.app.updater.release = Some(latest);
+        h.app.updater.feed = Some(PathBuf::from("unused-feed"));
+        let failed = matches!(&status, Status::Failed(_));
+        h.app.updater.status = status;
+        assert_eq!(check_status_message(&mut h.app), (expected.clone(), failed));
+        h.app.updater.open = true;
+        h.frames(3);
+        for label in [expected, tr!("update.approved_up_to", version = "2.0.0")] {
+            assert!(h.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text == label)), "missing {label}");
+        }
+    }
+}
+
+#[test]
+fn update_max_version_poll_replaces_unapproved_cached_release() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+    let mut latest = release();
+    latest.tag = "v9.0.0".into();
+    h.app.updater.release = Some(latest);
+    let mut approved = release();
+    approved.tag = "v2.0.0".into();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.updater.rx = Some((rx, false));
+    tx.send(Ok(approved)).unwrap();
+    poll(&mut h.app);
+    assert_eq!(offered(&h.app).unwrap().tag, "v2.0.0");
+}

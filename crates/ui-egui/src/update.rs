@@ -881,8 +881,16 @@ fn fetch_approved(feed: Option<&Path>, http: Option<&HttpGet>, url: Option<&str>
 
 fn approval_notice(app: &SolveApp) -> Option<String> {
     let cap = app.policy.update_max_version()?;
-    app.updater.release.as_ref()?;
+    let release = app.updater.release.as_ref()?;
+    if approved(release, Some(cap)) {
+        return None;
+    }
     Some(tr!("update.approved_up_to", version = &cap.to_string()))
+}
+
+/// Shared by the bar's measurement and renderer.
+pub(crate) fn pill_text(app: &SolveApp) -> Option<String> {
+    approval_notice(app).or_else(|| offered(app).map(|release| tr!("update.button_version", version = release.version())))
 }
 
 fn start(app: &mut SolveApp, ctx: &egui::Context, manual: bool) {
@@ -940,7 +948,10 @@ fn poll(app: &mut SolveApp) {
             // Quit and update action still opens that older prepared image (#18844).
             if app.updater.job.is_none()
                 && !matches!(&app.updater.installed, Some(Ok(install::Outcome::DmgReady(_))))
-                && app.updater.release.as_ref().is_none_or(|known| !is_newer(&known.tag, &release.tag))
+                && app.updater.release.as_ref().is_none_or(|known| {
+                    !is_newer(&known.tag, &release.tag)
+                        || (!approved(known, app.policy.update_max_version()) && approved(&release, app.policy.update_max_version()))
+                })
             {
                 app.updater.release = Some(release);
             }
@@ -1110,14 +1121,6 @@ pub fn take_launch(app: &mut SolveApp) -> Option<(PathBuf, Vec<String>)> {
 /// The application bar's Update pill ("Update to 0.14.0"), at the right of `span`: it opens and
 /// closes the Update window. Returns its rect (None: not shown).
 pub fn button(app: &mut SolveApp, ui: &mut egui::Ui, span: egui::Rect, labeled: bool) -> Option<egui::Rect> {
-    if let Some(message) = approval_notice(app) {
-        let labels = [message.as_str(), tr!("update.button")];
-        let (rect, response) = crate::toolbar::offer_pill(ui, span, labeled, &labels, TAB_ROOM, "update", "titlebar:update", false)?;
-        if response.backing_on_hover_text(&message).clicked() {
-            app.updater.open = !app.updater.open;
-        }
-        return Some(rect);
-    }
     let version = offered(app)?.version().to_string();
     // "Update to 0.14.0" while the document tabs keep room; a short "Update" when they would be
     // squeezed; the icon alone in a narrow bar.
@@ -1306,13 +1309,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Manual checks also have a visible result when no update can be offered.
-fn show_check_status(app: &mut SolveApp, ctx: &egui::Context) {
-    let (message, warning) = if app.policy.mandatory.check_for_updates() == Some(false) {
+fn check_status_message(app: &mut SolveApp) -> (String, bool) {
+    if app.policy.mandatory.check_for_updates() == Some(false) {
         (tr!("policy.updates_off").to_string(), false)
     } else if !available(app) {
         (tr!("update.check_unavailable").to_string(), false)
-    } else if let Some(message) = approval_notice(app) {
-        (message, false)
     } else {
         match &app.updater.status {
             Status::Checking => (tr!("update.checking").to_string(), false),
@@ -1320,11 +1321,18 @@ fn show_check_status(app: &mut SolveApp, ctx: &egui::Context) {
             Status::Failed(error) => (tr!("update.failed", error = error), true),
             Status::Idle => (tr!("update.check_unavailable").to_string(), false),
         }
-    };
+    }
+}
+
+fn show_check_status(app: &mut SolveApp, ctx: &egui::Context) {
+    let (message, warning) = check_status_message(app);
     let id = egui::Id::unique("sc_update");
     let (closed, action) =
         ui_kit::Window::new(id, "update", tr!("update.check_for_updates")).cards(1.7).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
             ui_kit::text(ui, &message, ui_kit::Text::Report("check_status", warning));
+            if let Some(notice) = approval_notice(app) {
+                ui_kit::text(ui, &notice, ui_kit::Text::Note("approval"));
+            }
             ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
         });
     if let Some(area) = ctx.memory(|m| m.area_rect(id)) {

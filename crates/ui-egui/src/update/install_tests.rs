@@ -612,3 +612,28 @@ fn update_max_version_blocks_install_before_package_download() {
     assert_eq!(std::fs::read(target).unwrap(), b"old version");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn update_max_version_failed_tag_refresh_keeps_approved_selection() {
+    for rate_limited in [false, true] {
+        let mut network = net(Vec::new());
+        network.cap = Some(semver::Version::new(9, 9, 9));
+        network.get = Arc::new(move |url| {
+            if url == super::LATEST_API {
+                Ok(br#"{"tag_name":"v99.0.0","assets":[]}"#.to_vec())
+            } else if rate_limited {
+                Err(FetchError::RateLimited { retry_after_s: 60 })
+            } else {
+                Err(FetchError::Failed("tag unavailable".into()))
+            }
+        });
+        let release = release_with(&[]);
+        let progress = Progress::default();
+        let target = PathBuf::from("unused.AppImage");
+        // No assets: selection is recorded before package lookup fails, without any I/O.
+        let error = run(&release, &InstallKind::AppImage(target.clone()), &Method::AppImage(target),
+            "x86_64", &network, Path::new("."), &progress).unwrap_err();
+        assert!(error.contains("no package"));
+        assert_eq!(progress.selection().unwrap().0.tag, release.tag);
+    }
+}

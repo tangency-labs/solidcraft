@@ -337,8 +337,18 @@ impl Layer {
             organization: text(ORGANIZATION_NAME),
             log_folder,
             update_max_version: match get(UPDATE_MAX_VERSION) {
-                Some(Value::Text(text)) => semver::Version::parse(&text).ok(),
-                _ => None,
+                Some(Value::Text(text)) => match semver::Version::parse(text.trim()) {
+                    Ok(version) => Some(version),
+                    Err(error) => {
+                        log::warn!("policy: {UPDATE_MAX_VERSION} is not a version ({error}); ignored");
+                        None
+                    }
+                },
+                Some(other) => {
+                    log::warn!("policy: {UPDATE_MAX_VERSION} is {other:?}, expected text; ignored");
+                    None
+                }
+                None => None,
             },
             update_feed_url,
             settings_profiles,
@@ -2112,10 +2122,21 @@ mod tests {
 #[cfg(test)]
 mod update_max_version_tests {
     #[test]
+    fn update_max_version_windows_support_starts_at_0_66() {
+        let admx = include_str!("../../../packaging/windows/policies/solidcraft.admx");
+        let policy = admx.split("<policy name=\"UpdateMaxVersion\"").nth(1).unwrap().split("</policy>").next().unwrap();
+        assert!(policy.contains("SUPPORTED_SolidCraft_0_66"));
+        let adml = include_str!("../../../packaging/windows/policies/en-US/solidcraft.adml");
+        assert!(adml.contains("id=\"SUPPORTED_SolidCraft_0_66\">SolidCraft 0.66 or later"));
+    }
+
+    #[test]
     fn update_max_version_is_mandatory_and_invalid_values_are_unset() {
         use super::Policy;
         let policy = Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
         assert_eq!(policy.update_max_version().unwrap().to_string(), "2.0.0");
+        let padded = Policy::from_json(r#"{"UpdateMaxVersion":" 2.0.0 "}"#);
+        assert_eq!(padded.update_max_version().unwrap().to_string(), "2.0.0");
         assert!(policy.managed_by().is_some());
         for text in [r#"{"UpdateMaxVersion":"bad"}"#, r#"{"UpdateMaxVersion":2}"#, r#"{"Recommended":{"UpdateMaxVersion":"2.0.0"}}"#, "{}"] {
             assert!(Policy::from_json(text).update_max_version().is_none());
