@@ -595,6 +595,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
         || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
         || app.dialog.as_ref().and_then(|d| d.path_plane_grip).is_some_and(|grip| grip.contains(p))
+        || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Weld(state) if state.extent_grips.iter().any(|grip| grip.contains(p))))
         || weld_section_at(app, proj, p)
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
 }
@@ -2585,6 +2586,11 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
     let held = |name: &str| ui.ctx().is_being_dragged(egui::Id::unique(name));
     state.arrow_dragged = held("sc_weld_extent_start") || held("sc_weld_extent_length");
     let p = &mut state.panel;
+    state.extent_grips.clear();
+    if p.extent && p.extent_built() && p.section_picked.is_none() && !p.path_course.is_empty() {
+        state.extent_grips = weld_extent_on_path(app, ui, painter, proj, p);
+        return;
+    }
     // a length picked on its own (6d) has its own arrows instead
     let Some([a, b]) = p.path_run.filter(|_| p.extent && p.extent_built() && p.section_picked.is_none()) else { return };
     let (a, b) = (Vec3::new(a[0], a[1], a[2]), Vec3::new(b[0], b[1], b[2]));
@@ -2620,6 +2626,83 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         let id = egui::Id::unique("sc_weld_extent_length");
         drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, &mut p.extent_length, second_inks());
     }
+}
+
+/// The same two arrows on a sketch path that turns (T79): each has its head on the path, where the
+/// weld starts and where it ends, and points along the path there. A drag moves it to the path's
+/// point nearest the pointer, in the view's round steps unless the manipulators run free; the end
+/// stops at the path's. Returns where their heads are.
+fn weld_extent_on_path(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    p: &mut crate::weld_panel::WeldPanelState,
+) -> Vec<egui::Rect> {
+    let Some(total) = p.path_course.last().map(|(s, _)| *s).filter(|s| *s > 0.0) else { return Vec::new() };
+    // points off screen (behind the eye) keep their place, so no segment bridges them
+    let screen: Vec<(f64, Option<Pos2>)> =
+        p.path_course.iter().map(|(s, q)| (*s, proj.to_screen(Vec3::new(q[0], q[1], q[2])).filter(|q| q.x.is_finite() && q.y.is_finite()))).collect();
+    let doc = &app.session.doc;
+    let (step, decimals) = (snap_step(app.cam.half_height()), app.preferences.length_decimals);
+    // an empty start is the path's start, as the panel saves it
+    let length_of =
+        |v: &str| crate::length_input::eval(doc, if v.trim().is_empty() { "0" } else { v }, ValueKind::Length).ok().filter(|v| v.is_finite());
+    let mut grips = Vec::new();
+    // an arrow with its head `at` mm along: how far along a drag takes it, and whether it runs free
+    let mut arrow = |name: &str, at: f64, [rest, hot]: [Color32; 2]| -> Option<(f64, bool)> {
+        let at = at.clamp(0.0, total);
+        let head = path_point_at(&screen, at).filter(|q| proj.rect.contains(*q))?;
+        let near = total / 128.0;
+        let way = (path_point_at(&screen, at + near)? - path_point_at(&screen, at - near)?).normalized();
+        // a path seen end on has no direction on screen
+        let way = if way == egui::Vec2::ZERO { vec2(1.0, 0.0) } else { way };
+        let grip = egui::Rect::from_center_size(head, vec2(ARROW_TIP, ARROW_TIP));
+        let r = crate::motion::handle(ui, grip, egui::Id::unique(name), egui::Sense::DRAG);
+        crate::scenario::publish_handle(name, head);
+        grips.push(grip);
+        let lit = r.hovered() || r.dragged();
+        let colour = if lit { hot } else { rest };
+        arrow_wide(painter, head - way * 40.0, head, colour, 2.0);
+        if lit {
+            painter.circle_stroke(head, 8.0, Stroke::new(1.5, colour));
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if !r.dragged() {
+            return None;
+        }
+        // a drag, not a click: its release picks nothing
+        crate::tool_modifiers::set_manipulator_dragging(true);
+        // a press that has not moved keeps what was typed
+        let pointer = r.interact_pointer_pos().filter(|_| ui.input(|i| i.pointer.total_drag_delta()).is_some_and(|d| d != egui::Vec2::ZERO))?;
+        let to = path_drag_to(&screen, at, total / 4.0, pointer)?;
+        let free = crate::tool_modifiers::manipulator_free();
+        // the path's very end is taken exactly
+        Some((if free || total - to < step / 2.0 { to } else { ((to / step).round() * step).min(total) }, free))
+    };
+    let worded = |v: f64, free: bool| if free { format_len(doc, v) } else { format_len_drag(doc, v, step, decimals) };
+    let t = Tokens::get();
+    if let Some(start) = length_of(&p.extent_start)
+        && let Some((to, free)) = arrow("sc_weld_extent_start", start, [t.manipulator, t.accent])
+    {
+        // something of the path is left to weld
+        p.extent_start = worded(to.min(total - step).max(0.0), free);
+    }
+    let start = length_of(&p.extent_start).unwrap_or(0.0).max(0.0);
+    if let Some(length) = length_of(&p.extent_length)
+        && let Some((to, free)) = arrow("sc_weld_extent_length", start + length, second_inks())
+    {
+        p.extent_length = worded((to - start).max(if free { 1e-3 } else { step }), free);
+    }
+    grips
+}
+
+/// How far along the screen path `screen` the pointer drags an arrow now `at`: the path's nearest
+/// point, of the part within `reach` of it. Where a closed path's ends meet, or a path passes
+/// itself, the arrow then goes on along its own stretch and does not jump to the other.
+fn path_drag_to(screen: &[(f64, Option<Pos2>)], at: f64, reach: f64, pointer: Pos2) -> Option<f64> {
+    let near: Vec<(f64, Option<Pos2>)> = screen.iter().copied().filter(|(s, _)| (s - at).abs() <= reach).collect();
+    path_position_near(&near, pointer)
 }
 
 /// How near (px) the pointer lights up and picks a length of a weld's intermittent row (6d).
@@ -5195,6 +5278,13 @@ mod tests {
         // A sample on screen is its own point, though the one before it is hidden.
         assert_eq!(path_point_at(&hidden, 1.0), Some(egui::pos2(100.0, 100.0)));
         assert_eq!(path_position_near(&hidden, egui::pos2(50.0, -20.0)), None);
+        // A weld's From/To arrow on a closed square, 400 round, stays on its own side of the seam:
+        // at the path's end it does not jump to the start under the same pointer, and back.
+        let corners = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0)];
+        let square: Vec<(f64, Option<Pos2>)> = corners.iter().enumerate().map(|(k, (x, y))| (100.0 * k as f64, Some(egui::pos2(*x, *y)))).collect();
+        let seam = egui::pos2(0.0, 0.0);
+        assert_eq!(path_drag_to(&square, 390.0, 100.0, seam), Some(400.0));
+        assert_eq!(path_drag_to(&square, 10.0, 100.0, seam), Some(0.0));
     }
 }
 

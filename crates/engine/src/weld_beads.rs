@@ -4,7 +4,7 @@
 use crate::Session;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldPick, WeldSettings};
-use solidcraft_doc::weld_build::{BuiltWeld, GrooveMarks, WeldBuildRefusal};
+use solidcraft_doc::weld_build::{BuiltWeld, WeldBuildRefusal};
 use solidcraft_doc::{Mat, ModelBody, ModelState, apply_point};
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel::api::record::Vec3;
@@ -256,6 +256,9 @@ pub struct WeldPreview {
     /// The straight run a From/To is laid along, from the end its start is measured from (6a,
     /// the From/To drag arrows).
     pub path_run: Option<[[f64; 3]; 2]>,
+    /// The same for a floating weld's path that turns: points along it, each with how far along it
+    /// is (mm); empty for the others.
+    pub path_course: Vec<(f64, [f64; 3])>,
     /// The lengths of an intermittent row in space, one entry per side built, with the run they
     /// are laid along from the end they are measured from (6d, picked and dragged in the view).
     pub sections: Vec<([[f64; 3]; 2], Vec<solidcraft_doc::weld_fillet::PlacedSection>)>,
@@ -277,6 +280,14 @@ pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState
                 WeldNotice::PathRun { ends } => Some(*ends),
                 _ => None,
             }),
+            path_course: built
+                .notices
+                .iter()
+                .find_map(|n| match n {
+                    WeldNotice::PathCourse { points } => Some(points.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
             sections: built
                 .notices
                 .iter()
@@ -305,12 +316,11 @@ fn built_saving_start(settings: &mut WeldSettings, world: &ModelState) -> Result
 }
 
 /// The shape of the groove a butt weld of `settings` lies in, as the two plates are cut on the
-/// model `world` (one of [`solidcraft_doc::weld::ALL_GROOVES`]), with its root gap and angles for
-/// the weld's symbol; `None` for another weld type or picks that name no pair of plates. Slow like
-/// the preview: for a thread of its own.
-pub fn weld_groove(settings: &WeldSettings, world: &ModelState) -> Option<(&'static str, Option<GrooveMarks>)> {
+/// model `world` (one of [`solidcraft_doc::weld::GROOVES`]); `None` for another weld type or
+/// picks that name no pair of plates. Slow like the preview: for a thread of its own.
+pub fn weld_groove_shape(settings: &WeldSettings, world: &ModelState) -> Option<&'static str> {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    solidcraft_doc::weld_build::groove_of(settings, &parts)
+    solidcraft_doc::weld_build::groove_shape_of(settings, &parts)
 }
 
 /// Whether a fillet weld of `settings` runs closed round its joint on the model `world` (a ring

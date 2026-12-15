@@ -49,6 +49,9 @@ pub struct WeldDialog {
     /// One of the view's From/To or intermittent drag arrows is being dragged this frame: the
     /// preview's beads are lit ghostly yellow while it is (W87).
     pub(crate) arrow_dragged: bool,
+    /// Where the view drew the From/To arrows' heads on a sketch path that turns, this frame: a
+    /// press there is theirs, not a pick of the curve under them.
+    pub(crate) extent_grips: Vec<egui::Rect>,
 }
 
 /// A result coming from another thread: empty until it is done.
@@ -66,8 +69,8 @@ struct Jobs {
 struct Built {
     /// Its beads, what the user is told about them and its path's length, or why there are none.
     beads: Result<solidcraft_engine::weld_beads::WeldPreview, String>,
-    /// For a butt weld, the shape of the groove the plates are cut to, its gap and its angles.
-    groove: Option<(&'static str, Option<solidcraft_engine::doc::weld_build::GrooveMarks>)>,
+    /// For a butt weld, the shape of the groove the plates are cut to.
+    groove: Option<&'static str>,
     /// For a fillet, whether its run is closed round the joint (a ring round a stud or a tube).
     closed: bool,
     /// What it was built from: the weld and the model.
@@ -233,6 +236,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.notes = built.notes;
             state.panel.path_length = built.path_length;
             state.panel.path_run = built.path_run;
+            state.panel.path_course = built.path_course;
             state.panel.section_runs = built.sections;
             built.beads
         }
@@ -241,6 +245,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.notes.clear();
             state.panel.path_length = None;
             state.panel.path_run = None;
+            state.panel.path_course.clear();
             state.panel.section_runs.clear();
             Vec::new()
         }
@@ -353,7 +358,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 state.jobs.build = Some((
                     key,
                     off_thread(move || Built {
-                        groove: solidcraft_engine::weld_beads::weld_groove(&settings, &world),
+                        groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
                         closed: solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world),
                         // (the start its From/To or intermittent lengths chose afresh is saved in
                         // the settings kept with the preview, for OK to place)
@@ -382,8 +387,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             read_closed(state, built.closed);
             // the figure shows the groove the plates are cut to: set when the plates read as
             // another groove than before, so a groove named by hand after that is kept
-            let read = built.groove.map(|(shape, _)| shape);
-            state.panel.read_marks = built.groove.and_then(|(_, marks)| marks);
+            let read = built.groove;
             state.panel.groove_read = read.is_some();
             if read != state.read_groove {
                 // an edited weld opens with the groove it was saved with
@@ -476,7 +480,7 @@ fn collect_for_type(d: &mut Dialog) {
         (p.floating, p.sketch_chain) = (floating, chain);
         // what was read of plates no longer picked
         if none || floating {
-            (p.groove_read, p.read_marks) = (false, None);
+            p.groove_read = false;
         }
         if floating {
             // no joint to go round and no far side of a part: neither is offered (15 Dec)

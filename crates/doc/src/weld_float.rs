@@ -583,6 +583,31 @@ pub fn exact_path(path: &[PathSeg]) -> Result<Vec<PathSeg>> {
     Ok(lines_and_arcs(path)?.0)
 }
 
+/// Points along `path` (lines and arcs, [`exact_path`]) close enough to draw and drag on, each with
+/// how far along it is (mm): every piece's two ends, no two further apart than a 64th of the path
+/// nor, on an arc, than 5 degrees.
+///
+/// # Errors
+/// As [`station`]'s.
+pub fn path_course(path: &[PathSeg]) -> Result<Vec<(f64, [f64; 3])>> {
+    let total: f64 = path.iter().map(piece_length).sum::<Result<f64>>()?;
+    let mut points = Vec::new();
+    let mut from = 0.0;
+    for piece in path {
+        let length = piece_length(piece)?;
+        let turn = if let PathSeg::Arc { angle, .. } = piece { angle.abs().to_degrees() / 5.0 } else { 0.0 };
+        let steps = (64.0 * length / total).max(turn).ceil().clamp(1.0, 1024.0) as u32;
+        // (the piece before ends where this one starts)
+        for k in u32::from(!points.is_empty())..=steps {
+            let along = length * f64::from(k) / f64::from(steps);
+            let (p, _) = station(std::slice::from_ref(piece), along)?;
+            points.push((from + along, [p.x, p.y, p.z]));
+        }
+        from += length;
+    }
+    Ok(points)
+}
+
 /// The part of `path` (lines and arcs, [`exact_path`]) from `from` to `to` mm along it. A piece
 /// wholly inside comes back as it is.
 ///

@@ -266,6 +266,9 @@ pub struct WeldPanelState {
     /// The straight run From/To is laid along, from the end its start is measured from, as the
     /// preview's builder tells it: the drag arrows for the start and the length stand on it.
     pub path_run: Option<[[f64; 3]; 2]>,
+    /// The same for a sketch path that turns (arcs, corners): points along it, each with how far
+    /// along it is (mm); empty for the others.
+    pub path_course: Vec<(f64, [f64; 3])>,
     /// The lengths of an intermittent row in space, per side built, with the run they are laid
     /// along from the end they are measured from, as the preview's builder tells them (6d).
     pub section_runs: Vec<([[f64; 3]; 2], Vec<solidcraft_engine::doc::weld_fillet::PlacedSection>)>,
@@ -360,9 +363,8 @@ pub struct WeldPanelState {
     /// which sets its angle; with the sizes it was last worked out from.
     pub groove_width: String,
     pub width_from: String,
-    /// The groove was read from the plates picked, with its gap and angles. The dialog fills both.
+    /// The groove was read from the plates picked. The dialog fills it.
     pub groove_read: bool,
-    pub read_marks: Option<solidcraft_engine::doc::weld_build::GrooveMarks>,
 }
 
 impl Default for WeldPanelState {
@@ -402,6 +404,7 @@ impl Default for WeldPanelState {
             extent_length: "100".into(),
             path_length: None,
             path_run: None,
+            path_course: Vec::new(),
             section_runs: Vec::new(),
             sections: Vec::new(),
             section_picked: None,
@@ -456,7 +459,6 @@ impl Default for WeldPanelState {
             groove_width: String::new(),
             width_from: String::new(),
             groove_read: false,
-            read_marks: None,
         }
     }
 }
@@ -719,6 +721,11 @@ impl WeldPanelState {
         // An edge weld's width is asked only when typed: left empty, the cap spans the stack.
         if weld_type == WeldType::Edge {
             self.size.w.clear();
+        }
+        // A floating groove's plates: empty, their box stands for what its shape is made for; the
+        // 2 mm the sizes open with is a layer's.
+        if weld_type == WeldType::Butt {
+            self.size.t.clear();
         }
         if weld_type == WeldType::Tack {
             if self.size.l.trim().is_empty() {

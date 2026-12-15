@@ -1174,14 +1174,17 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
         let got = (has(&ids, "side"), has(&ids, "root_radius"), has(&ids, "groove_width"));
         assert_eq!(got, (side, radius, width), "{}: {ids:?}", sketched.groove_name());
     }
-    // its symbol carries the gap and the angle; one read from plates carries theirs
+    // the list shows every groove once
+    let mut listed = super::sections::symbol_form::GROOVE_ORDER;
+    listed.sort_unstable();
+    assert!(listed.iter().copied().eq(0..solidcraft_engine::doc::weld::ALL_GROOVES.len()), "{listed:?}");
+    // its symbol carries the gap and the angle; one between plates carries neither (15 Dec)
     sketched.groove = 1;
     sketched.root_gap = "3".into();
     let marks = |state: &WeldPanelState| super::symbol::record(state).unwrap().arrow_side.map(|side| (side.gap_mm, side.angle_deg));
     assert_eq!(marks(&sketched), Some((Some(3.0), Some(50.0))));
-    let read = solidcraft_engine::doc::weld_build::GrooveMarks { gap: 1.5, angles: [Some(60.0), None] };
-    let on_parts = WeldPanelState { weld_type: WeldType::Butt, groove: 1, groove_read: true, read_marks: Some(read), ..Default::default() };
-    assert_eq!(marks(&on_parts), Some((Some(1.5), Some(60.0))));
+    let on_parts = WeldPanelState { weld_type: WeldType::Butt, groove: 1, groove_read: true, root_gap: "3".into(), ..Default::default() };
+    assert_eq!(marks(&on_parts), Some((None, None)));
     // another weld type has no such mark in the panel
     state.pick_type(WeldType::Butt);
     assert!(!has(&shown(&mut state), "all_around"));

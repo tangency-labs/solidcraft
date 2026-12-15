@@ -238,6 +238,20 @@ fn a_length_of_a_path_and_shaped_ends_build_as_on_parts() {
     assert_eq!(part, lines(&[v(30.0, 0.0, 0.0), v(40.0, 0.0, 0.0), v(40.0, 10.0, 0.0)]));
     assert_eq!(sub_path(&bent, [0.0, 70.0]).unwrap(), bent);
     assert!(sub_path(&bent, [80.0, 90.0]).is_err());
+    // what the From/To arrows slide on: on the path all along, its corner among the points
+    let round = [bent[0], PathSeg::Arc { a: v(40.0, 0.0, 0.0), center: v(40.0, 30.0, 0.0), axis: v(0.0, 0.0, 1.0), angle: PI }];
+    for (path, total) in [(&bent[..], 70.0), (&round[..], 40.0 + 30.0 * PI)] {
+        let course = path_course(path).unwrap();
+        let (first, last) = (course[0], course[course.len() - 1]);
+        assert!(first.0 == 0.0 && (last.0 - total).abs() < 1e-9, "{first:?} to {last:?}");
+        assert!(course.iter().any(|(s, p)| (s - 40.0).abs() < 1e-9 && len(Vec3::from(*p) - v(40.0, 0.0, 0.0)) < 1e-9), "{course:?}");
+        for w in course.windows(2) {
+            assert!(w[1].0 > w[0].0 && w[1].0 - w[0].0 <= total / 64.0 + 1e-9, "{w:?}");
+        }
+        for (s, p) in course {
+            assert!(len(Vec3::from(p) - station(path, s).unwrap().0) < 1e-9, "{s}: {p:?}");
+        }
+    }
 
     let shaped = |path: &[PathSeg], ends: [End; 2]| -> f64 {
         let got = float_weld_ended(path, UP, &fillet(), &flat(), ends).unwrap();

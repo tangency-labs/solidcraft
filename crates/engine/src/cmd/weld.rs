@@ -375,19 +375,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     settings.symbol_look = settings.symbol_look.filter(|look| !look.is_default());
     // The form may contain expressions it cannot evaluate locally. Build the same supported
     // symbol after evaluation, retaining null for unsupported types and groove shapes.
-    let symbol = symbol.or_else(|| {
-        let mut symbol = settings.symbol().ok()?;
-        // a groove between plates: its gap and angles as they are cut (the Weld panel's symbol
-        // comes with them, read off the window thread)
-        if settings.weld_type == "butt"
-            && settings.picks.contains_key("groove")
-            && let Ok(world) = s.world_state()
-            && let Some((_, Some(marks))) = crate::weld_beads::weld_groove(&settings, &world)
-        {
-            symbol.mark_groove(Some(marks.gap), marks.angles);
-        }
-        Some(symbol)
-    });
+    let symbol = symbol.or_else(|| settings.symbol().ok());
     Ok((settings, symbol))
 }
 

@@ -151,15 +151,29 @@ pub(in crate::weld_panel) const GROOVE_NAMES: [&str; 13] = [
     "Bevel",
     "U",
     "J",
-    "Y (V, broad root face)",
-    "HY (bevel, broad root face)",
-    "X (double V)",
-    "K (double bevel)",
+    "V, broad root face (Y)",
+    "Bevel, broad root face (HY)",
+    "Double V (X)",
+    "Double bevel (K)",
     "Double U",
     "Double J",
     "Flare-bevel (round beside a flat)",
     "Flare-V (two rounds)",
 ];
+
+/// The order the lists show [`GROOVE_NAMES`] in: the grooves cut from one face, each broad root
+/// face after its own shape; the same cut from both faces; the flares.
+pub(in crate::weld_panel) const GROOVE_ORDER: [usize; 13] = [0, 1, 5, 2, 6, 3, 4, 7, 8, 9, 10, 12, 11];
+
+/// The list of the groove shapes, in [`GROOVE_ORDER`].
+pub(in crate::weld_panel) fn groove_choice(sink: &mut FieldsSink<'_>, id: &'static str, label: &'static str, groove: &mut usize) {
+    let names = GROOVE_ORDER.map(|g| GROOVE_NAMES[g]);
+    let mut at = GROOVE_ORDER.iter().position(|g| g == groove).unwrap_or(0);
+    render(sink, [Field::choice(id, label, &mut at, &names)]);
+    if let Some(&chosen) = GROOVE_ORDER.get(at) {
+        *groove = chosen;
+    }
+}
 
 /// The other side's own weld type, and a groove weld's groove shape (the arrow side's is read from
 /// the plates; this one is the symbol's).
@@ -174,7 +188,7 @@ fn side_shape(sink: &mut FieldsSink<'_>, other: &mut WeldPanelState) {
         other.pick_type(info.weld_type);
     }
     if other.weld_type == WeldType::Butt {
-        render(sink, [Field::choice("symbol_other_groove", "Groove", &mut other.groove, &GROOVE_NAMES)]);
+        groove_choice(sink, "symbol_other_groove", "Groove", &mut other.groove);
     }
 }
 

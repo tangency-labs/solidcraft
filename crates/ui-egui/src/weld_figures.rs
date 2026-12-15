@@ -531,8 +531,12 @@ impl Drawing<'_> {
     /// A dimension's letter with no box of its own in the list under the sketch, so no click of it
     /// asks for one. Starts at `at.x`, centred on `at.y`.
     fn letter(&self, letter: &str, at: Pos2) {
-        let font = FontId::monospace(self.tokens.font_body * self.scale.clamp(1.0, 1.2));
-        self.painter.text(self.point(at), egui::Align2::LEFT_CENTER, letter, font, self.tokens.text);
+        let font_id = FontId::monospace(self.tokens.font_body * self.scale.clamp(1.0, 1.2));
+        let mut job = egui::text::LayoutJob::default();
+        job.append(letter, 0.0, TextFormat { font_id, color: self.tokens.text, italics: true, ..Default::default() });
+        let galley = self.painter.layout_job(job);
+        let origin = self.point(at) - vec2(0.0, galley.size().y / 2.0);
+        self.painter.galley(origin, galley, self.tokens.text);
     }
 
     /// One run of a groove weld, from a face of the plates (`far`: the face away from the arrow
