@@ -924,7 +924,7 @@ impl PrimitiveCreation {
             Err(e) => {
                 return Err(Failure::new(OP, PrimitiveFailure::CylinderDomainNotSet)
                     .caused_by(e)
-                    .into_error())
+                    .into_error());
             }
         }
 
@@ -1319,11 +1319,10 @@ fn arc_sweep_cylinder(
         frame.z_axis(),
     );
     if against {
-        frame.rotate_about_axis_at_point(
-            180.0 * core::f64::consts::PI / 180.0,
-            frame.origin(),
-            frame.x_axis(),
-        );
+        // A half turn about X is exactly (X, -Y, -Z). Evaluating sin(pi)
+        // instead tilts the cylinder away from the reverse sweep direction;
+        // a short arc at a large radius magnifies that residual at its rim.
+        frame = Axis2Placement::from_stored(frame.origin(), frame.x_axis(), -frame.y_axis());
     }
     let Some(mut cylinder) = ignored(Cone::create_canonical_cylinder(k, &frame, radius))? else {
         return Ok(None);
