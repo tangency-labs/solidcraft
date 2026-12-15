@@ -3345,22 +3345,23 @@ mod tests {
         cancel();
     }
 
+    // Existing values follow the same empty-input rule as Enter and click-away (#31535).
     #[test]
-    fn tablet_empty_dimension_refusal_and_cancel_preserve_the_sketch_and_history() {
+    fn tablet_empty_dimension_confirm_and_cancel_preserve_the_sketch_and_history() {
         for pen in [false, true] {
-            let (mut h, param) = tablet_dimension_fixture();
-            let sketch = h.app.session.active_sketch;
-            let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len());
-            tablet_open_dimension(&mut h, &param, pen);
-            tablet_native_backspace(&mut h);
-            tablet_pointer_answer(&mut h, "view:confirm:ok", pen);
-            assert!(editing(), "an empty value remains available for correction");
-            assert_eq!(h.app.session.active_sketch, sketch);
-            assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
-            tablet_pointer_answer(&mut h, "view:confirm:cancel", pen);
-            assert!(!editing());
-            assert_eq!(h.app.session.active_sketch, sketch, "Cancel answers the value, not the sketch");
-            assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
+            for handle in ["view:confirm:ok", "view:confirm:cancel"] {
+                let (mut h, param) = tablet_dimension_fixture();
+                let sketch = h.app.session.active_sketch;
+                let before = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len());
+                tablet_open_dimension(&mut h, &param, pen);
+                tablet_native_backspace(&mut h);
+                assert!(EDIT.with(|e| e.borrow().as_ref().is_some_and(|e| e.expr.is_empty())), "the field must be empty before {handle}");
+                tablet_pointer_answer(&mut h, handle, pen);
+                assert!(!editing(), "{handle} closes the empty dimension field, pencil={pen}");
+                assert!(h.app.status.as_ref().is_none_or(|s| !s.2), "{handle}, pencil={pen}: {:?}", h.app.status);
+                assert_eq!(h.app.session.active_sketch, sketch);
+                assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.redo.len()), before);
+            }
         }
     }
 
