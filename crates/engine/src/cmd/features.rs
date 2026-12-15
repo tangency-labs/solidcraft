@@ -5830,7 +5830,9 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{}` must be true or false", key("copy_at_end"))))?,
     };
     // A second direction set by count and spacing is left out without either, as it always was.
-    let used = used && !(k == "2" && distance == PatternDistance::CountTotal && (expr(p, &key("count")).is_none() || expr(p, &key("extent")).is_none())) && (k == "1" || !distance.is_default() || (expr(p, &key("count")).is_some() && expr(p, &key("spacing")).is_some()));
+    let used = used
+        && !(k == "2" && distance == PatternDistance::CountTotal && (expr(p, &key("count")).is_none() || expr(p, &key("extent")).is_none()))
+        && (k == "1" || !distance.is_default() || (expr(p, &key("count")).is_some() && expr(p, &key("spacing")).is_some()));
     let given = |what: &str, needed: bool| -> Result<Option<Expr>> {
         let name = key(what);
         if used && needed { req_expr(cmd, p, &name).map(Some) } else { Ok(expr(p, &name)) }

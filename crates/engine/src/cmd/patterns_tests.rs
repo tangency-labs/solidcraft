@@ -11882,7 +11882,11 @@ fn rectangular_pattern_total_length_measures_joined_boss_tool() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 2, "body_name": "Panel"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0,0,2], "operation": "join", "name": "Boss"}));
-    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss"], "dir1": [1,0,0], "distance1": "count_total", "count1": 3, "extent1": 59.74}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["Boss"], "dir1": [1,0,0], "distance1": "count_total", "count1": 3, "extent1": 59.74}),
+    );
     let f = s.doc.features.last().unwrap();
     let matrices = solidcraft_doc::feature_pattern_matrices(&s.doc, &s.model.state(), f).unwrap();
     for (m, x) in matrices.iter().zip([24.87, 49.74]) {
@@ -11895,8 +11899,7 @@ fn rectangular_pattern_total_length_measures_joined_boss_tool() {
 /// leaves the surviving 10 mm seed at pitch (59.74 - 10) / 2 = 24.87.
 #[test]
 fn rectangular_pattern_total_length_omits_missing_seeds_and_incomplete_rows() {
-    for second in [json!({"distance2":"count_total", "count2":2, "dir2":[0,1,0]}),
-                   json!({"distance2":"count_total", "count2":2, "extent2":40})] {
+    for second in [json!({"distance2":"count_total", "count2":2, "dir2":[0,1,0]}), json!({"distance2":"count_total", "count2":2, "extent2":40})] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A","name":"SeedA"}));
         run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,20,0],"operation":"new_body","body_name":"B","name":"SeedB"}));
@@ -11906,8 +11909,8 @@ fn rectangular_pattern_total_length_omits_missing_seeds_and_incomplete_rows() {
         run(&mut s, "timeline.suppress", json!({"feature":"SeedB","suppressed":true}));
         let boxes = body_boxes(&mut s);
         assert_eq!(boxes.len(), 3, "{boxes:?}");
-        for (bb, x) in boxes.iter().zip([0.0,24.87,49.74]) {
-            assert!((bb[0][0]-x).abs()<1e-6, "{boxes:?}");
+        for (bb, x) in boxes.iter().zip([0.0, 24.87, 49.74]) {
+            assert!((bb[0][0] - x).abs() < 1e-6, "{boxes:?}");
         }
         assert!(s.model.result(s.doc.features.last().unwrap().id).unwrap().warning.is_some());
     }
@@ -11920,9 +11923,14 @@ fn rectangular_pattern_total_length_refuses_component_selectors() {
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
     run(&mut s, "component.activate", json!({"component":"Root"}));
     let before = body_boxes(&mut s);
-    let err = s.execute("solid.pattern.rectangular", &json!({
-        "components":["Part"],"dir1":[1,0,0],"distance1":"count_total","count1":3,"extent1":59.74
-    })).unwrap_err();
+    let err = s
+        .execute(
+            "solid.pattern.rectangular",
+            &json!({
+                "components":["Part"],"dir1":[1,0,0],"distance1":"count_total","count1":3,"extent1":59.74
+            }),
+        )
+        .unwrap_err();
     assert!(err.to_string().contains("Total Length"), "{err}");
     assert_eq!(body_boxes(&mut s), before);
 }
@@ -11939,7 +11947,8 @@ fn rectangular_pattern_total_length_invalid_component_does_not_block_others() {
     let bad_id = s.doc.features.last().unwrap().id;
     run(&mut s, "solid.pattern.rectangular", json!({"components":["Part"],"dir1":[1,0,0],"count1":3,"spacing1":30}));
     if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Rectangular { distance1, extent1, .. }, .. } =
-        &mut s.doc.features.iter_mut().find(|f| f.id == bad_id).unwrap().kind {
+        &mut s.doc.features.iter_mut().find(|f| f.id == bad_id).unwrap().kind
+    {
         *distance1 = solidcraft_doc::PatternDistance::CountTotal;
         *extent1 = Some("59.74 mm".into());
     }

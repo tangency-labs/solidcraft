@@ -27225,11 +27225,13 @@ fn pattern_total_extent(
     } else {
         for src in replayed_sources(doc, features) {
             let _frames = ToolFrames::install(doc, src, st);
-            let tools = feature_tools_with_constructor(
-                doc, vals, src, st, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, false,
-            ).map_err(|e| DocError::Invalid(format!(
-                "total length cannot measure the replayed geometry of feature `{}`: {e}; use Quantity and Pitch", src.name
-            )))?;
+            let tools =
+                feature_tools_with_constructor(doc, vals, src, st, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, false).map_err(|e| {
+                    DocError::Invalid(format!(
+                        "total length cannot measure the replayed geometry of feature `{}`: {e}; use Quantity and Pitch",
+                        src.name
+                    ))
+                })?;
             if tools.is_empty() {
                 return Err(DocError::Invalid(format!("total length has no replayed geometry for feature `{}`; use Quantity and Pitch", src.name)));
             }
