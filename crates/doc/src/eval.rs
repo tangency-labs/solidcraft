@@ -9733,6 +9733,10 @@ fn now() -> web_time::Instant {
 ///   coordinate-ceiling input checks (`DocError::Invalid` or `KernelError::Invalid` /
 ///   `CoordinateCeiling`): retrying under [`kernel::rigor::Rigor::Certified`] repeats the same
 ///   decode refusal without invoking kernel proofs, whereas kernel/build failures still retry;
+/// - a Parting Draft refusal of its own whose every face is kept tangent to a drafted wall or a
+///   plane nearly square to the pull ([`crate::parting_draft::proofs_cannot_change_refusal`]):
+///   decided from facts no proof reads (surfaces, tangency, a plane's normal), so a certified
+///   run gives it again (C30: every Parting Draft refusal ran twice and came back the same);
 ///
 /// Every other failure keeps its certified run: a step that failed (a check of the result, a
 /// blend whose session failed, a trim that leaked) may be one the proofs refine away. The kinds
@@ -9742,7 +9746,10 @@ fn now() -> web_time::Instant {
 fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
     use kernel::KernelError as K;
     let import_decode = matches!(kind, FeatureKind::Import { .. }) && matches!(error, DocError::Invalid(_) | DocError::Kernel(K::CoordinateCeiling));
+    let parting_sorted = matches!(kind, FeatureKind::PartingDraft { .. })
+        && matches!(error, DocError::RefusedFaces { faces, .. } if crate::parting_draft::proofs_cannot_change_refusal(faces));
     import_decode
+        || parting_sorted
         || matches!(
             error,
             DocError::Kernel(K::Invalid(_) | K::TooLarge(_) | K::WallFolds { .. })

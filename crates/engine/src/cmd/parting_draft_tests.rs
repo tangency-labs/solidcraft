@@ -769,6 +769,69 @@ fn a_sketch_taper_gets_no_suppress_a_draft_advice() {
     assert!(e.contains("already lean") && !e.contains("suppress that draft"), "{e}");
 }
 
+/// How many times the session's model has built a feature (a certified run after a fast one
+/// counts again).
+fn builds(s: &Session) -> usize {
+    s.model.cache.lock().map(|c| c.built).unwrap_or(0)
+}
+
+/// C30, with "Certify geometry" off: a refusal of sides within 0.01° of square to the pull is
+/// decided from the planes' exact normals, so it isn't run again certified (one build fewer than
+/// a refused round, whose proved normals a certified run reads again), and it lists the sides.
+#[test]
+fn a_nearly_square_refusal_is_not_run_again_certified() {
+    use solidcraft_doc::RefusedWhy;
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Trapezoid"}));
+        // sides lean in 0.005° going up (the sketch's second axis is −Z)
+        let w = 20.0 - 10.0 * 0.005_f64.to_radians().det_tan();
+        run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0], [w, -10], [-w, -10], [-20, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "name": "Block", "operation": "new"}));
+        let before = builds(&s);
+        let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+        let square = builds(&s) - before;
+        let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+        let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+        assert_eq!((group.why, group.faces.len()), (RefusedWhy::NearlySquare, 2), "{refused:?}");
+
+        let mut s = block(0.0, 10.0);
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 2, "name": "TopRound"}));
+        let before = builds(&s);
+        let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+        let round = builds(&s) - before;
+        assert!(e.refused_faces().is_some_and(|r| r.groups.iter().all(|g| g.why == RefusedWhy::TooLittle)), "{e}");
+        assert_eq!(square + 1, round, "the round's refusal is run again certified, the square sides' isn't");
+    });
+}
+
+/// C30, with "Certify geometry" off: a variable round's fast refusal lists it as a face that
+/// can't be checked; the certified run, whose facts query fails on it ("status 1001"), doesn't
+/// replace that list with its raw error.
+#[test]
+fn a_variable_round_keeps_its_refusal_list_when_the_certified_run_fails() {
+    use solidcraft_doc::RefusedWhy;
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry);
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "center": [0, 0, 0], "body_name": "B"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, 15, 10]], "radius": "2 mm", "type": "variable", "radius2": "5 mm", "start": [-20, 15, 10], "name": "Round"}),
+        );
+        let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "1.5 deg", "method": "shrink", "body": "B"})).expect_err("refused");
+        assert!(!e.to_string().contains("status 1001"), "{e}");
+        let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+        assert!(
+            refused.groups.iter().any(|g| g.why == RefusedWhy::Unproved && g.faces.iter().any(|f| f.feature.as_deref() == Some("Round"))),
+            "{refused:?}"
+        );
+    });
+}
+
 /// Split names that clash with a body already there are changed to stay unique, and the reply
 /// says so; a third name is refused; names without split are noted.
 #[test]

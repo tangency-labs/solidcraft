@@ -312,6 +312,15 @@ fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle
 }
 
 /// Why a face is refused, as the refusal's list says it.
+/// Whether Parting Draft's refusal of `faces` is one a certified run gives again: every face is
+/// kept but tangent to a drafted wall ([`Why::KeptTangent`]: how the surfaces lie and touch) or a
+/// plane nearly square to the pull ([`Why::NearlySquare`]: a plane's normal, exact), facts no
+/// proof reads. The other reasons read a curved face's proved normals ([`FaceFacts::normals`]),
+/// which the proofs may tighten, lose or fail on (C30), so their refusals are run again certified.
+pub(crate) fn proofs_cannot_change_refusal(faces: &crate::RefusedFaces) -> bool {
+    !faces.groups.is_empty() && faces.groups.iter().all(|g| matches!(g.why, crate::RefusedWhy::KeptTangent | crate::RefusedWhy::NearlySquare))
+}
+
 fn refused_why(why: Why) -> crate::RefusedWhy {
     match why {
         Why::Undercut => crate::RefusedWhy::Undercut,
