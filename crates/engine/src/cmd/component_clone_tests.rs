@@ -2594,6 +2594,36 @@ fn a_part_pasted_from_another_design_keeps_its_images_offset() {
     near(image_centre(&target, &copy).z, original.z);
 }
 
+/// A part's quantity and built part number keep reading the parameters they name when the part is
+/// pasted into another design: those parameters come along, renamed where the name is taken.
+#[test]
+fn a_part_pasted_from_another_design_keeps_the_parameters_its_quantity_and_part_number_name() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"span","expression":"500 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"code","expression":"7 mm"}));
+    let unit = run(&mut s, "component.create", json!({"name":"Unit","grounded":false}));
+    let (unit_id, occurrence) = (unit["component"].as_u64().unwrap(), unit["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Cube"}));
+    let cable =
+        run(&mut s, "component.create", json!({"name":"Cable","parent":unit_id,"virtual":true,"bom_quantity":"2 * span + 50 mm"}))["component"]
+            .clone();
+    run(&mut s, "component.metadata.set", json!({"component":cable,"part_number_expression":"'CAB-' + number(code, 0)"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let mut target = Session::default();
+    run(&mut target, "parameters.add", json!({"name":"span","expression":"100 mm"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let row =
+        |t: &mut Session| run(t, "assembly.bom", json!({}))["rows"].as_array().unwrap().iter().find(|r| r["definition"] == "Cable").cloned().unwrap();
+    let cable = row(&mut target);
+    assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1050.0), &json!("CAB-7")), "{cable}");
+    // The target's own `span` stays as it was, and the copy follows its own parameter.
+    assert!(target.doc.params.iter().any(|p| p.name == "span" && p.expr == "100 mm"));
+    run(&mut target, "parameters.change", json!({"name":"span_2","expression":"700 mm"}));
+    let cable = row(&mut target);
+    assert_eq!(cable["quantity"], json!(1450.0), "{cable}");
+}
+
 /// Copying a component occurrence whose frozen body has a stale named face appearance drops that
 /// stale face appearance and keeps the remaining valid face appearance instead of refusing.
 #[test]
