@@ -306,6 +306,20 @@ fn every_opening_is_on_its_own_layer_before_the_outline() {
     let layers: Vec<&str> = got.iter().map(|e| e.0.as_str()).collect();
     assert_eq!(layers, [["CUT"; 9].as_slice(), &["OUTLINE"; 4]].concat(), "{got:?}");
     assert_eq!(got.iter().filter(|e| e.1 == "CIRCLE").count(), 1, "{got:?}");
-    let shown = super::face_drawing(&s, &json!({"body": "Plate", "point": [30, 20, 10]})).unwrap();
+    let shown = super::face_drawing(&s, &json!({"body": "Plate", "point": [30, 20, 10], "layers": "roles"})).unwrap();
     assert_eq!(shown.curves.iter().filter(|c| c.opening).count(), 9, "{shown:?}");
+}
+
+/// A profile search cut short could miss an opening and write it as the outline: refused instead.
+#[test]
+fn openings_from_a_search_cut_short_are_refused() {
+    let mut s = Session::default();
+    plate(&mut s);
+    let face = json!({"body": "Plate", "point": [30, 20, 10]});
+    let (sketch, _) = super::outline(&s, &face).unwrap();
+    let whole = solidcraft_sketch::find_profiles_checked(&sketch);
+    assert_eq!(super::openings_found(&sketch, whole.clone()).unwrap().iter().filter(|o| **o).count(), 1);
+    let cut_short = solidcraft_sketch::ProfileSearch { incomplete: true, ..whole };
+    let refused = super::openings_found(&sketch, cut_short).unwrap_err().to_string();
+    assert!(refused.contains("too many edges"), "{refused}");
 }

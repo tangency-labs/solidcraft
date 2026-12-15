@@ -154,6 +154,21 @@ fn cancel_writes_nothing_and_a_lost_face_or_a_bad_angle_is_said() {
     assert!(!h.dir.join("Plate.dxf").exists());
 }
 
+/// Export refused for an angle beyond 360°: the message goes once the angle is put right.
+#[test]
+fn a_refused_export_gives_way_once_the_angle_is_put_right() {
+    let mut h = opened();
+    form_mut(&mut h).angle = "400".into();
+    h.frames(2);
+    click(&mut h, "dialog:Export DXF…");
+    let error = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.error.clone());
+    assert_eq!(error(&h), Some(tr!("face_dxf.angle_range").to_string()));
+    form_mut(&mut h).angle = "0".into();
+    h.frames(2);
+    assert_eq!(error(&h), None);
+    assert!(h.app.dialog.is_some() && !h.dir.join("Plate.dxf").exists());
+}
+
 /// The picture: the part in the middle, and the zero mark on 0,0 or at the edge towards it.
 #[test]
 fn the_zero_mark_stays_in_the_picture() {

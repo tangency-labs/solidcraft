@@ -5,7 +5,7 @@
 
 use cad_geom::Aabb2;
 use cad_geom::det::DetMath;
-use cad_geom::sketch::{arc_bounds, seg_polyline};
+use cad_geom::sketch::{arc_bounds, plane_dir_to_world, seg_polyline};
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_geom::prelude::*;
@@ -93,8 +93,8 @@ pub struct FaceDrawing {
 
 /// What `file.export_face_dxf` would write for `p`, without writing it.
 pub fn face_drawing(s: &Session, p: &Value) -> Result<FaceDrawing> {
-    let (sketch, _) = outline(s, p)?;
-    let openings = openings(&sketch);
+    let (sketch, layout) = outline(s, p)?;
+    let openings = if layout.roles { openings(&sketch)? } else { Vec::new() };
     let curves = (0..sketch.curves.len())
         .map(|i| FaceDrawingCurve { points: points(&sketch, i), opening: openings.get(i) == Some(&true) })
         .filter(|c| c.points.len() > 1)
@@ -105,13 +105,7 @@ pub fn face_drawing(s: &Session, p: &Value) -> Result<FaceDrawing> {
 fn points(sketch: &Sketch, i: usize) -> Vec<Vec2> {
     let mut out: Vec<Vec2> = Vec::new();
     for seg in sketch.exact_pieces(i) {
-        let piece = match seg {
-            // A round edge is drawn smooth whatever its size.
-            Seg2::Arc { center, radius, start, sweep } => {
-                (0..=96).map(|k| center + Vec2::from_angle(start + sweep * f64::from(k) / 96.0) * radius).collect()
-            }
-            _ => seg_polyline(&seg, FOLLOW_TOL),
-        };
+        let piece = seg_polyline(&seg, FOLLOW_TOL);
         let joined = out.last().zip(piece.first()).is_some_and(|(a, b)| a == b);
         out.extend(piece.into_iter().skip(usize::from(joined)));
     }
@@ -133,10 +127,18 @@ fn bounds(sketch: &Sketch) -> Aabb2 {
 }
 
 /// For each curve, whether it bounds an opening in the face.
-fn openings(sketch: &Sketch) -> Vec<bool> {
-    let profiles = solidcraft_sketch::find_profiles(sketch);
-    let ids: std::collections::HashSet<&str> = profiles.iter().flat_map(|p| p.hole_curves.iter().flatten()).map(String::as_str).collect();
-    sketch.curves.iter().map(|c| ids.contains(c.id.as_str())).collect()
+fn openings(sketch: &Sketch) -> Result<Vec<bool>> {
+    openings_found(sketch, solidcraft_sketch::find_profiles_checked(sketch))
+}
+
+/// [`openings`] from a profile search: a search that was cut short is refused, since a curve it
+/// missed would be written as the outline.
+fn openings_found(sketch: &Sketch, search: solidcraft_sketch::ProfileSearch) -> Result<Vec<bool>> {
+    if search.incomplete {
+        return Err(bad(CMD, "the face has too many edges to tell its openings from its outline: choose All on one layer"));
+    }
+    let ids: std::collections::HashSet<&str> = search.profiles.iter().flat_map(|p| p.hole_curves.iter().flatten()).map(String::as_str).collect();
+    Ok(sketch.curves.iter().map(|c| ids.contains(c.id.as_str())).collect())
 }
 
 /// The face's edges as `p` lays them out, in mm, in a sketch that is never added to the design.
@@ -183,8 +185,10 @@ fn laid_out(plane: Plane, layout: &Layout) -> Plane {
         270.0 => (-1.0, 0.0),
         angle => angle.to_radians().det_sin_cos(),
     };
-    let x = if layout.mirror { -plane.x } else { plane.x };
-    Plane { origin: plane.origin, x: x * cos - plane.y * sin, y: x * sin + plane.y * cos }
+    // The new axes in the plane's own terms; mirrored, its x axis points the other way first.
+    let flip = if layout.mirror { -1.0 } else { 1.0 };
+    let (x, y) = (Vec2::new(flip * cos, -sin), Vec2::new(flip * sin, cos));
+    Plane { origin: plane.origin, x: plane_dir_to_world(&plane, x), y: plane_dir_to_world(&plane, y) }
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
@@ -192,7 +196,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "`path` must be a string"));
     }
     let (sketch, layout) = outline(s, p)?;
-    let openings = if layout.roles { openings(&sketch) } else { Vec::new() };
+    let openings = if layout.roles { openings(&sketch)? } else { Vec::new() };
     let (mut entities, mut outer) = (Vec::new(), Vec::new());
     for i in 0..sketch.curves.len() {
         let opening = openings.get(i) == Some(&true);

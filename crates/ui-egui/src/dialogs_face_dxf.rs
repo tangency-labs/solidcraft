@@ -70,6 +70,11 @@ impl FaceDxf {
         }))
     }
 
+    /// The rows as they stand, so a refused Export gives way once one of them changes.
+    pub(crate) fn rows_now(&self) -> Value {
+        json!([self.inches, self.corner, self.layers, self.angle, self.mirror])
+    }
+
     /// The drawing as the design and the rows stand.
     fn drawn(&mut self, session: &Session) -> Result<&FaceDrawing, String> {
         let params = self.params(session)?;

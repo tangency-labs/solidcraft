@@ -1329,11 +1329,17 @@ pub struct Refused {
     commands: Result<Vec<(String, Value)>, String>,
     picks: Vec<SelInput>,
     revision: u64,
+    /// The rows of a window that makes no commands (an export), which a refusal is about too.
+    rows: Option<Value>,
 }
 
 impl Refused {
     fn now(app: &SolveApp, d: &Dialog) -> Refused {
-        Refused { commands: apply_commands(app, d), picks: d.inputs.clone(), revision: app.session.revision }
+        let rows = match &d.kind {
+            Kind::FaceDxf(f) => Some(f.rows_now()),
+            _ => None,
+        };
+        Refused { commands: apply_commands(app, d), picks: d.inputs.clone(), revision: app.session.revision, rows }
     }
 }
 
