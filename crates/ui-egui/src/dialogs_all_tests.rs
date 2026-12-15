@@ -6526,27 +6526,46 @@ fn a_refused_draft_s_head_line_says_how_many_faces_at_what_angle() {
 }
 
 /// Parting Draft's advice names the features to move it before, as the agreed design shows it
-/// ("move Parting Draft before HoleA and HoleB in the History"), falls back to its plain advice
-/// when there are none, and tells a face tilted too little the angle it needs.
+/// ("move Parting Draft before Fillet1 and Fillet2 in the History"), or to draw square, says a
+/// full round can't follow yet, gives the hole group's and the undercuts' plain advice, and tells
+/// a face tilted too little the angle it needs.
 #[test]
 fn parting_draft_s_advice_names_the_features_to_move_it_before() {
     use solidcraft_engine::doc::{RefusedGroup, RefusedHead, RefusedWhy};
     crate::i18n::install();
     let head = RefusedHead::Draft { degrees: 3.0 };
-    let group = |why, before: &[&str]| RefusedGroup { why, faces: Vec::new(), move_before: before.iter().map(|f| f.to_string()).collect() };
-    let advice = |why, before: &[&str]| crate::dialogs::refused_advice(&group(why, before), &head);
+    let names = |n: &[&str]| n.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    let rounds = |before: &[&str], square: &[&str], full: Option<&[&str]>| RefusedGroup {
+        why: RefusedWhy::TooLittle,
+        faces: Vec::new(),
+        move_before: names(before),
+        draw_square: names(square),
+        cannot_follow: full.map(names),
+    };
+    let plain = |why| RefusedGroup { why, faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+    let advice = |g: RefusedGroup| crate::dialogs::refused_advice(&g, &head);
+    assert_eq!(advice(plain(RefusedWhy::HoleAcross)), "Keep them undrafted.");
+    assert_eq!(advice(plain(RefusedWhy::Undercut)), "Keep them undrafted, or check the parting plane.");
+    assert_eq!(advice(plain(RefusedWhy::DraftedLess)), "Give them at least 3° where they're made: their sketch or an earlier draft.");
+    assert_eq!(advice(rounds(&["Fillet1"], &[], None)), "Move Parting Draft before Fillet1 in the History, so the rounds come after it.");
     assert_eq!(
-        advice(RefusedWhy::HoleAcross, &["HoleA", "HoleB"]),
-        "Keep them undrafted, or move Parting Draft before HoleA and HoleB in the History."
+        advice(rounds(&["Fillet1", "Fillet2", "Fillet3"], &[], None)),
+        "Move Parting Draft before Fillet1, Fillet2 and Fillet3 in the History, so the rounds come after it."
+    );
+    assert_eq!(advice(rounds(&[], &["Base"], None)), "Draw these corners square in Base, then round them after the draft.");
+    assert_eq!(advice(rounds(&[], &[], Some(&["Housing"]))), "These can't follow the drafted walls yet.");
+    assert_eq!(
+        advice(rounds(&["Fillet1"], &[], Some(&["Housing"]))),
+        "Move Parting Draft before Fillet1 in the History, so the rounds come after it. Those from Housing can't follow the drafted walls yet."
     );
     assert_eq!(
-        advice(RefusedWhy::HoleAcross, &["HoleA", "HoleB", "Slot"]),
-        "Keep them undrafted, or move Parting Draft before HoleA, HoleB and Slot in the History."
+        advice(rounds(&[], &["Base"], Some(&[]))),
+        "Draw these corners square in Base, then round them after the draft. The others can't follow the drafted walls yet."
     );
-    assert_eq!(advice(RefusedWhy::HoleAcross, &[]), "Keep them undrafted, or add them after the draft.");
-    assert_eq!(advice(RefusedWhy::Undercut, &["Slot"]), "Keep them undrafted, or move the parting plane.");
-    assert_eq!(advice(RefusedWhy::DraftedLess, &[]), "Give them at least 3° where they're made: their sketch or an earlier draft.");
-    assert_eq!(advice(RefusedWhy::TooLittle, &["Fillet1"]), "Move Parting Draft before Fillet1 in the History, so the rounds come after it.");
+    let mut unproved = plain(RefusedWhy::Unproved);
+    assert_eq!(advice(unproved.clone()), "Draft these faces by hand.");
+    unproved.move_before = names(&["Fillet1"]);
+    assert_eq!(advice(unproved), "Move Parting Draft before Fillet1 in the History, so the rounds come after it.");
 }
 
 /// A refused face is ringed where the model has it now: found again by its name after a later

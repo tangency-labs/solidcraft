@@ -457,6 +457,14 @@ pub struct RefusedGroup {
     /// faces come after it (Parting Draft: the later features that made them); empty where
     /// moving it isn't the advice.
     pub move_before: Vec<String>,
+    /// The features whose corners these faces round and that can draw them square instead, to
+    /// round them after the refusing feature (Parting Draft: the body's own feature or a join,
+    /// for corner rounds that aren't full rounds); empty where that isn't the advice.
+    pub draw_square: Vec<String>,
+    /// Where some of these faces can't be helped yet (Parting Draft: full rounds of the body's
+    /// own feature or a join, which must get smaller to follow the drafted walls): the features
+    /// that made them, empty when none is known; `None` where every face has advice.
+    pub cannot_follow: Option<Vec<String>>,
 }
 
 /// Why faces were refused ([`RefusedGroup`]).

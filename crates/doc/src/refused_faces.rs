@@ -45,7 +45,13 @@ pub(crate) fn of_kernel(doc: &Document, mb: &ModelBody, e: KernelError, head: Re
     let faces = RefusedFaces {
         body: mb.name.clone(),
         head,
-        groups: vec![RefusedGroup { why, faces: vec![RefusedFace { face, name, feature, kind }], move_before: Vec::new() }],
+        groups: vec![RefusedGroup {
+            why,
+            faces: vec![RefusedFace { face, name, feature, kind }],
+            move_before: Vec::new(),
+            draw_square: Vec::new(),
+            cannot_follow: None,
+        }],
     };
     DocError::RefusedFaces { message, faces: Box::new(faces), code }
 }

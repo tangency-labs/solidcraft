@@ -6590,16 +6590,17 @@ fn refused_why_ids(why: solidcraft_engine::doc::RefusedWhy) -> (&'static str, &'
     }
 }
 
-/// What the dialog says to try for `group`'s faces, under `head`: where the group names features
-/// the refusing feature could move before in the History, the advice names them ("move Parting
-/// Draft before HoleA and HoleB in the History"); a face tilted less than the angle is told the
-/// angle it needs.
+/// What the dialog says to try for `group`'s faces, under `head`: rounds that can't follow get
+/// [`refused_rounds_advice`], naming the features to move before or to draw square ("Move Parting
+/// Draft before Fillet1 in the History"), as do a Fillet's faces that can't be checked; a face
+/// tilted less than the angle is told the angle it needs.
 pub(crate) fn refused_advice(group: &solidcraft_engine::doc::RefusedGroup, head: &solidcraft_engine::doc::RefusedHead) -> String {
     use solidcraft_engine::doc::{RefusedHead as H, RefusedWhy as W};
     let features = refused_feature_list(&group.move_before);
     match (group.why, head) {
-        (W::HoleAcross, _) if !features.is_empty() => tr!("refused_faces.hole_across_advice_before", features = &features).to_string(),
-        (W::TooLittle, _) if !features.is_empty() => tr!("refused_faces.too_little_advice_before", features = &features).to_string(),
+        (W::TooLittle, _) => refused_rounds_advice(group),
+        // a later Fillet's faces that can't be checked: the advice its rounds get
+        (W::Unproved, _) if !features.is_empty() => tr!("refused_faces.too_little_advice_before", features = &features).to_string(),
         (W::DraftedLess, H::Draft { degrees }) => {
             let angle = refused_angle(*degrees);
             tr!("refused_faces.drafted_less_advice", angle = &angle).to_string()
@@ -6607,6 +6608,26 @@ pub(crate) fn refused_advice(group: &solidcraft_engine::doc::RefusedGroup, head:
         (W::DraftedLess, _) => solidcraft_ui_text::tr_by_id("refused_faces.other_advice").to_string(),
         (why, _) => solidcraft_ui_text::tr_by_id(refused_why_ids(why).1).to_string(),
     }
+}
+
+/// What the list says to do for rounds that can't follow the drafted walls (`group`), a sentence
+/// for each part the error's words name: move before the later features that made some, draw
+/// the corners of others square where they're made, and say the rest can't follow yet.
+fn refused_rounds_advice(group: &solidcraft_engine::doc::RefusedGroup) -> String {
+    let mut said: Vec<String> = Vec::new();
+    if !group.move_before.is_empty() {
+        said.push(tr!("refused_faces.too_little_advice_before", features = &refused_feature_list(&group.move_before)).to_string());
+    }
+    if !group.draw_square.is_empty() {
+        said.push(tr!("refused_faces.too_little_advice_square", features = &refused_feature_list(&group.draw_square)).to_string());
+    }
+    match &group.cannot_follow {
+        _ if said.is_empty() => said.push(solidcraft_ui_text::tr_by_id("refused_faces.too_little_advice").to_string()),
+        Some(from) if from.is_empty() => said.push(solidcraft_ui_text::tr_by_id("refused_faces.too_little_advice_others").to_string()),
+        Some(from) => said.push(tr!("refused_faces.too_little_advice_full_some", features = &refused_feature_list(from)).to_string()),
+        None => {}
+    }
+    said.join(solidcraft_ui_text::tr_by_id("refused_faces.sentence_separator"))
 }
 
 /// `names` as one phrase: "HoleA", "HoleA and HoleB", "HoleA, HoleB and Slot".
