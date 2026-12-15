@@ -315,39 +315,11 @@ thread_local! {
     static TRIANGLES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Smallest radius of curvature over each of the `count` faces numbered from `first` of a mesh,
-/// from the turn of the vertex normals along each triangle side: (radius, where), one entry a face.
-///
-/// One pass over the triangles serves every face, instead of one pass a face (#28127). The result
-/// is the same as scanning the mesh once for each face: a face's entry is updated only by its own
-/// triangles (those whose `tri_face` is that face), still in triangle order and with the same sums,
-/// so each face keeps the same smallest radius, and the first of equal ones, bit for bit.
+/// Test adapter retains the scan-count checks while the maths lives in solidcore.
+#[cfg(test)]
 fn face_min_radius(m: &solidcraft_geom::Mesh, first: u32, count: u32) -> Vec<Option<(f64, Vec3)>> {
-    let mut found: Vec<Option<(f64, Vec3)>> = vec![None; count as usize];
-    // A triangle without a `tri_face` entry is on no face, as `zip` leaves it out.
-    for (t, face) in m.triangles.iter().zip(&m.tri_face) {
-        #[cfg(test)]
-        TRIANGLES_READ.with(|n| n.set(n.get() + 1));
-        let Some(best) = face.checked_sub(first).and_then(|i| found.get_mut(i as usize)) else {
-            continue;
-        };
-        for k in 0..3 {
-            let (i, j) = (t[k] as usize, t[(k + 1) % 3] as usize);
-            let (Some(pi), Some(pj), Some(ni), Some(nj)) = (m.positions.get(i), m.positions.get(j), m.normals.get(i), m.normals.get(j)) else {
-                continue;
-            };
-            let d = *pj - *pi;
-            let dd = d.dot(d);
-            if dd < 1e-18 {
-                continue;
-            }
-            let kappa = ((*nj - *ni).dot(d) / dd).abs();
-            if kappa > 1e-6 && best.is_none_or(|b| 1.0 / kappa < b.0) {
-                *best = Some((1.0 / kappa, (*pi + *pj) * 0.5));
-            }
-        }
-    }
-    found
+    let triangles = m.triangles.iter().zip(&m.tri_face).inspect(|_| TRIANGLES_READ.with(|n| n.set(n.get() + 1)));
+    cad_geom::mesh_radius::face_min_radius(&m.positions, &m.normals, triangles, first, count)
 }
 
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
@@ -398,17 +370,15 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let (bi, f) = mesh_facet_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh()).ok_or_else(|| bad(cmd, "no face there"))?;
-        let m = world.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
-        items.push((item, face_min_radius(&m, f, 1).into_iter().next().flatten()));
+        let body = world.bodies.get(bi).ok_or_else(|| bad(cmd, "body"))?;
+        items.push((item, super::mesh::minimum_radii(body, Some(f))?.into_iter().next().flatten()));
     }
     if items.is_empty() {
         // Every face of every body: a B-rep body's from each face's exact surface, a mesh body's
         // in one pass over its mesh.
         for b in world.bodies.iter().filter(|b| s.body_visible(&b.name)) {
             if b.body.is_mesh() {
-                let m = b.mesh();
-                let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
-                for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
+                for (f, found) in super::mesh::minimum_radii(b, None)?.into_iter().enumerate() {
                     items.push((format!("{}:face{f}", b.name), found));
                 }
             } else {
