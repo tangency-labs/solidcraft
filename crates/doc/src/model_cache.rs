@@ -1424,6 +1424,7 @@ impl SavedModel {
                 named_faces.insert(*feature, points.clone());
             }
             let mut st = ModelState {
+                first_box_pick: false,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
@@ -1518,6 +1519,8 @@ impl SavedModel {
                 hole_start_moved: BTreeMap::new(),
                 // Like the hole's note, read from the evaluation that made the cut.
                 cut_splits: BTreeMap::new(),
+                // Said by the command that made the grid, not on opening.
+                slow_cuts: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
@@ -1902,6 +1905,7 @@ impl Model {
                 unkept_error: false,
                 state: state.clone(),
                 unchecked: None,
+                unretried: false,
             })
             .collect();
         Model { results, shown_only: true, ..Model::default() }
@@ -2034,8 +2038,13 @@ impl Model {
         let mut stepper = super::CaptureStepper::new(doc, &vals);
         let mut resolved_joints = std::collections::BTreeMap::new();
         // Populate the evaluation cache in pass 1 while every state is kept and unposed, avoiding
-        // a second full timeline/capture-step walk when `unkept == 0 && !posed`.
-        let mut pass1_cache = Some(EvalCache::default());
+        // a second full timeline/capture-step walk when `unkept == 0 && !posed`. A record without
+        // its state (left out by a thinned file, or a failure saved without it) is a feature left
+        // unkept below, which drops this cache: then none is filled, the results being cached
+        // after the evaluation (or not at all when the final state alone is taken).
+        let any_unkept =
+            features.iter().any(|r| r.get("state").is_none() || (r.get("errored").and_then(Json::as_bool) == Some(true) && r.get("error").is_none()));
+        let mut pass1_cache = (!any_unkept).then(EvalCache::default);
         let feature_components = super::FeatureComponents::new(doc);
         let component_digests = super::ComponentDigests::of(doc);
         let mut pass1_component_keys = HashMap::new();
@@ -2141,6 +2150,7 @@ impl Model {
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
                 unchecked: None,
+                unretried: false,
             };
             skipped_matches_doc &= result.skipped == (f.suppressed || i >= marker);
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
@@ -2206,6 +2216,10 @@ impl Model {
         // A failing feature's warning is as it failed: evaluating adds no notes to it either.
         for (f, r) in doc.features.iter().zip(results.iter_mut()).filter(|(_, r)| !r.skipped && !r.unkept && r.error.is_none()) {
             r.warning = crate::eval::with_retained_notes(doc, r.warning.take(), f, &r.state);
+            // A Cell Grid saved up to 0.64.0 kept its size note as a warning (#32143).
+            if matches!(f.kind, crate::FeatureKind::CellGrid { .. }) {
+                r.warning = crate::eval::without_slow_cut_note(r.warning.take());
+            }
         }
         let has_capture_position = stepper.is_some();
         let resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&before)).unwrap_or_default();

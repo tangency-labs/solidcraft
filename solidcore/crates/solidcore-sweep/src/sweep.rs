@@ -18,7 +18,7 @@ pub mod loft_sections;
 pub mod point_dome;
 pub use solidcore_kernel::sweep::rotational_sweep_geometry;
 pub mod screw;
-pub use solidcore_kernel::sweep::section_blend;
+pub mod section_blend;
 pub mod segments;
 pub use solidcore_kernel::sweep::skin_ends;
 pub mod skin_flat_walls;

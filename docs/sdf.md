@@ -58,7 +58,8 @@ or export into a new folder.
   warning.
 - **`static`** (default true): scenery Gazebo never moves, as a landmark or a panel is.
   `static: false` gives the link the closed bodies' mass, centre of mass and inertia, from
-  each body's material density; with none, a token mass of 1 mg and a warning.
+  each body's exact shape (less a perforated sheet's holes) and its material density, not from
+  the meshes; with no closed body, a token mass of 1 mg and a warning.
 - **`gravity`** (default true): `false` writes `<gravity>false</gravity>` on every link, so
   Gazebo does not pull the model's parts down; a part then stays where its joints, or a joint
   controller, hold it. **File → Export SDF Model…** leaves gravity on unless you untick it.
