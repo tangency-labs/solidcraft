@@ -289,6 +289,13 @@ pub(crate) fn canonical_key(text: &str) -> Option<String> {
     chord(text).map(|shortcut| key_name(shortcut.logical_key, shortcut.modifiers))
 }
 
+/// A shortcut name (`Ctrl+Z`, `Delete`) as the egui shortcut it stands for; `Ctrl` is the command
+/// key, as everywhere in the keymap.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn shortcut(text: &str) -> Option<egui::KeyboardShortcut> {
+    chord(text)
+}
+
 fn chord(text: &str) -> Option<egui::KeyboardShortcut> {
     if text.len() > 256 {
         return None;
@@ -471,6 +478,87 @@ fn keys_with(keymap: &Keymap, preferences: &crate::prefs::Prefs, id: &str) -> Ve
         Some(keys) => keys.clone(),
         None => base_keys_with(keymap, preferences, id).into_iter().map(str::to_string).collect(),
     }
+}
+
+/// Where SolidCraft's keys for an action both docked apps have come from.
+#[cfg(not(target_arch = "wasm32"))]
+enum ActionKeys {
+    /// The keys of a command, as the user, the keyboard profile or the defaults give them.
+    Command(&'static str),
+    /// Keys the application handles itself, which cannot be rebound ([`RESERVED`]).
+    Reserved(&'static [&'static str]),
+}
+
+/// SolidCraft's keys for each action an app docked in it follows (docs/docking-protocol.md, Keys).
+#[cfg(not(target_arch = "wasm32"))]
+const ACTION_KEYS: &[(&str, ActionKeys)] = {
+    use craft_dock::keys::actions::*;
+    &[
+        (UNDO, ActionKeys::Command("edit.undo")),
+        (REDO, ActionKeys::Command("edit.redo")),
+        (DELETE, ActionKeys::Reserved(&["Delete", "Backspace"])),
+        (SELECT_ALL, ActionKeys::Command("select.all")),
+        (COPY, ActionKeys::Reserved(&["Ctrl+C"])),
+        (CUT, ActionKeys::Reserved(&["Ctrl+X"])),
+        (PASTE, ActionKeys::Reserved(&["Ctrl+V"])),
+        (NEW, ActionKeys::Command("file.new")),
+        (OPEN, ActionKeys::Reserved(&["Ctrl+O"])),
+        (SAVE, ActionKeys::Command("file.save")),
+        (SAVE_AS, ActionKeys::Command("file.save_as")),
+        (FIT, ActionKeys::Command("view.fit")),
+        (HOME, ActionKeys::Command("view.home")),
+        (FRONT, ActionKeys::Command("view.front")),
+        (BACK, ActionKeys::Command("view.back")),
+        (LEFT, ActionKeys::Command("view.left")),
+        (RIGHT, ActionKeys::Command("view.right")),
+        (TOP, ActionKeys::Command("view.top")),
+        (BOTTOM, ActionKeys::Command("view.bottom")),
+        (ISOMETRIC, ActionKeys::Command("view.isometric")),
+        (SEARCH, ActionKeys::Command("ui.palette")),
+    ]
+};
+
+/// The actions whose commands SolidCraft owns while an app is docked in it (docs/docking-protocol.md,
+/// Commands the host owns): its Save saves the docked app's work too, and it gives the design.
+#[cfg(not(target_arch = "wasm32"))]
+const OWNED_WHILE_DOCKED: &[&str] = {
+    use craft_dock::keys::actions::*;
+    &[SAVE, SAVE_AS, OPEN, NEW]
+};
+
+/// SolidCraft's window keys ([`RESERVED`]), its own whatever has the keyboard: close the document,
+/// open Preferences.
+#[cfg(not(target_arch = "wasm32"))]
+const WINDOW_KEYS: &[&str] = &["Ctrl+W", "Ctrl+Comma"];
+
+/// The keys SolidCraft keeps for itself while an app docked in it has the keyboard: its window's,
+/// and those of the commands it owns. The rest go to the app.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn kept_while_docked(app: &SolveApp) -> Vec<egui::KeyboardShortcut> {
+    let owned = action_keys(app).filter(|(action, _)| OWNED_WHILE_DOCKED.contains(action)).flat_map(|(_, keys)| keys);
+    owned.chain(WINDOW_KEYS.iter().map(|key| (*key).to_owned())).filter_map(|key| shortcut(&key)).collect()
+}
+
+/// The key SolidCraft runs `action` from, when its command is one SolidCraft owns while an app is
+/// docked in it: what a key of the action pressed in the app runs (`keys.pressed`). Its modifiers
+/// are the platform's command key as a key event carries it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn owned_key(app: &SolveApp, action: &str) -> Option<egui::KeyboardShortcut> {
+    let (_, keys) = action_keys(app).find(|(owned, _)| *owned == action && OWNED_WHILE_DOCKED.contains(owned))?;
+    let shortcut = shortcut(keys.first()?)?;
+    craft_dock::input::shortcut_of(&craft_dock::input::chord_of(shortcut))
+}
+
+/// Every action an app docked in SolidCraft follows, with the keys SolidCraft runs it from now.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn action_keys(app: &SolveApp) -> impl Iterator<Item = (&'static str, Vec<String>)> + '_ {
+    ACTION_KEYS.iter().map(|(action, source)| {
+        let keys = match source {
+            ActionKeys::Command(id) => keys(app, id),
+            ActionKeys::Reserved(fixed) => fixed.iter().map(|key| (*key).to_owned()).collect(),
+        };
+        (*action, keys)
+    })
 }
 
 /// The keys a command has until the user changes them: the chosen keyboard profile's (#15302),
@@ -1716,6 +1804,64 @@ mod tests {
 
     fn app() -> SolveApp {
         SolveApp::new(solidcraft_engine::Session::default(), Default::default())
+    }
+
+    /// Every action a docked app follows has SolidCraft's keys, in the protocol's order: a command
+    /// that exists, or keys the app keeps for itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_docked_action_has_solidcrafts_keys() {
+        let a = app();
+        let actions: Vec<&str> = action_keys(&a).map(|(action, _)| action).collect();
+        assert_eq!(actions, craft_dock::keys::actions::ALL);
+        for (action, source) in ACTION_KEYS {
+            match source {
+                ActionKeys::Command(id) => assert!(solidcraft_engine::find_command(id).is_some(), "{action}: no command {id}"),
+                ActionKeys::Reserved(keys) => assert!(keys.iter().all(|key| RESERVED.contains(key)), "{action}: {keys:?} are not reserved"),
+            }
+        }
+        for (action, keys) in action_keys(&a) {
+            assert!(!keys.is_empty() && keys.iter().all(|key| shortcut(key).is_some()), "{action}: {keys:?}");
+        }
+    }
+
+    /// While a docked app has the keyboard SolidCraft keeps its window's keys and those of the
+    /// commands it owns (Save, Save As, Open, New), and leaves Undo's to the app.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn solidcraft_keeps_its_window_keys_and_those_of_the_commands_it_owns() {
+        let a = app();
+        let kept = kept_while_docked(&a);
+        for key in ["Ctrl+S", "Ctrl+Shift+S", "Ctrl+O", "Ctrl+N", "Ctrl+W", "Ctrl+Comma"] {
+            assert!(kept.contains(&shortcut(key).unwrap()), "{key} is kept: {kept:?}");
+        }
+        assert!(!kept.contains(&shortcut("Ctrl+Z").unwrap()), "undo goes to the app");
+    }
+
+    /// A key of Save pressed in the docked app runs SolidCraft's Save key; a key of Undo, which is
+    /// the app's own, runs nothing here.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_key_pressed_in_the_docked_app_runs_only_what_solidcraft_owns() {
+        use craft_dock::keys::actions;
+        let a = app();
+        assert_eq!(owned_key(&a, actions::SAVE), Some(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S)));
+        assert_eq!(owned_key(&a, actions::UNDO), None);
+        assert_eq!(owned_key(&a, "no.such.action"), None);
+    }
+
+    /// A key the user binds to Undo is the docked app's Undo key, and the old one no longer is.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_rebound_key_is_the_docked_apps_key() {
+        use craft_dock::protocol::Chord;
+        let mut a = app();
+        let undo = |a: &SolveApp| crate::dock_workspace::bindings_of(a).remove(craft_dock::keys::actions::UNDO);
+        assert_eq!(undo(&a), Some(vec![Chord { key: "z".into(), command: true, ..Chord::default() }]));
+        bind(&mut a, "edit.undo", "Alt+U", true).unwrap();
+        assert_eq!(undo(&a), Some(vec![Chord { key: "u".into(), alt: true, ..Chord::default() }]));
+        bind_at(&mut a, "edit.undo", Some(0), "", false).unwrap();
+        assert_eq!(undo(&a), Some(Vec::new()), "a key taken away is none");
     }
 
     #[test]

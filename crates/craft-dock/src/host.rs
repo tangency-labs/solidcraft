@@ -16,10 +16,10 @@ use crate::commands::{self, Catalogue, CommandSpec, Origin, Taken};
 use crate::envelope::{Class, Envelope, Failure, Progress};
 use crate::mcp;
 use crate::protocol::{
-    ALL, AdapterId, AnyGuestNote, AnyGuestRequest, COMMANDS, Camera, Clipboard, DESIGN, DESKTOP_PRESENTATION, DOCUMENT, DesignChange, DesignOpen,
-    Display, FrameNext, FrameReady, GuestNote, HelloFields, HostNote, HostRequest, LAYER3D, LOOK, Look, LookSet, POPUPS, Part, PartPlaced,
-    PartRemoved, Resize, Role, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, VIEW, ViewSet,
-    ViewState, WelcomeFields, fields_of, read_fields,
+    ALL, AdapterId, AnyGuestNote, AnyGuestRequest, Bindings, COMMANDS, Camera, Clipboard, DESIGN, DESKTOP_PRESENTATION, DOCUMENT, DesignChange,
+    DesignOpen, Display, FrameNext, FrameReady, GuestNote, HelloFields, HostNote, HostRequest, KeyPressed, KeysTaken, LAYER3D, Look, POPUPS, Part,
+    PartPlaced, PartRemoved, Resize, Role, SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, VIEW,
+    ViewSet, ViewState, WelcomeFields, fields_of, read_fields,
 };
 use crate::session::{self, AppInfo, Empty, Features, Hello, Inbound, Peer, Welcome};
 use crate::surface::{self, ImportSource, SharedTexture};
@@ -80,6 +80,15 @@ pub enum HostEvent {
         req: u64,
         result: std::result::Result<(), Failure>,
     },
+    /// The guest's answer to [`Host::set_keys`] request `req` (feature `keys`): the actions it bound
+    /// to the host's keys and those it has no command for.
+    KeysTaken {
+        req: u64,
+        result: std::result::Result<KeysTaken, Failure>,
+    },
+    /// A key of this action, whose command the host owns, was pressed in the guest (feature `keys`):
+    /// the host runs it as if the key had been pressed in its own window.
+    KeyPressed(String),
     /// Whether the guest has work its file does not hold (feature `document`).
     Modified(bool),
     /// The user copied `text` in the guest: the host puts it on its clipboard (feature `clipboard`).
@@ -203,6 +212,7 @@ enum Asked {
     Design,
     Run,
     Look,
+    Keys,
     Close,
     List,
     UndockOut,
@@ -281,8 +291,8 @@ pub struct Host {
     /// The view last sent or taken (feature `view`), and the serial of the last `view.set` sent.
     view: Option<ViewState>,
     view_serial: u32,
-    /// The look last sent (feature `look`).
-    look: Option<Look>,
+    /// The look and keys last sent (features `look`, `keys`).
+    sent: crate::handoff::Sent,
     /// Whether the host shows the panel, as last told to the guest.
     shown: bool,
     /// Whether the panel's frame on show was drawn since the panel was last shown: until then it is
@@ -290,6 +300,8 @@ pub struct Host {
     panel_fresh: bool,
     /// The surfaces that have the keyboard; the guest has it while any does.
     focused: HashSet<Surface>,
+    /// The keys the host keeps for itself while the guest has the keyboard ([`Host::keep_keys`]).
+    kept: Vec<egui::KeyboardShortcut>,
     /// Whether the guest was last told it has the keyboard.
     focus_sent: bool,
     /// The modifiers held, as the host's input last said.
@@ -358,10 +370,11 @@ impl Host {
             camera_serial: 0,
             view: None,
             view_serial: 0,
-            look: None,
+            sent: crate::handoff::Sent::default(),
             shown: true,
             panel_fresh: false,
             focused: HashSet::new(),
+            kept: Vec::new(),
             focus_sent: false,
             modifiers: egui::Modifiers::NONE,
             commands: commands::Side::default(),
@@ -533,6 +546,7 @@ impl Host {
             }
             GuestNote::Modified(modified) => events.push(HostEvent::Modified(modified.modified)),
             GuestNote::Copied(Clipboard { text }) => events.push(HostEvent::Copied(text)),
+            GuestNote::KeyPressed(KeyPressed { action }) => events.push(HostEvent::KeyPressed(action)),
         }
     }
 
@@ -769,6 +783,24 @@ impl Host {
         }
     }
 
+    /// Whether the guest has the keyboard: the keys go to it, and the host does not act on them
+    /// itself (docs/docking-protocol.md, Input).
+    pub fn guest_has_keyboard(&self) -> bool {
+        self.peer.is_running() && self.shown && !self.focused.is_empty()
+    }
+
+    /// The keys the host keeps for itself while the guest has the keyboard: its window's and the
+    /// commands it owns (docs/docking-protocol.md, Input). They are not sent to the guest; the host
+    /// acts on them. Cheap to call every frame.
+    pub fn keep_keys(&mut self, keys: Vec<egui::KeyboardShortcut>) {
+        self.kept = keys;
+    }
+
+    /// Whether the host keeps `key` pressed with `modifiers` for itself ([`Host::keep_keys`]).
+    pub fn keeps(&self, key: egui::Key, modifiers: egui::Modifiers) -> bool {
+        crate::input::is_one_of(egui::KeyboardShortcut::new(modifiers, key), &self.kept)
+    }
+
     pub fn is_connected(&self) -> bool {
         self.peer.is_running()
     }
@@ -958,14 +990,16 @@ impl Host {
 
     /// Give the guest the host's look (feature `look`) when it differs from the last one sent.
     /// Returns the request's id; `None` when nothing was sent (the same look, or a session that did
-    /// not agree [`LOOK`] or has not started). Cheap to call every frame.
+    /// not agree [`crate::protocol::LOOK`] or has not started). Cheap to call every frame.
     pub fn set_look(&mut self, look: &Look) -> Option<u64> {
-        if self.look.as_ref() == Some(look) || !self.speaks(LOOK) {
-            return None;
-        }
-        let req = self.peer.request(Asked::Look, &HostRequest::LookSet(LookSet { look: look.clone() }), None).ok()?;
-        self.look = Some(look.clone());
-        Some(req)
+        self.sent.give_look(&mut self.peer, Asked::Look, look)
+    }
+
+    /// Give the guest the host's keys for the actions both apps have (feature `keys`) when they
+    /// differ from the last ones sent. Returns the request's id; `None` when nothing was sent (the
+    /// same keys, or a session that did not agree [`crate::protocol::KEYS`] or has not started).
+    pub fn set_keys(&mut self, bindings: &Bindings) -> Option<u64> {
+        self.sent.give_keys(&mut self.peer, Asked::Keys, bindings)
     }
 
     /// Give the guest the host's view (feature `view`), when it differs from the last one sent or
@@ -1003,6 +1037,11 @@ impl Host {
     pub fn set_shown(&mut self, shown: bool) {
         if self.shown != shown {
             self.shown = shown;
+            // A hidden guest has no keyboard: the next show takes it only with a click.
+            if !shown {
+                self.focused.clear();
+                self.set_focused(Surface::Panel, false);
+            }
             self.panel_fresh &= !shown;
             self.note_quietly(HostNote::Shown(Shown { shown }));
         }
@@ -1095,6 +1134,7 @@ fn answered(req: u64, kind: Asked, outcome: std::result::Result<Value, Failure>)
         Asked::Design => Some(HostEvent::Design { req, result: read::<Empty>(kind, outcome)?.map(|_| ()) }),
         Asked::Run => Some(HostEvent::Ran { req, result: outcome }),
         Asked::Look => Some(HostEvent::LookTaken { req, result: read::<Empty>(kind, outcome)?.map(|_| ()) }),
+        Asked::Keys => Some(HostEvent::KeysTaken { req, result: read::<KeysTaken>(kind, outcome)? }),
         Asked::List => Some(HostEvent::Catalogue { req, result: read::<Catalogue>(kind, outcome)? }),
         Asked::McpTools => Some(HostEvent::McpTools { req, result: read::<mcp::ToolList>(kind, outcome)?.map(|list| list.tools) }),
         Asked::McpCall => Some(HostEvent::McpCalled { req, result: outcome }),

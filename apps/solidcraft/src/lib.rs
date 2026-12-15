@@ -2866,6 +2866,8 @@ pub fn run() -> eframe::Result {
             undock: false,
             // Its tools are served to agents by its own MCP server, not yet to a host's.
             mcp: false,
+            // Nor does it follow a host's keys yet (feature `keys`).
+            keys: false,
         };
         craft_dock::eframe_guest::run(
             &solidcraft_ui_egui::dock_workspace::app_info(),

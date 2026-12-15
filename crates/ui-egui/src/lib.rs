@@ -5993,7 +5993,7 @@ impl SolveApp {
             // The Endplate Connector sketch's keys, while the pointer is over it.
             end_plate_canvas::claim_keys(self, ctx);
             if !self.embedded {
-                toolbar::shortcuts(self, ctx);
+                dock_workspace::shortcuts(self, ctx, toolbar::shortcuts);
             }
         } else if !fresh_input {
             // A logic-only pass reads no UI input, yet clipboard text left by a menu or control

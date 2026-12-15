@@ -155,6 +155,11 @@ impl Failure {
         Self::new(Class::Refused, code, message)
     }
 
+    /// An answer that did not write: a bug of the side that answers.
+    pub fn unwritable(e: serde_json::Error) -> Self {
+        Self::new(Class::Defect, UNWRITABLE, format!("the answer did not write: {e}"))
+    }
+
     pub fn unknown_method(method: &str) -> Self {
         Self::new(Class::Unavailable, UNKNOWN_METHOD, format!("no method `{method}`"))
     }
