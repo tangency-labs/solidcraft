@@ -597,7 +597,9 @@ fn fillet_type(extra: &serde_json::Map<String, Value>) -> usize {
     if value == "g2" { 3 } else { FILLET_TYPES.iter().position(|(_, key)| *key == value).unwrap_or(0) }
 }
 
-/// Defaults are introduced only for an explicit new type choice, never for a no-op edit.
+/// Defaults are introduced only for an explicit new type choice, never for a no-op edit. A
+/// constant round and the curvature continuous round are one size, the radius (the Continuity
+/// row turns one into the other): the value in the field stays (#33155).
 fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, radius: &mut String, initial: &str) {
     let Some((_, key)) = FILLET_TYPES.get(index) else {
         return;
@@ -612,7 +614,11 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     let drafts = extra.entry("_fillet_size_drafts").or_insert_with(|| json!({}));
     if let Some(drafts) = drafts.as_object_mut() {
         drafts.insert((*previous).into(), json!(radius));
-        *radius = drafts.get(*key).and_then(Value::as_str).unwrap_or(initial).to_owned();
+        if matches!((prior, index), (FILLET_CONSTANT, FILLET_CURVATURE) | (FILLET_CURVATURE, FILLET_CONSTANT)) {
+            drafts.insert((*key).into(), json!(radius));
+        } else {
+            *radius = drafts.get(*key).and_then(Value::as_str).unwrap_or(initial).to_owned();
+        }
     }
     if index == 0 {
         extra.remove("type");
@@ -3783,6 +3789,25 @@ mod tests {
         choose_fillet_type(&mut extra, 1, &mut size, "1 mm");
         assert_eq!(size, "chord");
         assert!(!fillet_option_applies(&extra, "_fillet_size_drafts"));
+    }
+
+    /// #33155: Continuity turns a constant round into the curvature continuous one and back. Both
+    /// are sized by the radius, so the field keeps what it holds (it went to the default, 2 mm);
+    /// a type with a size of its own still starts at the default and gets its own draft back.
+    #[test]
+    fn fillet_continuity_switch_keeps_the_radius() {
+        let mut extra = serde_json::Map::new();
+        let mut size = "6 mm".to_owned();
+        choose_fillet_type(&mut extra, FILLET_CURVATURE, &mut size, "2 mm");
+        assert_eq!((size.as_str(), fillet_type(&extra)), ("6 mm", FILLET_CURVATURE));
+        size = "7 mm".into();
+        choose_fillet_type(&mut extra, FILLET_CONSTANT, &mut size, "2 mm");
+        assert_eq!((size.as_str(), fillet_type(&extra)), ("7 mm", FILLET_CONSTANT));
+        // Chord length is another size: the default, and the radius comes back after it.
+        choose_fillet_type(&mut extra, 1, &mut size, "2 mm");
+        assert_eq!(size, "2 mm");
+        choose_fillet_type(&mut extra, FILLET_CURVATURE, &mut size, "2 mm");
+        assert_eq!(size, "7 mm");
     }
 
     /// The three edges of the sample's corner at (10, 0, 5): top front, top right and upright.
