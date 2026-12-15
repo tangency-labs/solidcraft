@@ -1,0 +1,1 @@
+offset: remove geometrically proved void-sided cone sheets from solid boolean merges inside shell, thicken or face offset operations (#2963).
