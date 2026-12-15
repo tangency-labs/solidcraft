@@ -262,6 +262,8 @@ mod platform {
                     return event_loop.exit();
                 }
             }
+            // Started from SolidCraft's button: in front of it, not behind.
+            window.focus_window();
             self.window = Some(window);
         }
 
@@ -291,7 +293,14 @@ mod platform {
     }
 
     pub fn run(options: Options, requests: Receiver<Request>) -> Result<(), String> {
-        let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+        let mut builder = EventLoop::builder();
+        // macOS: a helper window of SolidCraft's, not a second app in the Dock and the app switcher.
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+            builder.with_activation_policy(ActivationPolicy::Accessory);
+        }
+        let event_loop = builder.build().map_err(|e| e.to_string())?;
         let context = WebContext::new(Some(options.folders.profile.clone()));
         let mut app = App { options, requests, state: Rc::default(), context, window: None, webview: None, error: None };
         event_loop.run_app(&mut app).map_err(|e| e.to_string())?;

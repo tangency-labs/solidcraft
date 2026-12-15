@@ -1418,9 +1418,9 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         restore_file: None,
         download_design: None,
         easyprint_upload: Some(std::sync::Arc::new(easyprint_upload)),
-        #[cfg(feature = "mcmaster")]
+        #[cfg(any(feature = "mcmaster", target_os = "windows", target_os = "macos"))]
         mcmaster: Some(std::sync::Arc::new(mcmaster_open)),
-        #[cfg(not(feature = "mcmaster"))]
+        #[cfg(not(any(feature = "mcmaster", target_os = "windows", target_os = "macos")))]
         mcmaster: None,
         mcmaster_parts: mcmaster_folders().map(|f| f.parts),
         browser_files: None,
@@ -1594,7 +1594,7 @@ fn mcmaster_folders() -> Option<solidcraft_mcmaster::launcher::Folders> {
 /// Insert > McMaster-Carr: start the McMaster-Carr window (this executable with
 /// `--mcmaster-browser`, `solidcraft_mcmaster::browser`), or bring the one already open to the
 /// front. Its events go to `events` until it is closed.
-#[cfg(feature = "mcmaster")]
+#[cfg(any(feature = "mcmaster", target_os = "windows", target_os = "macos"))]
 fn mcmaster_open(events: std::sync::mpsc::Sender<solidcraft_mcmaster::protocol::Event>) -> Result<(), String> {
     static WINDOW: std::sync::Mutex<Option<solidcraft_mcmaster::launcher::Browser>> = std::sync::Mutex::new(None);
     let mut window = WINDOW.lock().map_err(|_| "the McMaster-Carr window could not be reached".to_string())?;
@@ -1983,7 +1983,7 @@ pub fn run() -> eframe::Result {
     // `solidcraft --mcmaster-browser <parts> <profile>`: Insert > McMaster-Carr's window
     // (`mcmaster_open`), a process of its own so its web view never shares the design's window.
     if std::env::args_os().nth(1).is_some_and(|a| a == solidcraft_mcmaster::launcher::ARG) {
-        #[cfg(feature = "mcmaster")]
+        #[cfg(any(feature = "mcmaster", target_os = "windows", target_os = "macos"))]
         {
             let options = solidcraft_mcmaster::browser::Options::from_args(std::env::args_os().skip(2));
             let done = options
@@ -1991,7 +1991,7 @@ pub fn run() -> eframe::Result {
                 .and_then(solidcraft_mcmaster::browser::run);
             std::process::exit(if done.is_ok() { 0 } else { 1 });
         }
-        #[cfg(not(feature = "mcmaster"))]
+        #[cfg(not(any(feature = "mcmaster", target_os = "windows", target_os = "macos")))]
         std::process::exit(2);
     }
     // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
