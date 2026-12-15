@@ -217,7 +217,7 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
                 .iter()
                 .enumerate()
                 .filter(|(j, _)| *j != i && topology.edge_uses(*j).is_some_and(|mut uses| uses.any(|u| u.face as usize == face_index)))
-                .find(|(_, f)| cad_geom::frame::meeting_ends(&[end], f, t).is_some())
+                .find(|(_, f)| cad_geom::frame::meeting_ends(&[end], f.as_slice(), t).is_some())
                 .map(|(j, _)| j)
                 .ok_or_else(|| DocError::Invalid("joint origin: no other edge of the face meets that end (a round edge has no corner)".into()))?;
             Some(
