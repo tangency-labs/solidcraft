@@ -4074,6 +4074,10 @@ impl WantedBoxes {
     }
 }
 
+/// The most grid entries, and the most cells walked and chord pairs tested, that choosing the
+/// needed tracks ([`needed_tracks`]) may take: past it every track is needed, as without a choice.
+const NEEDED_WORK: usize = 50_000_000;
+
 /// Which tracks the drawing needs cut and classified: the `wanted` ones, and the others that
 /// come near enough to a wanted one on screen for [`cover`] to weigh their pieces against it (a
 /// wanted piece lying on another line's visible piece is covered by it). Near is within the
@@ -4121,6 +4125,9 @@ fn needed_tracks(tracks: &[Track], wanted: &[bool], ctx: &Ctx) -> Result<Vec<boo
         (((x - vec::at(lo, k)) / vec::at(cell, k)).floor().max(0.) as usize).min(n - 1)
     };
     let mut grid: Vec<Vec<usize>> = vec![Vec::new(); n * n];
+    // Per wanted chord, the first column and row of the cells it is in: a pair is tested only in
+    // the first cell both are in, so once whatever cells they share.
+    let mut firsts: Vec<[usize; 2]> = Vec::new();
     let mut entries = 0usize;
     for (i, (a, b)) in near.iter().enumerate() {
         if i % 65536 == 0 && ctx.cancelled() {
@@ -4128,8 +4135,9 @@ fn needed_tracks(tracks: &[Track], wanted: &[bool], ctx: &Ctx) -> Result<Vec<boo
         }
         let (x0, x1) = (at(a[0].min(b[0]) - reach, 0), at(a[0].max(b[0]) + reach, 0));
         let (y0, y1) = (at(a[1].min(b[1]) - reach, 1), at(a[1].max(b[1]) + reach, 1));
+        firsts.push([x0, y0]);
         entries = entries.saturating_add((x1 - x0 + 1).saturating_mul(y1 - y0 + 1));
-        if entries > 50_000_000 {
+        if entries > NEEDED_WORK {
             // Too many to sort out: every track is needed, as without a choice.
             return Ok(vec![true; tracks.len()]);
         }
@@ -4141,14 +4149,36 @@ fn needed_tracks(tracks: &[Track], wanted: &[bool], ctx: &Ctx) -> Result<Vec<boo
             }
         }
     }
+    // The query's work (cells walked and pairs tested) over all workers. Past the budget the
+    // choice is given up and every track is needed, as without one: the crossings' own budget
+    // then refuses a scene too large, as it always did.
+    let work = AtomicUsize::new(0);
+    let over = AtomicBool::new(false);
     let indexed: Vec<(usize, &Track)> = tracks.iter().enumerate().collect();
-    ctx.map(&indexed, 16, |&(ti, t)| {
+    let flags = ctx.map(&indexed, 16, |&(ti, t)| {
         if wanted.get(ti) != Some(&false) {
             return Ok(true);
         }
-        for (k, (a, b)) in chords(t).into_iter().enumerate() {
-            if k % 4096 == 4095 && ctx.cancelled() {
+        let mut pending = 0usize;
+        // Adds the work done since the last call; true when the call should stop: the budget
+        // is spent (by any worker) or the caller cancelled.
+        let mut spend = |done: usize| -> Result<bool, HlrError> {
+            pending += done;
+            if pending < 4096 {
+                return Ok(over.load(Ordering::Relaxed));
+            }
+            let add = std::mem::take(&mut pending);
+            if work.fetch_add(add, Ordering::Relaxed).saturating_add(add) > NEEDED_WORK {
+                over.store(true, Ordering::Relaxed);
+            }
+            if ctx.cancelled() {
                 return Err(HlrError::Cancelled);
+            }
+            Ok(over.load(Ordering::Relaxed))
+        };
+        for (a, b) in chords(t) {
+            if spend(1)? {
+                return Ok(true);
             }
             // Outside the wanted chords' grown box: near none of them.
             if a[0].max(b[0]) < lo[0]
@@ -4158,12 +4188,23 @@ fn needed_tracks(tracks: &[Track], wanted: &[bool], ctx: &Ctx) -> Result<Vec<boo
             {
                 continue;
             }
-            for y in at(a[1].min(b[1]), 1)..=at(a[1].max(b[1]), 1) {
-                for x in at(a[0].min(b[0]), 0)..=at(a[0].max(b[0]), 0) {
+            let (x0, y0) = (at(a[0].min(b[0]), 0), at(a[1].min(b[1]), 1));
+            for y in y0..=at(a[1].max(b[1]), 1) {
+                for x in x0..=at(a[0].max(b[0]), 0) {
                     let Some(c) = grid.get(y * n + x) else {
                         continue;
                     };
-                    for (c0, c1) in c.iter().filter_map(|i| near.get(*i)) {
+                    if spend(1 + c.len())? {
+                        return Ok(true);
+                    }
+                    for i in c {
+                        let (Some((c0, c1)), Some(first)) = (near.get(*i), firsts.get(*i)) else {
+                            continue;
+                        };
+                        // Tested in an earlier cell both are in.
+                        if x0.max(first[0]) != x || y0.max(first[1]) != y {
+                            continue;
+                        }
                         if seg_hits(a, b, *c0, *c1, tol, false).1 > 0
                             || seg_gap(a, b, *c0, *c1) <= reach
                         {
@@ -4174,7 +4215,11 @@ fn needed_tracks(tracks: &[Track], wanted: &[bool], ctx: &Ctx) -> Result<Vec<boo
             }
         }
         Ok(false)
-    })
+    })?;
+    if over.load(Ordering::Relaxed) {
+        return Ok(vec![true; tracks.len()]);
+    }
+    Ok(flags)
 }
 
 fn sample_param(tracks: &[Track], t: usize, i: usize, f: f64) -> f64 {

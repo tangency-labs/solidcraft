@@ -8922,3 +8922,44 @@ fn lines_wanted_must_name_each_placement_or_none() {
         Err(HlrError::Invalid(_))
     ));
 }
+
+/// Two groups of 250 long thin boxes turned 45 degrees, seen along their stacking axis, the
+/// unwanted group a millimetre aside: every unwanted chord's screen box covers most of the
+/// wanted chords' grid, yet none is near one. Choosing the needed tracks is bounded, so the scene
+/// is refused by the crossing budget at once, as main refuses the whole drawing; unbounded, the
+/// choice tested about 3e9 pairs first (24 s in a debug build).
+#[test]
+fn choosing_the_needed_curves_of_crossed_thin_boxes_is_bounded() {
+    let o = Options::default();
+    let defs = vec![prepare(&cuboid([0.; 3], [100., 0.01, 0.01]), &o).unwrap()];
+    let angle = std::f64::consts::FRAC_PI_4;
+    let mut scene = Vec::new();
+    let mut lines_of = Vec::new();
+    for (group, shift) in [(true, 0.), (false, 1.)] {
+        for i in 0..250 {
+            scene.push(turned_about_z(0, angle, [0., shift, 0.02 * i as f64]));
+            lines_of.push(group);
+        }
+    }
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let whole = hidden_lines(&defs, &scene, &view, &o, &never);
+    assert!(
+        matches!(whole, Err(HlrError::Budget("crossing pair"))),
+        "{:?}",
+        whole.err()
+    );
+    let start = std::time::Instant::now();
+    // A safety stop for a regression; the call answers long before it.
+    let cancel = || start.elapsed() > std::time::Duration::from_secs(60);
+    let got = hidden_lines_of_on(&defs, &scene, &lines_of, &view, &o, &cancel, &Threads);
+    let took = start.elapsed();
+    assert!(
+        matches!(got, Err(HlrError::Budget("crossing pair"))),
+        "{:?}",
+        got.err()
+    );
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "took {took:?} to refuse"
+    );
+}
