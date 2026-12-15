@@ -56,9 +56,9 @@ pub enum Error {
     Empty,
     /// SMLib reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
-    /// Selection point `point` is farther than the tolerance from every edge (face).
+    /// Selection point `point` is farther than the tolerance from every candidate vertex, edge or face.
     NoMatch { point: usize },
-    /// Selection point `point` is equally near to two edges (faces).
+    /// Selection point `point` is equally near to two candidate vertices, edges or faces.
     Ambiguous { point: usize },
     /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
     /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
@@ -200,8 +200,8 @@ impl std::fmt::Display for Error {
             Error::Empty => write!(f, "SMLib returned an empty body"),
             Error::NotSolid => write!(f, "SMLib's result is not a closed solid"),
             Error::NotOneFoot { found } => write!(f, "a classification found {found} nearest points on the face's surface, where one is needed"),
-            Error::NoMatch { point } => write!(f, "selection point {} is not near any edge or face", point + 1),
-            Error::Ambiguous { point } => write!(f, "selection point {} is equally near to two edges or faces", point + 1),
+            Error::NoMatch { point } => write!(f, "selection point {} is not near any vertex, edge or face", point + 1),
+            Error::Ambiguous { point } => write!(f, "selection point {} is equally near to two vertices, edges or faces", point + 1),
             Error::NoRoom => write!(f, "there is no room for it: an offset leaves none inside the body, or a blend is larger than its faces allow"),
             // solidcore-ops' own words, once
             &Error::WallLeavesNoRoom { wall, needs, deepest, unproved } => {

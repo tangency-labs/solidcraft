@@ -102,7 +102,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "linked_bodies?: all|folder (a design saved without the bodies of its linked designs and STEP files, file.save's `linked_bodies: false`: which linked files are read for them as it opens; default all; folder: only files in the design's own folder or below it, and the other links have no bodies until component.update_links reads them; warnings name each link not read); ",
             "verify?: bool (default false: a design's signature is checked and reported, `signature`) → open_elsewhere: {host, user, app, opened} when another SolidCraft has the design open (its lock file is fresh); ",
             "newer_file: {format, reads_up_to, unknown_changes, not_understood, notice} and warnings when a newer SolidCraft saved it: it opens all the same, and what this version can't read is named there and kept by saving; ",
-            "print_faces_left_out: the bodies the opened design shows, by their shown names, whose print faces (body.print_face) the file held and the design opened without, because they are not kept (the app's Keep print faces preference, off by default); empty otherwise",
+            "print_faces_left_out: the bodies the opened design shows, by their shown names, whose print faces (body.print_face) the file held and the design opened without, because they are not kept (the app's Keep print faces preference, off by default); empty otherwise. ",
+            "When the desktop window reuses a tab it returns already_open: true, reloaded: false and dirty (whether the tab has unsaved changes). The counts describe the open design, which may differ from the file on disk.",
         )),
     CommandSpec::new("file.revert_saved", "Revert to Saved", crate::checked!("file.revert_saved", revert_saved))
         .any_part()
@@ -257,7 +258,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); with named faces, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); structure?: products (one product per placed body under one assembly, without face names or PMI); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); with named faces, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -1022,7 +1023,7 @@ fn surfaced_bodies(import: &solidcraft_kernel::StepImport, names: &[String]) -> 
 /// its own, named `Group #N`, holding its Import feature, so it stands apart from the features
 /// before and after it. The folder sits in the folder the feature was put in, if any. Returns the
 /// folder.
-fn import_folder(s: &mut Session, feature: u64, placed: &import::Placed) -> Result<Option<u64>> {
+fn import_folder(s: &mut Session, feature: u64, placed: &import::Placed) -> Result<Option<solidcraft_doc::ids::ObjectId>> {
     if placed.rigid_group.is_none() {
         return Ok(None);
     }
@@ -3311,7 +3312,9 @@ fn write(
     // file without it and say nothing (#9736). The app asks the Capture Position question first.
     // An exploded view shown saves as before: its placements aren't the design's.
     if s.moved_uncaptured() {
-        let moved: Vec<&str> = s.doc.occurrences.iter().filter(|o| s.pending_moves.contains_key(&o.id)).map(|o| o.name.as_str()).collect();
+        // Not the parts a shown view moves beside them.
+        let own = s.uncaptured_moves();
+        let moved: Vec<&str> = s.doc.occurrences.iter().filter(|o| own.contains_key(&o.id)).map(|o| o.name.as_str()).collect();
         return Err(EngineError::Other(format!(
             "{path}: {} moved and not captured yet; component.capture_position keeps the move and component.revert_position puts it back, then save",
             moved.join(", ")
@@ -4249,6 +4252,10 @@ impl Session {
     /// it so the tab title matches the file list (#11375). A name the user chose is kept, as on
     /// Save As.
     pub fn follow_file_rename(&mut self, old_path: &str, new_path: &str) {
+        // A drawing kept in the renamed file is saved to its new name.
+        for file in self.drawing_files.values_mut().filter(|file| *file == old_path) {
+            new_path.clone_into(file);
+        }
         if self.path.as_deref() != Some(old_path) || old_path == new_path {
             return;
         }
@@ -5485,6 +5492,14 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`persistent_face_names` must be true or false")),
     };
+    let products = match p.get("structure") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(v)) if v == "products" => true,
+        Some(v) => return Err(bad(cmd, format!("`structure` must be products, not {v}"))),
+    };
+    if products && (pmi || persistent || !names.is_empty()) {
+        return Err(bad(cmd, "`structure: products` cannot be combined with `pmi`, `face_names` or `persistent_face_names`"));
+    }
     if pmi {
         if bodies.is_empty() && !s.doc.occurrences.is_empty() {
             return Err(bad(cmd, "supply bodies to export PMI in a flat STEP file for an assembly"));
@@ -5516,14 +5531,14 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| EngineError::Other(e.to_string()))?;
         return Ok(reply);
     }
-    if names.is_empty() && !persistent {
+    if !products && names.is_empty() && !persistent {
         return export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default().into(), true, stamp);
     }
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
     // a design of one body, built or imported, is the same file either way.
     let state = s.doc.painted(&*s.world_state()?);
-    if bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
+    if !products && bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
         const LISTED: usize = 8;
         let mut listed = state.bodies.iter().take(LISTED).map(|b| format!("`{}`", b.name)).collect::<Vec<_>>().join(", ");
         if state.bodies.len() > LISTED {
@@ -5538,7 +5553,11 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &bodies)?;
-    let (bytes, warnings) = solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata)?;
+    let (bytes, warnings) = if products {
+        solidcraft_io::export_step_products(&state, &bodies, &name, &s.doc.metadata)?
+    } else {
+        solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata)?
+    };
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
     write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)
 }
@@ -7063,6 +7082,98 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file remains");
     }
 
+    /// #28873: the same three solids can be one part or three independently selectable parts.
+    #[test]
+    fn step_products_split_all_or_selected_bodies_and_keep_their_geometry_and_colour() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parts.step");
+        let mut s = Session::default();
+        let boxes = [("Alpha", 0.0), ("Beta", 20.0), ("Gamma", 40.0)];
+        for (name, x) in boxes {
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+        }
+        s.execute("appearance.assign", &json!({"bodies": ["Gamma"], "color": "#ff0000"})).unwrap();
+        let all = json!({"path": path});
+        let some = json!({"path": path, "bodies": ["Alpha", "Gamma"]});
+        let selected = [boxes[0], boxes[2]];
+        for (mut params, expected) in [(all, &boxes[..]), (some, &selected[..])] {
+            let count = expected.len();
+            s.execute("file.export_step", &params).unwrap();
+            let flat = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(flat.matches("PRODUCT(").count(), 1);
+            assert_eq!(flat.matches("MANIFOLD_SOLID_BREP(").count(), count);
+            assert!(!flat.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE("));
+
+            params["structure"] = json!("products");
+            params["stamp"] = json!(true);
+            let reply = s.execute("file.export_step", &params).unwrap();
+            let hash = reply["stamp"]["design_hash"].as_str().unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("'solidcraft:design-hash={hash}'")));
+            assert_eq!(text.matches("PRODUCT(").count(), count + 1);
+            assert_eq!(text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), count);
+            let imported = solidcraft_kernel::step_import(&text).unwrap();
+            assert_eq!(imported.tree.len(), 1);
+            let root = &imported.tree[0];
+            assert_eq!(root.name, "parts");
+            assert!(root.bodies.is_empty());
+            assert_eq!(root.children.len(), count);
+            assert_eq!(imported.bodies.len(), count);
+            for &(name, x) in expected {
+                let child = root.children.iter().find(|c| c.name == name).unwrap();
+                assert_eq!(child.bodies.len(), 1);
+                let body = &imported.bodies[child.bodies[0]];
+                assert_eq!(body.name, name);
+                let measure = solidcraft_kernel::measure(&body.body).unwrap();
+                assert!((measure.bbox.min.x - x).abs() < 1e-6);
+                assert!((measure.volume - 1000.0).abs() < 1e-6);
+                if name == "Gamma" {
+                    assert_eq!(body.color, Some([1.0, 0.0, 0.0]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn step_products_use_the_placed_body_beside_a_root_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("placed.step");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"})).unwrap();
+        let arm = s.execute("component.create", &json!({"name": "Arm", "grounded": false})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 4, "height": 4, "corner": [20, 0, 0], "body_name": "Pin"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": arm["occurrence"], "translate": [0, 50, 0]})).unwrap();
+        s.execute("file.export_step", &json!({"path": path, "structure": "products"})).unwrap();
+        let imported = solidcraft_kernel::step_import(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let root = &imported.tree[0];
+        assert_eq!(root.children.len(), 2);
+        let pin = root.children.iter().find(|c| c.name == "Pin").unwrap();
+        let measure = solidcraft_kernel::measure(&imported.bodies[pin.bodies[0]].body).unwrap();
+        assert!((measure.bbox.min.y - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn step_products_refuse_unknown_structure_and_flat_options_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parts.step");
+        std::fs::write(&path, b"previous export").unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Part"})).unwrap();
+        for mut params in [
+            json!({"structure": "unknown"}),
+            json!({"structure": true}),
+            json!({"structure": "products", "pmi": true}),
+            json!({"structure": "products", "persistent_face_names": true}),
+            json!({"structure": "products", "face_names": {"Part": {"F2:top": "inlet"}}}),
+        ] {
+            params["path"] = json!(path);
+            let error = s.execute("file.export_step", &params).unwrap_err().to_string();
+            assert!(error.contains("structure"), "{params}: {error}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous export");
+        }
+    }
+
     #[test]
     fn step_exports_shared_face_labels_and_refuses_missing_references_before_writing() {
         let path = std::env::temp_dir().join(format!("solidcraft-named-faces-{}.step", std::process::id()));
@@ -8220,7 +8331,8 @@ Shape { geometry Box { size 2 2 2 } }",
         let open = |folder: bool| {
             let (s, reply) = open_step(&path, &json!({"folder": folder}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap();
             let folders: Vec<_> = s.doc.timeline_groups.iter().map(|f| (f.id, f.name.clone(), f.features.len(), f.joints.len())).collect();
-            assert_eq!(reply.get("group").and_then(Value::as_u64), folders.first().map(|f| f.0), "the reply names the folder: {reply}");
+            let named = reply.get("group").and_then(solidcraft_doc::ids::ObjectId::from_json);
+            assert_eq!(named, folders.first().map(|f| f.0), "the reply names the folder: {reply}");
             (folders.into_iter().map(|(_, name, features, joints)| (name, features, joints)).collect::<Vec<_>>(), reply["import_reused"].clone())
         };
         let one = vec![("Group #1".to_string(), 1, 0)];
@@ -9038,8 +9150,8 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #30315: Undo puts a shown view's placements back without the view's own record of them
-    /// (`Session::exploded`); they are still display only, so the save keeps the cache.
+    /// #30315: Undo puts a shown view's placements back, with the view's own record of them
+    /// (`Session::exploded`); they are display only, so the save keeps the cache.
     #[test]
     fn a_view_shown_again_by_undo_saves_with_the_model_cache() {
         let mut s = Session::default();
@@ -9054,7 +9166,7 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("solid.box", &json!({"corner": [0, 40, 0], "length": 5, "width": 5, "height": 5, "body_name": "Extra"})).unwrap();
         s.execute("explode.show", &json!({})).unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
-        assert!(s.exploded.is_empty() && !s.pending_moves.is_empty(), "Undo shows the view's placements again");
+        assert!(s.exploded == s.pending_moves && !s.pending_moves.is_empty(), "Undo shows the view's placements again");
         assert!(s.model.state().bodies.iter().all(|b| b.name != "Extra"), "the edit is undone");
         assert_a_shown_view_saves_the_assembled_cache(&mut s, "undo");
     }
@@ -11537,6 +11649,7 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature = "solidcore")]
     /// #10198: a design opened a feature at a time ([`OpenSteps`]) is the design `doc.open`
     /// opens: the same features, results, bodies and history marker, with its file and name. Its
     /// import is offered before the step that evaluates it, and other files are left to `doc.open`.
@@ -11690,6 +11803,7 @@ Shape { geometry Box { size 2 2 2 } }",
         }
     }
 
+    #[cfg(feature = "solidcore")]
     /// A design holding a STEP file that kept no model cache (a report's copy, one saved while the
     /// import's check still ran) opens from the import this build kept when it opened the file
     /// before, instead of reading, healing and converting it again: the same bodies, number for
@@ -11777,6 +11891,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// Issue #22667: a STEP file's decoded bodies, exact bounds, mass properties and warnings are
     /// cached by STEP text SHA-256 on disk and reused across fresh sessions, second designs,
     /// different file paths/names, and linked STEP components; corrupt entries safely fall back
@@ -11931,6 +12046,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
     /// A+B benchmark for Issue #22667: cold vs warm open + exact_bounds + measure_mass on the
     /// multi-face `plate_100_holes.step` fixture.
     #[test]

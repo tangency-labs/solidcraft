@@ -56,6 +56,8 @@ fn keywords(id: &str) -> &'static str {
         "file.export_urdf" | "file.export_urdf_options" => "robot ros simulation",
         "file.export_sdf" => "gazebo model simulation world texture",
         "file.export_mjcf" => "mujoco robot simulation",
+        "sketch.arc.tangent" => "tangentialbogen",
+        "sketch.rectangle.rounded" => "abgerundetes rechteck",
         "sketch.constraint.tangent" => "g1 tangency continuity smooth",
         "sketch.constraint.curvature" => "g2 curvature continuity smooth",
         "sketch.blend_curve" => "g1 g2 g3 g4 continuity tangent curvature bridge",
