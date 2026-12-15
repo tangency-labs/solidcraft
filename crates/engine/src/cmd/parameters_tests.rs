@@ -513,6 +513,81 @@ fn completion_matches_parameters_anywhere_in_their_name() {
     assert_eq!(each, asked);
 }
 
+/// #29569: the driving dimension, its measured diagonal and the extrusion each belong to
+/// the feature that defines them. The user parameter supplies 3 cm and the sketch reads 30 mm.
+#[test]
+fn export_include_model_reports_owners_expressions_and_values_in_each_rows_unit() {
+    let mut s = Session::default();
+    let sketch = "@Base, \"XY\"";
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "3 cm", "unit": "cm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    let width = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "span"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 40}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.rename", json!({"name": width["param"], "new_name": "panel_width"}));
+    run(&mut s, "solid.extrude", json!({"distance": "diag / 2", "body_name": "Block"}));
+    let before = s.doc.to_json();
+
+    let plain = run(&mut s, "parameters.export", json!({"format": "json"}));
+    let user: Vec<Value> = serde_json::from_str(plain["text"].as_str().unwrap()).unwrap();
+    assert_eq!(user, [json!({"name": "span", "expression": "3 cm", "unit": "cm", "value": 3.0, "comment": "", "favorite": false})]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.json");
+    let report = run(&mut s, "parameters.export", json!({"include_model": true, "path": path}));
+    assert_eq!(report["text"], std::fs::read_to_string(path).unwrap());
+    let rows: Vec<Value> = serde_json::from_str(report["text"].as_str().unwrap()).unwrap();
+    let named = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap();
+    let span = named("span");
+    assert_eq!(span["source"], "user");
+    assert!(span["owner"].is_null());
+    assert_eq!(span["unit"], "cm");
+    assert_eq!(span["value"], 3.0);
+    let width = named("panel_width");
+    assert_eq!(width["source"], "sketch");
+    assert_eq!(width["owner"], sketch);
+    assert_eq!(width["expression"], "span");
+    assert_eq!(width["value"], 30.0);
+    assert_eq!(width["unit"], "mm");
+    let diag = named("diag");
+    assert_eq!(diag["source"], "driven");
+    assert_eq!(diag["owner"], sketch);
+    assert_eq!(diag["expression"], "(driven)");
+    assert_eq!(diag["value"], 50.0);
+    let depth = rows.iter().find(|r| r["input"] == "Distance").unwrap();
+    assert_eq!(depth["source"], "feature");
+    assert_eq!(depth["owner"], "Extrude1");
+    assert_eq!(depth["expression"], "diag / 2");
+    assert_eq!(depth["value"], 25.0);
+    let name = depth["name"].as_str().unwrap();
+
+    let table = run(&mut s, "parameters.export", json!({"include_model": true}));
+    let csv = table["text"].as_str().unwrap();
+    assert!(csv.starts_with("name,unit,expression,value,comment,favorite,source,owner,input\n"));
+    assert!(csv.contains("span,cm,3 cm,3,,false,user,,\n"), "{csv}");
+    // Owners get the same formula guard and quoting as the other text columns.
+    assert!(csv.contains(r#"panel_width,mm,span,30,,false,sketch,"'@Base, ""XY""","#), "{csv}");
+    assert!(csv.contains(r#"diag,mm,(driven),50,,false,driven,"'@Base, ""XY""",Driven Dimension"#), "{csv}");
+    assert!(csv.contains(&format!("{name},mm,diag / 2,25,,false,feature,Extrude1,Distance\n")), "{csv}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn export_include_model_is_opt_in_even_without_user_parameters() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+    for (format, empty) in [("csv", "name,unit,expression,value,comment,favorite\n"), ("json", "[]")] {
+        assert_eq!(run(&mut s, "parameters.export", json!({"format": format}))["text"], empty);
+        assert_eq!(run(&mut s, "parameters.export", json!({"format": format, "include_model": false}))["text"], empty);
+        let full = run(&mut s, "parameters.export", json!({"format": format, "include_model": true}));
+        assert!(full["text"].as_str().unwrap().contains("Box1"), "{full}");
+    }
+    assert!(err(&mut s, "parameters.export", json!({"include_model": "all"})).contains("include_model"));
+}
+
 #[test]
 fn csv_and_json_round_trip() {
     let mut s = Session::default();
@@ -2317,6 +2392,54 @@ mod param_lookup {
                 }
             }
         }
+    }
+}
+
+/// A length that adds a bare number to a parameter (`w + 1`) keeps its size through a change of
+/// the design's units, as a plain `w` and `10/2` do: the bare number is 1 mm in a millimetre
+/// design and was 1 in once the design read inches, so the part grew.
+#[test]
+fn a_length_that_adds_a_bare_number_keeps_its_size_through_a_unit_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w + 2", "width": "w * 2 - 1", "height": "(w + 1) / 2"}));
+    let before = volume(&mut s);
+    assert!(rel(before, 10.0 * 15.0 * 4.5) < 1e-9, "{before}");
+    for unit in ["in", "cm", "mm"] {
+        run(&mut s, "document.units", json!({"units": unit}));
+        assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
+        let reopened = &mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(rel(volume(reopened), before) < 1e-9, "{unit} reopened");
+    }
+    // A number that scales is not given a unit: it would make an area.
+    let lengths: Vec<String> = s.doc.features.iter().flat_map(|f| f.kind.inputs().into_iter().map(|(_, e, _)| e.to_string())).collect();
+    assert!(lengths.iter().any(|e| e.contains("w * 2")), "{lengths:?}");
+}
+
+/// The rewrite holds in every unit a design can be in, not only mm and in: a bare number left in
+/// a call (`max(30 mm, 1)`) reads 1 m in a metre design, so such a length is left as typed. A
+/// signed multiplier (`w * -2`) is a multiplier, so the number added beside it gets its unit.
+#[test]
+fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
+    let w = |name: &str| match name {
+        "w" => Ok(solidcraft_doc::expr::Value::length(8.0)),
+        _ => Err(solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`"))),
+    };
+    let rewritten = |e: &str| solidcraft_doc::expr::with_unit_on_added_numbers(e, "mm", 1.0, &w);
+    assert_eq!(rewritten("w + 1 + max(30 mm, 1)"), None);
+    assert_eq!(rewritten("max(w, 1) + 2"), None);
+    assert_eq!(rewritten("w + 2*3"), None);
+    assert_eq!(rewritten("w * -2 + 20").as_deref(), Some("w * -2 + 20 mm"));
+    assert_eq!(rewritten("w + max(30 mm, w * 2) + 1").as_deref(), Some("w + max(30 mm, w * 2) + 1 mm"));
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w * -2 + 20", "width": "w + 2", "height": "w + max(30 mm, w * 2) + 1"}));
+    let before = volume(&mut s);
+    assert!(rel(before, 4.0 * 10.0 * 39.0) < 1e-9, "{before}");
+    for unit in ["m", "ft", "cm", "in", "mm"] {
+        run(&mut s, "document.units", json!({"units": unit}));
+        assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
     }
 }
 
