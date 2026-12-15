@@ -1043,7 +1043,9 @@ fn certify_bspline_coincidence_inner(
             raw_map_has_point_mismatch(ra, rb, cand, &dom_a_ex, &dom_b_ex) == Some(true)
         }) || (p8_whole_surface.is_some()
             && fp_boxes.is_some()
-            && cand.to_f64_map().is_some_and(|m| fp_map_has_point_mismatch(a, b, m, pad)))
+            && cand
+                .to_f64_map()
+                .is_some_and(|m| fp_map_has_point_mismatch(a, b, m, pad)))
         {
             deferred.push((cand.clone(), false));
             return None;
@@ -1223,8 +1225,10 @@ fn fp_map_has_point_mismatch(a: &SurfaceNet, b: &SurfaceNet, map: AffineMap, pad
     probes.into_iter().any(|(fu, fv)| {
         let u = u0 + fu * (u1 - u0);
         let v = v0 + fv * (v1 - v0);
-        let (Some(pa), Some(pb)) = (find_piece_at(&a.pieces, u, v), find_piece_at(&b_remapped, u, v))
-        else {
+        let (Some(pa), Some(pb)) = (
+            find_piece_at(&a.pieces, u, v),
+            find_piece_at(&b_remapped, u, v),
+        ) else {
             return false;
         };
         let (Some((_, ma)), Some((_, mb))) = (cell_bounds(pa), cell_bounds(pb)) else {
@@ -3777,14 +3781,34 @@ mod tests {
             make_nurb(1, 1, uk.clone(), vk.clone(), rows)
         };
         let flat = sheet(&|_| 0.0);
-        let zigzag = sheet(&|i| if i == 0 || i == n { 0.0 } else if i % 2 == 0 { 1.0 } else { -1.0 });
-        let (a, b) = (SurfaceNet::from_nurb(&flat).unwrap(), SurfaceNet::from_nurb(&zigzag).unwrap());
-        let identity = AffineMap { swap_uv: false, au: 1.0, bu: 0.0, av: 1.0, bv: 0.0 };
+        let zigzag = sheet(&|i| {
+            if i == 0 || i == n {
+                0.0
+            } else if i % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            }
+        });
+        let (a, b) = (
+            SurfaceNet::from_nurb(&flat).unwrap(),
+            SurfaceNet::from_nurb(&zigzag).unwrap(),
+        );
+        let identity = AffineMap {
+            swap_uv: false,
+            au: 1.0,
+            bu: 0.0,
+            av: 1.0,
+            bv: 0.0,
+        };
         let pad = 1024.0 * f64::EPSILON;
         assert!(fp_map_has_point_mismatch(&a, &b, identity, pad));
         assert!(!fp_map_has_point_mismatch(&a, &a, identity, pad));
         assert_eq!(certify_nurbs_full_coincidence(&flat, &zigzag, true), None);
-        assert_eq!(certify_nurbs_full_coincidence(&flat, &flat, true), Some(true));
+        assert_eq!(
+            certify_nurbs_full_coincidence(&flat, &flat, true),
+            Some(true)
+        );
     }
 
     #[test]
