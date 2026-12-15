@@ -2196,6 +2196,39 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
     Ok(out)
 }
 
+/// The points of the closed polygon [`find_outer_loops`] classifies a loop by: the
+/// tessellations of the loop's curves, `span` of `curves` (indices into `all_curves`), each
+/// run as `orients` says.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for an index out of range; those of the tessellations.
+pub(crate) fn loop_polygon(
+    k: &Kernel,
+    all_curves: &[Curve],
+    curves: &[usize],
+    orients: &[OrientType],
+    span: std::ops::Range<usize>,
+) -> Result<Vec<Point3>> {
+    // Tessellate parameters
+    let ch = 0.0;
+    let ang = 15.0;
+    let min_segs = 2;
+    let mut loop_tess_pts: Vec<Point3> = Vec::new();
+    for jj in span {
+        let crv = all_curves
+            .get(at(curves, jj)?)
+            .ok_or_else(|| null("curve index"))?;
+        let tess = crv.tessellate(k, &crv.natural_interval(), ch, ang, min_segs)?;
+        let mut pts = tess.points;
+        if at(orients, jj)? == OrientType::Opposite {
+            pts.reverse();
+        }
+        loop_tess_pts.extend(pts);
+    }
+    Ok(loop_tess_pts)
+}
+
 /// `FindOuterLoops`: classifies the loops of `curves` / `loop_counts` / `orients` (as
 /// [`order_curves_into_loops`] gives them; `curves` are indices into `all_curves`) on the
 /// plane with normal `plane_normal`: repeatedly the largest unclassified loop (by the
@@ -2239,11 +2272,6 @@ pub fn find_outer_loops(
         loop_index = loop_index.wrapping_add(c);
     }
 
-    // Tessellate parameters
-    let ch = 0.0;
-    let ang = 15.0;
-    let min_segs = 2;
-
     let mut loop_areas = vec![0.0; num_loops];
     let mut loop_orients = vec![OrientType::Same; num_loops];
     let mut pt_seqs: Vec<PointSequence> = Vec::new();
@@ -2251,22 +2279,10 @@ pub fn find_outer_loops(
     let mut next_loop_start: usize = 0;
     // for every loop - build sLoopAreas, sLoopOrients, sPtSeqs
     for ii in 0..num_loops {
-        let mut loop_tess_pts: Vec<Point3> = Vec::new();
         let this_loop_start = next_loop_start;
         next_loop_start = next_loop_start.wrapping_add(at(loop_counts, ii)?);
-
-        for jj in this_loop_start..next_loop_start {
-            let crv = all_curves
-                .get(at(curves, jj)?)
-                .ok_or_else(|| null("curve index"))?;
-            let tess = crv.tessellate(k, &crv.natural_interval(), ch, ang, min_segs)?;
-            let mut pts = tess.points;
-            if at(orients, jj)? == OrientType::Opposite {
-                pts.reverse();
-            }
-            loop_tess_pts.extend(pts);
-        }
-
+        let span = this_loop_start..next_loop_start;
+        let loop_tess_pts = loop_polygon(k, all_curves, curves, orients, span)?;
         let mut seq = PointSequence::new(loop_tess_pts, tol_3d, true, Some(plane_normal));
         let area = seq.area()?;
         pt_seqs.push(seq);

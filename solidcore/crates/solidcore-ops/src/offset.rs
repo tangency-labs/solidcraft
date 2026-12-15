@@ -27,7 +27,7 @@ use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::draft::{draft_surface, refuse_closing_wall, Draft, DraftRefusal};
-use solidcore::offset::offset_executive::by_shell::offset_by_shell;
+use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
 use solidcore::offset::offset_executive::certified_sheets::replace_implicit_offsets_simple;
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
@@ -497,6 +497,10 @@ fn shell_brep_full(
         create_offset_solid: true,
         merge_sheet_side_walls: true,
     };
+    // (solidcraft#32524) a solid with closed cavities, shell by shell: its cavities stay empty
+    if let Some(made) = shell_by_shell(k, b, options, open)? {
+        return Ok(made);
+    }
     // (a feature narrower than twice an inward wall stays solid: `thin_features`)
     shell_brep(k, b, options, open)
 }
