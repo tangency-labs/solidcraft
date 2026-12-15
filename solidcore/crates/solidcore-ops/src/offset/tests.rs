@@ -17363,6 +17363,79 @@ mod tube_pinch {
         assert_cornered(&x, want, rho, d, 2);
     }
 
+    /// The L plate of the round-corner test turned 45 degrees about Z (the corner's diagonal
+    /// along -X), with a 0.5 x 0.5 x 0.5 boss on its top 10 from the corner's axis along that
+    /// diagonal, grown by 5. The corner changes the outset out to |K - C| = 4 sqrt 2 from its
+    /// axis, and the boss comes within 5 of that (a box of the corner's radius plus 5, 9, would
+    /// miss it along the diagonal): the corner is not this event's, and the outset is refused,
+    /// the body as it came in.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's rotation
+    fn a_boss_within_reach_of_a_round_corners_diagonal_is_refused() {
+        all_fixes();
+        let q = PI / 2.0;
+        let (s, c) = (det::sin(PI / 4.0), det::cos(PI / 4.0));
+        let turn = |x: f64, y: f64| (c * x - s * y, s * x + c * y);
+        let p = |x: f64, y: f64| {
+            let (u, v) = turn(x, y);
+            Piece::To(u, v)
+        };
+        let (cx, cy) = turn(9.0, 9.0);
+        let x = prism(
+            0.0,
+            8.0,
+            turn(0.0, 0.0),
+            &[
+                p(0.0, 15.0),
+                p(5.0, 15.0),
+                p(5.0, 9.0),
+                Piece::Arc(cx, cy, 4.0, 2.0 * q + PI / 4.0, 3.0 * q + PI / 4.0),
+                p(20.0, 5.0),
+                p(20.0, 0.0),
+                p(0.0, 0.0),
+            ],
+        );
+        // 10 from the axis along the diagonal through K (towards -X after the turn), on the top
+        let at = (cx - 10.0, cy);
+        let boss = make_box([at.0 - 0.25, at.1 - 0.25, 8.0], [0.5, 0.5, 0.5]).unwrap();
+        let x = crate::boolean::boolean(x, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let before = volume(&x);
+        assert!(offset_solid(&x, 5.0, true).is_err());
+        assert!(rel(volume(&x), before) < 1e-12);
+    }
+
+    /// A teardrop window: a circle of radius 3 whose two tangents meet at a right angle, the wall
+    /// its major arc (270 degrees) between them, through a 20 x 20 x 4 plate, grown by 4. Its wall
+    /// is a cylinder between two tangent planes as a round corner's is, but the arc is not the
+    /// minor one between its ends, so it is not this event's: refused as before.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the profile's points
+    fn a_teardrop_windows_major_arc_is_not_a_round_corner() {
+        all_fixes();
+        let r = 3.0;
+        let e = r * det::cos(PI / 4.0);
+        let tip = -r * 2f64.sqrt();
+        let drop = prism(
+            -1.0,
+            6.0,
+            (e, -e),
+            &[
+                Piece::Arc(0.0, 0.0, r, -PI / 4.0, 5.0 * PI / 4.0),
+                Piece::To(0.0, tip),
+                Piece::To(e, -e),
+            ],
+        );
+        let plate = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 4.0]).unwrap();
+        let x = crate::boolean::boolean(plate, drop, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = volume(&x);
+        assert!(offset_solid(&x, 4.0, true).is_err());
+        assert!(rel(volume(&x), before) < 1e-12);
+    }
+
     /// A through hole's rim with a 2 x 2 x 2 boss on the top 3.5 from the hole's axis, grown by
     /// 4: the boss is within the distance of the dimple over the rim (its offset reaches into
     /// it), so the dimple is not the space the rim leaves alone and the hole is not this event's.

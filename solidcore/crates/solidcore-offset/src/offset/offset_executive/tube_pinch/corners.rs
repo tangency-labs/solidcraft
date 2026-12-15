@@ -244,6 +244,12 @@ fn pinched_corner(k: &Kernel, b: &Brep, w: FaceId, d: f64, tol: f64) -> Result<O
         if u0.dot(u1) <= -1.0 + 1e-6 {
             return Ok(None);
         }
+        // the wall is the minor arc between its ends (a round corner, not a teardrop's major
+        // arc): its middle's direction from the axis lies between the ends' directions, on the
+        // side of their sum (sharp_corner, short_arc and the torus's turn all take that arc)
+        if r_at.dot(u0 + u1) <= 0.0 {
+            return Ok(None);
+        }
     }
     let corner = Corner {
         wall: w,
@@ -266,8 +272,14 @@ fn clear(k: &Kernel, b: &Brep, corner: &Corner, d: f64, tol: f64) -> Result<bool
     let own = |f: FaceId| f == corner.wall || corner.sides.contains(&f) || corner.ends.contains(&f);
     for rim in &corner.rims {
         let (c, a) = (rim.centre, rim.out);
-        let near = column(c, a, rho + d + tol, h_star - d - tol, 2.0 * d + tol);
-        let col = column(c, a, rho + tol, h_star - d - tol, tol);
+        // the region the corner changes lies between its arc and the sharp corner K, at most
+        // |K - C| = rho / cos(phi / 2) from the axis (phi the arc's turn), not rho
+        let (Some(u0), Some(u1)) = (radial(rim.ends[0], c, a), radial(rim.ends[1], c, a)) else {
+            return Ok(false);
+        };
+        let reach = sharp_corner(c, rho, u0, u1).distance(c).max(rho);
+        let near = column(c, a, reach + d + tol, h_star - d - tol, 2.0 * d + tol);
+        let col = column(c, a, reach + tol, h_star - d - tol, tol);
         for f in bp1::faces(b, None)? {
             if own(f) {
                 continue;
