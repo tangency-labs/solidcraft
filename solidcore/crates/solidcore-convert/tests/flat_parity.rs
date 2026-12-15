@@ -246,7 +246,7 @@ fn one(name: &str, record: &Record, trusted: bool, fixes: UpstreamFixes, t: &mut
     z.as_object_mut().unwrap().remove("version");
     // `PARITY_DUMP=<dir>` and `PARITY_ONLY=<part of a name>`: both records written there
     if let (Ok(dir), Ok(only)) = (std::env::var("PARITY_DUMP"), std::env::var("PARITY_ONLY")) {
-        if name.contains(&only) {
+        if name.contains(&only.replace('\\', "/")) {
             let stem = name.replace(['/', ':'], "_");
             std::fs::write(format!("{dir}/{stem}.in.json"), a.to_string()).unwrap();
             std::fs::write(format!("{dir}/{stem}.out.json"), z.to_string()).unwrap();
