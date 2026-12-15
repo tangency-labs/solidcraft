@@ -186,7 +186,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let metadata = app.session.doc.metadata.clone();
     let title = solidcraft_ui_text::tr_label("Design Properties");
-    let window = ui_kit::Window::new(egui::Id::unique("sc_design_properties"), "settings", title).fields();
+    let window = ui_kit::Window::new(egui::Id::unique("sc_design_properties"), "settings", title).holds_keys().fields();
     let (pivot, at) = crate::shell::floating_editor_anchor(app, ctx);
     let window = window.placed(pivot, at);
     let (closed, action) = window.show(ctx, true, |ui| {
@@ -452,7 +452,7 @@ fn show_measuring(app: &mut SolveApp, ctx: &egui::Context) {
         None => tr!(app, "ui.properties.measuring").to_string(),
     };
     let (closed, action) =
-        ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
+        ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).holds_keys().actions("", "ui.close", None).show(ctx, true, |ui| {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui_kit::text(ui, &text, ui_kit::Text::Note("measuring"));
@@ -789,7 +789,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let mut copied = false;
     let heading = window_title(&title, &v);
     let (closed, action) =
-        ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
+        ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).holds_keys().actions("", "ui.close", None).show(ctx, true, |ui| {
             // Each value copies itself as shown, unit and all, when clicked (#12218).
             for (label, value) in &rows {
                 let label = solidcraft_ui_text::tr_label(label);

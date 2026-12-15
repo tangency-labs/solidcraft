@@ -1263,6 +1263,41 @@ pub struct Window<'a> {
     left_slot: bool,
     wrap_actions: bool,
     page_header_in_titlebar: bool,
+    holds_keys: bool,
+}
+
+/// The window that has the keyboard ([`Window::holds_keys`]) and the frame it last drew in.
+#[derive(Clone, Copy)]
+struct KeyOwner {
+    window: egui::Id,
+    frame: u64,
+}
+
+fn key_owner_slot() -> egui::Id {
+    egui::Id::unique("sc_window_key_owner")
+}
+
+/// Keep [`KeyOwner`] for a window drawn this frame at `rect` on `layer`. The window takes the
+/// keyboard when it opens and when a press lands on it; it gives the keyboard up when a press
+/// lands outside it on anything but a popup (its own lists and menus open in popups).
+fn note_key_owner(ctx: &egui::Context, window: egui::Id, layer: egui::LayerId, rect: egui::Rect) {
+    let frame = ctx.cumulative_frame_nr();
+    let seen_slot = window.with("sc_window_keys_seen");
+    let seen: Option<u64> = ctx.data(|d| d.get_temp(seen_slot));
+    ctx.data_mut(|d| d.insert_temp(seen_slot, frame));
+    let opened = seen.is_none_or(|last| frame.saturating_sub(last) > 1);
+    let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
+    let pressed_on = press.and_then(|at| ctx.layer_id_at(at));
+    let on_this = press.is_some_and(|at| rect.contains(at)) && pressed_on == Some(layer);
+    let on_a_popup = pressed_on.is_some_and(|l| matches!(l.order, egui::Order::Foreground | egui::Order::Tooltip));
+    let mine = ctx.data(|d| d.get_temp::<KeyOwner>(key_owner_slot())).is_some_and(|owner| owner.window == window);
+    if opened || on_this {
+        ctx.data_mut(|d| d.insert_temp(key_owner_slot(), KeyOwner { window, frame }));
+    } else if mine && press.is_some() && !on_a_popup {
+        ctx.data_mut(|d| d.remove::<KeyOwner>(key_owner_slot()));
+    } else if mine {
+        ctx.data_mut(|d| d.insert_temp(key_owner_slot(), KeyOwner { window, frame }));
+    }
 }
 
 impl<'a> Window<'a> {
@@ -1289,7 +1324,24 @@ impl<'a> Window<'a> {
             left_slot: false,
             wrap_actions: false,
             page_header_in_titlebar: false,
+            holds_keys: false,
         }
+    }
+
+    /// A window that is not about the view behind it (Preferences, About, a report): while it is
+    /// the window in use, keys that nothing in it takes do not reach the view (#33290). It is in
+    /// use from when it opens, or a press lands on it, until a press lands elsewhere or it
+    /// closes. Command forms leave this off: their keys still turn the view they work on.
+    pub fn holds_keys(mut self) -> Self {
+        self.holds_keys = true;
+        self
+    }
+
+    /// Whether a [`Self::holds_keys`] window is the window in use, so the view's keys are not
+    /// the view's.
+    pub fn has_keys(ctx: &egui::Context) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data(|d| d.get_temp::<KeyOwner>(key_owner_slot())).is_some_and(|owner| frame.saturating_sub(owner.frame) <= 1)
     }
 
     /// Pin the card at `align` of the screen, `offset` away (it then no longer moves).
@@ -1622,6 +1674,9 @@ impl<'a> Window<'a> {
         });
         if let Some(shown) = &shown {
             solidcraft_ui_registry::publish_rect("dialog:window", shown.response.rect);
+            if self.holds_keys {
+                note_key_owner(ctx, self.id, shown.response.layer_id, shown.response.rect);
+            }
             if let Some(before) = before.filter(|state| state.pivot_pos.is_some() && state.size.is_some()) {
                 // `Area::end` re-derived the response around the old centre with the new size;
                 // the card itself drew from the top-left it had, and that is the corner to keep.

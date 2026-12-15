@@ -212,6 +212,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut report: Option<String> = None;
     let mut delete: Option<Option<String>> = None;
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_crash_reports"), "bug_report", solidcraft_ui_text::tr_label("Crash Reports"))
+        .holds_keys()
         .cards(2.0)
         .actions("", tr!("ui.close"), None)
         .show(ctx, true, |ui| {

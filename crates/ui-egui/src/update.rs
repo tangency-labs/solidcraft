@@ -1145,8 +1145,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let id = egui::Id::unique("sc_update");
     let mut also_download = false;
-    let (closed, answer) =
-        ui_kit::Window::new(id, "update", tr!("update.title")).cards(1.7).actions(ok, cancel, apply).wrap_actions().show(ctx, true, |ui| {
+    let (closed, answer) = ui_kit::Window::new(id, "update", tr!("update.title"))
+        .holds_keys()
+        .cards(1.7)
+        .actions(ok, cancel, apply)
+        .wrap_actions()
+        .show(ctx, true, |ui| {
             ui_kit::text(ui, &tr!("update.available", version = release.version()), ui_kit::Text::Report("available", false));
             ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
             ui_kit::list_frame(ui, "release_notes", |ui| {
@@ -1276,8 +1280,11 @@ fn show_check_status(app: &mut SolveApp, ctx: &egui::Context) {
         }
     };
     let id = egui::Id::unique("sc_update");
-    let (closed, action) =
-        ui_kit::Window::new(id, "update", tr!("update.check_for_updates")).cards(1.7).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
+    let (closed, action) = ui_kit::Window::new(id, "update", tr!("update.check_for_updates"))
+        .holds_keys()
+        .cards(1.7)
+        .actions("", tr!("ui.close"), None)
+        .show(ctx, true, |ui| {
             ui_kit::text(ui, &message, ui_kit::Text::Report("check_status", warning));
             ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
         });

@@ -211,6 +211,7 @@ fn connect(app: &mut SolveApp, ctx: &egui::Context) {
     let mut picked: Option<(&'static str, std::path::PathBuf)> = None;
     let (closed, action) =
         ui_kit::Window::new(egui::Id::unique("sc_connect_assistants"), "help", solidcraft_ui_text::tr_label("Connect AI assistants"))
+            .holds_keys()
             .cards(2.0)
             .actions("", "ui.close", None)
             .show(ctx, true, |ui| {
@@ -335,6 +336,7 @@ fn about(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_about"), "help", solidcraft_ui_text::tr_label("About SolidCraft"))
+        .holds_keys()
         .cards(2.0)
         .actions("", "ui.close", None)
         .show(ctx, true, |ui| {

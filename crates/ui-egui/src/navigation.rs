@@ -659,12 +659,16 @@ pub(crate) struct KeyHold {
     since: f64,
 }
 
-/// A menu, the command box or a focused widget has the keyboard, so the view keys are not ours.
+/// A menu, the command box, a system window in use or a focused widget has the keyboard, so the
+/// view keys are not ours.
 fn view_keys_blocked(app: &SolveApp, ctx: &egui::Context, canvas: Option<egui::Id>) -> bool {
     (app.prefs_window.shell.open && app.prefs_window.shell.section == crate::prefs::PAGE_LAYOUT)
         || (egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx))
         || app.viewport.context_menu.is_some()
         || app.ui.palette_open
+        // A system window in use, or a modal one, keeps the keys nothing in it takes (#33290).
+        || crate::ui_kit::Window::has_keys(ctx)
+        || ctx.memory(|m| m.top_modal_layer().is_some())
         || ctx.memory(|m| m.focused().is_some_and(|focused| Some(focused) != canvas))
         || ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")).is_some())
 }
@@ -7864,6 +7868,60 @@ mod view_key_tests {
             }
         }
         assert!(crate::keymap::RESERVED.contains(&crate::keymap::key_name(egui::Key::Num8, egui::Modifiers::COMMAND).as_str()));
+    }
+
+    /// #33290: with Preferences open and nothing in it focused, the arrows and PageUp do not turn
+    /// or zoom the view behind it. A click on the window's page list keeps it so; a click back in
+    /// the view hands the keys to the view while Preferences stays open; a click on Preferences
+    /// takes them again; and closing it gives them back.
+    #[test]
+    fn view_keys_stay_out_of_the_view_while_preferences_is_in_use() {
+        let mut h = Harness::new();
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "front"}})).unwrap();
+        h.frames(3);
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "the view turns with no window open: {yaw}");
+        crate::toolbar::FileAction::Settings.run(&mut h.app);
+        h.frames(3);
+        assert!(h.app.prefs_window.shell.open);
+        assert!(h.ctx.memory(|m| m.focused().is_none()), "nothing in Preferences has the keyboard focus");
+        let still = |h: &mut Harness, why: &str| {
+            let distance = h.app.cam.distance;
+            for key in ["ArrowLeft", "ArrowUp", "PageUp", "Minus"] {
+                let (yaw, pitch) = turned(h, json!({"key": key}));
+                assert!(yaw.abs() < 1e-9 && pitch.abs() < 1e-9 && h.app.cam.distance == distance, "{why}: {key} moved the view");
+            }
+        };
+        still(&mut h, "Preferences just opened");
+        let window = h.ctx.memory(|m| m.area_rect(crate::prefs::window_id())).expect("Preferences is drawn");
+        h.step(&json!({"click": [window.left() + 40.0, window.center().y]})).unwrap();
+        h.frames(2);
+        still(&mut h, "after a click on its page list");
+        // A point of the view that Preferences does not cover.
+        let view = h.app.viewport.rect.expect("the view is drawn");
+        let beside = egui::pos2((window.right() + view.right()) / 2.0, window.center().y);
+        let below = egui::pos2(window.center().x, (window.bottom() + view.bottom()) / 2.0);
+        let free = [beside, below]
+            .into_iter()
+            .find(|at| {
+                view.contains(*at) && !window.contains(*at) && h.ctx.layer_id_at(*at).is_none_or(|layer| layer.order == egui::Order::Background)
+            })
+            .expect("the view shows beside or below Preferences");
+        h.step(&json!({"click": [free.x, free.y]})).unwrap();
+        h.frames(2);
+        assert!(h.app.prefs_window.shell.open, "the click in the view leaves Preferences open");
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "a click in the view gives it the keys back: {yaw}");
+        h.step(&json!({"click": [window.left() + 40.0, window.center().y]})).unwrap();
+        h.frames(2);
+        still(&mut h, "after a click back on Preferences");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(3);
+        assert!(!h.app.prefs_window.shell.open, "Escape closes Preferences");
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "closed, the view has the keys: {yaw}");
     }
 
     /// #17931: with the Browser holding the keyboard (its last click was on a row) the plain arrows
