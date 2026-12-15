@@ -2244,6 +2244,189 @@ fn strip_region(
     })
 }
 
+/// Not upstream: whether face `f` of `source`, which [`classify_remaining`] could not place
+/// in a region of `opposite` (every edge point it tried lies on `opposite`'s boundary), lies
+/// on a face of `opposite` over its inside, the two a coincident pair that `operation`
+/// deletes ([`coincident_keep`]). Two balls that overlap by less than the intersection
+/// tolerance meet in a lens whose two caps lie within the tolerance of each other everywhere:
+/// each cap's one edge, the rim, is on the other ball, and so is every point of it. Read as a
+/// coincident pair bounding material on opposite sides, the intersection and the union delete
+/// both caps, the intersection leaving nothing (a lens thinner than the tolerance) and the
+/// union the two balls joined at the rim; left unclassified, both stayed with no material
+/// between them and the result was refused (`ResultBoundsNoMaterial`).
+///
+/// The face is sampled at points stepped into it from its edges (a twentieth, three
+/// twentieths and three tenths of its extent; a step that leaves the face is skipped). Every
+/// sample must classify to a face of `opposite` whose normal there is within
+/// [`crate::query::edge::SECTOR_CLEAR_ANGLE`] of the face's, read as the face use pointing
+/// the same way, and the pair must read as deleted; at least one sample must. Anything else
+/// (a sample in a region, on an edge or a vertex, a normal not parallel, a pair kept) leaves
+/// the face unclassified, as before: a kept pair needs the coincidence repair to keep one of
+/// the two, which this does not do.
+///
+/// # Errors
+///
+/// A cancellation or an unported step of the classifications and evaluations.
+fn on_boundary_pair_deleted(
+    source_k: &Kernel,
+    opposite_k: &Kernel,
+    query: &BrepQuery<'_>,
+    source: &Brep,
+    f: FaceId,
+    opposite: &mut Brep,
+    operation: BooleanOperation,
+) -> Result<bool> {
+    use crate::geom::global_solver::SolverOperation;
+    use crate::intersect::point_class::PointClassification;
+    use crate::nurbs::knots::Side;
+    use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Intersection | BooleanOperation::Difference
+    ) {
+        return Ok(false);
+    }
+    let edges = traverser::face_edges(source, f)?;
+    // the face's extent, from points along its edges
+    let mut extent = Extent3d::new();
+    for &e in &edges {
+        let record = source.edge(e)?;
+        let Some(curve) = record.curve.as_ref() else {
+            continue;
+        };
+        for ii in 0..=8u32 {
+            let p =
+                curve.evaluate_point(source_k, record.interval.evaluate(f64::from(ii) / 8.0))?;
+            extent.add_point(p);
+        }
+    }
+    let size = if extent.is_defined() {
+        (extent.max() - extent.min()).length()
+    } else {
+        0.0
+    };
+    if !(size.is_finite() && size > 0.0) {
+        return Ok(false);
+    }
+    let cos_clear = det::cos(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    let options = StepOffOptions {
+        ok_to_make_uv_trim_curve: false,
+        ..StepOffOptions::default()
+    };
+    let mut scratch = source.clone_sharing_surface_caches();
+    let mut deleted = false;
+    for &e in &edges {
+        let Some(edgeuse) = edge::edgeuse_of_face(source, e, Some(f))? else {
+            continue;
+        };
+        let Some(source_fu) = eu::faceuse(source, edgeuse)? else {
+            continue;
+        };
+        let record = source.edge(e)?;
+        let (interval, tau) = (record.interval, record.tolerance);
+        for t in [0.25, 0.5, 0.75] {
+            for fraction in [0.05, 0.15, 0.3] {
+                let Some(q) = ignored(evaluate_binormal_step_off(
+                    source_k,
+                    &mut scratch,
+                    edgeuse,
+                    interval.evaluate(t),
+                    fraction * size,
+                    &options,
+                ))?
+                else {
+                    continue;
+                };
+                let mut pc = PointClassification::new(tau);
+                let at = ignored(point_3d_classify_at(
+                    source_k,
+                    &mut scratch,
+                    f,
+                    q.point,
+                    tau,
+                    true,
+                    &mut pc,
+                    Point3dClassifyOptions::default(),
+                ))?
+                .flatten();
+                if at.is_none() || pc.point_class() != PointClassType::Face {
+                    continue;
+                }
+                let Some(located) = ignored(p1::classify_point_editing_disabled(
+                    opposite_k,
+                    query,
+                    opposite,
+                    q.point,
+                    crate::math::EFF_ZERO,
+                    true,
+                ))?
+                else {
+                    return Ok(false);
+                };
+                let (PointClassType::Face, Some(EntityRef::Face(g))) =
+                    (located.point_class(), located.object())
+                else {
+                    return Ok(false);
+                };
+                let Some(surface) = opposite.face(g)?.surface.as_ref() else {
+                    return Ok(false);
+                };
+                let domain = surface.natural_uv_domain_with_nurb(opposite_k)?;
+                let drop = surface.drop_point::<NoObject>(
+                    opposite_k,
+                    q.point,
+                    &domain,
+                    &DropPointOptions {
+                        operation: SolverOperation::Normalize,
+                        ..DropPointOptions::default()
+                    },
+                )?;
+                if !drop.success {
+                    return Ok(false);
+                }
+                let normal = surface
+                    .evaluate_normal(opposite_k, drop.result_uv, Side::Left, Side::Left)?
+                    .unitize_or_z();
+                let source_normal = q.face_normal.unitize_or_z();
+                let along = normal.dot(source_normal);
+                if along.is_nan() || along.abs() < cos_clear {
+                    return Ok(false);
+                }
+                // the face use of `g` whose normal points the way the source face use's does
+                let (fu_a, fu_b) = face::faceuses(opposite, g)?;
+                let wanted = if along > 0.0 {
+                    OrientType::Same
+                } else {
+                    OrientType::Opposite
+                };
+                let mut found = None;
+                for fu in [fu_a, fu_b].into_iter().flatten() {
+                    if eu::faceuse_orientation(opposite, fu)? == wanted {
+                        found = Some(fu);
+                    }
+                }
+                let Some(opposite_fu) = found else {
+                    return Ok(false);
+                };
+                let pf_regions = region_pair(source, source_fu)?;
+                let of_regions = region_pair(opposite, opposite_fu)?;
+                let first_equal = void(source, pf_regions.0)? == void(opposite, of_regions.0)?;
+                let second_equal = void(source, pf_regions.1)? == void(opposite, of_regions.1)?;
+                let same_side = first_equal && second_equal;
+                let non_solid = first_equal && !second_equal;
+                if coincident_keep(operation, same_side, non_solid, None) != Some(false) {
+                    return Ok(false);
+                }
+                deleted = true;
+            }
+        }
+    }
+    Ok(deleted)
+}
+
 fn classify_remaining(
     kernels: &BooleanKernels<'_>,
     primary: &mut Brep,
@@ -2358,6 +2541,28 @@ fn classify_remaining(
                 }
             }
             let Some(region) = region else {
+                // Not upstream: a face whose every edge point lies on `opposite`'s boundary
+                // and whose inside lies on a face of `opposite` within the tolerance, the two
+                // a coincident pair the operation deletes (`on_boundary_pair_deleted`).
+                if on_boundary_pair_deleted(
+                    source_k, opposite_k, &query, source, f, opposite, operation,
+                )? {
+                    if reverse {
+                        traverser::collect_faces(
+                            source_k,
+                            source,
+                            source_marks,
+                            Some(f),
+                            mark,
+                            &mut collected,
+                            None,
+                            None,
+                        )?;
+                        faces.other_delete.extend(collected);
+                    } else {
+                        faces.delete.extend(collected);
+                    }
+                }
                 continue;
             };
             if reverse {
