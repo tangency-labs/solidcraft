@@ -146,7 +146,14 @@ preserves its physical size; an existing millimetre expression can still show `m
 an unchanged field cannot reinterpret it. Computed sizes and tolerances keep their full
 precision when written back into editable fields, independently of display precision.
 
-Parameters export to and import from CSV or JSON (`parameters.export`, `parameters.import`).
+By default, `parameters.export` writes user parameters to CSV or JSON for `parameters.import`.
+For a report that also includes sketch dimensions, named driven dimensions and feature inputs,
+call `parameters.export` with `{"include_model": true}`. Add `"format": "json"` for JSON.
+Each row then includes its `source` (`user`, `sketch`, `driven` or `feature`), its `owner` (the
+sketch or feature name) and its `input` label where applicable. The value uses the row's unit.
+A driven dimension shows `(driven)` as its expression and gives its measured value. Import
+reads user parameters and cannot recreate sketches or features from this report.
+
 In a CSV, a value that a spreadsheet would run as a formula is written with a `'` before it, so the
 spreadsheet shows it as text. That is a value that starts with `=`, `+`, `-` or `@`, their full-width
 forms, a tab or a line break, after any spaces and `'`; a plain number such as `-5` is left as it is.
