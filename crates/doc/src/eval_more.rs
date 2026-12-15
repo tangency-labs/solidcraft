@@ -6,6 +6,7 @@ use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
 use cad_geom::det::DetMath;
+use cad_geom::plane_geom::FaceOntoPlane;
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
@@ -103,7 +104,6 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
             let tp = doc.resolve_plane_in(vals, target, 0, f.component, Some(st))?;
-            let tn = tp.normal();
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             // Each face moved is a step of the body's lineage, as Offset Face's is: without it no face of
@@ -112,12 +112,18 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             for p in faces {
                 let n = planar_normal_at(&b.body, p.0)
                     .ok_or_else(|| DocError::Invalid("not supported yet: replacing a face that is not planar".into()))?;
-                if n.dot(tn).abs() < 1.0 - 1e-9 {
-                    return Err(DocError::Invalid("not supported yet: a target that is not parallel to the face".into()));
-                }
-                let d = (tp.origin - p.0).dot(n);
-                if d.abs() > 1e-9 {
-                    b = Traced::step(kernel::offset_faces(&b.body, &[p.0], d)?, &[&b]);
+                // A parallel target moves the face along its normal (Offset Face); a target at an
+                // angle turns it, then moves it, onto the plane (Transform Face's kernel call).
+                match cad_geom::plane_geom::face_onto_plane(p.0, n, &tp) {
+                    Some(FaceOntoPlane::Offset(d)) => {
+                        if d.abs() > 1e-9 {
+                            b = Traced::step(kernel::offset_faces(&b.body, &[p.0], d)?, &[&b]);
+                        }
+                    }
+                    Some(FaceOntoPlane::Turn { origin, axis, angle, translate }) => {
+                        b = Traced::step(kernel::transform_face(&b.body, p.0, translate, origin, axis, angle)?, &[&b]);
+                    }
+                    None => return Err(DocError::Invalid("not supported yet: replacing a face that is not planar".into())),
                 }
             }
             if let Some(slot) = st.bodies.get_mut(i) {
@@ -502,10 +508,13 @@ fn rib_tool(
     let chord = (b - a).normalized().ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
     let tol = 1e-7 * (1.0 + reach);
     let normal = ss.plane.normal();
-    // Whether `q`, moved `off` along the sketch normal (across the wall's thickness), is in a body.
+    // Whether `q`, moved `off` along the sketch normal (across the wall's thickness), is in a body:
+    // the bodies' meshes' own answer, each ray testing only the triangles whose boxes it may meet,
+    // not every triangle of every body for every point (#28136).
+    let insides: Vec<_> = meshes.iter().map(|m| m.inside_index()).collect();
     let inside = |q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
-        meshes.iter().any(|m| m.contains(w))
+        insides.iter().any(|m| m.contains(w))
     };
     // Where the body begins and ends again from `q` along `d` (a unit direction in the plane),
     // up to `limit`: the ray's crossings of the bodies' surfaces, with the first beyond `limit`,
@@ -1705,6 +1714,15 @@ pub(super) fn replay_sheet_fold(
 }
 
 impl Document {
+    /// The rule of the sheet an edge flange on `edges` would stand on, found as its build finds
+    /// the sheet: the named `body`, else the sheet with a free edge at the first pick, in
+    /// `component`. `None` where the build finds no sheet either (it says why).
+    pub fn flange_sheet_rule(&self, st: &ModelState, body: Option<&str>, edges: &[crate::FlangeEdge], component: u64) -> Option<String> {
+        let body = body.map(|b| crate::BodyName(b.to_owned()));
+        let at = surface_sheet_at(self, st, &body, None, edges.first().map(|e| e.point.0), component)?;
+        st.surface_sheets.get(at).map(|sheet| sheet.rule.clone())
+    }
+
     /// The gap Recognize reads from body `mb` for a rule `rule` made from it (#24293): the widest
     /// gap its flanges stand apart at their closed corners that cuts none of them back, where that
     /// is less than the rule's own (see [`crate::recognized_gap`]).
@@ -1814,6 +1832,8 @@ fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
     // What the body's faces were made for, as the sheet last built it.
     let prev = std::mem::take(&mut sk.parts);
     let solid = sk.build()?;
+    // Built from the sheet, the body is at the sheet's size again.
+    sk.scaled = None;
     let b = st.bodies.iter_mut().find(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
     let lineage = crate::lineage::SheetBefore::of(b, &prev).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &solid));
     replace_traced_sheet_body(b, solid, lineage, &sk.frames);
@@ -2287,6 +2307,7 @@ pub(super) fn sheet_eval(
             if !corners.is_empty() {
                 let prev = std::mem::take(&mut sk.parts);
                 let solid = sk.build()?;
+                sk.scaled = None;
                 let mut built = st.body(&before.body).cloned().ok_or_else(|| DocError::reselect(&before.body))?;
                 let depth = built.names.depth().unwrap_or(0).saturating_add(1);
                 let lineage =
@@ -2442,7 +2463,22 @@ pub(super) fn sheet_eval(
                 found.push((edge, before.hole_corners(&whole, &edge)));
             }
             let n0 = sk.sheet.panels.len();
-            for (edge, corners) in found {
+            for ((edge, corners), p) in found.into_iter().zip(edges) {
+                // An end at a bend across the edge: the hem stops where the bend starts (#29606).
+                let back = sk.bend_setbacks_at_ends(&edge);
+                if back.iter().any(|&s| s > 1e-9) {
+                    append_warning(
+                        warning,
+                        format!(
+                            "the hem on the edge at ({:.3}, {:.3}, {:.3}) {} ({:.3} mm short of the edge's end)",
+                            p.0.x,
+                            p.0.y,
+                            p.0.z,
+                            crate::HEM_STOPS_AT_BEND,
+                            back[0].max(back[1])
+                        ),
+                    );
+                }
                 sk.add_hem_on(edge, corners, l, g, *flip)?;
             }
             tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], 0.0));

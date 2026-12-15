@@ -1449,12 +1449,16 @@ fn edge_geom(
 fn edge_curves(body: Option<&crate::ModelBody>, e: usize) -> Vec<WireCurve> {
     let Some(body) = body.filter(|b| !b.body.is_mesh()) else { return Vec::new() };
     let Ok(record) = crate::kernel::brep_record(&body.body) else { return Vec::new() };
-    record
-        .edges
-        .get(e)
-        .filter(|edge| !matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::SurfaceIntersection { .. }))
-        .map(|edge| vec![WireCurve { curve: edge.parameters().clone(), interval: edge.interval }])
-        .unwrap_or_default()
+    let Some(edge) = record.edges.get(e) else { return Vec::new() };
+    if matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::SurfaceIntersection { .. }) {
+        return Vec::new();
+    }
+    if matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::Circle { .. })
+        && let Some(interval) = solidcraft_kernel::curves::edge_curve_interval(edge)
+    {
+        return vec![WireCurve { curve: edge.curve.clone(), interval }];
+    }
+    vec![WireCurve { curve: edge.parameters().clone(), interval: edge.interval }]
 }
 
 /// Where a body edge meets a sketch plane.
@@ -1559,7 +1563,7 @@ fn first_hits(
 fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>, tol: f64) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
     let (mut wires, mut exact): (Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>) = (Vec::new(), Vec::new());
     for (curve, interval) in curves {
-        let pts = crate::kernel::PathPiece::Segs(crate::kernel::curve_path(&curve, interval)?).points();
+        let pts = crate::kernel::piece_points(&crate::kernel::PathPiece::Spans(crate::kernel::curve_path(&curve, interval)?));
         if pts.is_empty() {
             continue;
         }
@@ -6405,7 +6409,7 @@ mod exact_loop_tests {
     fn a_curved_edge_read_as_a_line_off_its_vertex_still_closes_its_face() {
         use solidcraft_kernel::api::record::brep as rec;
         let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
-        let mut brep = solid.record().clone();
+        let mut brep = solid.try_record().unwrap().clone();
         let point = |r: &rec::Brep, v: u32| {
             let p = r.vertices[v as usize].point;
             Vec3::new(p[0], p[1], p[2])
@@ -7076,5 +7080,107 @@ mod projection_cache_tests {
         assert!(cache.get(&lookup_huge).is_none());
         assert!(cache.get(&lookup_b).is_some());
         assert!(cache.get(&lookup_c).is_some());
+    }
+
+    /// An included closed circular model edge whose seam vertex does not lie on its `Curve::Circle`
+    /// frame's `+x` axis must keep its own start parameter so construction geometry along it (at
+    /// `t = 0` and along the loop) stays at the edge's vertex rather than shifting to `+x`.
+    #[test]
+    fn included_closed_circular_edge_preserves_vertex_start_for_construction_point() {
+        use solidcraft_kernel::api::record::brep::Curve;
+
+        let mut doc = Document::new("closed circular edge start");
+        doc.add_feature(
+            crate::FeatureKind::Cylinder {
+                base: crate::point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "10".into(),
+                height: "10".into(),
+                operation: crate::Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("Cyl1"),
+        )
+        .unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let mut state = (*model.state()).clone();
+
+        let mut record = crate::kernel::brep_record(&state.bodies[0].body).unwrap();
+        let (edge_vertex, x_axis_pt, mid_pt) = {
+            let vertices = &record.vertices;
+            record
+                .edges
+                .iter_mut()
+                .find_map(|e| {
+                    if e.vertices[0] != e.vertices[1] {
+                        return None;
+                    }
+                    let vtx = Vec3::from(vertices[e.vertices[0] as usize].point);
+                    if (vtx.z - 10.0).abs() >= 1e-6 {
+                        return None;
+                    }
+                    assert!(e.nurbs.is_some(), "expected NURBS-backed cylinder rim edge");
+                    let len = crate::kernel::curves::arc_length(e.parameters(), Some(e.interval)).unwrap();
+                    let sample = crate::kernel::curves::point_at_arc_length(e.parameters(), Some(e.interval), false, 0.25 * len).unwrap();
+                    let Curve::Circle { frame, radius } = &mut e.curve else {
+                        return None;
+                    };
+                    // Rotate only the circle label frame 60° in-plane so the seam vertex is off `+x`
+                    // while keeping the exact NURBS curve, interval, vertices, and trims unchanged.
+                    let (x, y) = (Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
+                    let (c, s) = (0.5_f64, 0.75_f64.sqrt());
+                    let (nx, ny) = (x * c + y * s, y * c - x * s);
+                    frame.x_axis = [nx.x, nx.y, nx.z];
+                    frame.y_axis = [ny.x, ny.y, ny.z];
+                    let x_pt = Vec3::from(frame.origin) + nx * *radius;
+                    Some((vtx, x_pt, Vec3::from(sample.point)))
+                })
+                .expect("expected top closed circular edge on cylinder")
+        };
+        assert!((edge_vertex - x_axis_pt).len() > 5.0, "vertex={edge_vertex:?} x_axis={x_axis_pt:?}");
+
+        state.bodies[0].body = crate::kernel::Body::from_record(record).unwrap();
+        let vals = BTreeMap::new();
+        let src = LinkSource::Edge { body: "Body1".into(), at: mid_pt };
+        let resolved = cache_test_hooks::without_cache(|| resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Include, &src).unwrap());
+        assert!(
+            matches!(resolved.exact.as_slice(), [curves] if matches!(curves.as_slice(), [wc] if matches!(wc.curve, Curve::Circle { .. }))),
+            "{:?}",
+            resolved.exact
+        );
+
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let link_id = sk.add_link_with_wires(LinkKind::Include, resolved.source.clone(), &resolved.geom, &resolved.wires).unwrap();
+        sk.set_link_wire_curves(&link_id, &resolved.exact).unwrap();
+        let wire_id = sk.wires[0].id.clone();
+        let report = solidcraft_sketch::solve(&mut sk);
+        let ends = solidcraft_sketch::loose_ends(&sk);
+        state.sketches.push(std::sync::Arc::new(crate::SolvedSketch {
+            feature: 99,
+            name: "Sketch3D".into(),
+            plane: Plane::XY,
+            sketch: sk,
+            report,
+            profiles: Vec::new(),
+            profiles_3d: Vec::new(),
+            ends,
+        }));
+
+        let pts = crate::construct::along_path_points(
+            &doc,
+            &state,
+            &crate::construct::GeoRef::SketchCurve { sketch: 99, curve: wire_id },
+            false,
+            &[0.0, 0.25],
+        )
+        .unwrap();
+        assert_eq!(pts.len(), 2, "{pts:?}");
+        assert!(
+            (pts[0].1 - edge_vertex).len() < 1e-6,
+            "construction point at t=0 moved away from edge vertex: got={:?}, expected={edge_vertex:?}, x_axis={x_axis_pt:?}",
+            pts[0].1
+        );
+        assert!((pts[1].1 - mid_pt).len() < 1e-6, "construction point at t=0.25 drifted: got={:?}, expected={mid_pt:?}", pts[1].1);
     }
 }
