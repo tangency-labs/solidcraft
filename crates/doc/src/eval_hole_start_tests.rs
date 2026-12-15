@@ -593,8 +593,13 @@ fn face_decisions_use_the_cylinder_instead_of_its_display_facets() {
         assert_eq!(near[0].0, 5.0);
         assert_eq!(near[0].3, Vec3::X);
         let b = &state.bodies[0];
-        // A point on the wall is exactly zero from it, within the pick tolerance.
-        assert_eq!(nearest_object_face(b, Vec3::new(5.0, 0.0, 10.0), None), Some((0.0, near[0].2 as usize)));
+        // Analytically sqrt(5² + 0²) - 5 = 0. The closest-point surface
+        // evaluation and subtraction are floating point, so bit-exact zero is
+        // not required. Allow 16 machine epsilons at the largest coordinate
+        // scale (20 mm): 7.11e-14 mm, far below the pick tolerance.
+        let (distance, face) = nearest_object_face(b, Vec3::new(5.0, 0.0, 10.0), None).unwrap();
+        assert_eq!(face, near[0].2 as usize);
+        assert!(distance >= 0.0 && distance <= 16.0 * f64::EPSILON * 20.0, "distance {distance}");
         // Starting on the top cap, the ray passes that cap and reaches the bottom
         // exactly 20 below it, even when solid ray firing refuses the boundary start.
         let hit = ray_face(b, Vec3::new(0.0, 0.0, 20.0), -Vec3::Z).unwrap();
