@@ -4392,6 +4392,20 @@ fn holds_unsettled_expressions(d: &Document, top: u64, link: &DesignLink) -> boo
         })
 }
 
+/// A design saved with such links shows the values the linked designs give them when it opens,
+/// not only after Update Links: the links that hold expressions are read again here, as Update
+/// Links reads them. A link whose design cannot be read stays as it was, and Update Links says why.
+/// Neither an unsaved change nor a step to undo: the design looks as the linked designs say.
+pub(super) fn settle_old_links(s: &mut Session) {
+    let comps: Vec<u64> = s.doc.links.iter().filter(|(c, l)| holds_unsettled_expressions(&s.doc, **c, l)).map(|(c, _)| *c).collect();
+    if comps.is_empty() || comps.len() > 10_000 {
+        return;
+    }
+    if update_links(s, &json!({"components": comps})).is_ok() {
+        s.mark_saved();
+    }
+}
+
 /// Take the linked design's properties (`source`, its `metadata`, which Insert Design seeds a new
 /// component with) into `component`. A property that still has the value the link last took
 /// follows the design; one changed in this design stays, and the returned warnings name it when

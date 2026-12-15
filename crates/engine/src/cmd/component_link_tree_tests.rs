@@ -3235,7 +3235,7 @@ fn a_linked_quantity_reads_driven_dimensions_as_the_links_parameters_solve_them(
 /// linked design's parts, which this design's parameters work out. The source file has not
 /// changed, and Update Links still settles them: 2 x 500 + 50 = 1050 mm and CAB-500.
 #[test]
-fn update_links_settles_the_expressions_of_a_saved_old_link_whose_source_has_not_changed() {
+fn opening_settles_the_expressions_of_a_saved_old_link_and_update_links_keeps_them() {
     let dir = scratch("old-saved-link");
     let (unit, saved) = (dir.join("unit.sc"), dir.join("host.sc"));
     let mut source = Session::default();
@@ -3262,7 +3262,8 @@ fn update_links_settles_the_expressions_of_a_saved_old_link_whose_source_has_not
         let row = bom["rows"].as_array().unwrap().iter().find(|r| r["definition"] == "Cable").unwrap().clone();
         (row["part_number"].clone(), row["quantity"].clone())
     };
-    assert_eq!(listed(&mut reopened), (json!("CAB-3000"), json!(6050.0)), "the old state");
+    assert_eq!(listed(&mut reopened), (json!("CAB-500"), json!(1050.0)), "settled as the design opens");
+    assert!(!reopened.is_dirty(), "opening is no unsaved change");
     run(&mut reopened, "component.update_links", json!({}));
     assert_eq!(listed(&mut reopened), (json!("CAB-500"), json!(1050.0)));
 }
