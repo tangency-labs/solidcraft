@@ -26,6 +26,7 @@ use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::kernel::Kernel;
+use solidcore::query::api_queries::brep_bounding_box;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::p3::{brep_copy, collapse_proved_coincident_two_edge_faces};
@@ -527,7 +528,12 @@ impl Witnesses {
 /// itself: outside the other operand for a union and for the first operand of a difference,
 /// inside it for an intersection and for the second operand of a difference. Vertices on the
 /// other operand's boundary, or in a region the kernel is unsure of, prove nothing and are
-/// left out.
+/// left out. So are vertices outside the other operand's loose box (grown by their tolerance):
+/// the boolean leaves the operand there as it was, and reading them would cost every boolean
+/// a point location per vertex of both operands (a plate of many holes cut one more time).
+/// Not proved: an operand of more than one region whose internal face's vertex the merge
+/// removes would be refused by that vertex; the solid booleans that take witnesses expect a
+/// solid result of single-region operands.
 ///
 /// # Errors
 /// The vertex reads'.
@@ -544,7 +550,22 @@ fn boundary_witnesses(
     };
     let mut points = Vec::new();
     for (from, against, material) in pairs {
-        let candidates = vertices(k, from)?;
+        let reach = brep_bounding_box(k, against, false)?;
+        let (lo, hi) = (reach.min(), reach.max());
+        let candidates: Vec<([f64; 3], f64)> = vertices(k, from)?
+            .into_iter()
+            .filter(|&([x, y, z], tol)| {
+                x >= lo.x - tol
+                    && x <= hi.x + tol
+                    && y >= lo.y - tol
+                    && y <= hi.y + tol
+                    && z >= lo.z - tol
+                    && z <= hi.z + tol
+            })
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
         let located = locate_points_with_tolerances(k, against, &candidates);
         points.extend(
             candidates
