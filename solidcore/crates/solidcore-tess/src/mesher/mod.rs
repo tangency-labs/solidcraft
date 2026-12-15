@@ -290,6 +290,8 @@ pub(crate) struct Prepared {
     pub(crate) unsampled_edges: Vec<crate::RefusedEdge>,
     /// The edges kept to the strict rules though their faces are crowded.
     pub(crate) kept_strict: Vec<crate::RefusedEdge>,
+    /// The narrow bands' edges whose finer sampling failed ([`keep_narrow_faces_open`]).
+    pub(crate) kept_coarse: Vec<crate::RefusedEdge>,
     boundaries: Vec<Boundary>,
     /// How each face's pcurves map to its surface's parameters.
     params: Vec<surface::Params>,
@@ -328,6 +330,7 @@ fn plan_with_stations(
         mut nodes,
         unsampled_edges,
         kept_strict,
+        kept_coarse,
         mut boundaries,
         params,
         why,
@@ -769,6 +772,7 @@ fn plan_with_stations(
     let mut stats = PlanStats {
         unsampled_edges,
         kept_strict,
+        kept_coarse,
         ..PlanStats::default()
     };
     // A face no method plans is left out, named in the stats, and the rest of the body is
@@ -1054,7 +1058,7 @@ pub(crate) fn prepare(
             }
         });
     }
-    let gaps = keep_narrow_faces_open(b, &jobs, &rules, size_at, &mut nodes);
+    let (gaps, kept_coarse) = keep_narrow_faces_open(b, &jobs, &rules, size_at, &mut nodes);
     let kept_strict = relax_crowded_faces(b, &jobs, &rules, &gaps, &mut nodes);
     for (ei, e) in split_thin_loops(b, &mut nodes) {
         for &fi in edge_faces.get(ei).map_or(&[][..], Vec::as_slice) {
@@ -1138,6 +1142,7 @@ pub(crate) fn prepare(
         nodes,
         unsampled_edges,
         kept_strict,
+        kept_coarse,
         boundaries,
         params,
         why,
@@ -2738,9 +2743,10 @@ fn keep_narrow_faces_open(
     rules: &size::Rules,
     size_at: Option<size::SizeAt<'_>>,
     nodes: &mut [edges::Nodes],
-) -> Vec<f64> {
+) -> (Vec<f64>, Vec<crate::RefusedEdge>) {
     let reach = 2.0 * rules.tol;
     let gaps = edge_gaps(b, nodes, reach);
+    let mut kept = Vec::new();
     for (e, &gap) in gaps.iter().enumerate() {
         if gap >= reach || gap.is_nan() {
             continue;
@@ -2750,12 +2756,19 @@ fn keep_narrow_faces_open(
             tol: (gap * NARROW_SHARE).max(rules.tol * NARROW_FLOOR),
             ..*rules
         };
-        // An edge whose finer sampling fails keeps the nodes it has.
-        if let (Some(slot), Ok(n)) = (nodes.get_mut(e), edges::sample_edge_sized(b, e, &tight, h, size_at)) {
-            *slot = n;
+        // An edge whose finer sampling fails keeps the nodes it has (valid, only coarser than
+        // the band asks), named with why.
+        if let Some(slot) = nodes.get_mut(e) {
+            match edges::sample_edge_sized(b, e, &tight, h, size_at) {
+                Ok(n) => *slot = n,
+                Err(why) => kept.push(crate::RefusedEdge {
+                    edge: e,
+                    reason: why.to_string(),
+                }),
+            }
         }
     }
-    gaps
+    (gaps, kept)
 }
 
 /// Each face's edges, and each edge's faces (indexed by edge, `edges` long), built once.
