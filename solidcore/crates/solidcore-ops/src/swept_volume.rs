@@ -809,7 +809,7 @@ pub enum PathPiece {
 
 /// The swept volume of `body` along a tool path of straight slides and arcs, end to end, the body
 /// never turning: each piece's swept volume ([`swept_volume`]) from where the last one ended,
-/// united. An arc is swept exactly as the turn about its centre, which fills the same sets for a
+/// the pieces swept side by side on the session's threads, then united. An arc is swept exactly as the turn about its centre, which fills the same sets for a
 /// solid of revolution about a line along the arc's axis ([`kernel::slides_round_as_turned`]);
 /// an arc of any other body is refused by name. `body` is unchanged.
 ///
@@ -852,10 +852,14 @@ pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
             }
         };
         let checked = motion.checked().map_err(refused)?;
-        pieces.push(swept_volume(&at, &checked)?);
+        pieces.push((at.copy()?, checked.clone()));
         at.transform(&crate::affine::translation(checked.shift(reference))?)?;
     }
-    crate::boolean::union_all(pieces)
+    // each piece from where the last left the body: independent once placed, so swept side by
+    // side, then united at once
+    let swept =
+        crate::session::map_parallel(pieces, |(placed, motion)| swept_volume(&placed, &motion))?;
+    crate::boolean::union_all(swept)
 }
 
 /// The ball a body is, if it is one: every face on one sphere (the same centre and radius in
