@@ -2436,3 +2436,93 @@ fn closest_points_of_a_large_circle_and_a_large_sheet_are_the_closest() {
         }
     }
 }
+
+/// `Body::face_point_clear_of_edges` on a slab 40 by 30 by 0.5: the face's point nearest the
+/// pick when that is clear of its edges; a pick past the top face's edge comes back square
+/// across from it, `reach` in from that edge (to within the search's eighth of it); one past a
+/// corner comes back clear of both edges; on the narrow end face (0.5 across) the margin is half
+/// the room its middle has, a quarter of the thickness. Bad input is refused.
+#[test]
+fn a_face_point_clear_of_edges_keeps_the_margin_from_the_exact_edges() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 0.5]).unwrap();
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    let order = b.own_order();
+    let face_at = |p: [f64; 3]| {
+        (0..6)
+            .find(|&f| b.point_on_face(&order, f, p, 1e-9).unwrap().is_some())
+            .unwrap()
+    };
+    let top = face_at([20.0, 15.0, 0.5]);
+    let end = face_at([40.0, 15.0, 0.25]);
+    let reach = 1.0;
+    let clear = |f: usize, near: [f64; 3]| {
+        b.face_point_clear_of_edges(&order, f, near, reach)
+            .unwrap()
+            .unwrap()
+    };
+
+    // Clear already: the point itself.
+    let q = clear(top, [20.0, 15.0, 0.5]);
+    assert!(
+        q.iter()
+            .zip([20.0, 15.0, 0.5])
+            .all(|(a, b)| (a - b).abs() < 1e-9),
+        "{q:?}"
+    );
+    // Above the face, clear of its edges: dropped straight onto it.
+    let q = clear(top, [12.0, 7.0, 9.0]);
+    assert!(
+        q.iter()
+            .zip([12.0, 7.0, 0.5])
+            .all(|(a, b)| (a - b).abs() < 1e-9),
+        "{q:?}"
+    );
+
+    // 5 past the edge x = 40: back to x = 40 - reach, square across from the pick.
+    let q = clear(top, [45.0, 15.0, 0.5]);
+    assert!(
+        (40.0 - reach - reach / 8.0..=40.0 - reach).contains(&q[0]),
+        "{q:?}"
+    );
+    assert!(
+        (q[1] - 15.0).abs() < 1e-6 && (q[2] - 0.5).abs() < 1e-9,
+        "{q:?}"
+    );
+
+    // Past the corner (40, 30): clear of both edges there, on the face.
+    let q = clear(top, [45.0, 35.0, 0.5]);
+    assert!(q[0] <= 40.0 - reach && q[1] <= 30.0 - reach, "{q:?}");
+    assert!(
+        q[0] >= reach && q[1] >= reach && (q[2] - 0.5).abs() < 1e-9,
+        "{q:?}"
+    );
+
+    // The end face x = 40 is 0.5 across: its margin is a quarter of that, 0.125, from z = 0.5.
+    let q = clear(end, [40.0, 15.0, 3.0]);
+    let margin = 0.125;
+    assert!(
+        (q[0] - 40.0).abs() < 1e-9 && (q[1] - 15.0).abs() < 1e-6,
+        "{q:?}"
+    );
+    assert!(
+        (0.5 - margin - margin / 8.0..=0.5 - margin).contains(&q[2]),
+        "{q:?}"
+    );
+
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            b.face_point_clear_of_edges(&order, top, [0.0; 3], bad),
+            Err(Error::Argument)
+        );
+    }
+    assert_eq!(
+        b.face_point_clear_of_edges(&order, 6, [0.0; 3], reach),
+        Err(Error::Argument)
+    );
+    assert_eq!(
+        b.face_point_clear_of_edges(&order, top, [f64::NAN, 0.0, 0.0], reach),
+        Err(Error::Argument)
+    );
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+}

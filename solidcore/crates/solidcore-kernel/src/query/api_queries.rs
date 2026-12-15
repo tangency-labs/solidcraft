@@ -1247,6 +1247,119 @@ pub fn closest_to_members(
     })
 }
 
+/// How finely [`face_point_clear_of_edges`] narrows the stretch between a point too near the
+/// face's edges and one clear of them: to this share of the margin, so the point it gives is
+/// clear of the edges by the margin and no more than this share past it along that stretch.
+const CLEAR_POINT_SHARE: f64 = 0.125;
+
+/// The point of face `face` of B-rep `brep` (known as `id`) nearest `near` that keeps clear of
+/// the face's edges, so a pick there finds the face alone (not upstream). Clear means at least a
+/// margin from every edge of the face except its seams (which run between two sides of the face
+/// itself): `reach`, or on a face narrower than that, half the clearance of the roomiest of the
+/// face's interior samples ([`face::interior_line_samples`], the middle of each interior interval
+/// of the face's constant-V and constant-U lines), so a narrow face still has room. All on the
+/// exact surface, trims and edges ([`closest_to_members`]), never a tessellation.
+///
+/// The face's point nearest `near` when that is clear; else, from it toward the nearest clear
+/// sample, each step dropped back onto the face, the stretch is halved until it is no longer than
+/// [`CLEAR_POINT_SHARE`] of the margin, which gives a clear point `c`. The way from `c`'s nearest
+/// edge point to `c` runs into the face square to that edge; the same search from the face's
+/// point nearest `near` toward twice that way in from it gives the point the margin in from the
+/// edge straight across from the pick (a straight or smoothly curved edge), and when that far
+/// point is not clear (a corner between edges) `c` is the answer. `None` when no point of the
+/// face is clear of its edges.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a `reach` that is not finite and positive; those of
+/// [`closest_to_members`], the face's topology and its interior samples.
+pub fn face_point_clear_of_edges(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    face_id: FaceId,
+    near: Point3,
+    reach: f64,
+) -> Result<Option<Point3>> {
+    if !(reach.is_finite() && reach > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a clear point's reach is finite and positive",
+        ));
+    }
+    let mut edges = Vec::new();
+    for e in crate::topology::topology_traverser::face_edges(brep, face_id)? {
+        if !crate::topology::vertex::is_seam_edge(brep, e)? && !edges.contains(&e) {
+            edges.push(e);
+        }
+    }
+    let on_face = |k: &mut Kernel, b: &mut Brep, p: Point3| {
+        closest_to_members(k, b, id, &[face_id], &[], Probe::Point(p)).map(|c| c.on_members)
+    };
+    // The distance from `p` to the face's edges and the edge point nearest it.
+    let clearance = |k: &mut Kernel, b: &mut Brep, p: Point3| -> Result<(f64, Point3)> {
+        if edges.is_empty() {
+            return Ok((f64::INFINITY, p));
+        }
+        closest_to_members(k, b, id, &[], &edges, Probe::Point(p))
+            .map(|c| (c.distance, c.on_members))
+    };
+    let start = on_face(k, brep, near)?;
+    let (at_start, _) = clearance(k, brep, start)?;
+    if at_start >= reach {
+        return Ok(Some(start));
+    }
+    let mut samples = Vec::new();
+    let mut room = at_start;
+    for s in face::interior_line_samples(k, brep, face_id, 0.5)? {
+        let (c, _) = clearance(k, brep, s)?;
+        room = room.max(c);
+        samples.push((s, c));
+    }
+    if room.is_nan() || room <= 0.0 {
+        return Ok(None);
+    }
+    let margin = reach.min(0.5 * room);
+    if at_start >= margin {
+        return Ok(Some(start));
+    }
+    let Some(sample) = samples
+        .iter()
+        .filter(|(_, c)| *c >= margin)
+        .map(|(s, _)| *s)
+        .min_by(|a, b| a.distance(start).total_cmp(&b.distance(start)))
+    else {
+        return Ok(None);
+    };
+    // The clear point nearest `outside` (not clear) on the way to `inside` (clear), to within
+    // the share of the margin. Each halving halves the stretch on a flat face; on a curved one
+    // the drop onto the face may lengthen it again, so the halvings stop at a double's precision.
+    let narrow = |k: &mut Kernel, b: &mut Brep, mut outside: Point3, mut inside: Point3| {
+        for _ in 0..f64::MANTISSA_DIGITS {
+            if outside.distance(inside) <= CLEAR_POINT_SHARE * margin {
+                break;
+            }
+            let mid = on_face(k, b, (outside + inside) * 0.5)?;
+            if clearance(k, b, mid)?.0 >= margin {
+                inside = mid;
+            } else {
+                outside = mid;
+            }
+        }
+        Ok::<_, SolidError>(inside)
+    };
+    let clear = narrow(k, brep, start, sample)?;
+    // From `clear`'s nearest edge point to it is the way into the face, square to that edge; a
+    // point twice that far in from `start` is clear past a straight or smoothly curved edge, and
+    // the stretch to it crosses the margin straight across from the pick.
+    let (_, foot) = clearance(k, brep, clear)?;
+    let across = on_face(k, brep, start + (clear - foot) * 2.0)?;
+    if clearance(k, brep, across)?.0 >= margin {
+        return narrow(k, brep, start, across).map(Some);
+    }
+    Ok(Some(clear))
+}
+
 /// The minimum distance between two sets of trimmed faces of one B-rep, including their
 /// boundary edges and vertices. Both witnesses are evaluated on the exact geometry named by
 /// the topology solver's solution; no tessellation supplies a point or limits the search.
