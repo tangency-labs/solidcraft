@@ -3774,6 +3774,12 @@ fn circle_tube_bounds(
     if !parallel || (!other.2 && !on_axis) {
         return Ok(None);
     }
+    // the symmetry holds of the edge's curve only where it is an exact circle about the axis
+    // (a conic's rational quadratic form); a B-spline fitted to a circle (an imported part's)
+    // has its curvature move between the points read: decided by the certificate instead
+    if !exact_circle_about(cn, o, a) {
+        return Ok(None);
+    }
     k.check_cancelled(OP)?;
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for j in 0..=4u32 {
@@ -3786,6 +3792,80 @@ fn circle_tube_bounds(
     }
     // (a lower end of minus infinity: the normals not read, no fold proved)
     Ok(hi.is_finite().then_some((lo, hi)))
+}
+
+/// Whether `cn` is an exact circle about the line through `o` along the unit `a`, piece by
+/// piece: degree 2, in Bezier form (each inner knot of multiplicity 2), and each span a circular
+/// arc in its rational quadratic form, its ends at one distance `rho` from the axis in one plane
+/// square to it, its middle control point where the ends' tangents meet, and its middle weight
+/// `cos(theta / 2)` of the ends' (`theta` the arc's turn), each to `1e-10` of the circle's size.
+/// Such a curve is the circle exactly (up to the rounding of its data), its curvature
+/// `1 / rho` everywhere; anything else (a fit, a raised degree) is not taken.
+fn exact_circle_about(cn: &NurbsCurve, o: Vec3, a: Vec3) -> bool {
+    if cn.p != 2 || cn.n < 3 || cn.n % 2 == 0 {
+        return false;
+    }
+    // inner knots doubled: knots 3, 4 equal, 5, 6 equal, ... (the ends tripled)
+    let spans = (cn.n - 1) / 2;
+    for i in 1..spans {
+        match (cn.u.get(1 + 2 * i), cn.u.get(2 + 2 * i)) {
+            (Some(x), Some(y)) if x == y => {}
+            _ => return false,
+        }
+    }
+    let point = |j: usize| -> Option<(Vec3, f64)> {
+        let w = *cn.pw.get(4 * j + 3)?;
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
+        Some((
+            Vec3::new(
+                *cn.pw.get(4 * j)? / w,
+                *cn.pw.get(4 * j + 1)? / w,
+                *cn.pw.get(4 * j + 2)? / w,
+            ),
+            w,
+        ))
+    };
+    let Some((first, _)) = point(0) else {
+        return false;
+    };
+    let off = first - o;
+    let height = off.dot(a);
+    let rho = (off - a * height).length();
+    if !(rho.is_finite() && rho > 0.0) {
+        return false;
+    }
+    let eps = 1e-10 * (rho + off.length());
+    for i in 0..spans {
+        let (Some((p0, w0)), Some((p1, w1)), Some((p2, w2))) =
+            (point(2 * i), point(2 * i + 1), point(2 * i + 2))
+        else {
+            return false;
+        };
+        let centre = o + a * height;
+        let (r0, r2) = (p0 - centre, p2 - centre);
+        // the ends on the circle, in its plane
+        let on = |r: Vec3| (r.length() - rho).abs() <= eps && r.dot(a).abs() <= eps;
+        if !on(r0) || !on(r2) || (p1 - o).dot(a) - height > eps || height - (p1 - o).dot(a) > eps {
+            return false;
+        }
+        // the middle point where the ends' tangents meet
+        if (p1 - p0).dot(r0).abs() > eps * rho || (p1 - p2).dot(r2).abs() > eps * rho {
+            return false;
+        }
+        // its weight cos(theta / 2) of the ends' (theta < pi for a Bezier arc)
+        let cos_theta = r0.dot(r2) / (rho * rho);
+        if cos_theta.partial_cmp(&-1.0) != Some(core::cmp::Ordering::Greater) {
+            return false;
+        }
+        let half = ((1.0 + cos_theta) / 2.0).max(0.0).sqrt();
+        let ratio = w1 / (w0 * w2).sqrt();
+        if (ratio - half).abs() > 1e-10 {
+            return false;
+        }
+    }
+    true
 }
 
 /// The largest radius `r` proved to keep a tube a tolerance `tol` clear of its fold where
@@ -4445,6 +4525,63 @@ fn crease_keeps_its_side(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The circle gate of the tube check: a circle made as a conic (rational quadratic arcs) is
+    /// an exact circle about its axis; a polynomial curve near it (as an imported part's fitted
+    /// edge may be) is not, nor is the circle about another axis.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_fitted_circle_is_not_taken_as_an_exact_one() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+        let mut frame = Axis2Placement::IDENTITY;
+        frame
+            .set_canonical(
+                Vec3::new(0.0, 0.0, 4.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap();
+        let (o, a) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        for (from, to) in [(0.0, 360.0), (0.0, 90.0), (30.0, 250.0)] {
+            let c = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                2.0,
+                from,
+                to,
+                NurbCircleParam::Quadratic,
+            )
+            .unwrap();
+            let cn = NurbsCurve::of(&c).unwrap();
+            assert!(exact_circle_about(&cn, o, a), "{from}..{to}");
+            // the same circle about another axis is not this one
+            assert!(
+                !exact_circle_about(&cn, Vec3::new(0.1, 0.0, 0.0), a),
+                "{from}..{to}"
+            );
+        }
+        // a polynomial (non-rational) curve on the same control points, as a fit of the circle
+        // without its weights: within a few percent of the circle, its curvature moving along it
+        let c = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            2.0,
+            0.0,
+            360.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let mut cn = NurbsCurve::of(&c).unwrap();
+        for q in cn.pw.chunks_exact_mut(4) {
+            let w = q[3];
+            for x in q.iter_mut().take(3) {
+                *x /= w;
+            }
+            q[3] = 1.0;
+        }
+        assert!(!exact_circle_about(&cn, o, a));
+    }
 
     thread_local! {
         /// How many samples [`crease_turns`]'s interval sampler has read on this thread.
