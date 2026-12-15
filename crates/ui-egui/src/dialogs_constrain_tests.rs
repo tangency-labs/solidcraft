@@ -241,6 +241,106 @@ fn a_new_pick_after_loading_makes_a_new_rule() {
     assert_eq!(c[0].0, "assembly.constraint.create", "{c:?}");
 }
 
+/// #32769: a wrong turn into Joint should cost no extra picks on the way to Constrain.
+#[test]
+fn cancelling_joint_returns_the_preselection_to_constrain() {
+    for cancel in [json!({"key":"Escape"}), json!({"click":{"handle":"dialog:Cancel"}})] {
+        let mut h = crate::scenario::Harness::new();
+        *h.app = plate_and_block();
+        h.app.home.open = false;
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.frames(3);
+        h.step(&json!({"click":{"world":[70,35,10]}})).unwrap();
+        h.frames(30);
+        h.step(&json!({"click":{"world":[43,51,70]},"ctrl":true})).unwrap();
+        let picks = h.app.session.selection.clone();
+        assert!(matches!(picks.as_slice(), [Sel::Face { body: a, .. }, Sel::Face { body: b, .. }] if a != b), "{picks:?}");
+        let history = (h.app.session.undo.len(), h.app.session.redo.len());
+        h.app.start("joint.create");
+        h.frames(3);
+        assert!(!h.app.session.has_selection(), "Joint owns the picks while open");
+        let joint = h.app.dialog.as_mut().unwrap();
+        assert_eq!(joint.inputs[0].items, picks[..1]);
+        assert_eq!(joint.inputs[1].items, picks[1..]);
+        // The user can change the dialog's inputs before abandoning it.
+        joint.inputs[0].items.clear();
+        h.frames(3);
+        let revision = h.app.session.revision;
+        h.step(&cancel).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{cancel}");
+        assert_eq!(h.app.session.selection, picks, "{cancel}");
+        assert_eq!(h.app.highlighted(), picks, "{cancel}");
+        assert_eq!(h.app.session.revision, revision, "{cancel}");
+        assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
+        h.app.start("assembly.constraint.create");
+        let constrain = h.app.dialog.as_ref().unwrap();
+        assert_eq!(constrain.inputs[0].items, picks[..1]);
+        assert_eq!(constrain.inputs[1].items, picks[1..]);
+    }
+}
+
+#[test]
+fn cancelled_preselection_respects_new_picks_and_model_changes() {
+    let mut app = plate_and_block();
+    let plate = face(&app, Vec3::new(5.0, 5.0, 10.0));
+    let block = face(&app, Vec3::new(31.0, 41.0, 50.0));
+    app.session.selection = vec![plate];
+    app.start("joint.create");
+    app.session.selection = vec![block.clone()];
+    crate::dialogs::cancel(&mut app);
+    assert_eq!(app.session.selection, vec![block], "a newer pick wins");
+    app.start("joint.create");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert!(!app.session.has_selection(), "Undo clears the selection");
+    crate::dialogs::cancel(&mut app);
+    assert!(!app.session.has_selection(), "Cancel must not undo the selection clear from Undo");
+}
+
+#[test]
+fn cancelled_preselection_stays_cleared_after_a_visibility_history_round_trip() {
+    let mut app = plate_and_block();
+    let hidden = app.session.visibility.hidden_origin.iter().any(|name| name == "XY");
+    app.session.execute("browser.visibility", &json!({"items":["XY"],"visible":hidden})).unwrap();
+    let design = app.session.design_token();
+    app.session.selection = vec![face(&app, Vec3::new(5.0, 5.0, 10.0))];
+    app.start("joint.create");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(app.session.design_token(), design);
+    crate::dialogs::cancel(&mut app);
+    assert!(!app.session.has_selection());
+}
+
+#[test]
+fn cancelled_preselection_keeps_select_all_as_a_scope() {
+    let mut app = plate_and_block();
+    // On large assemblies Select All holds a scope instead of listing every body.
+    app.session.clear_selection();
+    app.session.selection_all_bodies = true;
+    app.start("joint.as_built");
+    assert!(!app.session.has_selection());
+    crate::dialogs::cancel(&mut app);
+    assert!(app.session.all_bodies_selected());
+}
+
+#[test]
+fn cancelling_after_apply_leaves_the_consumed_preselection_cleared() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = plate_and_block();
+    h.app.session.selection = vec![face(&h.app, Vec3::new(5.0, 5.0, 10.0)), face(&h.app, Vec3::new(31.0, 41.0, 50.0))];
+    h.app.start("assembly.constraint.create");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:Apply"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.doc.assembly.joints.len(), 1);
+    assert!(h.app.dialog.is_some());
+    h.step(&json!({"click":{"handle":"dialog:Cancel"}})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert!(!h.app.session.has_selection());
+}
+
 /// Apply runs the rule and keeps the two parts: the picks clear, the first reference is active,
 /// the defaults come back (the gap typed for one rule is not the next one's).
 #[test]
