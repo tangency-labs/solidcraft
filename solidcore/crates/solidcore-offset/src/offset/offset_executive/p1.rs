@@ -5657,6 +5657,32 @@ mod tests {
     use crate::topology::{Edge, Edgeuse, Face, Faceuse, ShellId, Vertex, Vertexuse};
 
     #[test]
+    fn planar_inset_reports_a_trim_build_failure() {
+        use crate::error::topology::TopologyFailure;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut kernel = Kernel::default();
+        let mut body = create_box(&mut kernel, Vec3::ZERO, 2.0, 3.0, 4.0).unwrap();
+        let face = body.face_list()[0];
+        let faceuse = crate::topology::face::p2::upward_faceuse(&body, face)
+            .unwrap()
+            .unwrap();
+        let boundary = eu::faceuse_loopuses(&body, faceuse, false, None).unwrap()[0];
+        let edgeuse = eu::loopuse_edgeuses(&body, boundary).unwrap()[0];
+        eu::delete_uv_trim_curve(&mut body, edgeuse).unwrap();
+        // Leave the use in the boundary walk but break its link back to the face.
+        body.edgeuse_mut(edgeuse).unwrap().owner = crate::topology::EdgeuseOwner::Shell(None);
+
+        let Err(error) = planar_inset_ready_for_stitch(&kernel, &body, &Relation::default()) else {
+            panic!("the trim build failure was lost");
+        };
+        assert_eq!(
+            error.topology_failure(),
+            Some(&TopologyFailure::EdgeUseNotOnFace)
+        );
+    }
+
+    #[test]
     fn a_planar_trim_past_the_support_line_needs_intersection() {
         let kernel = Kernel::default();
         let support = Plane::new(
