@@ -100,9 +100,12 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     // left out by their exact boxes, a body's rays fired together, bodies side by side. When only
     // the nearest body counts (no `all`, and no section deciding what each body shows), the
     // bodies behind a ray's nearest hit are not fired at: the nearest hit, and the first body at
-    // its depth, stay those of every body.
+    // its depth, stay those of every body. A disabled placement's faces neither hide nor are
+    // picked while an enabled face lies along the ray, as the app's picker takes them, so with
+    // one shown every body is fired at.
+    let off = s.disabled_bodies();
     let cuts = s.section_cuts();
-    let nearest = !all && cuts.is_empty();
+    let nearest = !all && cuts.is_empty() && !shown.iter().any(|b| off.contains(&b.name));
     let bodies: Vec<&solidcraft_kernel::Body> = shown.iter().map(|b| &b.body).collect();
     let fired = solidcraft_kernel::fire_rays_at(&bodies, &inputs.iter().map(|&(_, o, d)| (o, d)).collect::<Vec<_>>(), nearest);
     let mut warned: BTreeSet<&str> = BTreeSet::new();
@@ -112,8 +115,10 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
         let mut found: Vec<Value> = Vec::new();
         let mut depths: Vec<f64> = Vec::new();
         // What hides a cloud point: the nearest thing a body shows. A crossing the section cuts
-        // away shows nothing, so it hides nothing.
+        // away shows nothing, so it hides nothing. A disabled placement's body hides one only
+        // where no enabled body is met.
         let mut cover: Option<f64> = None;
+        let mut cover_disabled: Option<f64> = None;
         // The bodies the ray meets (or that failed), in the shown bodies' order.
         for answer in answers {
             let Some(b) = shown.get(answer.body) else { continue };
@@ -188,11 +193,13 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                     j
                 }
             };
-            cover = Some(cover.map_or(depth, |c: f64| c.min(depth)));
+            let c = if off.contains(&b.name) { &mut cover_disabled } else { &mut cover };
+            *c = Some(c.map_or(depth, |c: f64| c.min(depth)));
             let at = depths.partition_point(|x| *x <= depth);
             depths.insert(at, depth);
             found.insert(at, j);
         }
+        let cover = cover.or(cover_disabled);
         let max_depth = if all { None } else { cover };
         // The nearest cloud point no kept body stands in front of.
         let mut front_cloud: Option<(f64, Value)> = None;
@@ -227,7 +234,11 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
             (true, _) => Value::Array(found),
             // In front of every kept body: a body the section cuts away there shows nothing.
             (false, Some((_, cloud))) => cloud,
-            (false, None) => found.into_iter().next().unwrap_or(Value::Null),
+            // The nearest enabled body; a disabled placement's only where no enabled body is met.
+            (false, None) => {
+                let enabled = found.iter().position(|j| j["body"].as_str().is_none_or(|b| !off.contains(b))).unwrap_or(0);
+                found.into_iter().nth(enabled).unwrap_or(Value::Null)
+            }
         });
     }
     let mut out = json!({"frame": "rays", "hits": hits});
@@ -878,6 +889,38 @@ pub(crate) mod tests {
         let bodies: Vec<&Value> = r["hits"][0].as_array().map(|l| l.iter().map(|h| &h["body"]).collect()).unwrap_or_default();
         assert_eq!(bodies.len(), 3, "{r}");
         assert!((r["hits"][0][0]["depth"].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
+    }
+
+    /// A disabled placement is see-through to a pick, as the app's picker takes it (#23999): a
+    /// ray answers the enabled body behind it, `all` still lists both nearest first, and where
+    /// nothing enabled is behind the disabled part is picked as before.
+    #[test]
+    fn a_ray_passes_through_a_disabled_placement_to_the_enabled_body_behind() {
+        let mut s = Session::default();
+        // Cover: a 20 × 10 × 2 plate placed at z 20..22; Base: a 10 mm cube under its left half.
+        run(&mut s, "component.create", json!({"name": "Cover"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 2, "corner": [0, 0, 20]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+        let over_base = json!({"origin": [5, 5, 100], "dir": [0, 0, -1]});
+        let beside = json!({"origin": [15, 5, 100], "dir": [0, 0, -1]});
+        let r = run(&mut s, "view.pick", json!({"rays": [over_base.clone()]}));
+        let cover = r["hits"][0]["body"].clone();
+        let path = r["hits"][0]["occurrence"].clone();
+        assert!(cover.is_string() && cover != "Base" && path.is_array(), "{r}");
+        run(&mut s, "occurrence.enable", json!({"paths": [path.clone()], "enabled": false}));
+
+        let r = run(&mut s, "view.pick", json!({"rays": [over_base.clone(), beside]}));
+        assert_eq!(r["hits"][0]["body"], "Base", "{r}");
+        assert!((r["hits"][0]["depth"].as_f64().unwrap_or(f64::NAN) - 90.0).abs() < 1e-9, "{r}");
+        assert_eq!(r["hits"][1]["body"], cover, "nothing enabled behind: {r}");
+        assert!((r["hits"][1]["depth"].as_f64().unwrap_or(f64::NAN) - 78.0).abs() < 1e-9, "{r}");
+        let r = run(&mut s, "view.pick", json!({"rays": [over_base.clone()], "all": true}));
+        let bodies: Vec<&Value> = r["hits"][0].as_array().map(|l| l.iter().map(|h| &h["body"]).collect()).unwrap_or_default();
+        assert_eq!(bodies, [&cover, &json!("Base")], "{r}");
+
+        run(&mut s, "occurrence.enable", json!({"paths": [path], "enabled": true}));
+        assert_eq!(run(&mut s, "view.pick", json!({"rays": [over_base]}))["hits"][0]["body"], cover);
     }
 
     /// #24499: nothing of a pick is kept past an edit: a body made taller is met higher up.
