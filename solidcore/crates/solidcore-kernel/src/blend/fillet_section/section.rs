@@ -3215,16 +3215,19 @@ mod tests {
         ))
     }
 
-    /// `EqualAreaThumbweight` for orders 2 to 4 over wedges from 0.3 to 3 radians: the
-    /// values fork d01d7b0 gives (built locally, `-ffp-contract=off`), bit for bit; the
-    /// wedges too shut for any thumbweight are refused, as there. At a square corner the
-    /// section takes off what the circle does, `(1 - pi/4) r^2` (closed form).
-    /// The fork's `EqualAreaThumbweight` at 7102bc5 (b9d6a72's bracket below -1, the
-    /// closed-form integrand and the `sin`/`cos` target; built locally, `SMLib` and `SM_API`
-    /// only, and run on these inputs): every value bit for bit. Before b9d6a72 the sharp
-    /// wedges (0.05, 0.3, 1.0) had none.
+    /// `EqualAreaThumbweight` for orders 2 to 4 over wedges from 0.05 to 3.1 radians: the
+    /// root of I(w) = target(u), u = (pi - alpha) / 2, worked out to 40 digits (I by
+    /// adaptive quadrature of the closed-form integrand at 40 digits, the root by secant
+    /// steps there; rounded to f64). Each is within 2e-14 relative for wedges up to 2.5
+    /// radians; at 3 and 3.1 the root is ill-conditioned (the section's area hardly moves
+    /// with w there), and within 2e-13 and 1e-11. The fork's values (composite Simpson on
+    /// 2048 intervals, d01d7b0 / 7102bc5), which this test held bit for bit before the
+    /// Gauss-Legendre rule ([`super::super::tay::AREA_NODES`]), are 2e-13 to 2e-11 off the
+    /// root for n = 2 at every wedge, so the 2e-14 rows would refuse them. The wedges
+    /// too shut for any thumbweight are refused, as there. At a square corner the section
+    /// takes off what the circle does, `(1 - pi/4) r^2` (closed form).
     #[test]
-    fn equal_area_thumbweights_are_the_fork_s() {
+    fn equal_area_thumbweights_are_the_integral_s_roots() {
         let al = [
             0.05,
             0.3,
@@ -3235,42 +3238,46 @@ mod tests {
             3.0,
             3.1,
         ];
-        let fork: [[f64; 8]; 3] = [
+        let roots: [[f64; 8]; 3] = [
             [
-                -40.158432198687606,
-                -5.9593132523273784,
-                -1.2200674332497643,
-                -0.52521240458755813,
-                -0.29072725674815347,
-                -0.1505880430432826,
-                -0.097163726970223796,
-                -0.094769962349426001,
+                -40.158432197993705,
+                -5.959313252323016,
+                -1.2200674332495074,
+                -0.5252124045874396,
+                -0.2907272567480622,
+                -0.15058804304321397,
+                -0.09716372697016755,
+                -0.09476996234986458,
             ],
             [
-                -41.536688806991449,
-                -6.1966199386802323,
-                -1.299175030152564,
-                -0.58094928730219575,
-                -0.3385247245324452,
-                -0.19361792885821072,
-                -0.13837023281846145,
-                -0.13589468192029808,
+                -41.53668880699194,
+                -6.19661993868014,
+                -1.2991750301525554,
+                -0.5809492873022018,
+                -0.33852472453244504,
+                -0.19361792885821008,
+                -0.13837023281846899,
+                -0.13589468192082092,
             ],
             [
-                -42.664956195284432,
-                -6.3873279899518245,
-                -1.3609708400917411,
-                -0.62397886337619157,
-                -0.37522338561877655,
-                -0.22652960634299257,
-                -0.16983693311526854,
-                -0.16729661577416338,
+                -42.66495619528369,
+                -6.387327989951823,
+                -1.360970840091749,
+                -0.6239788633761901,
+                -0.3752233856187806,
+                -0.2265296063429912,
+                -0.16983693311527374,
+                -0.16729661577469903,
             ],
         ];
-        for (n, row) in (2..=4).zip(fork) {
-            for (&alpha, want) in al.iter().zip(row) {
+        let within = [2e-14, 2e-14, 2e-14, 2e-14, 2e-14, 2e-14, 2e-13, 1e-11];
+        for (n, row) in (2..=4).zip(roots) {
+            for ((&alpha, want), rel) in al.iter().zip(row).zip(within) {
                 let got = GnSectionFsg::equal_area_thumbweight(n, alpha).unwrap();
-                assert_eq!(got.to_bits(), want.to_bits(), "n {n} alpha {alpha}: {got}");
+                assert!(
+                    (got - want).abs() <= rel * want.abs(),
+                    "n {n} alpha {alpha}: {got} {want}"
+                );
             }
         }
         for alpha in al {
@@ -3287,13 +3294,14 @@ mod tests {
             assert!((area - (1.0 - PI / 4.0)).abs() < 1e-12, "n {n}: {area}");
         }
 
-        // at a station: the radii at a right angle (cos 0) give the square corner's w; a
-        // thumbweight given is kept
+        // at a station: the radii at a right angle (cos 0) give the square corner's w (the
+        // root above, within 2e-14); a thumbweight given is kept
         let k = Kernel::default();
         let g = GnSectionFsg::new(2, GN_DEFAULT_THUMBWEIGHT);
-        assert_eq!(
-            g.thumbweight_at(&k, 0.0).unwrap().to_bits(),
-            (-0.52521240458755813_f64).to_bits()
+        let square = g.thumbweight_at(&k, 0.0).unwrap();
+        assert!(
+            (square - -0.5252124045874396).abs() < 2e-14 * 0.53,
+            "{square}"
         );
         assert_eq!(g.thumbweight, GN_THUMBWEIGHT_EQUAL_AREA);
         assert_eq!(

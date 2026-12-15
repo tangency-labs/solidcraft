@@ -22,8 +22,157 @@ use crate::surface::procedural_blend::count_area_sum;
 /// `SM_GN_TAY`: the order the series are truncated at.
 pub const TAY: usize = 4;
 
-/// `SM_GN_AREA_N`: the composite Simpson rule's number of intervals.
-pub const AREA_N: i32 = 2048;
+/// The number of nodes of the area integral's quadrature: Gauss-Legendre on [0, 1]
+/// ([`GAUSS_T`], [`GAUSS_W`]). Not upstream: the fork (`SM_GN_AREA_N`) takes composite
+/// Simpson on 2048 intervals, 2049 nodes. The integrand is analytic on [0, 1]: `D` vanishes
+/// only at `t = 1/2 +- i tan(pi (2j+1) / (2n+2)) / 2`, at least `tan(pi/10) / 2 = 0.16` off
+/// the real line for n <= 4, and `d1`, `d2` only off [0, 1] for w < 1. So the 64-node rule
+/// is within ~2e-15 (relative) of the integral and of its first four w-derivatives for
+/// n = 2..4 and w in [-100, 0.9], as close as Simpson on 2049 nodes (5e-14 for n = 2) or
+/// closer, the rounding of the f64 nodes and weights its floor; checked against the
+/// integral to 40 digits. A sum takes 1/32 of the terms.
+pub const AREA_NODES: usize = 64;
+
+/// The nodes of the 64-point Gauss-Legendre rule on [0, 1], ascending: `(1 - x_j) / 2` of
+/// the Legendre polynomial's roots `x_j`, each the f64 nearest the root worked out to 50
+/// digits.
+#[allow(clippy::unreadable_literal)]
+const GAUSS_T: [f64; AREA_NODES] = [
+    0.0003474791321139303,
+    0.0018299416140223604,
+    0.00449331426162784,
+    0.008331873057687022,
+    0.013336586105044517,
+    0.01949560017397314,
+    0.026794312570798593,
+    0.035215413934030215,
+    0.044738931460748595,
+    0.055342277002442944,
+    0.06700030092295359,
+    0.07968535187370981,
+    0.09336734243860122,
+    0.1080138205283293,
+    0.12359004636973406,
+    0.1400590749141946,
+    0.15738184347288336,
+    0.17551726437267132,
+    0.19442232241380336,
+    0.21405217689868297,
+    0.23436026799005272,
+    0.2552984271464735,
+    0.27681699137326793,
+    0.2988649210180042,
+    0.32138992083116596,
+    0.34433856400489454,
+    0.3676564188956163,
+    0.39128817812999644,
+    0.41517778978800357,
+    0.4392685903519397,
+    0.4635034391061005,
+    0.48782485366828776,
+    0.5121751463317122,
+    0.5364965608938995,
+    0.5607314096480602,
+    0.5848222102119964,
+    0.6087118218700035,
+    0.6323435811043837,
+    0.6556614359951055,
+    0.6786100791688341,
+    0.7011350789819958,
+    0.723183008626732,
+    0.7447015728535265,
+    0.7656397320099473,
+    0.7859478231013171,
+    0.8055776775861966,
+    0.8244827356273287,
+    0.8426181565271166,
+    0.8599409250858054,
+    0.876409953630266,
+    0.8919861794716707,
+    0.9066326575613988,
+    0.9203146481262902,
+    0.9329996990770464,
+    0.944657722997557,
+    0.9552610685392514,
+    0.9647845860659698,
+    0.9732056874292014,
+    0.9805043998260269,
+    0.9866634138949555,
+    0.991668126942313,
+    0.9955066857383722,
+    0.9981700583859776,
+    0.999652520867886,
+];
+
+/// The weights of [`GAUSS_T`]'s nodes on [0, 1] (`w_j / 2`), each the f64 nearest; they
+/// add up to 1 within 2 ulp.
+#[allow(clippy::unreadable_literal)]
+const GAUSS_W: [f64; AREA_NODES] = [
+    0.0008916403608482165,
+    0.002073516630281234,
+    0.0032522289844891814,
+    0.0044233799131819735,
+    0.005584069730065564,
+    0.006731523948359321,
+    0.007863015238012359,
+    0.008975857887848672,
+    0.010067411576765104,
+    0.011135086904191627,
+    0.012176351284355437,
+    0.01318873485752733,
+    0.014169836307129742,
+    0.015117328536201239,
+    0.016028964177425775,
+    0.016902580918570803,
+    0.017736106628441193,
+    0.018527564270120023,
+    0.019275076589307813,
+    0.01997687056636017,
+    0.020631281621311764,
+    0.021236757561826795,
+    0.021791862264661725,
+    0.022295279081878283,
+    0.02274581396370907,
+    0.023142398290657208,
+    0.02348409140810501,
+    0.023770082857415154,
+    0.023999694298229155,
+    0.024172381117401477,
+    0.024287733720751714,
+    0.024345478504569862,
+    0.024345478504569862,
+    0.024287733720751714,
+    0.024172381117401477,
+    0.023999694298229155,
+    0.023770082857415154,
+    0.02348409140810501,
+    0.023142398290657208,
+    0.02274581396370907,
+    0.022295279081878283,
+    0.021791862264661725,
+    0.021236757561826795,
+    0.020631281621311764,
+    0.01997687056636017,
+    0.019275076589307813,
+    0.018527564270120023,
+    0.017736106628441193,
+    0.016902580918570803,
+    0.016028964177425775,
+    0.015117328536201239,
+    0.014169836307129742,
+    0.01318873485752733,
+    0.012176351284355437,
+    0.011135086904191627,
+    0.010067411576765104,
+    0.008975857887848672,
+    0.007863015238012359,
+    0.006731523948359321,
+    0.005584069730065564,
+    0.0044233799131819735,
+    0.0032522289844891814,
+    0.002073516630281234,
+    0.0008916403608482165,
+];
 
 /// The ring `Z` of the fork's templates: `double`, `sm_Ivl` and series over either.
 pub trait Ring:
@@ -305,27 +454,29 @@ pub fn gn_area_integrand<Z: Ring>(n: usize, t: f64, w: Z) -> Z {
 }
 
 /// `sm_GnAreaSum`: the area integral `I(w)` of the order-n section (twice the area it
-/// takes off between two planes, over `|e1 x e2|`), by composite Simpson on
-/// [`AREA_N`] intervals; a series in w gives its w-derivatives.
+/// takes off between two planes, over `|e1 x e2|`), by the [`AREA_NODES`]-point
+/// Gauss-Legendre rule on [0, 1]; a series in w gives its w-derivatives.
 #[must_use]
 pub fn gn_area_sum<Z: Ring>(n: usize, w: Z) -> Z {
     let mut sum = Z::lift(0.0);
-    for i in 0..=AREA_N {
+    for i in 0..AREA_NODES {
         sum = sum + area_term(n, i, w);
     }
-    sum / Z::lift(3.0 * f64::from(AREA_N))
+    sum
 }
 
-/// Term `i` of [`gn_area_sum`]: the integrand at node `i` times its Simpson weight.
-fn area_term<Z: Ring>(n: usize, i: i32, w: Z) -> Z {
-    let c = if i == 0 || i == AREA_N {
-        1.0
-    } else if i % 2 != 0 {
-        4.0
-    } else {
-        2.0
-    };
-    Z::lift(c) * gn_area_integrand(n, f64::from(i) / f64::from(AREA_N), w)
+/// Node `i`'s `(t, weight)` of [`gn_area_sum`]'s rule.
+fn gauss_node(i: usize) -> (f64, f64) {
+    (
+        GAUSS_T.get(i).copied().unwrap_or(0.0),
+        GAUSS_W.get(i).copied().unwrap_or(0.0),
+    )
+}
+
+/// Term `i` of [`gn_area_sum`]: the integrand at node `i` times its weight.
+fn area_term<Z: Ring>(n: usize, i: usize, w: Z) -> Z {
+    let (t, c) = gauss_node(i);
+    Z::lift(c) * gn_area_integrand(n, t, w)
 }
 
 /// Node `i`'s factors of [`gn_area_integrand`] that do not depend on w, each formed as the
@@ -333,7 +484,7 @@ fn area_term<Z: Ring>(n: usize, i: i32, w: Z) -> Z {
 /// [`area_term_at`] over them is [`area_term`], bit for bit.
 #[derive(Clone, Copy, Debug)]
 struct AreaNode<Z> {
-    /// The Simpson weight, lifted.
+    /// The weight, lifted.
     c: Z,
     /// t, lifted.
     t: Z,
@@ -349,16 +500,10 @@ struct AreaNode<Z> {
 
 impl<Z: Ring> AreaNode<Z> {
     /// Node `i` of the order-n sum.
-    fn new(n: usize, i: i32) -> Self {
-        let c = if i == 0 || i == AREA_N {
-            1.0
-        } else if i % 2 != 0 {
-            4.0
-        } else {
-            2.0
-        };
+    fn new(n: usize, i: usize) -> Self {
+        let (t, c) = gauss_node(i);
         let one = Z::lift(1.0);
-        let t = Z::lift(f64::from(i) / f64::from(AREA_N));
+        let t = Z::lift(t);
         let u = one - t;
         let tn = pow_n(t, n + 1);
         let un = pow_n(u, n + 1);
@@ -395,12 +540,12 @@ fn area_term_at<Z: Ring>(n: usize, node: &AreaNode<Z>, w: Z) -> Z {
 const KEPT_ORDERS: usize = 8;
 
 /// The nodes of the order-n sum of series ([`AreaNode`]), formed once for the process for
-/// an order below [`KEPT_ORDERS`] (about 1 MB an order), else for this call.
+/// an order below [`KEPT_ORDERS`] (about 30 kB an order), else for this call.
 fn area_nodes(n: usize) -> std::borrow::Cow<'static, [AreaNode<Tay<Ivl>>]> {
     static KEPT: [OnceLock<Vec<AreaNode<Tay<Ivl>>>>; KEPT_ORDERS] =
         [const { OnceLock::new() }; KEPT_ORDERS];
     let form = || {
-        (0..=AREA_N)
+        (0..AREA_NODES)
             .map(|i| AreaNode::new(n, i))
             .collect::<Vec<_>>()
     };
@@ -410,49 +555,17 @@ fn area_nodes(n: usize) -> std::borrow::Cow<'static, [AreaNode<Tay<Ivl>>]> {
     }
 }
 
-/// The nodes of one item of [`gn_area_sum_shared`].
-const AREA_NODES_PER_ITEM: usize = 128;
-
-/// The most threads [`gn_area_sum_shared`] shares one sum over.
-const AREA_MOST_THREADS: usize = 8;
-
 /// [`gn_area_sum`] of a series in w, its terms worked out from the nodes' factors that do
-/// not depend on w ([`area_nodes`], kept) on threads beside each other
-/// ([`solidcore_par::map`], [`AREA_NODES_PER_ITEM`] nodes an item), then added up on the
-/// calling thread in node order, as [`gn_area_sum`] adds them: the same sum, bit for bit.
-/// Not upstream: a sum of series over a cell of w took about 10 ms on one thread, and a
-/// G^n section certificate's root finding waits for them one after another
-/// ([`GnAreaCells`]). The threads are started for the call and the caller only waits for
-/// them: it may hold a cell's `OnceLock` while it fills it, so it must not take up other
-/// work meanwhile.
+/// not depend on w ([`area_nodes`], kept) and added up in node order, as [`gn_area_sum`]
+/// adds them: the same sum, bit for bit. Not upstream: a G^n section certificate's root
+/// finding asks for these sums over cells of w one after another ([`GnAreaCells`]).
 #[must_use]
-pub fn gn_area_sum_shared(n: usize, w: Tay<Ivl>) -> Tay<Ivl> {
-    let nodes = area_nodes(n);
-    // each item's first node
-    let mut items = Vec::new();
-    let mut first = 0;
-    while first < nodes.len() {
-        items.push(first);
-        first += AREA_NODES_PER_ITEM;
-    }
-    let terms = solidcore_par::map("solidcore-area", &items, AREA_MOST_THREADS, |&first| {
-        let end = nodes.len().min(first + AREA_NODES_PER_ITEM);
-        nodes
-            .get(first..end)
-            .unwrap_or_default()
-            .iter()
-            .map(|node| area_term_at(n, node, w))
-            .collect::<Vec<_>>()
-    });
-    if terms.iter().any(Option::is_none) {
-        // an item panicked: the sum on this thread, which panics as it did
-        return gn_area_sum(n, w);
-    }
+pub fn gn_area_sum_kept(n: usize, w: Tay<Ivl>) -> Tay<Ivl> {
     let mut sum = Tay::lift(0.0);
-    for term in terms.into_iter().flatten().flatten() {
-        sum = sum + term;
+    for node in area_nodes(n).iter() {
+        sum = sum + area_term_at(n, node, w);
     }
-    sum / Tay::lift(3.0 * f64::from(AREA_N))
+    sum
 }
 
 /// `sm_GnWedgeCos`: the cosine of the angle between the ball's radii to its contacts,
@@ -689,7 +802,7 @@ impl GnAreaCells {
         let slot = Arc::clone(self.memo().off.entry(key).or_default());
         let series = *slot.get_or_init(|| {
             count_area_sum(k);
-            gn_area_sum_shared(order, Tay::of_terms(w, Ivl::from(1.0)))
+            gn_area_sum_kept(order, Tay::of_terms(w, Ivl::from(1.0)))
         });
         (series, w)
     }
@@ -726,7 +839,7 @@ impl GnAreaCells {
                 continue;
             };
             let sk = *slot.get_or_init(|| {
-                gn_area_sum_shared(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)))
+                gn_area_sum_kept(order, Tay::of_terms(Ivl::new(e0, e1), Ivl::from(1.0)))
             });
             for (rm, &sm) in r.c.iter_mut().zip(&sk.c) {
                 *rm = if k == k0 { sm } else { rm.hull(sm) };
@@ -828,30 +941,89 @@ mod tests {
         }
     }
 
-    /// The sum shared over threads from the kept node factors ([`gn_area_sum_shared`]) is
-    /// the serial sum, bit for bit: as series over points and intervals of w (a cell's sum,
-    /// an interval's off the grid), for orders whose nodes are kept and one whose are not;
-    /// and each node's term from its factors is the integrand's term.
+    /// The sum from the kept node factors ([`gn_area_sum_kept`]) is the plain sum, bit for
+    /// bit: as series over points and intervals of w (a cell's sum, an interval's off the
+    /// grid), for orders whose nodes are kept and one whose are not; and each node's term
+    /// from its factors is the integrand's term.
     #[test]
-    fn shared_area_sum_is_the_serial_sum_bit_for_bit() {
+    fn kept_area_sum_is_the_plain_sum_bit_for_bit() {
         let bits = |v: Ivl| (v.lo.to_bits(), v.hi.to_bits());
         for n in [2, 3, 4, KEPT_ORDERS] {
             for (lo, hi) in [(-0.3, -0.3), (-0.31, -0.29), (-1.0, 0.5), (0.6, 0.7)] {
                 let series = Tay::of_terms(Ivl::new(lo, hi), Ivl::from(1.0));
-                let serial = gn_area_sum(n, series);
-                let shared = gn_area_sum_shared(n, series);
-                for (a, b) in serial.c.iter().zip(&shared.c) {
+                let plain = gn_area_sum(n, series);
+                let kept = gn_area_sum_kept(n, series);
+                for (a, b) in plain.c.iter().zip(&kept.c) {
                     assert_eq!(bits(*a), bits(*b), "{n} [{lo}, {hi}]");
                 }
             }
         }
         let w = Tay::of_terms(Ivl::new(-0.31, -0.29), Ivl::from(1.0));
-        for i in [0, 1, 2, AREA_N / 2 + 1, AREA_N - 1, AREA_N] {
+        for i in [0, 1, 2, AREA_NODES / 2, AREA_NODES - 2, AREA_NODES - 1] {
             let a = area_term(3, i, w);
             let b = area_term_at(3, &AreaNode::new(3, i), w);
             for (x, y) in a.c.iter().zip(&b.c) {
                 assert_eq!(bits(*x), bits(*y), "node {i}");
             }
+        }
+    }
+
+    /// The rule's table: nodes ascending in (0, 1) and symmetric about 1/2, weights
+    /// positive and symmetric, and the rule exact (to rounding) on the monomials t^k up to
+    /// degree 2 * 64 - 1: the integral of t^k over [0, 1] is 1 / (k + 1).
+    #[test]
+    fn gauss_rule_integrates_polynomials_exactly() {
+        for i in 0..AREA_NODES {
+            let (t, c) = gauss_node(i);
+            let (s, d) = gauss_node(AREA_NODES - 1 - i);
+            assert!(t > 0.0 && t < 1.0 && c > 0.0, "node {i}");
+            assert!(
+                (t + s - 1.0).abs() < 2e-16 && (c - d).abs() < 1e-18,
+                "node {i}"
+            );
+            if i > 0 {
+                assert!(t > gauss_node(i - 1).0, "node {i}");
+            }
+        }
+        for k in 0..(2 * AREA_NODES) {
+            let mut sum = 0.0;
+            for i in 0..AREA_NODES {
+                let (t, c) = gauss_node(i);
+                sum += c * det::powi(t, k as i32);
+            }
+            let exact = 1.0 / (k as f64 + 1.0);
+            assert!((sum - exact).abs() < 4e-15 * exact, "t^{k}: {sum} {exact}");
+        }
+    }
+
+    /// I(w) and I'(w) against the integral of the closed-form integrand worked out to 40
+    /// digits (adaptive quadrature at 40 digits, I' by differentiating it; rounded to f64), at thumbweights
+    /// across the range a wedge's equal-area root takes (w = -0.3 near a square corner's,
+    /// -14 a wedge of 172 degrees between the radii, 0.5 a thin one): within 4e-15
+    /// relative. Composite Simpson on 2048 intervals (the fork's) is 5e-14 off for n = 2.
+    #[test]
+    fn area_sum_is_the_integral() {
+        let want = [
+            (2, -0.3, 0.38243628305381655, -0.22316071536791443),
+            (2, -14.0, 0.9005995853725728, -0.006123280831550656),
+            (2, 0.5, 0.1488745044173851, -0.3620459322273965),
+            (3, -0.3, 0.371892073375023, -0.222522778817748),
+            (3, -14.0, 0.8975115118666601, -0.006299206332926337),
+            (3, 0.5, 0.14173032679246422, -0.3514881646130728),
+            (4, -0.3, 0.3640656400244105, -0.22171571199617363),
+            (4, -14.0, 0.8950137193012807, -0.006438981938428957),
+            (4, 0.5, 0.1367229845429447, -0.3434605418260643),
+        ];
+        for (n, w, i, di) in want {
+            let s = gn_area_sum(n, Tay::of_terms(w, 1.0));
+            assert!((s.c[0] - i).abs() < 4e-15 * i, "{n} {w}: I {} {i}", s.c[0]);
+            assert!(
+                (s.c[1] - di).abs() < 4e-15 * di.abs(),
+                "{n} {w}: I' {} {di}",
+                s.c[1]
+            );
+            let iv = gn_area_sum(n, Ivl::from(w));
+            assert!(iv.lo <= s.c[0] && s.c[0] <= iv.hi, "{n} {w}");
         }
     }
 
