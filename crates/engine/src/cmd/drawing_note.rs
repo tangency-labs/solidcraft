@@ -18,13 +18,13 @@ use solidcraft_geom::cell::{Content, HAlign, Part};
 use solidcraft_geom::paper::Scene;
 use solidcraft_geom::paper::line::LineKind;
 use solidcraft_kernel::api::Vec2;
-use solidcraft_sketch::PaperFonts;
+use solidcraft_sketch::{PaperFonts, Rich};
 
 use super::CommandSpec;
 use super::drawing_dimension::{alone_scene, status_words};
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_dimension_paper::OnPaper;
-use crate::drawing_note_paper::{note_group, note_tips};
+use crate::drawing_note_paper::{note_group_rich, note_tips};
 use crate::drawing_scene::sheet_note_line_mm;
 use crate::drawing_view::view_on_sheet;
 use crate::params::bad;
@@ -310,16 +310,22 @@ pub(super) fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     let r = resolved.into_iter().next().ok_or_else(|| bad(cmd, format!("note {} wasn't read", ids::encode(id))))?;
     let state = s.model.state();
     let content = note.content.joined();
-    let read = |values: &Values| (values.text(&content), fields(values, &content));
+    // Its styled text is read as the sheet reads it ([`crate::drawing_note_paper::note_text`]).
+    let runs = crate::drawing_note_paper::note_contents(note);
+    let read = |values: &Values| (values.text(&content), fields(values, &content), runs.iter().map(|run| values.text(run)).collect());
     let at = d.sheet_of(&note.anchor).ok_or_else(|| bad(cmd, format!("note {} is on no sheet", ids::encode(id))))?;
-    let (text, fields) = crate::title_block_text::with_values(s, &mut Tree::new(&s.doc, &state), d, at, std::iter::once(&content), read);
+    let contents = std::iter::once(&content).chain(&runs);
+    let (text, fields, said) = crate::title_block_text::with_values(s, &mut Tree::new(&s.doc, &state), d, at, contents, read);
     // A hardware callout says what its hole's record says now.
-    let text = crate::drawing_hardware_callout::text(s, d, note).unwrap_or(text);
+    let (text, rich) = match crate::drawing_hardware_callout::text(s, d, note) {
+        Some(text) => (text.clone(), Rich::plain(&text)),
+        None => (text, crate::drawing_note_paper::note_text(note, said)),
+    };
     // Before `status_words` takes the status: the layout reads the whole reading.
-    let (layout, layout_why) = layout_on_sheet(s, d, note, &r, &text, at);
+    let (layout, layout_why) = layout_on_sheet(s, d, note, &r, &rich, at);
     let (status, why, candidates) = status_words(r.anchor.status);
     let mut warnings = note.anchor.view().map(|view| drawn_warning(s, d, view, note.references())).unwrap_or_default();
-    warnings.extend(off_paper(d, note, &text, at));
+    warnings.extend(off_paper(d, note, &rich, at));
     let reply = NoteResult {
         note: ids::encode(id),
         align: note.align,
@@ -343,7 +349,7 @@ pub(super) fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
 /// A warning when `note`'s text, reading `text`, runs off the paper of sheet `at` of `d`: its text
 /// starts at, is centred on or ends at its place, so a note placed near the paper's edge can run past it. None while its
 /// text isn't set, as while a font to fall back to is still being found.
-fn off_paper(d: &solidcraft_doc::drawing::Drawing, note: &Note, text: &str, at: usize) -> Option<String> {
+fn off_paper(d: &solidcraft_doc::drawing::Drawing, note: &Note, text: &Rich<String>, at: usize) -> Option<String> {
     const EPS: f64 = 1e-6;
     let size = d.sheets.get(at)?.sheet.size_mm().ok()?;
     let offset = match note.anchor.view() {
@@ -368,7 +374,7 @@ fn off_paper(d: &solidcraft_doc::drawing::Drawing, note: &Note, text: &str, at: 
 }
 
 /// `note` of `d`, on view `view`, read as `r` and saying `text`, laid out as the sheet draws it
-/// ([`note_group`]): its group, through the view's frame, its leaders ending where `r` finds what
+/// ([`note_group_rich`]): its group, through the view's frame, its leaders ending where `r` finds what
 /// they point at; its view's centre on the sheet; and the note alone on its sheet, moved there, as a
 /// scene that passes the paper scene's checks. Or why not, in the sheet's words: its view isn't
 /// drawn, its group alone fails the paper scene's checks, or its text still waits for a font.
@@ -381,24 +387,31 @@ pub(crate) fn alone_on_view(
     d: &Drawing,
     note: &Note,
     r: &Resolved,
-    text: &str,
+    text: &Rich<String>,
     view: u64,
 ) -> std::result::Result<(OnPaper, Vec2, Scene), String> {
     let on = view_on_sheet(s, d, view, note.paths().next().is_some(), INSPECT).map_err(|why| why.to_string())?;
     let tips = note_tips(s, d, note, r, &on.frame, INSPECT);
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
-    let paper = note_group(note, text, &tips, LineKind::Thin.width_mm(on.line_group), &PaperFonts::new(&d.font, &d.language, false));
+    let paper = note_group_rich(note, text, &tips, LineKind::Thin.width_mm(on.line_group), &PaperFonts::new(&d.font, &d.language, false));
     let alone = alone_scene(&paper, on.centre, on.size)?;
     Ok((paper, on.centre, alone))
 }
 
 /// Where `note` of `d`, read as `r` and saying `text`, sits on its sheet now (sheet `at` of `d`), as
-/// the sheet draws it ([`note_group`]): on a view, as [`alone_on_view`] lays it out, moved to the
+/// the sheet draws it ([`note_group_rich`]): on a view, as [`alone_on_view`] lays it out, moved to the
 /// view's centre; on a sheet, from the sheet's corner. Or none, with why when its status doesn't say
 /// it, in the sheet's words: its view isn't drawn, or its group alone fails the paper scene's checks;
 /// or its text still waits for a font. A text that can't be set has no box, and a leader too near its
 /// text none, and say why.
-fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &Resolved, text: &str, at: usize) -> (Option<NoteLayoutResult>, Option<String>) {
+fn layout_on_sheet(
+    s: &Session,
+    d: &Drawing,
+    note: &Note,
+    r: &Resolved,
+    text: &Rich<String>,
+    at: usize,
+) -> (Option<NoteLayoutResult>, Option<String>) {
     let (paper, centre) = match note.anchor.view() {
         Some(view) => match alone_on_view(s, d, note, r, text, view) {
             Ok((paper, centre, _)) => (paper, centre),
@@ -411,7 +424,7 @@ fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &Resolved, text: &s
                 None => return (None, None),
             };
             // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
-            let paper = note_group(note, text, &[], line_mm, &PaperFonts::new(&d.font, &d.language, false));
+            let paper = note_group_rich(note, text, &[], line_mm, &PaperFonts::new(&d.font, &d.language, false));
             if let Err(why) = alone_scene(&paper, Vec2::ZERO, size) {
                 return (None, Some(why));
             }

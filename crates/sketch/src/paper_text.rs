@@ -572,6 +572,14 @@ impl PaperFonts {
         measure(&self.dirs, text, Some(&self.family), &self.language, height, wrap, style, self.wait)
     }
 
+    /// `rich` measured as [`crate::paper_rich_lines`] measures it, by this sheet's font-waiting rule:
+    /// waiting for the fonts to fall back to, or refusing with [`SketchError::FontPending`] until
+    /// they are known, as [`Self::lines`] does.
+    pub fn rich_lines(&self, rich: &crate::Rich<String>, height: f64, wrap: Option<f64>, style: &TextStyle) -> Result<crate::PaperRichLines> {
+        let lay = if self.wait { crate::paper_rich_lines_in } else { crate::paper_rich_lines_now };
+        lay(&self.dirs, rich, Some(&self.family), &self.language, height, wrap, style)
+    }
+
     /// Unwrapped text with its original source, using this sheet's font-waiting rule.
     /// For wrapped text, use [`Self::lines`] and [`PaperLines::set_with_flow`].
     pub fn text_with_flow(&self, text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) -> Result<FlowedPaperText> {

@@ -27,7 +27,9 @@ use solidcraft_geom::paper::text::{Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
-use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, turned_back};
+use solidcraft_sketch::{
+    DimFrame, DimSizes, DimText, Outcome, PaperFonts, Rich, RichSet, RichStroke, TextStyle, dim_layout_sized, encode_text, turned_back,
+};
 
 /// A dimension's sizes on paper, defaulting to text above an unbroken line (ISO 129-1).
 const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
@@ -173,6 +175,51 @@ impl Text {
                 // Its lines stand below the first one's baseline.
                 let below = runs.iter().map(|run| -run.origin.y).fold(0.0, f64::max);
                 Text { runs, fonts, half: Vec2::new(end - start, cap_mm + below) * 0.5, why: None, pending: false }
+            }
+        }
+    }
+
+    /// Styled text `rich` set as [`Text::set_within`] sets plain text, in the same box, with the
+    /// strokes its styles draw (underlines, strikethroughs) beside its runs, placed as its runs are.
+    /// A first line whose capitals stand higher than `cap_mm` (a bigger size, a superscript) moves
+    /// every line down by the difference, so the box's top stays `cap_mm` above the first baseline's
+    /// place, as [`placed`] puts it, and the box holds the whole text. A run's colour isn't drawn yet.
+    pub(crate) fn set_rich(
+        rich: &Rich<String>,
+        cap_mm: f64,
+        wrap_mm: Option<f64>,
+        lettering: &PaperFonts,
+        style: &TextStyle,
+    ) -> (Text, Vec<RichStroke>) {
+        let unset = |why, pending| (Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::new(0.0, cap_mm * 0.5), why, pending }, Vec::new());
+        let set = lettering.rich_lines(rich, cap_mm, wrap_mm, style).and_then(|lines| lines.set(Vec2::ZERO, 0.0));
+        match Outcome::from(set) {
+            Outcome::Set(None) => unset(None, false),
+            Outcome::Pending => unset(None, true),
+            Outcome::Refused(why) => unset(Some(why), false),
+            Outcome::Set(Some(RichSet { mut runs, fonts, mut strokes, .. })) => {
+                // A run's capitals' height: its font's, at its own scale.
+                let cap_of = |run: &TextRun| {
+                    fonts
+                        .iter()
+                        .find(|font| font.id == run.font)
+                        .map(|font| f64::from(font.metrics.cap_height) * run.scale)
+                        .filter(|cap| *cap > 0.0)
+                        .unwrap_or(cap_mm)
+                };
+                let xs = runs.iter().flat_map(|run| [run.origin.x, run.origin.x + run.reach()]).chain(strokes.iter().flat_map(|s| [s.a.x, s.b.x]));
+                let (start, end) = xs.fold((0.0, 0.0), |(lo, hi): (f64, f64), x| (lo.min(x), hi.max(x)));
+                let top = runs.iter().map(|run| run.origin.y + cap_of(run)).fold(cap_mm, f64::max);
+                let shift = Vec2::new(-start, cap_mm - top);
+                for run in &mut runs {
+                    run.origin += shift;
+                }
+                for stroke in &mut strokes {
+                    (stroke.a, stroke.b) = (stroke.a + shift, stroke.b + shift);
+                }
+                // Its lines, and its strokes' far edges, stand below the first one's baseline.
+                let below = runs.iter().map(|run| -run.origin.y).chain(strokes.iter().map(|s| s.width * 0.5 - s.a.y.min(s.b.y))).fold(0.0, f64::max);
+                (Text { runs, fonts, half: Vec2::new(end - start, cap_mm + below) * 0.5, why: None, pending: false }, strokes)
             }
         }
     }
