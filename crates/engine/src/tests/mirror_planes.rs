@@ -866,3 +866,26 @@ fn an_offset_face_naming_its_body_is_mirrored_where_that_body_is_now() {
     assert!((m.volume - 41_600.0).abs() < 1e-3, "{}", m.volume);
     assert!((m.bbox.min.x - 18.0).abs() < 1e-6 && (m.bbox.max.x - 122.0).abs() < 1e-6, "{:?}", m.bbox);
 }
+
+/// #32727: a Mirror of a Mirror of a body Pattern whose seed alone is moved between the two
+/// Mirrors must copy where the inner Mirror placed its bodies, not where the seed is now.
+/// Seed box at x = 5..15 (centre 10), body Pattern copy at +20 (x = 25..35, centre 30), inner
+/// Mirror over YZ (centres -10 and -30), Move seed alone by +10 (seed now at centre 20), outer
+/// Mirror of the inner Mirror over YZ: expected outer copies at centres 10 and 30.
+#[test]
+fn a_mirror_of_a_mirror_of_a_body_pattern_ignores_a_later_move_of_the_seed_alone() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Body1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}));
+    let pat = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.mirror", json!({"features": [pat], "plane": "YZ"}));
+    let inner = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [10, 0, 0]}));
+    let before = s.model.state().bodies.len();
+    run(&mut s, "solid.mirror", json!({"features": [inner], "plane": "YZ"}));
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), before + 2);
+    let mut centres: Vec<f64> = st.bodies[before..].iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.x).collect();
+    centres.sort_by(f64::total_cmp);
+    assert!((centres[0] - 10.0).abs() < 1e-6 && (centres[1] - 30.0).abs() < 1e-6, "expected outer Mirror centres at [10, 30], got {centres:?}");
+}
