@@ -743,6 +743,8 @@ mod tests {
         app.forms_prototype.elements.insert(Element::Edge(edge));
         selection::sync(&mut app);
         assert!(tool_panel::topology_unavailable(&app, "fill_hole").is_none());
+        // Topology is under the card's More.
+        app.forms_prototype.more_open_by_default = true;
 
         let ctx = egui::Context::default();
         crate::fonts::setup_bundled_fonts(&ctx);

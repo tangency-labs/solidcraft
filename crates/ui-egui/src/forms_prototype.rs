@@ -169,6 +169,9 @@ pub struct State {
     check_requested: bool,
     /// Whether the card's More section starts open (tests that reach into it).
     pub(crate) more_open_by_default: bool,
+    /// The options card as last laid out (before this frame's shell is drawn): the view ends at
+    /// its left edge, so cage points, tools and the gizmo never paint over it.
+    card: Option<egui::Rect>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     finish_worker_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interchange: Option<interchange::Pending>,
@@ -225,6 +228,7 @@ impl Default for State {
             finish_requested: false,
             check_requested: false,
             more_open_by_default: false,
+            card: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             finish_worker_gate: Default::default(),
             interchange: None,
@@ -495,6 +499,7 @@ pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
     curves::busy(app)
 }
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
+    app.forms_prototype.card = app.viewport.palette_rect;
     selection::drain_region(app);
     repair_entry_tick(app);
     interchange::tick(app, ctx);
@@ -641,7 +646,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         || transform_job::released(app)
         || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some());
     let token = Tokens::get();
-    let rect = domain;
+    // The options card at the right takes its width from the view, as the old Form panel did.
+    let mut rect = domain;
+    if let Some(card) = app.viewport.palette_rect.or(app.forms_prototype.card).filter(|card| card.left() > domain.center().x) {
+        rect.max.x = card.left().clamp(domain.left(), domain.right());
+    }
     // Keep all viewport painting, including tool previews and the CPU renderer,
     // inside the space left by the panel without changing the panel's own clip.
     let mut viewport_ui = ui.new_child(egui::UiBuilder::new().id_salt("forms_viewport").max_rect(rect));
