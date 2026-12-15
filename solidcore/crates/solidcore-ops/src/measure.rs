@@ -4019,6 +4019,16 @@ pub(crate) mod tests {
             body.curve_on_edges(&order, &[edge], &on_edge, interval, tol),
             Ok(true)
         );
+
+        // Both ends drop onto x = 0, and the farthest point is 8e-6 mm from it.
+        let near_vertex = Curve::Line {
+            start: [-8e-6, 0.0, 1.0],
+            end: [-3e-6, 0.0, 1.0],
+        };
+        assert_eq!(
+            body.curve_on_edges(&order, &[edge], &near_vertex, [0.0, 1.0], tol),
+            Ok(true)
+        );
     }
 
     /// Two stretches of one line overlap by their common length, whichever way each axis runs;
