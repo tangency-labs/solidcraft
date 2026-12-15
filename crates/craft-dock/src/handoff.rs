@@ -126,6 +126,9 @@ pub fn pump<S: MessageSender, K>(ctx: &egui::Context, peer: &mut Peer<S, K>) -> 
         peer.answer(req, outcome)?;
     }
     for (req, outcome) in crate::document::answers(ctx) {
+        if matches!(outcome, Ok(crate::protocol::SaveOutcome::Saved { .. })) {
+            crate::document::saved(ctx);
+        }
         let outcome = match outcome {
             Ok(saved) => serde_json::to_value(saved).map_err(Failure::unwritable),
             Err(failure) => Err(failure),

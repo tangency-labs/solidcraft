@@ -2,6 +2,7 @@
 //! a minimal MCP client, the MCP server bridged to the window's control channel, the window
 //! (a [`Harness`] driven frame by frame), and the docked app, which is this test binary started
 //! again by the window. Its only test, it runs with no arguments, as the window starts an app.
+//! The docked app's unsaved work counts as the window's, and the window's Save saves it.
 //!
 //! Unix only: on Windows a docked app's channel is its stdout, where the test runner writes.
 
@@ -74,18 +75,30 @@ impl Tools for TestTools {
     }
 }
 
-struct Idle;
+/// The docked app's own work: unsaved until the host's save, which it answers as saved.
+#[derive(Default)]
+struct Study {
+    saved: bool,
+}
 
-impl eframe::App for Idle {
-    fn ui(&mut self, _ui: &mut egui::Ui, _frame: &mut eframe::Frame) {}
+impl eframe::App for Study {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx();
+        while let Some(request) = craft_dock::document::take_save_request(ctx) {
+            self.saved = true;
+            let path = std::env::temp_dir().join("docked-agents-study.fieldcraft").to_string_lossy().into_owned();
+            craft_dock::document::answer_save(ctx, request.req, Ok(craft_dock::protocol::SaveOutcome::Saved { path }));
+        }
+        craft_dock::document::set_modified(ctx, !self.saved);
+    }
 }
 
 /// The docked app, as FieldCraft: it serves [`TestTools`].
 fn docked_app() {
-    let options = craft_dock::eframe_guest::Options { mcp: true, ..Default::default() };
+    let options = craft_dock::eframe_guest::Options { mcp: true, document: true, ..Default::default() };
     let creator: craft_dock::eframe_guest::Creator<'_> = Box::new(|cc| {
         craft_dock::mcp::serve(&cc.egui_ctx, Arc::new(TestTools));
-        Ok(Box::new(Idle))
+        Ok(Box::new(Study::default()))
     });
     let app = craft_dock::AppInfo::new("FieldCraft", env!("CARGO_PKG_VERSION"));
     craft_dock::eframe_guest::run(&app, Vec::new(), options, creator).expect("docked app");
@@ -246,4 +259,28 @@ fn window_and_agent() {
     let cancelled = agent.until(&mut h, "the slow call's answer", |message| message["id"] == 4);
     assert_eq!(cancelled["result"]["isError"], true, "{cancelled}");
     assert!(text(&cancelled).starts_with("cancelled:"), "{cancelled}");
+
+    // The docked app's unsaved work is the window's too: quitting asks about it, Save saves both,
+    // and the window goes once the app has answered its save.
+    let design = std::env::temp_dir().join(format!("docked-agents-{}.solidcraft", std::process::id()));
+    let named = h.call("engine.execute", json!({"command": "file.save_as", "params": {"path": design}}));
+    assert_eq!(named["ok"], true, "{named}");
+    frames_until(&mut h, "the docked app's unsaved work", |h| solidcraft_ui_egui::documents::any_dirty(&h.app));
+    solidcraft_ui_egui::documents::request_quit(&mut h.app);
+    h.frames(4);
+    assert!(!h.app.quit_requested, "quitting asks about the docked app's unsaved work first");
+    solidcraft_ui_egui::documents::answer_prompt(&mut h.app, solidcraft_ui_egui::documents::Answer::Save);
+    frames_until(&mut h, "the quit, once both are saved", |h| h.app.quit_requested);
+    assert!(!solidcraft_ui_egui::documents::any_dirty(&h.app), "saved, the docked app has no unsaved work");
+    let _ = std::fs::remove_file(design);
+}
+
+/// Run the window's frames until `done`.
+fn frames_until(h: &mut Harness, what: &str, done: impl Fn(&Harness) -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !done(h) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        h.frame();
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

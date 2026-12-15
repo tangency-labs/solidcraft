@@ -96,11 +96,57 @@ pub(crate) fn modified_change(ctx: &egui::Context) -> Option<bool> {
     })
 }
 
+/// The session: a save was answered `Saved`, so the host counts the app's work as on disk; unsaved
+/// work the app still holds is told again.
+pub(crate) fn saved(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(told_id(), Told(Some(false))));
+}
+
 #[derive(Clone, Default)]
 struct Told(Option<bool>);
 
 fn told_id() -> egui::Id {
     egui::Id::unique("craft_dock::document::told")
+}
+
+/// The host's account of a guest's unsaved work (feature `document`): what `document.modified`
+/// last said, and the host's saves the guest has not answered yet. A save answered `Saved` put the
+/// guest's work on disk: it has nothing unsaved until it says so again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuestWork {
+    modified: bool,
+    saving: Vec<u64>,
+}
+
+impl GuestWork {
+    /// The guest said whether it has unsaved work (`document.modified`).
+    pub fn noted(&mut self, modified: bool) {
+        self.modified = modified;
+    }
+
+    /// The host asked the guest to save, as request `req`.
+    pub fn asked(&mut self, req: u64) {
+        self.saving.push(req);
+    }
+
+    /// Request `req` was answered (or failed) with `outcome`.
+    pub fn answered(&mut self, req: u64, outcome: &Result<SaveOutcome, Failure>) {
+        self.saving.retain(|asked| *asked != req);
+        if matches!(outcome, Ok(SaveOutcome::Saved { .. })) {
+            self.modified = false;
+        }
+    }
+
+    /// Whether the guest has work that is neither saved nor being saved: what a close or quit
+    /// prompt asks about.
+    pub fn unsaved(&self) -> bool {
+        self.modified && self.saving.is_empty()
+    }
+
+    /// Whether a save the host asked for is still under way: a quit waits for it.
+    pub fn saving(&self) -> bool {
+        !self.saving.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -141,5 +187,27 @@ mod tests {
         assert_eq!(modified_change(&ctx), None);
         set_modified(&ctx, false);
         assert_eq!(modified_change(&ctx), Some(false));
+    }
+
+    /// Unsaved work counts until a save is asked for; a save answered `Saved` clears it, a cancelled
+    /// or failed one leaves it, and the guest saying so again counts it again.
+    #[test]
+    fn a_guests_work_is_unsaved_until_its_save_is_answered() {
+        let mut work = GuestWork::default();
+        assert!(!work.unsaved());
+        work.noted(true);
+        assert!(work.unsaved());
+        work.asked(4);
+        assert!(!work.unsaved() && work.saving(), "being saved: a quit waits for it, and asks nothing");
+        work.answered(4, &Ok(SaveOutcome::Cancelled));
+        assert!(work.unsaved() && !work.saving(), "no file was chosen: still unsaved");
+        work.asked(5);
+        work.answered(5, &Err(write_failed("disk full")));
+        assert!(work.unsaved(), "a failed save leaves it unsaved");
+        work.asked(6);
+        work.answered(6, &Ok(SaveOutcome::Saved { path: "a.fcm".into() }));
+        assert!(!work.unsaved() && !work.saving(), "saved");
+        work.noted(true);
+        assert!(work.unsaved(), "changed again");
     }
 }

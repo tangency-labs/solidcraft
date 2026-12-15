@@ -826,8 +826,11 @@ guest's own file (rule 4).
 - A guest whose panel is hidden still saves: it handles `document.save` without drawing. A save that
   needs a file chosen waits until the panel shows, and the host sends no `timeout_ms` for it.
 - `document.modified` says whether the guest has changes its file does not hold, sent when that
-  changes. The host counts them as unsaved work: its close and quit prompts name the guest's work
-  too.
+  changes. The host counts them as unsaved work: its close and quit prompts ask about the guest's
+  work with the design's own, and their Save saves both (`document.save`). A save answered `Saved`
+  put the guest's work on disk: the host counts none until the guest says `modified: true` again,
+  which a guest still holding changes after its save does. While a save it asked for is
+  unanswered, the host counts that work as being saved, and a quit waits for the answer.
 - The host never sends `document.save` to a guest that did not list `document`; it tells the user
   that this version of the guest cannot save from it.
 - On the web, "its file" is where the guest's page keeps documents (the browser's download, or its

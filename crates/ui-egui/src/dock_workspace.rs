@@ -150,6 +150,8 @@ pub enum WebHeard {
     KeyPressed(String),
     /// How its save for request `req` went (feature `document`).
     Saved { req: u64, outcome: Result<craft_dock::protocol::SaveOutcome, craft_dock::envelope::Failure> },
+    /// Whether it has work its file does not hold (`document.modified`).
+    Modified(bool),
 }
 
 /// Where the other app's page is.
@@ -242,6 +244,34 @@ pub(crate) fn hide(app: &mut SolveApp) {
     }
     #[cfg(target_arch = "wasm32")]
     web::hide(app);
+}
+
+/// Whether the app running inside has work neither saved nor being saved, for the design `uid`
+/// (the one it was given, else the one in front): its close and quit prompts ask about it with the
+/// design's own changes, and Save saves both.
+pub(crate) fn unsaved(app: &SolveApp, uid: u64) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        desktop::unsaved(app, uid)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // A page shows the one design the window has.
+        let _ = uid;
+        app.dock_workspace.web.work.unsaved()
+    }
+}
+
+/// Whether a save of the app running inside is still under way: quitting waits for it.
+pub(crate) fn saving(app: &SolveApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        desktop::saving(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        app.dock_workspace.web.work.saving()
+    }
 }
 
 /// The user saved: the app running inside saves its own work too.
@@ -1081,6 +1111,16 @@ mod desktop {
     /// Metres per millimetre: SolidCraft's designs and camera are in millimetres.
     const MILLIMETRE: f64 = 0.001;
 
+    pub(super) fn saving(app: &SolveApp) -> bool {
+        app.dock_workspace.desktop.hosted.as_ref().is_some_and(|hosted| hosted.host.work().saving())
+    }
+
+    pub(super) fn unsaved(app: &SolveApp, uid: u64) -> bool {
+        let Some(hosted) = &app.dock_workspace.desktop.hosted else { return false };
+        let given = hosted.design.as_ref().map_or(app.session.uid, |design| design.0);
+        given == uid && hosted.host.work().unsaved()
+    }
+
     pub(super) fn save_too(app: &mut SolveApp) {
         let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
         let label = hosted.known.label;
@@ -1515,6 +1555,8 @@ mod web {
         covered: (Vec<[f32; 4]>, bool),
         /// SolidCraft's look as last made for the page (feature `look`), and what it was made from.
         look: Option<(super::LookNow, craft_dock::protocol::Look)>,
+        /// The page's unsaved work, as the desktop's host keeps it (feature `document`).
+        pub(super) work: craft_dock::document::GuestWork,
     }
 
     /// Every frame: what the app's session said (it ended, it closed), SolidCraft's look and keys
@@ -1559,8 +1601,10 @@ mod web {
                 WebHeard::KeyPressed(action) => pressed.push(action),
                 WebHeard::Saved { req, outcome } => {
                     log::info!("dock: {label} answered save request {req}: {outcome:?}");
+                    web.work.answered(req, &outcome);
                     said.push(super::saved_said(outcome));
                 }
+                WebHeard::Modified(modified) => web.work.noted(modified),
             }
         }
         super::delegate::cancel_stopped(&mut app.delegated, &mut web.asking, &mut Page(dock), label, ctx);
@@ -1582,10 +1626,13 @@ mod web {
         if dock.state() != WebDockState::Open {
             return;
         }
-        if let Err(e) = dock.save() {
-            log::warn!("dock: {} was not asked to save: {e}", super::LABEL);
-            let text = tr!(app, "ui.dock_save_failed", app = super::LABEL, reason = &e).to_string();
-            app.set_localized_status(text, true);
+        match dock.save() {
+            Ok(req) => app.dock_workspace.web.work.asked(req),
+            Err(e) => {
+                log::warn!("dock: {} was not asked to save: {e}", super::LABEL);
+                let text = tr!(app, "ui.dock_save_failed", app = super::LABEL, reason = &e).to_string();
+                app.set_localized_status(text, true);
+            }
         }
     }
 
