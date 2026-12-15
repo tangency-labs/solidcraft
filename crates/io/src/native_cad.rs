@@ -606,6 +606,9 @@ pub struct CadmpegOptions {
     /// OpenUSD: each body as its mesh alone, without its exact shape (B-rep), for a file a
     /// viewer or a game engine shows rather than a CAD program edits.
     pub meshes_only: bool,
+    /// OpenUSD: the stage has Y up, the design turned to stand in it, as phone viewers and game
+    /// engines have it; Z up, as the design has it, when physics is written.
+    pub y_up: bool,
 }
 
 pub use solidcraft_cadmpeg::{DecalPlan, OpticsPlan, SurfaceMap, SurfacePlan};

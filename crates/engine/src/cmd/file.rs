@@ -5391,8 +5391,8 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     // Read before URDF, SDF and laid-out prints go their own way, so none takes them silently.
     let physics = physics_flag(p, cmd, format)?;
     let setup = render_setup_arg(p, cmd, format)?;
-    // OpenUSD's purpose sets the defaults of its exact shapes and pictures; each given option
-    // overrides it.
+    // OpenUSD's purpose sets the defaults of its exact shapes and pictures, which each given option
+    // overrides, and which axis is up.
     let purpose = crate::schema::file::usd_purpose(p.get("purpose"), format).map_err(|e| bad(cmd, e))?.unwrap_or_default();
     let usd_flag = |key: &str| -> Result<Option<bool>> {
         match p.get(key) {
@@ -5442,7 +5442,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let images = format == Format::Usd && usd_flag("images")?.unwrap_or(distribution);
     let meshes_only = format == Format::Usd && !exact_brep.unwrap_or(!distribution);
     if written_by_cadmpeg(format) {
-        return export_cadmpeg(s, cmd, path, &bodies, quality, format, CadmpegChoices { physics, setup, images, meshes_only });
+        return export_cadmpeg(s, cmd, path, &bodies, quality, format, CadmpegChoices { physics, setup, images, meshes_only, y_up: distribution });
     }
     export_to_stamped(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, stamp)
 }
@@ -5822,6 +5822,7 @@ struct CadmpegChoices<'a> {
     setup: Option<&'a str>,
     images: bool,
     meshes_only: bool,
+    y_up: bool,
 }
 
 /// The design's shown decals for an OpenUSD export, each in its component's frame and the world.
@@ -6057,7 +6058,7 @@ fn export_cadmpeg(
     format: Format,
     choices: CadmpegChoices<'_>,
 ) -> Result<Value> {
-    let CadmpegChoices { physics, setup, images, meshes_only } = choices;
+    let CadmpegChoices { physics, setup, images, meshes_only, y_up } = choices;
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let world = s.world_state()?;
     // The placements the world has, uncaptured moves included, so the assembly is written where
@@ -6083,7 +6084,7 @@ fn export_cadmpeg(
         None => (Vec::new(), Vec::new()),
     };
     let decals = if images { usd_decals(&doc, &s.model.state(), &mut warnings) } else { Vec::new() };
-    let options = solidcraft_io::CadmpegOptions { hidden, physics, surfaces, decals, optics, meshes_only };
+    let options = solidcraft_io::CadmpegOptions { hidden, physics, surfaces, decals, optics, meshes_only, y_up };
     let (bytes, written) =
         solidcraft_io::cadmpeg_export(&doc, &s.model.state(), &world, bodies, &options, path, quality.quality, format).map_err(EngineError::Other)?;
     warnings.extend(written);

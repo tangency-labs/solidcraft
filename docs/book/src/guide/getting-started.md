@@ -500,6 +500,14 @@ default to `shaped`. A `--out` in another format, such as STEP, is written as be
 solidcraft-cli run --in part.sc --out part.3mf --flat-faces compact --curved-faces chord
 ```
 
+`--purpose distribution` writes an OpenUSD `--out` for a viewer rather than a CAD program, as
+`file.export`'s `purpose` does: meshes only, with Y up. Use it for a `.usdz` to open in AR Quick Look
+on an iPhone or iPad. A `--out` in another format is written as before.
+
+```sh
+solidcraft-cli run --in part.sc --out part.usdz --purpose distribution
+```
+
 `--param NAME=EXPR` sets a parameter of the design as `parameters.change` would, for this run
 only: the file on disk is not touched. Repeat it to set several; they apply in the order given,
 before the script's own commands run, so a later one can use an earlier one's value. `--params-file

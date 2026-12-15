@@ -45,6 +45,11 @@
 //! the component: moving the body out would make each placement a component of its own when the
 //! file is read back.
 //!
+//! Up axis: the design has Z up, and so has the stage, unless the export asks for Y up
+//! ([`crate::ExportOptions::y_up`]). Then the root definition places the whole design once, under
+//! its own name, a quarter turn back about X ([`Z_UP_TO_Y_UP`]), as the glTF export's root node
+//! does, so no mesh, normal or placement is converted by itself.
+//!
 //! The design is untrusted: every placement is checked, the placements walked are capped as the
 //! design's own walk caps them, and the meshes' size is capped ([`MAX_BYTES`]).
 
@@ -76,6 +81,9 @@ const BYTES_PER_TRIANGLE: usize = 30;
 
 /// Longest name written (prims are named after them).
 const MAX_NAME: usize = 128;
+
+/// The design's axes in a Y-up stage, row by row: X stays, Y is the design's Z, and Z its -Y.
+const Z_UP_TO_Y_UP: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0]];
 
 /// What the model is built with for one of cadmpeg's writers.
 #[derive(Clone, Copy)]
@@ -254,6 +262,8 @@ struct Builder<'a> {
     optics: &'a [crate::OpticsPlan],
     /// Each body as its mesh alone ([`crate::ExportOptions::meshes_only`]).
     meshes_only: bool,
+    /// The stage has Y up ([`crate::ExportOptions::y_up`]).
+    y_up: bool,
     /// The appearances with optics made, by plain appearance (`None`: a body's colour) and
     /// optics.
     optical: HashMap<(Option<AppearanceId>, String), AppearanceId>,
@@ -295,6 +305,7 @@ impl<'a> Builder<'a> {
             decal_count: 0,
             optics: &[],
             meshes_only: options.meshes_only,
+            y_up: options.y_up,
             optical: HashMap::new(),
             texture_assets: crate::export_textures::Assets::default(),
             textured: HashMap::new(),
@@ -321,6 +332,10 @@ impl<'a> Builder<'a> {
         if !self.writes.planar_pcurves {
             without_planar_pcurves(&mut self.ir);
         }
+        // Before the bodies' names are kept: the design is then placed once, as a component is.
+        if self.y_up && self.writes.products && !self.physics {
+            self.stand_y_up()?;
+        }
         if self.writes.named_bodies {
             self.keep_body_names()?;
         }
@@ -342,6 +357,29 @@ impl<'a> Builder<'a> {
         }
         self.ir.finalize();
         Ok(Built { ir: self.ir, warnings: self.warnings })
+    }
+
+    /// The stage with Y up: what the root definition holds moves to a definition of its own, which
+    /// the root places once, turned by [`Z_UP_TO_Y_UP`].
+    fn stand_y_up(&mut self) -> Result<(), String> {
+        let turn = Transform::affine(Z_UP_TO_Y_UP).ok_or("the turn to Y up is not a placement")?;
+        let key = self.ir.model.product_definitions.len();
+        let id: ProductDefinitionId = id("product", key)?;
+        let Some(root) = self.ir.model.product_definitions.iter_mut().find(|d| d.is_root()) else {
+            return Err("the design has no root".into());
+        };
+        let owner = root.id.clone();
+        let name = root.source_name.clone();
+        let mut design = ProductDefinition::new(id.clone(), Storage::Embedded);
+        design.kind = root.kind;
+        design.source_name = name.clone();
+        design.bodies = std::mem::take(&mut root.bodies);
+        design.occurrences = std::mem::take(&mut root.occurrences);
+        self.owners.insert(id.clone(), key);
+        self.ir.model.product_definitions.push(design);
+        self.occurrence(self.ir.model.occurrences.len(), &id, &owner, turn, name)?;
+        self.ir.up_axis = Some(cadmpeg_ir::up_axis::UpAxis::Y);
+        Ok(())
     }
 
     /// Each definition placed once, holding one body and placing nothing, whose body is named

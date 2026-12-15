@@ -25,7 +25,8 @@ pub(super) fn from_design(
     format: Format,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
     let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
-    let write = solidcraft_cadmpeg::ExportOptions { name: file.to_string(), physics: options.physics, meshes_only: options.meshes_only };
+    let write =
+        solidcraft_cadmpeg::ExportOptions { name: file.to_string(), physics: options.physics, meshes_only: options.meshes_only, y_up: options.y_up };
     let (to, needs) = match format {
         Format::Usd => (Some(solidcraft_cadmpeg::Format::Usd), solidcraft_cadmpeg::needs(solidcraft_cadmpeg::Format::Usd, &write)),
         Format::Rhino => (Some(solidcraft_cadmpeg::Format::Rhino), solidcraft_cadmpeg::needs(solidcraft_cadmpeg::Format::Rhino, &write)),
