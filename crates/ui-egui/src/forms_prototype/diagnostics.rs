@@ -460,11 +460,6 @@ fn show_check_button(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(egui::RichText::new(app.tr_by_id(summary(report))).color(color)).wrap());
     }
 }
-pub(super) fn show_legacy_details(app: &mut SolveApp, ui: &mut egui::Ui) {
-    show_check_button(app, ui);
-    let title = tr!(app, "forms.diagnostics.details").to_owned();
-    crate::ui_kit::editor_section(ui, "forms_cad_diagnostics", &title, false, |ui| show_details(app, ui));
-}
 pub(super) fn show_check(app: &mut SolveApp, ui: &mut egui::Ui) {
     show_check_button(app, ui);
     show_details(app, ui);
