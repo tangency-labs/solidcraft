@@ -243,14 +243,7 @@ fn record_refs(out: &mut Vec<(String, bool)>, s: &Session, f: &Feature) {
     // Edges a feature picks by point and stores by name.
     if f.edge_names.iter().any(|n| !n.is_empty()) {
         let edge = |out: &mut Vec<(String, bool)>, b: &ModelBody, k: usize, n: &str, p: Vec3| {
-            // Blend evaluation also recovers historical names against exact topology.
-            let hit = naming::locate_edge(b, n, p).or_else(|miss| match &f.kind {
-                FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } => {
-                    solidcraft_engine::doc::blend_edge_by_name(b, f, edges, k).ok_or(miss)
-                }
-                _ => Err(miss),
-            });
-            let (found, ok) = match hit {
+            let (found, ok) = match naming::locate_edge(b, n, p) {
                 Ok(hit) => (
                     format!(
                         "{} edge {}{}",
