@@ -142,7 +142,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 RenameWhat::Component(c)
             } else if let Some(g) = p.get("group").and_then(ObjectId::from_json) {
                 RenameWhat::Group(g)
-            } else if let Some(c) = id_of(p, "canvas") {
+            } else if let Some(c) = p.get("canvas").and_then(ObjectId::from_json) {
                 RenameWhat::Canvas(c)
             } else if let Some(v) = p.get("view").and_then(Value::as_str) {
                 RenameWhat::View(v.to_string())
@@ -374,7 +374,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.editCanvas" | "ui.calibrateCanvas" => {
-            if let Some(c) = id_of(p, "canvas") {
+            if let Some(c) = p.get("canvas").and_then(ObjectId::from_json) {
                 let calibrate = item.id == "ui.calibrateCanvas";
                 app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(app, c, calibrate));
                 if calibrate {
@@ -383,14 +383,14 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.traceCanvasRegion" => {
-            if let Some(c) = id_of(p, "canvas") {
+            if let Some(c) = p.get("canvas").and_then(ObjectId::from_json) {
                 let panel = crate::browser::CanvasPanel::trace(app, c);
                 app.set_status(crate::browser_canvas::hint_text(&panel), false);
                 app.tree.canvas_panel = Some(panel);
             }
         }
         "ui.straightenCanvas" => {
-            if let Some(c) = id_of(p, "canvas") {
+            if let Some(c) = p.get("canvas").and_then(ObjectId::from_json) {
                 app.tree.canvas_panel = Some(crate::browser::CanvasPanel::straighten(app, c));
                 app.set_status(tr!("browser.straighten_click_a"), false);
             }

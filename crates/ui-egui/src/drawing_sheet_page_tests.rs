@@ -2230,21 +2230,27 @@ fn block_and_torus() -> (Harness, (f32, f32), (f32, f32), (f32, f32)) {
     (h, top, corner, ring_top)
 }
 
-/// One outline of a torus has no size a drawing dimension reads off it, and no second line pairs
-/// with it: a click on it ends there, with the reason in the status bar, rather than refuse it as no
-/// cylinder (#24658), wait for a second line that can never make a dimension, or place what was
-/// picked before. With an edge picked first, the edge stays picked and the next click places its
-/// length; with a rounded corner's outline first, the reason shows, not the wait for a second line.
+/// One outline of a torus reads the radius of its tube (#32589): a click on it picks it, as a
+/// sphere's, and the next click places R8 for the ring with a tube of radius 8, seen square to its
+/// axis. No second line pairs with it: after an edge, or after a rounded corner's outline, the
+/// click on it is refused with the reason, the first pick stays, nothing is placed, and with an
+/// edge first the next click places the edge's length. Before, the outline was refused alone too,
+/// as having no size (#24658).
 #[test]
-fn dimension_tool_refuses_a_torus_outline_saying_why() {
+fn dimension_tool_reads_a_torus_outline_as_its_tube_radius() {
     use crate::drawing_workspace::dimension::picked_shapes;
-    let no_size = || Some(tr!("ui.drawing_dimension_tool.outline_no_size").to_owned());
+    let refused = || Some(tr!("ui.drawing_dimension_tool.measures_nothing").to_owned());
     let dims = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    let ids = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
     // Alone.
     let (mut h, _, _, ring_top) = block_and_torus();
+    let before = ids(&h);
     click_paper(&mut h, ring_top.0, ring_top.1);
-    assert!(picked_shapes(&h.app).is_empty(), "the outline isn't picked");
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the outline is picked");
+    click_paper(&mut h, ring_top.0, ring_top.1 + 12.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["torus"].is_object(), "the next click places the tube's radius: {read}");
+    assert!((read["value"].as_f64().unwrap() - 8.0).abs() < 1e-9, "{read}");
     // After an edge.
     let (mut h, top, _, ring_top) = block_and_torus();
     let before = dims(&h);
@@ -2252,10 +2258,10 @@ fn dimension_tool_refuses_a_torus_outline_saying_why() {
     click_paper(&mut h, ring_top.0, ring_top.1);
     assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked");
     assert_eq!(dims(&h), before, "the torus click places nothing");
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
-    let ids: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), refused());
+    let before = ids(&h);
     click_paper(&mut h, top.0, top.1 + 12.0);
-    let read = added_dimension(&mut h, &ids);
+    let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["length"].is_object(), "the next click places the edge's length: {read}");
     // After a rounded corner's outline.
     let (mut h, _, corner, ring_top) = block_and_torus();
@@ -2265,7 +2271,6 @@ fn dimension_tool_refuses_a_torus_outline_saying_why() {
     click_paper(&mut h, ring_top.0, ring_top.1);
     assert_eq!(picked_shapes(&h.app).len(), 1);
     assert_eq!(dims(&h), before);
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
 }
 
 /// A cone's or a sphere's outline picked after an edge makes no dimension with it: the second pick

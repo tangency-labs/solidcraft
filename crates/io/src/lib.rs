@@ -1995,6 +1995,26 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
     Ok((exact, notes))
 }
 
+/// Write each selected body (all when `bodies` is empty) as its own STEP product under one
+/// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
+/// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
+pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata) -> Result<(Vec<u8>, Vec<String>)> {
+    use solidcraft_kernel::{ExportBody, ExportProduct};
+    let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
+    let mut products = vec![ExportProduct {
+        name: name.to_string(),
+        bodies: Vec::new(),
+        children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
+    }];
+    products.extend(bodies.into_iter().map(|b| ExportProduct {
+        name: b.name.clone(),
+        bodies: vec![ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }],
+        children: Vec::new(),
+    }));
+    let header = step_header(format!("{name}.step"), meta);
+    Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
+}
+
 /// Names for flat STEP export by placed body name and persistent face reference.
 pub type StepFaceNames = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
