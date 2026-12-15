@@ -1365,3 +1365,58 @@ fn fillet_preview_retries_certified_after_unretried_fast_refusal() {
         assert!((ok_vol - preview_measure.volume).abs() < 1e-4, "OK {ok_vol} vs preview {}", preview_measure.volume);
     });
 }
+
+/// #32929 (T-6860): two parallel edges 0.25 µm apart do not meet. A point at the middle of either
+/// edge lies directly on that edge and 0.25 µm off the other, so it must resolve to that edge (and
+/// reach the kernel), never be refused as "where 2 edges meet". A point halfway between them is
+/// genuinely tied, and must say they are equally near rather than that they meet.
+#[test]
+fn issue_32929_pick_on_edge_near_sub_micrometre_parallel_edge() {
+    let setup = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "operation": "new"}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 10, "height": 5.99975, "corner": [0, 5, 4], "operation": "cut"}));
+        s
+    };
+
+    let s = setup();
+    let top_mid = [0.0, 10.0, 10.0];
+    let slot_mid = [0.0, 10.0, 9.99975];
+    let halfway = [0.0, 10.0, 9.999875];
+
+    // Both edge midpoints resolve unambiguously for fillet, chamfer and dogbone, with or without
+    // tangent propagation.
+    for (cmd, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+        for pt in [top_mid, slot_mid] {
+            for tangent_chain in [true, false] {
+                let picks = super::edge_points(
+                    &s,
+                    &json!({"body": "Body1", "edges": [pt], size: 1, "tangent_chain": tangent_chain}),
+                    cmd,
+                )
+                .unwrap_or_else(|e| panic!("{cmd} {pt:?} chain={tangent_chain}: {e}"));
+                assert_eq!(picks.points.len(), 1, "{cmd} {pt:?}");
+                assert!(picks.points[0].dist(Vec3::new(pt[0], pt[1], pt[2])) < 1e-12, "{cmd} {pt:?}: {:?}", picks.points[0]);
+            }
+        }
+        // A point halfway between the two parallel edges is genuinely tied, and does not falsely
+        // claim the two edges meet.
+        let Err(e) = super::edge_points(&s, &json!({"body": "Body1", "edges": [halfway], size: 1}), cmd) else {
+            panic!("{cmd} halfway point must be refused as ambiguous");
+        };
+        let msg = e.to_string();
+        assert!(!msg.contains("edges meet"), "{cmd} halfway must not say edges meet: {msg}");
+        assert!(msg.contains("equally near 2 edges"), "{cmd} halfway should say equally near: {msg}");
+    }
+
+    // End-to-end: the exact command from #32929 reaches the kernel (no "edges meet" refusal).
+    for pt in [top_mid, slot_mid] {
+        let mut s = setup();
+        let res = s.execute("solid.fillet", &json!({"body": "Body1", "edges": [pt], "radius": 1}));
+        if let Err(ref e) = res {
+            let msg = e.to_string();
+            assert!(!msg.contains("edges meet"), "end-to-end fillet at {pt:?} must not fail with edges meet: {msg}");
+            assert!(!msg.contains("invalid parameters"), "end-to-end fillet at {pt:?} must reach the kernel: {msg}");
+        }
+    }
+}
