@@ -862,3 +862,68 @@ fn saved_text_and_complex_fallback_report_only_unresolved_missing_glyphs() {
     assert!(seq_used_fallback);
     assert!(seq_missing.is_empty());
 }
+
+#[test]
+fn shaping_controls_hidden_by_harfrust_are_not_reported_as_missing_while_plain_layout_still_warns() {
+    let folder = Folder::new("shaping-controls");
+    let sk = Sketch::new();
+    let make_src = |text: &str, font: Option<&str>| LinkSource::Text {
+        text: text.into(),
+        at: Vec2::ZERO,
+        height: 10.0,
+        angle: 0.0,
+        font: font.map(str::to_string),
+        style: TextStyle::default(),
+        exprs: Default::default(),
+    };
+
+    for (name, glyphs) in [
+        ("arabic-no-space.ttf", vec![Glyph { ch: '\u{0628}', advance: 700, contours: vec![block(0, 0, 600, 700)] }]),
+        (
+            "arabic-with-space.ttf",
+            vec![Glyph { ch: ' ', advance: 250, contours: vec![] }, Glyph { ch: '\u{0628}', advance: 700, contours: vec![block(0, 0, 600, 700)] }],
+        ),
+    ] {
+        let path = folder.0.join(name);
+        std::fs::write(&path, build_font(name, &glyphs)).unwrap();
+        let font = path.to_string_lossy().into_owned();
+
+        // Bidi/default-ignorable controls hidden by HarfRust produce no placeholder and must not be reported.
+        let (_, hidden_missing) = sk.text_source_geometry_with_missing(&make_src("\u{0628}\u{202b}\u{0628}\u{202c}", Some(&font))).unwrap();
+        assert!(hidden_missing.is_empty(), "{name}: {hidden_missing:?}");
+        let (_, isolate_missing) = sk.text_source_geometry_with_missing(&make_src("\u{0628}\u{2066}\u{0628}\u{2069}", Some(&font))).unwrap();
+        assert!(isolate_missing.is_empty(), "{name}: {isolate_missing:?}");
+
+        // Real unmapped glyph next to hidden bidi controls reports only the unmapped glyph.
+        let (_, real_missing) = sk.text_source_geometry_with_missing(&make_src("\u{0628}\u{202b}\u{2161}\u{202c}", Some(&font))).unwrap();
+        assert_eq!(real_missing, ['\u{2161}'], "{name}: {real_missing:?}");
+
+        // Multiple missing glyphs in an RTL line preserve logical first-appearance order.
+        let (_, rtl_order) = sk.text_source_geometry_with_missing(&make_src("\u{0628}\u{2161}\u{0628}\u{2162}", Some(&font))).unwrap();
+        assert_eq!(rtl_order, ['\u{2161}', '\u{2162}'], "{name}: {rtl_order:?}");
+    }
+
+    // Plain layout (unshaped) substitutes '?' for unmapped default-ignorable controls, so it still warns:
+    // - U+2066 (LRI) is unmapped in Liberation Sans and stays on the unshaped plain layout path.
+    let (plain_geom, plain_missing) = sk.text_source_geometry_with_missing(&make_src("A\u{2066}B", None)).unwrap();
+    assert_eq!(plain_geom, text_geometry("A?B", Vec2::ZERO, 10.0, 0.0).unwrap());
+    assert_eq!(plain_missing, ['\u{2066}']);
+    // - U+202C (PDF) in a plain font that lacks it also substitutes '?' on the unshaped path.
+    let latin_path = folder.0.join("latin-plain.ttf");
+    std::fs::write(
+        &latin_path,
+        build_font(
+            "Latin Plain",
+            &[
+                Glyph { ch: 'A', advance: 700, contours: vec![block(0, 0, 600, 700)] },
+                Glyph { ch: 'B', advance: 700, contours: vec![block(0, 0, 600, 700)] },
+                Glyph { ch: '?', advance: 500, contours: vec![block(0, 0, 400, 700)] },
+            ],
+        ),
+    )
+    .unwrap();
+    let latin_font = latin_path.to_string_lossy().into_owned();
+    let (latin_geom, latin_missing) = sk.text_source_geometry_with_missing(&make_src("A\u{202c}B", Some(&latin_font))).unwrap();
+    assert_eq!(latin_geom, text_geometry_in(Some(&latin_font), "A?B", Vec2::ZERO, 10.0, 0.0).unwrap());
+    assert_eq!(latin_missing, ['\u{202c}']);
+}

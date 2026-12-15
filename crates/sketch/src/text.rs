@@ -362,12 +362,14 @@ pub(crate) struct LaidLine {
 }
 
 /// A stretch of a line in one direction and one font: its glyphs, the bytes of the line they set,
-/// and which font sets them (0 is the text's own; paper text numbers the ones it falls back to).
+/// which font sets them (0 is the text's own; paper text numbers the ones it falls back to), and
+/// whether HarfRust shaped it.
 pub(crate) struct Run {
     pub(crate) glyphs: Range<usize>,
     pub(crate) text: Range<usize>,
     pub(crate) rtl: bool,
     pub(crate) face: usize,
+    pub(crate) shaped: bool,
 }
 
 /// A line being laid out, run by run, left to right.
@@ -440,11 +442,15 @@ impl<'a> TextMetrics<'a> {
         Ok(self.laid_out(line, k).width)
     }
 
+    pub(crate) fn is_missing(&self, ch: char) -> bool {
+        self.face.glyph_index(ch).is_none_or(|g| g.0 == 0)
+    }
+
     /// The characters of one line the font has no glyph for, in order and each time they come: those its character map
     /// lacks (set as its `?`, or left out when it has none) and those it sends to its missing-glyph box (`.notdef`, drawn
     /// as it is).
     pub fn missing(&self, line: &str) -> Vec<char> {
-        line.chars().filter(|ch| self.face.glyph_index(*ch).is_none_or(|g| g.0 == 0)).collect()
+        line.chars().filter(|ch| self.is_missing(*ch)).collect()
     }
 
     /// The one rule that lays out a line, at `k` mm per font unit: each glyph, where its origin is along the line and
@@ -474,7 +480,7 @@ impl<'a> TextMetrics<'a> {
         }
         let glyphs: Vec<Glyph> = self.glyphs(line, k).collect();
         let width = glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
-        let runs = vec![Run { glyphs: 0..glyphs.len(), text: 0..line.len(), rtl: false, face: 0 }];
+        let runs = vec![Run { glyphs: 0..glyphs.len(), text: 0..line.len(), rtl: false, face: 0, shaped: false }];
         LaidLine { glyphs, runs, width }
     }
 
@@ -585,7 +591,7 @@ impl<'a> TextMetrics<'a> {
                 laying.gap = self.letter_spacing;
             }
         }
-        laying.runs.push(Run { glyphs: first..laying.glyphs.len(), text: run, rtl, face });
+        laying.runs.push(Run { glyphs: first..laying.glyphs.len(), text: run, rtl, face, shaped: true });
         Some(())
     }
 
@@ -598,7 +604,7 @@ impl<'a> TextMetrics<'a> {
             laying.gap = self.letter_spacing;
             laying.glyphs.push(Glyph { x: start + glyph.x, cluster: run.start + glyph.cluster, ..glyph });
         }
-        laying.runs.push(Run { glyphs: first..laying.glyphs.len(), text: run, rtl: false, face });
+        laying.runs.push(Run { glyphs: first..laying.glyphs.len(), text: run, rtl: false, face, shaped: false });
         Some(())
     }
 }
@@ -1071,37 +1077,52 @@ pub(crate) fn lay_text_with_missing_in(
     let mut used_fallback = false;
     let mut missing = Vec::new();
     let mut seen_missing = HashSet::new();
-    let mut record_missing = |slice: &str| {
-        for ch in metrics.missing(slice) {
-            if seen_missing.insert(ch) {
-                missing.push(ch);
-            }
-        }
-    };
     for (row, line) in text.split('\n').enumerate() {
         let base_y = lift - (row as f64) * pitch;
         let laid = if found.is_empty() {
-            record_missing(line);
             metrics.laid_out(line, k)
         } else {
-            if let Ok(spans) = font_spans(line, &faces, &found, false) {
-                for (span, face) in spans {
-                    if face == 0
-                        && let Some(slice) = line.get(span)
-                    {
-                        record_missing(slice);
-                    }
-                }
-            }
             mixed_line(line, &faces, &found, &scales, None, false).map_err(|_| SketchError::Invalid("a run of text the font can't shape".into()))?
         };
         let start = style.align.start(laid.width);
+        let mut line_missing: Vec<(usize, char)> = Vec::new();
         for run in &laid.runs {
             if run.face != 0 {
                 used_fallback = true;
             }
             let (face_metrics, face_scale, face_shear) = (faces[run.face], scales[run.face], shears[run.face]);
             let Some(glyphs) = laid.glyphs.get(run.glyphs.clone()) else { continue };
+            if run.face == 0 {
+                if !run.shaped {
+                    if let Some(slice) = line.get(run.text.clone()) {
+                        for (rel, ch) in slice.char_indices() {
+                            if metrics.is_missing(ch) {
+                                line_missing.push((run.text.start + rel, ch));
+                            }
+                        }
+                    }
+                } else {
+                    let mut starts: Vec<usize> = glyphs.iter().map(|g| g.cluster).collect();
+                    starts.sort_unstable();
+                    starts.dedup();
+                    for g in glyphs {
+                        if g.id.0 != 0 {
+                            continue;
+                        }
+                        let cluster_start = g.cluster.max(run.text.start);
+                        let cluster_end = starts.get(starts.partition_point(|&s| s <= g.cluster)).copied().unwrap_or(run.text.end).min(run.text.end);
+                        if cluster_start < cluster_end
+                            && let Some(slice) = line.get(cluster_start..cluster_end)
+                        {
+                            for (rel, ch) in slice.char_indices() {
+                                if !is_harfrust_default_ignorable(ch) && metrics.is_missing(ch) {
+                                    line_missing.push((cluster_start + rel, ch));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for &Glyph { id: gid, x, advance, rise, .. } in glyphs {
                 // The glyph's frame: its origin on the baseline and the way the baseline runs.
                 let (origin, dir) = match &along {
@@ -1130,11 +1151,42 @@ pub(crate) fn lay_text_with_missing_in(
                 }
             }
         }
+        line_missing.sort_by_key(|(pos, _)| *pos);
+        for (_, ch) in line_missing {
+            if seen_missing.insert(ch) {
+                missing.push(ch);
+            }
+        }
     }
     if out.iter().any(|g| !geom_finite(g)) {
         return Err(SketchError::Invalid("the text does not fit its path".into()));
     }
     Ok((out, unresolved_complex, used_fallback, missing))
+}
+
+/// Default-ignorable codepoints hidden by HarfRust during shaping (`ot_shape::hide_default_ignorables`).
+fn is_harfrust_default_ignorable(ch: char) -> bool {
+    let code = u32::from(ch);
+    let plane = code >> 16;
+    if plane == 0 {
+        match code >> 8 {
+            0x00 => code == 0x00AD,
+            0x03 => code == 0x034F,
+            0x06 => code == 0x061C,
+            0x17 => (0x17B4..=0x17B5).contains(&code),
+            0x18 => (0x180B..=0x180E).contains(&code),
+            0x20 => (0x200B..=0x200F).contains(&code) || (0x202A..=0x202E).contains(&code) || (0x2060..=0x206F).contains(&code),
+            0xFE => (0xFE00..=0xFE0F).contains(&code) || code == 0xFEFF,
+            0xFF => (0xFFF0..=0xFFF8).contains(&code),
+            _ => false,
+        }
+    } else {
+        match plane {
+            0x01 => (0x1D173..=0x1D17A).contains(&code),
+            0x0E => (0xE0000..=0xE0FFF).contains(&code),
+            _ => false,
+        }
+    }
 }
 
 fn geom_finite(g: &LinkGeom) -> bool {
