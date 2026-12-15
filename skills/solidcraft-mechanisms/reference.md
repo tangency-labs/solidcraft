@@ -1,6 +1,6 @@
 # SolidCraft mechanism reference for agents
 
-These are the shapes of the commands an assembly needs, so an agent rarely has to call `list_commands`. All of them run through the `execute` tool or a `batch`. The worked example below runs in CI (`mechanisms_skill_example_moves_as_documented` in `crates/mcp/src/tests.rs`).
+These are the shapes of the commands an assembly needs, so an agent rarely has to call `find_commands`. All of them run through the `call_command` tool or a `batch`. The lines below are `batch` steps (`command`, `params`); for a direct `call_command`, send the same object as `id` and `params`. The worked example below runs in CI (`mechanisms_skill_example_moves_as_documented` in `crates/mcp/src/tests.rs`).
 
 - Joint values, limits and study keys are in degrees for angles and mm for distances. Expressions work too: `"30 deg"`, `"stroke/2"`.
 - Points and axes are world coordinates, as the model sits when you make the joint.
@@ -198,9 +198,9 @@ The same pattern moved the solar wings of the SELENE rover (`Rover-v7.solidcraft
 | A drive stops short, `stopped_by_contact` | Two bodies of a contact set touch. `fraction` is how far the move got. |
 | `occurrence.ground` says there is no occurrence `Frame` | It takes occurrence names only: `Frame:1`. |
 | `a joint needs two different occurrences` | Both origins found the same part. Give `occurrence` on both. If the parts are bodies of one component (an imported STEP file often brings them so), run `component.from_bodies {"bodies": [...]}` first. |
-| "unknown command" for `file.open` | Open a design with the `open` tool or `doc.open {path}`. |
+| "unknown command" for `file.open` | Open a design with `call_command doc.open {path}` (the `open` tool, listed only with `--all-tools`, does the same). |
 | Rigid hoses, cables or springs drift as the mechanism moves | Bodies don't bend. Hide them with `browser.visibility`, or model them per link. |
-| A URDF export lacks a joint | `export` to `.urdf` leaves out each joint that closes a loop, with a warning, because URDF is a tree. |
+| A URDF export lacks a joint | `file.export` to `.urdf` leaves out each joint that closes a loop, with a warning, because URDF is a tree. |
 
 ## Reply cost
 
