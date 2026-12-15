@@ -146,6 +146,14 @@ impl Bernstein2 {
         self.c.iter().copied().fold(f64::NEG_INFINITY, f64::max)
     }
 
+    /// Whether every coefficient is finite. An overflow leaves an infinite or NaN coefficient,
+    /// which the coefficients' extremes pass over (`f64::min` and `f64::max` drop a NaN), so a
+    /// form that is not finite bounds nothing.
+    #[must_use]
+    pub fn is_finite(&self) -> bool {
+        self.c.iter().all(|x| x.is_finite())
+    }
+
     /// The largest coefficient magnitude: a bound of `|f|` on the square.
     #[must_use]
     pub fn max_abs_coefficient(&self) -> f64 {
@@ -647,7 +655,7 @@ pub fn product_rounding(du: usize, dv: usize) -> usize {
 /// absolute, at most half the least subnormal, in the operation counted as well as in the
 /// bound's own arithmetic; one `f64::MIN_POSITIVE` (2^-1022) covers far more of them than
 /// any form takes (2^51 times the least subnormal).
-fn rounded_up(x: f64) -> f64 {
+pub(crate) fn rounded_up(x: f64) -> f64 {
     x * (1.0 + gamma(16)) + f64::MIN_POSITIVE
 }
 
@@ -669,12 +677,10 @@ impl Bounded {
         Self { f, err: 0.0 }
     }
 
-    /// Whether every coefficient and the bound are finite. An overflow leaves an infinite
-    /// or NaN coefficient, which the coefficients' extremes pass over, so a form that is
-    /// not finite bounds nothing.
+    /// Whether every coefficient and the bound are finite ([`Bernstein2::is_finite`]).
     #[must_use]
     pub fn is_finite(&self) -> bool {
-        self.err.is_finite() && self.f.coefficients().iter().all(|x| x.is_finite())
+        self.err.is_finite() && self.f.is_finite()
     }
 
     /// The product: the operands' errors carried (`|a| e_b + e_a |b| + e_a e_b`) and the
@@ -767,6 +773,24 @@ impl Bounded {
         let (du, dv) = f.degrees();
         let err = rounded_up(self.err + gamma(du + dv) * self.f.max_abs_coefficient());
         Self { f, err }
+    }
+
+    /// The halves `[0, 1/2]` and `[1/2, 1]` of the first parameter (`along_u`) or of the
+    /// second ([`Bernstein2::split_u`], [`Bernstein2::split_v`]): one de Casteljau split, as
+    /// [`Self::quarter`] in one parameter, its levels each halving exactly and adding with one
+    /// rounding, convex combinations that carry the error unchanged.
+    #[must_use]
+    pub fn halves(&self, along_u: bool) -> (Self, Self) {
+        let (du, dv) = self.f.degrees();
+        let (low, high, levels) = if along_u {
+            let (l, h) = self.f.split_u(0.5);
+            (l, h, du)
+        } else {
+            let (l, h) = self.f.split_v(0.5);
+            (l, h, dv)
+        };
+        let err = rounded_up(self.err + gamma(levels) * self.f.max_abs_coefficient());
+        (Self { f: low, err }, Self { f: high, err })
     }
 
     /// `self(v, u)` with the same error bound.
