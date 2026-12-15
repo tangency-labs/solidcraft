@@ -1,0 +1,1 @@
+boolean: a boolean of solids whose result misses an operand vertex its boundary must pass through is refused (BoundaryRefuted), not returned
