@@ -8052,6 +8052,314 @@ fn trim_removes_a_whole_curve_that_feeds_a_line_and_arc_offset() {
     }
 }
 
+/// #32822: Trim and Trim Along Path must release every offset association referencing the trimmed
+/// source (symmetric or repeated convex offsets, mixed convex + analytic, mixed free-form chain +
+/// analytic, and symmetric free-form chains) instead of stopping after the first one.
+#[test]
+fn trim_releases_all_symmetric_and_mixed_offsets_on_trimmed_source() {
+    let rounded_rect = || {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        for (a, b) in [("l1", "l2"), ("l2", "l3"), ("l3", "l4"), ("l4", "l1")] {
+            run(&mut s, "sketch.fillet", json!({"a": a, "b": b, "radius": 3}));
+        }
+        s
+    };
+
+    // 1. Symmetric topology-aware convex offset: whole-curve trim, partial trim, and trim.path.
+    for mode in ["whole", "partial", "path"] {
+        let mut s = rounded_rect();
+        let out = ids(&run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": "1", "symmetric": true, "chain": true}))["curves"]);
+        assert_eq!(sketch(&s).offsets.len(), 2, "{mode}: symmetric convex offset makes two records");
+        assert_eq!(out.len(), 16, "{mode}");
+        if mode == "partial" {
+            run(&mut s, "sketch.line", json!({"points": [[20, -10], [20, 30]], "connect": false, "infer": false}));
+        }
+        let before = s.doc.to_json();
+        let before_polys: Vec<_> = {
+            let sk = sketch(&s);
+            out.iter().map(|id| sk.polyline(sk.curve_index(id).unwrap())).collect()
+        };
+        let released = match mode {
+            "whole" => {
+                let r = run(&mut s, "sketch.trim", json!({"curve": "l1", "at": [20, 0]}));
+                assert_eq!(r["result"]["deleted"], json!("l1"), "{r}");
+                ids(&r["result"]["offset_released"])
+            }
+            "partial" => {
+                let r = run(&mut s, "sketch.trim", json!({"curve": "l1", "at": [10, 0]}));
+                assert_eq!(r["result"]["trimmed"], json!("l1"), "{r}");
+                ids(&r["result"]["offset_released"])
+            }
+            _ => {
+                let preview = run(&mut s, "sketch.trim.path", json!({"points": [[20, -0.4], [20, 0.4]], "dry_run": true}));
+                assert_eq!(s.doc.to_json(), before, "preview must leave sketch unchanged");
+                let r = run(&mut s, "sketch.trim.path", json!({"points": [[20, -0.4], [20, 0.4]]}));
+                assert_eq!(r["trimmed"], preview["trimmed"]);
+                assert!(r["skipped"].as_array().unwrap().is_empty(), "{r}");
+                ids(&r["trimmed"][0]["offset_released"])
+            }
+        };
+        let mut expected = out.clone();
+        expected.sort();
+        assert_eq!(released, expected, "{mode}: both symmetric offset boundaries are reported released");
+        let sk = sketch(&s);
+        assert!(sk.offsets.is_empty(), "{mode}: both topology associations are released");
+        assert!(sk.constraints.iter().all(|c| !matches!(c.kind, ConstraintKind::OffsetDistance { .. })), "{mode}");
+        for (id, want) in out.iter().zip(&before_polys) {
+            assert_eq!(&sk.polyline(sk.curve_index(id).unwrap()), want, "{mode}: {id} keeps its shape");
+        }
+        let after = s.doc.to_json();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{mode}: one undo restores both associations");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.to_json(), after, "{mode}: redo");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&after).unwrap());
+        assert!(reopened.world_state().unwrap().sketch(1).unwrap().sketch.offsets.is_empty(), "{mode}: reopened");
+    }
+
+    // 2. Topology-aware convex offset + ordinary single-line analytic offset on the same line.
+    let mut s = rounded_rect();
+    let convex = ids(&run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": "1", "side": [20, 10], "chain": true}))["curves"]);
+    let single = ids(&run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": "5", "side": [20, -10], "chain": false}))["curves"]);
+    assert_eq!(sketch(&s).offsets.len(), 2);
+    let before = s.doc.to_json();
+    let r = run(&mut s, "sketch.trim", json!({"curve": "l1", "at": [20, 0]}));
+    assert_eq!(r["result"]["deleted"], json!("l1"), "{r}");
+    let mut expected = [convex, single].concat();
+    expected.sort();
+    assert_eq!(ids(&r["result"]["offset_released"]), expected);
+    assert!(sketch(&s).offsets.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+
+    // 3. Free-form chain offset + ordinary analytic offset on the same line.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[20, 0], [35, 10], [50, 0]]}));
+    let chain_out = ids(&run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": "2", "side": [10, 10], "chain": true}))["curves"]);
+    let line_out = ids(&run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": "4", "side": [10, -10], "chain": false}))["curves"]);
+    assert_eq!(sketch(&s).freeform_chain_offsets.len(), 1);
+    assert_eq!(sketch(&s).offsets.len(), 1);
+    let before = s.doc.to_json();
+    let r = run(&mut s, "sketch.trim", json!({"curve": "l1", "at": [10, 0]}));
+    assert_eq!(r["result"]["deleted"], json!("l1"), "{r}");
+    let mut expected = [chain_out, line_out].concat();
+    expected.sort();
+    assert_eq!(ids(&r["result"]["offset_released"]), expected);
+    assert!(sketch(&s).freeform_chain_offsets.is_empty());
+    assert!(sketch(&s).offsets.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+
+    // 4. Symmetric free-form chain offsets: partial trim disconnecting the line from the spline.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[20, 0], [35, 10], [50, 0]]}));
+    let sym_out = ids(&run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": "2", "symmetric": true, "chain": true}))["curves"]);
+    assert_eq!(sketch(&s).freeform_chain_offsets.len(), 2);
+    run(&mut s, "sketch.line", json!({"points": [[10, -10], [10, 10]], "connect": false, "infer": false}));
+    let before = s.doc.to_json();
+    let r = run(&mut s, "sketch.trim", json!({"curve": "l1", "at": [15, 0]}));
+    assert_eq!(r["result"]["trimmed"], json!("l1"), "{r}");
+    let mut expected = sym_out.clone();
+    expected.sort();
+    assert_eq!(ids(&r["result"]["offset_released"]), expected);
+    assert!(sketch(&s).freeform_chain_offsets.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// #32822: an analytic offset with corner rounds (#8107, `outputs.len() > sources.len()`) is
+/// released into ordinary geometry when Trim removes a source curve or detaches the corner where
+/// the round sits, while a trim on a free end that leaves the corner intact keeps the offset.
+#[test]
+fn trim_releases_corner_round_offset_when_source_goes_or_corner_detaches() {
+    let open_corner = || {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [5, 0], "end": [-5, 0]}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, 0], [-20, 0]]}));
+        let out = ids(&run(&mut s, "sketch.offset", json!({"curves": ["a1"], "distance": "3.5", "side": [0, 0], "chain": true}))["curves"]);
+        assert_eq!(sketch(&s).offsets.len(), 1);
+        assert!(sketch(&s).offsets[0].outputs.len() > sketch(&s).offsets[0].sources.len(), "offset must include a corner round: {out:?}");
+        (s, out)
+    };
+
+    // Whole-curve trim on line, on arc, and via trim.path.
+    for (label, use_path, curve, at) in
+        [("whole_line", false, "l1", [-12.0, 0.0]), ("whole_arc", false, "a1", [0.0, 5.0]), ("trim_path_line", true, "l1", [-12.0, 0.0])]
+    {
+        let (mut s, out) = open_corner();
+        let before = s.doc.to_json();
+        let before_polys: Vec<_> = {
+            let sk = sketch(&s);
+            out.iter().map(|id| sk.polyline(sk.curve_index(id).unwrap())).collect()
+        };
+        let released = if use_path {
+            let r = run(&mut s, "sketch.trim.path", json!({"points": [[-12, -1], [-12, 1]]}));
+            assert!(r["skipped"].as_array().unwrap().is_empty(), "{label}: {r}");
+            ids(&r["trimmed"][0]["offset_released"])
+        } else {
+            let r = run(&mut s, "sketch.trim", json!({"curve": curve, "at": at}));
+            assert_eq!(r["result"]["deleted"], json!(curve), "{label}: {r}");
+            ids(&r["result"]["offset_released"])
+        };
+        let mut expected = out.clone();
+        expected.sort();
+        assert_eq!(released, expected, "{label}");
+        let sk = sketch(&s);
+        assert!(sk.offsets.is_empty(), "{label}");
+        assert!(sk.curve_index(curve).is_none(), "{label}");
+        for (id, want) in out.iter().zip(&before_polys) {
+            assert_eq!(&sk.polyline(sk.curve_index(id).unwrap()), want, "{label}: {id} keeps its shape");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{label}: undo restores the corner-round offset");
+    }
+
+    // Partial trim detaching the line or arc from the corner at (-5, 0) releases the offset.
+    for (label, cutter, curve, at) in
+        [("detach_line", [[-12.0, -10.0], [-12.0, 10.0]], "l1", [-8.0, 0.0]), ("detach_arc", [[0.0, 0.0], [0.0, 10.0]], "a1", [-3.5, 3.5])]
+    {
+        let (mut s, out) = open_corner();
+        run(&mut s, "sketch.line", json!({"points": cutter, "connect": false, "infer": false}));
+        let before = s.doc.to_json();
+        let r = run(&mut s, "sketch.trim", json!({"curve": curve, "at": at}));
+        assert_eq!(r["result"]["trimmed"], json!(curve), "{label}: {r}");
+        let mut expected = out.clone();
+        expected.sort();
+        assert_eq!(ids(&r["result"]["offset_released"]), expected, "{label}");
+        assert!(sketch(&s).offsets.is_empty(), "{label}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{label}: undo restores the corner-round offset");
+    }
+
+    // Partial trim on the far free end of l1 keeps the corner round intact and stays associative.
+    let (mut s, _) = open_corner();
+    run(&mut s, "sketch.line", json!({"points": [[-12, -10], [-12, 10]], "connect": false, "infer": false}));
+    let r = run(&mut s, "sketch.trim", json!({"curve": "l1", "at": [-16, 0]}));
+    assert_eq!(r["result"]["trimmed"], json!("l1"), "{r}");
+    assert!(ids(&r["result"]["offset_released"]).is_empty());
+    assert_eq!(sketch(&s).offsets.len(), 1, "far-end trim keeps the corner-round offset associative");
+
+    // Closed loop (3+ curves) with a corner round: whole-curve trim must not fail with "offset source vanished".
+    let mut s = new_sketch();
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [5, 0], "end": [-5, 0]}));
+    run(&mut s, "sketch.line", json!({"points": [[-5, 0], [-20, 0], [-20, -20], [5, -20], [5, 0]]}));
+    let out = ids(&run(&mut s, "sketch.offset", json!({"curves": ["a1"], "distance": "3.5", "side": [0, -1], "chain": true}))["curves"]);
+    assert!(sketch(&s).offsets[0].outputs.len() > sketch(&s).offsets[0].sources.len());
+    let before = s.doc.to_json();
+    let r = run(&mut s, "sketch.trim", json!({"curve": "l1", "at": [-12, 0]}));
+    assert_eq!(r["result"]["deleted"], json!("l1"), "{r}");
+    let mut expected = out;
+    expected.sort();
+    assert_eq!(ids(&r["result"]["offset_released"]), expected);
+    assert!(sketch(&s).offsets.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// #32822: trimming an ellipse that feeds one or more certified `freeform_offsets` releases those
+/// associations into ordinary free splines instead of failing with "offset source vanished".
+#[test]
+fn trim_releases_certified_freeform_offsets_on_trimmed_ellipse() {
+    for (label, symmetric, partial) in [("single_whole", false, false), ("single_partial", false, true), ("symmetric_whole", true, false)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 5}));
+        let out = ids(&run(&mut s, "sketch.offset", json!({"curves": ["e1"], "distance": -1, "symmetric": symmetric, "chain": false}))["curves"]);
+        assert_eq!(sketch(&s).freeform_offsets.len(), if symmetric { 2 } else { 1 }, "{label}");
+        if partial {
+            run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]], "connect": false, "infer": false}));
+        }
+        let before = s.doc.to_json();
+        let before_polys: Vec<_> = {
+            let sk = sketch(&s);
+            out.iter().map(|id| sk.polyline(sk.curve_index(id).unwrap())).collect()
+        };
+        let at = if partial { [0.0, 5.0] } else { [10.0, 0.0] };
+        let r = run(&mut s, "sketch.trim", json!({"curve": "e1", "at": at}));
+        let mut expected = out.clone();
+        expected.sort();
+        assert_eq!(ids(&r["result"]["offset_released"]), expected, "{label}: {r}");
+        let sk = sketch(&s);
+        assert!(sk.freeform_offsets.is_empty(), "{label}");
+        assert!(sk.constraints.iter().all(|c| !matches!(c.kind, ConstraintKind::OffsetDistance { .. })), "{label}");
+        for (id, want) in out.iter().zip(&before_polys) {
+            let ci = sk.curve_index(id).unwrap();
+            assert_eq!(&sk.polyline(ci), want, "{label}: {id} keeps its shape");
+            assert!(sk.curves[ci].kind.point_ids().iter().all(|p| !sk.points[*p].fixed), "{label}: {id} points are unfixed");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{label}: undo restores the ellipse and offset");
+    }
+
+    // Parameter-driven distance edit before Trim must materialize the updated offset points before
+    // releasing the association, rather than snapping back to stale stored coordinates.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 5}));
+    let made = run(&mut s, "sketch.offset", json!({"curves": ["e1"], "distance": -1, "chain": false}));
+    let out = ids(&made["curves"])[0].clone();
+    let param = made["param"].as_str().unwrap().to_string();
+    run(&mut s, "parameters.change", json!({"name": param, "expression": 3}));
+    let before = s.doc.to_json();
+    let r = run(&mut s, "sketch.trim", json!({"curve": "e1", "at": [10, 0]}));
+    assert_eq!(ids(&r["result"]["offset_released"]), std::slice::from_ref(&out), "{r}");
+    let sk = sketch(&s);
+    assert!(sk.freeform_offsets.is_empty());
+    let first = sk.exact_segs(sk.curve_index(&out).unwrap()).unwrap()[0].point_at(0.0);
+    assert!(first.dist(Vec2::new(13.0, 0.0)) < 1e-6, "released offset must keep updated distance 3 (got {first:?})");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// #32822: when Trim or Trim Along Path releases symmetric topology-aware offsets whose boundary is
+/// referenced by a downstream feature (`ProfileSel::OffsetBoundaries`), those profile selections
+/// are frozen to their current curves before the associations are removed so recompute succeeds.
+#[test]
+fn trim_freezes_downstream_offset_boundary_profiles_before_releasing() {
+    for use_path in [false, true] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        for (a, b) in [("l1", "l2"), ("l2", "l3"), ("l3", "l4"), ("l4", "l1")] {
+            run(&mut s, "sketch.fillet", json!({"a": a, "b": b, "radius": 3}));
+        }
+        run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": "1", "symmetric": true, "chain": true}));
+        assert_eq!(sketch(&s).offsets.len(), 2);
+        let sk_id = s.active_sketch.unwrap();
+        // Find the inner offset profile (the only hole-free region: bounded solely by the inner convex offset).
+        let inner_idx = {
+            let st = s.world_state().unwrap();
+            let ss = st.sketch(sk_id).unwrap();
+            ss.profiles.iter().position(|p| p.hole_curves.is_empty()).unwrap()
+        };
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": sk_id, "profiles": [inner_idx], "distance": 5}));
+        let has_offset_boundary =
+            s.doc.features.iter().any(|f| {
+                matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { profiles: solidcraft_doc::ProfileSel::OffsetBoundaries { .. }, .. })
+            });
+        assert!(has_offset_boundary, "path {use_path}: extrude must store ProfileSel::OffsetBoundaries");
+        let volume_before = solidcraft_kernel::measure(&s.world_state().unwrap().bodies[0].body).unwrap().volume;
+        assert!(volume_before > 0.0);
+
+        run(&mut s, "sketch.edit", json!({"sketch": sk_id}));
+        if use_path {
+            let r = run(&mut s, "sketch.trim.path", json!({"points": [[20, -0.4], [20, 0.4]]}));
+            assert!(r["skipped"].as_array().unwrap().is_empty(), "{r}");
+        } else {
+            let r = run(&mut s, "sketch.trim", json!({"curve": "l1", "at": [20, 0]}));
+            assert_eq!(r["result"]["deleted"], json!("l1"), "{r}");
+        }
+        assert!(sketch(&s).offsets.is_empty(), "path {use_path}: both offset associations released");
+        run(&mut s, "sketch.finish", json!({}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(errors.is_empty(), "path {use_path}: downstream extrude must recompute cleanly: {errors:?}");
+        let st = s.world_state().unwrap();
+        let volume_after = solidcraft_kernel::measure(&st.bodies[0].body).unwrap().volume;
+        assert!((volume_after - volume_before).abs() < 1e-3, "path {use_path}: {volume_after} vs {volume_before}");
+    }
+}
+
 /// #8074: trimming a piece of an offset's copy was refused ("`l3` is an offset, and its ends
 /// follow its source curves") whenever the copy came from more than one curve, which is the usual
 /// case: Offset takes the connected outline. The trim now releases the whole copy first, as a
