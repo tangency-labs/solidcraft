@@ -91,8 +91,9 @@ use crate::blend::blend_corner::{BlendCorner, BlendCornerEvent};
 use crate::blend::blend_refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
 use crate::blend::blend_setback::{
     bisect_thousandths, certified_scale, containment_kept, distances, fill_hole_counted,
-    fill_hole_probe, model_end_reversal, model_rounds, past_crossing, same_nurb_form, spring_curve,
-    unequal_radii, Edge, Face, FaceKind, FacePlane, Fill, FillStats, Probe, Round, SpringCurve,
+    fill_hole_probe, fill_hole_probe_orders, model_end_reversal, model_rounds, past_crossing,
+    same_nurb_form, spring_curve, unequal_radii, Edge, Face, FaceKind, FacePlane, Fill, FillOrders,
+    FillStats, Probe, Round, SpringCurve,
 };
 use crate::blend::fillet_corner::p1::{face_by_two_edgeuses, test_g1_continuity};
 use crate::blend::fillet_corner::p3::{CornerPatchEnv, FilletCorner, FilletCornerKind};
@@ -184,6 +185,9 @@ pub struct SetbackCorner {
     pub setbacks: Vec<f64>,
     /// `m_lFillOrder`: the fill's order (1: G1, 2: G2).
     pub fill_order: usize,
+    /// Not the fork's (#13830): the fill's order at the faces, at most `fill_order`: 1 for
+    /// circular rounds between planes filled G2 to the rounds ([`SetBackFill::g2_circles`]).
+    pub face_order: usize,
     /// `m_bConvexSetBack`: whether the corner's edges are convex.
     pub convex: bool,
     /// `m_bSetBackOverflows`: the rule's setbacks do not fit, the blends overflow (refused
@@ -235,6 +239,7 @@ impl Default for SetbackCorner {
         Self {
             setbacks: Vec::new(),
             fill_order: 1,
+            face_order: 1,
             convex: true,
             overflows: false,
             room: Vec::new(),
@@ -249,20 +254,22 @@ impl Default for SetbackCorner {
     }
 }
 
-/// [`classify_setback`]'s answer: the corner's event and, for the Setback, its fill's order.
+/// [`classify_setback`]'s answer: the corner's event and, for the Setback, its fill's orders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetbackClass {
     /// [`BlendCornerEvent::Setback`], or [`BlendCornerEvent::None`] where the corner is not one.
     pub event: BlendCornerEvent,
     /// The fill's order (1: G1, 2: G2).
     pub order: usize,
+    /// Not the fork's (#13830): its order at the faces ([`SetbackCorner::face_order`]).
+    pub face_order: usize,
 }
 
-/// The blend corner's Setback of fill order `order` at `corner`'s vertex, on its edge uses
-/// (`SmFilletCorner::Create`'s N x N case taking the Setback, smlib#104 61547af), its setback
-/// and ease the ones set on `corner`.
+/// The blend corner's Setback of the fill orders `class` gives at `corner`'s vertex, on its
+/// edge uses (`SmFilletCorner::Create`'s N x N case taking the Setback, smlib#104 61547af),
+/// its setback and ease the ones set on `corner`.
 #[must_use]
-pub fn setback_corner_of(corner: &FilletCorner, order: usize) -> FilletCorner {
+pub fn setback_corner_of(corner: &FilletCorner, class: SetbackClass) -> FilletCorner {
     let mut setback = FilletCorner::new(
         FilletCornerKind::NByTwo,
         corner.vertex,
@@ -276,7 +283,7 @@ pub fn setback_corner_of(corner: &FilletCorner, order: usize) -> FilletCorner {
         turn: crate::blend::blend_corner::BlendTurn::Mitre,
         end: crate::blend::blend_corner::BlendEnd::OnEndFace,
     });
-    setback.setback = Some(SetbackCorner::with_order(order));
+    setback.setback = Some(SetbackCorner::with_orders(class.order, class.face_order));
     setback.set_back_dist = corner.set_back_dist;
     setback.ease_dist = corner.ease_dist;
     setback
@@ -293,11 +300,13 @@ impl FilletCorner {
 }
 
 impl SetbackCorner {
-    /// The Setback of fill order `order` (`SetFillOrder`).
+    /// The Setback of fill order `order` (`SetFillOrder`), and of `face_order` at its faces
+    /// (not the fork's, #13830: at most `order`).
     #[must_use]
-    pub fn with_order(order: usize) -> Self {
+    pub fn with_orders(order: usize, face_order: usize) -> Self {
         Self {
             fill_order: order,
+            face_order,
             ..Self::default()
         }
     }
@@ -315,6 +324,11 @@ pub struct SetBackFill {
     pub ease: f64,
     /// `m_bOpen`: left open, for the caller to fill.
     pub open: bool,
+    /// Not the fork's (#13830): filled G2 to its circular rounds and G1 to its faces (the
+    /// convex graph fill), its rounds kept circular up to their setbacks
+    /// ([`crate::blend::fillet_corner::p3::FilletCorner::g2_circles`]). Taken where the
+    /// rounds are circular, of one convexity, between planes and not eased.
+    pub g2_circles: bool,
 }
 
 /// Whether `corner` builds a setback it is given with `SetSetBackDist`: the blend corner's
@@ -1242,7 +1256,9 @@ fn set_backs(
 /// (`fills`, `GetSetBackFill`), or G2 (curvature-continuous sections), or rounds of unequal
 /// radii, which no one ball touches. Equal circular rounds stay where they were
 /// ([`BlendCornerEvent::None`]). The fill's order with it: 2 for curvature-continuous
-/// sections or a setback with an ease, else 1.
+/// sections or a setback with an ease, else 1; and (not the fork's, #13830) 2 at the rounds
+/// and 1 at the faces for circular rounds between planes, of one convexity, asked G2
+/// ([`SetBackFill::g2_circles`]).
 ///
 /// Not the fork (solidcore#2933): a fill asked at the vertex may be its mark's
 /// (`AddSetBackVertex`, the distance and ease set on the made corner with `SetSetBackDist`
@@ -1269,6 +1285,7 @@ pub fn classify_setback(
     let none = Ok(SetbackClass {
         event: BlendCornerEvent::None,
         order: 1,
+        face_order: 1,
     });
     let n = all_eus.len();
     if n < 3 || solver_eus.len() != n {
@@ -1379,15 +1396,23 @@ pub fn classify_setback(
     }
     // (setbacks that do not fit are the Setback's to refuse, or the overflow's:
     // MakeSetBackTopology)
-    let order = if g2 || asked.is_some_and(|a| a.ease > 0.0) {
-        2
-    } else {
-        1
-    };
+    // circular rounds between planes asked G2 and not eased (not the fork's, #13830): G2 to
+    // the rounds and G1 to the faces, the graph fill's (of one convexity: it is a graph
+    // over the corner's axis on one side)
+    let eased = asked.is_some_and(|a| a.ease > 0.0);
+    let g2_circles = asked.is_some_and(|a| a.g2_circles)
+        && !eased
+        && one_kind
+        && kind == FilletSurfaceGeneratorType::Circular
+        && !curved
+        && !mixed;
+    let order = if g2 || g2_circles || eased { 2 } else { 1 };
+    let face_order = if g2_circles { 1 } else { order };
     if curved && order != 1 {
         return Ok(SetbackClass {
             event: BlendCornerEvent::None,
             order,
+            face_order,
         });
     }
     // a corner of mixed convexity is the order-2 fill's between planes: its saddle is
@@ -1400,6 +1425,7 @@ pub fn classify_setback(
     Ok(SetbackClass {
         event: BlendCornerEvent::Setback,
         order,
+        face_order,
     })
 }
 
@@ -2131,6 +2157,8 @@ struct Growth<'a> {
     /// The least rail reach (less ease) that holds a setback below twice it, where one does
     /// (#13647).
     rail_bound: Option<f64>,
+    /// The orders its trial fills are made to: the corner's own (#13775, #13830).
+    orders: FillOrders,
 }
 
 impl Growth<'_> {
@@ -2217,7 +2245,7 @@ impl Growth<'_> {
     /// The verdict of [`Growth::trial`] on the blends' ends its `place` found
     /// ([`trial_certifies`]).
     fn certifies(&self, ends: &Ends) -> Result<bool> {
-        trial_certifies(self.k, &self.planes.planes, self.tol, ends)
+        trial_certifies(self.k, &self.planes.planes, self.orders, self.tol, ends)
     }
 }
 
@@ -2229,6 +2257,7 @@ impl Growth<'_> {
 fn trial_certifies(
     k: &Kernel,
     planes: &[Face],
+    orders: FillOrders,
     tol: f64,
     (surfaces, sides): &Ends,
 ) -> Result<bool> {
@@ -2241,10 +2270,11 @@ fn trial_certifies(
         certify_only: true,
         ..Probe::default()
     };
-    match fill_hole_probe(
+    match fill_hole_probe_orders(
         k,
         planes,
         &rounds,
+        orders,
         tol,
         &mut probe,
         &mut FillStats::default(),
@@ -2969,6 +2999,11 @@ fn springs_refusal<S: SetbackSolvers>(
         ordered_planar_g1: false,
         model_grown: false,
         rail_bound: None,
+        // beside a curved face the fill is G1 (`classify_setback`)
+        orders: FillOrders {
+            rounds: 1,
+            faces: 1,
+        },
     };
     let fit = largest_clear_scale(&growth, least_scale, |scale| {
         Ok(match growth.place(pseudo, corner, solvers, scale)? {
@@ -3076,7 +3111,7 @@ fn beside_threads() -> bool {
 /// The growth [`build_setback_fill`] runs where its fill at the setbacks themselves is not
 /// certified ([`grow_curved`]), from the corner's setbacks, rooms and rails' reach as they
 /// stand before any trial moves them, and the search's upper scale. `kind`: whether beside a
-/// curved face, the fill's order, whether a planar G1 corner of unequal radii, whether the
+/// curved face, the fill's orders, whether a planar G1 corner of unequal radii, whether the
 /// model named its setback.
 #[allow(clippy::too_many_arguments)] // the fill's own inputs
 fn setback_growth<'a>(
@@ -3087,8 +3122,9 @@ fn setback_growth<'a>(
     fills: &[SetBackFill],
     (vtx, n): (VertexId, usize),
     rail_reaches: &[f64],
-    (curved, order, mixed_planar_g1, model_named): (bool, usize, bool, bool),
+    (curved, orders, mixed_planar_g1, model_named): (bool, FillOrders, bool, bool),
 ) -> Result<(Growth<'a>, f64)> {
+    let order = orders.rounds;
     let asked = set_back_fill_of(fills, vtx);
     let tol = corner.approx_tol_3d;
     let sb = corner
@@ -3115,11 +3151,13 @@ fn setback_growth<'a>(
             }
         })
         .collect();
-    // the largest scale the rooms allow (the growth's search bound)
+    // the largest scale the rooms allow (the growth's search bound): an asked setback's
+    // too, which its `most` does not hold (it grows on every edge as one), so that the
+    // search's thousandths stay within its edges (unbounded, they ran past an i32)
     let mut room_scale = f64::INFINITY;
-    for (&b, &m) in base.iter().zip(&most) {
+    for ((&b, &r), e) in base.iter().zip(&sb.room).zip(&planes.edges) {
         if b > 0.0 {
-            room_scale = room_scale.min(m / b);
+            room_scale = room_scale.min(smax(b, r - 0.25 * e.radius) / b);
         }
     }
     let hi_scale = if curved || order == 1 {
@@ -3166,6 +3204,7 @@ fn setback_growth<'a>(
         base,
         most,
         rail_bound,
+        orders,
     };
     Ok((growth, hi_scale))
 }
@@ -3231,6 +3270,11 @@ pub fn build_setback_fill<S: SetbackSolvers>(
         .ok_or_else(|| bad_setup(OP_FILL, FilletSetUp::CornerVertex, None))?;
     let tol = corner.approx_tol_3d;
     let (convex, order) = (sb.convex, sb.fill_order);
+    // G2 to circular rounds and G1 to the faces where classified so (#13830)
+    let orders = FillOrders {
+        rounds: order,
+        faces: sb.face_order,
+    };
     let Some((planes, curved)) = corner_faces(k, target, vtx, &all, &*solvers, tol, convex)? else {
         // ClassifySetBack found them
         return Err(bad_input(OP_FILL, CornerInput::FaceNotAsClassified, None));
@@ -3323,22 +3367,23 @@ pub fn build_setback_fill<S: SetbackSolvers>(
             fills,
             (vtx, n),
             &rail_reaches,
-            (curved, order, mixed_planar_g1, true),
+            (curved, orders, mixed_planar_g1, true),
         ) {
             Ok((growth, hi_scale)) => {
                 let (first, next) = match growth.place(pseudo, corner, solvers, 1.001) {
                     Ok(Some(ends)) => {
                         let (faces, theirs) = (planes.planes.clone(), ends.clone());
-                        let trial =
-                            k.spawn_beside(move |view| trial_certifies(view, &faces, tol, &theirs));
+                        let trial = k.spawn_beside(move |view| {
+                            trial_certifies(view, &faces, orders, tol, &theirs)
+                        });
                         let first = named_fill(&mut stats);
                         // the trial is read only where the fill is uncertified: else it is
                         // dropped, and stops (the corner is refused, below)
                         let next = if first.is_err() && stats.uncertified {
                             // its thread not started or not finished: the trial here
-                            trial
-                                .join()
-                                .unwrap_or_else(|| trial_certifies(k, &planes.planes, tol, &ends))
+                            trial.join().unwrap_or_else(|| {
+                                trial_certifies(k, &planes.planes, orders, tol, &ends)
+                            })
                         } else {
                             Ok(false)
                         };
@@ -3364,7 +3409,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
             k,
             &planes.planes,
             &rounds_of(&surfaces, &sides),
-            order,
+            orders,
             tol,
             !open,
             &mut stats,
@@ -3410,12 +3455,13 @@ pub fn build_setback_fill<S: SetbackSolvers>(
         // rule gave: where no degree certifies, the fill without the certificate builds
         // as it always did (the owner's requirement: a corner the kernel built before
         // stays built; the growth that would change the setbacks is a separate
-        // question, #13775)
-        Err(_) if !curved && order == 2 => match fill_hole_counted(
+        // question, #13775). A corner of circular rounds filled G2 to them (#13830) is
+        // new: its setbacks grow to the least whose fill is certified convex.
+        Err(_) if !curved && order == 2 && orders.faces == 2 => match fill_hole_counted(
             k,
             &planes.planes,
             &rounds_of(&surfaces, &sides),
-            order,
+            orders,
             tol,
             false,
             &mut stats,
@@ -3440,7 +3486,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
                     fills,
                     (vtx, n),
                     &rail_reaches,
-                    (curved, order, mixed_planar_g1, model_named.is_some()),
+                    (curved, orders, mixed_planar_g1, model_named.is_some()),
                 )?;
                 (growth, hi_scale, None)
             };
@@ -3456,7 +3502,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
                         k,
                         &planes.planes,
                         &rounds_of(&surfaces, &sides),
-                        order,
+                        orders,
                         tol,
                         !open,
                         &mut stats,
@@ -3598,7 +3644,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
             k,
             &planes.planes,
             &actual_rounds,
-            order,
+            orders,
             tol,
             convex,
             worst,
@@ -3774,14 +3820,14 @@ fn keep_definition(
     k: &Kernel,
     faces: &[Face],
     rounds: &[Round<'_>],
-    order: usize,
+    orders: FillOrders,
     tol: f64,
     convex: bool,
     worst: f64,
     fill: &Fill,
     certified: bool,
 ) -> Result<Arc<SetbackFill>> {
-    let definition = SetbackFill::create(k, faces, rounds, order, tol, convex, worst, certified)?;
+    let definition = SetbackFill::create(k, faces, rounds, orders, tol, convex, worst, certified)?;
     // `fill` is the rule run on `faces` and `rounds` at `certified` (the caller fills with
     // the certificate exactly where it keeps the fill as certified), and its containment
     // `worst` is certified already: where the definition holds those inputs number for

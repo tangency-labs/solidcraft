@@ -400,6 +400,12 @@ pub struct BlendOptions {
     /// What a round bigger than a face beside its edge does at that face's far edge
     /// ([`EdgeOverflow::KeepEdges`] unless asked).
     pub edge_overflow: EdgeOverflow,
+    /// Each set-back corner of circular rounds between planes, of one convexity, filled
+    /// curvature-continuous (G2) to its rounds and G1 to its faces, its rounds kept circular
+    /// up to their setbacks (#13830, `FilletSession::set_corner_g2_circles`); its setbacks
+    /// grow to the least at which that fill is certified convex. `false` (the default): the
+    /// corner is filled to its rounds' order (G1 beside circular rounds).
+    pub g2_circle_corners: bool,
 }
 
 /// What a lone constant round bigger than a face beside its edge does at that face's far
@@ -1231,6 +1237,7 @@ fn corners(
     s: &mut FilletSession<'_>,
     section: Section<'_>,
     setbacks: &[(VertexId, f64)],
+    g2_circles: bool,
 ) -> solidcore::Result<std::result::Result<Vec<usize>, Refused>> {
     let ids = s.fillet_corners()?;
     if section.chamfer() {
@@ -1259,6 +1266,7 @@ fn corners(
             return Ok(Err(Refused::Corner(j)));
         }
         s.set_corner_setback(id, distance)?;
+        s.set_corner_g2_circles(id, g2_circles)?;
         set_back.push(i);
     }
     Ok(Ok(set_back))
@@ -1284,6 +1292,9 @@ struct Pass<'a> {
     edge_turns: &'a [(EdgeId, EdgeEndTurns)],
     /// How chamfers close their corners, set before the corners are made.
     chamfer_corner: ChamferCorner,
+    /// Whether its set-back corners of circular rounds are filled G2 to the rounds
+    /// ([`BlendOptions::g2_circle_corners`]).
+    g2_circles: bool,
     /// The blend corner's Roll-over step of the pass (#10876).
     roll_over: RollOverStep<'a>,
     /// The call's contract: under [`Contract::Proved`] the pass refuses rounds that leave a
@@ -1632,7 +1643,7 @@ fn pass_on(
         s.set_overflow_first(p.overflow.is_some());
         s.set_classify_only(p.overflow.is_some_and(|o| o.classify_only));
         if let Ok(Ok(_)) = step {
-            step = corners(&mut s, p.section, p.setbacks);
+            step = corners(&mut s, p.section, p.setbacks, p.g2_circles);
         }
         s.set_mark_corner_patches(p.patches);
         s.set_concave_overflow_trim(p.trim.on);
@@ -1808,6 +1819,7 @@ fn together<'a>(
         turn,
         edge_turns,
         chamfer_corner: ChamferCorner::Mitre,
+        g2_circles: false,
         roll_over: RollOverStep::No,
         contract,
         trim,
@@ -1956,6 +1968,7 @@ fn crossing_end_passes(
             turn,
             edge_turns: &[],
             chamfer_corner,
+            g2_circles: false,
             roll_over: RollOverStep::No,
             contract,
             trim,
@@ -2240,6 +2253,7 @@ fn overflow_first(
             turn: edge_turns.get(i).map_or(turn, |et| et.max_turn().turn),
             edge_turns: &[],
             chamfer_corner: ChamferCorner::Mitre,
+            g2_circles: false,
             roll_over: RollOverStep::No,
             contract,
             trim,
@@ -5068,6 +5082,7 @@ fn blend_on_body_inner(
                 turn,
                 edge_turns: &[],
                 chamfer_corner: options.chamfer_corner,
+                g2_circles: false,
                 roll_over: RollOverStep::No,
                 contract,
                 trim,
@@ -5228,6 +5243,7 @@ fn blend_on_body_inner(
         turn,
         edge_turns: &pass_edge_turns,
         chamfer_corner: ChamferCorner::Mitre,
+        g2_circles: options.g2_circle_corners,
         roll_over: step,
         contract,
         trim,
@@ -7482,6 +7498,7 @@ fn chamfer_sides_impl(
             turn: Turn::Mitre,
             edge_turns: &[],
             chamfer_corner: ChamferCorner::Mitre,
+            g2_circles: false,
             roll_over: RollOverStep::No,
             contract,
             // not a [`blend_session`]: no retry, the trim on
@@ -7805,6 +7822,7 @@ pub fn fillet_variable_chain_from(
             turn: Turn::Mitre,
             edge_turns: &[],
             chamfer_corner: ChamferCorner::Mitre,
+            g2_circles: false,
             roll_over: RollOverStep::No,
             contract,
             // not a [`blend_session`]: no retry, the trim on
@@ -7915,6 +7933,7 @@ fn fillet_variable_impl(
             turn: Turn::Mitre,
             edge_turns: &[],
             chamfer_corner: ChamferCorner::Mitre,
+            g2_circles: false,
             roll_over: RollOverStep::No,
             contract,
             // not a [`blend_session`]: no retry, the trim on

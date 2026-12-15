@@ -2403,8 +2403,10 @@ pub struct FillOrders {
 /// meet the plane to G2 there: beside circular rounds a curvature-continuous fill is G2 to the
 /// rounds and to itself and G1 to the faces (`rounds: 2, faces: 1`), as the rounds are. Its
 /// rounds' rows then come from their geometry (`geometric_rows`: the arc about the ball's centre,
-/// curvature `1/r` across). For a fill G2 everywhere, ease the rounds into a curvature-continuous
-/// section before their ends ([`ease_surface`]) and fill to order 2 at the faces too.
+/// curvature `1/r` across), and it is the graph fill, certified convex as the G1 fill is
+/// (`graph::graph_gk`, #13830). For a fill G2 everywhere, ease the rounds into a
+/// curvature-continuous section before their ends ([`ease_surface`]) and fill to order 2 at
+/// the faces too.
 ///
 /// # Errors
 /// As [`fill_hole`]'s; [`Refusal`] with `SM_ERR_INVALID_INPUT` for orders other than 1 or 2
@@ -2429,24 +2431,20 @@ pub fn fill_hole_to(
     )
 }
 
-/// [`fill_hole`], with its work and whether a G1 fill was refused as uncertified
+/// [`fill_hole_to`], with its work and whether a G1 fill was refused as uncertified
 /// (`stats`; the fork's `Fill::m_bUncertified`, which the corner reads on refusal).
 ///
 /// # Errors
-/// As [`fill_hole`]'s.
+/// As [`fill_hole_to`]'s.
 pub fn fill_hole_counted(
     kernel: &Kernel,
     faces: &[Face],
     rounds: &[Round<'_>],
-    order: usize,
+    orders: FillOrders,
     tol: f64,
     certify_convexity: bool,
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
-    let orders = FillOrders {
-        rounds: order,
-        faces: order,
-    };
     fill_hole_with(
         kernel,
         faces,
@@ -2734,21 +2732,23 @@ fn fill_hole_with(
             stats,
         );
     }
+    let graph_input = graph::GraphInput {
+        faces,
+        rounds,
+        jets: &jets,
+        qs: &qs,
+        round: &cycle_round,
+        face: &cycle_face,
+        rev: &cycle_rev,
+        tol,
+    };
     if k == 1 {
-        return graph::graph_g1(
-            &graph::GraphInput {
-                faces,
-                rounds,
-                jets: &jets,
-                qs: &qs,
-                round: &cycle_round,
-                face: &cycle_face,
-                rev: &cycle_rev,
-                tol,
-            },
-            stats,
-            probe,
-        );
+        return graph::graph_g1(&graph_input, stats, probe);
+    }
+    // G2 to circular rounds and G1 to the faces (not the fork's, #13830): the graph fill,
+    // its convexity held by adaptive cuts and certified (`graph::graph_gk`)
+    if kf == 1 {
+        return graph::graph_gk(&graph_input, orders, stats, probe);
     }
     let face_of = |m: usize| -> Result<&Face> { el_ref(faces, el(&cycle_face, m % n)?) };
 
@@ -4251,7 +4251,17 @@ mod tests {
         let fill = fill_hole(&k, &faces, &input, 2, 1e-9).unwrap();
         assert!(!fill.patches.is_empty());
         let definition = crate::surface::procedural_blend::corner::SetbackFill::create(
-            &k, &faces, &input, 2, 1e-9, true, 0.0, true,
+            &k,
+            &faces,
+            &input,
+            FillOrders {
+                rounds: 2,
+                faces: 2,
+            },
+            1e-9,
+            true,
+            0.0,
+            true,
         )
         .unwrap();
         // the refill with the certificate the definition carries rebuilds the same patches

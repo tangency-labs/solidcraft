@@ -1,8 +1,8 @@
 //! The fill of a corner as a graph over the corner's axis (the fork's `sm_SbGraphG1`,
 //! `sm_SbFillFrom`; tangency-labs/smlib 590a7f3, 08d4b02, f1d81f4; smlib#104), built for
-//! either order ([`graph_gk`]). [`super::fill_hole`] takes it for G1 ([`graph_g1`]); a G2
-//! fill keeps the least-energy construction until the graph's certificate meets the seams
-//! where G2 forces `K = 0` (tangency-labs/solidcore#2347).
+//! either order ([`graph_gk`]). [`super::fill_hole`] takes it for G1 ([`graph_g1`]) and for
+//! the fill G2 to circular rounds and G1 to its faces (#13830); a fill G2 at its faces too
+//! keeps the least-energy construction (tangency-labs/solidcore#2347).
 //!
 //! The fill keeps the setback split's layout and its continuity by construction, of order k
 //! at the rounds and between its own parts and of order `kf <= k` at the faces
@@ -24,6 +24,17 @@
 //! along a seam with a cylinder or a plane) carry no free height and are left to the
 //! certificate, which checks them to `1e-12` of their scale.
 //!
+//! At order 2 (not the fork's, #13830) the fixed sector directions cannot hold the
+//! coefficient matrices beside those seams, whose flat direction turns along them: the
+//! energy is least under adaptive cuts instead ([`cut_fill`]), rows in each negative
+//! matrix's own least eigenvector added until the certificate takes the heights, the degrees
+//! from the least up; and the interior parts' energy pulls them toward the ball of the
+//! rounds' radius rather than toward flat ([`full_interior`]). Cutting-plane methods for
+//! semidefinite constraints: Kelley, "The cutting-plane method for solving convex
+//! programs", J. SIAM 8 (1960); Krishnan and Mitchell, "A semidefinite programming based
+//! polyhedral cut and price approach for the maxcut problem", Comput. Optim. Appl. 33
+//! (2006).
+//!
 //! Deviations: the fork's `Probe *` is `Option<&mut Probe>`; its `Fill::m_lSolves` and
 //! `m_bUncertified` are [`super::FillStats`]. A probe that asks neither the fill nor its
 //! margin answers feasibility with an empty fill, as the fork's leaves `rFill` empty.
@@ -31,12 +42,16 @@
 use super::certify::{
     affine_net, certified_convex, net_surface, sides_on_planes, t_make, AffinePatch,
 };
-use super::convexity::{patch_curvatures, sector_conditions, sector_rows, SectorConditions};
+use super::convexity::{
+    patch_curvatures, sector_conditions, sector_pieces_at, sector_rows, PatchCurvatures,
+    SectorConditions, SectorPieces,
+};
 use super::qp::{dual_qp_rows_with_stats, dual_qp_source, QpOutcome, QpStats};
 use super::{
     affine_solutions, along_line, axpy, bern_elevate, bern_mul, binomial, corner_step, el, el_mut,
-    el_ref, monomials, over_patch, past_table, second_on, smax, tensor_elevate, Face, Fill,
-    FillOrders, FillStats, GaussBases, Hom, Net, Probe, Refusal, Round, Tensor, GW, HOM_ZERO,
+    el_ref, first, monomials, over_patch, past_table, second, second_on, smax, tensor_elevate,
+    Face, Fill, FillOrders, FillStats, GaussBases, Hom, Net, Probe, Refusal, Round, Tensor, GW, GX,
+    HOM_ZERO,
 };
 use crate::error::blend::CornerStep;
 use crate::error::{Result, SolidError};
@@ -461,16 +476,32 @@ pub(super) fn graph_gk(
         })
         .collect();
 
-    // The degrees: 9 first, then up from the least, for the fill and for a probe that asks
-    // it (the scale search's attempts, as the fork's 3843ddb fills them). Proven unmet at 9
-    // (the QP's certificate), the sector conditions are unmet at every degree, and the
-    // search stops. Else the least degree whose fill is certified, or 9's.
+    // The steps, a degree each. The sector conditions' fill: 9 first, then up from the
+    // least, for the fill and for a probe that asks it (the scale search's attempts, as the
+    // fork's 3843ddb fills them). Proven unmet at 9 (the QP's certificate), the sector
+    // conditions are unmet at every degree, and the search stops. Else the least degree
+    // whose fill is certified, or 9's.
+    //
+    // A G2 fill's (not the fork's, #13830): its adaptive cuts ([`cut_fill`]) on pieces halved
+    // once, then on pieces halved twice and three times, each at every degree up from the
+    // least, the first certified taken. A degree that does not certify is refused soonest on
+    // the coarser pieces, and the least degree is the cheapest fill to shell.
     let probe_only = probe.as_ref().is_some_and(|p| !p.fill);
-    let mut degrees: Vec<usize> = vec![9];
-    if !probe_only {
-        degrees.extend(nc..9);
+    let mut steps: Vec<(usize, &[usize])> = Vec::new();
+    if order == 2 && !probe_only {
+        for levels in CUT_LEVELS {
+            steps.extend((nc..=9).map(|d| (d, levels)));
+        }
+    } else {
+        steps.push((9, &[]));
+        if !probe_only {
+            steps.extend((nc..9).map(|d| (d, &[][..])));
+        }
     }
+    // a G1 fill certified at 9 is held while the lower degrees are tried
+    let held = |d: usize| order == 1 && d == 9;
     let attempt = |d: usize,
+                   levels: &[usize],
                    stats: &mut FillStats,
                    mut probe: Option<&mut Probe>|
      -> core::result::Result<Step, Refusal> {
@@ -736,7 +767,16 @@ pub(super) fn graph_gk(
         if affine.z.is_empty() {
             return Ok(Step::Skip);
         }
-        let (yp, zn) = (affine.x0, affine.z);
+        // at G2 in an orthonormal basis ([`orthonormal_solutions`]); the G1 fill keeps the
+        // elimination's, its results (and the setbacks its certificate names) as they were
+        let (yp, zn) = if order == 2 {
+            let Some(basis) = orthonormal_solutions(affine.x0, affine.z) else {
+                return Ok(Step::Skip);
+            };
+            basis
+        } else {
+            (affine.x0, affine.z)
+        };
         let free = zn.len();
 
         // the energy, affine in y: its rows at y = 0 (e0) and their change per unknown (ae,
@@ -816,6 +856,16 @@ pub(super) fn graph_gk(
                 *b = t;
             }
         }
+        if order == 2 {
+            full_interior(
+                &mut cv,
+                &patches,
+                &e_start,
+                n,
+                [&end0, &mids, &end1],
+                [a1, a2, e],
+            )?;
+        }
         // the nets at t, their face points snapped exactly onto their planes
         let nets_at = |t: &[f64]| -> Result<Option<Vec<Net>>> {
             let mut y = yp.clone();
@@ -858,38 +908,12 @@ pub(super) fn graph_gk(
                 "SmBlendSetback: the fill folds (a patch's normal turns across the corner's axis)",
             ));
         };
-        // the energy as a quadratic programme: G = 2 B'B (a least nudge where it leaves a
-        // direction free: the energy only chooses), g = 2 B'c
-        let mut gm = vec![0.0; free * free];
-        let mut gv = vec![0.0; free];
-        let mut trace = 0.0;
         // B's columns laid out contiguously, each sum over the rows in order as before
         let mut bt = vec![0.0; le * free];
         for (i, row) in bm.chunks_exact(free).enumerate() {
             for (f, &x) in row.iter().enumerate() {
                 *el_mut(&mut bt, f * le + i)? = x;
             }
-        }
-        for a in 0..free {
-            let col_a = bt.get(a * le..(a + 1) * le).ok_or_else(past_table)?;
-            for b in a..free {
-                let col_b = bt.get(b * le..(b + 1) * le).ok_or_else(past_table)?;
-                let mut s = 0.0;
-                for (&x, &y) in col_a.iter().zip(col_b) {
-                    s += x * y;
-                }
-                *el_mut(&mut gm, b * free + a)? = 2.0 * s;
-                *el_mut(&mut gm, a * free + b)? = 2.0 * s;
-            }
-            let mut s = 0.0;
-            for (&x, &c) in col_a.iter().zip(&cv) {
-                s += x * c;
-            }
-            *el_mut(&mut gv, a)? = 2.0 * s;
-            trace += el(&gm, a * free + a)?;
-        }
-        for a in 0..free {
-            *el_mut(&mut gm, a * free + a)? += 1.0e-12 * trace / free as f64;
         }
         // each interior part's extra direction: at its base point (its (1, 1)) F's Hessian is
         // forced singular along sigma (the faces' conditions there); sigma in its (s, t)
@@ -982,6 +1006,63 @@ pub(super) fn graph_gk(
             };
             return margin.map(Step::Return);
         }
+        // G2 (not the fork's, #13830): the fixed sector directions cannot hold the seams
+        // where G2 forces K = 0 (their flat direction turns along them), so the energy is
+        // least under adaptive cuts instead, and the certificate decides
+        if order == 2 && probe.as_deref().is_none_or(|p| p.fill) {
+            let certifies = |t: &[f64]| -> Result<bool> {
+                let Some(nets) = nets_at(t)? else {
+                    return Ok(false);
+                };
+                let plane_sides = sides_on_planes(&nets, n, &faces, cycle_face);
+                Ok(certified_convex(&nets, &plane_sides, e, GRAPH_DEPTH)?.is_ok())
+            };
+            let Some(energy) = energy_qr(&bt, &cv, le, free)? else {
+                return Ok(Step::Skip);
+            };
+            let program = CutProgram {
+                patches: &patches,
+                curvatures: &curvatures,
+                kernel: &kernel,
+                yp: &yp,
+                zn: &zn,
+                energy: &energy,
+            };
+            let Some(t) = cut_fill(&program, levels, stats, &certifies)? else {
+                return Ok(Step::Skip);
+            };
+            let Some(nets) = nets_at(&t)? else {
+                // SER(netsAt): SM_ERR
+                return Err(corner_step(CornerStep::SetbackFacePointOffFace).into());
+            };
+            return Ok(Step::Certified(nets));
+        }
+        // the energy as a quadratic programme: G = 2 B'B (a least nudge where it leaves a
+        // direction free: the energy only chooses), g = 2 B'c
+        let mut gm = vec![0.0; free * free];
+        let mut gv = vec![0.0; free];
+        let mut trace = 0.0;
+        for a in 0..free {
+            let col_a = bt.get(a * le..(a + 1) * le).ok_or_else(past_table)?;
+            for b in a..free {
+                let col_b = bt.get(b * le..(b + 1) * le).ok_or_else(past_table)?;
+                let mut s = 0.0;
+                for (&x, &y) in col_a.iter().zip(col_b) {
+                    s += x * y;
+                }
+                *el_mut(&mut gm, b * free + a)? = 2.0 * s;
+                *el_mut(&mut gm, a * free + b)? = 2.0 * s;
+            }
+            let mut s = 0.0;
+            for (&x, &c) in col_a.iter().zip(&cv) {
+                s += x * c;
+            }
+            *el_mut(&mut gv, a)? = 2.0 * s;
+            trace += el(&gm, a * free + a)?;
+        }
+        for a in 0..free {
+            *el_mut(&mut gm, a * free + a)? += 1.0e-12 * trace / free as f64;
+        }
         let rows = sector_rows(&patches, &curvatures, &kernel, &yp, &zn, free)?;
         stats.solves += 1;
         let mut work = QpStats::default();
@@ -1007,38 +1088,39 @@ pub(super) fn graph_gk(
         }
         Ok(Step::Certified(nets))
     };
-    // The degrees in their order, each step as the loop takes it: where a caller asks
-    // (`Probe::lower_beside`; never with fewer than three threads), the degrees
-    // below 9 run in order on a scoped thread while 9 runs here, up to the first that would
-    // end the search, and are taken from there in the same order. Where 9 ends the search
-    // the worker is told to stop before its next degree and what it made is dropped. A step
-    // reads only its degree, so the fill, its refusal and its work are the same either way.
+    // The steps in their order, each as the loop takes it: where a caller asks
+    // (`Probe::lower_beside`; never with fewer than three threads), the steps after the
+    // first (the degrees below 9 of a G1 fill) run in order beside the first, up to the
+    // first that would end the search, and are taken from there in the same order. Where the
+    // first ends the search the other copy is told to stop before its next step and what it
+    // made is dropped. A step reads only its degree and its pieces, so the fill, its refusal
+    // and its work are the same either way.
     let certify_only = probe.as_ref().is_some_and(|p| p.certify_only);
-    let lower_beside = degrees.len() > 1
+    let lower_beside = steps.len() > 1
         && probe.as_ref().is_some_and(|p| p.lower_beside)
         && solidcore_par::threads() >= 3;
-    let mut made: Vec<Option<Made>> = (0..degrees.len()).map(|_| None).collect();
+    let mut made: Vec<Option<Made>> = (0..steps.len()).map(|_| None).collect();
     if lower_beside {
         use std::sync::{Mutex, PoisonError};
         let flags = probe.as_deref().copied();
-        let lower = degrees.get(1..).unwrap_or(&[]);
+        let lower = steps.get(1..).unwrap_or(&[]);
         let attempt = &attempt;
         let stop = &core::sync::atomic::AtomicBool::new(false);
         let first_probe = Mutex::new(probe.as_deref_mut());
         let (first, rest) = (Mutex::new(None), Mutex::new(None));
-        // (copy 0 runs 9, copy 1 the degrees below it: on threads of their own where there
-        // are threads, solidcore_par::run, the browser's worker pool included)
+        // (copy 0 runs the first step, copy 1 the steps after it: on threads of their own
+        // where there are threads, solidcore_par::run, the browser's worker pool included)
         let one = |copy: usize| {
             if copy == 0 {
-                if let Some(&d) = degrees.first() {
+                if let Some(&(d, levels)) = steps.first() {
                     let mut work = FillStats::default();
-                    let mut held = first_probe.lock().unwrap_or_else(PoisonError::into_inner);
-                    let step = attempt(d, &mut work, held.as_deref_mut());
-                    // 9 ends the search: its proof, a probe's answer, a refusal, or (certify
-                    // only) its certificate
+                    let mut locked = first_probe.lock().unwrap_or_else(PoisonError::into_inner);
+                    let step = attempt(d, levels, &mut work, locked.as_deref_mut());
+                    // the first step ends the search: its proof, a probe's answer, a refusal,
+                    // or its certificate (a G1 fill's at 9 only where certify only)
                     let ends = match &step {
                         Ok(Step::Skip) => false,
-                        Ok(Step::Certified(_)) => certify_only,
+                        Ok(Step::Certified(_)) => certify_only || !held(d),
                         _ => true,
                     };
                     if ends {
@@ -1049,13 +1131,13 @@ pub(super) fn graph_gk(
                 return;
             }
             let mut out = Vec::new();
-            for &d in lower {
+            for &(d, levels) in lower {
                 if stop.load(core::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
                 let mut work = FillStats::default();
                 let mut copy = flags;
-                let step = attempt(d, &mut work, copy.as_mut());
+                let step = attempt(d, levels, &mut work, copy.as_mut());
                 let ends = !matches!(step, Ok(Step::Skip));
                 out.push((step, work));
                 if ends {
@@ -1068,7 +1150,7 @@ pub(super) fn graph_gk(
         if let Some(slot) = made.first_mut() {
             *slot = first.into_inner().unwrap_or_else(PoisonError::into_inner);
         }
-        // a copy that did not finish leaves its degrees to this thread
+        // a copy that did not finish leaves its steps to this thread
         if let Some(out) = rest.into_inner().unwrap_or_else(PoisonError::into_inner) {
             for (slot, step) in made.iter_mut().skip(1).zip(out) {
                 *slot = Some(step);
@@ -1076,12 +1158,12 @@ pub(super) fn graph_gk(
         }
     }
     let mut top: Option<(Vec<Net>, usize)> = None;
-    for (i, &d) in degrees.iter().enumerate() {
+    for (i, &(d, levels)) in steps.iter().enumerate() {
         let (step, work) = if let Some(step) = made.get_mut(i).and_then(Option::take) {
             step
         } else {
             let mut work = FillStats::default();
-            let step = attempt(d, &mut work, probe.as_deref_mut());
+            let step = attempt(d, levels, &mut work, probe.as_deref_mut());
             (step, work)
         };
         stats.solves += work.solves;
@@ -1094,7 +1176,7 @@ pub(super) fn graph_gk(
             Step::Proven => break,
             // only whether a degree certifies: this one does
             Step::Certified(_) if certify_only => return Ok(Fill::default()),
-            Step::Certified(nets) if d == 9 => top = Some((nets, d)),
+            Step::Certified(nets) if held(d) => top = Some((nets, d)),
             Step::Certified(mut nets) => {
                 to_world(&mut nets)?;
                 return Ok(fill_from(&nets, cycle_round, cycle_face, cycle_rev, d)?);
@@ -1130,3 +1212,423 @@ enum Step {
 
 /// A degree's step and the work it took.
 type Made = (core::result::Result<Step, Refusal>, FillStats);
+
+/// The pieces a G2 fill's adaptive cuts are taken on, step after step ([`graph_gk`]): halved
+/// once, then twice and three times.
+const CUT_LEVELS: [&[usize]; 2] = [&[1], &[2, 3]];
+
+/// The most rounds of cuts [`cut_fill`] adds at one halving.
+const CUT_ROUNDS: usize = 10;
+
+/// A G2 fill's interior parts pulled toward the ball of the rounds' radius (not the fork's,
+/// #13830). The energy rows of the interior parts (`n .. 2n` of `patches`, each patch's rows
+/// from `e_start`, laid out as [`graph_gk`]'s energy lays them) measure their second
+/// derivatives against those of the heights `|xi|^2 / (2 R)` over the corner's plane
+/// (`frame`: `a1`, `a2` across it, `e` along its axis, about the corner's vertex), R the
+/// mean circumradius of the rounds' end sections through their ends and middles
+/// (`sections`: the ends on face m, the middles, the ends on face m + 1; a circular round's
+/// radius exactly). Pulled toward flat, the least-energy interior bunched its curvature at
+/// the centre; pulled toward the ball it spreads it as the rounds do. Each residual
+/// `B t + c` loses the target's share along e: the heights' second derivatives, exact from
+/// the base net's point and derivatives. A section with no area bends nowhere and adds no
+/// radius; with none that bends, the energy keeps its pull toward flat.
+fn full_interior(
+    cv: &mut [f64],
+    patches: &[AffinePatch],
+    e_start: &[usize],
+    n: usize,
+    [end0, mids, end1]: [&[Point3]; 3],
+    [a1, a2, e]: [Vec3; 3],
+) -> Result<()> {
+    let (mut radii, mut count) = (0.0, 0.0);
+    for m in 0..n {
+        let (a, b, c) = (el(end0, m)?, el(mids, m)?, el(end1, m)?);
+        let area2 = (b - a).cross(c - a).length();
+        if area2 > 0.0 {
+            radii += (b - a).length() * (c - b).length() * (a - c).length() / (2.0 * area2);
+            count += 1.0;
+        }
+    }
+    let big_r = radii / count;
+    if !(count > 0.0 && big_r > 0.0 && big_r.is_finite()) {
+        return Ok(());
+    }
+    let ng = GX.len();
+    for q in 0..n {
+        let p = n + q;
+        let base = &el_ref(patches, p)?.base;
+        let start = el(e_start, p)?;
+        for (i1, (&u, &wu)) in GX.iter().zip(&GW).enumerate() {
+            for (i2, (&v, &wv)) in GX.iter().zip(&GW).enumerate() {
+                let w = sqrt(wu * wv);
+                let (pt, pu, pv) = first(base, u, v)?;
+                let [puu, puv, pvv] = second(base, u, v)?;
+                let (x, y) = (pt.dot(a1), pt.dot(a2));
+                // d2/(di dj) of (x^2 + y^2) / (2 R), x and y the projection's coordinates
+                let height = |di: Vec3, dj: Vec3, dij: Vec3| {
+                    (di.dot(a1) * dj.dot(a1)
+                        + x * dij.dot(a1)
+                        + di.dot(a2) * dj.dot(a2)
+                        + y * dij.dot(a2))
+                        / big_r
+                };
+                let g = [
+                    height(pu, pu, puu),
+                    sqrt(2.0) * height(pu, pv, puv),
+                    height(pv, pv, pvv),
+                ];
+                for c in 0..3 {
+                    let ec = w * e.component(c);
+                    for (k, &gk) in g.iter().enumerate() {
+                        *el_mut(cv, start + ((i1 * ng + i2) * 3 + c) * 3 + k)? -= ec * gk;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A G2 fill's convexity programme at one degree, as [`cut_fill`] reads it: the patches,
+/// their curvature determinants and extra directions, the equalities' solution
+/// `yp + zn t`, and the energy in the coordinates of its QR factor.
+struct CutProgram<'a> {
+    patches: &'a [AffinePatch],
+    curvatures: &'a [PatchCurvatures],
+    kernel: &'a [f64],
+    yp: &'a [f64],
+    zn: &'a [Vec<f64>],
+    energy: &'a EnergyQr,
+}
+
+/// The least-energy heights of a G2 fill held convex by adaptive cuts (not the fork's,
+/// #13830). The least energy first, unheld; where the certificate does not take it, rows
+/// `d' M(t) d >= 0` are added ([`add_cuts`]), one for each piece coefficient matrix
+/// `M = s [[l, m], [m, n]]` with a negative eigenvalue at the last heights, in its own least
+/// eigenvector d, and the energy is least again under them all, until `certifies` takes the
+/// heights, the rows cannot be met, no matrix is negative, or [`CUT_ROUNDS`] pass; then
+/// the same from the least energy on the pieces of each finer halving in `levels`. The
+/// fixed directions of [`sector_rows`] cannot hold a coefficient matrix whose flat
+/// direction turns along a seam where G2 forces `K = 0`; the cuts follow it. `None` where
+/// no heights are certified.
+///
+/// Each programme is solved in the coordinates `s = R t` of the energy's QR factor
+/// ([`energy_qr`]), where it is `|s + d|^2` and its Hessian `2 I`: the least energy is
+/// `-d`, and a row `c' t >= b` is `(c' R^-1) s >= b`, its slack the same number. Its
+/// normal equations' `G = 2 B'B` square the condition of B (Golub and Van Loan, Matrix
+/// Computations, 4th ed., 2013, section 5.3): at degree 9, solved through them, rounding
+/// moved the fill by `1e-12` of the corner's size, past what reparametrising its rounds
+/// may move it (#13830).
+fn cut_fill(
+    program: &CutProgram<'_>,
+    levels: &[usize],
+    stats: &mut FillStats,
+    certifies: &dyn Fn(&[f64]) -> Result<bool>,
+) -> Result<Option<Vec<f64>>> {
+    let CutProgram {
+        patches,
+        curvatures,
+        kernel,
+        yp,
+        zn,
+        energy,
+    } = *program;
+    let free = zn.len();
+    // in s: G = 2 I, g = 2 d
+    let mut gs = vec![0.0; free * free];
+    for a in 0..free {
+        *el_mut(&mut gs, a * free + a)? = 2.0;
+    }
+    let gd: Vec<f64> = energy.d.iter().map(|&x| 2.0 * x).collect();
+    let neg_d: Vec<f64> = energy.d.iter().map(|&x| -x).collect();
+    let least = energy.heights(&neg_d)?;
+    stats.solves += 1;
+    if certifies(&least)? {
+        return Ok(Some(least));
+    }
+    for &level in levels {
+        let mut pieces: Vec<(f64, SectorPieces)> = Vec::new();
+        for (p, patch) in patches.iter().enumerate() {
+            let c = el_ref(curvatures, p)?;
+            let at = el(kernel, p)?;
+            let sp = sector_pieces_at(&patch.index, &c.q0, &c.qj, at, yp, zn, free, level)?;
+            pieces.push((c.side, sp));
+        }
+        // the rows in t (cm) and in s (cs)
+        let (mut cm, mut cs, mut bv) = (Vec::new(), Vec::new(), Vec::new());
+        let mut t = least.clone();
+        for _ in 0..CUT_ROUNDS {
+            let held = bv.len();
+            let added = add_cuts(&pieces, &t, free, &mut cm, &mut bv)?;
+            if added == 0 {
+                break; // no matrix negative on these pieces: the finer ones
+            }
+            for i in held..held + added {
+                let row = cm.get(i * free..(i + 1) * free).ok_or_else(past_table)?;
+                cs.extend(energy.row(row)?);
+            }
+            let mut work = QpStats::default();
+            let outcome = dual_qp_rows_with_stats(
+                &gs,
+                &gd,
+                &cs,
+                &bv,
+                free,
+                bv.len(),
+                1.0e-13,
+                false,
+                &mut work,
+            );
+            stats.solves += 1;
+            stats.record_qp_work(work);
+            let QpOutcome::Solved(next) = outcome? else {
+                break;
+            };
+            t = energy.heights(&next)?;
+            if certifies(&t)? {
+                return Ok(Some(t));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// One round of [`cut_fill`]'s cuts at the heights t: for each piece coefficient matrix
+/// `M = s [[l, m], [m, n]]` of every patch (`pieces`: its side s and its pieces) whose least
+/// eigenvalue is below `-1e-9` of its patch's scale, the row `d' M d >= 1e-9 scale` in its
+/// least eigenvector d, scaled to its largest coefficient, appended to `cm` (row-major,
+/// `free` wide) and `bv`. A matrix no free height moves is left to the certificate. Returns
+/// how many rows it added.
+fn add_cuts(
+    pieces: &[(f64, SectorPieces)],
+    t: &[f64],
+    free: usize,
+    cm: &mut Vec<f64>,
+    bv: &mut Vec<f64>,
+) -> Result<usize> {
+    let mut added = 0;
+    for &(side, ref sp) in pieces {
+        let Some(l_pieces) = sp.pc0.first() else {
+            continue;
+        };
+        for pc in 0..l_pieces.len() {
+            let coefficients = el_ref(l_pieces, pc)?.c.len();
+            for i in 0..coefficients {
+                // the matrix at t: s (l, m, n)
+                let mut mv = [0.0; 3];
+                for (k, mk) in mv.iter_mut().enumerate() {
+                    let mut x = el(&el_ref(el_ref(&sp.pc0, k)?, pc)?.c, i)?;
+                    for (f, &tf) in t.iter().enumerate() {
+                        x += tf * el(&el_ref(el_ref(&sp.pcf, k * free + f)?, pc)?.c, i)?;
+                    }
+                    *mk = side * x;
+                }
+                let [a, b, c] = mv;
+                let lmin = (a + c) * 0.5 - sqrt((a - c) * (a - c) * 0.25 + b * b);
+                if lmin >= -1.0e-9 * sp.scale {
+                    continue;
+                }
+                // the least eigenvector, in the form without cancellation: (lmin - c, b) where
+                // a <= c (lmin - c then at most a - c), else (b, lmin - a). The other form
+                // of a matrix nearly diagonal takes its small component as a difference of
+                // near-equal numbers, which turned the cut by up to 1e-6 with the last
+                // place of the input
+                let (dx, dy) = if b == 0.0 {
+                    if a < c {
+                        (1.0, 0.0)
+                    } else {
+                        (0.0, 1.0)
+                    }
+                } else if a <= c {
+                    (lmin - c, b)
+                } else {
+                    (b, lmin - a)
+                };
+                let len2 = dx * dx + dy * dy;
+                if !(len2 > 0.0) {
+                    continue;
+                }
+                // d' M d / |d|^2 = w . (l, m, n) with s folded in
+                let w = [dx * dx / len2, 2.0 * dx * dy / len2, dy * dy / len2];
+                let mut cst = 0.0;
+                for (k, &wk) in w.iter().enumerate() {
+                    cst += side * wk * el(&el_ref(el_ref(&sp.pc0, k)?, pc)?.c, i)?;
+                }
+                let mut row = vec![0.0; free];
+                let mut dmax = 0.0;
+                for (f, rf) in row.iter_mut().enumerate() {
+                    let mut x = 0.0;
+                    for (k, &wk) in w.iter().enumerate() {
+                        x += side * wk * el(&el_ref(el_ref(&sp.pcf, k * free + f)?, pc)?.c, i)?;
+                    }
+                    *rf = x;
+                    dmax = smax(dmax, x.abs());
+                }
+                if !(dmax > 1.0e-11 * sp.scale) {
+                    continue;
+                }
+                cm.extend(row.iter().map(|x| x / dmax));
+                bv.push((-cst + 1.0e-9 * sp.scale) / dmax);
+                added += 1;
+            }
+        }
+    }
+    Ok(added)
+}
+
+/// The solutions `yp + Z t` of [`affine_solutions`] in coordinates its pivots do not choose:
+/// `Z`'s columns orthonormalised by modified Gram-Schmidt, twice ("twice is enough", Kahan in
+/// Parlett, The Symmetric Eigenvalue Problem, 1980, section 6-9), and `yp` the solution of
+/// least norm, square to them. The same solutions: the energy's least, the cuts and the
+/// certificate are the geometry's to rounding. In the pivots' own columns a tie the input
+/// breaks one way or the other in its last place chose another basis, and the energy's
+/// `G = 2 B'B` in it lost up to `1e-10` of the corner's size to rounding at G2 (#13830; the
+/// G1 fill, held to `1e-13` there, keeps those columns). `None` where a column has no length
+/// left (elimination leaves none so: each has its own unit entry).
+fn orthonormal_solutions(
+    mut yp: Vec<f64>,
+    mut z: Vec<Vec<f64>>,
+) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
+    let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(&x, &y)| x * y).sum() };
+    let take = |v: &mut [f64], q: &[f64]| {
+        let d = dot(v, q);
+        for (x, &qq) in v.iter_mut().zip(q) {
+            *x -= d * qq;
+        }
+    };
+    for f in 0..z.len() {
+        let mut zf = core::mem::take(z.get_mut(f)?);
+        for _ in 0..2 {
+            for q in z.get(..f)? {
+                take(&mut zf, q);
+            }
+        }
+        let norm = sqrt(dot(&zf, &zf));
+        if !(norm > 0.0) {
+            return None;
+        }
+        for x in &mut zf {
+            *x /= norm;
+        }
+        *z.get_mut(f)? = zf;
+    }
+    for _ in 0..2 {
+        for q in &z {
+            take(&mut yp, q);
+        }
+    }
+    Some((yp, z))
+}
+
+/// A G2 fill's energy `|B t + c|^2 + nu |t|^2` over its free heights t ([`graph_gk`]: B's
+/// columns `bt`, each `le` long, and c, its rows; `nu` the least nudge, `1e-12` of B's mean
+/// squared column, as the normal equations' `G` takes it) as `|R t + d|^2` and a constant:
+/// R upper triangular and d from Householder's QR factorisation of the stacked
+/// `[B; sqrt(nu) I]` and `[c; 0]` (Golub and Van Loan, Matrix Computations, 4th ed., 2013,
+/// sections 5.2 and 5.3), never forming `B'B` ([`cut_fill`] says why). `None` where a
+/// column has no length left: B and the nudge both zero, where `G` is not definite either.
+fn energy_qr(bt: &[f64], cv: &[f64], le: usize, free: usize) -> Result<Option<EnergyQr>> {
+    let rows = le + free;
+    if cv.len() != le {
+        return Err(past_table());
+    }
+    let mut cols: Vec<Vec<f64>> = Vec::new();
+    let mut squares = 0.0;
+    for f in 0..free {
+        let b = bt.get(f * le..(f + 1) * le).ok_or_else(past_table)?;
+        let mut col = vec![0.0; rows];
+        for (x, &y) in col.iter_mut().zip(b) {
+            *x = y;
+            squares += y * y;
+        }
+        cols.push(col);
+    }
+    let root = sqrt(1.0e-12 * squares / free as f64);
+    for (f, col) in cols.iter_mut().enumerate() {
+        *el_mut(col, le + f)? = root;
+    }
+    let mut rhs = vec![0.0; rows];
+    for (x, &y) in rhs.iter_mut().zip(cv) {
+        *x = y;
+    }
+    for k in 0..free {
+        // the reflection I - beta v v' taking column k's entries from k down to (alpha, 0..)
+        let mut v = el_ref(&cols, k)?.get(k..).ok_or_else(past_table)?.to_vec();
+        let x0 = el(&v, 0)?;
+        let norm = sqrt(v.iter().map(|&x| x * x).sum::<f64>());
+        if !(norm > 0.0 && norm.is_finite()) {
+            return Ok(None);
+        }
+        let alpha = if x0 >= 0.0 { -norm } else { norm };
+        *el_mut(&mut v, 0)? = x0 - alpha;
+        let beta = 1.0 / (norm * (norm + x0.abs()));
+        let reflect = |col: &mut Vec<f64>| -> Result<()> {
+            let part = col.get_mut(k..).ok_or_else(past_table)?;
+            let mut s = 0.0;
+            for (&vi, &x) in v.iter().zip(part.iter()) {
+                s += vi * x;
+            }
+            s *= beta;
+            for (x, &vi) in part.iter_mut().zip(&v) {
+                *x -= s * vi;
+            }
+            Ok(())
+        };
+        for col in cols.iter_mut().skip(k + 1) {
+            reflect(col)?;
+        }
+        reflect(&mut rhs)?;
+        *el_mut(el_mut(&mut cols, k)?, k)? = alpha;
+    }
+    let mut r = vec![0.0; free * free];
+    for (j, col) in cols.iter().enumerate() {
+        for i in 0..=j {
+            *el_mut(&mut r, i * free + j)? = el(col, i)?;
+        }
+    }
+    let d = rhs.get(..free).ok_or_else(past_table)?.to_vec();
+    Ok(Some(EnergyQr { free, r, d }))
+}
+
+/// A G2 fill's energy as `|R t + d|^2` and a constant ([`energy_qr`]): in the coordinates
+/// `s = R t`, `|s + d|^2`.
+struct EnergyQr {
+    /// The free heights' count.
+    free: usize,
+    /// R, upper triangular, row-major, its diagonal nonzero.
+    r: Vec<f64>,
+    /// d.
+    d: Vec<f64>,
+}
+
+impl EnergyQr {
+    /// The heights `t = R^-1 s` at the coordinates s, by back substitution.
+    fn heights(&self, s: &[f64]) -> Result<Vec<f64>> {
+        let n = self.free;
+        let mut t = vec![0.0; n];
+        for i in (0..n).rev() {
+            let row = self.r.get(i * n..(i + 1) * n).ok_or_else(past_table)?;
+            let mut acc = el(s, i)?;
+            for (&rij, &tj) in row.iter().zip(&t).skip(i + 1) {
+                acc -= rij * tj;
+            }
+            *el_mut(&mut t, i)? = acc / el(row, i)?;
+        }
+        Ok(t)
+    }
+
+    /// A row `c' t` in the coordinates s: `x' s` with `x' = c' R^-1`, so `R' x = c`, by
+    /// forward substitution.
+    fn row(&self, c: &[f64]) -> Result<Vec<f64>> {
+        let n = self.free;
+        let mut x = vec![0.0; n];
+        for j in 0..n {
+            let mut acc = el(c, j)?;
+            for i in 0..j {
+                acc -= el(&self.r, i * n + j)? * el(&x, i)?;
+            }
+            *el_mut(&mut x, j)? = acc / el(&self.r, j * n + j)?;
+        }
+        Ok(x)
+    }
+}

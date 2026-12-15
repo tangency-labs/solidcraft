@@ -540,7 +540,7 @@ pub fn bisect_thousandths<E>(
     mut certified: impl FnMut(i32) -> core::result::Result<bool, E>,
 ) -> core::result::Result<i32, E> {
     while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
+        let mid = lo + (hi - lo) / 2;
         if certified(mid)? {
             hi = mid;
         } else {
@@ -553,7 +553,7 @@ pub fn bisect_thousandths<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blend::blend_setback::fill_hole_counted;
+    use crate::blend::blend_setback::{fill_hole_counted, FillOrders};
     use crate::math::Vec3;
 
     fn corner(radii: [f64; 3], frame: usize, concave: bool) -> (Vec<Face>, Vec<Edge>) {
@@ -768,7 +768,11 @@ mod tests {
             let rounds: Vec<_> = surfaces.iter().map(ModelRound::round).collect();
             let tol = 1.0e-9 * (1.0 + k * model.size);
             let mut own = FillStats::default();
-            let fill = fill_hole_counted(&kernel, &faces, &rounds, 1, tol, true, &mut own);
+            let g1 = FillOrders {
+                rounds: 1,
+                faces: 1,
+            };
+            let fill = fill_hole_counted(&kernel, &faces, &rounds, g1, tol, true, &mut own);
             println!(
                 "scale {k} search solves {} steps {} own solves {} steps {}",
                 search.solves, search.qp_steps, own.solves, own.qp_steps

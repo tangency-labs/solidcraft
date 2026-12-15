@@ -1018,8 +1018,13 @@ pub struct SetbackCornerRecord {
     pub faces: Vec<PlaneRecord>,
     /// The rounds, one per face.
     pub rounds: Vec<SetbackRoundRecord>,
-    /// The fill's order: 1 (G1) or 2 (G2).
+    /// The fill's order: 1 (G1) or 2 (G2), at the rounds and between its own parts.
     pub order: u32,
+    /// Its order at the faces where it is below `order`: 1 for a fill G2 to circular rounds
+    /// and G1 to its faces (#13830). Absent where the fill meets its faces to `order`, as in
+    /// every record saved before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_order: Option<u32>,
     /// The length the faces and the rounds' ends are matched to.
     pub tol: f64,
     /// Whether the corner's edges are convex.
@@ -1292,6 +1297,12 @@ impl CornerRecord {
                 }
                 if !(r.order == 1 || r.order == 2) {
                     return Err(refuse("order", "a setback's fill is G1 or G2"));
+                }
+                if r.face_order.is_some_and(|f| !(1..r.order).contains(&f)) {
+                    return Err(refuse(
+                        "face_order",
+                        "a setback fill's order at its faces, where given, is 1 and below its own",
+                    ));
                 }
                 if !(r.tol.is_finite() && r.tol > 0.0 && r.containment.is_finite()) {
                     return Err(refuse(

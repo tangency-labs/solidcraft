@@ -525,8 +525,46 @@ fn setback_box_corner(radii: [f64; 3], round_order: usize, ease: f64, order: usi
         ),
     }
     let fill = fill.unwrap();
-    assert_eq!(fill.patches.len(), 6);
     let size = setbacks.iter().copied().fold(f64::MIN, f64::max);
+    let ends: Vec<f64> = input.iter().map(|r| r.end).collect();
+    let orders = FillOrders {
+        rounds: order,
+        faces: order,
+    };
+    grade_box_fill(
+        &k,
+        &faces,
+        &fill,
+        &rounds,
+        &ends,
+        size,
+        orders,
+        round_order,
+        true,
+    );
+}
+
+/// A box corner's fill graded as the fork grades it (`setback_box_corner`): its six patches;
+/// each setback patch's end row on its round's section (`rounds`, their end sections at
+/// `ends`, made to `round_order`) and its spring sides on their faces (`faces`: the box
+/// corner's planes, out of the material either way) to `1e-12 size`; every seam by the graph
+/// grader, to `orders.faces` at the faces and to `orders.rounds` elsewhere; no patch past a
+/// face into the material by more than `1e-12 size` (certified; `convex`: the material
+/// behind the faces, else, a pocket's, in front of them); a graph fill's Gaussian curvature
+/// not negative; and a G2 fill's seam with its round parabolic.
+#[allow(clippy::too_many_arguments)] // the fill, what it was made of, and how it is graded
+fn grade_box_fill(
+    k: &Kernel,
+    faces: &[Face],
+    fill: &Fill,
+    rounds: &[Surface],
+    ends: &[f64],
+    size: f64,
+    orders: FillOrders,
+    round_order: usize,
+    convex: bool,
+) {
+    assert_eq!(fill.patches.len(), 6);
     let planes: Vec<Surface> = (0..3)
         .map(|f| {
             Surface::from(
@@ -540,7 +578,7 @@ fn setback_box_corner(radii: [f64; 3], round_order: usize, ease: f64, order: usi
         })
         .collect();
     let patches: Vec<Surface> = fill.patches.iter().cloned().map(Surface::from).collect();
-    let round_surfaces: Vec<Surface> = rounds.clone();
+    let round_surfaces = rounds;
     let at = |x: f64, y: f64| Point2::new(x, y);
     let origin = |_: f64| Point2::new(0.0, 0.0);
     for m in 0..3 {
@@ -548,7 +586,7 @@ fn setback_box_corner(radii: [f64; 3], round_order: usize, ease: f64, order: usi
         let rnd = fill.round[m];
         let round = &rounds[rnd];
         let rev = fill.reversed[m];
-        let end = input[rnd].end;
+        let end = ends[rnd];
         let (fa, fb) = (&faces[fill.face[m]], &faces[fill.face[(m + 1) % 3]]);
         // the end row is the round's section, and the spring sides lie on their faces
         let (mut row, mut spring) = (0.0f64, 0.0f64);
@@ -556,7 +594,7 @@ fn setback_box_corner(radii: [f64; 3], round_order: usize, ease: f64, order: usi
             let t = f64::from(j) / 8.0;
             let p = sp.evaluate_point(at(0.0, t)).unwrap();
             let q = round
-                .evaluate_point(&k, at(end, if rev { 1.0 - t } else { t }))
+                .evaluate_point(k, at(end, if rev { 1.0 - t } else { t }))
                 .unwrap();
             let pa = sp.evaluate_point(at(t, 0.0)).unwrap();
             let pb = sp.evaluate_point(at(t, 1.0)).unwrap();
@@ -573,7 +611,7 @@ fn setback_box_corner(radii: [f64; 3], round_order: usize, ease: f64, order: usi
         let side = |s, uv: Box<dyn Fn(f64) -> Point2>, inside| SeamSide { s, uv, inside };
         // the round's end section
         grade_seam(
-            &k,
+            k,
             &format!("round {rnd} / setback {m}"),
             &side(sps, Box::new(move |t| at(0.0, t)), Vec2::new(1.0, 0.0)),
             &side(
@@ -582,19 +620,19 @@ fn setback_box_corner(radii: [f64; 3], round_order: usize, ease: f64, order: usi
                 Vec2::new(1.0, 0.0),
             ),
             size,
-            order,
+            orders.rounds,
         );
         // the spring curves' halves
         grade_seam(
-            &k,
+            k,
             &format!("setback {m} / face {}", fill.face[m]),
             &side(sps, Box::new(move |t| at(t, 0.0)), Vec2::new(0.0, 1.0)),
             &side(&planes[fill.face[m]], Box::new(origin), Vec2::new(0.0, 0.0)),
             size,
-            order,
+            orders.faces,
         );
         grade_seam(
-            &k,
+            k,
             &format!("setback {m} / face {}", fill.face[(m + 1) % 3]),
             &side(sps, Box::new(move |t| at(t, 1.0)), Vec2::new(0.0, -1.0)),
             &side(
@@ -603,12 +641,12 @@ fn setback_box_corner(radii: [f64; 3], round_order: usize, ease: f64, order: usi
                 Vec2::new(0.0, 0.0),
             ),
             size,
-            order,
+            orders.faces,
         );
         // the inner curve's halves, against interior parts m and m + 1
         let (im, in1) = (&patches[3 + m], &patches[3 + (m + 1) % 3]);
         grade_seam(
-            &k,
+            k,
             &format!("setback {m} / interior {m}"),
             &side(
                 sps,
@@ -621,10 +659,10 @@ fn setback_box_corner(radii: [f64; 3], round_order: usize, ease: f64, order: usi
                 Vec2::new(-1.0, 0.0),
             ),
             size,
-            order,
+            orders.rounds,
         );
         grade_seam(
-            &k,
+            k,
             &format!("setback {m} / interior {}", (m + 1) % 3),
             &side(
                 sps,
@@ -633,33 +671,35 @@ fn setback_box_corner(radii: [f64; 3], round_order: usize, ease: f64, order: usi
             ),
             &side(in1, Box::new(move |t| at(t, 1.0)), Vec2::new(0.0, -1.0)),
             size,
-            order,
+            orders.rounds,
         );
         // the spoke between interior parts m and m + 1
         grade_seam(
-            &k,
+            k,
             &format!("interior {m} / interior {}", (m + 1) % 3),
             &side(im, Box::new(move |t| at(t, 0.0)), Vec2::new(0.0, 1.0)),
             &side(in1, Box::new(move |t| at(0.0, t)), Vec2::new(1.0, 0.0)),
             size,
-            order,
+            orders.rounds,
         );
     }
-    let worst = containment(&k, &fill, &faces, true, 1e-12 * size).unwrap();
+    let worst = containment(k, fill, faces, convex, 1e-12 * size).unwrap();
     println!("  stands past a face by at most {worst:.3e} (certified)");
     assert!(worst <= 1e-12 * size);
-    // a G1 fill is held convex: the Gaussian curvature of every patch is not negative
-    // (sampled here; the fill is certified on its Bernstein coefficients before it is
-    // returned). The G2 fill is the least-energy one, not held convex yet (#2347)
+    // a graph fill (G1 at the faces: the G1 fill, and the fill G2 to circular rounds,
+    // #13830) is held convex: the Gaussian curvature of every patch is not negative (sampled
+    // here; the fill is certified on its Bernstein coefficients before it is returned). The
+    // fill G2 at its faces too is the least-energy one, not held convex so (#2347)
+    let graph = orders.faces == 1;
     let mut least = f64::MAX;
-    for (p, patch) in patches.iter().enumerate().filter(|_| order == 1) {
+    for (p, patch) in patches.iter().enumerate().filter(|_| graph) {
         for i in 0..=16 {
             for j in 0..=16 {
                 let uv = at(f64::from(i) / 16.0, f64::from(j) / 16.0);
                 // only the patch's boundary may hold a degenerate point (a corner where
                 // the setback's sides meet); inside, the curvature must evaluate
                 let on_boundary = i == 0 || i == 16 || j == 0 || j == 16;
-                let Some(kg) = gaussian_curvature(&k, patch, uv) else {
+                let Some(kg) = gaussian_curvature(k, patch, uv) else {
                     assert!(
                         on_boundary,
                         "patch {p} at {uv:?}: no curvature inside the patch"
@@ -674,7 +714,7 @@ fn setback_box_corner(radii: [f64; 3], round_order: usize, ease: f64, order: usi
             }
         }
     }
-    if order == 1 {
+    if graph {
         println!("  least Gaussian curvature over the fill {least:.3e}");
     }
     // a G2 fill's seam with its round is parabolic: the round is its section swept
@@ -688,12 +728,12 @@ fn setback_box_corner(radii: [f64; 3], round_order: usize, ease: f64, order: usi
     // sampled residual is f64 evaluation rounding alone. #13775's certificate will
     // prove this as an identity of the definition; this keeps it on the returned net.
     // The G^n round (order 3, cubic Hermite along) is not derived here.
-    if order == 2 && round_order <= 2 {
+    if orders.rounds == 2 && round_order <= 2 {
         let mut worst = 0.0f64;
         for m in 0..3 {
             for j in 0..=16 {
                 let uv = at(0.0, f64::from(j) / 16.0);
-                let kg = gaussian_curvature(&k, &patches[m], uv).unwrap_or_else(|| {
+                let kg = gaussian_curvature(k, &patches[m], uv).unwrap_or_else(|| {
                     panic!("strip {m} at {uv:?}: no curvature on its round seam")
                 });
                 worst = worst.max(kg.abs());
@@ -1065,6 +1105,16 @@ fn certifying_setbacks(
 /// The box corner's fill to `orders` of `rounds` (u along each, from its end section at its
 /// least u, the corner below it) at the fork's tolerance 1e-9, or why it is refused.
 fn fill_of(k: &Kernel, rounds: &[BSplineSurface], orders: FillOrders) -> Result<Fill, String> {
+    fill_on(k, &box_corner_faces(), rounds, orders)
+}
+
+/// [`fill_of`] between `faces`.
+fn fill_on(
+    k: &Kernel,
+    faces: &[Face],
+    rounds: &[BSplineSurface],
+    orders: FillOrders,
+) -> Result<Fill, String> {
     let surfaces: Vec<Surface> = rounds.iter().cloned().map(Surface::from).collect();
     let input: Vec<Round<'_>> = surfaces
         .iter()
@@ -1079,7 +1129,7 @@ fn fill_of(k: &Kernel, rounds: &[BSplineSurface], orders: FillOrders) -> Result<
             corner_above: false,
         })
         .collect();
-    let fill = fill_hole_to(k, &box_corner_faces(), &input, orders, 1e-9)
+    let fill = fill_hole_to(k, faces, &input, orders, 1e-9)
         .map_err(|e| format!("refused ({})", e.reason.unwrap_or("no reason")))?;
     assert_eq!(fill.patches.len(), 6);
     Ok(fill)
@@ -1318,4 +1368,91 @@ fn fill_is_the_geometry_s() {
             );
         }
     }
+}
+
+/// The fill G2 to circular rounds and G1 to the faces (#13830) on the box corner of circular
+/// rounds of `radii`, or (`pocket`) on the pocket's concave corner, the material outside the
+/// octant (its rounds the same arcs, its faces' normals turned): at the owner's rule's
+/// setbacks, or where the fill is not certified convex there, at the least scale of them on
+/// the grid of hundredths at which it is, as the setback corner grows them. The corner
+/// builds only where some setback up to twice the rule's certifies (the growth refuses
+/// past that, `grow_curved`). The fill there is graded as the fork grades its box corners
+/// ([`grade_box_fill`]): G2 at the rounds' end sections and between its own parts, G1 at
+/// the faces.
+fn g2_beside_circles(radii: [f64; 3], pocket: bool) {
+    let k = Kernel::default();
+    let faces: Vec<Face> = (0..3)
+        .map(|f| Face {
+            point: Point3::new(0.0, 0.0, 0.0),
+            normal: unit(f) * if pocket { 1.0 } else { -1.0 },
+            ..Face::default()
+        })
+        .collect();
+    let orders = FillOrders {
+        rounds: 2,
+        faces: 1,
+    };
+    let base = distances(&faces, &box_corner_edges(radii))
+        .unwrap()
+        .setbacks;
+    let rounds_at = |scale: f64| -> Vec<BSplineSurface> {
+        (0..3)
+            .map(|a| box_corner_round(a, radii[a], base[a] * scale, 10.0, 1))
+            .collect()
+    };
+    // the least certifying scale on the grid of hundredths whose neighbour below fails (the
+    // growth's own search is on thousandths; this keeps the test short)
+    let certifies = |scale: f64| fill_on(&k, &faces, &rounds_at(scale), orders).is_ok();
+    let expect = if certifies(1.0) {
+        1.0
+    } else {
+        assert!(
+            certifies(2.0),
+            "{radii:?} (pocket {pocket}): no setback up to twice the rule's certifies"
+        );
+        let (mut lo, mut hi) = (100, 200);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if certifies(f64::from(mid) / 100.0) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        f64::from(hi) / 100.0
+    };
+    let fill = fill_on(&k, &faces, &rounds_at(expect), orders).unwrap_or_else(|why| {
+        panic!("{radii:?} (pocket {pocket}) at {expect} times the rule's setbacks: {why}")
+    });
+    let setbacks: Vec<f64> = base.iter().map(|b| b * expect).collect();
+    println!(
+        "{radii:?} (pocket {pocket}): setbacks {:.4}, {:.4}, {:.4} ({expect} times the rule's), interior degree {}",
+        setbacks[0], setbacks[1], setbacks[2], fill.degree
+    );
+    let rounds: Vec<Surface> = rounds_at(expect).into_iter().map(Surface::from).collect();
+    let size = setbacks.iter().copied().fold(f64::MIN, f64::max);
+    grade_box_fill(
+        &k, &faces, &fill, &rounds, &setbacks, size, orders, 1, !pocket,
+    );
+}
+
+/// The r 5 box corner G2 to its rounds (#13830): SolidCraft's case, a box's corner rounded
+/// r 5 on all three edges.
+#[test]
+fn g2_beside_circles_box_corner_r5() {
+    g2_beside_circles([5.0; 3], false);
+}
+
+/// The box corner of rounds r 3, 4, 5 G2 to its rounds (#13830): unequal radii, so unequal
+/// setbacks and a fill with no symmetry.
+#[test]
+fn g2_beside_circles_box_corner_r345() {
+    g2_beside_circles([3.0, 4.0, 5.0], false);
+}
+
+/// The pocket's concave corner of r 5 rounds G2 to its rounds (#13830): the fill bends the
+/// other way, a graph over the corner's axis into the void.
+#[test]
+fn g2_beside_circles_pocket_r5() {
+    g2_beside_circles([5.0; 3], true);
 }

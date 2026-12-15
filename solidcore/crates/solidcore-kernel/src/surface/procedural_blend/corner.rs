@@ -55,7 +55,7 @@ use std::sync::Arc;
 use crate::blend::blend_corner::mixed::algebra::{self, Crv, Side, V4};
 use crate::blend::blend_corner::tight_spec::TightCornerSpec;
 use crate::blend::blend_setback::{
-    containment_kept, fill_hole_counted, Face, Fill, FillStats, Round,
+    containment_kept, fill_hole_counted, Face, Fill, FillOrders, FillStats, Round,
 };
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -164,7 +164,7 @@ pub struct SetbackRound {
 
 /// A Setback's fill by its definition: the faces (planes, or beside a curved face the
 /// quadrics they are, #2343), the rounds at their end sections,
-/// the fill's order, the tolerance it matched them to, the corner's convexity, and the
+/// the fill's orders, the tolerance it matched them to, the corner's convexity, and the
 /// certificate it was built with (the most it stands past a face).
 #[derive(Debug, Clone)]
 pub struct SetbackFill {
@@ -172,8 +172,9 @@ pub struct SetbackFill {
     pub(crate) faces: Vec<Face>,
     /// The rounds, in the corner's order.
     pub(crate) rounds: Vec<SetbackRound>,
-    /// The fill's order (1: G1, 2: G2).
-    pub(crate) order: usize,
+    /// The fill's orders: at the rounds and between its parts (1: G1, 2: G2), and at the
+    /// faces (at most that; G1 beside circular rounds G2 to them, #13830).
+    pub(crate) orders: FillOrders,
     /// The length the faces and the rounds' ends are matched to.
     pub(crate) tol: f64,
     /// Whether the corner's edges are convex.
@@ -629,19 +630,21 @@ impl SetbackFill {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for an order other than 1 or 2, a tolerance not finite and positive,
-    /// faces and rounds of different counts or fewer than three; those of copying.
+    /// `InvalidInput` for an order other than 1 or 2 at the rounds or a face order outside
+    /// 1 to that, a tolerance not finite and positive, faces and rounds of different counts
+    /// or fewer than three; those of copying.
     pub fn create(
         k: &Kernel,
         faces: &[Face],
         rounds: &[Round<'_>],
-        order: usize,
+        orders: FillOrders,
         tol: f64,
         convex: bool,
         containment: f64,
         certified: bool,
     ) -> Result<Self> {
-        if !(order == 1 || order == 2)
+        if !(orders.rounds == 1 || orders.rounds == 2)
+            || !(1..=orders.rounds).contains(&orders.faces)
             || !(tol.is_finite() && tol > 0.0)
             || faces.len() != rounds.len()
             || faces.len() < 3
@@ -649,7 +652,7 @@ impl SetbackFill {
         {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
-                "a setback's fill is of order 1 or 2, with a positive tolerance, a round per face, three or more",
+                "a setback's fill is of order 1 or 2, at most that at its faces, with a positive tolerance, a round per face, three or more",
             ));
         }
         let rounds = rounds
@@ -666,7 +669,7 @@ impl SetbackFill {
         Ok(Self {
             faces: faces.to_vec(),
             rounds,
-            order,
+            orders,
             tol,
             convex,
             containment,
@@ -699,7 +702,7 @@ impl SetbackFill {
             k,
             &self.faces,
             &rounds,
-            self.order,
+            self.orders,
             self.tol,
             certify,
             &mut FillStats::default(),
@@ -1058,7 +1061,7 @@ impl CornerDefinition {
     pub fn order(&self) -> u32 {
         match self {
             Self::Ball(_) | Self::Swept(_) | Self::End(_) | Self::TightCorner(_) => 1,
-            Self::Setback(d) => u32::try_from(d.fill.order).unwrap_or(u32::MAX),
+            Self::Setback(d) => u32::try_from(d.fill.orders.rounds).unwrap_or(u32::MAX),
             Self::Mixed(d) => u32::from(!d.bilinear),
         }
     }
