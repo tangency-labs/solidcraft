@@ -991,7 +991,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
     if working {
-        let text = tr!("ui.sheet_page.working", count = &waiting.max(1).to_string());
+        let count = waiting.max(1).to_string();
+        let text = match crate::drawing_jobs::percent(app) {
+            Some(percent) => tr!("ui.sheet_page.working_percent", count = &count, percent = &percent.to_string()),
+            None => tr!("ui.sheet_page.working", count = &count),
+        };
         hint(&painter, free_area(app, canvas), &text);
     }
     let area = free_area(app, canvas);

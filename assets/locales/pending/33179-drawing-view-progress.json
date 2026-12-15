@@ -1,0 +1,5 @@
+{
+  "en": {
+    "ui.sheet_page.working_percent": "Drawing the sheet: {count} left, this view {percent} %"
+  }
+}
