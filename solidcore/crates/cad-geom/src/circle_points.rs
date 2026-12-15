@@ -92,6 +92,10 @@ pub fn radial_through(centre: Vec2, at: Vec2, half: f64) -> Option<([Vec2; 2], f
     Some(([at - reach, at + reach], unit.angle()))
 }
 
+/// A gapped cross's segments, each from one end to the other: its four arms, then its small cross's
+/// two strokes ([`gapped_cross`]).
+pub type GappedCross = ([[Vec2; 2]; 4], [[Vec2; 2]; 2]);
+
 /// A centre mark's cross with a gap between its small cross and its arms, as a drawing's centre
 /// style draws it about a circle of `radius` at `centre`. First the four arms, along +x, +y, -x and
 /// -y in that order, each from its inner end, `mark / 2 + gap` out from `centre`, to its outer end,
@@ -105,7 +109,7 @@ pub fn gapped_cross(
     overshoot: [f64; 4],
     mark: f64,
     gap: f64,
-) -> Option<([[Vec2; 2]; 4], [[Vec2; 2]; 2])> {
+) -> Option<GappedCross> {
     let half = mark / 2.0;
     let inner = half + gap;
     // Written so a NaN fails each test: an arm reaches past the gap only when its end is beyond it.
