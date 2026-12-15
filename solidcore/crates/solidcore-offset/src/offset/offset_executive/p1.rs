@@ -1505,19 +1505,24 @@ impl OffsetExecutive {
             // the offset of a sheet that keeps its own offset definition is the offset of that
             // definition's base by the total distance, never of the sheet's net
             // ([`first_base_offset`]; docs/offset-and-shell.md §8, invariant 1)
-            let composed = match first_base_offset(kernel, implicit)? {
-                FirstBase::Own => None,
-                FirstBase::Composed(composed) => Some(composed),
+            let keep_implicit = uncertifiable == Uncertifiable::KeepImplicit;
+            let composed = match first_base_offset(kernel, implicit) {
+                Ok(FirstBase::Own) => None,
+                Ok(FirstBase::Composed(composed)) => Some(composed),
                 // a definition the face can't be put on: left for the writer to fit, with no
-                // definition stated of a net
-                FirstBase::Intermediate if uncertifiable == Uncertifiable::KeepImplicit => continue,
-                FirstBase::Intermediate => None,
+                // definition stated of a net; the shell's and the thicken's take the sheet's own
+                // offset, as they always have (the composition never refuses a body that built)
+                Ok(FirstBase::Intermediate) if keep_implicit => continue,
+                Ok(FirstBase::Intermediate) => None,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) if keep_implicit => continue,
+                Err(_) => None,
             };
             let offset = composed.as_ref().unwrap_or(implicit);
             // a base only C0 at a knot gives a net that keeps that knot (its parametrisation is the
             // base's): left for the writer to fit as it always has, without certifying a net only
             // to put it aside ([`has_interior_c0_knot`]; a crease inside the face is such a knot)
-            if uncertifiable == Uncertifiable::KeepImplicit {
+            if keep_implicit {
                 let base = offset
                     .extended_base_surface()
                     .unwrap_or_else(|| offset.base_surface());
@@ -1529,6 +1534,19 @@ impl OffsetExecutive {
             // thicken's sheets are its main cost)
             let made =
                 offset_sheet_surface(kernel, offset, approximation_tol_3d, kernel.uncertified());
+            // the shell's and the thicken's: a composed offset that doesn't certify falls back to
+            // the sheet's own offset, as it was built before, never to a refusal
+            let made = match made {
+                Err(e) if composed.is_some() && !keep_implicit && !e.is_unported_or_cancelled() => {
+                    offset_sheet_surface(
+                        kernel,
+                        implicit,
+                        approximation_tol_3d,
+                        kernel.uncertified(),
+                    )
+                }
+                made => made,
+            };
             let (approximation, bound) = match made {
                 // a net with a full-multiplicity interior knot is left for the writer to fit, as
                 // it always has been ([`has_interior_c0_knot`])
