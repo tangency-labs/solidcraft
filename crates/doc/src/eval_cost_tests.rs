@@ -12801,12 +12801,8 @@ fn a_mirror_of_a_torus_cut_is_salted_and_one_of_a_box_cut_is_not() {
         let old = mirror_fingerprint_before_salt(&doc, id, &model);
         (now, old)
     };
-    let torus = FeatureKind::Torus {
-        center: point_expr(Vec3::new(15.0, 0.0, 10.0)),
-        major: "10".into(),
-        minor: "3".into(),
-        operation: Operation::Cut,
-    };
+    let torus =
+        FeatureKind::Torus { center: point_expr(Vec3::new(15.0, 0.0, 10.0)), major: "10".into(), minor: "3".into(), operation: Operation::Cut };
     let (now, old) = mirrored(torus);
     assert_eq!(now, old ^ super::mirror_torus_salt());
     let cutter = FeatureKind::Box {

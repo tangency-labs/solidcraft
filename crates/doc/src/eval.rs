@@ -5340,9 +5340,9 @@ fn mirror_source_holds_torus(doc: &Document, f: &Feature, st: &ModelState) -> bo
     let named: Vec<String> = crate::plain::<String, _>(bodies);
     let (made, tools): (Vec<u64>, bool) = if bodies.is_empty() {
         let sources = replayed_sources(doc, features);
-        let tools = sources
-            .iter()
-            .any(|g| matches!(g.kind, FeatureKind::Revolve { .. } | FeatureKind::Torus { .. } | FeatureKind::Sweep { .. } | FeatureKind::Pipe { .. }));
+        let tools = sources.iter().any(|g| {
+            matches!(g.kind, FeatureKind::Revolve { .. } | FeatureKind::Torus { .. } | FeatureKind::Sweep { .. } | FeatureKind::Pipe { .. })
+        });
         (sources.iter().map(|g| g.id).collect(), tools)
     } else {
         (Vec::new(), false)
