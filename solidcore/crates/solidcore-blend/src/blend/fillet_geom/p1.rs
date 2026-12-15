@@ -491,6 +491,18 @@ impl<'c> CornerLookup<'c> {
         }
     }
 
+    /// Not upstream (#32020): whether one of the table's corners is an End at `vertex`.
+    #[must_use]
+    pub fn end_at(&self, vertex: VertexId) -> bool {
+        self.table.is_some_and(|corners| {
+            corners.iter().any(|c| {
+                c.vertex == Some(vertex)
+                    && c.blend
+                        .is_some_and(crate::blend::blend_corner::BlendCorner::is_end)
+            })
+        })
+    }
+
     /// The corner `id` (`GetFilletCorner()`, dereferenced).
     ///
     /// # Errors
@@ -677,6 +689,10 @@ pub struct FilletVertex {
     /// (`side_edgeuse_across_end_face_run_on`); `None` where it took no such step. The End
     /// sends a rail end on N to the global merge.
     pub end_face_run_on: Option<EdgeuseId>,
+    /// Not upstream (#32020): the vertex at the far end of the side edge (or of the last of its
+    /// pieces, split by seams) the rail's search found no meeting on, where another End of the
+    /// blend stands: the two Ends face each other along that edge. `None` otherwise.
+    pub facing_end: Option<VertexId>,
 }
 
 impl FilletVertex {
@@ -693,6 +709,7 @@ impl FilletVertex {
             corner,
             tangent_end: false,
             end_face_run_on: None,
+            facing_end: None,
         }
     }
 

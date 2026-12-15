@@ -12,7 +12,6 @@
 use cad_values::Vec3;
 use serde_json::{Map, Value};
 use solidcraft_doc::{Mat, apply_point, apply_vector, is_identity, map_dir_expr, map_point_expr, map_vector_expr, mat_inverse};
-use solidcraft_geom::prelude::*;
 
 use crate::Session;
 
@@ -71,8 +70,8 @@ enum K {
     Plane,
     /// A body name, or a list of them.
     Body,
-    /// Points on a combine's tools (one, or a list): into the frame of the body `target` names,
-    /// where it is shown. The combine moves its tools into its target's frame before it grows
+    /// Points on a combine's tools (one, or a list): into the frame of the body `target` names
+    /// (else the first of `tools`, for a Boundary Fill's cells), where it is shown. The combine moves its tools into its target's frame before it grows
     /// the faces picked on them.
     TargetPoints,
     /// A position in the named body's frame, independent of the frame of any tool picks.
@@ -235,6 +234,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
         // and the command is not taken whole into the active component's frame on top.
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
+        // Rebuild Surface refits its faces in their body's own frame, as Offset Faces does.
+        "surface.rebuild" => &[("faces", Picks), ("body", Body)],
         // A trim cuts its sheet in the sheet's own frame: the points to keep go there (a mutual
         // trim's on the other sheet too: it is cut where the first one is), and so does a cutting
         // plane given by points.
@@ -263,7 +264,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sheet.unfold" => &[("fixed", Pick), ("body", Body)],
         "sheet.path_flange" => &[("edge", Pick), ("body", Body)],
         "sheet.perforate" | "sheet.tab" | "sheet.bead" => &[("body", Body)],
-        "solid.cell_grid" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
+        "solid.cell_grid" | "solid.living_hinge" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
         "solid.tab_slot" => &[("tab_plates", Body), ("slot_plates", Body), ("participants", Body)],
         "sketch.create" | "sketch.redefine" => &[("plane", HerePlane)],
         // Its planes are sketched as `sketch.create`'s, and measured against the body first.
@@ -288,6 +289,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // know which placement it is, and takes the model's name for it otherwise. The tool faces
         // an offset grows are found on the tools moved into the target's frame.
         "solid.combine" => &[("offset_faces", TargetPoints)],
+        // Its cells are points in space, picked where the tools are shown: the feature keeps them
+        // in the first tool's frame, so they move with that tool's part.
+        "solid.boundary_fill" => &[("cells", TargetPoints), ("tools", Body)],
         "solid.remove" | "solid.bounding_solid" | "material.assign" => &[("bodies", Body)],
         _ => &[],
     }
@@ -553,22 +557,7 @@ fn frame_at(
     let mut placements: Vec<String> = Vec::new();
     for wb in &world.bodies {
         let Some((_, own, m)) = f.bodies(s).iter().find(|(w, _, _)| *w == wb.name) else { continue };
-        let mesh = wb.mesh();
-        let bb = mesh.bounds();
-        let tol = (bb.diagonal() * 1e-3).max(1e-3);
-        if p.x < bb.min.x - tol
-            || p.y < bb.min.y - tol
-            || p.z < bb.min.z - tol
-            || p.x > bb.max.x + tol
-            || p.y > bb.max.y + tol
-            || p.z > bb.max.z + tol
-        {
-            continue;
-        }
-        let d = mesh.triangles.iter().filter_map(|t| mesh.tri(t)).map(|[a, b, c]| tri_dist(p, a, b, c)).fold(f64::INFINITY, f64::min);
-        if d > tol {
-            continue;
-        }
+        let Some(d) = body_distance(wb, p) else { continue };
         // Bodies whose faces are as near the point as the nearest one meet there: two of them
         // make the pick ambiguous. The same body placed twice is one body, not a tie.
         let as_near = best.as_ref().is_some_and(|(bd, _, _)| (d - *bd).abs() <= 1e-8);
@@ -594,13 +583,21 @@ fn frame_at(
     best.map(|(_, m, names)| (m, names))
 }
 
-fn tri_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
-    let n = (b - a).cross(c - a);
-    let Some(nn) = n.normalized() else { return p.dist_to_segment(a, b).min(p.dist_to_segment(b, c)) };
-    let h = (p - a).dot(nn);
-    let q = p - nn * h;
-    let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-12);
-    if inside { h.abs() } else { [(a, b), (b, c), (c, a)].iter().map(|(u, v)| p.dist_to_segment(*u, *v)).fold(f64::INFINITY, f64::min) }
+/// How far `p` is from the faces of `b`, when it lies on them: within a thousandth of the body's
+/// size (at least 1 µm). A B-rep body's distance is to its exact trimmed faces, never to its
+/// display mesh; a mesh body has no exact faces, so its nearest facet answers. `None` when the
+/// point is further, outside the body's box grown by that much, or not finite.
+fn body_distance(b: &solidcraft_doc::ModelBody, p: Vec3) -> Option<f64> {
+    if !p.is_finite() {
+        return None;
+    }
+    let bb = b.body.exact_bounds().ok()?;
+    let tol = (bb.diagonal() * 1e-3).max(1e-3);
+    if p.x < bb.min.x - tol || p.y < bb.min.y - tol || p.z < bb.min.z - tol || p.x > bb.max.x + tol || p.y > bb.max.y + tol || p.z > bb.max.z + tol {
+        return None;
+    }
+    let d = if b.body.is_mesh() { crate::cmd::nearest_facet(b, p)?.1 } else { b.body.face_and_dist_at(p, tol)?.0 };
+    (d <= tol).then_some(d)
 }
 
 struct Mapper<'a> {
@@ -1098,9 +1095,11 @@ impl Mapper<'_> {
                     // (for the part's own body that is the part's plane, at its local position).
                     let doc = self.s.placed_document();
                     let datum = solidcraft_doc::construct::DatumRef::parse_key(&name);
-                    match datum.and_then(|d| solidcraft_doc::construct::resolve_datum(&doc, &d).ok()) {
-                        Some(solidcraft_doc::construct::ConstructGeom::Plane(p)) => (solidcraft_doc::IDENTITY, p),
-                        _ => {
+                    // A name of no plane at all is the command's to refuse, as on any part.
+                    match solidcraft_doc::construct::resolve_datum(&doc, &datum?) {
+                        Ok(solidcraft_doc::construct::ConstructGeom::Plane(p)) => (solidcraft_doc::IDENTITY, p),
+                        Ok(_) => return None,
+                        Err(_) => {
                             refuse(format!(
                                 "plane `{name}` cannot be mapped into the frame of a placed part; use an explicit {{origin, normal}} plane"
                             ));
@@ -1319,8 +1318,9 @@ struct Pick {
     frame: Mat,
 }
 
-/// How many picks of one command are remembered (a command takes few).
-const MAX_PICKS: usize = 4096;
+/// How many picks of one command are remembered (a command takes few; a rebuild takes at most
+/// this many faces, so each of its picks is remembered).
+pub(crate) const MAX_PICKS: usize = 4096;
 /// How many bodies may meet at one pick (an ambiguous pick names them).
 const MAX_PICK_BODIES: usize = 64;
 
@@ -1358,6 +1358,20 @@ pub(crate) fn picked_frame(point: Vec3) -> Option<Mat> {
 /// on parts placed apart can be the same point in their own frames).
 pub(crate) fn picked_world(point: Vec3, nth: usize) -> Option<Vec3> {
     PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).map(|p| p.world))
+}
+
+/// `world`, a point where the model shows it, in the frame of the placed body `body` (its world
+/// name), as a pick on that body is read: the frame `Mapper::pick` takes a pick into when that
+/// body is the one under it. For a command that chooses among the bodies under a pick itself (a
+/// shown one, say), so the point is read in the frame of the body it chose. `None` for a body
+/// with no frame.
+pub(crate) fn in_body_frame(s: &Session, body: &str, world: Vec3) -> Option<Vec3> {
+    let frames = s.body_frames();
+    let (_, _, m) = frames.iter().find(|(w, _, _)| w == body)?;
+    if is_identity(m) {
+        return Some(world);
+    }
+    Some(apply_point(&mat_inverse(m)?, world))
 }
 
 /// Start a command with picks from the viewport and map them into their components' frames.
@@ -2382,7 +2396,9 @@ fn map_local_with_input(
                 ToolFace => m.tool_face(v, body.as_deref()),
                 Body => m.body(v),
                 TargetPoints => {
-                    let target = obj.get("target").and_then(Value::as_str);
+                    // A Boundary Fill has no target: its cells go with its first tool.
+                    let first = obj.get("tools").and_then(|t| if t.is_string() { Some(t) } else { t.get(0) });
+                    let target = obj.get("target").or(first).and_then(Value::as_str);
                     let frame = target.and_then(|t| m.f.bodies(s).iter().find(|(world, own, _)| world == t || own == t).map(|(.., frame)| *frame));
                     frame.and_then(|frame| m.points_in(&frame, v))
                 }
