@@ -10985,6 +10985,42 @@ fn rolling_past_the_side_of_a_thin_tilted_disc_takes_the_side_off_whole() {
     assert!(rel(volume(&b), want) < 1e-6, "{} vs {want}", volume(&b));
 }
 
+/// [`solidcore_ops::edges_kept`] counts each blend that takes [`EdgeOverflow::KeepEdges`]: a
+/// round of one of the block's top edges asked to keep edges (the default) takes it; the same
+/// round asked to roll past, and a round of two top edges asked to keep them, do not (a blend of
+/// several edges rolls past whatever is asked). A caller reads an unchanged count as the blends
+/// having run as rolling past runs them.
+#[test]
+fn edges_kept_counts_the_blends_that_keep_edges() {
+    rig_fixes();
+    let rolling = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+    let rounded = |edges: &[[f64; 3]], options: BlendOptions| {
+        let b = block();
+        let picked: Vec<usize> = edges.iter().map(|&p| edge_at(&b, p)).collect();
+        let sizes = vec![2.0; picked.len()];
+        let before = solidcore_ops::edges_kept();
+        blend_with(
+            &b,
+            Blend::Round,
+            &picked,
+            &sizes,
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_or_else(|e| panic!("the block's top edges round r 2: {e:?}"));
+        solidcore_ops::edges_kept() - before
+    };
+    let front = [15.0, 0.0, 10.0];
+    let back = [15.0, 20.0, 10.0];
+    assert_eq!(rounded(&[front], BlendOptions::default()), 1);
+    assert_eq!(rounded(&[front], rolling), 0);
+    assert_eq!(rounded(&[front, back], BlendOptions::default()), 0);
+}
+
 /// #17616 rolling past (`EdgeOverflow::RollPast`, how fillets saved before #30466 build): the
 /// R10 round on the tab's top outside edge runs onto the inside face x = 87 and is trimmed at its
 /// crease there, its ball's centre (80, 40) in x, z: it takes off, per unit length, the tab's

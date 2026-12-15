@@ -562,6 +562,45 @@ pub(crate) fn blend_sides(name: &str) -> Option<(&str, &str)> {
     edge_sides(edge)
 }
 
+/// Which of a blend's picked edges, saved as `edge_names`, the round at `point` on body `b` was
+/// made from: the one whose two faces the round runs into tangentially. `None` when no edge or
+/// more than one is. The round's own name cannot tell: rounds that meet are named after one edge.
+pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Option<usize> {
+    if b.body.is_mesh() || !point.is_finite() {
+        return None;
+    }
+    let face = b.body.face_at(point, (b.body.size() * 1e-3).max(1e-3))?;
+    let names = face_names(b);
+    // A face as the pick named it, whatever later split or copied it.
+    let plain = |n: &str| strip_piece(&crate::piece_names::strip_qualifiers(split_instance(n).0)).to_string();
+    let topology = b.body.topology();
+    // Whether the face and `other` share a tangent plane half way along `edge`.
+    let tangent = |edge: usize, other: usize| {
+        let Some(curve) = b.body.edge_curve(edge) else { return false };
+        let [t0, t1] = curve.interval();
+        let Some(at) = curve.point(0.5 * (t0 + t1)) else { return false };
+        let normal = |f: usize| b.body.face_normal_at(f, at).ok().flatten();
+        // Parallel within about half a degree.
+        matches!((normal(face), normal(other)), (Some(m), Some(n)) if m.dot(n).abs() > 0.999_96)
+    };
+    let beside: Vec<String> = topology
+        .face_edge_loops(face)?
+        .into_iter()
+        .flatten()
+        .map(|(e, _)| e as usize)
+        .flat_map(|e| topology.edge_faces(e).into_iter().map(move |f| (e, f)))
+        .filter(|(e, f)| *f != face && tangent(*e, *f))
+        .filter_map(|(_, f)| names.get(f))
+        .map(|n| plain(n))
+        .collect();
+    let mut found = edge_names
+        .iter()
+        .enumerate()
+        .filter(|(_, edge)| edge_sides(edge).is_some_and(|(c, d)| beside.contains(&plain(c)) && beside.contains(&plain(d))));
+    let (i, _) = found.next()?;
+    found.next().is_none().then_some(i)
+}
+
 /// The blend face a name names, whole again since: the blend of the edge's sides without their
 /// qualifiers (`F3:blend(side|start)` for `F3:blend(side#[start]|start)`), in the name's own form.
 pub(crate) fn blend_stem(name: &str) -> Option<String> {
