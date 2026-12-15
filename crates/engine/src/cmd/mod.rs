@@ -319,6 +319,7 @@ pub(crate) mod motion;
 mod motion_simulate;
 pub mod motion_warm;
 mod named_selection;
+mod net_edits;
 mod notes;
 #[cfg(test)]
 mod open_kept_tests;
@@ -926,6 +927,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(control_net::COMMANDS.iter());
+    v.extend(net_edits::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());
