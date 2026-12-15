@@ -2711,11 +2711,10 @@ fn update_kicad_link(
     Ok((true, done.warnings))
 }
 
-/// Why an importer plugin may not read `file` for a link now, judged from its place alone: it is
-/// outside this design's own folder and its folder is not one the user allowed (Preferences,
-/// General), and the caller did not name it to Insert Design in this session. A design received
-/// from someone else names what files it likes, and none of them is read, nor any plugin run on
-/// it, until its folder is allowed. `None`: it may be read.
+/// A linked file may be read by an importer only with consent.
+/// Both the link and its resolved target must be inside the design folder or an allowed folder,
+/// unless the caller explicitly chose the file in this session. A received design can name
+/// arbitrary files, so check before reading the file or running a plugin.
 fn importer_file_refusal(s: &Session, file: &Path) -> Option<String> {
     let target = link_target(file);
     // The file the read opens, every link in its path followed, must be in a consented place too.
@@ -2727,7 +2726,9 @@ fn importer_file_refusal(s: &Session, file: &Path) -> Option<String> {
     let allowed = s.plugin_state.linked_files.contains(&target) || (consented(&target) && consented(&real));
     (!allowed).then(|| {
         format!(
-            "{}: this file is outside the design's folder and its folder is not allowed yet; allow it (Preferences, General, linked file folders) and SolidCraft reads it with the importer",
+            "{}: this file is outside the design's folder and its folder is not allowed yet. \
+             If you trust this design, use Save As to save a copy in the project folder containing the linked files, \
+             then run Update Links in the copy.",
             file.display()
         )
     })
@@ -5603,7 +5604,9 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         let structured = keep.structure();
         let same_bytes = link.file_sha256.as_deref().is_some_and(|kept| sha256.matches_with_bytes(kept, bytes));
         let cacheable = link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(|p| p.faces.is_some()));
-        let kept_faces = s.doc.feature(link.feature).filter(|_| cacheable && (!structured || same_bytes)).map(|f| digest(f.link_faces.as_slice()));
+        // An older link may have the same bodies without a record of the source's suppressions.
+        let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions());
+        let kept_faces = s.doc.feature(link.feature).filter(|_| cacheable && reuse_tree).map(|f| digest(f.link_faces.as_slice()));
         if let Some(known) = kept_faces.and_then(|faces| {
             let meshes = link_meshes(s, *comp, link);
             unchanged_read(

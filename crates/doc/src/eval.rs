@@ -4303,6 +4303,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // axis meets another of its faces first (a cut face both halves of a split keep, #31265),
         // rebuild once.
         "hole-to-depth-31265".hash(&mut h);
+        // Nor do ones that ran on to a face near their To point, or past the To face behind another.
+        "hole-to-face-of-point".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Hole { .. }) {
         // Saved holes rebuild once (#31891): the run-on above the entry face now leaves out of
@@ -4320,6 +4322,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
         // beside (#31196) rebuild once, so a design that comes out differently says so.
         "sheet-return-gap-31196".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
+        // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
+        // in a closed cavity facing the cavity (#32517) rebuild once: a plate standing on such a
+        // face got no tabs, or no holes in the face it bolts to.
+        "faces-in-closed-cavity-32517".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetHem { .. }) {
         // Saved hems predating one beside a contour flange's bend stopping where the bend starts
@@ -18487,9 +18495,22 @@ pub(crate) fn hole_depth_to(
     // split keep the cut face, #31138), and the axis may meet that one.
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let Some(fi) = crate::appearance::face_index_at(b, *t) else { continue };
-        if let Some((h, hit_face)) = ray_face(b, *at + dir * 1e-6, dir)
-            && hit_face == fi
-        {
+        // A click's tolerance (5% of the body) finds the face; the point stands for that face
+        // only when it lies on it. A point near a face, such as a sketch point or typed
+        // coordinates, ends the hole level with itself.
+        // Only a curved face's mesh sags, so only it takes the wider band.
+        let tol = if b.body.planar_face(fi).is_some() { b.display_tol() } else { b.display_tol().max(CURVED_FACE_BAND) };
+        if !matches!(b.body.point_lies_on_face(fi, *t, tol), Ok(Some(_))) {
+            continue;
+        }
+        // Where the axis meets that face, whatever it meets first (a roof over a floor); of two
+        // meetings (a round face), the one nearest the point's level.
+        let from = *at + dir * 1e-6;
+        let met = match b.body.face_hits_by_ray([from.x, from.y, from.z], [dir.x, dir.y, dir.z]) {
+            Ok(hits) => hits.iter().filter(|h| h.face == fi).map(|h| h.distance).min_by(|x, y| (x - d).abs().total_cmp(&(y - d).abs())),
+            Err(_) => ray_face(b, from, dir).filter(|(_, face)| *face == fi).map(|(h, _)| h),
+        };
+        if let Some(h) = met {
             d = h + 1e-6;
             break;
         }
@@ -22503,11 +22524,8 @@ fn feature_tools_with_constructor(
                     let mapped = path_with_frame(ps, &frames.relative(doc, owner)?, &inverse)?;
                     let ps = mapped.as_ref();
                     if let Some(along) = path_points(&curves_in(ps, path), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
-                        let pts = kernel::point_path_points(&along);
-                        let (Some(a), Some(b)) = (pts.first().copied(), pts.get(1).copied()) else {
-                            return Err(DocError::Invalid("empty path".into()));
-                        };
-                        let t = (b - a).normalized().ok_or_else(|| DocError::Invalid("path direction".into()))?;
+                        let (a, leaving) = start_of_path(&along)?;
+                        let t = leaving.normalized().ok_or_else(|| DocError::Invalid("path direction".into()))?;
                         let plane = Plane::from_normal(a, t).ok_or_else(|| DocError::Invalid("pipe profile plane".into()))?;
                         return Ok(vec![tool(kernel::sweep_point_path_with(&plane, &region, &along, &kernel::SweepControl::default())?)]);
                     }
@@ -22668,6 +22686,23 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
         segs = segs.into_iter().rev().map(|seg| seg.reversed()).collect();
     }
     Ok(segs)
+}
+
+/// Where a path through 3D sketch curves starts and the direction it leaves in (of any length): the first curve's own
+/// tangent where it is held exactly. A curve known only as points leaves towards its second point,
+/// but a curve's display points are not: the chord to the first of them leans off the curve.
+fn start_of_path(path: &kernel::PointPath) -> Result<(Vec3, Vec3)> {
+    let exact = path.pieces.first().map(kernel::piece_spans).transpose()?.flatten();
+    if let Some(first) = exact.as_ref().and_then(|spans| spans.first())
+        && let Some((tangent, _)) = first.tangents()
+    {
+        return Ok((first.start(), tangent));
+    }
+    let pts = kernel::point_path_points(path);
+    let (Some(a), Some(b)) = (pts.first().copied(), pts.get(1).copied()) else {
+        return Err(DocError::Invalid("empty path".into()));
+    };
+    Ok((a, b - a))
 }
 
 /// A pipe's section: a circle of radius `r`, hollow when it has a wall.
@@ -32169,6 +32204,44 @@ pub(crate) fn with_retained_notes(doc: &Document, warning: Option<String>, f: &F
     let mut warning = without_retained_notes(warning);
     for note in retained_outline_notes(doc, f, st) {
         append_warning(&mut warning, note);
+    }
+    warning
+}
+
+/// `warning` with missing-glyph warnings for any active text links in a sketch feature `f`
+/// read from `st` when adopting a saved model cache without re-evaluation.
+pub(crate) fn with_missing_glyph_notes(doc: &Document, mut warning: Option<String>, f: &Feature, st: &ModelState) -> Option<String> {
+    use solidcraft_sketch::LinkSource;
+    let FeatureKind::Sketch { .. } = &f.kind else { return warning };
+    let Some(ss) = st.sketch(f.id) else { return warning };
+    if !ss.sketch.links.iter().any(|l| !l.lost && matches!(l.source, LinkSource::Text { .. })) {
+        return warning;
+    }
+    for l in &ss.sketch.links {
+        if l.lost {
+            continue;
+        }
+        let LinkSource::Text { font, style, exprs, .. } = &l.source else { continue };
+        let Ok(out) = ss.sketch.saved_text_source_geometry_with_missing(&l.source) else { continue };
+        if out.note.is_some() && style.path.is_none() && exprs.is_empty() && !ss.sketch.link_curves(&l.id).is_empty() {
+            continue;
+        }
+        if !out.missing.is_empty() {
+            let active_font = if out.used_builtin { None } else { font.as_deref() };
+            if let Some(w) = solidcraft_sketch::missing_glyph_warning(active_font, &out.missing) {
+                let msg = format!("{}: {w}", l.source.describe_with(&|fid| doc.feature_label(fid)));
+                let already_present = warning.as_deref().is_some_and(|cur| {
+                    cur.match_indices(&msg).any(|(start, _)| {
+                        let end = start + msg.len();
+                        (start == 0 || cur.get(..start).is_some_and(|pre| pre.ends_with("; ")))
+                            && (end == cur.len() || cur.get(end..).is_some_and(|post| post.starts_with("; ")))
+                    })
+                });
+                if !already_present {
+                    append_warning(&mut warning, msg);
+                }
+            }
+        }
     }
     warning
 }
