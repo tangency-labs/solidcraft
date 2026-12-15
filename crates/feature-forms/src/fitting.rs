@@ -707,8 +707,9 @@ mod tests {
     /// lowers the star-point bound.
     #[test]
     fn star_point_seams_are_only_positional_today() {
-        use crate::tess::{SurfaceJet, nurbs_surface};
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
+        use solidcraft_geom::tess::nurbs_surface;
+        use solidcraft_kernel_services::plan_glue::SurfaceJet;
         // Four spans a side: interior faces have all vertices valence 4 (regular), corners have
         // valence 3 (star points) and the seams beside them are the issue's other kinds.
         let cage = super::super::primitive("box", 2.0, 4).unwrap();
@@ -776,7 +777,7 @@ mod tests {
                 _ => regular += 1,
             }
         }
-        crate::note!(
+        eprintln!(
             "{regular} regular, worst G1 {regular_worst} deg; {beside} beside a star-point face, worst G1 {beside_worst} deg; {star} ending at a star point, worst G1 {star_worst} deg"
         );
         assert!(regular > 0 && star > 0, "the case has both seam kinds");

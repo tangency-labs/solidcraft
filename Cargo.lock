@@ -6696,6 +6696,7 @@ dependencies = [
  "serde_json",
  "solidcraft-geom",
  "solidcraft-kernel-api",
+ "solidcraft-kernel-services",
  "thiserror 2.0.21",
 ]
 
