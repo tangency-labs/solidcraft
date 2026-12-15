@@ -18206,7 +18206,11 @@ fn hole_spots_before_moves<'a>(
         for spot in &mut spots {
             spot.at = crate::apply_point(&back, spot.at);
         }
-        dir = crate::apply_vector(&back, dir);
+        // the drill direction is found on the model now only where it follows the face
+        // outward; else it is the drawn direction, which no Move turned (#32379 review)
+        if hole_mirrors_outward(f) {
+            dir = crate::apply_vector(&back, dir);
+        }
     }
     Ok((spots, dir))
 }
@@ -27589,6 +27593,9 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
         | FeatureKind::DeleteFace { body: Some(b), .. }
         | FeatureKind::TransformFace { body: b, .. } => vec![b.to_string()],
         FeatureKind::Thread { target_bodies, .. } => target_bodies.iter().map(ToString::to_string).collect(),
+        // a Combine changes its target, as its copies do (`copy_targets`), though it names no
+        // operation targets (#32379 review)
+        FeatureKind::Combine { target, .. } => vec![target.0.clone()],
         _ => Vec::new(),
     };
     // A Mirror or Pattern of features acts on the bodies its sources change, as replay copies

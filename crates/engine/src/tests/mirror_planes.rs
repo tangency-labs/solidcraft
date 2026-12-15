@@ -252,6 +252,27 @@ fn a_reference_spaced_pattern_after_a_turn_measures_from_the_turned_holes() {
     assert!((ys[1] - ys[0] - step).abs() < 1e-5, "{ys:?}: the copy must lie {step} along Y");
 }
 
+/// #32379 review: a Mirror of a Combine is carried by the Combine's target. A root Combine cuts a
+/// pin's hole at x = 20 in `Plate`, a body of a component; `Other`, a root body beside it, is then
+/// moved +10. Mirrored over YZ, the cut's copy is at x = -20, as `Plate` stayed. Before, the
+/// Combine named no operation targets, so its root's bodies set the carry, and `Other`'s Move
+/// put the copy at x = -30.
+#[test]
+fn a_mirrored_combine_follows_its_target_not_a_body_beside_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-100, 0, 0], "length": 200, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Plate"], "component": "Part"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "base": [20, 20, 0], "axis": "Z", "body_name": "Pin"}));
+    run(&mut s, "solid.box", json!({"corner": [300, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Other"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Pin"], "operation": "cut"}));
+    let combine = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["Other"], "translate": [10, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": [combine], "plane": "YZ"}));
+    assert_eq!(hole_centres(&mut s), vec![[-20.0, 20.0], [20.0, 20.0]]);
+}
+
 /// The hole centres `inspect.holes` reports, sorted by x then y, rounded to 1e-6.
 fn hole_centres(s: &mut Session) -> Vec<[f64; 2]> {
     let report = run(s, "inspect.holes", json!({}));
