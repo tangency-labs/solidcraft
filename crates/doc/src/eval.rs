@@ -2317,15 +2317,23 @@ impl ModelState {
         };
         // The bodies before the feature by name, in their order (names repeat only in damaged
         // states): every lookup below is the first match of a linear search, without walking
-        // every earlier body for every body, after every feature.
-        let mut by_name: std::collections::HashMap<&str, Vec<&ModelBody>> = std::collections::HashMap::with_capacity(before.bodies.len());
-        for old in &before.bodies {
-            by_name.entry(old.name.as_str()).or_default().push(old);
+        // every earlier body for every body, after every feature. Chained, so a feature costs
+        // two allocations rather than one per body: the first place of each name, and from each
+        // place the next one with that name.
+        let mut first: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(before.bodies.len());
+        let mut next = vec![usize::MAX; before.bodies.len()];
+        for (i, old) in before.bodies.iter().enumerate().rev() {
+            if let Some(later) = first.insert(old.name.as_str(), i)
+                && let Some(slot) = next.get_mut(i)
+            {
+                *slot = later;
+            }
         }
         for b in &mut self.bodies {
-            let olds: &[&ModelBody] = by_name.get(b.name.as_str()).map(Vec::as_slice).unwrap_or_default();
+            let start = first.get(b.name.as_str()).copied();
+            let olds = || std::iter::successors(start, |&i| next.get(i).copied().filter(|&j| j != usize::MAX)).filter_map(|i| before.bodies.get(i));
             if !matches!(f.kind, FeatureKind::BodyTransfer { .. })
-                && let Some(old) = olds.iter().find(|old| old.transferred)
+                && let Some(old) = olds().find(|old| old.transferred)
             {
                 b.transferred = true;
                 b.component = old.component;
@@ -2338,11 +2346,11 @@ impl ModelState {
             }
             // An in-place operation can replace the solid while keeping its producer.
             if b.frame_member_line.is_none()
-                && let Some(old) = olds.iter().find(|old| old.feature == b.feature)
+                && let Some(old) = olds().find(|old| old.feature == b.feature)
             {
                 b.frame_member_line = old.frame_member_line.clone();
             }
-            let kept = olds.iter().find(|x| x.body.same(&b.body));
+            let kept = olds().find(|x| x.body.same(&b.body));
             match kept {
                 Some(x) => {
                     b.key = x.key;
@@ -2362,14 +2370,14 @@ impl ModelState {
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
                         let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
-                        if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && olds.is_empty() {
+                        if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && start.is_none() {
                             cell.cached_construction = Some(f.id);
                         }
                         b.names = cell;
                     }
                     // Faces split on purpose stay split through later features (for export).
                     if b.body.split_lines().is_none()
-                        && let Some(lines) = olds.first().and_then(|x| x.body.split_lines())
+                        && let Some(lines) = olds().next().and_then(|x| x.body.split_lines())
                     {
                         b.body = b.body.clone().with_split_lines(Some(lines.clone()));
                         b.mirrored_mesh = None;
@@ -2378,7 +2386,7 @@ impl ModelState {
                     // An imported look outlives the operations on the body.
                     if b.body.paint().is_none()
                         && b.body.color().is_none()
-                        && let Some(old) = olds.first()
+                        && let Some(old) = olds().next()
                     {
                         b.imported = crate::appearance::ImportedLook::of(old);
                     }
@@ -5940,6 +5948,11 @@ impl ComponentDigests {
     fn reads_digest(&self, doc: &Document, f: &Feature, st: &ModelState, read: &Reads) -> u64 {
         let mut ids = std::collections::BTreeSet::new();
         ids.insert(f.component);
+        // A transfer checks that both components exist and puts its bodies in `to`.
+        if let FeatureKind::BodyTransfer { from, to, .. } = &f.kind {
+            ids.insert(*from);
+            ids.insert(*to);
+        }
         for &i in &read.bodies {
             if let Some(b) = st.bodies.get(i) {
                 ids.insert(b.component);
@@ -7239,6 +7252,20 @@ impl Feature {
             // A turn about an edge or round face of the model reads that geometry too (#17974).
             FeatureKind::Move { rotate_about: Some(_), .. } => None,
             FeatureKind::Move { bodies: moved, .. } => bodies(named(&crate::plain::<String, _>(moved))?),
+            // A body transfer reads the bodies it moves, found by name as
+            // [`crate::body_transfer::evaluate`] finds them (the first of that name: a name held
+            // twice may read either, so it reads anything), and the components it moves them
+            // between ([`Components::reads_digest`]). Without this every transfer after a change
+            // was built again, though it reads nothing the change touched (#33250).
+            FeatureKind::BodyTransfer { bodies: moved, .. } => {
+                let mut read = Vec::with_capacity(moved.len());
+                for name in moved {
+                    let mut at = st.bodies.iter().enumerate().filter(|(_, b)| b.name == name.as_ref()).map(|(i, _)| i);
+                    let (Some(i), None) = (at.next(), at.next()) else { return None };
+                    read.push(i);
+                }
+                bodies(read)
+            }
             FeatureKind::Scale { bodies: scaled, about: None | Some(crate::ScaleAbout::Centre), .. } => {
                 bodies(named(&crate::plain::<String, _>(scaled))?)
             }

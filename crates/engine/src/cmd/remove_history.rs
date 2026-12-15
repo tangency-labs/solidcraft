@@ -280,12 +280,10 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     // geometry.
     let at_last = s.model.result(last).and_then(|r| r.state.body(&name).cloned()).ok_or_else(|| bad(CMD, format!("{name} is not built")))?;
     let frozen = freeze(s, &at_last)?;
-    let others: BTreeMap<String, (Shape, u64)> = state
-        .bodies
-        .iter()
-        .filter(|b| b.name != name)
-        .map(|b| Ok((b.name.clone(), (shape(b)?, s.doc.model_body_component(b)))))
-        .collect::<Result<_>>()?;
+    // The other bodies as they are, each measured only if a trial gives back a different body
+    // for it ([`trial`]): measuring every body of a large design was most of the command's time.
+    let others: BTreeMap<String, (&ModelBody, u64)> =
+        state.bodies.iter().filter(|b| b.name != name).map(|b| (b.name.clone(), (b, s.doc.model_body_component(b)))).collect();
     let want = (shape(&before)?, s.doc.model_body_component(&before));
     // The earliest start that keeps every other body as it is wins; a start later keeps more of
     // this body's history.
@@ -328,6 +326,9 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     let after = t.model.state().body(&name).map(shape).transpose()?.ok_or_else(|| bad(CMD, format!("{name} is not built")))?;
     let broken = t.broken.iter().map(|(feature, error)| RemoveHistoryBroken { feature: feature.clone(), error: error.clone() }).collect();
     let base = t.base;
+    // The trial already evaluated exactly this design: keep its model, so the refresh below
+    // finds every result current instead of walking the timeline again.
+    s.model = t.model;
     s.set_doc(t.doc);
     s.selection.clear();
     s.refresh();
@@ -359,7 +360,7 @@ fn trial(
     take_sketches: bool,
     in_place_import: Option<u64>,
     frozen: &Frozen,
-    others: &BTreeMap<String, (Shape, u64)>,
+    others: &BTreeMap<String, (&ModelBody, u64)>,
     want: (Shape, u64),
 ) -> Result<Trial> {
     let mut doc = (*s.doc).clone();
@@ -435,17 +436,18 @@ fn trial(
     };
     // The body's face names, each to the base feature's face it became; a name another body's
     // face also has is left alone.
-    let other_names: BTreeSet<String> = s
-        .model
-        .state()
-        .bodies
-        .iter()
-        .filter(|b| b.name != name && !b.body.is_mesh())
-        .flat_map(|b| solidcraft_doc::naming::face_names(b).iter().cloned().collect::<Vec<_>>())
-        .collect();
+    // Only this body's names are looked for: the other bodies' names are read, never copied.
+    let own: BTreeSet<&str> = frozen.names.iter().map(String::as_str).filter(|n| !n.is_empty()).collect();
+    let state_now = s.model.state();
+    let mut other_names: BTreeSet<&str> = BTreeSet::new();
+    let other_faces: Vec<_> =
+        state_now.bodies.iter().filter(|b| b.name != name && !b.body.is_mesh()).map(solidcraft_doc::naming::face_names).collect();
+    for faces in &other_faces {
+        other_names.extend(faces.iter().filter_map(|n| own.get(n.as_str()).copied()));
+    }
     let mut map: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (k, old) in frozen.names.iter().enumerate() {
-        if old.is_empty() || other_names.contains(old) {
+        if old.is_empty() || other_names.contains(old.as_str()) {
             continue;
         }
         let new = frozen.faces.get(k).copied().flatten().map(|i| format!("F{base}:face:{i}"));
@@ -460,9 +462,16 @@ fn trial(
     for f in first.features.iter_mut().filter(|f| gone.contains(&f.id)) {
         f.suppressed = true;
     }
-    let mut probe = s.model.clone();
-    probe.evaluate(&first);
-    let notes = doc.rebind_frozen_faces(&s.doc, name, base, &renamed, &s.model.state(), &probe.state());
+    // Evaluated only when an attachment on the body's faces is moved: most bodies have none,
+    // and the evaluation walks the whole timeline.
+    let probe = std::cell::OnceCell::new();
+    let evaluate_probe = || {
+        let mut m = s.model.clone();
+        m.evaluate(&first);
+        m
+    };
+    let probe_state = || probe.get_or_init(evaluate_probe).state();
+    let notes = doc.rebind_frozen_faces_with(&s.doc, name, base, &renamed, &s.model.state(), solidcraft_doc::After::Later(&probe_state));
     let none = BTreeMap::new();
     let none_bodies = BTreeMap::new();
     let rename = |text: &str| -> Option<String> {
@@ -495,7 +504,7 @@ fn trial(
             removed.extend(doc.delete_feature(id)?);
         }
     }
-    let mut model = probe;
+    let mut model = probe.into_inner().unwrap_or_else(|| s.model.clone());
     model.evaluate(&doc);
     // A Remove feature kept from before that took away bodies only the removed features made (a
     // piece a removed cut split off, whose history was removed before) now finds none of them:
@@ -516,7 +525,10 @@ fn trial(
     }
     for b in after.bodies.iter().filter(|b| b.name != name) {
         let Some((was, component)) = others.get(&b.name) else { continue };
-        if !same_shape(*was, shape(b)?) || doc.model_body_component(b) != *component {
+        // The very same kernel body (shared data) is unchanged by construction; only a body the
+        // trial built again is measured and compared.
+        let unchanged = b.body.same_shape(&was.body) || same_shape(shape(was)?, shape(b)?);
+        if !unchanged || doc.model_body_component(b) != *component {
             return Err(bad(CMD, format!("{} is built from {name}'s history, so it would change", b.name)));
         }
     }
