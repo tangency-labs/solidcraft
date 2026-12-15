@@ -115,6 +115,8 @@ mod outline_rims;
 mod overflow_first;
 mod piecewise;
 mod planar_bands;
+mod planned_end;
+pub(crate) mod support_plan;
 mod surface;
 mod tangent_rollover;
 mod touching_rails;
@@ -781,10 +783,13 @@ impl SessionObjects<'_> {
         Ok(contact.overlapping)
     }
     /// `pFilletSolver->CalcFilletGeom()`; the solver's `RecordFilletError` notes are
-    /// replayed into the executive's record (`m_pExecutive->NoteFilletError`).
+    /// replayed into the executive's record (`m_pExecutive->NoteFilletError`). Not upstream:
+    /// the pieces of the solver's planned end are then made from the traced geometry
+    /// (`planned_end`), here, so that every entry that builds a solver's geometry (the
+    /// executive's stage, the single-solver stage and the surfacing loop) builds the same.
     fn calc_solver_geometry(
         &mut self,
-        k: &Kernel,
+        k: &mut Kernel,
         id: FilletSolverId,
         executive: &mut FilletExecutive<FilletObject>,
     ) -> Result<()> {
@@ -792,7 +797,7 @@ impl SessionObjects<'_> {
         let result = self.calc_solver_geometry_noting(k, id, executive, &mut note);
         replay_solver_error(&mut executive.error, &note);
         let Err(error) = result else {
-            return result;
+            return self.apply_end_plans(k, id, executive);
         };
         // not upstream (#18506): a round whose trace found no point, refused where its ball
         // runs off a face it rolls on
@@ -2824,7 +2829,7 @@ impl<'target> FilletSession<'target> {
                         _ => None,
                     })
                     .collect();
-                let made = FilletCorner::create_noting_roll_overs(
+                let mut made = FilletCorner::create_noting_roll_overs(
                     k,
                     target,
                     vertex,
@@ -2885,13 +2890,28 @@ impl<'target> FilletSession<'target> {
                 // other reason is given as it (the boss's base circle touching the rim of the
                 // face it stands on, whose corner builds and then fails to make its topology; a
                 // chamfer's tangent chain from a hole's rim on to the bottom edge the hole
-                // touches, #1390, whose corner is unsupported). Nothing is refused here, so a
-                // blend that builds is never refused. A round that runs out at the vertex (the
-                // degenerate corner) has no width there and builds, so it is not read.
-                if narrowing_vertex.is_none()
-                    && !made
-                        .as_ref()
-                        .is_some_and(|c| c.kind == FilletCornerKind::Degenerate)
+                // touches, #1390, whose corner is unsupported). Nothing is refused for the note,
+                // so a blend that builds is not refused for it. A round that runs out at the
+                // vertex (the degenerate corner) has no width there and builds, so it is not
+                // read.
+                // Where every edge of the vertex is blended, the corner is the NxN patch
+                // between the blends' crossings on its faces (#32171: a pocket's rim touching
+                // the plate's side edge, both rounded). On a face that closes to a point the
+                // two blends overlap from the vertex to their crossing, so the patch, where the
+                // crossing is found, folds back over both: there is no corner.
+                let every_edge_blended = made.as_ref().is_some_and(|c| {
+                    matches!(
+                        c.kind,
+                        FilletCornerKind::ConvexNByN | FilletCornerKind::ConcaveNByN
+                    )
+                });
+                // why that vertex has no corner, for the callers that read the refusal's cause
+                let mut closed = None;
+                if every_edge_blended
+                    || (narrowing_vertex.is_none()
+                        && !made
+                            .as_ref()
+                            .is_some_and(|c| c.kind == FilletCornerKind::Degenerate))
                 {
                     // the tightest tangency tolerance of the vertex's solvers, as the corner
                     // takes it
@@ -2923,6 +2943,12 @@ impl<'target> FilletSession<'target> {
                         };
                     if closes {
                         *narrowing_vertex = crate::topology::vertex::point(target, vertex).ok();
+                        if every_edge_blended {
+                            made = None;
+                            let step = crate::error::blend::CornerStep::EndFaceMitreEdgesTurnBack;
+                            let failure = crate::error::blend::BlendFailure::CornerUnbuildable(step);
+                            closed = Some(SolidError::blend(OP, failure));
+                        }
                     }
                 }
                 let Some(mut corner) = made else {
@@ -2931,7 +2957,7 @@ impl<'target> FilletSession<'target> {
                     let location = crate::topology::vertex::point(target, vertex).ok();
                     return Ok(CornerCreation::Unsupported {
                         location,
-                        cause: None,
+                        cause: closed,
                     });
                 };
                 // the Roll-over's second pass (#10876): its corner at V, where the concave
@@ -3274,7 +3300,10 @@ impl<'target> FilletSession<'target> {
                 Some((FilletSolverId(id_u32), rolls && !law, solver.base()))
             })
             .collect();
-        crate::blend::blend_corner::tight_corner::classify_tight_corners(k, target, &live, corners)
+        crate::blend::blend_corner::tight_corner::classify_tight_corners(
+            k, target, &live, corners,
+        )?;
+        self.plan_end_supports(k)
     }
 
     /// Build one actual `NByOne` corner's pseudo-topology.
@@ -3341,11 +3370,13 @@ impl<'target> FilletSession<'target> {
     ///
     /// Call after the executive's complete corner-vertex and adjustment stages.
     /// Constant-radius operations use the same owned solver, endpoint corners and
-    /// pseudo-B-rep; unsupported concrete operation contexts remain explicit.
+    /// pseudo-B-rep; unsupported concrete operation contexts remain explicit. A solver
+    /// with a planned end gets its pieces here as in the executive's stage
+    /// ([`Self::calculate_solver_geometry`]), which is why the kernel is taken mutably.
     ///
     /// # Errors
     /// Actual solver/corner resolution, native geometry failures or missing callees.
-    pub fn calc_solver_geometry(&mut self, k: &Kernel, id: FilletSolverId) -> Result<()> {
+    pub fn calc_solver_geometry(&mut self, k: &mut Kernel, id: FilletSolverId) -> Result<()> {
         self.objects
             .calc_solver_geometry(k, id, &mut self.executive)
     }
@@ -4422,6 +4453,21 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 }
                 return Ok(());
             }
+            // Not the fork's (#24779): the rims of the concave overflow trim (not the
+            // Roll-over's pass), whose walls continued trim the blends over them
+            let concave_rims: Vec<EdgeId> = if cliff_overflow
+                && executive.took_concave_overflow_trim
+                && !executive.roll_over_pass
+            {
+                executive
+                    .continued_cliffs
+                    .values()
+                    .flatten()
+                    .map(|&(rim, _)| rim)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let refusal = crate::blend::blend_corner::end::calc_end_edge_geom(
                 k,
                 target,
@@ -4429,6 +4475,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 corner,
                 &lookup,
                 cliff_overflow,
+                &concave_rims,
                 &mut note_open_end,
             )?;
             executive.open_ends.append(&mut open_ends);
@@ -4445,6 +4492,10 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                     crate::blend::fillet_geom::p1::FilletErrorType::NoRoom,
                     Some(&refusal.comment),
                 );
+                // the refusal's typed reason, for an application to answer (not the fork's)
+                if refusal.reason.is_some() {
+                    executive.error.no_room = refusal.reason;
+                }
                 executive.note_fit_radius(
                     refusal.fit,
                     refusal
@@ -5563,6 +5614,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         k: &mut Kernel,
         solver: FilletObject,
         radius: Option<f64>,
+        at_contacts: bool,
     ) -> Result<Option<crate::blend::fillet_exact::CollapsedOffset>> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));
@@ -5579,13 +5631,22 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         if !rolls || law {
             return Ok(None);
         }
-        crate::blend::fillet_exact::ball_zone_open_at_an_end(
-            ball_regular::ops_of(current),
-            k,
-            self.target,
-            radius,
-            &joined,
-        )
+        let zone = if at_contacts {
+            ball_regular::ball_zone(k, self.target, current, radius, &joined)?
+        } else {
+            crate::blend::fillet_exact::ball_zone_state(
+                ball_regular::ops_of(current),
+                k,
+                self.target,
+                radius,
+                &joined,
+                &[],
+            )?
+        };
+        Ok(match zone {
+            crate::blend::fillet_exact::CollapsedBallZone::Open(open) => Some(open),
+            _ => None,
+        })
     }
 
     fn creation_ball_zone_closed_point(
@@ -5606,13 +5667,10 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         if !rolls || law {
             return Ok(false);
         }
-        Ok(crate::blend::fillet_exact::ball_zone_state(
-            ball_regular::ops_of(current),
-            k,
-            self.target,
-            None,
-            &joined,
-        )? == crate::blend::fillet_exact::CollapsedBallZone::ClosedPointBall)
+        Ok(
+            ball_regular::ball_zone(k, self.target, current, None, &joined)?
+                == crate::blend::fillet_exact::CollapsedBallZone::ClosedPointBall,
+        )
     }
 
     fn creation_is_tight_corner_bridge(&self, solver: FilletObject) -> Result<bool> {
@@ -6911,6 +6969,48 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
             return Err(invalid("face solver is not an actual solver"));
         };
         Ok(self.solver(id)?.base().approx_tol_3d)
+    }
+    fn faces_bevel_gap_tolerance_cap(
+        &self,
+        k: &Kernel,
+        corners: &[FilletObject],
+    ) -> Result<Option<f64>> {
+        let mut min_len: Option<f64> = None;
+        for corner in corners {
+            let FilletObject::Corner(id) = corner else {
+                continue;
+            };
+            let Some(corner) = self.corners.get(id.0 as usize) else {
+                continue;
+            };
+            if !corner.bevel_gap_patch {
+                continue;
+            }
+            for &edge in &corner.edges {
+                let Ok(fe) = self.pseudo.fillet_edge(edge) else {
+                    continue;
+                };
+                if fe.fillet_edge_type() != crate::blend::fillet_geom::p1::FilletEdgeType::OnEdge {
+                    continue;
+                }
+                let edge_rec = self.pseudo.brep().edge(edge)?;
+                let Some(curve) = edge_rec.curve.as_ref() else {
+                    continue;
+                };
+                let ivl = if edge_rec.interval.length() > 0.0 {
+                    edge_rec.interval
+                } else {
+                    curve.natural_interval()
+                };
+                let dist = curve
+                    .evaluate_point(k, ivl.min())?
+                    .distance(curve.evaluate_point(k, ivl.max())?);
+                if dist.is_finite() && dist > 0.0 {
+                    min_len = Some(min_len.map_or(dist, |cur| cur.min(dist)));
+                }
+            }
+        }
+        Ok(min_len.map(|len| 0.4 * len))
     }
     fn faces_solver_geom(
         &self,
@@ -9965,6 +10065,44 @@ impl SessionObjects<'_> {
             .get_mut(solver.0 as usize)
             .and_then(Option::as_mut)
             .ok_or_else(|| invalid("corner solver is not live"))?;
+        // Not upstream: the End of a planned end holds its two rail ends only, which the plan
+        // places after the trace (`planned_end`); the end face cuts the round in the merge
+        let corner_vertex = corners.get(id.0 as usize).and_then(|c| c.vertex);
+        if solver
+            .base()
+            .end_plans
+            .iter()
+            .flatten()
+            .any(|plan| Some(plan.at) == corner_vertex)
+        {
+            let base = solver.base();
+            let corner = corners
+                .get_mut(id.0 as usize)
+                .ok_or_else(|| invalid("corner is not live"))?;
+            let geometry = base.first_fillet_geom()?;
+            for rail in 0..2 {
+                let fv = crate::blend::fillet_corner::topology::new_corner_vertex(k, pseudo, id)?;
+                corner.vertices.push(fv);
+                pseudo
+                    .fillet_vertex_mut(fv)?
+                    .set_fillet_vertex_type(FilletVertexType::Precomputed);
+                pseudo.make_rail_edgeuse_on(
+                    geometry,
+                    rail,
+                    Some(fv),
+                    crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Unknown,
+                    None,
+                    CornerLookup {
+                        this: Some((Some(id), corner)),
+                        ..Default::default()
+                    },
+                    base,
+                    target,
+                )?;
+            }
+            executive.options.global_merge = true;
+            return Ok(());
+        }
         // A chamfer of unequal offsets is sized by a scale, any other blend by a radius.
         let fit_kind = match solver.base().chamfer {
             Some(chamfer)

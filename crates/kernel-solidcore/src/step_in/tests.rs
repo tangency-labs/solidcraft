@@ -1722,6 +1722,42 @@ fn round_trip_spheres_with_faces_cut_or_joined_into_them() {
     round_trip(&joined);
 }
 
+/// A ball joined to a block with its centre on one of the block's edges keeps the part of it that
+/// stands out through a STEP round trip (#31934): three quarters of the ball, or five eighths on
+/// the lower edge of a 45 degree chamfer. One or both poles of its sphere lie on the block's faces
+/// there, so the ball's face is bounded through a pole, and it came back as the other part of the
+/// sphere, the one inside the block: a dent, the volume short by the whole ball.
+#[test]
+fn round_trip_balls_joined_on_an_edge_of_a_block() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+    let chamfered = crate::chamfer(&block, &[Vec3::new(10.0, 0.0, 20.0)], 3.0).unwrap();
+    let narrow = crate::chamfer(&block, &[Vec3::new(10.0, 0.0, 20.0)], 2.0).unwrap();
+    let [half, one, more] = [0.5, 1.0, 1.5].map(|wall| crate::shell(&chamfered, &[], wall).unwrap());
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * 8.0;
+    for (body, centre, volume) in [
+        (&block, Vec3::new(10.0, 0.0, 0.0), 8000.0 + 0.75 * ball),
+        (&block, Vec3::new(10.0, 0.0, 20.0), 8000.0 + 0.75 * ball),
+        (&block, Vec3::new(0.0, 0.0, 10.0), 8000.0 + 0.75 * ball),
+        (&block, Vec3::new(20.0, 20.0, 10.0), 8000.0 + 0.75 * ball),
+        (&chamfered, Vec3::new(10.0, 0.0, 17.0), 7910.0 + 0.625 * ball),
+        (&narrow, Vec3::new(10.0, 0.0, 18.0), 7960.0 + 0.625 * ball),
+        // hollowed first: the ball reaches through the wall into the cavity
+        (&half, Vec3::new(10.0, 0.0, 17.0), 1148.385),
+        (&one, Vec3::new(10.0, 0.0, 17.0), 2153.989),
+        (&more, Vec3::new(10.0, 0.0, 17.0), 3056.545),
+    ] {
+        let joined = boolean(body, &sphere(centre, 2.0).unwrap(), BoolOp::Union).unwrap().unwrap();
+        // The reader says where it gave the ball's face its seam, so [`round_trip`], which takes no
+        // notes, is not for it.
+        let imp = step_import(&step_export(&[&joined], "test").unwrap()).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "at {centre:?}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "at {centre:?}: {:?}", imp.warnings);
+        let (read, made) = (measure(&imp.bodies[0].body).unwrap(), measure(&joined).unwrap());
+        assert!(rel(read.volume, volume) < 1e-6, "at {centre:?}: {}, {volume} expected", read.volume);
+        assert!(rel(read.area, made.area) < 1e-6, "at {centre:?}: {}, {} expected", read.area, made.area);
+    }
+}
+
 /// Robustness seed 17: a thin three-quarter tube shelled with its bottom open reads back whole
 /// (an export once wrote a 270° wall on a quarter of its surface, and the part read back about
 /// 7% short with no warning).
@@ -2820,6 +2856,54 @@ fn tessellated_assembly(item: &str) -> String {
 
 const TETRAHEDRON: &str = "TRIANGULATED_SURFACE_SET('',#771,4,(),(),((1,3,2),(1,2,4),(2,3,4),(3,1,4)))";
 
+/// An AP242 assembly placing `meshes` copies of a tessellated tetrahedron, then `solids` copies
+/// of a B-rep cube, each copy its own NEXT_ASSEMBLY_USAGE_OCCURRENCE on a 20 mm grid.
+fn many_placement_assembly(meshes: usize, solids: usize) -> String {
+    let mut t =
+        HEAD.replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }");
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += &product(50, "Block");
+    t += &product(70, "Assembly");
+    t += &product(750, "Tetrahedron");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    t += "#65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n";
+    t += "#760=TESSELLATED_SHAPE_REPRESENTATION('',(#770,#765),#20);\n#761=SHAPE_DEFINITION_REPRESENTATION(#754,#760);\n";
+    t += "#765=AXIS2_PLACEMENT_3D('',#766,$,$);\n#766=CARTESIAN_POINT('',(0.,0.,0.));\n";
+    t += &format!("#771=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));\n#770={TETRAHEDRON};\n");
+    let mut targets = Vec::new();
+    for k in 0..meshes + solids {
+        let n = 10_000 + k * 10;
+        let (part, rep, origin) = if k < meshes { (750, 760, 765) } else { (50, 60, 65) };
+        let (x, y) = ((k % 100) * 20, (k / 100) * 20);
+        t += &format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,0.));\n#{}=AXIS2_PLACEMENT_3D('',#{},$,$);\n", n + 5, n + 6, n + 5);
+        targets.push(format!("#{}", n + 6));
+        t += &format!("#{n}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{k}','P:{k}','',#70,#{part},$);\n");
+        t += &format!("#{}=PRODUCT_DEFINITION_SHAPE('','',#{n});\n", n + 1);
+        t += &format!("#{}=ITEM_DEFINED_TRANSFORMATION('','',#{origin},#{});\n", n + 2, n + 6);
+        t += &format!("#{}=(REPRESENTATION_RELATIONSHIP('','',#{rep},#80)", n + 3);
+        t += &format!("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{})SHAPE_REPRESENTATION_RELATIONSHIP());\n", n + 2);
+        t += &format!("#{}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{},#{});\n", n + 4, n + 3, n + 1);
+    }
+    t += &format!("#80=SHAPE_REPRESENTATION('',({}),#20);\n#88=SHAPE_DEFINITION_REPRESENTATION(#74,#80);\n", targets.join(","));
+    t += TAIL;
+    t
+}
+
+/// #32276: a design places up to 100,000 parts, and an import reads as many. It once stopped at
+/// 10,000 bodies, every placed copy counting and a mesh as much as a solid, so this file of 8,000
+/// placed meshes and then 4,000 placed solids came in with only the first 2,000 of its solids.
+#[test]
+fn an_assembly_of_twelve_thousand_placed_meshes_and_solids_keeps_every_body() {
+    let imp = step_import(&many_placement_assembly(8_000, 4_000)).unwrap();
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 12_000);
+    assert_eq!(imp.bodies.iter().filter(|b| b.body.is_mesh()).count(), 8_000);
+    assert_eq!(imp.bodies.iter().filter(|b| !b.body.is_mesh()).count(), 4_000);
+    assert_eq!(imp.tree[0].children.len(), 12_000);
+}
+
 #[test]
 fn ap242_tessellated_part_keeps_assembly_placement() {
     let imp = step_import(&tessellated_assembly(TETRAHEDRON)).unwrap();
@@ -2911,6 +2995,28 @@ fn assembly_placement_items_in_any_order() {
     for items in ["#84,#65", "#81,#84"] {
         let t = usual.replace("ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", &format!("ITEM_DEFINED_TRANSFORMATION('','',{items})"));
         assert_ne!(t, usual);
+        let imp = step_import(&t).unwrap();
+        assert!(imp.warnings.is_empty(), "{items}: {:?}", imp.warnings);
+        let got = imp.tree[0].children[1].transform;
+        for (a, b) in got.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((a - b).abs() < 1e-9, "{items}: {got:?} instead of {expected:?}");
+        }
+        let m = measure(&imp.bodies[1].body).unwrap();
+        assert!(m.bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-6, "{items}: {:?}", m.bbox);
+    }
+}
+
+/// HOOPS Exchange as Onshape runs it lists one identity placement in every representation, so
+/// the part's origin is listed in the assembly too and says nothing about the order. Written
+/// either way round, the part lands where the usual order puts it.
+#[test]
+fn assembly_placement_items_with_an_origin_both_representations_list() {
+    let usual = two_instance_assembly();
+    let expected = step_import(&usual).unwrap().tree[0].children[1].transform;
+    let shared = usual.replace("#80=SHAPE_REPRESENTATION('',(#81,#84),#30)", "#80=SHAPE_REPRESENTATION('',(#81,#84,#65),#30)");
+    assert_ne!(shared, usual);
+    for items in ["#84,#65", "#65,#84"] {
+        let t = shared.replace("ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", &format!("ITEM_DEFINED_TRANSFORMATION('','',{items})"));
         let imp = step_import(&t).unwrap();
         assert!(imp.warnings.is_empty(), "{items}: {:?}", imp.warnings);
         let got = imp.tree[0].children[1].transform;
@@ -3120,6 +3226,122 @@ fn item_weight_ranks_high_control_point_bspline_curves_and_handles_cycles() {
     assert_eq!(parallel::item_weight(&ex_cyclic, 1), 0);
 }
 
+/// A box with `edges` of its four top edges rounded: 6, 7, 8 or 10 faces.
+fn rounded_box(edges: usize) -> Body {
+    let base = box_solid(Vec3::new(500.0, 0.0, 0.0), Vec3::new(530.0, 20.0, 10.0)).unwrap();
+    let picks = [Vec3::new(515.0, 0.0, 10.0), Vec3::new(515.0, 20.0, 10.0), Vec3::new(500.0, 10.0, 10.0), Vec3::new(530.0, 10.0, 10.0)];
+    if edges == 0 { base } else { fillet(&base, &picks[..edges], 2.0).unwrap() }
+}
+
+/// The reading's planned items, checked to be distinct (no instances).
+fn distinct_plan(reading: &LiveReading) -> Vec<u64> {
+    let plan: Vec<u64> = reading.rd.plan.iter().map(|p| p.item).collect();
+    assert_eq!(plan.iter().collect::<std::collections::HashSet<_>>().len(), plan.len(), "one planned solid per item");
+    plan
+}
+
+/// What the first fill of a queue with `workers` workers must submit for `plan`, the reader's
+/// distinct planned items in file order: the `workers` heaviest (the earlier first among equal
+/// weights), then the file's own order up to the two-window limit (#25383).
+fn expected_first_fill(ex: &Exchange, plan: &[u64], workers: usize) -> std::collections::HashSet<u64> {
+    let weights: Vec<u64> = plan.iter().map(|&item| parallel::item_weight(ex, item)).collect();
+    let mut order: Vec<usize> = (0..plan.len()).collect();
+    order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then(a.cmp(&b)));
+    let limit = 2 * MAX_WINDOW - 1;
+    let mut expected: std::collections::HashSet<u64> = order.iter().take(workers.min(limit - MAX_WINDOW / 2)).map(|&i| plan[i]).collect();
+    for &item in plan {
+        if expected.len() >= limit {
+            break;
+        }
+        expected.insert(item);
+    }
+    expected
+}
+
+/// The first fill weighs the assembly's distinct parts on several threads, and seeds exactly the
+/// parts the weights rank first (equal weights in file order), as weighing them one by one does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn first_fill_weighs_parts_on_threads_and_seeds_the_same_parts() {
+    // Plain boxes, with rounded boxes of three weights past the two-window prefix, each weight
+    // written two or three times so the tie between equal weights decides which are seeded.
+    let mut bodies: Vec<Body> = (0..3 * MAX_WINDOW)
+        .map(|i| {
+            let at = Vec3::new((i % 32) as f64 * 12.0, (i / 32) as f64 * 12.0, 0.0);
+            box_solid(at, at + Vec3::new(10.0, 10.0, 10.0)).unwrap()
+        })
+        .collect();
+    let (four, two, one) = (rounded_box(4), rounded_box(2), rounded_box(1));
+    for (at, body) in [(140, &two), (150, &four), (155, &one), (160, &two), (170, &four), (175, &one), (180, &two), (190, &four)] {
+        bodies[at] = body.clone();
+    }
+    let text = step_export(&bodies.iter().collect::<Vec<_>>(), "weighed seeds").unwrap();
+    let reading = StepReading::with_workers(&text, 1).unwrap();
+    let ex = reading.rd.ex.clone();
+    let plan = distinct_plan(&reading);
+    assert_eq!(plan.len(), bodies.len());
+    let weight = |at: usize| parallel::item_weight(&ex, plan[at]);
+    assert!(weight(150) > weight(140) && weight(140) > weight(155) && weight(155) > weight(0), "rounding edges adds weight");
+    assert_eq!((weight(150), weight(140)), (weight(190), weight(180)), "equal parts weigh the same");
+
+    for workers in [1, 2, 4, 5] {
+        let mut queue = parallel::Queue::test_queue(workers, 0);
+        queue.fill(&reading.rd);
+        let expected = expected_first_fill(&ex, &plan, workers);
+        let seeded: Vec<usize> = (0..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
+        let wanted: Vec<usize> = (0..plan.len()).filter(|&at| expected.contains(&plan[at])).collect();
+        assert_eq!(seeded, wanted, "{workers} workers");
+        assert_eq!(queue.pending_len(), 2 * MAX_WINDOW - 1);
+    }
+    // Four workers: the three heaviest, then the earliest of the next weight.
+    let mut queue = parallel::Queue::test_queue(4, 0);
+    queue.fill(&reading.rd);
+    let seeded_late: Vec<usize> = (2 * MAX_WINDOW..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
+    assert_eq!(seeded_late, [140, 150, 170, 190]);
+
+    // The assembled import is the same with one worker as with several.
+    assert_same_import(&step_import_with_workers(&text, 1).unwrap(), &step_import_with_workers(&text, 4).unwrap());
+}
+
+/// Time of the first fill of an assembly's queue, which weighs every distinct part before any
+/// worker gets a job, with the weights and the seeded parts as deterministic checks:
+/// `cargo test -p solidcraft-kernel-solidcore --lib -- step_in::tests::first_fill_weighing_timing --ignored --nocapture`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn first_fill_weighing_timing() {
+    let parts = 4000;
+    let rounded = rounded_box(4);
+    let bodies = vec![&rounded; parts];
+    let text = step_export(&bodies, "weighing timing").unwrap();
+    let reading = StepReading::with_workers(&text, 1).unwrap();
+    let ex = reading.rd.ex.clone();
+    let plan = distinct_plan(&reading);
+    assert_eq!(plan.len(), parts);
+    let start = std::time::Instant::now();
+    let weight_sum: u64 = plan.iter().map(|&item| parallel::item_weight(&ex, item)).sum();
+    let serial = start.elapsed();
+    let workers = parallel::workers();
+    let mut times = Vec::new();
+    let mut pending = 0;
+    let mut seeded_sum = 0u64;
+    for _ in 0..7 {
+        let mut queue = parallel::Queue::test_queue(workers, 0);
+        let start = std::time::Instant::now();
+        queue.fill(&reading.rd);
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        pending = queue.pending_len();
+        seeded_sum = plan.iter().copied().filter(|&item| queue.pending_contains(item)).sum();
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+        "ITEMWEIGHT_FIRST_FILL parts={parts} workers={workers} weight_sum={weight_sum} pending={pending} seeded_sum={seeded_sum} serial_weigh_ms={:.3} fill_min_ms={:.3} fill_median_ms={:.3}",
+        serial.as_secs_f64() * 1000.0,
+        times[0],
+        times[times.len() / 2]
+    );
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cancelling_a_large_read_discards_work_ahead_and_allows_retry() {
@@ -3290,6 +3512,53 @@ fn occurrences_keep_their_usage_names_and_skip_placeholders() {
     assert!(!writer_label("=>[]") && !writer_label("=>[0::1]") && !writer_label("=>[R1]") && !writer_label("R1"));
 }
 
+/// A product named by a bare number (Onshape names every product `'0'` and writes the part's
+/// own name on its shape representation) takes its shape representation's name, written as a
+/// simple or a complex instance. A product's own name stays, another placeholder such as
+/// `(unnamed)` too, and so does a number when the representation has no name.
+#[test]
+fn a_placeholder_product_takes_its_shape_representations_name() {
+    let usual = two_instance_assembly();
+    let product_named = |name: &str| {
+        let t = usual.replace("PRODUCT('Block','Block'", &format!("PRODUCT('{name}','{name}'"));
+        assert_ne!(t, usual);
+        t
+    };
+    let named_shape = |t: String| {
+        let named = t.replace("#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',", "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('Hinge leaf',");
+        assert_ne!(named, t);
+        named
+    };
+    // The same representation as a complex instance: its name is in the REPRESENTATION record.
+    let complex_named_shape = |t: String| {
+        let complex = t.replace(
+            "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);",
+            "#60=(ADVANCED_BREP_SHAPE_REPRESENTATION()REPRESENTATION('Hinge leaf',(#101,#65),#20)SHAPE_REPRESENTATION());",
+        );
+        assert_ne!(complex, t);
+        complex
+    };
+    for (text, expected) in [
+        (named_shape(product_named("0")), "Hinge leaf"),
+        (complex_named_shape(product_named("0")), "Hinge leaf"),
+        (named_shape(product_named("(unnamed)")), "(unnamed)"),
+        (named_shape(usual.clone()), "Block"),
+        (product_named("0"), "0"),
+        (product_named("31082"), "31082"),
+    ] {
+        let imp = step_import(&text).unwrap();
+        assert!(imp.warnings.is_empty(), "{expected}: {:?}", imp.warnings);
+        let root = &imp.tree[0];
+        assert_eq!(root.name, "Assembly");
+        assert_eq!(root.children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), [expected, expected]);
+        assert!(
+            imp.bodies.iter().all(|b| b.path == ["Assembly", expected]),
+            "{expected}: {:?}",
+            imp.bodies.iter().map(|b| &b.path).collect::<Vec<_>>()
+        );
+    }
+}
+
 /// The import keeps a conversion only where the file can ask for the item again. A flat file of
 /// separate solids converts each item exactly once (no second copy of the whole import is held);
 /// an assembly that instances one item keeps it, and each instance still gets geometry of its
@@ -3325,6 +3594,24 @@ fn repeated_items_are_shared_and_one_use_items_are_not() {
     assert!(!imp.bodies[0].body.same(&imp.bodies[1].body));
     // The two instances sit at their own placements, so the second conversion was not skipped.
     assert!(boxes[1].bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-6, "{:?}", boxes[1].bbox);
+}
+
+/// Rigid instances of one single-shell part retain the source record until geometry is read.
+/// Count pending records before measuring: a measure intentionally materializes its instance.
+#[test]
+fn repeated_single_shell_instances_keep_lazy_geometry() {
+    for n in [8, 64, 256] {
+        let imp = step_import(&instanced_assembly(n)).unwrap();
+        assert_eq!(imp.bodies.len(), n as usize);
+        assert_eq!(
+            imp.bodies.iter().filter(|b| b.body.has_pending_lazy_record()).count(),
+            n as usize - 1,
+            "only the identity instance needs its source record, at {n} instances"
+        );
+        // Each instance owns its placement wrapper; only the display inside it is shared.
+        let first = &imp.bodies[0].body.display_of.as_ref().unwrap().0;
+        assert!(imp.bodies.iter().all(|b| std::sync::Arc::ptr_eq(first, &b.body.display_of.as_ref().unwrap().0)));
+    }
 }
 
 /// A face on a surface the reader does not know is left out and named; the rest of the solid
@@ -4240,9 +4527,16 @@ fn knot_multiplicities_are_checked_before_they_are_expanded() {
         solidcore_step::read::Reader::new(&ex, Default::default()).curve(3).map(|_| ())
     };
     // These diagnostics come from the checks before expansion; wall-clock time depends on CI load.
-    let error = read(&curve(1_000_000, 64)).unwrap_err();
+    // Test change (#32001): 1,000,000 entries on 2 points of degree 1 are longer than
+    // 2 + 1 + 1 = 4, so both reads stop before any multiplicity is converted.
+    for mult in [64, 2] {
+        let error = read(&curve(1_000_000, mult)).unwrap_err();
+        assert!(error.contains("too many knots for the control points"), "{error}");
+    }
+    // Lists short enough to reach the multiplicity and sum checks (2 + 2 + 2 is 6, not 4).
+    let error = read(&curve(2, 64)).unwrap_err();
     assert!(error.contains("bad knot multiplicity"), "{error}");
-    let error = read(&curve(1_000_000, 2)).unwrap_err();
+    let error = read(&curve(3, 2)).unwrap_err();
     assert!(error.contains("knot multiplicities do not match"), "{error}");
     // A degree-1 curve with two control points needs exactly four knot values.
     assert!(read(&curve(2, 2)).is_ok());
@@ -12213,7 +12507,7 @@ fn index_counts_the_solid_items_in_its_walk() {
     let mut rd = Reader::new(ex.clone(), 1);
     rd.index();
     assert_eq!(rd.solid_items, expected);
-    let reading = LiveReading::with_selection_mode(&text, 1, true, None, None).unwrap();
+    let reading = LiveReading::with_selection_mode(&text, 1, true, None, None, None).unwrap();
     assert_eq!(reading.rd.solid_items, expected);
 }
 
@@ -12306,7 +12600,7 @@ fn benchmark_structure_read() {
     let mut best = f64::INFINITY;
     for run in 0..5 {
         let mark = solidcraft_profile::mark();
-        let reading = LiveReading::with_selection_mode(&text, 1, true, None, None).unwrap();
+        let reading = LiveReading::with_selection_mode(&text, 1, true, None, None, None).unwrap();
         let report = mark.report();
         assert!(!reading.tree.is_empty());
         drop(reading);

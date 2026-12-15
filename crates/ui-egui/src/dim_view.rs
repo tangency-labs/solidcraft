@@ -330,7 +330,15 @@ fn shown_error(id: &str, e: &str) -> String {
     crate::friendly_error(id, e).replacen(&format!("{label}: value: "), &format!("{label}: "), 1)
 }
 
+/// The Dimension tool ends, or drops what it was dimensioning: where its picks were clicked goes
+/// too, so that a later dimension of the same curves does not take their side from here.
 pub fn cancel() {
+    close_live();
+    PICKED_AT.with(|picked| picked.borrow_mut().clear());
+}
+
+/// Close the value box of a dimension being made; the tool keeps its picks.
+pub(crate) fn close_live() {
     EDIT.with(|edit| *edit.borrow_mut() = None);
     name_prompt::close_alone();
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -851,7 +859,8 @@ fn draft_of_kind(
     }
     previous_axis(sketch, entities, &mut params);
     ellipse_as_before(app.preferences.ellipse_axes, &mut params);
-    let mut far = far_picks(app, sketch, entities, LinearAxis::Aligned);
+    let picks = Picks::of(app, sketch, entities);
+    let mut far = picks.far(LinearAxis::Aligned);
     with_far(&far, &mut params);
     let mut result = match scratch.execute("sketch.dimension", &params) {
         Ok(result) => result,
@@ -863,7 +872,7 @@ fn draft_of_kind(
             let mut measured = params.clone();
             measured["driven"] = json!(true);
             match reference.execute("sketch.dimension", &measured) {
-                Ok(result) if !driven && point_circle_choice(app, &reference, sketch, entities, at, orientation).is_some() => {
+                Ok(result) if !driven && point_circle_choice(app, &reference, sketch, &picks, at, orientation).is_some() => {
                     scratch = reference;
                     result
                 }
@@ -876,7 +885,7 @@ fn draft_of_kind(
     // Where that picks other edges, the dimension is made again with them, kept when it still
     // measures along that axis.
     if let Some(axis) = circles_axis_of(app, &scratch, sketch, at, orientation) {
-        let along = far_picks(app, sketch, entities, axis);
+        let along = picks.far(axis);
         if along != far {
             let mut again = app.session.scratch();
             let mut redone = params.clone();
@@ -895,7 +904,7 @@ fn draft_of_kind(
     let mut measures = orientation;
     // From a point, the first try tells which point and circle the picks are. The clicked edge
     // and the axis follow from them; where the try took another, the dimension is made again.
-    if let Some((edge, axis)) = point_circle_choice(app, &scratch, sketch, entities, at, orientation) {
+    if let Some((edge, axis)) = point_circle_choice(app, &scratch, sketch, &picks, at, orientation) {
         let chosen = match axis {
             LinearAxis::Aligned => DimensionOrientation::Aligned,
             LinearAxis::Horizontal => DimensionOrientation::Horizontal,
@@ -2812,6 +2821,9 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
         PAD_AT.set(None);
     }
     match done {
+        // An existing dimension's box emptied means "not typed", as an emptied field does in the
+        // draw tools and the Parameters window (#28157): the value stays as it was (#31535).
+        Some(true) if e.sheet.is_none() && e.draft.is_none() && e.expr.trim().is_empty() => {}
         Some(true) => {
             // The first attempt submits exactly what was typed. Only the explicit
             // Create variable button can substitute a definition after refusal.
@@ -2850,8 +2862,8 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
     }
 }
 
-/// The Dimension tool picked curve `id` at `at` (sketch coordinates). A later click on the same
-/// curve replaces the place.
+/// The Dimension tool picked curve `id`, or a body's edge by its reference, at `at` (sketch
+/// coordinates). A later click on the same curve replaces the place.
 pub(crate) fn note_pick(id: &str, at: Vec2) {
     PICKED_AT.with(|picked| {
         let mut picked = picked.borrow_mut();
@@ -2860,25 +2872,61 @@ pub(crate) fn note_pick(id: &str, at: Vec2) {
     });
 }
 
-/// The circles or arcs among two picked `entities` that were clicked on their far side from the
-/// other entity (`sketch.dimension`'s `far`, #26202), for a dimension that measures along `axis`
-/// ([`solidcraft_engine::sketch::picked_far_side_along`]). A pick with no click (a preselection)
-/// is on its near side.
-fn far_picks(app: &SolveApp, sketch: u64, entities: &[String], axis: LinearAxis) -> Vec<String> {
-    let [a, b] = entities else { return Vec::new() };
-    let Ok(sk) = app.session.doc.sketch(sketch) else { return Vec::new() };
-    PICKED_AT.with(|picked| {
-        let picked = picked.borrow();
-        let at = |id: &str| picked.iter().find(|(was, _)| was == id).map(|(_, at)| *at);
+/// Where the Dimension tool's pick `id` was clicked ([`note_pick`]).
+pub(crate) fn picked_at(id: &str) -> Option<Vec2> {
+    PICKED_AT.with(|picked| picked.borrow().iter().find(|(was, _)| was == id).map(|(_, at)| *at))
+}
+
+/// One of the two entities of a dimension.
+struct Pick {
+    /// The entity as the tool picked it: an id, or a body's edge or vertex by its reference.
+    entity: String,
+    /// Its id in the sketch; for a body's edge or vertex, the one its projection gets.
+    id: String,
+    /// Where it was clicked. `None` for a preselection.
+    at: Option<Vec2>,
+}
+
+/// The two entities of a dimension and the sketch they lie in, with a clicked body edge projected
+/// into it as the dimension will project it: which side of a circle was clicked is told there.
+/// Empty for a single entity and when nothing was clicked.
+struct Picks(Option<(solidcraft_engine::sketch::Sketch, [Pick; 2])>);
+
+impl Picks {
+    fn of(app: &SolveApp, sketch: u64, entities: &[String]) -> Picks {
+        let [a, b] = entities else { return Picks(None) };
+        let [at_a, at_b] = [a, b].map(|id| picked_at(id));
+        if at_a.is_none() && at_b.is_none() {
+            return Picks(None);
+        }
+        let refs = entities_value(entities);
+        let found = solidcraft_engine::dimension_operands(&app.session, sketch, refs.as_array().map_or(&[], Vec::as_slice));
+        Picks(found.and_then(|(sk, ids)| {
+            let [id_a, id_b] = <[String; 2]>::try_from(ids).ok()?;
+            Some((sk, [Pick { entity: a.clone(), id: id_a, at: at_a }, Pick { entity: b.clone(), id: id_b, at: at_b }]))
+        }))
+    }
+
+    /// The circles or arcs that were clicked on their far side from the other entity
+    /// (`sketch.dimension`'s `far`, #26202), for a dimension that measures along `axis`
+    /// ([`solidcraft_engine::sketch::picked_far_side_along`]). A pick with no click is on its near
+    /// side.
+    fn far(&self, axis: LinearAxis) -> Vec<String> {
+        let Some((sk, [a, b])) = &self.0 else { return Vec::new() };
         [(a, b), (b, a)]
             .into_iter()
             .filter(|(this, other)| {
-                let (Some(c), Some(o), Some(at)) = (sk.curve_index(this), sk.curve_index(other), at(this)) else { return false };
+                let (Some(c), Some(o), Some(at)) = (sk.curve_index(&this.id), sk.curve_index(&other.id), this.at) else { return false };
                 solidcraft_engine::sketch::picked_far_side_along(sk, c, o, at, axis)
             })
-            .map(|(this, _)| this.clone())
+            .map(|(this, _)| this.entity.clone())
             .collect()
-    })
+    }
+
+    /// The pick that is curve `c` of `sk`, the sketch the dimension was tried in.
+    fn curve(&self, sk: &solidcraft_engine::sketch::Sketch, c: usize) -> Option<&Pick> {
+        self.0.as_ref()?.1.iter().find(|pick| sk.curve_index(&pick.id) == Some(c))
+    }
 }
 
 /// The dimension to a circle `scratch` added to `sketch`, the last of its constraints.
@@ -2921,14 +2969,14 @@ fn point_circle_choice(
     app: &SolveApp,
     scratch: &solidcraft_engine::Session,
     sketch: u64,
-    entities: &[String],
+    picks: &Picks,
     at: Option<Vec2>,
     orientation: DimensionOrientation,
 ) -> Option<(Vec<String>, LinearAxis)> {
     let ConstraintKind::PointCircleDistance { p, c, axis: tried, .. } = new_circles_kind(app, scratch, sketch)? else { return None };
     let sk = scratch.doc.sketch(sketch).ok()?;
-    let id = entities.iter().find(|id| sk.curve_index(id) == Some(c))?;
-    let click = PICKED_AT.with(|picked| picked.borrow().iter().find(|(was, _)| was == id).map(|(_, at)| *at));
+    let circle = picks.curve(sk, c);
+    let click = circle.and_then(|pick| pick.at);
     let far_along = |axis| click.is_some_and(|click| solidcraft_engine::sketch::picked_far_edge_from_point(sk, c, p, click, axis));
     let axis = match (orientation, at) {
         (DimensionOrientation::Horizontal, _) => LinearAxis::Horizontal,
@@ -2941,13 +2989,13 @@ fn point_circle_choice(
         _ => LinearAxis::Aligned,
     };
     let far = far_along(axis);
-    (far || axis != tried).then(|| (if far { vec![id.clone()] } else { Vec::new() }, axis))
+    (far || axis != tried).then(|| (circle.filter(|_| far).map(|pick| pick.entity.clone()).into_iter().collect(), axis))
 }
 
 /// `far` for a dimension's parameters, when any pick is on its far side.
 fn with_far(far: &[String], params: &mut serde_json::Value) {
     if !far.is_empty() {
-        params["far"] = json!(far);
+        params["far"] = entities_value(far);
     }
 }
 

@@ -16,9 +16,14 @@ use crate::sweep_path::RailFit;
 use crate::{KernelError, Result};
 
 pub(crate) const MAX_SEGS: usize = 20_000;
+pub const BUILD_PARAMETER_LIMIT: f64 = 1e7;
+
+pub(crate) fn build_parameter_in_range(x: f64) -> bool {
+    x.is_finite() && x.abs() < BUILD_PARAMETER_LIMIT
+}
 
 fn finite(x: f64, what: &str) -> Result<f64> {
-    if x.is_finite() && x.abs() < 1e7 { Ok(x) } else { Err(KernelError::Invalid(format!("{what} = {x}"))) }
+    if build_parameter_in_range(x) { Ok(x) } else { Err(KernelError::Invalid(format!("{what} = {x}"))) }
 }
 
 /// A region numbered on its own, as given.
@@ -1377,12 +1382,18 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         // The loft is built from the section given last when its first section is not the first
         // given ([`loft_reversed`]): its ends turn round with it.
         return if joins.is_some() {
-            crate::smlib_sweeps::loft_joined(&pieces, first, shape.leaves(first != 0)?, shape.ends(first != 0)?, !shape.connectors.is_empty())
+            crate::smlib_sweeps::loft_joined(
+                &pieces,
+                first,
+                loft_shape::leaves(shape, first != 0)?,
+                loft_shape::ends(shape, first != 0)?,
+                !shape.connectors.is_empty(),
+            )
         } else {
             crate::smlib_sweeps::loft(&pieces, first)
         };
     }
-    shape.refuse_leave_with_rails(rails.len())?;
+    loft_shape::refuse_leave_with_rails(shape, rails.len())?;
     if rails.len() > 2 {
         if !shape.connectors.is_empty() {
             return Err(loft_shape::refuse_many_rails());
@@ -1415,7 +1426,7 @@ pub fn loft_end_frames(sections: &[(Plane, Loop2)], joins: &[bool], shape: &Loft
     let pins = Pins { connectors: &shape.connectors, guides: &[] };
     let (pieces, first) = loft_plan_by(sections, Some(joins), pins)?;
     // The loft is built from the section given last when its first section is not the first given.
-    Ok(crate::LoftEndFrame::given(crate::smlib_sweeps::loft_joined_end_frames(&pieces)?, first != 0))
+    Ok(loft_shape::frames_given(crate::smlib_sweeps::loft_joined_end_frames(&pieces)?, first != 0))
 }
 
 /// Where each of one or two `rails` meets each closed section as given
@@ -1537,8 +1548,8 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
     if counts.iter().sum::<usize>() > MAX_SEGS {
         return Err(KernelError::Invalid("matching loft sections would create too many segments".into()));
     }
-    let ends = shape.ends(reversed)?;
-    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, (shape.leaves(reversed)?, ends))
+    let ends = loft_shape::ends(shape, reversed)?;
+    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, (loft_shape::leaves(shape, reversed)?, ends))
 }
 
 /// [`loft_regions`] through SMLib's skin, which lofts a section's loops (its outline, then its

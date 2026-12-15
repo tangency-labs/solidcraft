@@ -50,7 +50,9 @@ use super::certificate::{
 };
 use super::definition::{t2_pow, tv_dot, T2Of, TvOf};
 use super::feet_tm::Ft;
+use super::form::{gn_form, GnSectionForm};
 use super::interval::{cmax, cmin, Ivl};
+use super::section::{GN_MAX_ORDER, GN_THUMBWEIGHT_EQUAL_AREA};
 use super::series::{Trunc, MAX_S, V3};
 use super::station::{as_b_spline, gn_solve_station, smax, Nurbs, Partials};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
@@ -59,6 +61,7 @@ use crate::kernel::Kernel;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::surface::procedural_blend::{ProceduralBlend, PROCEDURAL_BLEND_TYPE};
 use crate::surface::surface::{Surface, SurfaceKind};
+use std::sync::Arc;
 
 /// The operation this module's failures name.
 pub const OP: &str = "blend::fillet_section::definition_box";
@@ -121,6 +124,13 @@ pub struct GnDefFace<'a> {
     /// Not the fork's (#14284): which of each support's directions continue past its net's
     /// ends for the feet's box, by the support's kind ([`EndContinuation::of`]).
     ends: [EndContinuation; 2],
+    /// Not the fork's (#13644): the jets the feet's series hold across, a G^n section's
+    /// order n (2 to [`GN_MAX_ORDER`], [`section_enclosable`]); 0 for the ball's circle,
+    /// which takes the feet alone.
+    n: usize,
+    /// Not the fork's (#13644): a G^n section's form at its fixed thumbweight
+    /// ([`gn_form`]), `None` for the ball's circle.
+    form: Option<Arc<GnSectionForm>>,
 }
 
 /// `sm_GnDefs`: the enclosed definitions among a blend's two faces (`None`: a NURBS
@@ -156,6 +166,44 @@ pub fn definition_enclosable(surface: &Surface) -> bool {
     true
 }
 
+/// Not the fork's (#13644): a definition the volume enclosure reads on its section, the
+/// ball's circle ([`definition_enclosable`]) or a G^n section (order 2 to
+/// [`GN_MAX_ORDER`]) of a fixed thumbweight below 1, of constant offsets (no radius law;
+/// the feet are enclosed on each support's offset) between two NURBS faces, whose form's
+/// coefficients are finite (a thumbweight far enough below 0 overflows them).
+/// A G^n section's rows are then one rational form in t ([`gn_form`]) over the feet's jets,
+/// `S = sum_ik c_ik(s) G_ik(t) / W(t)`, which `EvaluateDefinition` makes and the
+/// enclosure takes as it is. The equal area thumbweight, resolved at every station
+/// ([`GN_THUMBWEIGHT_EQUAL_AREA`]), makes the form vary along s and is not taken.
+#[must_use]
+pub fn section_enclosable(surface: &Surface) -> bool {
+    let SurfaceKind::ProceduralBlend(d) = surface.kind() else {
+        return false;
+    };
+    let order = d.order() as usize;
+    if order == 1 {
+        return definition_enclosable(surface);
+    }
+    let w = d.def.thumbweight;
+    let fixed = w != GN_THUMBWEIGHT_EQUAL_AREA && w.is_finite() && w < 1.0;
+    if !(2..=GN_MAX_ORDER).contains(&order) || !fixed || d.law().is_some() {
+        return false;
+    }
+    let form = gn_form(order, w);
+    let finite = form
+        .w
+        .iter()
+        .chain(form.g.iter().flatten().flatten())
+        .all(|x| x.is_finite());
+    finite
+        && (0..2).all(|i| {
+            d.support(i).is_some_and(|sup| {
+                sup.is_kind_of(BSplineSurface::TYPE).unwrap_or(false)
+                    && !sup.is_kind_of(PROCEDURAL_BLEND_TYPE).unwrap_or(true)
+            })
+        })
+}
+
 /// `sm_GnDefFaceOf`: the face `surface`, a blend by its definition, for the certificate.
 ///
 /// # Errors
@@ -164,15 +212,34 @@ pub fn definition_enclosable(surface: &Surface) -> bool {
 /// that is not enclosed (only the ball's circle of one radius between NURBS faces is)");
 /// those of the supports' and the leader's NURBS data.
 pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<'a>> {
-    let def = match surface.kind() {
-        SurfaceKind::ProceduralBlend(d) if definition_enclosable(surface) => d.as_ref(),
-        _ => {
-            return Err(SolidError::invalid_input(
-                OP,
-                "a blend by its definition that is not enclosed (only the ball's circle of one radius between NURBS faces is)",
-            ))
-        }
-    };
+    match surface.kind() {
+        SurfaceKind::ProceduralBlend(d) if definition_enclosable(surface) => def_face(k, d),
+        _ => Err(SolidError::invalid_input(
+            OP,
+            "a blend by its definition that is not enclosed (only the ball's circle of one radius between NURBS faces is)",
+        )),
+    }
+}
+
+/// Not the fork's (#13644): [`gn_def_face_of`] for the volume enclosure, which also reads a
+/// G^n section of a fixed thumbweight on its definition ([`section_enclosable`]).
+///
+/// # Errors
+///
+/// `SM_ERR_INVALID_INPUT` for a definition [`section_enclosable`] does not take; as
+/// [`gn_def_face_of`] otherwise.
+pub fn gn_section_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<'a>> {
+    match surface.kind() {
+        SurfaceKind::ProceduralBlend(d) if section_enclosable(surface) => def_face(k, d),
+        _ => Err(SolidError::invalid_input(
+            OP,
+            "a blend by its definition whose section is not enclosed (the ball's circle of one radius or a G^n section of a fixed thumbweight and constant offsets, between NURBS faces, is)",
+        )),
+    }
+}
+
+/// The face of the definition `def`, which the caller's check took.
+fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
     let (Some(s0), Some(s1)) = (def.support(0), def.support(1)) else {
         return Err(SolidError::blend(
             OP,
@@ -196,6 +263,8 @@ pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<
     };
     let sup_n = [nurbs_of(s0)?, nurbs_of(s1)?];
     let (a, b, swapped) = def.definition_map();
+    let order = def.order() as usize;
+    let n = if order >= 2 { order } else { 0 };
     Ok(GnDefFace {
         def,
         sup: [s0, s1],
@@ -215,6 +284,8 @@ pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<
         pieces: Vec::new(),
         failed: Vec::new(),
         ends: [EndContinuation::of(s0), EndContinuation::of(s1)],
+        n,
+        form: (n >= 2).then(|| Arc::new(gn_form(n, def.def.thumbweight))),
     })
 }
 
@@ -401,8 +472,16 @@ fn solve_piece(
 /// coefficients `b`, at every t in `t`.
 #[must_use]
 pub fn bern_taylor_over(b: &[f64], t: Ivl, lj: usize) -> Vec<Ivl> {
+    let d: Vec<Ivl> = b.iter().map(|&x| Ivl::from(x)).collect();
+    bern_taylor_ivl_over(&d, t, lj)
+}
+
+/// Not the fork's (#13644): [`bern_taylor_over`] of Bernstein coefficients each known only
+/// within an interval, at every t in `t`.
+#[must_use]
+pub fn bern_taylor_ivl_over(b: &[Ivl], t: Ivl, lj: usize) -> Vec<Ivl> {
     let mut out = vec![Ivl::from(0.0); lj + 1];
-    let mut d: Vec<Ivl> = b.iter().map(|&x| Ivl::from(x)).collect();
+    let mut d = b.to_vec();
     let mut fact = 1.0_f64;
     let mut j_fact = 1.0_f64;
     let mut j = 0;
@@ -558,6 +637,9 @@ fn partials_on(
             }),
         ));
     }
+    // the net's piece that holds the part: the caller names the piece its own box's middle is
+    // in, and a box across a knot of the net puts a part of it on the next piece
+    let kk = holding_piece(d, net, kk, s);
     let piece = def_piece_at(k, d, net, kk)?;
     // the feet over s, guessed at its ends from the piece's middle
     let [x0, x1, x2] = piece.ax;
@@ -591,7 +673,7 @@ fn partials_on(
         &at,
         d.r,
         d.side,
-        0,
+        d.n,
         lk,
         None,
         None,
@@ -610,12 +692,18 @@ fn partials_on(
                 on_piece = Some(p);
                 e
             }
-            None => {
-                return Err(SolidError::blend(
-                    OP,
-                    BlendFailure::SectionNotProved(SectionProof::Enclosure),
-                ))
-            }
+            None => match reseeded(k, d, net, kk, &piece, &at, lk, use_lk)? {
+                Some((e, p)) => {
+                    on_piece = p;
+                    e
+                }
+                None => {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::SectionNotProved(SectionProof::Enclosure),
+                    ))
+                }
+            },
         },
         // any other failure of the enclosure, kept as the cause
         Err(e) => {
@@ -632,8 +720,55 @@ fn partials_on(
     // only as smooth as that line (T-4812 kernel review)
     let held = on_piece.is_some_and(|p| every_crossing_face_held([n0, n1], &e, p));
 
-    // the arc from the first rail to the second about the ball's centre, weights 1,
-    // cos(theta / 2), 1 (to total order lk: the rest is not asked for)
+    let sum = match &d.form {
+        Some(form) => form_over(&e, form, d.n, t, lk)?,
+        None => arc_over(&e, t, lk)?,
+    };
+
+    // to the surface's (u, v): d/du = b_s d/ds (b_t d/dt when swapped), d/dv the other
+    let mut out = Partials::default();
+    let mut fa = 1.0_f64;
+    for a in 0..=lk {
+        if a > 0 {
+            fa *= a as f64;
+        }
+        let mut fb = 1.0_f64;
+        for b in 0..=(lk - a) {
+            if b > 0 {
+                fb *= b as f64;
+            }
+            let (i, j) = if d.swapped { (b, a) } else { (a, b) };
+            let mut scale = Ivl::from(fa * fb);
+            for _ in 0..i {
+                scale = scale * Ivl::from(d.b[0]);
+            }
+            for _ in 0..j {
+                scale = scale * Ivl::from(d.b[1]);
+            }
+            let [sx, sy, sz] = &sum.a;
+            out.set(
+                a,
+                b,
+                V3 {
+                    x: sx.at(i, j) * scale,
+                    y: sy.at(i, j) * scale,
+                    z: sz.at(i, j) * scale,
+                },
+            );
+        }
+    }
+    Ok((out, crossed, held))
+}
+
+/// The ball's circle over `s x t` from the feet's enclosure `e` (its rails and centre in s):
+/// the arc from the first rail to the second about the ball's centre, weights 1,
+/// cos(theta / 2), 1, as `EvaluateDefinition` makes it, in `(sigma, dt)` to total order `lk`
+/// (the rest is not asked for).
+///
+/// # Errors
+///
+/// `SM_ERR` where a radius or the arc's weight is not proved positive.
+fn arc_over(e: &Enclosure, t: Ivl, lk: usize) -> Result<Tv> {
     let one = Ivl::from(1.0);
     let mut rho1 = Tv::zero_with_order(lk, lk, lk);
     let mut rho2 = rho1.clone();
@@ -680,45 +815,159 @@ fn partials_on(
     let [bs0, bs1, bs2] = &basis;
     let wb1 = w.mul(bs1);
     let inv_den = t2_pow(&bs0.add(&wb1).add(bs2), -1.0)?;
-    let sum = rho1
+    Ok(rho1
         .times(bs0)
         .add(&p1.times(&wb1))
         .add(&rho2.times(bs2))
-        .times(&inv_den);
+        .times(&inv_den))
+}
 
-    // to the surface's (u, v): d/du = b_s d/ds (b_t d/dt when swapped), d/dv the other
-    let mut out = Partials::default();
-    let mut fa = 1.0_f64;
-    for a in 0..=lk {
-        if a > 0 {
-            fa *= a as f64;
+/// Not the fork's (#13644): a G^n section of the fixed form `form` over `s x t` from the
+/// feet's enclosure `e`, whose series hold the jets `c_ik` to `n` across, as
+/// `EvaluateDefinition` makes it: `sum_ik c_ik(sigma) G_ik(t) / W(t)`, `G_ik` and `W` the
+/// form's rows of jet k of face i and its weights in the Bernstein basis of degree `3n + 1`
+/// over every t of the box ([`bern_taylor_over`]), in `(sigma, dt)` to total order `lk`.
+///
+/// # Errors
+///
+/// `SM_ERR` where the weight `W` is not proved positive over `t`.
+fn form_over(e: &Enclosure, form: &GnSectionForm, n: usize, t: Ivl, lk: usize) -> Result<Tv> {
+    let across = |b: &[f64]| {
+        let mut x = T2::with_order(lk, lk, Ivl::from(0.0), lk);
+        for (j, c) in bern_taylor_over(b, t, lk).into_iter().enumerate() {
+            x.set(0, j, c);
         }
-        let mut fb = 1.0_f64;
-        for b in 0..=(lk - a) {
-            if b > 0 {
-                fb *= b as f64;
+        x
+    };
+    let inv_w = t2_pow(&across(&form.w), -1.0)?;
+    let mut sum = Tv::zero_with_order(lk, lk, lk);
+    for (ff, gf) in e.f.iter().zip(&form.g) {
+        for (kk, gk) in gf.iter().enumerate().take(n + 1) {
+            let mut c = Tv::zero_with_order(lk, lk, lk);
+            for (cq, fq) in c.a.iter_mut().zip(&ff.a) {
+                for i in 0..=lk {
+                    cq.set(i, 0, fq.at(i, kk));
+                }
             }
-            let (i, j) = if d.swapped { (b, a) } else { (a, b) };
-            let mut scale = Ivl::from(fa * fb);
-            for _ in 0..i {
-                scale = scale * Ivl::from(d.b[0]);
-            }
-            for _ in 0..j {
-                scale = scale * Ivl::from(d.b[1]);
-            }
-            let [sx, sy, sz] = &sum.a;
-            out.set(
-                a,
-                b,
-                V3 {
-                    x: sx.at(i, j) * scale,
-                    y: sy.at(i, j) * scale,
-                    z: sz.at(i, j) * scale,
-                },
-            );
+            sum = sum.add(&c.times(&across(gk).mul(&inv_w)));
         }
     }
-    Ok((out, crossed, held))
+    Ok(sum)
+}
+
+/// The net's piece (by its knot span along s) that holds the part `s` of the definition:
+/// `kk` where the part's middle lies in its span (to the stations' placement tolerance, as
+/// [`on_the_held_pieces`] reads it), else the span of positive length the middle lies in.
+///
+/// The caller names the piece its feet's box's middle is in (`span_at`'s reading). A box
+/// across a knot of the net, cut at the leader's knots ([`leader_parts`]), puts a part on
+/// the next piece, where the feet are on the faces' pieces that piece holds, not `kk`'s.
+/// Seeded from `kk`'s middle station, that part's guesses are `kk`'s series carried across
+/// the knot, and [`on_the_held_pieces`] declines it (its middle is outside `kk`'s span), so
+/// across a face's knot line below `C^2` it was never proved, however far it was halved
+/// (#27669: a round of 2 on a closed-form round of 10, whose net's knot sits where the
+/// round's wall foot crosses the wall's `C^0` line at u = 1; its parts beside the knot,
+/// 5e-9 to 4e-7 wide, were seeded from the piece on the knot's other side, 1.2 to 1.7
+/// away). Any piece's middle is a valid seed (Krawczyk's operator proves what it proves);
+/// the held pieces need the piece that holds the part.
+fn holding_piece(d: &GnDefFace<'_>, net: &Nurbs, kk: usize, s: Ivl) -> usize {
+    let knots = if d.swapped { &net.v } else { &net.u };
+    let at = |i: usize| knots.get(i).map(|&x| d.a[0] + d.b[0] * x);
+    let m = s.mid();
+    let holds = |i: usize| match (at(i), at(i + 1)) {
+        (Some(e0), Some(e1)) if e1 != e0 => {
+            let (lo, hi) = (cmin(e0, e1), cmax(e0, e1));
+            let pad = 1.0e-12 * (1.0 + cmax(lo.abs(), hi.abs()));
+            m >= lo - pad && m <= hi + pad
+        }
+        _ => false,
+    };
+    if holds(kk) {
+        return kk;
+    }
+    (0..knots.len().saturating_sub(1))
+        .find(|&i| {
+            matches!((at(i), at(i + 1)), (Some(e0), Some(e1)) if e1 != e0
+                && m >= cmin(e0, e1) && m <= cmax(e0, e1))
+        })
+        .unwrap_or(kk)
+}
+
+/// [`partials_on`]'s enclosure of the part `at` tried again where neither its guesses nor the
+/// held pieces prove it, with the feet at the part's ends solved there ([`solve_piece`]) as
+/// the guesses instead of the piece's middle station's second-order series: over the feet's
+/// box (the held flags `None`), then on the held pieces (their flags). `None` where a solve
+/// fails, the guesses do not change, or neither proves it. The guesses only centre the box
+/// Krawczyk's operator is tried on, so a better guess changes what is proved, never what a
+/// proof means. The middle's series is good on a traced net's short pieces; a closed-form
+/// net's pieces are the offset fit's long spans (#27669), where a part 1.2 to 1.7 from its
+/// piece's middle is guessed 2e-4 to 1.2e-3 off while its box is about 3e-7 wide, and
+/// halving the part does not shrink that miss.
+#[allow(clippy::too_many_arguments)]
+fn reseeded(
+    k: &Kernel,
+    d: &GnDefFace<'_>,
+    net: &Nurbs,
+    kk: usize,
+    piece: &DefPiece,
+    at: &SpanAt,
+    lk: usize,
+    use_lk: usize,
+) -> Result<Option<(Enclosure, Option<[bool; 2]>)>> {
+    // a stop the caller asked for (a cancel, the work budget spent) passes through, even as
+    // the cause of a station that did not solve; any other failed solve is no better guess
+    let (xa, xb) = match (solve_piece(k, d, at.s.lo), solve_piece(k, d, at.s.hi)) {
+        (Ok([xa, _, _]), Ok([xb, _, _])) => (xa, xb),
+        (Err(pair), _) | (_, Err(pair)) => {
+            let (now, _) = *pair;
+            return match stop_in(&now) {
+                Some(stop) => Err(stop),
+                None => Ok(None),
+            };
+        }
+    };
+    if xa == at.xa && xb == at.xb {
+        return Ok(None);
+    }
+    let mut at = *at;
+    at.xa = xa;
+    at.xb = xb;
+    let [n0, n1] = &d.sup_n;
+    match gn_enclose_over_using(
+        k,
+        [n0, n1],
+        &d.leader,
+        &at,
+        d.r,
+        d.side,
+        d.n,
+        lk,
+        None,
+        None,
+        d.ends,
+        use_lk,
+    ) {
+        Ok(Some(e)) => Ok(Some((e, None))),
+        Err(e) if is_foot_past_domain_end(&e) => Err(e),
+        Err(e @ SolidError::Unsupported { .. }) => Err(e),
+        Err(e) if stop_in(&e).is_some() => Err(e),
+        Ok(None) | Err(_) => {
+            Ok(on_the_held_pieces(k, d, net, kk, piece, &at, lk)?.map(|(e, p)| (e, Some(p))))
+        }
+    }
+}
+
+/// The stop the caller asked for ([`SolidError::is_cancelled`]: a cancel, or the work budget
+/// spent) in `e` or its chain of causes, as it was raised; `None` where there is none.
+fn stop_in(e: &SolidError) -> Option<SolidError> {
+    let mut at = Some(e);
+    while let Some(x) = at {
+        if x.is_cancelled() {
+            return Some(x.clone());
+        }
+        at = x.cause();
+    }
+    None
 }
 
 /// The feet of the definition's part `at` where [`partials_on`]'s enclosure is not proved
@@ -774,6 +1023,7 @@ fn on_the_held_pieces(
         at,
         d.r,
         d.side,
+        d.n,
         lk,
         d.ends,
         [[u0, v0], [u1, v1]],
@@ -1093,4 +1343,44 @@ fn centred_on_with(
         v_mid,
     });
     Ok((out, extra))
+}
+
+pub mod rows;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cancel or the work budget spent is found in a failure's chain of causes and comes out
+    /// as it was raised, so [`reseeded`] passes it through rather than reading it as "not
+    /// proved"; any other failure has none.
+    #[test]
+    fn a_stop_is_found_in_a_failures_causes_and_nothing_else_is() {
+        let cancel = SolidError::cancelled("blend::station");
+        let spent = SolidError::OutOfFuel {
+            operation: "blend::station",
+            spent: 10,
+            limit: 10,
+        };
+        let failed = |cause: Option<SolidError>| {
+            let f = Failure::new(
+                "blend::fillet_section::definition_box",
+                BlendFailure::Defect {
+                    why: "the station did not solve",
+                },
+            );
+            match cause {
+                Some(c) => f.caused_by(c).into_error(),
+                None => f.into_error(),
+            }
+        };
+        for stop in [cancel, spent] {
+            assert_eq!(stop_in(&stop), Some(stop.clone()));
+            assert_eq!(stop_in(&failed(Some(stop.clone()))), Some(stop.clone()));
+            let deeper = failed(Some(failed(Some(stop.clone()))));
+            assert_eq!(stop_in(&deeper), Some(stop));
+        }
+        assert_eq!(stop_in(&failed(None)), None);
+        assert_eq!(stop_in(&failed(Some(failed(None)))), None);
+    }
 }
