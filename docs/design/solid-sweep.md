@@ -100,10 +100,23 @@ The envelope can pass through itself:
   ball swung across its own centre line). Detected by a bounding-volume pass over the envelope
   bands plus the booleans' own intersection.
 
-Stage 1 refuses a local fold (the kernel pipe's bend check: sampled, so refusal only, not a
-certificate; the certified bound on the curvature is #15038). It does not yet look for a path
-that comes back within twice the radius of itself: that check comes in stage 1b,
-before any looping path is offered. Stage 3 handles both: cut the
+A canal is certified before it is built (`sweep::canal::canal_clear`, nothing sampled). Its pipe
+is embedded when no two of its cross-section discs meet and it does not fold:
+
+- **Fold**: the path's curvature is bounded above on interval Bézier enclosures. Lines and arcs
+  are exact; splines are cut into pieces by knot insertion, and a piece is halved until its bound
+  proves `κ r < 1`. This is the certified bound #15038 asked for.
+- **Coming back**: discs at `a` and `b` can meet only if `|b − a| ≤ 2r` and
+  `|(b − a) · Ta|, |(b − a) · Tb| ≤ r |Ta × Tb|`.
+  - Points within `π / (2 κmax)` of each other along the path never meet: the tangent turns by at
+    most `κ s`, so `(b − a) · Ta ≥ sin(κs)/κ` and `|Ta × Tb| ≤ sin(κs)`, and the discs would need
+    `1/κ ≤ r`.
+  - Every farther pair of pieces is cleared by its enclosures, either boxes more than `2r` apart
+    or the tangent condition failing.
+
+A loop that only nears its start (its end balls overlap, its discs do not) is built: the union of
+the pieces takes the overlap. A path back over itself, or a coil tighter than the ball's
+diameter, is refused by name. Stage 3 handles both: cut the
 envelope at its self-intersection curves (surface-surface intersection on the bands) and keep
 the parts on the outside, classified by a point test against the union of poses. A swept volume
 that is wrong is worse than a refusal (brep-bench ranks a refusal above a wrong answer).
@@ -145,9 +158,12 @@ newer). By what they need:
   change). Measured on main (0ac954702ad8, goldens profile): box-screwed-inside-a-rod,
   short-bar-screwed-through-rod, square-thread-with-a-run-out, fine-thread-with-sharp-crests and
   square-bar-screwed-through-rod pass to 1e-6 (3–4 s each; the fine thread's 21 turns take 27 s);
-  box-screwed-inside-a-tilted-rod is the same solid turned. **6 cases.** One bug found:
-  drum-screwed-across-ring-sector (a cylinder screwed about a parallel axis, exact by the table
-  above) comes back "not a solid", to fix in stage 0.
+  box-screwed-inside-a-tilted-rod is the same solid turned. **6 cases.** One bug found and
+  fixed: drum-screwed-across-ring-sector (a cylinder screwed about a parallel axis, exact by
+  the table above) came back "not a solid". Its ramps' parameter corners sat on the seam,
+  where the circle runs along the turn, and failed the kernel's flat-corner check. Such walls
+  are now built on their curve continued past the edge; the drum's volume matches its closed
+  form `π + 20Θ + hΘπ`. **7 cases.**
 - **Stage 1, canal** (this spike): `swept_volume_along_curve`, a ball carried along any chain of
   lines, arcs and NURBS: the pipe in the path's rotation-minimising frame plus a half ball on each
   cap, refused where the path bends tighter than the ball. ball-along-spline-groove passes
@@ -167,6 +183,24 @@ newer). By what they need:
   reach of itself (`canal_clear`, solid-sweep-2) gates both canals.
 - **Stage 2, the certified envelope** for general motions and faces with no exact characteristic:
   group C, D, E, F and the tumbles without folds. The largest stage (~35 cases).
+  - **Group C needs no fitting.** Under a constant twist, every analytic tool face has a rational
+    characteristic, cut exactly by a rational ruled tool through it. The kernel's intersection
+    then traces the cut like any other, and the envelope is the exact wall of that curve:
+    - a torus slid aslant: the lines through its core circle `Q(θ)` along
+      `m = (ρ̂ · d) z − (z · d) ρ̂`, rational quadratic × linear (done, draft;
+      bull-nose-pushed-in-at-a-lean passes);
+    - a torus turned or screwed about a skew axis: the same, with `d` replaced by the velocity at
+      `Q(θ)` (degree four);
+    - a cylinder or cone turned or screwed about a skew axis: `n · v` is linear in the height, so
+      the characteristic is at `h(θ) = N(θ) / D(θ)`, two quadratics in the circle's parameter.
+      The tool is the rays at that height, cut where `|h|` leaves the face's reach so that `D`
+      keeps its sign.
+  - **What still blocks group C is embedding.** A convex tool slid is certified (a torus face now
+    counts as convex on the tube's outer half). Under a skew turn or a screw, the faces' prisms
+    need a certificate that each orbit meets them once, and the per-face one is too narrow for
+    those motions.
+  - **The fitted envelope with a certificate** is still the fallback for free-form faces and
+    for general motions (groups D–H), where `C(t)` moves on the tool.
 - **Stage 3, self-intersection**: the tight helices, the ball across its centre line, the looping
   spline, the folded ring, the full-turn tumbles.
 - **Stage 4, generating gears**: relative motion of two turning bodies (`M = R_tool(t) ∘ R_blank(−k t)`),
@@ -251,3 +285,19 @@ assembly, with the stage-0 cylinder bug).
 
 Stage 2's tracing is per face and runs in parallel. Target: a CAM groove under 100 ms, a thread
 under 1 s.
+
+### Where the thread's union spends its time
+
+Measured on ms-a2 (goldens profile, under load). On the fine thread, cutting, sorting and
+building the four prisms take under 30 ms, and `union_all` takes the rest, 30 s.
+
+The prisms of adjacent front faces share their screw walls exactly: the same procedural surface,
+634 rational quadratic spans on each wall here, met face to face. Certifying that coincidence
+span by span is the cost (curve speed bounds, rational basis derivatives, enclosure cuts); the
+screw/screw fast path above would take it at once.
+
+Two other routes don't help:
+- **A coarser helix fit.** At 10× the tolerance (259 spans) the union took 5.6 s but failed; at
+  100× (132 spans) it took as long and missed the bench's area by 2.7e-4.
+- **One prism per front region**, so shared walls cancel in the assembly. This is not
+  certifiable here: the bar's orbits at radius 12 to 14.4 leave it twice a turn.
