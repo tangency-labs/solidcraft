@@ -619,7 +619,7 @@ fn damaged_files_are_refused_and_never_patched() {
     let unknown: [fn(&mut Value); 8] = [
         |v| v["annotations"] = json!([]),
         |v| v["sources"][0]["name"] = json!("Plate"),
-        |v| v["sheets"][0]["scale"] = json!(1),
+        |v| v["sheets"][0]["zoom"] = json!(1),
         |v| v["sheets"][0]["sheet"]["colour"] = json!("white"),
         |v| v["sheets"][0]["border"]["style"] = json!("iso"),
         |v| v["sheets"][0]["documents"]["view"] = json!(1),
