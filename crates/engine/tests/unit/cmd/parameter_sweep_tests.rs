@@ -158,10 +158,10 @@ fn a_selected_variant_exports_both_mesh_formats_without_editing_the_design() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "span", "expression": "40 mm"}));
     run(&mut s, "solid.box", json!({"length": "span", "width": 10, "height": 5}));
-    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-variant-export-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let stl = dir.join("wide.stl");
-    let three_mf = dir.join("wide.3mf");
+    // Removed when the test ends, also when an assertion fails.
+    let dir = tempfile::Builder::new().prefix("solidcraft-variant-export-").tempdir_in(solidcraft_io::vfs::temp_dir()).unwrap();
+    let stl = dir.path().join("wide.stl");
+    let three_mf = dir.path().join("wide.3mf");
     let unknown = json!({
         "variants": [{"name": "Wide", "set": {"span": 60}}],
         "export": {"variant": "Missing", "paths": [&stl, &three_mf]}
@@ -182,9 +182,7 @@ fn a_selected_variant_exports_both_mesh_formats_without_editing_the_design() {
         let bytes = std::fs::read(path).unwrap();
         assert_eq!(reply["bytes"].as_u64(), Some(bytes.len() as u64), "{reply}");
         assert_eq!(solidcraft_io::mesh_import_feature(&bytes, &path.to_string_lossy()).unwrap().body_names.len(), 1);
-        std::fs::remove_file(path).unwrap();
     }
-    std::fs::remove_dir(dir).unwrap();
     assert_eq!(s.doc.param("span").map(|p| p.expr.as_str()), Some("40 mm"));
 }
 
