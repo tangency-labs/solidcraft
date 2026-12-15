@@ -1,0 +1,72 @@
+{
+  "en": {
+    "ui.drawing_dimension_tool.angle": "Angle",
+    "ui.drawing_dimension_tool.not_straight": "Pick a straight edge: the dimension runs along it.",
+    "ui.drawing_dimension_tool.pick_edge": "Pick edge",
+    "ui.drawing_dimension_tool.pick_edge_hint": "Click a straight edge: the dimension runs along it.",
+    "ui.drawing_dimension_tool.rotated": "Rotated"
+  },
+  "ar": {
+    "ui.drawing_dimension_tool.angle": "الزاوية",
+    "ui.drawing_dimension_tool.not_straight": "اختر حافة مستقيمة: يمتد البُعد على طولها.",
+    "ui.drawing_dimension_tool.pick_edge": "اختيار حافة",
+    "ui.drawing_dimension_tool.pick_edge_hint": "انقر حافة مستقيمة: يمتد البُعد على طولها.",
+    "ui.drawing_dimension_tool.rotated": "مُدار"
+  },
+  "de": {
+    "ui.drawing_dimension_tool.angle": "Winkel",
+    "ui.drawing_dimension_tool.not_straight": "Wählen Sie eine gerade Kante: Die Bemaßung verläuft entlang dieser Kante.",
+    "ui.drawing_dimension_tool.pick_edge": "Kante wählen",
+    "ui.drawing_dimension_tool.pick_edge_hint": "Klicken Sie auf eine gerade Kante: Die Bemaßung verläuft entlang dieser Kante.",
+    "ui.drawing_dimension_tool.rotated": "Gedreht"
+  },
+  "es": {
+    "ui.drawing_dimension_tool.angle": "Ángulo",
+    "ui.drawing_dimension_tool.not_straight": "Selecciona una arista recta: la cota sigue su dirección.",
+    "ui.drawing_dimension_tool.pick_edge": "Seleccionar arista",
+    "ui.drawing_dimension_tool.pick_edge_hint": "Haz clic en una arista recta: la cota sigue su dirección.",
+    "ui.drawing_dimension_tool.rotated": "Girada"
+  },
+  "fr": {
+    "ui.drawing_dimension_tool.angle": "Angle",
+    "ui.drawing_dimension_tool.not_straight": "Choisissez une arête droite : la cote suit sa direction.",
+    "ui.drawing_dimension_tool.pick_edge": "Choisir une arête",
+    "ui.drawing_dimension_tool.pick_edge_hint": "Cliquez sur une arête droite : la cote suit sa direction.",
+    "ui.drawing_dimension_tool.rotated": "Pivotée"
+  },
+  "he": {
+    "ui.drawing_dimension_tool.angle": "זווית",
+    "ui.drawing_dimension_tool.not_straight": "בחרו קצה ישר: המידה נמדדת לאורכו.",
+    "ui.drawing_dimension_tool.pick_edge": "בחירת קצה",
+    "ui.drawing_dimension_tool.pick_edge_hint": "לחצו על קצה ישר: המידה נמדדת לאורכו.",
+    "ui.drawing_dimension_tool.rotated": "מסובבת"
+  },
+  "ja": {
+    "ui.drawing_dimension_tool.angle": "角度",
+    "ui.drawing_dimension_tool.not_straight": "直線のエッジを選んでください。寸法はそのエッジに沿って測られます。",
+    "ui.drawing_dimension_tool.pick_edge": "エッジを選択",
+    "ui.drawing_dimension_tool.pick_edge_hint": "直線のエッジをクリックしてください。寸法はそのエッジに沿って測られます。",
+    "ui.drawing_dimension_tool.rotated": "回転"
+  },
+  "ko": {
+    "ui.drawing_dimension_tool.angle": "각도",
+    "ui.drawing_dimension_tool.not_straight": "직선 모서리를 선택하세요. 치수가 그 모서리를 따라 측정됩니다.",
+    "ui.drawing_dimension_tool.pick_edge": "모서리 선택",
+    "ui.drawing_dimension_tool.pick_edge_hint": "직선 모서리를 클릭하세요. 치수가 그 모서리를 따라 측정됩니다.",
+    "ui.drawing_dimension_tool.rotated": "회전"
+  },
+  "vi": {
+    "ui.drawing_dimension_tool.angle": "Góc",
+    "ui.drawing_dimension_tool.not_straight": "Hãy chọn một cạnh thẳng: kích thước được đo dọc theo cạnh đó.",
+    "ui.drawing_dimension_tool.pick_edge": "Chọn cạnh",
+    "ui.drawing_dimension_tool.pick_edge_hint": "Nhấp vào một cạnh thẳng: kích thước được đo dọc theo cạnh đó.",
+    "ui.drawing_dimension_tool.rotated": "Xoay"
+  },
+  "zh": {
+    "ui.drawing_dimension_tool.angle": "角度",
+    "ui.drawing_dimension_tool.not_straight": "请选取一条直边：尺寸沿该边测量。",
+    "ui.drawing_dimension_tool.pick_edge": "选取边",
+    "ui.drawing_dimension_tool.pick_edge_hint": "单击一条直边：尺寸沿该边测量。",
+    "ui.drawing_dimension_tool.rotated": "旋转"
+  }
+}
