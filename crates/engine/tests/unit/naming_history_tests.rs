@@ -2818,6 +2818,34 @@ fn a_round_stays_on_its_named_edges_when_two_edits_leave_the_bodys_box_as_it_was
     }
 }
 
+/// `pocket-corner-rounds-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI: the part of
+/// the test above after T 8 → 10 and H 15 → 13, when two of the pocket's four rounds had gone to
+/// floor edges (#32693): 102871.55 mm³. Opened now, the rebuild says the part came out
+/// differently and keeps it as saved; Undo shows it rebuilt, the four corner edges rounded.
+#[test]
+fn a_pocket_round_saved_on_floor_edges_by_0_64_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pocket-corner-rounds-0.64.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let volume = |s: &Session| {
+        let state = s.world_state().unwrap();
+        solidcraft_kernel::measure(&state.body("Mount").unwrap().body).unwrap().volume
+    };
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    let saved = volume(&opened);
+    assert!(near(saved, 102_871.552_339_868), "shown as 0.64.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Mount came out differently"), "{said}");
+    let kept = volume(&opened);
+    assert!(near(kept, 102_871.552_339_868), "kept as saved: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&opened);
+    assert!(near(rebuilt, 93744.0 + 2889.0 * std::f64::consts::PI), "{rebuilt}");
+    let rounds: Vec<String> = names(&opened, "Mount").into_iter().map(|(name, _)| name).filter(|name| name.contains("blend(")).collect();
+    assert!(rounds.len() == 4 && rounds.iter().all(|name| !name.contains("bottom")), "{rounds:?}");
+}
+
 /// One piece of a split face pushed: the name its sketch found it by finds the other piece too,
 /// so no one face of the body before is the pushed one, and the other piece still has the face's
 /// name afterwards. The face the push left answers only to its own name, as on main: by the
