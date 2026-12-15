@@ -6098,7 +6098,7 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
 
     for ((id, r), sign) in dim_ids.into_iter().zip(&resolved).zip([1.0, -1.0]) {
         let dim = drawing.dimensions.iter().find(|d| d.id == id).unwrap();
-        assert!(r.reach[0].is_some() && r.reach[1].is_some(), "both edge-on rims supply reach: {:?}", r.reach);
+        assert!(!r.reach[0].is_empty() && !r.reach[1].is_empty(), "both edge-on rims supply reach: {:?}", r.reach);
         let paper = paper_group(dim, r, &frame, 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, ViewShape::default(), 3.5).unwrap();
         let exts: Vec<&Vec<Vec2>> = paper.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
         assert_eq!(exts.len(), 2);
@@ -6159,4 +6159,65 @@ fn hole_centre_mark_linear_dimension_extension_lines_start_past_mark_end() {
     // Right hole: R6 + 2 mm overshoot + 1 mm gap = 9 mm above view centre (150 -> 159).
     assert!((exts[0][1] - 157.0).abs() < 1e-4, "left hole ext start {:?}", exts[0]);
     assert!((exts[1][1] - 159.0).abs() < 1e-4, "right hole ext start {:?}", exts[1]);
+}
+
+/// A linear dimension between a hole centre and a parallel straight edge (or between two parallel
+/// straight edges) anchored at the edge's far corner starts its extension line 1.0 mm past the
+/// nearest end of that edge instead of running back over the edge.
+#[test]
+fn linear_dimension_between_hole_and_edge_picks_nearest_edge_end() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 20, "height": 6, "corner": [-60, -10, 0], "body_name": "Bar"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 0, 6], "direction": [0, 0, -1], "diameter": 8, "targets": ["Bar"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 150]}));
+    let hole_rim = {
+        let state = s.model.state();
+        let mesh = state.body("Bar").unwrap().mesh();
+        mesh.edges
+            .iter()
+            .position(|l| !l.is_empty() && l.iter().all(|p| (p.z - 6.0).abs() < 1e-4 && (cad_geom::det::hypot(p.x - 45.0, p.y) - 4.0).abs() < 1e-3))
+            .unwrap()
+    };
+    run(&mut s, "drawing.center_mark.add", json!({"view": view["view"], "edge": {"body": "Bar", "index": hole_rim}, "overshoot_mm": 2.0}));
+
+    // Anchor the top edge via its FAR (left) corner [-60, 10, 6], as Picked::end does when the
+    // edge's first vertex is on the left, while placing the vertical dimension on the RIGHT side
+    // at x = 270 (10 mm right of the bar's right end at x = 260).
+    let kind = json!({
+        "linear": {
+            "a": {"centre": {"body": "Bar", "index": hole_rim}},
+            "b": [-60, 10, 6],
+            "direction": "vertical"
+        }
+    });
+    let on_right = run(&mut s, ADD, json!({"view": view["view"], "kind": kind, "line_through_mm": [270, 155]}));
+    reads(&on_right, 10.0, "10.00");
+    let inspected_right = run(&mut s, INSPECT, json!({"dimension": on_right["dimension"]}));
+    let exts_right: Vec<[f64; 2]> = inspected_right["layout"]["extension_lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| [l[0][0].as_f64().unwrap(), l[0][1].as_f64().unwrap()])
+        .collect();
+    assert_eq!(exts_right.len(), 2);
+    // Hole centre mark ends at 200 + 45 + 4 + 2 = 251 -> extension starts at 252.0.
+    // Top edge right end is at 200 + 60 = 260 -> extension starts at 261.0 (not 141.0!).
+    assert!((exts_right[0][0] - 252.0).abs() < 1e-4, "hole ext on right {:?}", exts_right[0]);
+    assert!((exts_right[1][0] - 261.0).abs() < 1e-4, "top edge ext on right {:?}", exts_right[1]);
+
+    // Placed on the LEFT side at x = 130 (10 mm left of the bar's left end at x = 140), the top
+    // edge's extension starts at 139.0 (1 mm left of its left end).
+    let on_left = run(&mut s, ADD, json!({"view": view["view"], "kind": kind, "line_through_mm": [130, 155]}));
+    reads(&on_left, 10.0, "10.00");
+    let inspected_left = run(&mut s, INSPECT, json!({"dimension": on_left["dimension"]}));
+    let exts_left: Vec<[f64; 2]> = inspected_left["layout"]["extension_lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| [l[0][0].as_f64().unwrap(), l[0][1].as_f64().unwrap()])
+        .collect();
+    assert_eq!(exts_left.len(), 2);
+    assert!((exts_left[0][0] - 238.0).abs() < 1e-4, "hole ext on left {:?}", exts_left[0]);
+    assert!((exts_left[1][0] - 139.0).abs() < 1e-4, "top edge ext on left {:?}", exts_left[1]);
 }

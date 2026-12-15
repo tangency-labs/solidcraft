@@ -66,7 +66,7 @@ fn read(points: &[[f64; 2]], text: &str) -> Resolved {
         exact: true,
         // Front view: x along X and y along Z.
         points: points.iter().map(|[x, y]| Vec3::new(*x, 0.0, *y)).collect(),
-        reach: [None, None],
+        reach: [Vec::new(), Vec::new()],
     }
 }
 
@@ -1485,7 +1485,7 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
     };
     let mut r = read(&[[-20.0, 0.0], [0.0, 0.0]], "20.00");
     // Left rim R10 at x = -20 (z in [-10, 10]), right rim R6 at x = 0 (z in [-6, 6]).
-    r.reach = [Some([Vec3::new(-20.0, 0.0, -10.0), Vec3::new(-20.0, 0.0, 10.0)]), Some([Vec3::new(0.0, 0.0, -6.0), Vec3::new(0.0, 0.0, 6.0)])];
+    r.reach = [vec![[Vec3::new(-20.0, 0.0, -10.0), Vec3::new(-20.0, 0.0, 10.0)]], vec![[Vec3::new(0.0, 0.0, -6.0), Vec3::new(0.0, 0.0, 6.0)]]];
     let fonts = PaperFonts::new("", "en", true);
     let view = view_at("1:1");
 
@@ -1517,7 +1517,7 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
 
     // A reach segment parallel to the measurement direction is ignored (starts at centre + gap).
     let mut parallel = read(&[[-20.0, 0.0], [0.0, 0.0]], "20.00");
-    parallel.reach = [Some([Vec3::new(-30.0, 0.0, 0.0), Vec3::new(-10.0, 0.0, 0.0)]), None];
+    parallel.reach = [vec![[Vec3::new(-30.0, 0.0, 0.0), Vec3::new(-10.0, 0.0, 0.0)]], Vec::new()];
     let d = dimension(linear_kind, 20.0, TextPlace::Centred);
     let on = paper_group(&d, &parallel, &view, 0.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, ViewShape::default(), TEXT_MM).unwrap();
     let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();

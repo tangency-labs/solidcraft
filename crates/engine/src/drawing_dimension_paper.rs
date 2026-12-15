@@ -312,7 +312,7 @@ pub fn paper_group(
         } else {
             Vec::new()
         };
-        for piece in pieces(dimension, resolved, &on, reach, &centre_strokes, &set, lettering, text_height_mm)? {
+        for piece in pieces(dimension, resolved, &on, &reach, &centre_strokes, &set, lettering, text_height_mm)? {
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
             let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, piece.reach);
             drawn.text(piece.text, layout.text, layout.text_dir);
@@ -377,10 +377,12 @@ fn anchor_points(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Opt
     resolved.points.iter().map(|p| point_on_view(*p, frame, turn, breaks)).collect()
 }
 
-/// Maps optional 3D edge-on reach segments onto the view's own 2D axes; a segment clipped by a view
-/// break falls back to `None` rather than failing the dimension.
-fn reach_segments(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> [Option<(Vec2, Vec2)>; 2] {
-    resolved.reach.map(|seg| seg.and_then(|[a, b]| Some((point_on_view(a, frame, turn, breaks)?, point_on_view(b, frame, turn, breaks)?))))
+/// Maps optional 3D reach segments onto the view's own 2D axes; a segment clipped by a view break
+/// is skipped rather than failing the dimension.
+fn reach_segments(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> [Vec<(Vec2, Vec2)>; 2] {
+    resolved.reach.each_ref().map(|segs| {
+        segs.iter().filter_map(|&[a, b]| Some((point_on_view(a, frame, turn, breaks)?, point_on_view(b, frame, turn, breaks)?))).collect()
+    })
 }
 
 /// The box of a text `half` in size centred on `centre` and running along `dir`, its corners as
@@ -486,11 +488,11 @@ fn merge_fonts(groups: impl IntoIterator<Item = Vec<Font>>) -> Vec<Font> {
 }
 
 /// Expands a linear dimension endpoint's `reach` segment along `coords`'s extension-line axis with
-/// any straight centre-mark or centreline stroke in `strokes` that runs square to `coords.unit`
-/// through `anchor`, so extension lines start a gap past the end of the centre mark or centreline
-/// rather than from the hole's centre.
-fn centre_reach(anchor: Vec2, is_centre: bool, existing: Option<(Vec2, Vec2)>, coords: LineCoords, strokes: &[(Vec2, Vec2)]) -> Option<(Vec2, Vec2)> {
-    if !is_centre || strokes.is_empty() {
+/// any straight segment in `segments` (an edge-on circular rim, a corner's incident edge, or a
+/// hole's centre mark/centreline) that runs square to `coords.unit` through `anchor`, so extension
+/// lines start a gap past the nearest outer end instead of running across the part.
+fn extend_reach(anchor: Vec2, coords: LineCoords, segments: &[(Vec2, Vec2)], existing: Option<(Vec2, Vec2)>) -> Option<(Vec2, Vec2)> {
+    if segments.is_empty() {
         return existing;
     }
     let ta = coords.across(anchor);
@@ -498,7 +500,7 @@ fn centre_reach(anchor: Vec2, is_centre: bool, existing: Option<(Vec2, Vec2)>, c
         let (t0, t1) = (coords.across(r0), coords.across(r1));
         if t0 <= t1 { (r0, t0, r1, t1) } else { (r1, t1, r0, t0) }
     });
-    for &(s0, s1) in strokes {
+    for &(s0, s1) in segments {
         let len = s0.dist(s1);
         if len <= EPS || coords.along(s1 - s0).abs() > 1e-5 * len || coords.along(anchor - s0).abs() > 1e-3 {
             continue;
@@ -527,7 +529,7 @@ fn pieces(
     dimension: &Dimension,
     resolved: &Resolved,
     on: &[Vec2],
-    reach: [Option<(Vec2, Vec2)>; 2],
+    reach: &[Vec<(Vec2, Vec2)>; 2],
     centre_strokes: &[(Vec2, Vec2)],
     set: &impl Fn(Option<&str>) -> Text,
     lettering: &PaperFonts,
@@ -538,20 +540,12 @@ fn pieces(
     match (&dimension.kind, on) {
         (DimensionKind::Linear { a: a_ref, b: b_ref, direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
-            // Only reach along a rim projected square to the measurement direction, so each
-            // extension line stays colinear with the measured point and starts a gap past the outer
-            // rim.
-            let reach = reach.map(|seg| {
-                seg.filter(|&(r0, r1)| {
-                    let len = r0.dist(r1);
-                    len > EPS && coords.along(r1 - r0).abs() <= 1e-5 * len
-                })
-            });
             let is_centre = |p: &ModelPoint| matches!(p, ModelPoint::Body(bp) if bp.centre);
-            let reach = [
-                centre_reach(a, is_centre(a_ref), reach[0], coords, centre_strokes),
-                centre_reach(b, is_centre(b_ref), reach[1], coords, centre_strokes),
-            ];
+            let for_end = |anchor: Vec2, point: &ModelPoint, segs: &[(Vec2, Vec2)]| {
+                let r = extend_reach(anchor, coords, segs, None);
+                if is_centre(point) { extend_reach(anchor, coords, centre_strokes, r) } else { r }
+            };
+            let reach = [for_end(a, a_ref, &reach[0]), for_end(b, b_ref, &reach[1])];
             Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
         }
         (DimensionKind::Length { direction, .. }, &[a, b]) => {
