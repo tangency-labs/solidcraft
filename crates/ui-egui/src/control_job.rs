@@ -1970,8 +1970,14 @@ impl SolveApp {
             Some(reply)
         });
         let Some(rx) = rx else { return Some(req) };
-        let job =
-            ControlJob { label: label(self, &first), req, work: Work::Answer { inspection: None, writes_file: false }, done: rx, started: crate::now_ms(), steps: None };
+        let job = ControlJob {
+            label: label(self, &first),
+            req,
+            work: Work::Answer { inspection: None, writes_file: false },
+            done: rx,
+            started: crate::now_ms(),
+            steps: None,
+        };
         match within_wait(self, &job.done) {
             Some(reply) => self.answered(job, reply),
             None => {
