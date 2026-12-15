@@ -368,6 +368,11 @@ pub enum Unclassified {
     },
     /// A turn and a move together.
     Motion,
+    /// A moved vertex whose exact coefficients leave the range of doubles.
+    OutOfRange {
+        /// The vertex.
+        vertex: VertexId,
+    },
 }
 
 /// A vertex's path: where it is at each fraction of the move.
@@ -535,26 +540,37 @@ pub fn classify_planar(
                 plane_wave(f3, &mut report)?,
             ];
             let [Some(w1), Some(w2), Some(w3)] = waves else {
+                let mut planar = true;
+                for &f in &around {
+                    planar &= face_plane(b, f)?.is_some();
+                }
+                if planar {
+                    report
+                        .unclassified
+                        .push(Unclassified::OutOfRange { vertex: v });
+                }
                 paths.insert(v, VertexPath::Unknown);
                 continue;
             };
             let all_moved = around.iter().all(|f| moved.contains(f));
             let track = PlaneTrack::of([&w1, &w2, &w3]);
-            let path_of_v = match track {
-                Some(track) => {
-                    if !track.denominator.is_constant()
-                        && !sign_changes(&track.denominator, path.basis).is_empty()
-                    {
-                        report
-                            .unclassified
-                            .push(Unclassified::Degenerate { vertex: v });
-                    }
-                    VertexPath::Moving {
-                        track: Box::new(track),
-                        all_moved,
-                    }
-                }
-                None => VertexPath::Unknown,
+            let Some(track) = track else {
+                report
+                    .unclassified
+                    .push(Unclassified::OutOfRange { vertex: v });
+                paths.insert(v, VertexPath::Unknown);
+                continue;
+            };
+            if !track.denominator.is_constant()
+                && !sign_changes(&track.denominator, path.basis).is_empty()
+            {
+                report
+                    .unclassified
+                    .push(Unclassified::Degenerate { vertex: v });
+            }
+            let path_of_v = VertexPath::Moving {
+                track: Box::new(track),
+                all_moved,
             };
             paths.insert(v, path_of_v);
         }
