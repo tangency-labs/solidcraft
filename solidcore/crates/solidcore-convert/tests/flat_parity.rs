@@ -529,7 +529,12 @@ fn parity(stride: usize) {
             .read_to_string(&mut text)
             .unwrap();
         let records: Value = serde_json::from_str(&text).unwrap();
-        let short = f.strip_prefix(corpus()).unwrap_or(&f).display().to_string();
+        // The pinned body names use forward slashes on every platform.
+        let short = f
+            .strip_prefix(corpus())
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .replace('\\', "/");
         for (id, how) in bodies {
             let record: Record = serde_json::from_value(records[&id].clone()).unwrap();
             one(
