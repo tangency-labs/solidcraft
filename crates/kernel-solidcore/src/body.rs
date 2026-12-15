@@ -274,6 +274,25 @@ pub(crate) struct MassKept {
     pub(crate) inertia: Option<[[f64; 3]; 3]>,
 }
 
+/// What a body's faces measured, by face index (`None`: not measured yet), measured once and
+/// kept (#23681).
+#[derive(Debug, Default)]
+pub(crate) struct FaceMeasures {
+    /// Each face's exact area ([`Body::face_area`]), shared with rigidly moved copies too: a rigid
+    /// motion keeps every face's area.
+    areas: std::sync::Arc<std::sync::Mutex<Vec<Option<f64>>>>,
+    /// Each face's area and centroid ([`Body::face_centroid`]). A moved copy's centroids are
+    /// elsewhere, so it starts with none.
+    centroids: std::sync::Mutex<Vec<Option<(f64, Vec3)>>>,
+}
+
+impl FaceMeasures {
+    /// What a rigidly moved copy of the body starts with.
+    fn moved(&self) -> FaceMeasures {
+        FaceMeasures { areas: self.areas.clone(), centroids: std::sync::Mutex::default() }
+    }
+}
+
 /// A solid body (one or more closed shells), or a mesh body (triangles only, like an imported
 /// 3MF or STL: it renders, measures and exports, but B-rep features cannot use it). Cheap to
 /// clone; never mutated in place.
@@ -316,10 +335,9 @@ pub struct Body {
     /// The record's faces as a ray's hit reads them ([`Body::fire_rays`]): read on first use and
     /// shared by clones because they share the record (#24499).
     pub(crate) ray_faces: std::sync::Arc<RayFaces>,
-    /// The exact area of each face ([`Body::face_area`]) once measured, by face index (`None`:
-    /// not measured yet), shared by clones because they share the record and by rigidly moved
-    /// copies because a rigid motion keeps every face's area (#23681).
-    pub(crate) face_areas: std::sync::Arc<std::sync::Mutex<Vec<Option<f64>>>>,
+    /// Each face's measures once taken ([`FaceMeasures`]), shared by clones because they share
+    /// the record.
+    pub(crate) faces_measured: std::sync::Arc<FaceMeasures>,
     /// Set for mesh bodies (`record` is then empty).
     pub(crate) mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>,
     /// Display colour (linear RGB 0..1) from an imported file; operations drop it.
@@ -1127,7 +1145,7 @@ impl Body {
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_kept: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
-            face_areas: std::sync::Arc::default(),
+            faces_measured: std::sync::Arc::default(),
             mesh,
             color: None,
             paint: None,
@@ -3119,7 +3137,7 @@ impl Body {
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_kept: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
-            face_areas: self.face_areas.clone(),
+            faces_measured: std::sync::Arc::new(self.faces_measured.moved()),
             mesh: None,
             color: self.color,
             paint: self.paint.clone(),
@@ -3168,7 +3186,7 @@ impl Body {
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_kept: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
-            face_areas: self.face_areas.clone(),
+            faces_measured: std::sync::Arc::new(self.faces_measured.moved()),
             mesh: None,
             color: self.color,
             paint: self.paint.clone(),
@@ -4616,16 +4634,30 @@ impl Body {
     ///
     /// [`KernelError::Failed`] for the kernel's failure (a face it cannot integrate).
     pub fn face_centroid(&self, face_index: usize) -> Result<Option<(f64, Vec3)>> {
+        if let Some(found) = self.faces_measured.centroids.lock().ok().and_then(|kept| kept.get(face_index).copied().flatten()) {
+            return Ok(Some(found));
+        }
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.record.faces.len() {
             return Ok(None);
         }
-        guard("face centroid", || match body.face_centroid(order, face_index, FACE_AREA_ACCURACY) {
+        let found = guard("face centroid", || match body.face_centroid(order, face_index, FACE_AREA_ACCURACY) {
             Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
             Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
             Err(e) => Err(KernelError::Failed(format!("face centroid: {e}"))),
-        })
+        })?;
+        if let Some(c) = found
+            && let Ok(mut kept) = self.faces_measured.centroids.lock()
+        {
+            if kept.len() <= face_index {
+                kept.resize(face_index + 1, None);
+            }
+            if let Some(slot) = kept.get_mut(face_index) {
+                *slot = Some(c);
+            }
+        }
+        Ok(found)
     }
 
     /// The area of face `face_index` from its exact surface and trim (#22556): solidcore's
@@ -4653,7 +4685,7 @@ impl Body {
             Err(e) => Err(KernelError::Failed(format!("face area: {e}"))),
         })?;
         if let Some(a) = area
-            && let Ok(mut kept) = self.face_areas.lock()
+            && let Ok(mut kept) = self.faces_measured.areas.lock()
         {
             if kept.len() <= face_index {
                 kept.resize(face_index + 1, None);
@@ -4667,7 +4699,7 @@ impl Body {
 
     /// The exact area of face `face_index` that [`Body::face_area`] measured and kept, if it did.
     fn kept_face_area(&self, face_index: usize) -> Option<f64> {
-        self.face_areas.lock().ok().and_then(|kept| kept.get(face_index).copied().flatten())
+        self.faces_measured.areas.lock().ok().and_then(|kept| kept.get(face_index).copied().flatten())
     }
 
     /// Whether [`Body::face_area`] has kept face `face_index`'s exact area (tests).

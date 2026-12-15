@@ -1150,7 +1150,9 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
                 name: names.get(f.index).cloned(),
                 exact: solidcraft_doc::naming::face_name_exact(b, f.index),
                 area: super::measure_exact::face_area(&b.body, f.index).unwrap_or(f.area),
-                centroid: f.centroid.into(),
+                // The exact centroid of the face's area; the display mesh's for a mesh body or
+                // a face the kernel cannot integrate.
+                centroid: b.body.face_centroid(f.index).ok().flatten().map(|(_, c)| c).filter(|c| c.is_finite()).unwrap_or(f.centroid).into(),
                 plane_normal: f.plane_normal.map(Into::into),
                 point: spot.map(|x| x.point.into()),
                 cylinder,
