@@ -2548,10 +2548,12 @@ impl SurfaceSheet {
                 // so that moving by the printed distance clears the corner.
                 if cut_outs {
                     let clearance = (to_stay * 1000.0).ceil() / 1000.0;
-                    let advice = if s0 - clearance > extent(region, n).0 + tol {
-                        format!("To clear the opening, move the fold line at least {clearance:.3} mm toward the side that stays")
-                    } else {
-                        "There is too little room for the bend between the opening and the fixed edge".to_owned()
+                    let advice = match solidcraft_kernel::affine::region_extent_along(region, n, tol) {
+                        Some((edge, _)) if s0 - clearance > edge + tol => {
+                            format!("To clear the opening, move the fold line at least {clearance:.3} mm toward the side that stays")
+                        }
+                        Some(_) => "There is too little room for the bend between the opening and the fixed edge".to_owned(),
+                        None => "Move the fold line clear of the opening".to_owned(),
                     };
                     return format!(
                         "the bend zone ({ba:.3} mm wide) reaches a corner of {of} at ({:.3}, {:.3}, {:.3}). \

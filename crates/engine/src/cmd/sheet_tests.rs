@@ -6621,7 +6621,8 @@ fn notched_flange(length: f64) -> Session {
 }
 
 fn return_fold(z: f64) -> Value {
-    let x = 40.0 - (2.5 + 0.44 * 2.5) * PI / 4.0 + 2.5;
+    // The face in #32955 is at x = 40 − (2.5 + 0.44 × 2.5) π/4 + 2.5.
+    let x = 39.672_566_611_769;
     json!({"points":[[x,0,z],[x,30,z]],"radius":"6.2 mm"})
 }
 
@@ -6643,8 +6644,8 @@ fn fold_across_a_notched_flange_names_the_split_and_the_way_clear() {
     // Move by exactly the amount printed in the refusal.
     run(&mut s, "sheet.fold", return_fold(37.906));
     assert!(one_valid_shell(&s));
-    // 40 mm of the first bend and all 60 mm of the second, each a quarter turn.
-    let want = (100.0 * 60.0 - 40.0 * 20.0) * 2.5 + (40.0 + 60.0) * FRAC_PI_2 * 2.5 * 2.5 * (0.5 - 0.44);
+    // Flat volume plus 40 and 60 mm of quarter turns, each adding π/2 × 2.5² × (0.5 − 0.44) per mm.
+    let want = 13_058.904_862_25;
     assert!((volume(&mut s) - want).abs() < 0.01);
 }
 
@@ -6671,9 +6672,15 @@ fn fold_across_the_two_strips_of_a_notched_flange() {
     let state = s.model.state();
     let body = &state.bodies[0].body;
     for y in [0.0, 60.0] {
-        assert!((0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).any(|p| p.dist(Vec3::new(x, y, top)) < 1e-6));
+        assert!(
+            (0..body.vertex_count())
+                .filter_map(|v| body.vertex_point(v))
+                .any(|p| { (p.x - x).abs() < 5e-7 && (p.y - y).abs() < 5e-7 && (p.z - top).abs() < 5e-7 }),
+            "fixed corner missing at ({x}, {y}, {top})"
+        );
     }
-    let want = (100.0 * 60.0 - 40.0 * 20.0) * 2.5 + (40.0 + 40.0) * FRAC_PI_2 * 2.5 * 2.5 * (0.5 - 0.44);
+    // This time both quarter turns span 40 mm. The flat blank holds (100 × 60 − 40 × 20) × 2.5 mm³.
+    let want = 13_047.123_889_80;
     let actual = volume(&mut s);
     assert!((actual - want).abs() < 0.01, "the two strips keep their material: {actual} vs {want}");
     run(&mut s, "sheet.unfold", json!({}));
