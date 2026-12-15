@@ -170,6 +170,10 @@ A component moved and not captured yet stops the save instead, naming it: captur
 over its budgets keeps fewer states (below) and is left out only when not even
 the final state fits.
 
+The writer uses feature evaluation times to choose which states fit. It writes zero
+in each cached feature's `ms` field so a timing difference alone does not change
+the file. Readers still accept the times written by older builds.
+
 The model is the whole evaluation: every feature's result (warning, boolean
 diagnostics, whether it was skipped, its fingerprint) and the state after it
 (bodies, solved sketches, construction geometry, sheet metal bodies, threads,
