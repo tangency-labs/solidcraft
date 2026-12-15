@@ -59,6 +59,7 @@ use solidcore_kernel::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamTyp
 use solidcore_kernel::nurbs::b_spline_surface::IsoCurveOptions;
 use solidcore_kernel::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore_kernel::nurbs::crv_fit::p1::ParamMethod;
+use solidcore_kernel::nurbs::math::CPoint;
 use solidcore_kernel::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use solidcore_kernel::surface::plane::Plane;
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
@@ -2065,6 +2066,23 @@ pub fn build_step_wall_surface(
         r2.reverse_parameterization(&i2)?;
     }
 
+    ruled_with_proved_analytic(k, r1, r2, tol)
+}
+
+/// The ruled surface between the rails `r1` and `r2` (`u` linear), adopting an analytic
+/// `Plane` or `Cone` only where [`curve_on_surfaces`] proves both rails and the mid ruling lie
+/// on it within `tol`: the one ruling for step walls and lamina corner steps alike.
+///
+/// # Errors
+///
+/// Propagates ruled-surface, iso-curve, analytic recognition (other than its refusal) or
+/// incidence-proof errors.
+fn ruled_with_proved_analytic(
+    k: &Kernel,
+    r1: BSplineCurve,
+    r2: BSplineCurve,
+    tol: f64,
+) -> Result<Surface> {
     let ruled = BSplineSurface::create_ruled_surface(&r1, &r2, SurfParamType::U)?;
     let mid_u = ruled.natural_uv_domain().u_interval().mid();
     let mid_iso = ruled.create_iso_parametric_curve(
@@ -2120,6 +2138,83 @@ pub fn build_step_wall_surface(
         Err(e) if e.is_cancelled() => Err(e),
         Ok(_) | Err(_) => Ok(surf),
     }
+}
+
+/// One side of a lamina corner step (#32027): the free mitre segment between the two walls'
+/// corners on that side, or the single corner both walls end at.
+#[derive(Debug, Clone)]
+pub enum CornerStepRail {
+    /// The free mitre segment, parameterized from the first wall's corner to the second's.
+    Segment {
+        /// The segment's curve.
+        curve: Curve,
+        /// The segment's interval on `curve`.
+        interval: Extent1d,
+    },
+    /// The corner both walls end at.
+    Apex(Point3),
+}
+
+/// The surface of a lamina corner step (#32027): the ruled surface between its two sides,
+/// a cone from the segment to the apex where one side is a single corner, adopting an exact
+/// `Plane` or `Cone` by the same proof as a step wall ([`build_step_wall_surface`]).
+///
+/// The two sides run the same way (first wall's corner to second's), so each ruling joins
+/// one wall's two corners and the surface's boundary rulings are the walls' end rulings.
+///
+/// # Errors
+///
+/// [`OffsetFailure::Defect`] when both sides are single corners (no step) or a segment's
+/// rail has no exact NURB form; propagates ruled-surface or incidence-proof errors.
+pub fn build_corner_step_surface(
+    k: &Kernel,
+    side_one: &CornerStepRail,
+    side_two: &CornerStepRail,
+    tol: f64,
+) -> Result<Surface> {
+    let (r1, r2) = match (side_one, side_two) {
+        (
+            CornerStepRail::Segment { curve, interval },
+            CornerStepRail::Segment {
+                curve: other,
+                interval: other_ivl,
+            },
+        ) => (
+            curve_to_bspline_rail(k, curve, *interval)?,
+            curve_to_bspline_rail(k, other, *other_ivl)?,
+        ),
+        (CornerStepRail::Segment { curve, interval }, CornerStepRail::Apex(apex))
+        | (CornerStepRail::Apex(apex), CornerStepRail::Segment { curve, interval }) => {
+            let rail = curve_to_bspline_rail(k, curve, *interval)?;
+            let collapsed = collapsed_rail(&rail, *apex)?;
+            (rail, collapsed)
+        }
+        (CornerStepRail::Apex(_), CornerStepRail::Apex(_)) => {
+            return Err(failed(OffsetFailure::Defect {
+                why: "a lamina corner step needs a free mitre segment on one side",
+            }));
+        }
+    };
+    ruled_with_proved_analytic(k, r1, r2, tol)
+}
+
+/// `rail` collapsed onto `apex`: the same degree, knots and weights, every control point at
+/// `apex`, so the ruled surface to it is the exact cone over `rail` with that apex.
+fn collapsed_rail(rail: &BSplineCurve, apex: Point3) -> Result<BSplineCurve> {
+    let rational = rail.is_rational()?;
+    let nurb = rail.nurb_ref()?;
+    let pw: Vec<CPoint> = nurb
+        .cpts()
+        .iter()
+        .map(|c| {
+            if rational {
+                CPoint::new(apex.x * c.w, apex.y * c.w, apex.z * c.w, c.w)
+            } else {
+                CPoint::new(apex.x, apex.y, apex.z, c.w)
+            }
+        })
+        .collect();
+    BSplineCurve::from_data(3, nurb.n(), nurb.m(), nurb.degree(), &pw, nurb.knots())
 }
 
 /// Evaluates a displaced point at normalized parameter fraction `frac_along_a` along `eu_a`

@@ -11,6 +11,7 @@
 //! | [`sheets`]                   | none (S1 sheet preparation: exact analytics, inverted swallowtails, certified nets) |
 //! | [`edges`]                    | none (S2 per-edge classification, SSI mitres, certified offsets, ruled step walls)  |
 //! | [`vertices`]                 | none (S2 per-vertex rank-1/rank-2/k=3/k>=4 mitre graph solver)                     |
+//! | `corners`                    | none (thicken lamina corners whose rails meet the mitre apart, #32027)            |
 //! | [`verify`]                   | none (certified closedness check using [`crate::offset::curve_on_surfaces`])        |
 //! | [`build_raw_offset_surface`] | none (closes `Σ` and certifies `∂Σ = 0` via [`verify::verify_closed`])            |
 //!
@@ -29,6 +30,7 @@
 //! global or thread-local state, deterministic `BTreeMap`/`Vec` ordering, and cancellation
 //! polled inside loops.
 
+mod corners;
 pub mod edges;
 pub mod sheets;
 pub mod verify;
@@ -163,6 +165,13 @@ pub enum SheetRole {
         /// Displacement of the `to` rail.
         to_displacement: f64,
     },
+    /// Step closing a thicken's lamina corner where the two faces' free-edge rails meet their
+    /// shared mitre at two points (#32027): bounded by the two walls' end rulings and the
+    /// free mitre segment of the face reaching further (on each side that splits).
+    CornerStep {
+        /// Input vertex where the free edges meet the sharp edge.
+        vertex: VertexId,
+    },
     /// Spherical cap closing an outward-offset cone or sphere apex.
     ApexCap {
         /// Input apex vertex.
@@ -246,6 +255,9 @@ pub enum MitreKind {
     Seam,
     /// Boundary edge of an outward cone/sphere apex cap.
     ApexCap,
+    /// Free mitre segment of a split thicken lamina corner, between the face reaching further
+    /// and the corner step (#32027).
+    CornerStep,
 }
 
 /// One trimmed 3D curve edge of the closed raw offset surface `Σ`.
@@ -686,31 +698,40 @@ fn step_wall_outward_reversed(
         0.5 * (ra_mid.y + rb_mid.y),
         0.5 * (ra_mid.z + rb_mid.z),
     );
-    let surf_nat_n: Vec3 = if let SurfaceKind::Plane(plane) = wall_surf.kind() {
-        let (_, n, _) = plane.is_planar();
-        n.unitize()?
-    } else {
-        let sols = wall_surf.global_point_solve::<NoObject>(
-            k,
-            None,
-            wall_dom,
-            SolverOperation::Minimize,
-            wall_mid,
-            tol.max(1e-6),
-            None,
-            SolutionRequested::Single,
-        )?;
-        let sol = sols.as_slice().first().ok_or_else(|| {
-            failed(OffsetFailure::Defect {
-                why: "step-wall midpoint did not solve onto step-wall surface",
-            })
-        })?;
-        let uv = Point2::new(sol.start.param(0)?, sol.start.param(1)?);
-        wall_surf
-            .evaluate_normal(k, uv, Side::Right, Side::Right)?
-            .unitize()?
-    };
+    let surf_nat_n = surface_normal_near(k, wall_surf, wall_dom, wall_mid, tol)?;
     Ok(surf_nat_n.dot(loop_outward_n) < 0.0)
+}
+
+/// The natural unit normal of `surf` at the point of `dom` nearest `p` (a plane's own normal).
+fn surface_normal_near(
+    k: &Kernel,
+    surf: &Surface,
+    dom: &Extent2d,
+    p: Point3,
+    tol: f64,
+) -> Result<Vec3> {
+    if let SurfaceKind::Plane(plane) = surf.kind() {
+        let (_, n, _) = plane.is_planar();
+        return n.unitize();
+    }
+    let sols = surf.global_point_solve::<NoObject>(
+        k,
+        None,
+        dom,
+        SolverOperation::Minimize,
+        p,
+        tol.max(1e-6),
+        None,
+        SolutionRequested::Single,
+    )?;
+    let sol = sols.as_slice().first().ok_or_else(|| {
+        failed(OffsetFailure::Defect {
+            why: "step-wall midpoint did not solve onto step-wall surface",
+        })
+    })?;
+    let uv = Point2::new(sol.start.param(0)?, sol.start.param(1)?);
+    surf.evaluate_normal(k, uv, Side::Right, Side::Right)?
+        .unitize()
 }
 
 /// Builds the closed, oriented Stage S2 raw offset surface `Σ` for `brep` under `spec`, and
@@ -1160,7 +1181,8 @@ pub fn build_raw_offset_surface(
                 | MitreKind::Seam
                 | MitreKind::StepWall
                 | MitreKind::VertexGraph
-                | MitreKind::ApexCap => {
+                | MitreKind::ApexCap
+                | MitreKind::CornerStep => {
                     let off = offset_edge_curve(k, brep, eu_a, &sheet_a, tol)?;
                     let reach = sheet_a
                         .extension_margin
@@ -1273,6 +1295,20 @@ pub fn build_raw_offset_surface(
     let mut extra_edges: Vec<MitreEdge> = Vec::new();
     let mut sheet_splice_adj: SheetSpliceAdj = BTreeMap::new();
 
+    // Thicken lamina corners whose rails may meet the shared mitre at two points (#32027).
+    let lamina_corners = if plan.is_thicken {
+        corners::find_lamina_corners(
+            &vertex_sheets,
+            &corner_shared_edges,
+            &shared_edges,
+            &step_walls,
+        )
+    } else {
+        BTreeMap::new()
+    };
+    let mut split_segments: BTreeMap<(MitreVertexId, MitreVertexId), corners::SplitSegment> =
+        BTreeMap::new();
+
     for (ckey, sids) in &vertex_sheets {
         k.check_cancelled(OP)?;
         let orig_pt = brep.vertex(ckey.vertex)?.point;
@@ -1297,7 +1333,22 @@ pub fn build_raw_offset_surface(
             }
         }
 
-        let sol = solve_vertex_mitre(k, orig_pt, &inc_sheets, &adj, &inc_curves, tol, options)?;
+        let split = match lamina_corners.get(ckey) {
+            Some(corner) => corners::split_lamina_corner(
+                k,
+                corner,
+                &plan.sheets,
+                &step_walls,
+                &shared_edges,
+                orig_pt,
+                tol,
+            )?,
+            None => None,
+        };
+        let sol = match &split {
+            Some(split) => split.solution(),
+            None => solve_vertex_mitre(k, orig_pt, &inc_sheets, &adj, &inc_curves, tol, options)?,
+        };
 
         let mut allocated = Vec::new();
         let prov = if ckey.disp_cluster.is_some() {
@@ -1343,6 +1394,38 @@ pub fn build_raw_offset_surface(
                 add_sheet_splice(&mut sheet_splice_adj, ge.sheet_b, v0, v1, fwd);
                 add_sheet_splice(&mut sheet_splice_adj, ge.sheet_b, v1, v0, rev);
             }
+        }
+
+        if let Some(split) = &split {
+            let (Some(&far_v), Some(&near_v)) = (
+                allocated.get(corners::FAR_VERTEX),
+                allocated.get(corners::NEAR_VERTEX),
+            ) else {
+                return Err(failed(OffsetFailure::VertexNotGiven));
+            };
+            let eid = MitreEdgeId(next_edge_idx);
+            next_edge_idx += 1;
+            extra_edges.push(MitreEdge {
+                id: eid,
+                kind: MitreKind::CornerStep,
+                curve_3d: split.segment.clone(),
+                interval: split.segment_ivl,
+                start: near_v,
+                end: far_v,
+                tolerance: split.segment_tol,
+            });
+            let lo_hi = if near_v < far_v {
+                (near_v, far_v)
+            } else {
+                (far_v, near_v)
+            };
+            split_segments.insert(
+                lo_hi,
+                corners::SplitSegment {
+                    edge: eid,
+                    far: split.far,
+                },
+            );
         }
 
         corner_vertex_ids.insert(*ckey, allocated);
@@ -1511,8 +1594,10 @@ pub fn build_raw_offset_surface(
         OrientedEdge,
     )> = Vec::new();
     let mut built_step_sheets: Vec<TrimmedSheet> = Vec::new();
+    let mut wall_end_rulings: BTreeMap<(usize, bool), corners::WallEndRuling> = BTreeMap::new();
 
-    for (next_sheet_idx, sw) in (plan.sheets.len()..).zip(step_walls.iter()) {
+    for (wall_idx, (next_sheet_idx, sw)) in (plan.sheets.len()..).zip(step_walls.iter()).enumerate()
+    {
         k.check_cancelled(OP)?;
         let va_s = resolve_sheet_vertex(sw.va_start_key, sw.sheet_a)
             .ok_or_else(|| failed(OffsetFailure::VertexNotGiven))?;
@@ -1641,6 +1726,22 @@ pub fn build_raw_offset_surface(
 
         let r_start = get_or_make_ruling(va_s, vb_s, pa_s, pb_s);
         let r_end = get_or_make_ruling(vb_e, va_e, pb_e, pa_e);
+        wall_end_rulings.insert(
+            (wall_idx, true),
+            corners::WallEndRuling {
+                used: r_start,
+                a_vertex: va_s,
+                b_vertex: vb_s,
+            },
+        );
+        wall_end_rulings.insert(
+            (wall_idx, false),
+            corners::WallEndRuling {
+                used: r_end,
+                a_vertex: va_e,
+                b_vertex: vb_e,
+            },
+        );
 
         if va_s != va_e || vb_s != vb_e {
             candidate_ruling_splices.push((sw.sheet_a, sw.sheet_b, vb_s, va_s, r_start));
@@ -1689,6 +1790,25 @@ pub fn build_raw_offset_surface(
                 is_outer: true,
             }],
         });
+    }
+
+    // Close every split lamina corner with its corner step (#32027) before the rulings' uses
+    // are read: each step takes its walls' end rulings the other way.
+    if !lamina_corners.is_empty() {
+        let points: Vec<Point3> = out_vertices.iter().map(|v| v.point).collect();
+        let steps = corners::build_corner_steps(
+            k,
+            &lamina_corners,
+            &wall_end_rulings,
+            &split_segments,
+            &final_edges,
+            &points,
+            &mut step_ruling_uses,
+            &mut sheet_splice_adj,
+            plan.sheets.len() + built_step_sheets.len(),
+            tol,
+        )?;
+        built_step_sheets.extend(steps);
     }
 
     // Only register unbalanced `(1, 0)` or `(0, 1)` step-wall rulings as sharp-neighbour splices.

@@ -5990,3 +5990,203 @@ fn s5_rigs_545_4711_316_cov_shell_again_and_crossing_plate() {
         assert!((got - want).abs() <= 5e-4, "316 r={r}: got {got} vs {want}");
     }
 }
+
+/// An open sheet bent in an L along the z axis (tangency-labs/solidcraft#32027): leg a in
+/// x = 0 (y 0..50) with its top at z = 10, leg b in y = 0 (x 0..80) with its top at
+/// z = 10 + x / 2 when `slant` (else z = 10), both from z = 0. The legs meet square at the
+/// sharp edge x = y = 0, z 0..10.
+fn slanted_l_sheet(k: &mut Kernel, slant: bool) -> Brep {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::curve::curve::Curve;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::primitive::api_curves::create_line_segment;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+
+    let line = |p: Point3, q: Point3| Curve::from(create_line_segment(p, q).unwrap());
+    let a = line(Point3::new(0.0, 50.0, 0.0), Point3::new(0.0, 0.0, 0.0));
+    let b = line(Point3::new(0.0, 0.0, 0.0), Point3::new(80.0, 0.0, 0.0));
+    let sheet = create_linear_sweep(
+        k,
+        &[Some(&a), Some(&b)],
+        Vec3::new(0.0, 0.0, 1.0),
+        60.0,
+        false,
+    )
+    .unwrap();
+
+    // Cut away everything above the top: a prism over the xz profile, swept along y.
+    let top = |x: f64| if slant { 10.0 + x / 2.0 } else { 10.0 };
+    let corners = [
+        Point3::new(-10.0, -10.0, top(-10.0)),
+        Point3::new(90.0, -10.0, top(90.0)),
+        Point3::new(90.0, -10.0, 100.0),
+        Point3::new(-10.0, -10.0, 100.0),
+    ];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| line(corners[i], corners[(i + 1) % 4]))
+        .collect();
+    let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+    let cutter = create_linear_sweep(k, &refs, Vec3::new(0.0, 1.0, 0.0), 80.0, true).unwrap();
+    let mut l = boolean_difference(k, sheet, cutter).unwrap();
+    l.refresh_cached_topology();
+    l
+}
+
+/// tangency-labs/solidcraft#32027, convention (α): where a sheet's free edge meets a sharp
+/// edge at a slant, each face's rail meets the shared mitre at its own point. The slanted L
+/// thickened by (0, d): leg a's rail (z = 10) meets the mitre x = y = c (c = ±d, by the
+/// sheet's normal) at z = 10, leg b's (z = 10 + x / 2) at z = 10 + c / 2. The shared mitre
+/// ends at the nearer point, the leg reaching further keeps the free segment between them,
+/// and one planar corner step, the triangle (0, 0, 10), (c, c, 10), (c, c, 10 + c / 2), closes
+/// `Σ` (the d = 0 side meets at the input vertex). Thickened by (-1, 1) both sides split and
+/// the step is the quad between the two segments. The square L has no corner step.
+#[test]
+fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::labels::label_arrangement;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, EdgeDirection, MitreKind, MitreOptions, OffsetSpec,
+        RawOffsetSurface, SheetRole,
+    };
+    use solidcore::surface::surface::SurfaceKind;
+
+    fn step_points(raw: &RawOffsetSurface) -> Vec<Point3> {
+        let steps: Vec<_> = raw
+            .sheets
+            .iter()
+            .filter(|s| matches!(s.role, SheetRole::CornerStep { .. }))
+            .collect();
+        assert_eq!(steps.len(), 1, "one corner step");
+        let step = steps[0];
+        assert!(
+            matches!(step.surface.kind(), SurfaceKind::Plane(_)),
+            "a corner step between straight mitre segments is a plane"
+        );
+        assert_eq!(step.loops.len(), 1);
+        step.loops[0]
+            .edges
+            .iter()
+            .map(|oe| {
+                let e = &raw.edges[oe.edge.0];
+                let v = match oe.direction {
+                    EdgeDirection::Forward => e.start,
+                    EdgeDirection::Reversed => e.end,
+                };
+                raw.vertices[v.0].point
+            })
+            .collect()
+    }
+
+    fn same_points(got: &[Point3], want: &[Point3]) -> bool {
+        got.len() == want.len()
+            && want
+                .iter()
+                .all(|w| got.iter().any(|g| g.distance(*w) < 1e-6))
+    }
+
+    let mut k = Kernel::default();
+    let mut sheet = slanted_l_sheet(&mut k, true);
+    let tri = |c: f64| {
+        vec![
+            Point3::new(0.0, 0.0, 10.0),
+            Point3::new(c, c, 10.0),
+            Point3::new(c, c, 10.0 + c / 2.0),
+        ]
+    };
+
+    // One-sided both ways: the two triangles, one each.
+    let mut seen = Vec::new();
+    for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0)] {
+        let spec = OffsetSpec::Thicken { d1, d2 };
+        let raw = build_raw_offset_surface(&k, &mut sheet, &spec, &MitreOptions::default())
+            .unwrap_or_else(|e| panic!("({d1}, {d2}): {e:?}"));
+        let report = raw.verify_closed(&k).unwrap();
+        assert!(report.is_closed(), "({d1}, {d2}): {:?}", report.defects);
+        assert_eq!(
+            raw.sheets.len(),
+            11,
+            "({d1}, {d2}): 4 offset sheets, 6 step walls, 1 corner step"
+        );
+        assert_eq!(
+            raw.edges
+                .iter()
+                .filter(|e| e.kind == MitreKind::CornerStep)
+                .count(),
+            1,
+            "({d1}, {d2}): one free mitre segment"
+        );
+        let pts = step_points(&raw);
+        let c = if same_points(&pts, &tri(2.0)) {
+            2.0
+        } else if same_points(&pts, &tri(-2.0)) {
+            -2.0
+        } else {
+            panic!("({d1}, {d2}): corner step {pts:?}");
+        };
+        seen.push(c);
+
+        let arr = build_arrangement(&mut k, None, &raw, &ArrangementOptions::default()).unwrap();
+        let mut w = arr.verify_winding_consistency().unwrap();
+        w.sort_unstable();
+        assert_eq!(w, vec![(0, 0), (0, 1)], "({d1}, {d2})");
+        let lbl = label_arrangement(&k, &arr, Some(&raw), &spec).unwrap();
+        assert_eq!(lbl.material_components.len(), 1, "({d1}, {d2})");
+        assert_eq!(lbl.cavity_components.len(), 0, "({d1}, {d2})");
+        assert_eq!(lbl.boundary_shells.len(), 1, "({d1}, {d2})");
+    }
+    assert!(
+        (seen[0] + seen[1]).abs() < 1e-9,
+        "the two directions step on opposite sides: {seen:?}"
+    );
+
+    // Symmetric: both sides split, one quad step between the two free segments.
+    let spec = OffsetSpec::Thicken { d1: -1.0, d2: 1.0 };
+    let raw = build_raw_offset_surface(&k, &mut sheet, &spec, &MitreOptions::default()).unwrap();
+    let report = raw.verify_closed(&k).unwrap();
+    assert!(report.is_closed(), "(-1, 1): {:?}", report.defects);
+    assert_eq!(raw.sheets.len(), 11);
+    assert_eq!(
+        raw.edges
+            .iter()
+            .filter(|e| e.kind == MitreKind::CornerStep)
+            .count(),
+        2,
+        "(-1, 1): a free segment on each side"
+    );
+    let quad = [
+        Point3::new(1.0, 1.0, 10.0),
+        Point3::new(1.0, 1.0, 10.5),
+        Point3::new(-1.0, -1.0, 10.0),
+        Point3::new(-1.0, -1.0, 9.5),
+    ];
+    let pts = step_points(&raw);
+    assert!(same_points(&pts, &quad), "(-1, 1): corner step {pts:?}");
+    let arr = build_arrangement(&mut k, None, &raw, &ArrangementOptions::default()).unwrap();
+    let lbl = label_arrangement(&k, &arr, Some(&raw), &spec).unwrap();
+    assert_eq!(lbl.material_components.len(), 1);
+    assert_eq!(lbl.boundary_shells.len(), 1);
+
+    // Square corner: the rails meet the mitre at one point, as before.
+    let mut square = slanted_l_sheet(&mut k, false);
+    for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0), (-1.0, 1.0)] {
+        let raw = build_raw_offset_surface(
+            &k,
+            &mut square,
+            &OffsetSpec::Thicken { d1, d2 },
+            &MitreOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            raw.verify_closed(&k).unwrap().is_closed(),
+            "square ({d1}, {d2})"
+        );
+        assert_eq!(raw.sheets.len(), 10, "square ({d1}, {d2}): no corner step");
+        assert!(
+            !raw.sheets
+                .iter()
+                .any(|s| matches!(s.role, SheetRole::CornerStep { .. })),
+            "square ({d1}, {d2})"
+        );
+    }
+}
