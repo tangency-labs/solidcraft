@@ -531,6 +531,7 @@ pub use meshbody::mesh_body;
 pub use meshbody::mesh_body_with_fan_diagonals;
 pub use meshbody::mesh_body_with_normals;
 pub use meshbody::reduce_mesh;
+pub use meshbody::reduce_mesh_with_cleanup;
 pub use native::body_from_smlib;
 pub use native::brep_record;
 pub use native::encode_native_body;
