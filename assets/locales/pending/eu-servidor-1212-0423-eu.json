@@ -18,7 +18,7 @@
     "ui.drawing_note.wrap": "Biltze-zabalera",
     "ui.drawing_note.wrap_none": "Bat ere ez",
     "ui.drawing_note.wrap_range": "Biltze-zabalera 1etik 5000ra bitarteko milimetro kopuru bat da, edo hutsik, biltzerik ez izateko.",
-    "ui.print_face_set_not_saved": "{body}: inprimatze-aurpegien multzoa saio honetarako soilik. Gordetzean kanpoan uzten da «Mantendu inprimatze-aurpegiak» (Hobespenak > Orokorra) desaktibatuta dagoen bitartean.",
+    "ui.print_face_set_not_saved": "{body}: inprimatze-aurpegia saio honetarako ezarri da. Gordetzean kanpoan uzten da «Mantendu inprimatze-aurpegiak» (Hobespenak > Orokorra) desaktibatuta dagoen bitartean.",
     "ui.print_faces_not_saved": "{bodies} gorputzen inprimatze-aurpegirik gabe gorde da: «Mantendu inprimatze-aurpegiak» (Hobespenak > Orokorra) desaktibatuta dago."
   }
 }

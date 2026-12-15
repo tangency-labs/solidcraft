@@ -357,8 +357,15 @@ pub struct RouteChecked {
     pub anchors: usize,
     /// How many samples were taken.
     pub samples: usize,
-    /// The route's length at every sample, in mm.
+    /// The straight polyline's length through the anchors at every sample, in mm: the anchors'
+    /// reach, not the cable along its bends (`routed_mm` is that). `length`, `worst`,
+    /// `shortest`, `excess_mm` and `slack_loop` read it.
     pub lengths_mm: Vec<f64>,
+    /// The cable's length along the path the route lays at every sample, in mm, bends included:
+    /// with lengths, the shape solved at the pose (`null` where it did not solve); with corners
+    /// marked `round`, the centreline with them rounded (`null` where the arcs do not fit); with
+    /// neither, the polyline, which is then the route's own path.
+    pub routed_mm: Vec<Option<f64>>,
     /// The route's length envelope over the motion.
     pub length: RouteLength,
     /// The pose where the route is longest.

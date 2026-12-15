@@ -3289,22 +3289,33 @@ fn not_two_lines(sk: &Sketch, q: usize, cmd: &str) -> crate::EngineError {
     let pq = sk.point(q);
     let through =
         |i: usize| pq.is_some_and(|pq| sk.exact_pieces(i).iter().any(|s| s.point_at(s.closest_param(pq)).dist(pq) <= 1e-9 * (1.0 + pq.len())));
-    let at: Vec<usize> = (0..sk.curves.len())
-        .filter(|i| {
-            !sk.is_linked_curve(*i)
-                && !sk.is_ellipse_axis(*i)
-                && sk.curves.get(*i).is_some_and(|c| match c.kind.ends() {
-                    Some((a, b)) => a == q || b == q,
-                    None => c.kind.uses(q) && through(*i),
-                })
+    let reaches = |i: usize| {
+        sk.curves.get(i).is_some_and(|c| match c.kind.ends() {
+            Some((a, b)) => a == q || b == q,
+            None => c.kind.uses(q) && through(i),
         })
-        .collect();
-    let at: Vec<usize> = if at.len() == 2 { at } else { at.into_iter().filter(|i| sk.curves.get(*i).is_some_and(|c| !c.construction)).collect() };
+    };
+    let at: Vec<usize> = (0..sk.curves.len()).filter(|i| !sk.is_linked_curve(*i) && !sk.is_ellipse_axis(*i) && reaches(*i)).collect();
+    let counted: Vec<usize> =
+        if at.len() == 2 { at.clone() } else { at.iter().copied().filter(|i| sk.curves.get(*i).is_some_and(|c| !c.construction)).collect() };
+    // Curves that reach the corner but do not count as its sides, named so the refusal explains them (#31467).
+    let named = |is: Vec<usize>| is.iter().filter_map(|i| sk.curves.get(*i).map(|c| format!("`{}`", c.id))).collect::<Vec<_>>().join(", ");
+    let linked = named((0..sk.curves.len()).filter(|i| sk.is_linked_curve(*i) && !sk.is_ellipse_axis(*i) && reaches(*i)).collect());
+    let construction = named(at.iter().copied().filter(|i| !counted.contains(i)).collect());
+    let mut left_out = String::new();
+    if !linked.is_empty() {
+        let be = if linked.contains(", ") { "are" } else { "is" };
+        left_out += &format!("; {linked} {be} projected from the model and not counted (use Break Link first)");
+    }
+    if !construction.is_empty() {
+        left_out += &format!("; construction {construction} not counted when more than two curves meet here");
+    }
+    let at = counted;
     let lines = at.iter().all(|i| sk.curves.get(*i).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. })));
     match at.into_iter().find(|i| !takes_side(sk, *i, cmd)) {
         Some(wrong) => wrong_side(sk, wrong, cmd),
-        None if !lines => bad(cmd, "the corner must join exactly two curves (or give the two curves as `a` and `b`)"),
-        None => bad(cmd, "the corner must join exactly two lines (or give the two lines as `a` and `b`)"),
+        None if !lines => bad(cmd, format!("the corner must join exactly two curves (or give the two curves as `a` and `b`){left_out}")),
+        None => bad(cmd, format!("the corner must join exactly two lines (or give the two lines as `a` and `b`){left_out}")),
     }
 }
 
@@ -4843,6 +4854,66 @@ fn offset_runs(d: f64, symmetric: bool, distance2: Option<f64>) -> Vec<f64> {
     }
 }
 
+/// A walked chain and its sources, piece for piece.
+type Walk = (Vec<(usize, bool)>, Vec<(String, bool)>);
+
+/// The walked chain without the straight pieces its offset at `d` has no room for (#32535). A
+/// line whose two neighbours' copies meet before its own copy starts is overrun: a short line
+/// across a corner, offset inward by more than it reaches. Its neighbours then meet at their own
+/// crossing and the line has no copy, as a corner is trimmed back to the crossing. A line is
+/// only left out when both neighbours keep a copy of their own and those copies cross, so an
+/// outline too small for the distance as a whole keeps all its pieces and is refused as before.
+/// One line goes at a time, and what is left is looked at again.
+fn without_overrun_lines(sk: &Sketch, order: &[(usize, bool)], sources: &[(String, bool)], closed: bool, d: f64) -> Walk {
+    let (mut order, mut sources) = (order.to_vec(), sources.to_vec());
+    if order.len() != sources.len() {
+        return (order, sources);
+    }
+    loop {
+        let n = order.len();
+        // A closed outline keeps three pieces, an open chain two.
+        if n <= if closed { 3 } else { 2 } {
+            break;
+        }
+        let Some(pieces) = order.iter().map(|(c, f)| offset_piece(sk, *c, *f, d)).collect::<Option<Vec<Piece>>>() else { break };
+        let ends = |p: &Piece| match p {
+            Piece::Line(a, b) => Some((*a, *b)),
+            Piece::Arc(_, _, _, s, e, _) => Some((*s, *e)),
+            Piece::Free(_) => None,
+        };
+        // Where the copies of pieces `i` and `j` meet, when they do.
+        let meet = |i: usize, j: usize| -> Option<Vec2> {
+            let (x, y) = (pieces.get(i)?, pieces.get(j)?);
+            let (e, s0) = (ends(x)?.1, ends(y)?.0);
+            if e.dist(s0) < TOL * 10.0 {
+                return Some(e);
+            }
+            let guess = (e + s0) * 0.5;
+            intersections(&piece_shape(x), &piece_shape(y)).into_iter().min_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)))
+        };
+        let before = |k: usize| if k > 0 { Some(k - 1) } else { closed.then_some(n - 1) };
+        let after = |k: usize| if k + 1 < n { Some(k + 1) } else { closed.then_some(0) };
+        // Whether line `k`'s copy is run over: its joints come out reversed, or meet.
+        let overrun = |k: usize| -> bool {
+            let Some(Piece::Line(a, b)) = pieces.get(k) else { return false };
+            let (Some(i), Some(j)) = (before(k), after(k)) else { return false };
+            matches!((meet(i, k), meet(k, j)), (Some(ja), Some(jb)) if (jb - ja).dot(*b - *a) <= TOL * a.dist(*b))
+        };
+        let gone = (0..n).find(|k| {
+            let (Some(i), Some(j)) = (before(*k), after(*k)) else { return false };
+            overrun(*k)
+                && !overrun(i)
+                && !overrun(j)
+                && i != j
+                && pieces.get(i).zip(pieces.get(j)).is_some_and(|(x, y)| !intersections(&piece_shape(x), &piece_shape(y)).is_empty())
+        });
+        let Some(gone) = gone else { break };
+        order.remove(gone);
+        sources.remove(gone);
+    }
+    (order, sources)
+}
+
 /// Build one side of a chain offset at the signed distance `d`. `order` and `sources` are the
 /// walked chain, computed once before anything is created so a second side walks the same
 /// curves rather than a pool the first side has already grown.
@@ -4867,6 +4938,8 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
         }
         return Ok(Side { distance: d, curves: created.curves, constraints: cons, association: Some(created.association), param: None });
     }
+    // The lines the offset has no room for go first: the offset is of what is left (#32535).
+    let (order, sources) = &without_overrun_lines(sk, order, sources, closed, d);
     let pieces: Vec<Piece> =
         order.iter().map(|(c, f)| offset_piece(sk, *c, *f, d)).collect::<Option<_>>().ok_or_else(|| bad(cmd, "the offset collapses an arc"))?;
     let n = pieces.len();
@@ -5220,6 +5293,11 @@ fn offset_group(
     for dd in runs {
         sides.push(offset_side(sk, cmd, &order, &sources, closed, convex, dd)?);
     }
+    // Every curve of the walk is spoken for, a short line the offset left out too (#32535): the
+    // offset keeps only the lines it copied as its sources, and a left-out line that was picked
+    // would otherwise count as a pick nothing offset.
+    let mut strays = strays;
+    strays.extend(sources.into_iter().map(|(id, _)| id).filter(|id| ids.contains(id)));
     Ok((sides, strays))
 }
 

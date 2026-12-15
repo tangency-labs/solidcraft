@@ -450,11 +450,13 @@ fn later_motion(doc: &Document, model: &Model, vals: &BTreeMap<String, Value>, i
 /// occurrence, or any item [`Document::next_item_id`] gives ids to.
 fn other_item(doc: &Document, id: u64) -> Option<&'static str> {
     let a = &doc.assembly;
+    // The kinds that hold an `ObjectId` are asked for the same number (#1017, stage 2).
+    let object = crate::ids::ObjectId::numbered(id);
     [
         ("a component", doc.components.iter().any(|c| c.id == id)),
         ("an occurrence", doc.occurrences.iter().any(|o| o.id == id)),
-        ("a browser folder", doc.browser_groups.iter().any(|g| g.id == id)),
-        ("a timeline folder", doc.timeline_groups.iter().any(|g| g.id == id)),
+        ("a browser folder", doc.browser_groups.iter().any(|g| g.id == object)),
+        ("a timeline folder", doc.timeline_groups.iter().any(|g| g.id == object)),
         ("a canvas", doc.canvases.iter().any(|c| c.id == id)),
         ("a point cloud", doc.point_clouds.iter().any(|c| c.id == id)),
         ("a note", doc.notes.iter().any(|n| n.id == id)),

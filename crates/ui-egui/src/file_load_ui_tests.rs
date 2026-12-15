@@ -2908,7 +2908,7 @@ fn a_frame_that_does_not_end_is_written_down_once_naming_where_it_is() {
     frame_watch::request_ends(&w.app, was);
     frame_watch::step(&mut w.app, "control jobs");
     frame_watch::end(&mut w.app);
-    assert!(matches!(lines.try_recv(), Ok(Line::Ended { ms }) if ms >= 20), "its end follows its line");
+    assert!(matches!(lines.try_recv(), Ok(Line::Ended { ms, .. }) if ms >= 20), "its end follows its line");
     // No request: the last step that ended.
     frame_watch::begin(&mut w.app);
     frame_watch::step(&mut w.app, "model scene");
@@ -2983,6 +2983,108 @@ fn the_frame_watcher_stops_when_the_window_closes() {
     assert_eq!(lines.try_iter().count(), 0);
 }
 
+/// A frame written down names, when it ends, how long each of its steps took (#32464): its line
+/// was written at the third second, from where it was then, and the rest of the frame may have
+/// gone elsewhere. Only the steps of `STEP_MS` or more are listed. The test moves the window's
+/// clock on instead of waiting, and looks at the frame itself.
+#[test]
+fn a_frame_written_down_lists_its_steps_when_it_ends() {
+    use crate::frame_watch::{self, Line, STEP_MS, STUCK_MS};
+    let mut w = Win::new();
+    // Looks only when this test asks it to.
+    let (watcher, lines) = stuck_watcher(STUCK_MS, 3_600_000);
+    let live = std::sync::Arc::clone(&watcher.live);
+    w.app.frame_watch.watcher = Some(watcher);
+    frame_watch::begin(&mut w.app);
+    frame_watch::step(&mut w.app, "background ticks");
+    frame_watch::enters(&mut w.app, "control jobs");
+    crate::test_support::skip_wall_clock(5_000.0);
+    assert!(live.look(live.began().unwrap() + STUCK_MS, 0));
+    let Ok(Line::Stuck { what, .. }) = lines.try_recv() else { panic!("the frame is written down") };
+    assert_eq!(what, "in the step \"control jobs\" (idle)");
+    frame_watch::step(&mut w.app, "control jobs");
+    // Most of the frame goes by in a later step.
+    crate::test_support::skip_wall_clock(65_000.0);
+    frame_watch::step(&mut w.app, "display refinement");
+    frame_watch::end(&mut w.app);
+    let Ok(Line::Ended { steps, .. }) = lines.try_recv() else { panic!("its end follows its line") };
+    let at = |name: &str| steps.iter().position(|(n, _)| *n == name);
+    let (Some(control), Some(refinement)) = (at("control jobs"), at("display refinement")) else { panic!("{steps:?}") };
+    assert!(control < refinement, "{steps:?}");
+    assert!(steps[control].1 >= 5_000 && steps[refinement].1 >= 65_000, "{steps:?}");
+    assert!(steps.iter().all(|(_, ms)| *ms as f64 >= STEP_MS), "only the long steps: {steps:?}");
+    w.app.frame_watch.watcher = None;
+    assert_eq!(lines.try_iter().count(), 0);
+    // How the app's log writes it.
+    let ended = Line::Ended { ms: 70151, steps: vec![("control jobs", 5120), ("display refinement", 64900)] };
+    assert_eq!(ended.text(), "that frame ended after 70151 ms: control jobs 5120 ms, display refinement 64900 ms");
+    assert_eq!(Line::Ended { ms: 3500, steps: Vec::new() }.text(), "that frame ended after 3500 ms");
+}
+
+/// A frame written down that goes on is written down again once it is somewhere else, at most
+/// once every `RETELL_MS` (#32464): a frame that never ends is placed where it last was, in the
+/// app's log and the crash journal. One that stays in one place writes nothing more. The test
+/// looks at the frame itself, at the times it names.
+#[test]
+fn a_frame_written_down_is_written_down_again_where_it_goes() {
+    use crate::frame_watch::{self, Line, RETELL_MS, STUCK_MS};
+    let mut w = Win::new();
+    // Looks only when this test asks it to.
+    let (watcher, lines) = stuck_watcher(STUCK_MS, 3_600_000);
+    let live = std::sync::Arc::clone(&watcher.live);
+    w.app.frame_watch.watcher = Some(watcher);
+    frame_watch::begin(&mut w.app);
+    frame_watch::enters(&mut w.app, "control jobs");
+    let (req, _reply) = crate::control::ControlRequest::new("engine.batch", json!({"steps": []}));
+    let was = frame_watch::request_begins(&w.app, &req);
+    let began = live.began().unwrap();
+    let told = began + STUCK_MS;
+    assert!(live.look(told, 0));
+    assert!(matches!(lines.try_recv(), Ok(Line::Stuck { what, .. }) if what == "running engine.batch (in the step \"control jobs\", idle)"));
+    // Still in the same place: nothing more.
+    assert!(!live.look(told + RETELL_MS, 0));
+    // The request is over and the frame is in a later step.
+    frame_watch::request_ends(&w.app, was);
+    frame_watch::step(&mut w.app, "control jobs");
+    frame_watch::step(&mut w.app, "display refinement");
+    assert!(live.look(told + RETELL_MS, 0));
+    let Ok(Line::Stuck { what, ms }) = lines.try_recv() else { panic!("written down again") };
+    assert_eq!(what, "after the step \"display refinement\" (idle)");
+    assert_eq!(ms, STUCK_MS + RETELL_MS);
+    // Somewhere else again: not before `RETELL_MS` after that line.
+    frame_watch::step(&mut w.app, "model scene");
+    assert!(!live.look(told + 2 * RETELL_MS - 1, 0));
+    assert!(live.look(told + 2 * RETELL_MS, 0));
+    assert!(matches!(lines.try_recv(), Ok(Line::Stuck { what, .. }) if what == "after the step \"model scene\" (idle)"));
+    frame_watch::end(&mut w.app);
+    assert!(matches!(lines.try_recv(), Ok(Line::Ended { .. })));
+    // The next frame starts afresh: written down once it has run the time, not before.
+    frame_watch::begin(&mut w.app);
+    frame_watch::step(&mut w.app, "model scene");
+    let began = live.began().unwrap();
+    assert!(!live.look(began + STUCK_MS - 1, 0));
+    assert!(live.look(began + STUCK_MS, 0));
+    assert!(matches!(lines.try_recv(), Ok(Line::Stuck { what, .. }) if what == "after the step \"model scene\" (idle)"));
+    frame_watch::end(&mut w.app);
+    w.app.frame_watch.watcher = None;
+    assert_eq!(lines.try_iter().count(), 1, "the second frame's end");
+}
+
+/// The window's frame runs from the start of its logic to the end of its UI (#32464): the work
+/// before the logic's ticks and after the panels are steps of the frame, so a frame stuck there is
+/// written down too.
+#[test]
+fn a_window_frame_runs_from_its_logic_to_the_end_of_its_ui() {
+    let mut w = Win::new();
+    for _ in 0..3 {
+        w.frame(vec![]);
+        let names: Vec<&str> = w.app.frame_watch.steps().iter().map(|(n, _)| *n).collect();
+        assert_eq!(names.first(), Some(&"before the ticks"), "{names:?}");
+        assert!(names.ends_with(&["the rest of the frame", "after the UI"]), "{names:?}");
+        assert!(names.contains(&"control jobs"), "{names:?}");
+    }
+}
+
 /// Measurement (#29140), run with `--include-ignored`: a frame held past the time is written down
 /// while it is held, by the app's own watcher times; a frame that ends pays the watcher's
 /// bookkeeping only. Alternates frames without and with a watcher, so both sides see the same
@@ -3049,4 +3151,62 @@ fn measure_the_frame_watcher() {
     println!("MEASURE bookkeeping_ns_per_frame without={book_off:.0} with={book_on:.0}");
     println!("MEASURE window_frame_us without={frame_off:.0} with={frame_on:.0}");
     println!("MEASURE lines_written_by_ending_frames={written}");
+}
+
+/// Each file kind opens at its own starting point (owner, 2026-12-10), the extension alone
+/// deciding: a `.scasm` in Assemble mode, a `.scprt` in modelling on the MODEL tab, a `.scdwg` on
+/// its drawing's sheet, and a `.sc` as before. Nothing is locked by kind: Finish Assemble leaves
+/// the mode and the assembly takes geometry commands like any design.
+#[test]
+fn each_file_kind_opens_at_its_own_starting_point() {
+    let dir = scratch("file-kind-start");
+    let save = |name: &str| {
+        let path = dir.join(name).to_string_lossy().into_owned();
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        if name.ends_with(".scprt") {
+            s.execute("drawing.create", &json!({})).unwrap();
+            s.execute("drawing.save_file", &json!({"path": dir.join("plate.scdwg").to_string_lossy()})).unwrap();
+            s.execute("file.save", &json!({})).unwrap();
+        }
+        path
+    };
+    let (plain, part, assembly) = (save("plain.sc"), save("plate.scprt"), save("frame.SCASM"));
+    let drawing = dir.join("plate.scdwg").to_string_lossy().into_owned();
+    let open = |path: &str| {
+        let mut w = Win::new();
+        w.app.home.open = false;
+        // Left on another tab, as the design before it may leave the ribbon.
+        w.app.ui.tab = "INSPECT".into();
+        w.app.open_path_async(path);
+        frames_until(&mut w, "the open finishes", |app| !app.file_load.busy());
+        for _ in 0..3 {
+            w.frame(vec![]);
+        }
+        w
+    };
+
+    let w = open(&plain);
+    assert!(!w.app.session.assembling() && !crate::drawing_workspace::active(&w.app), "a .sc starts as before");
+    assert_eq!(w.app.ui.tab, "INSPECT", "a .sc keeps the tab it found");
+
+    let w = open(&part);
+    assert!(!w.app.session.assembling() && !crate::drawing_workspace::active(&w.app));
+    assert_eq!(w.app.ui.tab, "MODEL", "a part starts modelling");
+
+    let mut w = open(&assembly);
+    assert!(w.app.session.assembling(), "an assembly starts in Assemble mode, whatever the extension's case");
+    assert_eq!(w.app.ui.tab, crate::workspace::ASSEMBLE_MODE_TAB);
+    w.app.run("assemble.finish", json!({})).unwrap();
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert_eq!(w.app.ui.tab, "ASSEMBLE", "Finish goes back to the ASSEMBLE tab");
+    w.app.run("solid.box", json!({"length": 2, "width": 2, "height": 2})).expect("nothing is locked by kind");
+
+    let w = open(&drawing);
+    assert!(crate::drawing_workspace::active(&w.app) && w.app.session.open_drawing.is_some(), "a drawing file starts on its sheet");
+    assert!(!w.app.session.assembling());
+    let _ = std::fs::remove_dir_all(&dir);
 }

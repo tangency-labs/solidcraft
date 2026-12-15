@@ -8,9 +8,15 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// The oriented plane each face of `body` lies on (in face order), from its record: the
-/// surface's plane, its normal turned with the face; none for a face on any other surface.
+/// The oriented plane each face of `body` lies on (in face order): the surface's plane, its
+/// normal turned with the face; none for a face on any other surface. From its record, or for a
+/// body another kernel holds, from what its kernel gives of each face (its exact surface and
+/// which way it faces: [`Body::face_exact`], [`Body::face_sense`]), so no record of it is made.
 pub(super) fn actual_planes(body: &Body) -> Result<Vec<Option<Plane>>> {
+    if body.held_body().is_some() {
+        // A face whose side is not given faces with its surface, as a face no shell lists does.
+        return Ok((0..body.face_count()).map(|f| oriented_plane(&body.face_exact(f)?.surface, body.face_sense(f).unwrap_or(true))).collect());
+    }
     let record = body.kernel_record();
     let mut forward = vec![true; record.faces.len()];
     for shell in &record.shells {
@@ -22,24 +28,23 @@ pub(super) fn actual_planes(body: &Body) -> Result<Vec<Option<Plane>>> {
             }
         }
     }
+    Ok(record.faces.iter().zip(forward).map(|(face, forward)| oriented_plane(&face.surface, forward)).collect())
+}
+
+/// The plane of `surface`, its normal turned when the face using it is not `forward`; none for a
+/// surface that is not a plane, or a plane whose frame is not finite or has no area.
+fn oriented_plane(surface: &Surface, forward: bool) -> Option<Plane> {
     let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
-    Ok(record
-        .faces
-        .iter()
-        .zip(forward)
-        .map(|(face, forward)| {
-            let (o, u, w) = match face.surface {
-                Surface::Plane { origin, u_axis, v_axis } => (v(origin), v(u_axis), v(v_axis)),
-                Surface::PlaneThrough { origin, u_point, v_point } => (v(origin), v(u_point) - v(origin), v(v_point) - v(origin)),
-                _ => return None,
-            };
-            if !o.is_finite() || !u.is_finite() || !w.is_finite() || u.cross(w).len() <= u.len() * w.len() * 1e-8 {
-                return None;
-            }
-            // A reversed face faces against its surface's normal.
-            if forward { Plane::new(o, u, w) } else { Plane::new(o, w, u) }
-        })
-        .collect())
+    let (o, u, w) = match *surface {
+        Surface::Plane { origin, u_axis, v_axis } => (v(origin), v(u_axis), v(v_axis)),
+        Surface::PlaneThrough { origin, u_point, v_point } => (v(origin), v(u_point) - v(origin), v(v_point) - v(origin)),
+        _ => return None,
+    };
+    if !o.is_finite() || !u.is_finite() || !w.is_finite() || u.cross(w).len() <= u.len() * w.len() * 1e-8 {
+        return None;
+    }
+    // A reversed face faces against its surface's normal.
+    if forward { Plane::new(o, u, w) } else { Plane::new(o, w, u) }
 }
 
 /// The resolution two planar supports are compared at: SMLib's own, by which it calls two planes

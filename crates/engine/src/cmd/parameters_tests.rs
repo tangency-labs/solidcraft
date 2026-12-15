@@ -2319,3 +2319,79 @@ mod param_lookup {
         }
     }
 }
+
+/// A length that adds a bare number to a parameter (`w + 1`) keeps its size through a change of
+/// the design's units, as a plain `w` and `10/2` do: the bare number is 1 mm in a millimetre
+/// design and was 1 in once the design read inches, so the part grew.
+#[test]
+fn a_length_that_adds_a_bare_number_keeps_its_size_through_a_unit_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w + 2", "width": "w * 2 - 1", "height": "(w + 1) / 2"}));
+    let before = volume(&mut s);
+    assert!(rel(before, 10.0 * 15.0 * 4.5) < 1e-9, "{before}");
+    for unit in ["in", "cm", "mm"] {
+        run(&mut s, "document.units", json!({"units": unit}));
+        assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
+        let reopened = &mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(rel(volume(reopened), before) < 1e-9, "{unit} reopened");
+    }
+    // A number that scales is not given a unit: it would make an area.
+    let lengths: Vec<String> = s.doc.features.iter().flat_map(|f| f.kind.inputs().into_iter().map(|(_, e, _)| e.to_string())).collect();
+    assert!(lengths.iter().any(|e| e.contains("w * 2")), "{lengths:?}");
+}
+
+/// The rewrite holds in every unit a design can be in, not only mm and in: a bare number left in
+/// a call (`max(30 mm, 1)`) reads 1 m in a metre design, so such a length is left as typed. A
+/// signed multiplier (`w * -2`) is a multiplier, so the number added beside it gets its unit.
+#[test]
+fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
+    let w = |name: &str| match name {
+        "w" => Ok(solidcraft_doc::expr::Value::length(8.0)),
+        _ => Err(solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`"))),
+    };
+    let rewritten = |e: &str| solidcraft_doc::expr::with_unit_on_added_numbers(e, "mm", 1.0, &w);
+    assert_eq!(rewritten("w + 1 + max(30 mm, 1)"), None);
+    assert_eq!(rewritten("max(w, 1) + 2"), None);
+    assert_eq!(rewritten("w + 2*3"), None);
+    assert_eq!(rewritten("w * -2 + 20").as_deref(), Some("w * -2 + 20 mm"));
+    assert_eq!(rewritten("w + max(30 mm, w * 2) + 1").as_deref(), Some("w + max(30 mm, w * 2) + 1 mm"));
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w * -2 + 20", "width": "w + 2", "height": "w + max(30 mm, w * 2) + 1"}));
+    let before = volume(&mut s);
+    assert!(rel(before, 4.0 * 10.0 * 39.0) < 1e-9, "{before}");
+    for unit in ["m", "ft", "cm", "in", "mm"] {
+        run(&mut s, "document.units", json!({"units": unit}));
+        assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
+    }
+}
+
+/// #9015: a feature command checks a size as the rebuild reads it. In an inch design with `w`
+/// at 0.2 in, `1 - w` is 0.8 in, not 1 mm less 5.08 mm.
+#[test]
+fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
+    let boxed = || {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+        run(&mut s, "parameters.add", json!({"name": "v", "expression": "1 mm"}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 1, "corner": [0, 0, 0]}));
+        s
+    };
+    for (command, params) in [
+        // A 0.1965 in (4.99 mm) drill for an M6 thread.
+        ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "diameter": "w - 0.0035"})),
+        ("solid.vertex_chamfer", json!({"vertices": [[101.6, 101.6, 25.4]], "distance": "1 - w"})),
+        ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "thread_depth": "1 - w"})),
+        // A formula naming no parameter reads its bare numbers in inches too: 0.1965 in again.
+        ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "diameter": "0.1965 + 0"})),
+        // The size is checked as the rebuild reads it: 1 in less 1 mm, not 1 mm less 1 mm (division by zero).
+        ("solid.vertex_chamfer", json!({"vertices": [[101.6, 101.6, 25.4]], "distance": "1 mm + 1 mm * 1 mm / (1 - v)"})),
+    ] {
+        let mut s = boxed();
+        run(&mut s, command, params.clone());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command} {params}");
+    }
+}
