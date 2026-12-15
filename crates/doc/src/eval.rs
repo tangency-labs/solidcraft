@@ -4110,6 +4110,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     rolled_back.hash(&mut h);
     vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
     let cached = hash_feature_json(f, steps, &mut h);
+    if f.touching == crate::Touching::Separate && feature_operation(f).unwrap_or_else(|| feature_op(f).0) == Operation::Join {
+        // The evaluator now finds unrecorded contacts on exact faces, including a spoke's
+        // line tangency to a hub. Rebuild saved joins that used the mesh candidate search;
+        // the kernel operations themselves have not changed.
+        "separate-touching-exact-faces".hash(&mut h);
+    }
     // An import read, and a Repair evaluated, with the tolerance heal off are other results.
     if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
         ("tolerance heal", "off").hash(&mut h);
@@ -37556,6 +37562,43 @@ mod kept_refused_tests {
 #[cfg(test)]
 mod fingerprint_tests {
     use super::*;
+
+    #[test]
+    fn unrecorded_touches_versions_separate_joins() {
+        let mut doc = Document::new("exact contacts");
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: crate::point_expr(Vec3::ZERO),
+                    length: "52".into(),
+                    width: "2".into(),
+                    height: "2.5".into(),
+                    operation: Operation::Join,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        let mut f = doc.feature(id).unwrap().clone();
+        let steps = ImportDigests::default();
+        for touching in [crate::Touching::Separate, crate::Touching::OneBody] {
+            f.touching = touching;
+            // Historical fingerprint for a constant box: no parameter values or other
+            // feature-specific revisions. Only a separate join needs the new revision.
+            let mut old = std::collections::hash_map::DefaultHasher::new();
+            0u64.hash(&mut old);
+            false.hash(&mut old);
+            None::<u64>.hash(&mut old);
+            feature_json(&f, &steps).hash(&mut old);
+            let current = fingerprint(&doc, 0, &f, &BTreeMap::new(), false, &steps);
+            if touching == crate::Touching::Separate {
+                assert_ne!(current, old.finish());
+            } else {
+                assert_eq!(current, old.finish());
+            }
+        }
+    }
 
     /// A parameter's mass power is part of the fingerprint of a feature that uses it (#4811), and
     /// a value without one is fingerprinted exactly as before masses existed, so the fingerprints
