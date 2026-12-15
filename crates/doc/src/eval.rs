@@ -5333,9 +5333,10 @@ fn mirror_source_holds_torus(doc: &Document, f: &Feature, st: &ModelState) -> bo
     let FeatureKind::Mirror { features, bodies, .. } = &f.kind else { return false };
     let named: Vec<String> = crate::plain::<String, _>(bodies);
     let made: Vec<u64> = if bodies.is_empty() { replayed_sources(doc, features).iter().map(|g| g.id).collect() } else { Vec::new() };
-    st.bodies.iter().filter(|b| named.contains(&b.name) || made.contains(&b.feature)).any(|b| {
-        (0..b.body.face_count()).any(|i| matches!(kernel::face_surface(&b.body, i), Some(kernel::FaceSurface::Torus { .. })))
-    })
+    st.bodies
+        .iter()
+        .filter(|b| named.contains(&b.name) || made.contains(&b.feature))
+        .any(|b| (0..b.body.face_count()).any(|i| matches!(kernel::face_surface(&b.body, i), Some(kernel::FaceSurface::Torus { .. }))))
 }
 
 /// [`chain_fingerprint`] before the salts that need the model's bodies.

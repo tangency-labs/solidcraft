@@ -1778,7 +1778,8 @@ fn a_saved_mirrored_bend_is_drawn_exact_once_opened() {
     run(&mut s, "solid.mirror", json!({"bodies": ["Bend"], "plane": {"origin": [-30, 0, 0], "normal": [1, 0, 0]}, "combine": false}));
     let mut saved = s.model.saved(&s.doc).expect("saved model");
     let open = |saved: &solidcraft_doc::SavedModel| {
-        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(saved)).expect("write .sc");
+        let bytes =
+            solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(saved)).expect("write .sc");
         let (doc, cached) = solidcraft_io::read_design_with_model(&bytes).expect("read .sc");
         let cached = cached.expect("the cache is current");
         Session::opened_at_validating_with_repairs(doc, Some(&cached), None, solidcraft_kernel::Validation::default()).0

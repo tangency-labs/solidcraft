@@ -12738,12 +12738,8 @@ fn mirror_fingerprint_before_salt(doc: &Document, id: u64, model: &Model) -> u64
 }
 
 fn torus_at_x10(doc: &mut Document) {
-    let kind = FeatureKind::Torus {
-        center: point_expr(Vec3::new(10.0, 0.0, 4.0)),
-        major: "40".into(),
-        minor: "12".into(),
-        operation: Operation::NewBody,
-    };
+    let kind =
+        FeatureKind::Torus { center: point_expr(Vec3::new(10.0, 0.0, 4.0)), major: "40".into(), minor: "12".into(), operation: Operation::NewBody };
     doc.add_feature(kind, None).unwrap();
 }
 
