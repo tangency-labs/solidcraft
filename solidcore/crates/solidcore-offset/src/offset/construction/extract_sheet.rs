@@ -62,7 +62,7 @@ use solidcore_kernel::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 use super::arrangement::{build_arrangement, Arrangement};
 use super::extract::{
-    extract_material, finish_extracted, set_void_flags, ConstructionOptions, ExtractOptions,
+    extract_material_mapped, finish_extracted, set_void_flags, ConstructionOptions, ExtractOptions,
 };
 use super::labels::{label_arrangement, LabelledArrangement};
 use super::mitres::{
@@ -704,7 +704,8 @@ fn d_side_pieces(
 ///
 /// 1. the `d`-side pieces of `∂M` are found, each with its source face, and checked: every face
 ///    of `source` keeps a piece (i) and every kept piece faces as its sheet does (ii);
-/// 2. `∂M` is extracted (`extract_material`) and every face but the kept pieces removed;
+/// 2. `∂M` is extracted (`extract_material_mapped`, `set_void_flags`) and every face but the
+///    kept pieces removed;
 /// 3. an open result (an edge on one face) bounds no material: its one region is void, and
 ///    each face whose surface's normal runs against its source face's side is turned over, so
 ///    every face faces as its source does; a closed set's offset shell has its void flags set
@@ -743,7 +744,8 @@ pub fn extract_sheet(
         }
     }
 
-    let (mut brep, copy_map) = extract_material(k, arrangement, labelled)?;
+    let (mut brep, copy_map) = extract_material_mapped(k, arrangement, labelled)?;
+    set_void_flags(k, &mut brep)?;
     let mut keep: Vec<(FaceId, KeptPiece)> = Vec::new();
     let mut drop: Vec<FaceId> = Vec::new();
     for f in bp1::faces(&brep, None)? {

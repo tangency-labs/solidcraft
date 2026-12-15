@@ -227,34 +227,24 @@ fn canonicalize_planar_face(
 /// Returns [`OffsetFailure::ShellLeavesNoCavity`] (`SM_ERR_INVALID_INPUT`) if `labelled` has no
 /// material cells, [`OffsetFailure::Defect`] if the extracted boundary fails region coloring or
 /// manifoldness, or propagates kernel geometry/topology errors.
-pub fn extract_solid(
+/// Copies [`Arrangement::complex`] and removes all non-`Material` regions via
+/// [`bp5::make_manifold`].
+pub(super) fn extract_material(
     k: &mut Kernel,
     arrangement: &Arrangement,
     labelled: &LabelledArrangement,
-    options: &ExtractOptions,
 ) -> Result<Brep> {
-    let (mut brep, _) = extract_material(k, arrangement, labelled)?;
-    finish_extracted(k, &mut brep, *options, None)?;
-
-    brep.refresh_cached_topology();
-    if !brep_is_manifold_solid(&brep)? {
-        return Err(failed(OffsetFailure::Defect {
-            why: "extracted boundary failed manifold solid verification",
-        }));
-    }
-
-    Ok(brep)
+    extract_material_mapped(k, arrangement, labelled).map(|(brep, _)| brep)
 }
 
-/// Steps 1 to 3 of [`extract_solid`]: the copy of [`Arrangement::complex`] reduced to the
-/// boundary `∂M` of its material cells, with its void flags set, and the map from the copy's
-/// entities back to the complex's (the joined sheet offset's `extract_sheet` reads its pieces
-/// through it).
+/// [`extract_material`] with the map from the copy's entities back to the complex's: the
+/// joined sheet offset's `extract_sheet` (tangency-labs/solidcraft#32027) reads its pieces
+/// through it.
 ///
 /// # Errors
 ///
-/// As [`extract_solid`], but for its manifold check.
-pub(super) fn extract_material(
+/// As [`extract_material`].
+pub(super) fn extract_material_mapped(
     k: &mut Kernel,
     arrangement: &Arrangement,
     labelled: &LabelledArrangement,
@@ -309,18 +299,10 @@ pub(super) fn extract_material(
     }
 
     bp5::make_manifold(k, &mut brep, Some(&material_copy_regions), false)?;
-
-    set_void_flags(k, &mut brep)?;
     Ok((brep, copy_map))
 }
 
-/// Step 3 of [`extract_solid`]: the unbounded region found and made the infinite one, and the
-/// void flags set alternating from it (material inside each closed shell, void outside).
-///
-/// # Errors
-///
-/// [`OffsetFailure::Defect`] when the faces do not alternate cleanly between material and
-/// void; kernel topology errors.
+/// Resets the unbounded infinite region and assigns alternating void flags for sealed voids.
 pub(super) fn set_void_flags(k: &mut Kernel, brep: &mut Brep) -> Result<()> {
     if bp1::regions(brep, None)?.len() > 1 {
         let prev_edit = brep.editing_enabled();
@@ -346,18 +328,11 @@ pub(super) fn set_void_flags(k: &mut Kernel, brep: &mut Brep) -> Result<()> {
         }));
     }
     bp5::set_alternating_void_flags(brep)?;
-
     Ok(())
 }
 
-/// The finishing steps of an extraction ([`extract_solid`], and the joined sheet offset's
-/// `extract_sheet`): planar faces put on exact planes, redundant arrangement splits merged
-/// (but for `keep_edges`), and edges between analytic faces made exact, each as `options`
-/// asks.
-///
-/// # Errors
-///
-/// Propagates kernel geometry/topology errors and cancellation.
+/// Canonicalizes planar faces, removes redundant arrangement splits (preserving `keep_edges`),
+/// and restores exact analytic intersection curves on boundary edges.
 pub(super) fn finish_extracted(
     k: &mut Kernel,
     brep: &mut Brep,
@@ -393,7 +368,42 @@ pub(super) fn finish_extracted(
         })?;
     }
 
+    brep.refresh_cached_topology();
     Ok(())
+}
+
+/// Extracts the manifold boundary `∂M` of all [`CellLabel::Material`] cells from `arrangement`
+/// and `labelled` without sampling or Boolean subtraction.
+///
+/// Steps performed:
+/// 1. Copies [`Arrangement::complex`] and removes non-material regions via [`extract_material`].
+/// 2. Resets the unbounded infinite region and assigns alternating void flags for sealed voids
+///    via [`set_void_flags`].
+/// 3. Optionally canonicalizes planar faces, removes redundant split edges/vertices, and makes
+///    edges on analytic faces exact via [`finish_extracted`].
+/// 4. Verifies [`brep_is_manifold_solid`] before returning the extracted `Brep`.
+///
+/// # Errors
+///
+/// Returns [`OffsetFailure::ShellLeavesNoCavity`] (`SM_ERR_INVALID_INPUT`) if `labelled` has no
+/// material cells, [`OffsetFailure::Defect`] if the extracted boundary fails region coloring or
+/// manifoldness, or propagates kernel geometry/topology errors.
+pub fn extract_solid(
+    k: &mut Kernel,
+    arrangement: &Arrangement,
+    labelled: &LabelledArrangement,
+    options: &ExtractOptions,
+) -> Result<Brep> {
+    let mut brep = extract_material(k, arrangement, labelled)?;
+    set_void_flags(k, &mut brep)?;
+    finish_extracted(k, &mut brep, *options, None)?;
+    if !brep_is_manifold_solid(&brep)? {
+        return Err(failed(OffsetFailure::Defect {
+            why: "extracted boundary failed manifold solid verification",
+        }));
+    }
+
+    Ok(brep)
 }
 
 /// Runs the complete unified construction S1 -> S2 -> S3 -> S4 -> S5 (`tangency-labs/solidcraft#13827`)
