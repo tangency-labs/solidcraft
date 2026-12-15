@@ -10129,7 +10129,7 @@ fn trimmed_dimensioned_ellipse_profile_and_round_trip() {
     // Under x = A cos(t), y = B sin(t), the area below a horizontal chord
     // of half-width h is A B (pi/2 + acos(h/A) + (h/A) sqrt(1-(h/A)^2)).
     let ratio = 10.0_f64 / 17.5;
-    let area = 175.0 * (std::f64::consts::FRAC_PI_2 + ratio.det_acos() + ratio * (1.0 - ratio * ratio).det_sqrt());
+    let area = 175.0 * (std::f64::consts::FRAC_PI_2 + ratio.det_acos() + ratio * cad_geom::det::sqrt(1.0 - ratio * ratio));
     s = Session::new(restored);
     run(&mut s, "features.extrude", json!({"sketch": "S", "depth": 5}));
     let actual = run(&mut s, "model.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();

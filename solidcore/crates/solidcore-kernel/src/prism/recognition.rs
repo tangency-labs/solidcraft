@@ -18,6 +18,7 @@ pub trait RecognitionVector {
     fn is_finite(&self) -> bool;
     fn cross(self, rhs: Self) -> f64;
     fn length_hypot(self) -> f64;
+    #[must_use]
     fn perp(self) -> Self;
     fn angle(self) -> f64;
     fn dist(self, rhs: Self) -> f64;

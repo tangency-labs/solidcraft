@@ -5742,7 +5742,7 @@ fn an_elliptical_quarter_is_an_exact_ellipse_edge() {
         a: p(15.0, 0.0),
         apex: p(15.0, 10.0),
         b: p(0.0, 10.0),
-        w: std::f64::consts::FRAC_1_SQRT_2,
+        w: FRAC_1_SQRT_2,
     };
     let curve = curve_on_frame(&k, &xy(), 0.0, &seg).unwrap();
     assert!(matches!(curve.kind(), CurveKind::Ellipse(_)));
