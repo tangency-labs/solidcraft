@@ -6625,8 +6625,8 @@ mod tests {
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"body": "Stop", "point": [20, 5, 0]}}));
         assert!((area(&s, "Sheet") - 200.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
         let old = saved_before(&s, &|o| {
-            assert!(o["up_to"].get("point").is_some(), "{o:?}");
-            o["up_to"]["point"] = json!([20.0, 5.0, 0.0]);
+            assert!(o["up_to"]["face"].get("point").is_some(), "{o:?}");
+            o["up_to"]["face"]["point"] = json!([20.0, 5.0, 0.0]);
         });
         assert!((area(&old, "Sheet") - 200.0).abs() < 1e-6, "the face read where it was picked: {}", area(&old, "Sheet"));
 
