@@ -23,8 +23,8 @@
 //!   degree elevation of a line), the source's net and knots kept bit for bit. It is the rule
 //!   the other tools already keep: a plane, a cylinder or cone along its axis, and an open
 //!   sketch curve's end tangent all run on straight.
-//! - **How far:** from `R`, the diagonal of the box holding the region and the surface,
-//!   doubling until the continuation's far side is proved outside the box holding both the
+//! - **How far:** from a 64th of `R`, the diagonal of the box holding the region and the
+//!   surface, doubling until the continuation's far side is proved outside the box holding both the
 //!   region and the source: the control points of a thin piece along it, cut along the side
 //!   until each piece's box misses that box (an axis plane apart from it). Every ruling starts
 //!   inside that box, and a box is convex, so past its far end a ruling never comes back:
@@ -59,6 +59,7 @@ use crate::mass::integrator::properties::region_material;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::offset::construction::sheets::{certify_regular, Regularity};
 use crate::query::brep::BrepClassifier;
+use crate::query::face::calculate_bounding_box;
 use crate::query::face::p1::point_inside_face;
 use crate::surface::extend::SideExtension;
 use crate::surface::extend::{Continuity, ExtendRefusal};
@@ -75,6 +76,12 @@ pub const MAX_DEPTH: usize = 8;
 
 /// Rulings a fold is looked for on, across a piece not proved regular.
 const FOLD_RULINGS: usize = 9;
+
+/// How many halvings of `R` the continuation's distance starts at ([`continued_across`]).
+const START_HALVINGS: usize = 6;
+
+/// `2^START_HALVINGS`.
+const START_DIVISOR: f64 = 64.0;
 
 /// The runs an edge is cut into to ask whether it lies on the tool beside where a side meets it
 /// (`edge_on`).
@@ -136,6 +143,21 @@ pub struct Target<'a> {
     pub faces: &'a [FaceId],
     /// Whether the B-rep is a solid whose inside counts.
     pub solid: bool,
+}
+
+/// The box of faces `faces` of `brep`, the region a continuation has to leave; `None` for no
+/// faces.
+///
+/// # Errors
+///
+/// Those of the faces' boxes.
+pub fn faces_box(k: &Kernel, brep: &mut Brep, faces: &[FaceId]) -> Result<Option<Extent3d>> {
+    let mut region: Option<Extent3d> = None;
+    for &f in faces {
+        let bx = calculate_bounding_box(k, &mut *brep, f, false)?;
+        region = Some(region.map_or(bx, |r| r.union(&bx)));
+    }
+    Ok(region)
 }
 
 /// How many times a reach of `reach` doubles before its rounding passes `tol`: the least `n`
@@ -434,8 +456,11 @@ pub fn continued_across(
         .max(net.degree(SurfParamType::V))
         .max(1);
     let budget = 0.25 * tol / p as f64;
-    let mut distance = reach;
-    for _ in 0..doublings(reach, budget) {
+    // From a 64th of `R`, so the distance taken is within twice the least that leaves: every
+    // distance past the exit makes the same cut, and the shortest keeps the strip's net
+    // nearest the source's (a long one can make a net SMLib refuses as doubling back).
+    let mut distance = reach / START_DIVISOR;
+    for _ in 0..doublings(reach, budget) + START_HALVINGS {
         let e = match s.extended_sides(k, sides, Continuity::Ruled, distance) {
             Ok(e) => e,
             Err(SolidError::ExtendRefused {
@@ -523,7 +548,7 @@ fn strip(source: &Extent2d, dom: &Extent2d, side: BoxSide) -> Extent2d {
 
 /// `b` cut in two halves across its longer side in parameters (`along_u`: across u only).
 fn halves(b: &Extent2d, along_u: Option<bool>) -> [Extent2d; 2] {
-    let cut_u = along_u.unwrap_or(b.u_max() - b.u_min() >= b.v_max() - b.v_min());
+    let cut_u = along_u.unwrap_or_else(|| b.u_max() - b.u_min() >= b.v_max() - b.v_min());
     if cut_u {
         let m = 0.5 * (b.u_min() + b.u_max());
         [

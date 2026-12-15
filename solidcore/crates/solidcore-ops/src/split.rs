@@ -580,7 +580,7 @@ pub enum Reached {
     /// a bounded one whose sides meet the target only on its rim, or not at all).
     AsItIs,
     /// Continued past the sides that needed it.
-    Continued(FaceTool),
+    Continued(Box<FaceTool>),
     /// A side needs continuing and can't be: why.
     Refused(NotContinued),
 }
@@ -644,16 +644,10 @@ pub fn face_tool(
             Err(_) => return Ok(Ok(Reached::AsItIs)),
         };
         // the target's box: where a continuation has to leave
-        let mut region: Option<solidcore::geom::extent3d::Extent3d> = None;
-        for &f in &picked {
-            let bx = match calculate_bounding_box(k, &mut a, f, false) {
-                Ok(bx) => bx,
-                Err(e) => return Ok(Err(status(e))),
-            };
-            region = Some(region.map_or(bx, |r| r.union(&bx)));
-        }
-        let Some(region) = region else {
-            return Ok(Ok(Reached::AsItIs));
+        let region = match solidcore::surface::reach::faces_box(k, &mut a, &picked) {
+            Ok(Some(region)) => region,
+            Ok(None) => return Ok(Ok(Reached::AsItIs)),
+            Err(e) => return Ok(Err(status(e))),
         };
         let mut sides = sides_meeting(
             k,
@@ -715,11 +709,11 @@ pub fn face_tool(
                 Err(e) => return Ok(Err(e)),
             }
         }
-        Ok(Ok(Reached::Continued(FaceTool {
+        Ok(Ok(Reached::Continued(Box::new(FaceTool {
             pieces,
             whole,
             reach: c.reach,
-        })))
+        }))))
     })?
 }
 

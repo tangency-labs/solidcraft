@@ -1,1 +1,1 @@
-trims a surface by a tool through a mesh
+tells whether a tool crosses a surface, ends on it or stops short of it by a mesh
