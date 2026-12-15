@@ -63,6 +63,8 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::brep::{BrepFaceServices, BrepQuery, SideObject, SidedFaceServices};
+use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::p4::NoObject;
@@ -175,6 +177,203 @@ pub fn outward_plane(k: &Kernel, body: &Brep, f: FaceId) -> Result<(Point3, Vec3
             -normal
         },
     ))
+}
+
+/// The exact analytic surface of a wall continued past a rim (a plane, or a cylinder or
+/// cone), with its outward side facing the exterior of the body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ContinuedWall {
+    /// A planar wall through `origin` with unit outward normal `outward`.
+    Plane {
+        /// A point of the plane.
+        origin: Point3,
+        /// The unit normal facing away from the material.
+        outward: Vec3,
+    },
+    /// A conical wall (a cylinder for `tan_angle = 0`, as [`Implicit::Cone`]) about
+    /// `(origin, axis)`; `material_inside` is true when the body's material lies inside the
+    /// cone (an outer rim) and false when outside (a bore).
+    Cone {
+        /// The point of the axis where the radius is `radius`.
+        origin: Point3,
+        /// The unit axis.
+        axis: Vec3,
+        /// The radius at `origin`.
+        radius: f64,
+        /// The radius gained per length along `axis` (the tangent of the semi-angle).
+        tan_angle: f64,
+        /// Whether the body's material lies inside the cone.
+        material_inside: bool,
+    },
+}
+
+impl ContinuedWall {
+    /// Reads a planar or analytic cylindrical or conical wall of `body` with its outward
+    /// orientation. Returns `Ok(None)` for faces that are neither planar nor an analytic
+    /// cylinder or cone that continues as itself.
+    ///
+    /// # Errors
+    /// Propagates surface, orientation, and evaluation errors.
+    pub fn of(k: &Kernel, body: &Brep, f: FaceId) -> Result<Option<Self>> {
+        let Some(surface) = face::p2::surface(body, f)? else {
+            return Ok(None);
+        };
+        let Some(outer) = face::p2::outer_faceuse(body, f)? else {
+            return Ok(None);
+        };
+        let orientation = crate::topology::edgeuse::p1::faceuse_orientation(body, outer)?;
+        if let Some((origin, normal)) = plane_of(k, surface)? {
+            let outward = if orientation == OrientType::Same {
+                normal
+            } else {
+                -normal
+            };
+            return Ok(Some(Self::Plane { origin, outward }));
+        }
+        if !OffsetSurface::continues_as_itself(surface) {
+            return Ok(None);
+        }
+        let Some(support) = AnalyticSupport::of(surface) else {
+            return Ok(None);
+        };
+        let Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } = support.implicit()
+        else {
+            return Ok(None);
+        };
+        let Ok(axis) = axis.unitize() else {
+            return Ok(None);
+        };
+        let domain = face::p2::uv_domain(body, f)?;
+        let mid = domain.evaluate(0.5, 0.5);
+        let p = surface.evaluate_point(k, mid)?;
+        let n_raw = surface.evaluate_normal(k, mid, Side::Left, Side::Left)?;
+        let outward = if orientation == OrientType::Same {
+            n_raw
+        } else {
+            -n_raw
+        };
+        let v = p - origin;
+        let s = v.dot(axis);
+        let radial = v - axis * s;
+        let dot = radial.dot(outward);
+        // (the face is on the cone's side of positive radius)
+        let here = radius + tan_angle * s;
+        if !(here.is_finite() && here > 0.0) || dot.abs() <= EFF_ZERO {
+            return Ok(None);
+        }
+        Ok(Some(Self::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+            material_inside: dot > 0.0,
+        }))
+    }
+
+    /// Signed distance of `point` into the exterior beyond this wall (positive outside the
+    /// continued wall, negative on the material side).
+    #[must_use]
+    pub fn signed_outward_distance(&self, point: Point3) -> f64 {
+        match *self {
+            Self::Plane { origin, outward } => (point - origin).dot(outward),
+            Self::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+                material_inside,
+            } => {
+                let v = point - origin;
+                let s = v.dot(axis);
+                let r = (v - axis * s).length();
+                let out = (r - (radius + tan_angle * s)) / (1.0 + tan_angle * tan_angle).sqrt();
+                if material_inside {
+                    out
+                } else {
+                    -out
+                }
+            }
+        }
+    }
+
+    /// Unsigned distance of `point` from the infinite continued wall surface.
+    #[must_use]
+    pub fn distance(&self, point: Point3) -> f64 {
+        self.signed_outward_distance(point).abs()
+    }
+}
+
+/// Whether edge `e` of `eb` lies on the infinite continued wall `wall` within `tol`, checked
+/// at five points along the edge (as [`edge_on_surface`] checks a face's surface).
+///
+/// # Errors
+/// [`BlendFailure::OverflowInputMissing`] for an edge without a curve; those of evaluation.
+pub fn edge_on_continued_wall(
+    k: &Kernel,
+    eb: &Brep,
+    e: EdgeId,
+    wall: &ContinuedWall,
+    tol: f64,
+) -> Result<bool> {
+    let curve = edge::curve(eb, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+    let ivl = edge::interval(eb, e)?;
+    let mut on = true;
+    let mut i = 0_u32;
+    while i <= 4 && on {
+        let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
+        i += 1;
+        on = wall.distance(p) <= tol;
+    }
+    Ok(on)
+}
+
+/// Continues a cylindrical or conical wall face `f` of `body` ([`ContinuedWall::Cone`]) along
+/// its axis so its analytic surface domain covers all `points` (plus a small axial margin) as
+/// well as the face itself.
+///
+/// # Errors
+/// Propagates surface continuation and evaluation errors.
+pub fn continued_cone_covering(
+    k: &Kernel,
+    body: &Brep,
+    f: FaceId,
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+    tan_angle: f64,
+    points: &[Point3],
+    tol: f64,
+) -> Result<Surface> {
+    let surface =
+        face::p2::surface(body, f)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+    let domain = face::p2::uv_domain(body, f)?;
+    let p_mid = surface.evaluate_point(k, domain.evaluate(0.5, 0.5))?;
+    let v_mid = p_mid - origin;
+    let s_mid = v_mid.dot(axis);
+    let radial = (v_mid - axis * s_mid).unitize()?;
+    let (mut s_min, mut s_max) = (s_mid, s_mid);
+    for &p in points {
+        let s = (p - origin).dot(axis);
+        s_min = smos_min(s_min, s);
+        s_max = smos_max(s_max, s);
+    }
+    let margin = 0.05 * smos_max(s_max - s_min, 1.0) + 10.0 * tol;
+    let at = |s: f64| origin + axis * s + radial * (radius + tan_angle * s);
+    let targets = [at(s_min - margin), at(s_max + margin)];
+    let continued =
+        crate::blend::fillet_cliff_overflow::continued_surface(k, body, f, &targets, tol)?;
+    if !continued.gap.is_finite() || continued.gap > 10.0 * tol {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::OverflowPointDoesNotDrop(OverflowDrop::ContinuedConeExtent),
+        ));
+    }
+    Ok(continued.surface)
 }
 
 /// `sm_DistanceToSurface`: the distance from `point` to face `f`'s surface: to its plane
@@ -297,6 +496,46 @@ pub fn creases(
         &other,
         &other_domain,
         [true, true],
+        Some(tol),
+        None,
+    )?;
+    let mut out = Vec::new();
+    for (i, curve) in all.curves_3d.iter().enumerate() {
+        if all.curve_types.get(i) == Some(&TsectCurveType::Touching) {
+            continue;
+        }
+        out.push(curve.copy(k)?);
+    }
+    Ok(out)
+}
+
+/// The curves where sheet face `sheet` of `sheet_b` meets an already-continued free surface
+/// `other` over `other`'s natural UV domain, excluding touching points.
+///
+/// # Errors
+/// [`BlendFailure::OverflowInputMissing`] for a sheet face without a surface; those of the
+/// surface intersection.
+pub fn creases_with_surface(
+    k: &Kernel,
+    sheet_b: &mut Brep,
+    sheet: FaceId,
+    other: &Surface,
+    tol: f64,
+) -> Result<Vec<Curve>> {
+    let sheet_surface = face::p2::surface(sheet_b, sheet)?
+        .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?
+        .clone_for_evaluation()?;
+    let sheet_domain = face::p2::uv_domain(sheet_b, sheet)?;
+    let other_domain = other.natural_uv_domain_with_nurb(k)?;
+    let mut sided = SidedFaceServices(vec![BrepFaceServices::new(sheet_b)]);
+    let all = sheet_surface.global_surface_intersect_with_context(
+        k,
+        [Some(SideObject(0, CacheObject::Surface(sheet))), None],
+        &mut sided,
+        &sheet_domain,
+        other,
+        &other_domain,
+        [true, false],
         Some(tol),
         None,
     )?;
@@ -976,11 +1215,84 @@ pub fn extend(
         let curve = &rail.curve;
         let all = curve.natural_interval();
         let classes = classify_free_curve_on_face(k, target, f, curve, all, tol, true)?;
-        for class in classes {
+        let n_classes = classes.len();
+        for (ci, class) in classes.iter().enumerate() {
             if class.mid != PointClassType::Unknown {
                 continue;
             }
-            let run = class.interval;
+            let mut run = class.interval;
+            let mut start_class = class.start;
+            let mut end_class = class.end;
+            // A crease on a continued cliff that meets the rim tangentially (such as a torus
+            // round tangent to the top face) stays within `tol` of the rim edge for a short
+            // tip before the exact rail endpoint, so `classify_free_curve_on_face` marks that
+            // tip as `Edge` on the rim. Absorb leading/trailing rim-edge tips back to the
+            // curve's exact ends so the extension meets the imprinted rim edge without a gap.
+            if let Some(rim) = continued_rim {
+                let on_rim_edge = |(pc, id): (PointClassType, Option<EdgeId>)| match pc {
+                    PointClassType::Edge => id.is_some_and(|edge_id| rim.contains(&edge_id)),
+                    PointClassType::Vertex => true,
+                    _ => false,
+                };
+                if let (PointClassType::Edge, Some(e)) = start_class {
+                    if rim.contains(&e) && ci > 0 {
+                        let mut k0 = ci;
+                        while k0 > 0 {
+                            let Some(prev) = classes.get(k0 - 1) else {
+                                break;
+                            };
+                            if prev.mid == PointClassType::Edge
+                                && on_rim_edge(prev.start)
+                                && on_rim_edge(prev.end)
+                            {
+                                k0 -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if k0 == 0 {
+                            if let Some(first) = classes.first() {
+                                run = Extent1d::from_min_max(first.interval.min(), run.max());
+                                start_class = match first.start {
+                                    (PointClassType::Edge, Some(e0)) if rim.contains(&e0) => {
+                                        (PointClassType::Edge, Some(e0))
+                                    }
+                                    _ => (PointClassType::Edge, Some(e)),
+                                };
+                            }
+                        }
+                    }
+                }
+                if let (PointClassType::Edge, Some(e)) = end_class {
+                    if rim.contains(&e) && ci + 1 < n_classes {
+                        let mut k1 = ci + 1;
+                        while k1 < n_classes {
+                            let Some(next) = classes.get(k1) else {
+                                break;
+                            };
+                            if next.mid == PointClassType::Edge
+                                && on_rim_edge(next.start)
+                                && on_rim_edge(next.end)
+                            {
+                                k1 += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if k1 == n_classes {
+                            if let Some(last) = classes.last() {
+                                run = Extent1d::from_min_max(run.min(), last.interval.max());
+                                end_class = match last.end {
+                                    (PointClassType::Edge, Some(e1)) if rim.contains(&e1) => {
+                                        (PointClassType::Edge, Some(e1))
+                                    }
+                                    _ => (PointClassType::Edge, Some(e)),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
             let a = curve.evaluate_point(k, run.min())?;
             let bb = curve.evaluate_point(k, run.max())?;
             if a.distance(bb) <= tol {
@@ -1002,7 +1314,7 @@ pub fn extend(
                 vertices: [None, None],
                 crosses: [None, None],
             };
-            let classes_at = [class.start, class.end];
+            let classes_at = [start_class, end_class];
             let params = [run.min(), run.max()];
             for (slot, (&t, &(pc, cross))) in params.iter().zip(classes_at.iter()).enumerate() {
                 let near = EFF_ZERO_SQRT * smos_max(1.0, all.length());
@@ -1061,7 +1373,31 @@ pub fn extend(
             ExtendSurface::Planar { at, normal, x, y }
         }
         None if allow_curved => {
-            let cloned = surface.clone_for_evaluation()?;
+            let cloned = if fills_void {
+                if let Some(ContinuedWall::Cone {
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle,
+                    ..
+                }) = ContinuedWall::of(k, target, f)?
+                {
+                    let mut pts = Vec::new();
+                    for r in &runs {
+                        pts.push(r.ends[0]);
+                        pts.push(r.ends[1]);
+                        let ivl = r.curve.natural_interval();
+                        pts.push(r.curve.evaluate_point(k, ivl.evaluate(0.5))?);
+                    }
+                    continued_cone_covering(
+                        k, target, f, origin, axis, radius, tan_angle, &pts, tol,
+                    )?
+                } else {
+                    surface.clone_for_evaluation()?
+                }
+            } else {
+                surface.clone_for_evaluation()?
+            };
             let natural = cloned.natural_uv_domain_with_nurb(k)?;
             let (fu0, fu1) = face::p2::faceuses(target, f)?;
             let same_fu = [fu0, fu1].into_iter().flatten().find(|&fu| {
@@ -1840,7 +2176,52 @@ pub fn make_extension_face(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::primitive::api_primitives::create_box;
+    use crate::primitive::api_primitives::{create_box, create_cylindrical_box};
+
+    #[test]
+    fn continued_wall_classifies_planes_outer_cylinders_and_bores() -> Result<()> {
+        let mut kernel = Kernel::default();
+        let sector = create_cylindrical_box(&mut kernel, Point3::ZERO, 10.0, 4.0, 9.0, 0.0, 90.0)?;
+        let mut planes = 0_usize;
+        let mut outer_cyl: Option<ContinuedWall> = None;
+        let mut inner_cyl: Option<ContinuedWall> = None;
+        for f in sector.faces().ids() {
+            match ContinuedWall::of(&kernel, &sector, f)? {
+                Some(ContinuedWall::Plane { .. }) => planes += 1,
+                Some(
+                    wall @ ContinuedWall::Cone {
+                        radius,
+                        material_inside,
+                        ..
+                    },
+                ) => {
+                    if (radius - 9.0).abs() < 1e-6 {
+                        assert!(
+                            material_inside,
+                            "outer cylinder should keep material inside"
+                        );
+                        outer_cyl = Some(wall);
+                    } else if (radius - 4.0).abs() < 1e-6 {
+                        assert!(!material_inside, "inner bore should keep material outside");
+                        inner_cyl = Some(wall);
+                    }
+                }
+                None => {}
+            }
+        }
+        assert_eq!(planes, 4, "sector should have 4 planar faces");
+        let outer = outer_cyl.expect("outer cylindrical wall");
+        let inner = inner_cyl.expect("inner cylindrical bore");
+        // Signed outward distance is positive outside the material, negative inside, zero on wall.
+        assert!((outer.signed_outward_distance(Point3::new(11.0, 0.0, 5.0)) - 2.0).abs() < 1e-9);
+        assert!((outer.signed_outward_distance(Point3::new(9.0, 0.0, 5.0))).abs() < 1e-9);
+        assert!((outer.signed_outward_distance(Point3::new(6.0, 0.0, 5.0)) + 3.0).abs() < 1e-9);
+
+        assert!((inner.signed_outward_distance(Point3::new(2.0, 0.0, 5.0)) - 2.0).abs() < 1e-9);
+        assert!((inner.signed_outward_distance(Point3::new(4.0, 0.0, 5.0))).abs() < 1e-9);
+        assert!((inner.signed_outward_distance(Point3::new(6.0, 0.0, 5.0)) + 2.0).abs() < 1e-9);
+        Ok(())
+    }
 
     #[test]
     fn a_boundary_probe_is_not_proved_outside() -> Result<()> {
