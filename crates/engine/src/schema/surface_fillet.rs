@@ -12,13 +12,13 @@ use serde_json::Value;
 use super::check::whole;
 use super::types::{AngleExpr, FeatureCommon, LengthExpr, Point3, feature_common};
 
-/// One of the two faces to round between: a surface body (of one face) or a solid body, and a
-/// point on the face. At most one of the two may be a solid.
+/// One of the two faces to round between: a surface body (of any number of faces) or a solid
+/// body, and a point on the face. At most one of the two may be a solid.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FilletFace {
-    /// The body, by name: a surface body of one face, or a solid body (the other of the two must
-    /// then be a surface body). A solid is never changed: the blend rolls on its picked face and
+    /// The body, by name: a surface body (one face or several, such as a stitched or
+    /// multi-segment sheet), or a solid body (the other of the two must then be a surface body). A solid is never changed: the blend rolls on its picked face and
     /// is sewn to the surface, not joined to the solid.
     #[serde(deserialize_with = "body")]
     pub body: String,
@@ -40,15 +40,20 @@ fn body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 /// Round the seam between two surface bodies, or between a surface body and a face of a solid
 /// body: each is cut where the other meets it, keeping the side its point is on; the kept pieces
 /// are sewn into `a`'s body (`b`'s is then gone) and the seam is rounded with a fillet of
-/// `radius`. Each surface body is one face. With a solid (`a` or `b`, not both) the solid is left
+/// `radius`. A surface may have several faces: the seam runs across them, one round face for each
+/// stretch of the seam between one face of each surface, and a surface's own edges (where two of
+/// its faces meet) are not rounded. Where the seam turns at a sharp edge of one surface, the two
+/// rounds run on and meet in a mitre that carries that edge on through them; at a smooth
+/// (tangent) edge they run on into each other smoothly. With a solid (`a` or `b`, not both) the solid is left
 /// as it was: the round is built where the ball touches the surface and the solid's picked face,
 /// and only the surface is cut back and sewn to it (or, with `trim` none, the round alone is a
 /// new surface body); the result is not joined to the solid. Where the kept pieces meet along
 /// more than one seam (a flat sheet across an arched one meets it along two lines), every seam is
 /// rounded, each with its own round, under the same `trim`; if any seam's round does not fit,
-/// nothing is made and the refusal names that seam by a point on it. Each kept piece must be one
-/// face: a surface cut into several pieces is refused with `trim` first or none, and with a solid
-/// under any `trim`. One undo step.
+/// nothing is made and the refusal names that seam by a point on it. Each surface must be kept in
+/// one piece: a surface cut into several pieces is refused with `trim` first or none, and with a
+/// solid under any `trim`. A surface that ends inside the other without cutting it through (a
+/// wall standing on a larger floor) is refused by the trim. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceFilletParams {
@@ -62,7 +67,8 @@ pub struct SurfaceFilletParams {
     /// What is left of the two surfaces. `both` (the default): each is cut back to the round and
     /// sewn to it, one body under `a`'s name (`b`'s body is gone). `first`: only `a` is cut back
     /// and sewn to the round; `b` is left as it was. `none`: neither changes, and the round alone
-    /// is a new surface body (where they meet along several seams, one body per seam, named in
+    /// is a new surface body, all of a seam's rounds one body (across several faces they meet in
+    /// mitres or run on into each other; where they meet along several seams, one body per seam, named in
     /// the order of the rounds' face names (each round's first by name), which follow the
     /// design's history, not the order of the seams: tell the bodies apart by where they lie, not
     /// by their names' order; rounds that run into each other, as the halves of a closed seam,
@@ -110,15 +116,19 @@ impl<'de> Deserialize<'de> for FilletTrimParam {
 /// reference surface and `distance2` along the other, or `distance` along the reference surface
 /// at `angle` to it. The reference surface is not `a` by default: it is whichever of the two
 /// faces has its normal, at the middle of the seam on the sewn body, pointing most upward (+Z);
-/// `flip` takes the one pointing most downward (-Z) instead. Each surface body is one face. With
-/// a solid (`a` or `b`, not both) the solid is left as it was, as for `surface.fillet`: only the
+/// `flip` takes the one pointing most downward (-Z) instead. A surface may have several faces, as
+/// for `surface.fillet`: the seam is bevelled across them, the bevels meeting in a mitre at a
+/// sharp edge of one surface. With a solid (`a` or `b`, not both) the solid is left as it was, as for `surface.fillet`: only the
 /// surface is cut back and sewn to the bevel (or the bevel alone, with `trim` none). Where they
 /// meet along more than one seam, every seam is bevelled, each with its own bevel and its
-/// reference surface chosen at that seam's middle, so the reference may be `a` at one seam and
-/// `b` at another; under the same `trim` (with `none`, one body per bevel, as for
-/// `surface.fillet`); if any seam's bevel does not fit, nothing is made and the refusal names
-/// that seam by a point on it. Each kept piece must be one face, as for `surface.fillet`. One
-/// undo step.
+/// reference surface chosen at that seam, so the reference may be `a` at one seam and `b` at
+/// another; under the same `trim` (with `none`, one body per seam, as for `surface.fillet`); if
+/// any seam's bevel does not fit, nothing is made and the refusal names that seam by a point on
+/// it. A seam across several faces must keep one reference surface along its whole length: where
+/// the rule would pick `a` at some of its edges and `b` at others, a bevel by `distance2` or
+/// `angle` is refused, naming the seam (`distance` alone builds it); seams that touch at a point
+/// count as one seam here. Each surface must be kept in
+/// one piece, as for `surface.fillet`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceChamferParams {
@@ -143,7 +153,8 @@ pub struct SurfaceChamferParams {
     /// Default false: the reference surface (for `distance` with `distance2` or `angle`) is the
     /// face whose normal at the middle of the seam points most upward (+Z); where there are
     /// several seams, chosen at each seam on its own, so it may be `a` at one and `b` at
-    /// another. True: the face
+    /// another; a seam across several faces whose edges would not all choose the same surface is
+    /// refused. Which way a surface's normal points is the way it was made or sewn. True: the face
     /// pointing most downward (-Z). Where both lean alike, either way takes the same face. No
     /// effect on an equal bevel (`distance` alone). It does not change what `a`, `b` or `trim`
     /// first mean.

@@ -86,7 +86,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .contract(&UNDO_CONTRACT)
-        .output(crate::schema::output_schema_for::<crate::schema::edit::UndoResult>),
+        .output(crate::schema::output_schema_for::<crate::schema::edit::UndoResult>)
+        .params(
+            "no parameters → undone: the undo history's label of the step taken back; undone_steps?: how many commands that one step took back, \
+             when it grouped more than one. Takes back the latest step of the drawing open when it has focus, otherwise of the model; with a sketch \
+             of the model open and nothing done in it, closes the sketch instead (undone: Edit Sketch). Refused with nothing to undo",
+        ),
     CommandSpec::new("edit.redo", "Redo", crate::checked!("edit.redo", redo))
         .any_part()
         .icon("redo")
@@ -94,7 +99,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .contract(&REDO_CONTRACT)
-        .output(crate::schema::output_schema_for::<crate::schema::edit::RedoResult>),
+        .output(crate::schema::output_schema_for::<crate::schema::edit::RedoResult>)
+        .params(
+            "no parameters → redone: the undo history's label of the step done again; redone_steps?: how many commands that one step did again, \
+             when it grouped more than one. Does again the latest step undone in the drawing open when it has focus, otherwise in the model. Refused with nothing to redo",
+        ),
     CommandSpec::new("edit.repeat", "Repeat Last Command", crate::checked!("edit.repeat", repeat))
         .icon("redo")
         .key("Shift+R")
@@ -120,7 +129,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("compute")
         .noundo()
         .contract(&COMPUTE_ALL_CONTRACT)
-        .output(crate::schema::output_schema_for::<TimelineComputeAllResult>),
+        .output(crate::schema::output_schema_for::<TimelineComputeAllResult>)
+        .params(
+            "no parameters → features: how many features the timeline holds, errors: how many of them failed. Throws away every cached result and computes \
+             again the features before the history marker; features past it and suppressed ones are skipped, and count in features but never in errors",
+        ),
     CommandSpec::new("timeline.play", "Play History", crate::checked!("timeline.play", play))
         .at("INSPECT", "HISTORY")
         .icon("timeline_play")
@@ -256,7 +269,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values; \
          a fillet's and a chamfer's always give tangent_chain), pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
-         inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning",
+         inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning, \
+         report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm)",
     ),
     CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).any_part().icon("select")
         .noundo()
@@ -278,7 +292,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("select")
         .noundo()
         .contract(&SELECT_CLEAR_CONTRACT)
-        .output(output_schema_for::<SelectClearResult>),
+        .output(output_schema_for::<SelectClearResult>)
+        .params("no parameters → selected: 0. Deselects everything; not an undo step"),
     CommandSpec::new("select.invert", "Invert Selection", crate::checked!("select.invert", select_invert))
         .icon("select")
         .noundo()
@@ -311,7 +326,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Ctrl+A")
         .noundo()
         .contract(&SELECT_ALL_CONTRACT)
-        .output(output_schema_for::<SelectSetResult>),
+        .output(output_schema_for::<SelectSetResult>)
+        .params(
+            "sheet?: with a drawing open, no sketch open and the model not focused, the sheet by its id or its one name (default: the drawing's first sheet; refused otherwise) \
+             → selected: how many items are selected now. Replaces the selection: in an open sketch, its curves (construction ones too) and its points on no curve, \
+             not projected geometry or the origin; else, with a drawing open and the model not focused, the views, dimensions, balloons, notes, revision tags and tables on that sheet (not placed images); \
+             else every shown body. Refused past 10,000 sketch or drawing items; not an undo step",
+        ),
     CommandSpec::new("select.mode", "Selection Mode", crate::checked!("select.mode", select_mode))
         .icon("select")
         .noundo()
@@ -580,6 +601,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     s.pending_joint_bases = snap.pending_joint_bases;
     s.last_capture_state = snap.last_capture_state;
     s.visibility = snap.visibility;
+    s.history_traversals = s.history_traversals.wrapping_add(1);
     s.clear_selection();
     if let Some(kept) = &offered {
         s.model.offer(kept);
@@ -754,6 +776,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     s.pin_body_names();
     let feature_bodies: Vec<(u64, Vec<String>)> =
         s.doc.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
+    let inputs: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.param_names.clone())).collect();
     let mut removed_capture_joints = std::collections::BTreeSet::new();
     for &id in &ids {
         if let Some(f) = s.doc.feature(id)
@@ -772,14 +795,14 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let gone_ids: std::collections::BTreeSet<u64> = gone.iter().copied().collect();
+    let gone_inputs: Vec<String> = inputs.into_iter().filter(|(id, _)| gone_ids.contains(id)).flat_map(|(_, names)| names).collect();
+    s.doc_mut().forget_input_marks(&gone_inputs);
     let deleted_bodies: std::collections::BTreeSet<String> =
         feature_bodies.into_iter().filter(|(id, _)| gone_ids.contains(id)).flat_map(|(_, names)| names).filter(|name| !name.is_empty()).collect();
     if !deleted_bodies.is_empty() {
         let surviving: std::collections::BTreeSet<String> =
             s.doc.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(s.doc.body_components.keys().cloned()).collect();
-        let d = s.doc_mut();
-        d.appearances.bodies.retain(|name, _| !deleted_bodies.contains(name) || surviving.contains(name));
-        d.appearances.faces.retain(|face| !deleted_bodies.contains(&face.body) || surviving.contains(&face.body));
+        s.doc_mut().forget_bodies(&deleted_bodies.difference(&surviving).cloned().collect());
     }
     for jid in cleanup_capture_position_bases(s.doc_mut(), &removed_capture_joints) {
         s.pending_joint_bases.remove(&jid);
@@ -1882,6 +1905,15 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
     }
 }
 
+/// The report a feature keeps of its last build, as `timeline.inspect`'s `report`; `None` for
+/// kinds that keep none.
+fn feature_report(s: &Session, kind: &FeatureKind, id: u64) -> Option<Value> {
+    match kind {
+        FeatureKind::LivingHinge { .. } => super::living_hinge::report(s, id).map(Value::Object),
+        _ => None,
+    }
+}
+
 fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.inspect";
     if p.get("group").is_some() {
@@ -1964,6 +1996,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
         note: r.and_then(solidcraft_doc::FeatureResult::info_note),
+        report: feature_report(s, &f.kind, id),
     };
     reply(cmd, TimelineInspectResult { inspected: Inspected::Feature(Box::new(info)), param_warnings: Vec::new() })
 }
@@ -2021,6 +2054,50 @@ fn hole_position_expressions(mut set: Value, kind: &FeatureKind) -> Value {
         o.insert("at".into(), position);
     }
     set
+}
+
+/// A box placed by its centre stores that point in `corner` with `centred: true`. `solid.box`
+/// calls it `center`, so `timeline.edit` accepts `center` (or `centre`) directly, and refuses an
+/// ambiguous `corner` edit on a centred box unless `centred: false` is passed alongside (#32654).
+fn box_center_field(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<Value> {
+    let FeatureKind::Box { centred: stored_centred, .. } = *kind else {
+        return Ok(set);
+    };
+    let Some(o) = set.as_object_mut() else {
+        return Ok(set);
+    };
+    if o.contains_key("center") && o.contains_key("centre") {
+        return Err(bad(cmd, "BoxFeature: give `center` or `centre`, not both"));
+    }
+    let center = o.remove("center").or_else(|| o.remove("centre"));
+    let has_corner = o.contains_key("corner");
+    let explicit_centred = match o.get("centred") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(cmd, "BoxFeature: `centred` must be true or false")),
+    };
+    if let Some(center) = center {
+        if has_corner {
+            return Err(bad(cmd, "BoxFeature: give either `center` or `corner`, not both"));
+        }
+        if explicit_centred == Some(false) {
+            return Err(bad(cmd, "BoxFeature: `center` cannot be used with `centred: false`; pass `corner` instead"));
+        }
+        let center = match center {
+            Value::Object(map) if map.len() == 3 && map.contains_key("x") && map.contains_key("y") && map.contains_key("z") => {
+                json!([map["x"], map["y"], map["z"]])
+            }
+            other => other,
+        };
+        o.insert("corner".into(), center);
+        o.insert("centred".into(), json!(true));
+    } else if has_corner && explicit_centred.unwrap_or(stored_centred) {
+        return Err(bad(
+            cmd,
+            "BoxFeature is centred (`centred: true`), so its anchor is its centre rather than a corner: pass `center` to move the centre, or pass `corner` with `centred: false` to switch to a corner-anchored box",
+        ));
+    }
+    Ok(set)
 }
 
 /// An edit (`timeline.edit` or `timeline.redefine`) keeps what a feature was made from: a Rotate
@@ -2090,6 +2167,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let (set, clear_direction) = take_cleared_hole_direction(set, &f.kind, cmd)?;
     refuse_hole_clearance_edit(&set, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
+    let set = box_center_field(set, &f.kind, cmd)?;
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
     // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
     let align = matches!(f.kind, FeatureKind::Align { .. });
@@ -2671,13 +2749,8 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
             let point = if face {
                 solidcraft_doc::naming::face_spot(b, index).map(|spot| spot.point)
             } else {
-                let mesh = b.mesh();
-                mesh.edges.get(index).and_then(|edge| match edge.as_slice() {
-                    [a, b] => Some(a.lerp(*b, 0.5)),
-                    // Use a sample on the curve, not the midpoint of a chord inside it.
-                    points if points.len() > 2 => points.get(points.len() / 2).copied(),
-                    _ => None,
-                })
+                // The middle of the edge's exact curve (a mesh body's edge: of its polyline).
+                b.body.edges(edge_chord(b)).ok().and_then(|edges| edges.into_iter().find(|e| e.index == index)).map(|e| e.mid)
             };
             (index, point.filter(|p| p.is_finite()).ok_or_else(missing)?)
         }
@@ -2685,8 +2758,9 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
             let index = if face {
                 solidcraft_doc::appearance::face_index_at(b, point)
             } else {
-                let mesh = b.mesh();
-                mesh.edges
+                // Each edge drawn within its chord of the exact curve (a mesh body's: its polyline).
+                let edges = b.body.edge_polylines(edge_chord(b)).map_err(|e| bad("select.set", e.to_string()))?;
+                edges
                     .iter()
                     .enumerate()
                     .filter_map(|(index, edge)| {
@@ -2702,6 +2776,12 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
         _ => return Err(bad("select.set", "a face or edge needs an index or a finite point")),
     };
     Ok(if face { Sel::Face { body, index, point } } else { Sel::Edge { body, index, point } })
+}
+
+/// The chord an edge pick reads a body's edges at: two thousandths of its size, at least 1 µm, as
+/// Fillet's edge picks read them.
+fn edge_chord(b: &solidcraft_doc::ModelBody) -> f64 {
+    (b.body.size() * 2e-3).max(1e-3)
 }
 
 /// The most items a selection lists: `select.set` refuses more, and Select All lists the shown
@@ -3532,6 +3612,13 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     let broken = newly_broken_in_history_with_left_out(&s.doc, &s.model, &next, &after, true);
     // `allow_errors`: made anyway, with what it broke said (#5962).
     let allow = allow_errors(p, cmd)?;
+    // A feature put ahead of one it uses, which the build alone may not show (#9622).
+    let ahead = ahead_of_what_they_use(&s.doc, &next);
+    if broken.is_empty() && !ahead.is_empty() && !allow {
+        return Err(bad(cmd, ahead_refusal(&format!("moving {name} to position {to}"), &ahead)));
+    }
+    // A move the build check refuses keeps its message: the features now ahead of what they use
+    // are added only to what a move made with `allow_errors` reports.
     if !broken.is_empty() && !allow {
         // The moved feature itself failing: say why, and only when it moved earlier suggest that
         // it now comes before something it uses, such as an extrude ahead of its sketch (#12140).
@@ -3547,6 +3634,7 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
         let list: Vec<String> = broken.iter().map(|(n, e)| format!("{n} ({e})")).collect();
         return Err(bad(cmd, format!("moving {name} there breaks {}", list.join("; "))));
     }
+    let broken = with_ahead(broken, &ahead);
     let marker = next.marker;
     place_marker(s, &mut next, &[id], active, cmd)?;
     // Never report a move that didn't happen (#12140): the reply gives where the feature is now.
@@ -3684,11 +3772,87 @@ fn reorder_features(
     let mut after = s.model.clone();
     after.evaluate(&next);
     let broken = if unchanged { Vec::new() } else { newly_broken_in_history_with_left_out(&s.doc, &s.model, &next, &after, true) };
+    // A feature put ahead of one it uses, which the build alone may not show (#9622).
+    let ahead = if unchanged { Vec::new() } else { ahead_of_what_they_use(&s.doc, &next) };
+    if broken.is_empty() && !ahead.is_empty() && !allow_errors {
+        return Err(bad(cmd, ahead_refusal("moving the selected features there", &ahead)));
+    }
+    // A move the build check refuses keeps its message; `allow_errors` reports both kinds.
     if !broken.is_empty() && !allow_errors {
         let list: Vec<String> = broken.iter().map(|(name, error)| format!("{name} ({error})")).collect();
         return Err(bad(cmd, format!("moving the selected features there breaks {}", list.join("; "))));
     }
+    let broken = with_ahead(broken, &ahead);
     Ok((next, ordered, broken, Some(after)))
+}
+
+/// The features a reorder from `before` to `after` puts ahead of features they use, each with the
+/// names of those it would come before: a pattern or mirror ahead of a feature it copies, a feature
+/// ahead of its sketch, a plane ahead of the plane it is built on, a Move ahead of a construction it
+/// carries or leaves. It reads every reference the design's reference walk records
+/// ([`solidcraft_doc::FeatureKind::referenced_features`] and
+/// [`solidcraft_doc::FeatureKind::referenced_feature_names`]). It does not see references by body
+/// name or by persistent face or edge name (left to the build check, which finds a missing body or
+/// face), nor sketch links to construction geometry (the walk skips sketches; such a link is marked
+/// lost with a warning). Evaluating the new order does not always show these: a pattern whose seed
+/// has not run yet builds the seed from its own inputs, so a pattern moved above its seed still
+/// built, copying a boss that came after it (#9622). Only an order the move makes counts: a design
+/// saved with a feature ahead of one it uses can still be reordered in other ways.
+fn ahead_of_what_they_use(before: &solidcraft_doc::Document, after: &solidcraft_doc::Document) -> Vec<(String, Vec<String>)> {
+    let places = |doc: &solidcraft_doc::Document| -> std::collections::HashMap<u64, usize> {
+        doc.features.iter().enumerate().map(|(k, f)| (f.id, k)).collect()
+    };
+    let (was, now) = (places(before), places(after));
+    let newly_ahead = |user: u64, used: u64| match (was.get(&user), was.get(&used), now.get(&user), now.get(&used)) {
+        (Some(a), Some(b), Some(c), Some(d)) => b < a && d > c,
+        _ => false,
+    };
+    let mut out = Vec::new();
+    for f in &after.features {
+        // A name is found as `resolve_feature_name_in` finds it: the feature's own component first,
+        // an exact name before the id it reads as (#9748, #11258), so a frame called "1" naming
+        // itself is not feature 1. An ambiguous name is left to the build check.
+        let named = f.kind.referenced_feature_names().into_iter().filter_map(|n| after.resolve_feature_name_in(&n, f.component).ok().map(|g| g.id));
+        let mut used: Vec<u64> = f.kind.referenced_features().into_iter().chain(named).filter(|id| *id != f.id && newly_ahead(f.id, *id)).collect();
+        used.sort_unstable_by_key(|id| now.get(id).copied());
+        used.dedup();
+        let used: Vec<String> = used.iter().filter_map(|id| after.feature(*id).map(|g| g.name.clone())).collect();
+        if !used.is_empty() {
+            out.push((f.name.clone(), used));
+        }
+    }
+    out
+}
+
+/// "A and B" for a list of feature names.
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Why a move that puts features ahead of features they use ([`ahead_of_what_they_use`]) is
+/// refused, naming each pair.
+fn ahead_refusal(moving: &str, ahead: &[(String, Vec<String>)]) -> String {
+    let why: Vec<String> = ahead
+        .iter()
+        .map(|(user, used)| format!("{user} uses {}, so it must come after {}", and_list(used), if used.len() == 1 { "it" } else { "them" }))
+        .collect();
+    format!("{moving} would put a feature before one it uses: {}", why.join("; "))
+}
+
+/// `broken` with each feature of `ahead` it doesn't already name, for a move made with
+/// `allow_errors` to report.
+fn with_ahead(mut broken: Vec<(String, String)>, ahead: &[(String, Vec<String>)]) -> Vec<(String, String)> {
+    for (user, used) in ahead {
+        if !broken.iter().any(|(name, _)| name == user) {
+            let verb = if used.len() == 1 { "comes" } else { "come" };
+            broken.push((user.clone(), format!("it uses {}, which now {verb} after it", and_list(used))));
+        }
+    }
+    broken
 }
 
 /// The edge a `sheet.flange` input's key names: the persistent name of the edge its pick stored
@@ -4220,6 +4384,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::features_more::COMMANDS)
         .chain(super::dogbone::COMMANDS)
         .chain(super::cell_grid::COMMANDS)
+        .chain(super::living_hinge::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
         .chain(super::vertex_chamfer::COMMANDS)
@@ -5413,7 +5578,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         left_out: r.get("left_out").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
         param_warnings: Vec::new(),
     };
-    reply(cmd, out)
+    let mut result = reply(cmd, out)?;
+    // Behind the marker the constructor's warning is already in the reply.
+    if !rolled_back && spec.id == "solid.extrude" {
+        super::features::append_extrude_advice(s, &params, &mut result);
+    }
+    Ok(result)
 }
 
 /// An Endplate Connector keeps its type through a redefine: its variant, its mark unless one is

@@ -211,7 +211,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.where_used",
 ];
 
-/// Exports and readings computing at once; more run here (or wait when copy-read slots are full).
+/// Exports and readings computing at once on copies; more wait held until one ends.
 pub(crate) const MAX_ANSWERING: usize = 4;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_FORM_VALIDATION_WAITING: usize = 256;
@@ -363,6 +363,21 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
     Some((id, params))
 }
 
+/// An export answered on a copy ([`ANSWERED_ON_A_COPY`]): the command and its parameters.
+fn exporting(req: &ControlRequest) -> Option<(&'static str, Value)> {
+    if !matches!(req.method.as_str(), "engine.execute" | "command") {
+        return None;
+    }
+    let (command, params) = executed(&req.params)?;
+    spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id)).map(|id| (id, params))
+}
+
+/// Whether `req` runs on a copy of `session` when an answering place is free: a reading, or an
+/// export when `exports` (the `agent_off_thread` preference).
+fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest, exports: bool) -> bool {
+    copy_read_for(session, req).is_some() || (exports && exporting(req).is_some())
+}
+
 fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
@@ -372,6 +387,19 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
         copy.drag_preview.clone_from(&session.drag_preview);
     }
     copy
+}
+
+/// Answer the requests at the front of `held` that their client cancelled while they waited, so
+/// none of them keeps the requests behind it waiting. Whether it answered any.
+pub(crate) fn answer_cancelled_fronts(held: &mut std::collections::VecDeque<ControlRequest>) -> bool {
+    let mut answered = false;
+    while held.front().is_some_and(|r| r.ticket.is_cancelled()) {
+        if let Some(req) = held.pop_front() {
+            let _ = req.reply.send(cancelled_reply(&req.method));
+            answered = true;
+        }
+    }
+    answered
 }
 
 fn requeue_held(held: &mut std::collections::VecDeque<ControlRequest>, req: ControlRequest) {
@@ -500,7 +528,7 @@ enum Work {
         answers: Option<Arc<ReadAnswers>>,
     },
     /// Run on a copy; the reply comes from there.
-    Answer { inspection: Option<(u64, usize)> },
+    Answer { inspection: Option<(u64, usize)>, writes_file: bool },
     /// Read an immutable Form input. A cancelled read keeps its slot until the worker drains.
     #[cfg(not(target_arch = "wasm32"))]
     FormValidation { replied: bool },
@@ -621,7 +649,7 @@ impl ControlJob {
             self.req.started.store(false, Ordering::Relaxed);
             Some(self.req)
         } else {
-            let writes_file = matches!(self.work, Work::Plugin { .. });
+            let writes_file = matches!(self.work, Work::Plugin { .. } | Work::Answer { writes_file: true, .. });
             let _ = self.req.reply.send(stopped_reply(&self.label, writes_file));
             None
         }
@@ -810,7 +838,11 @@ fn evaluate_ahead_for(
     reads: Vec<(String, Value)>,
 ) -> Option<Evaluation> {
     let scope = crate::control::request_scope_for_request(session, method, request, in_chat_turn).ok()?;
-    let ahead = session.ahead_for(&commands);
+    let ahead = if commands.is_empty() {
+        session.ahead()
+    } else {
+        session.ahead_for_batch(&commands, rolls_back(method, request), checkpoints_before(request, &commands))
+    };
     let kept = ahead.kept();
     let steps = Steps::new_for(language, request, &commands, reads.len());
     let counting = steps.clone();
@@ -1388,16 +1420,40 @@ fn measures_bodies(command: &str) -> bool {
 /// answering nothing meanwhile (#25448). What is computed ahead only fills the cache and the
 /// bodies' measures: the window still runs the batch, every step at its turn, as before.
 fn batch_ahead(p: &Value) -> Vec<(usize, (String, Value))> {
+    let runs = batch_runs(p);
+    // A batch that goes back to a checkpoint has its checkpoints taken on the copy too, so the
+    // copy has the one it goes back to (#32460), unless a deferred run of `timeline.edit` steps
+    // comes before it.
+    let restores =
+        runs.iter().flatten().any(|(command, params)| spec_id(command) == Some("edit.restore_checkpoint") && computes_ahead(command, params));
     let mut ahead = Vec::new();
-    for (i, run) in batch_runs(p).into_iter().enumerate() {
+    for (i, run) in runs.into_iter().enumerate() {
         let Some((command, params)) = run else { break };
-        if computes_ahead(&command, &params) || measures_bodies(&command) {
+        if computes_ahead(&command, &params) || measures_bodies(&command) || (restores && spec_id(&command) == Some("edit.checkpoint")) {
             ahead.push((i, (command, params)));
         } else if !leaves_the_design(&command, &params) {
             break;
         }
     }
     ahead
+}
+
+/// Whether `request` is a batch that goes back to its checkpoint when a step fails (`rollback`,
+/// the default): it takes that checkpoint before its first step (`control::batch_steps`).
+fn rolls_back(method: &str, request: &Value) -> bool {
+    method == "engine.batch" && request.get("rollback").and_then(Value::as_bool) != Some(false)
+}
+
+/// How many of a batch's `edit.checkpoint` steps come before `commands`, the last of the steps it
+/// computes ahead ([`batch_ahead`]): those its readings answered first took ([`reads_ahead`]).
+/// 0 when it computes no step ahead: the copy runs nothing then.
+fn checkpoints_before(request: &Value, commands: &[(String, Value)]) -> u64 {
+    if commands.is_empty() {
+        return 0;
+    }
+    let ahead = batch_ahead(request);
+    let before = ahead.len().saturating_sub(commands.len());
+    ahead.iter().take(before).filter(|(_, (command, _))| spec_id(command) == Some("edit.checkpoint")).count() as u64
 }
 
 /// A batch's or a script's steps: its `commands` array, or the script's bare array.
@@ -1536,7 +1592,7 @@ impl SolveApp {
         let stopped = match self.control_job.take().or_else(|| self.chat_jobs.job.take()) {
             Some(job) => {
                 job.req.ticket.stop();
-                let writes_file = matches!(job.work, Work::Plugin { .. });
+                let writes_file = matches!(job.work, Work::Plugin { .. } | Work::Answer { writes_file: true, .. });
                 Some((job.req.reply, job.label, writes_file))
             }
             None => self.agent.stop().map(|(reply, label)| (reply, label, false)),
@@ -1561,8 +1617,9 @@ impl SolveApp {
         self.offload_control_into(ctx, req, JobTarget::App)
     }
 
-    /// Whether `req` should run on a copy off-thread, and `target`'s concurrent answering slots
-    /// are all busy, so it must wait in `held` instead of falling back onto the window thread.
+    /// Whether `req` should run on a copy off-thread (a reading, or an export with
+    /// `agent_off_thread`), and `target`'s concurrent answering slots are all busy, so it must
+    /// wait in `held` instead of falling back onto the window thread.
     pub(crate) fn copy_read_answering_full(&self, req: &ControlRequest, target: JobTarget) -> bool {
         if self.apply_off_thread.is_none() {
             return false;
@@ -1571,7 +1628,7 @@ impl SolveApp {
             JobTarget::App => self.control_answering.len(),
             JobTarget::Chat => self.chat_jobs.answering.len(),
         };
-        answering_len >= MAX_ANSWERING && copy_read_for(&self.session, req).is_some()
+        answering_len >= MAX_ANSWERING && answered_on_a_copy(&self.session, req, self.preferences.agent_off_thread)
     }
 
     pub(crate) fn offload_control_into(&mut self, ctx: &egui::Context, req: ControlRequest, target: JobTarget) -> Option<ControlRequest> {
@@ -1688,16 +1745,58 @@ impl SolveApp {
             requeue_held(held, req);
             return None;
         }
+        // A model render (`ui.render`): drawn beside the window from a copy, preference or not, as
+        // a reading is. Building its scene and drawing it took the window seconds on a large design.
+        if cfg!(not(target_arch = "wasm32"))
+            && answering_len < MAX_ANSWERING
+            && let Some(render) = crate::control::ui_render_beside(self, &req)
+        {
+            let writes_file = render.writes_file();
+            #[cfg(test)]
+            let gate = self.apply_gate.clone();
+            let Some(done) = draw_beside(
+                render,
+                &req.ticket,
+                #[cfg(test)]
+                gate,
+            ) else {
+                return Some(req);
+            };
+            let job = ControlJob {
+                label: label(self, "ui.render"),
+                req,
+                work: Work::Answer { inspection: None, writes_file },
+                done,
+                started: crate::now_ms(),
+                steps: None,
+            };
+            match within_wait(self, &job.done) {
+                Some(reply) => self.answered(job, reply),
+                None => {
+                    job.req.ticket.computing(writes_file);
+                    match target {
+                        JobTarget::App => self.control_answering.push(job),
+                        JobTarget::Chat => self.chat_jobs.answering.push(job),
+                    }
+                }
+            }
+            return None;
+        }
         if !self.preferences.agent_off_thread {
             return Some(req);
         }
-        // An export: on a copy, answered from there.
-        if matches!(req.method.as_str(), "engine.execute" | "command")
-            && answering_len < MAX_ANSWERING
-            && let Some((command, params)) = executed(&req.params)
-            && let Some(id) = spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id))
-        {
-            return self.answer_on_a_copy_into(req, id, params, target);
+        // An export: on a copy, answered from there. When every place is taken it waits held,
+        // as a reading does: on the window thread, a large design's export held it for minutes.
+        if let Some((id, params)) = exporting(&req) {
+            if answering_len < MAX_ANSWERING {
+                return self.answer_on_a_copy_into(req, id, params, target);
+            }
+            let held = match target {
+                JobTarget::App => &mut self.control_held,
+                JobTarget::Chat => &mut self.chat_jobs.held,
+            };
+            requeue_held(held, req);
+            return None;
         }
         // Read-only queries never evaluate ahead onto `control_job` (which could overwrite an in-flight job).
         if is_read_only_request(&req) {
@@ -1761,12 +1860,20 @@ impl SolveApp {
             Some(reply)
         });
         let Some(rx) = rx else { return Some(req) };
-        let job = ControlJob { label: label(self, id), req, work: Work::Answer { inspection }, done: rx, started: crate::now_ms(), steps: None };
+        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+        let job = ControlJob {
+            label: label(self, id),
+            req,
+            work: Work::Answer { inspection, writes_file },
+            done: rx,
+            started: crate::now_ms(),
+            steps: None,
+        };
         match within_wait(self, &job.done) {
             Some(reply) => self.answered(job, reply),
             None => {
                 // Stopped, an export's worker may still write its file; a reading writes none.
-                job.req.ticket.computing(ANSWERED_ON_A_COPY.contains(&id));
+                job.req.ticket.computing(writes_file);
                 match target {
                     JobTarget::App => self.control_answering.push(job),
                     JobTarget::Chat => self.chat_jobs.answering.push(job),
@@ -2106,7 +2213,7 @@ impl SolveApp {
         let mut need_poll_repaint = false;
         let mut check_idle_release = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
@@ -2280,6 +2387,9 @@ impl SolveApp {
                 slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
                 // Its readings take the answers computed ahead ([`ReadAnswers`]), as on the window.
                 bg.read_answers = answers;
+                // The change computed beside the window is applied on it: a frame stuck in that
+                // names it (#29140), as `run_control` names the shown tab's.
+                let _named = crate::frame_watch::background_request(frame_watch, &job.req);
                 slot.session.model.keep(Some(kept));
                 let reply = crate::control::handle_background_slot(
                     slot,
@@ -2349,8 +2459,10 @@ impl SolveApp {
         let apply_gate = self.apply_gate.clone();
         let mut need_repaint = false;
         let mut check_idle_release = false;
+        // A request waits for its design's checks: a frame looks at them again soon.
+        let mut checks_running = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
+            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
@@ -2387,9 +2499,12 @@ impl SolveApp {
                     if slot.jobs.chat_jobs.job.is_some() {
                         break;
                     }
+                    // A request cancelled while it waited is answered now: it does not wait for an
+                    // answering place or for the checks.
+                    check_idle_release |= answer_cancelled_fronts(&mut slot.jobs.chat_jobs.held);
                     if apply_off_thread.is_some()
                         && slot.jobs.chat_jobs.answering.len() >= MAX_ANSWERING
-                        && slot.jobs.chat_jobs.held.front().is_some_and(|r| copy_read_for(&slot.session, r).is_some())
+                        && slot.jobs.chat_jobs.held.front().is_some_and(|r| answered_on_a_copy(&slot.session, r, bg.preferences.agent_off_thread))
                     {
                         break;
                     }
@@ -2402,6 +2517,21 @@ impl SolveApp {
                             check_idle_release = true;
                         }
                         continue;
+                    }
+                    // It would wait for this design's checks on the window thread: it waits held,
+                    // first in line, and runs on a frame that finds them ended (#29136).
+                    if let Some(front) = slot.jobs.chat_jobs.held.front()
+                        && background_checks_hold(
+                            &mut slot.session,
+                            &mut slot.jobs.chat_jobs.checks_waiting,
+                            slot.jobs.chat_jobs.answering.len(),
+                            front,
+                            apply_off_thread,
+                            bg.preferences.agent_off_thread,
+                        )
+                    {
+                        checks_running = true;
+                        break;
                     }
                     let Some(mut req) = slot.jobs.chat_jobs.held.pop_front() else { break };
                     check_idle_release = true;
@@ -2418,6 +2548,8 @@ impl SolveApp {
                     }
                     req.started.store(true, Ordering::Relaxed);
                     need_repaint = true;
+                    // A frame stuck in it names it (#29140), until the end of this request's turn.
+                    let _named = crate::frame_watch::background_request(frame_watch, &req);
                     let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
                     let Some(req) = offload_background_chat_control(
                         slot,
@@ -2444,6 +2576,8 @@ impl SolveApp {
         }
         if need_repaint {
             ctx.request_repaint();
+        } else if checks_running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
 
@@ -2453,6 +2587,8 @@ impl SolveApp {
         if req.refuse_cancelled_chat() {
             return;
         }
+        // A frame stuck in it names it (#29140).
+        let _named = crate::frame_watch::background_request(&self.frame_watch, &req);
         let (open_documents, shown_document_id, open_paths) = self.snapshot_background_docs();
         let viewport_dark = self.viewport_dark();
         let show_grid = self.ui.show_grid;
@@ -2607,8 +2743,9 @@ fn answered_on(
         return;
     }
     let export = executed(&job.req.params).and_then(|(command, _)| spec_id(command)).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id));
+    let writes_file = export || matches!(job.work, Work::Answer { writes_file: true, .. });
     if !job.req.ticket.back() {
-        let _ = job.req.reply.send(stopped_reply(&job.label, export));
+        let _ = job.req.reply.send(stopped_reply(&job.label, writes_file));
         return;
     }
     let mut reply = reply.unwrap_or_else(|| json!({"ok": false, "error": format!("`{}` ended without a reply", job.label)}));
@@ -2620,7 +2757,7 @@ fn answered_on(
         && let (Some(id), Some(path)) = (reply.pointer("/result/manifest/id").and_then(Value::as_str), params.get("path").and_then(Value::as_str))
     {
         let current = match job.work {
-            Work::Answer { inspection: Some((uid, version)) } if uid == session.uid => {
+            Work::Answer { inspection: Some((uid, version)), .. } if uid == session.uid => {
                 let key = (uid, id.to_owned());
                 if inspection_versions.get(&key).is_some_and(|latest| *latest > version) {
                     false
@@ -2712,10 +2849,11 @@ fn answer_on_a_copy_for(
         Some(reply)
     });
     let Some(rx) = rx else { return Some(req) };
+    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     let job = ControlJob {
         label: label_for(&bg.preferences.language, id),
         req,
-        work: Work::Answer { inspection },
+        work: Work::Answer { inspection, writes_file },
         done: rx,
         started: crate::now_ms(),
         steps: None,
@@ -2723,11 +2861,83 @@ fn answer_on_a_copy_for(
     match within_wait_duration(apply_off_thread, &job.done) {
         Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
         None => {
-            job.req.ticket.computing(ANSWERED_ON_A_COPY.contains(&id));
+            job.req.ticket.computing(writes_file);
             slot.jobs.chat_jobs.answering.push(job);
         }
     }
     None
+}
+
+/// Draw `render` on a worker, in the request's folders, stopping once `ticket` is cancelled: the
+/// channel its reply comes on, or `None` when no worker starts (it is drawn here then).
+fn draw_beside(
+    mut render: crate::control::RenderBeside,
+    ticket: &Ticket,
+    #[cfg(test)] gate: Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<Receiver<Option<Value>>> {
+    spawn(render.take_scope(), progress_of(ticket), move || {
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.lock().ok()?.recv();
+        }
+        render.draw()
+    })
+}
+
+/// Whether `req` for a background tab's design would wait on the window thread for the SMLib
+/// checks that design's last refresh left running (`control::handle_background_slot` answers with
+/// every feature checked, whatever `SOLIDCRAFT_AGENT_BACKGROUND_CHECKS` says). In the desktop app
+/// it waits for them held in the tab's queue instead, as a request on the active design does
+/// (`SolveApp::control_checks_hold`, #29136), and runs on a frame that finds them ended, with the
+/// same answer. Checks that end within [`crate::dialogs::APPLY_AT_ONCE`] are waited for here, once
+/// per hold. What [`offload_background_chat_control`] answers on a copy of the design does not
+/// wait for the checks, as before.
+pub(crate) fn background_checks_hold(
+    session: &mut solidcraft_engine::Session,
+    waiting: &mut bool,
+    answering: usize,
+    req: &ControlRequest,
+    apply_off_thread: Option<std::time::Duration>,
+    agent_off_thread: bool,
+) -> bool {
+    let checking = |session: &solidcraft_engine::Session| apply_off_thread.is_some() && session.model.checking_features();
+    if !checking(session) {
+        *waiting = false;
+        return false;
+    }
+    // Answered on a copy without the checks: a request still held for them keeps waiting, and
+    // the window does not wait for them again.
+    if answered_on_a_copy_now(session, answering, req, agent_off_thread) {
+        return false;
+    }
+    if *waiting || cfg!(target_arch = "wasm32") {
+        session.settle_feature_checks(false);
+    } else {
+        let deadline = std::time::Instant::now() + crate::dialogs::APPLY_AT_ONCE;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            session.settle_feature_checks(false);
+            if !checking(session) {
+                break;
+            }
+        }
+    }
+    *waiting = checking(session);
+    *waiting
+}
+
+/// [`offload_background_chat_control`] answers `req` beside the window on a copy of the design
+/// as it is: a plugin run, a reading on a copy, or an export while an answering place is free
+/// ([`answered_on_a_copy`]).
+pub(crate) fn answered_on_a_copy_now(session: &solidcraft_engine::Session, answering: usize, req: &ControlRequest, agent_off_thread: bool) -> bool {
+    // A plugin's own command (`acme.gear`) is a plugin run too: the queue makes it one
+    // (`plugins::normalize_request`) only once it takes the request.
+    let plugin_run = cfg!(not(target_arch = "wasm32")) && matches!(req.method.as_str(), "engine.execute" | "command") && {
+        let mut params = req.params.clone();
+        crate::plugins::normalize_request(session, &req.method, &mut params).is_ok()
+            && executed(&params).is_some_and(|(command, _)| command.eq_ignore_ascii_case("plugin.run"))
+    };
+    plugin_run || answered_on_a_copy(session, req, agent_off_thread && answering < MAX_ANSWERING)
 }
 
 /// Offload slow reads, exports, plugins, and `Ahead` modeling commands for a background tab's
@@ -2834,24 +3044,49 @@ fn offload_background_chat_control(
         requeue_held(&mut slot.jobs.chat_jobs.held, req);
         return None;
     }
+    // A model render: drawn beside the window from a copy, as on the active design.
+    if cfg!(not(target_arch = "wasm32"))
+        && slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING
+        && let Some(render) = crate::control::ui_render_beside_tab(slot, bg, &req)
+    {
+        let writes_file = render.writes_file();
+        let Some(done) = draw_beside(
+            render,
+            &req.ticket,
+            #[cfg(test)]
+            apply_gate.clone(),
+        ) else {
+            return Some(req);
+        };
+        let label = label_for(&bg.preferences.language, "ui.render");
+        let job = ControlJob { label, req, work: Work::Answer { inspection: None, writes_file }, done, started: crate::now_ms(), steps: None };
+        match within_wait_duration(apply_off_thread, &job.done) {
+            Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
+            None => {
+                job.req.ticket.computing(writes_file);
+                slot.jobs.chat_jobs.answering.push(job);
+            }
+        }
+        return None;
+    }
     if !bg.preferences.agent_off_thread {
         return Some(req);
     }
-    if matches!(req.method.as_str(), "engine.execute" | "command")
-        && slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING
-        && let Some((command, params)) = executed(&req.params)
-        && let Some(id) = spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id))
-    {
-        return answer_on_a_copy_for(
-            slot,
-            bg,
-            req,
-            id,
-            params,
-            apply_off_thread,
-            #[cfg(test)]
-            apply_gate,
-        );
+    if let Some((id, params)) = exporting(&req) {
+        if slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING {
+            return answer_on_a_copy_for(
+                slot,
+                bg,
+                req,
+                id,
+                params,
+                apply_off_thread,
+                #[cfg(test)]
+                apply_gate,
+            );
+        }
+        requeue_held(&mut slot.jobs.chat_jobs.held, req);
+        return None;
     }
     if is_read_only_request(&req) {
         return Some(req);
@@ -2894,8 +3129,14 @@ mod tests {
         let (req, _reply) = ControlRequest::new("engine.batch", request);
         // The worker never answers: the batch stays where the test puts it.
         let (_worker, done) = std::sync::mpsc::channel();
-        h.app.control_job =
-            Some(ControlJob { req, work: Work::Answer { inspection: None }, done, started: 0.0, label: String::new(), steps: Some(steps.clone()) });
+        h.app.control_job = Some(ControlJob {
+            req,
+            work: Work::Answer { inspection: None, writes_file: false },
+            done,
+            started: 0.0,
+            label: String::new(),
+            steps: Some(steps.clone()),
+        });
         let rows = |h: &mut crate::scenario::Harness| {
             let listed = crate::operations::control(&mut h.app, &json!({})).unwrap();
             listed["operations"].as_array().unwrap().clone()
@@ -2920,8 +3161,14 @@ mod tests {
         let steps = Steps::new(&h.app, &mixed, &commands);
         let (req, _reply) = ControlRequest::new("engine.batch", mixed);
         let (_worker, done) = std::sync::mpsc::channel();
-        h.app.control_job =
-            Some(ControlJob { req, work: Work::Answer { inspection: None }, done, started: 0.0, label: String::new(), steps: Some(steps.clone()) });
+        h.app.control_job = Some(ControlJob {
+            req,
+            work: Work::Answer { inspection: None, writes_file: false },
+            done,
+            started: 0.0,
+            label: String::new(),
+            steps: Some(steps.clone()),
+        });
         steps.now.store(1, Ordering::Relaxed);
         let rows = rows(&mut h);
         assert_eq!(rows[0]["steps"], json!({"done": 0, "total": 3}));
@@ -3004,7 +3251,7 @@ mod tests {
             h.app.control_answering.push(ControlJob {
                 label: String::new(),
                 req: dummy_req,
-                work: Work::Answer { inspection: None },
+                work: Work::Answer { inspection: None, writes_file: false },
                 done,
                 started: 0.0,
                 steps: None,
@@ -3068,7 +3315,7 @@ mod tests {
             h.app.control_answering.push(ControlJob {
                 label: String::new(),
                 req: dummy_req,
-                work: Work::Answer { inspection: None },
+                work: Work::Answer { inspection: None, writes_file: false },
                 done,
                 started: 0.0,
                 steps: None,
@@ -3202,6 +3449,60 @@ mod tests {
         };
         assert_eq!(got, direct);
         assert_eq!(got["ok"], true, "{got}");
+    }
+
+    /// A request for a background tab held for its design's checks keeps waiting when a read
+    /// answered on a copy comes meanwhile: the window waits for those checks once per hold, not
+    /// again after each such read.
+    #[test]
+    fn a_read_on_a_copy_leaves_a_background_request_waiting_for_the_checks() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.settle_feature_checks(true);
+        let end = s.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let on = Some(std::time::Duration::ZERO);
+        let (revision, _revision_reply) = ControlRequest::new("engine.execute", json!({"command": "document.revision", "params": {}}));
+        let (edges, _edges_reply) = ControlRequest::new("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}}));
+        assert!(copy_read_for(&s, &edges).is_some() && copy_read_for(&s, &revision).is_none());
+        let mut waiting = false;
+        assert!(background_checks_hold(&mut s, &mut waiting, 0, &revision, on, false), "the request waits held");
+        assert!(waiting);
+        assert!(!background_checks_hold(&mut s, &mut waiting, 0, &edges, on, false), "a read on a copy does not wait");
+        assert!(waiting, "the held request still waits for the checks");
+        assert!(background_checks_hold(&mut s, &mut waiting, 0, &revision, on, false));
+        end();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while background_checks_hold(&mut s, &mut waiting, 0, &revision, on, false) {
+            assert!(std::time::Instant::now() < deadline, "the checks never ended");
+            std::thread::yield_now();
+        }
+        assert!(!waiting && !s.model.checking_features());
+    }
+
+    /// A plugin's command called by its own id (`acme.gear`) is a plugin run, answered beside the
+    /// window: on a background tab whose checks run it does not wait for them, as `plugin.run`
+    /// does not, though the queue makes it a `plugin.run` only once it takes it.
+    #[test]
+    fn a_plugin_command_by_its_own_id_does_not_wait_for_a_background_designs_checks() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.settle_feature_checks(true);
+        s.plugin_state.packages.insert("acme".into(), "plugins/acme".into());
+        let end = s.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let on = Some(std::time::Duration::ZERO);
+        let (gear, _gear_reply) = ControlRequest::new("engine.execute", json!({"command": "acme.gear", "params": {"approval": "a"}}));
+        let mut normalized = gear.params.clone();
+        crate::plugins::normalize_request(&s, &gear.method, &mut normalized).unwrap();
+        assert_eq!(normalized["command"], "plugin.run", "{normalized}");
+        let mut waiting = false;
+        if cfg!(not(target_arch = "wasm32")) {
+            assert!(!background_checks_hold(&mut s, &mut waiting, 0, &gear, on, false), "the plugin's command does not wait");
+            assert!(!waiting);
+        }
+        let (other, _other_reply) = ControlRequest::new("engine.execute", json!({"command": "other.gear", "params": {"approval": "a"}}));
+        assert!(background_checks_hold(&mut s, &mut waiting, 0, &other, on, false), "a command of no installed plugin waits");
+        end();
+        s.settle_feature_checks(true);
     }
 
     /// #29136: requests that come while a check runs run in the order they came once it ends:
