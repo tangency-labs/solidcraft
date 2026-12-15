@@ -115,20 +115,29 @@ impl OwnWindow {
         }))
     }
 
-    /// Open a window titled `title` at `rect` (screen points; where the host showed the panel),
-    /// drawing in `format` with `gpu`, its input going to `ctx`. Call [`OwnWindow::start`] first.
-    pub fn open(&mut self, gpu: &Gpu<'_>, ctx: &egui::Context, format: wgpu::TextureFormat, title: &str, rect: Option<egui::Rect>) -> Result<()> {
+    /// Open the window `builder` describes (the one the app has on its own: its title, decorations,
+    /// app id, icon and sizes), at `rect` when given (screen points; where the host showed the
+    /// panel), drawing in `format` with `gpu`, its input going to `ctx`. Call [`OwnWindow::start`]
+    /// first.
+    pub fn open(
+        &mut self,
+        gpu: &Gpu<'_>,
+        ctx: &egui::Context,
+        format: wgpu::TextureFormat,
+        builder: &egui::ViewportBuilder,
+        rect: Option<egui::Rect>,
+    ) -> Result<()> {
         if self.is_open() {
             return Ok(());
         }
         let Some(event_loop) = &mut self.event_loop else { return Err(Error("the window's event loop has not started".into())) };
-        let mut attributes = Window::default_attributes().with_title(title);
+        let mut builder = builder.clone();
         if let Some(rect) = rect {
-            attributes = attributes
-                .with_position(winit::dpi::LogicalPosition::new(rect.min.x, rect.min.y))
-                .with_inner_size(winit::dpi::LogicalSize::new(rect.width(), rect.height()));
+            // The builder's points are the context's: the window system's, divided by its zoom.
+            let zoom = ctx.zoom_factor();
+            builder = builder.with_position(rect.min / zoom).with_inner_size(rect.size() / zoom);
         }
-        self.handler.opening = Some(attributes);
+        self.handler.opening = Some(egui_winit::create_winit_window_attributes(ctx, builder.clone()));
         let status = event_loop.pump_app_events(Some(Duration::ZERO), &mut self.handler);
         self.handler.opening = None;
         self.note_exit(status);
@@ -137,6 +146,8 @@ impl OwnWindow {
             Some(Err(e)) => return Err(Error(format!("the window could not open: {e}"))),
             None => return Err(Error("the window did not open".into())),
         };
+        // What the attributes could not carry: sizes in the window's own pixels, now it has a scale.
+        egui_winit::apply_viewport_builder_to_window(ctx, &window, &builder);
 
         let surface = gpu.instance.create_surface(window.clone()).map_err(|e| Error(format!("the window has no surface: {e}")))?;
         if !gpu.adapter.is_surface_supported(&surface) {

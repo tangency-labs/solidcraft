@@ -2868,6 +2868,8 @@ pub fn run() -> eframe::Result {
             mcp: false,
             // Nor does it follow a host's keys yet (feature `keys`).
             keys: false,
+            // Never undocked (above): it has no window of its own as a guest.
+            window: egui::ViewportBuilder::default(),
         };
         craft_dock::eframe_guest::run(
             &solidcraft_ui_egui::dock_workspace::app_info(),
