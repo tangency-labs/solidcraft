@@ -31,13 +31,43 @@ fn read_key(text: &str) -> Option<ObjectId> {
     text.parse::<u64>().ok().map(ObjectId::numbered)
 }
 
-pub fn serialize<'a, M, V, S>(map: M, s: S) -> Result<S::Ok, S::Error>
+/// A map keyed by ids that [`serialize`] writes. The bound is this crate's own trait, not
+/// `IntoIterator`: with `objc2` in the build (Apple platforms, the workspace's features unified),
+/// `&Retained<T>: IntoIterator` for any `&T: IntoIterator` gave the compiler an endless candidate
+/// (`&Retained<Retained<…>>`) for the map the derive passes, and the crate's tests did not compile
+/// there (#32666).
+pub trait IdMap<V> {
+    /// The entries, each id with its value, in the map's own order.
+    fn id_entries<'a>(&'a self) -> impl Iterator<Item = (&'a ObjectId, &'a V)>
+    where
+        V: 'a;
+}
+
+impl<V> IdMap<V> for std::collections::BTreeMap<ObjectId, V> {
+    fn id_entries<'a>(&'a self) -> impl Iterator<Item = (&'a ObjectId, &'a V)>
+    where
+        V: 'a,
+    {
+        self.iter()
+    }
+}
+
+impl<V, H> IdMap<V> for std::collections::HashMap<ObjectId, V, H> {
+    fn id_entries<'a>(&'a self) -> impl Iterator<Item = (&'a ObjectId, &'a V)>
+    where
+        V: 'a,
+    {
+        self.iter()
+    }
+}
+
+pub fn serialize<M, V, S>(map: &M, s: S) -> Result<S::Ok, S::Error>
 where
-    M: IntoIterator<Item = (&'a ObjectId, &'a V)>,
-    V: Serialize + 'a,
+    M: IdMap<V>,
+    V: Serialize,
     S: Serializer,
 {
-    s.collect_map(map.into_iter().map(|(id, value)| (key(*id), value)))
+    s.collect_map(map.id_entries().map(|(id, value)| (key(*id), value)))
 }
 
 pub fn deserialize<'de, M, V, D>(d: D) -> Result<M, D::Error>

@@ -71,27 +71,12 @@ pub(super) fn points_ok(points: &[[f64; 3]], allow_none: bool) -> bool {
     points.len() <= MAX_POINTS && (allow_none || !points.is_empty()) && points.iter().flatten().all(|x| x.is_finite())
 }
 
-/// Why a pick failed: `SMLIB_ERR_PICK_NONE` or `SMLIB_ERR_PICK_AMBIGUOUS`, and the point.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Miss {
-    None(usize),
-    Ambiguous(usize),
-}
-
-/// An edge pick's failure as `pick_error` (ops.rs) reads it.
-pub(super) fn edge_miss(m: Miss) -> Error {
+/// Preserve the failed selection point for edge, vertex and face picks.
+pub(super) fn pick_miss(m: solidcore_ops::pick::Miss) -> Error {
+    use solidcore_ops::pick::Miss;
     match m {
         Miss::None(point) => Error::NoMatch { point },
         Miss::Ambiguous(point) => Error::Ambiguous { point },
-    }
-}
-
-/// A corner pick's failure as `setback_error` (ops.rs) reads it: the capi writes the corner
-/// point's index to `out_failed_corner` only, so the status comes back bare.
-fn corner_miss(m: Miss) -> Error {
-    match m {
-        Miss::None(_) => Error::Status(ERR_PICK_NONE),
-        Miss::Ambiguous(_) => Error::Status(ERR_PICK_AMBIGUOUS),
     }
 }
 
@@ -109,10 +94,6 @@ fn judged_as_kept(result: Body) -> Option<bool> {
     let kept = crate::Brep::from_record_unchecked(&record, true, &uncertified).ok()?;
     kept.check_owned(crate::CheckLevel::All).ok().map(|c| c.is_valid())
 }
-
-/// The capi's statuses for a pick that is near nothing, and for one equally near to two.
-const ERR_PICK_NONE: i32 = -1101;
-const ERR_PICK_AMBIGUOUS: i32 = -1102;
 
 /// Runs `f`, a step of the entry point `call` on solidcore-ops, for `body`, the entry point's
 /// input ([`super::call::ops_as`]: the session's fixes, the stop token, the profiler span, the
@@ -199,20 +180,12 @@ fn each_once(each: &[usize]) -> Picks {
     picks
 }
 
-/// A pick's miss as [`Miss`].
-fn miss(m: solidcore_ops::pick::Miss) -> Miss {
-    match m {
-        solidcore_ops::pick::Miss::None(point) => Miss::None(point),
-        solidcore_ops::pick::Miss::Ambiguous(point) => Miss::Ambiguous(point),
-    }
-}
-
 /// `pick_edges` on solidcore-ops: the edges of `body` nearest `points`, by their indices in its
 /// edge list.
 fn picked_edges(call: &'static str, body: &Body, points: &[[f64; 3]], tolerance: f64) -> Result<Picks> {
     match ops(call, body, || solidcore_ops::pick::edges(body, points, tolerance))? {
         Ok(each) => Ok(each_once(&each)),
-        Err(m) => Err(failed(call, body, edge_miss(miss(m)))),
+        Err(m) => Err(failed(call, body, pick_miss(m))),
     }
 }
 
@@ -447,7 +420,7 @@ fn blend_call(
     } else {
         match ops(CALL, &w, || solidcore_ops::pick::vertices(&w, corners, corner_tolerance))? {
             Ok(each) => each_once(&each),
-            Err(m) => return Err(failed(CALL, &w, corner_miss(miss(m)))),
+            Err(m) => return Err(failed(CALL, &w, pick_miss(m))),
         }
     };
     let back: Vec<solidcore_ops::SetBack> = at

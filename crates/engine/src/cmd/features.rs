@@ -26,6 +26,7 @@ use crate::schema::features::{
 };
 use crate::schema::features::{PatternCircularParams, PatternPathParams, PatternRectangularParams, PatternResult};
 use crate::schema::features::{ThreadFeatureResult, ThreadParams};
+use crate::schema::hole::HoleParams;
 use crate::schema::inspect::ModelThread;
 use crate::schema::split::{SplitBodyParams, SplitFaceParams};
 use crate::schema::{TypedContract, output_schema_for};
@@ -33,6 +34,7 @@ use crate::{EngineError, Result, Session};
 
 const BOX_CONTRACT: TypedContract<BoxParams> = TypedContract::new();
 const EXTRUDE_CONTRACT: TypedContract<ExtrudeParams> = TypedContract::new();
+const HOLE_CONTRACT: TypedContract<HoleParams> = TypedContract::new();
 const REVOLVE_CONTRACT: TypedContract<RevolveParams> = TypedContract::new();
 const CYLINDER_CONTRACT: TypedContract<CylinderParams> = TypedContract::new();
 const SPHERE_CONTRACT: TypedContract<SphereParams> = TypedContract::new();
@@ -352,10 +354,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin) | ",
             "components: [component or occurrence names] places whole components again as their mirror image (as?: instance|opposite_hand; symmetry?: auto|X|Y|Z; follow?: bool; see component.mirror)",
         )),
-    CommandSpec::new("solid.hole", "Hole", hole).begins_edit()
+    CommandSpec::new("solid.hole", "Hole", crate::checked!("solid.hole", hole)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("hole")
         .key("H")
+        .contract(&HOLE_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "position: [x,y,z] (numbers, or length expressions the hole follows) on a face of a body: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing; an outside position with a direction and a depth or to moves along the direction to the first face hit, and depths including cb_depth are measured from that face (the reply says how far it moved); a position on no face is otherwise refused; from_position?: bool (default false; start at position itself, measuring depths from there, with no run-on above it; give a direction, and omit to; refused when position is already on a face) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
             "flip?: bool (sketch points: drill to the other side); ",
@@ -497,12 +501,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_AT_ANGLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?} (omitted with a body edge as axis: a flat face that meets the edge, so the plane goes through it; omitted with a sketch line {sketch, curve} as axis: the plane goes through the line, square at 0 to its sketch, followed as it changes); ",
+            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}. Without base the plane goes through the axis. At 0 degrees: XY brought onto an origin, construction or {origin, dir} axis (XZ when the sine of the angle to vertical is at most 1e-6); an adjacent flat face along a straight edge; perpendicular to the sketch for a 2D sketch line. Other picks need base; ",
             "axis: X|Y|Z|construction axis name (followed: the plane moves with the axis)|{origin, dir} (origin: [x,y,z] of numbers or length expressions, followed as the parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes) | {sketch, curve} (a line of a sketch, followed as the sketch changes); ",
             "angle: expr; ",
             "direction_only?: bool (default false: turn about the axis as a line; true: project the axis direction onto base and turn about the line through pivot, or the base origin); ",
             "pivot?: point ref (only with direction_only; vertex, sketch point, construction point); ",
-            "through_axis?: bool (default false: the base turns about the axis where it is; true: the base is first brought onto the axis, so the plane goes through it even when it is off the base; not with direction_only); ",
+            "through_axis?: bool (with a base, default false: the base turns about the axis where it is; true: the base is first brought onto the axis, so the plane goes through it even when it is off the base; not with direction_only); ",
             "name?",
         )),
     CommandSpec::new("solid.split_face", "Split Face", crate::checked!("solid.split_face", split_face)).begins_edit()
@@ -654,12 +658,12 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     let mut started_on = None;
     let mut hidden_face = None;
     let (base, n) = if let Some(point) = grouped {
-        let (mesh, index, distance, name) = super::face::face_at_state(st, point, str_(p, "face_body")).ok().flatten()?;
-        if distance > (mesh.bounds().diagonal() * 1e-3).max(1e-3) * 10.0 {
+        let hit = super::face::face_at_state(st, point, str_(p, "face_body")).ok().flatten()?;
+        if !hit.near() {
             return None;
         }
-        let normal = st.body(&name)?.body.planar_face(index as usize)?.normal();
-        started_on = Some(name);
+        let normal = st.body(&hit.body)?.body.planar_face(hit.face as usize)?.normal();
+        started_on = Some(hit.body);
         (point, normal)
     } else {
         if p.get("face").is_none()
@@ -1980,19 +1984,58 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
     } else if let Some(parts) = cut_scope(s, &p, operation, sketch, face_body, cmd)? {
         p.to_mut()["participants"] = json!(parts);
     }
-    let kind = FeatureKind::Extrude {
-        sketch: SketchId(sketch),
-        profiles: match face_profile {
-            Some(f) => f,
-            None if thin.is_some() => outline.unwrap_or(ProfileSel::All),
-            None => profiles_or_default(s, &p, sketch, cmd)?,
-        },
-        extent,
-        operation,
-        targets: targets.into_iter().map(BodyName).collect(),
-        thin,
+    let profiles = match face_profile {
+        Some(f) => f,
+        None if thin.is_some() => outline.unwrap_or(ProfileSel::All),
+        None => profiles_or_default(s, &p, sketch, cmd)?,
     };
-    add_feature(s, &p, kind)
+    let kind =
+        FeatureKind::Extrude { sketch: SketchId(sketch), profiles, extent, operation, targets: targets.into_iter().map(BodyName).collect(), thin };
+    let mut reply = add_feature(s, &p, kind)?;
+    append_extrude_advice(s, &p, &mut reply);
+    Ok(reply)
+}
+
+/// A profile choice is advice for this call, separate from any warning on the evaluated
+/// feature. Both creation and redefinition report it alongside that warning.
+pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Value) {
+    if params.get("profiles").is_some() {
+        return;
+    }
+    let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
+    if let FeatureKind::Extrude { sketch, profiles: ProfileSel::All, operation: Operation::Join, thin: None, .. } = &feature.kind
+        && s.model.state().sketch(sketch.0).is_some_and(has_projected_rim)
+    {
+        append_reply_warning(
+            reply,
+            "Join filled the area inside the offset. The projected outline is reference geometry. \
+             To join the rim instead, set `profiles` to `[{\"point\":[x,y]}]` with a point between the two loops.",
+        );
+    }
+}
+
+/// A projected outline and its inward offset (#32645). The solved profiles must show just the
+/// rim and its centre. A separate projection, an outward offset or a pad drawn on a face does
+/// not imply a rim.
+fn has_projected_rim(ss: &solidcraft_doc::SolvedSketch) -> bool {
+    let sk = &ss.sketch;
+    if sk.offsets.is_empty() || sk.links.is_empty() || ss.profiles.len() != 2 {
+        return false;
+    }
+    let Some(rim) = ss.profiles.iter().find(|p| !p.hole_curves.is_empty()) else { return false };
+    let Some((outer, holes)) = rim.whole_curve_boundaries() else { return false };
+    let [inner] = holes.as_slice() else { return false };
+    // Whole boundaries list each curve once, sorted by id.
+    let links: std::collections::HashSet<_> = sk.links.iter().filter(|l| l.kind == solidcraft_sketch::LinkKind::Project).map(|l| &l.id).collect();
+    let projected = sk.curves.iter().filter(|c| c.link.as_ref().is_some_and(|id| links.contains(id)));
+    projected.filter(|c| outer.binary_search(&c.id).is_ok()).count() == outer.len()
+        && sk.offsets.iter().any(|offset| {
+            offset.closed
+                && offset.sources.len() == outer.len()
+                && offset.outputs.len() == inner.len()
+                && offset.sources.iter().all(|(id, _)| outer.binary_search(id).is_ok())
+                && offset.outputs.iter().all(|id| inner.binary_search(id).is_ok())
+        })
 }
 
 /// The bodies an extrude To Object from `sketch` runs to ([`solidcraft_doc::to_object_body`]),
@@ -4870,11 +4913,15 @@ fn named_axis_line(
     p: &Value,
     cmd: &str,
 ) -> Result<(Vec3, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<solidcraft_doc::FeatureId>)> {
-    if let Some(o @ Value::Object(_)) = p.get("axis") {
+    // A construction or origin axis also comes as the design stores it (#32840).
+    let stored = p.get("axis").and_then(super::construct::stored_axis_key);
+    if stored.is_none()
+        && let Some(o @ Value::Object(_)) = p.get("axis")
+    {
         let (origin, dir) = axis_line_object(o).map_err(|why| bad(cmd, why))?;
         return Ok((origin, dir, None, None));
     }
-    let Some(a) = str_(p, "axis") else { return Err(bad(cmd, "`axis` is required")) };
+    let Some(a) = stored.as_deref().or_else(|| str_(p, "axis")) else { return Err(bad(cmd, "`axis` is required")) };
     // The world axes keep the precedence they always had: X, Y and Z name the design's axes
     // before a construction axis answers to the same letters (an older design can hold one
     // named `x`, and a case-only match must not take them) (#7313 review).
@@ -6633,9 +6680,9 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.at_angle";
-    // A sketch line places the plane alone (#17274); a body edge alone is read below (#20233).
+    let base = p.get("base").filter(|b| !b.is_null());
     let sketch_line = p.get("axis").is_some_and(super::construct::is_sketch_curve_ref);
-    if sketch_line && p.get("base").is_none_or(Value::is_null) {
+    if sketch_line && base.is_none() {
         return plane_angle_from_line(s, p, cmd);
     }
     // The plane follows the edge, face, sketch line or construction axis it turns about, or the
@@ -6654,7 +6701,11 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     let angle = req_expr(cmd, p, "angle")?;
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let line = line.map(Box::new);
+    let axis_only = base.is_none() && matches!(line.as_deref(), None | Some(GeoRef::Axis { .. } | GeoRef::Datum { .. }));
     let direction_only = crate::params::bool_(p, "direction_only").unwrap_or(false);
+    if axis_only && direction_only {
+        return Err(bad(cmd, "`direction_only` needs `base`: give the plane to project the axis onto"));
+    }
     // With `direction_only` the plane turns about the pivot and never reads the origin, so a
     // parameter in it would only block deleting that parameter.
     if direction_only && line.is_none() && axis_origin.iter().any(|c| !solidcraft_doc::expr::references(c.as_str()).is_empty()) {
@@ -6668,24 +6719,39 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("through_axis").is_some_and(|v| !v.is_boolean() && !v.is_null()) {
         return Err(bad(cmd, "`through_axis` must be true or false"));
     }
-    let through_axis = crate::params::bool_(p, "through_axis").unwrap_or(false);
+    let through_axis = axis_only || crate::params::bool_(p, "through_axis").unwrap_or(false);
     if through_axis && direction_only {
         return Err(bad(cmd, "`through_axis` and `direction_only` exclude each other: pick one"));
     }
-    let at_angle = |base: solidcraft_doc::PlaneRef| solidcraft_doc::PlaneRef::AtAngle {
+    let at_angle = |base: solidcraft_doc::PlaneRef, line| solidcraft_doc::PlaneRef::AtAngle {
         base: Box::new(base),
-        axis_origin: axis_origin.clone(),
+        axis_origin,
         axis_dir,
-        angle: angle.clone(),
-        line: line.clone(),
+        angle,
+        line,
         direction_only,
-        pivot: pivot.clone(),
+        pivot,
         through_axis,
+        auto_base: axis_only,
     };
+    if axis_only {
+        // A new plane uses world XY, carried into the component with the axis. Editing
+        // in the component's frame keeps that original orientation.
+        let base = if super::component::moves_into_active_frame(s) {
+            solidcraft_doc::PlaneRef::Custom { plane: cad_values::Plane::XY }
+        } else if let Some(FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::AtAngle { base, auto_base: true, .. } }) =
+            s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
+        {
+            (**base).clone()
+        } else {
+            solidcraft_doc::PlaneRef::Origin { name: "XY".into() }
+        };
+        return add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base, line) });
+    }
     // No reference plane, with a body edge as the axis: a flat face that meets the edge, so the
     // plane goes through the edge and the angle is measured from that face (#20233).
     let found;
-    let base = match p.get("base").filter(|b| !b.is_null()) {
+    let base = match base {
         Some(base) => base,
         None => {
             let face = match line.as_deref() {
@@ -6693,7 +6759,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
                     // In the world, where the edge was named and where the face pick below is read.
                     solidcraft_doc::construct::flat_face_at_edge(&*s.world_state()?, edge).map_err(|e| bad(cmd, e.to_string()))?
                 }
-                _ => return Err(bad(cmd, "`base` is required unless `axis` is a body edge: give the plane the angle is measured from")),
+                _ => return Err(bad(cmd, "`base` is required for this pick: give the plane the angle is measured from")),
             };
             let (body, index, at) =
                 face.ok_or_else(|| bad(cmd, "no flat face runs along this edge: give `base`, the plane the angle is measured from"))?;
@@ -6708,7 +6774,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch::face::capture_positions(s, &captured)?;
         // The capture is already in the authoring frame, but the axis and the pivot are still
         // world geometry (#30211): move the plane without its base, then put the capture back.
-        let mut kind = FeatureKind::ConstructionPlane { plane: at_angle(solidcraft_doc::PlaneRef::Origin { name: "XY".into() }) };
+        let mut kind = FeatureKind::ConstructionPlane { plane: at_angle(solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, line) };
         super::component::to_active_frame(s, &mut kind);
         if let FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::AtAngle { base, .. } } = &mut kind {
             **base = captured;
@@ -6716,7 +6782,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         return add_feature_in(s, p, kind, false);
     }
     let base = plane_param(s, Some(base), cmd)?;
-    add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base) })
+    add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base, line) })
 }
 
 /// Plane at Angle from one sketch line, with no `base` (#17274): through the line, square at 0
@@ -8009,9 +8075,8 @@ fn body_with_face_at(
 /// The nearest point `nearest_face` measures each triangle to lies in its corners' box up to a
 /// few eps of the scale; the margin, 1e-9 of the scale and of the tolerance, dwarfs that rounding.
 ///
-/// `face::face_at_state` measures with `point_triangle_dist`, whose inside test is absolute: a
-/// sliver triangle can call a point far past its ends inside it, so nearer than its box. A body
-/// skipped here gives no such distance.
+/// `face::face_at_state` passes a body's exact box ([`solidcraft_kernel::Body::exact_bounds`]),
+/// which holds every face, so a body skipped here has no face as near.
 pub(super) fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -> bool {
     const LARGEST: f64 = 1e60;
     if bounds.is_empty() || !tolerance.is_finite() || !p.is_finite() || !bounds.min.is_finite() || !bounds.max.is_finite() {
@@ -8169,8 +8234,8 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
 
 pub(super) fn face_points(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Vec3>> {
     let a = p.get("faces").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`faces` must be a list of points or face names"))?;
-    if a.is_empty() || a.len() > 1000 {
-        return Err(bad(cmd, "select 1…1000 faces"));
+    if a.is_empty() || a.len() > crate::schema::MAX_FACE_PICKS {
+        return Err(bad(cmd, crate::schema::face_count_message(a.len())));
     }
     a.iter().map(|v| super::face::face_ref(s, v, str_(p, "body"), cmd)).collect()
 }

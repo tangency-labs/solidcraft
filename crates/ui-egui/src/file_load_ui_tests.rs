@@ -2921,6 +2921,173 @@ fn a_frame_that_does_not_end_is_written_down_once_naming_where_it_is() {
     assert_eq!(lines.try_iter().count(), 0, "one line per held frame");
 }
 
+thread_local! {
+    /// This test thread's log lines, once it asked for them ([`logged`]).
+    static LOGGED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The test binary's logger: it keeps the lines of the threads that asked for them.
+struct ThreadLog;
+
+impl log::Log for ThreadLog {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let _ = LOGGED.try_with(|lines| {
+            if let Some(lines) = lines.borrow_mut().as_mut() {
+                lines.push(record.args().to_string());
+            }
+        });
+    }
+
+    fn flush(&self) {}
+}
+
+/// The lines this thread logged since its last call; the first call starts keeping them.
+fn logged() -> Vec<String> {
+    static LOGGER: ThreadLog = ThreadLog;
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        if log::set_logger(&LOGGER).is_ok() {
+            log::set_max_level(log::LevelFilter::Info);
+        }
+    });
+    LOGGED.with(|lines| lines.borrow_mut().replace(Vec::new()).unwrap_or_default())
+}
+
+/// An agent's request for a design behind the shown one runs on the window thread too: a frame
+/// stuck in it names it and that it runs on a background tab, as the shown tab's requests are
+/// named, and each command it runs there is a line of the log, as the shown tab's are. Here a
+/// read (run at once) and a change (from the tab's queue) each wait for that design's checks,
+/// held until the frame's line comes: no time is guessed.
+#[test]
+fn a_frame_stuck_in_a_background_tab_request_names_it() {
+    use crate::frame_watch::{self, Line};
+    let wait = std::time::Duration::from_secs(120);
+    let mut w = Win::new();
+    w.app.home.open = false;
+    let mut behind = Session::default();
+    behind.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let document = behind.document_id.clone();
+    crate::documents::open_tab(&mut w.app, behind).unwrap();
+    crate::documents::switch(&mut w.app, 0);
+    w.frame(vec![]);
+    let tab = w.app.docs.slot(1).expect("the design behind").tab;
+    assert_ne!(w.app.session.document_id, document, "the design is behind the shown one");
+    let (tx, rx) = std::sync::mpsc::channel();
+    w.app.control_rx = Some(rx);
+    let (watcher, mut lines) = stuck_watcher(500, 1);
+    w.app.frame_watch.watcher = Some(watcher);
+    let _ = logged();
+    let read = json!({"command": "document.inspect", "params": {}, "document": document});
+    let change = json!({"command": "solid.box", "params": {"corner": [20, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}, "document": document});
+    for (params, command) in [(read, "document.inspect"), (change, "solid.box")] {
+        let slot = w.app.docs.slot_for_tab_mut(tab).unwrap();
+        let end = slot.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (req, reply) = crate::control::ControlRequest::new("engine.execute", params);
+        tx.send(req).unwrap();
+        // The checks end once the frame's line is written, or after the wait.
+        let (line, back) = std::thread::scope(|s| {
+            let watched = s.spawn(move || {
+                let line = lines.recv_timeout(wait);
+                end();
+                (line, lines)
+            });
+            frame_watch::begin(&mut w.app);
+            frame_watch::step(&mut w.app, "background ticks");
+            frame_watch::enters(&mut w.app, "control jobs");
+            w.app.drain_control(&w.ctx);
+            frame_watch::step(&mut w.app, "control jobs");
+            frame_watch::end(&mut w.app);
+            watched.join().unwrap()
+        });
+        lines = back;
+        let Ok(Line::Stuck { what, .. }) = line else { panic!("the held frame is written down while it is held: {line:?}") };
+        let named = format!("running engine.execute {command} on a background tab (in the step \"control jobs\", ");
+        assert!(what.starts_with(&named), "{what}");
+        assert!(matches!(lines.try_recv(), Ok(Line::Ended { .. })), "its end follows its line");
+        let got = reply.try_recv().expect("answered in that frame");
+        assert_eq!(got["ok"], true, "{got}");
+        let log = logged();
+        assert!(log.contains(&format!("command {command} on a background tab")), "{log:?}");
+    }
+    assert_eq!(w.app.docs.slot_for_tab_mut(tab).unwrap().session.doc.features.len(), 2, "the change went to the design behind");
+    assert_eq!(w.app.session.doc.features.len(), 0, "the shown design is untouched");
+    w.app.frame_watch.watcher = None;
+    assert_eq!(lines.try_iter().count(), 0, "one line per held frame");
+}
+
+/// In the desktop app, an agent's change for a design behind the shown one is computed beside
+/// the window, then applied on the window thread by a later frame: a frame stuck applying it
+/// names it too, as `run_control` names the shown tab's. Here that design's checks are held
+/// until a frame's line comes: the frames before the change is computed end at once, and the
+/// one that applies it is kept there, whenever the change is ready.
+#[test]
+fn a_frame_stuck_applying_a_background_tab_change_names_it() {
+    use crate::frame_watch::{self, Line};
+    let wait = std::time::Duration::from_secs(120);
+    let mut w = Win::new();
+    w.app.home.open = false;
+    w.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    w.app.preferences.agent_off_thread = true;
+    let mut behind = Session::default();
+    behind.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let document = behind.document_id.clone();
+    crate::documents::open_tab(&mut w.app, behind).unwrap();
+    crate::documents::switch(&mut w.app, 0);
+    w.frame(vec![]);
+    let tab = w.app.docs.slot(1).expect("the design behind").tab;
+    w.app.docs.slot_for_tab_mut(tab).unwrap().session.settle_feature_checks(true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    w.app.control_rx = Some(rx);
+    let change = json!({"command": "solid.box", "params": {"corner": [20, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}, "document": document});
+    let (req, reply) = crate::control::ControlRequest::new("engine.execute", change);
+    tx.send(req).unwrap();
+    w.app.drain_control(&w.ctx);
+    assert!(reply.try_recv().is_err(), "the change is computed beside the window");
+    assert!(w.app.docs.slot_for_tab_mut(tab).unwrap().jobs.chat_jobs.job.is_some(), "the change is computed beside the window");
+    let end = w.app.docs.slot_for_tab_mut(tab).unwrap().session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+    let (watcher, lines) = stuck_watcher(500, 1);
+    w.app.frame_watch.watcher = Some(watcher);
+    // The checks end once a frame's line is written, or after the wait.
+    let (line, lines, got) = std::thread::scope(|s| {
+        let watched = s.spawn(move || {
+            let line = lines.recv_timeout(wait);
+            end();
+            (line, lines)
+        });
+        let deadline = std::time::Instant::now() + wait;
+        let got = loop {
+            frame_watch::begin(&mut w.app);
+            frame_watch::step(&mut w.app, "background ticks");
+            frame_watch::enters(&mut w.app, "control jobs");
+            w.app.poll_control_jobs(&w.ctx);
+            frame_watch::step(&mut w.app, "control jobs");
+            frame_watch::end(&mut w.app);
+            if let Ok(got) = reply.try_recv() {
+                break Some(got);
+            }
+            if std::time::Instant::now() > deadline {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        let (line, lines) = watched.join().unwrap();
+        (line, lines, got)
+    });
+    let Ok(Line::Stuck { what, .. }) = line else { panic!("the frame that applies the change is written down while it is held: {line:?}") };
+    assert!(what.starts_with("running engine.execute solid.box on a background tab (in the step \"control jobs\", "), "{what}");
+    assert!(matches!(lines.try_recv(), Ok(Line::Ended { .. })), "its end follows its line");
+    let got = got.expect("the change is applied");
+    assert_eq!(got["ok"], true, "{got}");
+    assert_eq!(w.app.docs.slot_for_tab_mut(tab).unwrap().session.doc.features.len(), 2, "the change went to the design behind");
+    assert_eq!(w.app.session.doc.features.len(), 0, "the shown design is untouched");
+    w.app.frame_watch.watcher = None;
+    assert_eq!(lines.try_iter().count(), 0, "one line per held frame");
+}
+
 /// A frame that ends writes nothing, with an agent's request in it or not, and nothing runs
 /// between frames however long the window waits, after a drawn frame or a logic-only pass. The
 /// window's frames go through the steps the watcher names, the agent's requests in their own.
