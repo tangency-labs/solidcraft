@@ -574,7 +574,7 @@ mod tests {
 pub fn off_unrolled_chord(points: &[Vec2], radius: f64) -> Option<f64> {
     let (a, b) = (points.first()?, points.last()?);
     let (dx, dy) = (b.x - a.x, (b.y - a.y) * radius);
-    let len = dx.hypot(dy);
+    let len = det::hypot(dx, dy);
     if points.len() < 2 || !(len.is_finite() && len > 0.0) {
         return None;
     }
@@ -602,7 +602,7 @@ mod off_unrolled_chord_tests {
         bent[8].y += 1e-4;
         let off = off_unrolled_chord(&bent, 150.0).unwrap();
         assert!(
-            (off - 0.015 * 144.0 / 144.0_f64.hypot(0.608 * 150.0)).abs() < 1e-6,
+            (off - 0.015 * 144.0 / det::hypot(144.0, 0.608 * 150.0)).abs() < 1e-6,
             "{off}"
         );
         assert!(off_unrolled_chord(&helix[..1], 150.0).is_none());
