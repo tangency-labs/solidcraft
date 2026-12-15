@@ -66,6 +66,19 @@ pub fn frame_section(spans: &[PathSpan]) -> Result<FramedSection, FrameRefusal> 
         return Err(FrameRefusal::NotFinite);
     }
     let frame = section_frame(spans).ok_or(FrameRefusal::NoArea)?;
+    section_in_frame(spans, &frame)
+}
+
+/// The closed section `spans` in the given `frame` (a flat loop's own plane, say, for a loop
+/// inside another): as [`frame_section`] has it in the section's own frame.
+///
+/// # Errors
+/// The [`FrameRefusal`] that says why there is none.
+pub fn section_in_frame(spans: &[PathSpan], frame: &Plane) -> Result<FramedSection, FrameRefusal> {
+    if !spans.iter().all(evaluates) {
+        return Err(FrameRefusal::NotFinite);
+    }
+    let frame = *frame;
     let mut out = FramedSection {
         frame,
         spans: Vec::new(),
@@ -95,6 +108,39 @@ pub fn frame_section(spans: &[PathSpan]) -> Result<FramedSection, FrameRefusal> 
 /// points enclose no area, or a span that is not finite.
 #[must_use]
 pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
+    let ring = control_ring(spans)?;
+    let (origin, normal) = newell_plane(&ring)?;
+    let start = spans.first()?.start();
+    let toward = start - origin;
+    let x = toward - normal * toward.dot(normal);
+    let x = if x.len() > 1e-9 * (1.0 + toward.len()) {
+        x
+    } else {
+        normal.any_perp()
+    };
+    plane_new(origin, x, normal.cross(x))
+}
+
+/// How far the farthest control point of `spans` lies from `plane` (each span in the hull of
+/// its control points, an arc's as its conics'): within a tolerance of the plane, the spans are
+/// flat in it. `None` for a span that is not finite.
+#[must_use]
+pub fn farthest_off(spans: &[PathSpan], plane: &Plane) -> Option<f64> {
+    if !spans.iter().all(evaluates) {
+        return None;
+    }
+    let normal = plane_normal(plane);
+    let ring = control_ring(spans)?;
+    Some(
+        ring.iter()
+            .map(|p| (*p - plane.origin).dot(normal).abs())
+            .fold(0.0, f64::max),
+    )
+}
+
+/// The control points of a closed section's spans, each span's last left out (the next one's
+/// first): an arc's as its conics' ([`arc_conics`]).
+fn control_ring(spans: &[PathSpan]) -> Option<Vec<Vec3>> {
     let mut ring: Vec<Vec3> = Vec::new();
     for s in spans {
         for piece in in_space(s)? {
@@ -122,16 +168,7 @@ pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
             }
         }
     }
-    let (origin, normal) = newell_plane(&ring)?;
-    let start = spans.first()?.start();
-    let toward = start - origin;
-    let x = toward - normal * toward.dot(normal);
-    let x = if x.len() > 1e-9 * (1.0 + toward.len()) {
-        x
-    } else {
-        normal.any_perp()
-    };
-    plane_new(origin, x, normal.cross(x))
+    Some(ring)
 }
 
 /// `spans` as spans whose projections into `frame` are plane segments of the same parameter

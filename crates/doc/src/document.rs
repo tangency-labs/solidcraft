@@ -4952,6 +4952,12 @@ pub struct LoftSection {
     /// How the loft closes at `point`. Without a point it says nothing.
     #[serde(default, skip_serializing_if = "LoftTip::is_pointed")]
     pub tip: LoftTip,
+    /// A flat loop of a 3D sketch instead of a profile (#32026): its index in the sketch's planar
+    /// 3D loops (`sketch.inspect`'s `profiles_3d`), its outline and holes the loop's exact curves
+    /// in its own plane; `profiles` is then the empty index list. Designs saved before it have
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles_3d: Vec<usize>,
 }
 
 /// A section of a surface loft: one chain from a sketch (one profile's boundary, or curves

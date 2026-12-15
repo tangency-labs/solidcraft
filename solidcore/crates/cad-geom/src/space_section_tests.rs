@@ -10,7 +10,8 @@ use crate::path::{PathSpan, rotate_about};
 use crate::profile::Seg2Geom as _;
 use crate::sketch::plane_normal;
 use crate::space_section::{
-    FrameRefusal, frame_section, frame_spans, section_frame, span_in_frame, span_part,
+    FrameRefusal, farthest_off, frame_section, frame_spans, section_frame, section_in_frame,
+    span_in_frame, span_part,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
@@ -287,4 +288,59 @@ fn a_framed_section_says_why_it_has_no_frame() {
         line([5.0, 8.0, 0.0], [0.0, 0.0, 0.0]),
     ];
     assert_eq!(frame_section(&lost), Err(FrameRefusal::NotFinite));
+}
+
+/// A flat loop is measured against a plane by its control points, an arc's as its conics', and
+/// another loop is put in that plane as [`frame_section`] puts a section in its own frame: a
+/// square's frame holds a circle inside it, which stays a circle there.
+#[test]
+fn a_loop_is_framed_in_another_loops_plane() {
+    let square = [
+        line([-10.0, -10.0, 3.0], [10.0, -10.0, 3.0]),
+        line([10.0, -10.0, 3.0], [10.0, 10.0, 3.0]),
+        line([10.0, 10.0, 3.0], [-10.0, 10.0, 3.0]),
+        line([-10.0, 10.0, 3.0], [-10.0, -10.0, 3.0]),
+    ];
+    let frame = section_frame(&square).unwrap();
+    assert!(farthest_off(&square, &frame).unwrap() < 1e-12);
+    // The circle of radius 5 about the z axis, in z = 3 and, leaning, through z = 3 at its ends.
+    let circle = |axis: Vec3| {
+        [PathSpan::Arc {
+            a: Vec3::new(5.0, 0.0, 3.0),
+            center: Vec3::new(0.0, 0.0, 3.0),
+            axis,
+            angle: TAU,
+        }]
+    };
+    let flat = circle(Vec3::new(0.0, 0.0, 1.0));
+    assert!(farthest_off(&flat, &frame).unwrap() < 1e-12);
+    let f = section_in_frame(&flat, &frame).unwrap();
+    assert!(f.of.iter().all(|k| *k == 0), "{:?}", f.of);
+    let area: f64 = f.segs.iter().map(|s| s.area_term()).sum();
+    assert!((area.abs() - 25.0 * PI).abs() < 1e-9, "area {area}");
+    for (seg, span) in f.segs.iter().zip(&f.spans) {
+        for t in [0.0, 0.3, 1.0] {
+            let p = in_frame(&frame, at(span, t));
+            assert!((p.len() - 5.0).abs() < 1e-9, "on the circle: {p:?}");
+            let q = seg.point_at(t);
+            assert!(
+                (q - p).len() < 1e-9,
+                "projected on its own parameter: {q:?} vs {p:?}"
+            );
+        }
+    }
+    // Tipped about the x axis by 0.1 rad, the circle rises 5·sin 0.1 off the plane.
+    let leaning = circle(Vec3::new(
+        0.0,
+        -0.099_833_416_646_828_15,
+        0.995_004_165_278_025_8,
+    ));
+    let off = farthest_off(&leaning, &frame).unwrap();
+    assert!(off > 0.49, "{off}");
+    let nan = [line([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0])];
+    assert!(farthest_off(&nan, &frame).is_none());
+    assert!(matches!(
+        section_in_frame(&nan, &frame),
+        Err(FrameRefusal::NotFinite)
+    ));
 }

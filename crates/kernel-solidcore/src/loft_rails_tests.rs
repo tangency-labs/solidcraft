@@ -1452,3 +1452,67 @@ fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
     let none = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), flat], &[], RailFit::Scale).unwrap_err();
     assert!(matches!(&none, KernelError::Invalid(m) if m.contains("encloses no area")), "{none:?}");
 }
+
+/// A flat 3D sketch loop with a loop inside it is a solid loft's section in its own plane
+/// (#32026): the square of four lines round a circle of radius 5, at z = 0 and again at z = 30
+/// drawn the other way round from another corner, lofts into the square prism with a round
+/// hole, 30·(400 − 25π); a loop off its plane by more than 1e-5 mm is refused, one within it
+/// is not.
+#[test]
+fn flat_space_region_is_a_loft_section_in_its_own_plane() {
+    use crate::{LoftShape, PathPiece, PathSeg, PointPath, flat_space_region, loft_regions_shaped};
+
+    let corners = [Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(-10.0, 10.0, 0.0)];
+    // Four lines, as four drawn 3D lines; `lift` raises the second corner off the plane.
+    let square = |order: [usize; 4], z: f64, lift: f64| {
+        let p = |k: usize| corners[order[k % 4]] + Vec3::new(0.0, 0.0, z + if order[k % 4] == 1 { lift } else { 0.0 });
+        PointPath { pieces: (0..4).map(|k| PathPiece::Polyline(vec![p(k), p(k + 1)])).collect() }
+    };
+    let circle = |z: f64| PointPath {
+        pieces: vec![PathPiece::Spans(vec![PathSeg::Arc {
+            a: Vec3::new(5.0, 0.0, z),
+            center: Vec3::new(0.0, 0.0, z),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: 2.0 * PI,
+        }])],
+    };
+    let mut sections = Vec::new();
+    let mut joins = Vec::new();
+    for (z, order) in [(0.0, [0, 1, 2, 3]), (30.0, [2, 1, 0, 3])] {
+        let (plane, region, pieces) = flat_space_region(&square(order, z, 0.0), &[circle(z)]).unwrap();
+        let normal = plane.x.cross(plane.y);
+        assert!((normal.z.abs() - 1.0).abs() < 1e-12 && (plane.origin.z - z).abs() < 1e-12, "z = {z}: {plane:?}");
+        assert!(close(region.outer.signed_area(), 400.0, 1e-12), "z = {z}: outline {}", region.outer.signed_area());
+        let [hole] = &region.holes[..] else { panic!("z = {z}: one hole, not {}", region.holes.len()) };
+        assert!(close(hole.signed_area(), -25.0 * PI, 1e-9), "z = {z}: hole {}", hole.signed_area());
+        assert_eq!(pieces.len(), 2, "z = {z}");
+        assert_eq!(pieces[0].len(), 4, "z = {z}: a line each");
+        let mut drawn = pieces[0].clone();
+        drawn.sort_unstable();
+        assert_eq!(drawn, [0, 1, 2, 3], "z = {z}: each line once");
+        assert!(pieces[1].iter().all(|k| *k == 0), "z = {z}: the circle's pieces are the circle");
+        for (lp, of) in std::iter::once(&region.outer).chain(&region.holes).zip(&pieces) {
+            let n = of.len();
+            joins.extend((0..n).map(|k| n > 1 && of[k] == of[(k + n - 1) % n]));
+            assert_eq!(lp.segs.len(), n);
+        }
+        sections.push((plane, region));
+    }
+    let b = loft_regions_shaped(&sections, &joins, &LoftShape::default()).unwrap();
+    let m = measure(&b).unwrap();
+    let want = 30.0 * (400.0 - 25.0 * PI);
+    assert!(close(m.volume, want, 1e-6), "volume {} vs {want}", m.volume);
+    assert!((m.bbox.min.x + 10.0).abs() < 1e-9 && (m.bbox.max.y - 10.0).abs() < 1e-9 && (m.bbox.max.z - 30.0).abs() < 1e-9, "{:?}", m.bbox);
+    for c in corners {
+        assert!(off(&b, c + Vec3::new(0.0, 0.0, 17.0)) < 1e-9, "corner {c:?}");
+    }
+    assert!(off(&b, Vec3::new(0.0, 5.0, 12.0)) < 1e-9, "the hole's wall");
+
+    // Off its plane: refused past 1e-5 mm, taken within it.
+    let bent = flat_space_region(&square([0, 1, 2, 3], 0.0, 0.01), &[]).unwrap_err();
+    assert!(matches!(&bent, KernelError::Invalid(m) if m.contains("not flat")), "{bent:?}");
+    assert!(flat_space_region(&square([0, 1, 2, 3], 0.0, 1e-7), &[]).is_ok());
+    let open = PointPath { pieces: vec![PathPiece::Polyline(corners.to_vec())] };
+    let gap = flat_space_region(&open, &[]).unwrap_err();
+    assert!(matches!(&gap, KernelError::Invalid(m) if m.contains("not closed")), "{gap:?}");
+}
