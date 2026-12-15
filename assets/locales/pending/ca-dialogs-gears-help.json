@@ -31,7 +31,7 @@
     "error.end_plate_mirror_skipped": "Es deixen fora les còpies simètriques que incomplirien el Límit de vora del forat ({n})",
     "error.end_plate_mirrored": "Tots els forats ja tenen el seu simètric a l'altre costat de la línia central",
     "error.end_plate_unresolved": "L'extrem {ends} d'aquest tipus ja no és al model. Torna a triar les cares d'extrem",
-    "feature_name.Cable": "Cable",
+    "feature_name.Cable": "Cable{number}",
     "file.picker_unavailable": "El sistema no ha pogut obrir el quadre de fitxers. El disseny continua obert. Torna-ho a provar.",
     "file_load.elapsed": "{time} fins ara",
     "file_load.plugin_step": "{plugin}: {step}",

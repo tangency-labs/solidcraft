@@ -1,1 +1,0 @@
-offset: a drafted wall built of pieces that met only in position is made tangent continuous at their joints, so a closed shell of a large drafted spline extrusion builds where its joints were refused as creases (#29728)

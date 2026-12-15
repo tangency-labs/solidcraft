@@ -966,6 +966,7 @@ pub struct ApiBackend {
     cmds: Option<Sender<Cmd>>,
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
+    live_note: Arc<std::sync::Mutex<Option<String>>>,
     mcp: Option<ProcessHandle>,
 }
 
@@ -989,6 +990,8 @@ impl ApiBackend {
         let (ev_tx, events) = channel::<Event>();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
+        let live_note = Arc::new(std::sync::Mutex::new(None));
+        let worker_live_note = live_note.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
         let conversation = crate::worker::spawn("agent conversation", move || {
             let mut w = Worker {
@@ -999,6 +1002,7 @@ impl ApiBackend {
                 tool_names: Vec::new(),
                 history: Vec::new(),
                 note: super::acp::SYSTEM_NOTE.to_string(),
+                live_note: worker_live_note,
                 session_id,
                 gemini_sigs: Default::default(),
                 events: ev_tx,
@@ -1014,7 +1018,7 @@ impl ApiBackend {
         // No thread for the conversation (#26214): the start fails with the system's reason. The
         // refused work is dropped with the MCP server it was given, which ends that server.
         conversation.map_err(|e| e.to_string())?;
-        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, mcp: handle })
+        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, live_note, mcp: handle })
     }
 }
 
@@ -1052,6 +1056,9 @@ impl ChatBackend for ApiBackend {
         }
     }
     fn set_instructions(&mut self, text: &str) {
+        if let Ok(mut slot) = self.live_note.lock() {
+            *slot = Some(super::acp::system_note(text));
+        }
         if let Some(c) = &self.cmds {
             let _ = c.send(Cmd::SetInstructions(text.to_string()));
         }
@@ -1101,6 +1108,8 @@ struct Worker {
     history: Vec<Value>,
     /// The system note every request carries ([`super::acp::system_note`]).
     note: String,
+    /// Pending system-note edit applied immediately between turns and between tool rounds (#30782).
+    live_note: Arc<std::sync::Mutex<Option<String>>>,
     /// OpenCode Go's stable session ID for this chat (one per chat, not per request).
     session_id: String,
     /// Thought signatures of Gemini function-call parts, by kept call id, for the
@@ -1171,7 +1180,12 @@ impl Worker {
                         self.service_tier = tier;
                     }
                 }
-                Cmd::SetInstructions(text) => self.note = super::acp::system_note(&text),
+                Cmd::SetInstructions(text) => {
+                    self.note = super::acp::system_note(&text);
+                    if let Ok(mut slot) = self.live_note.lock() {
+                        *slot = None;
+                    }
+                }
                 Cmd::NewChat => {
                     self.history.clear();
                     // A new conversation gets a fresh Go session ID for routing and caching.
@@ -1292,6 +1306,11 @@ impl Worker {
             if self.cancel.load(Ordering::Relaxed) {
                 self.emit(Event::TurnEnded { reason: "cancelled".into() });
                 return;
+            }
+            if let Ok(mut slot) = self.live_note.lock()
+                && let Some(note) = slot.take()
+            {
+                self.note = note;
             }
             let reply = match self.request() {
                 Ok(_) if self.cancel.load(Ordering::Relaxed) => {
@@ -2075,7 +2094,7 @@ fn parse_usage_obj(u: &Value) -> Option<Usage> {
     let output_tokens =
         u.get("output_tokens").or_else(|| u.get("completion_tokens")).or_else(|| u.get("candidatesTokenCount")).and_then(Value::as_u64);
     let context_window = u.get("context_window").or_else(|| u.get("contextWindow")).or_else(|| u.get("max_tokens")).and_then(Value::as_u64);
-    let usage = Usage { input_tokens, output_tokens, context_window };
+    let usage = Usage { input_tokens, output_tokens, context_window, compact_window: None };
     (!usage.is_empty()).then_some(usage)
 }
 
@@ -4656,6 +4675,7 @@ mod tests {
             tool_names: vec!["measure".into()],
             history: vec![json!({"role": "user", "content": "hi"})],
             note: super::super::acp::SYSTEM_NOTE.to_string(),
+            live_note: Default::default(),
             session_id: "test-session".to_string(),
             gemini_sigs: Default::default(),
             events,
@@ -5344,7 +5364,7 @@ mod tests {
         assert_eq!(reply.assistant["content"], "Hello world");
         assert_eq!(reply.assistant["reasoning_content"], "Plan first.");
         assert_eq!(reply.assistant["tool_calls"][0]["id"], "call_1");
-        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(1200), output_tokens: Some(85), context_window: None }));
+        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(1200), output_tokens: Some(85), context_window: None, compact_window: None }));
     }
 
     /// `delta.reasoning_details` split over two chunks comes back as the one entry the
@@ -5411,7 +5431,7 @@ mod tests {
         assert_eq!(reply.assistant["content"][0]["signature"], "sig_abc");
         assert_eq!(reply.assistant["content"][1]["text"], "Measuring.");
         assert_eq!(reply.assistant["content"][2]["input"], json!({"unit": "mm"}));
-        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(2000), output_tokens: Some(64), context_window: None }));
+        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(2000), output_tokens: Some(64), context_window: None, compact_window: None }));
     }
 
     #[test]
@@ -5430,7 +5450,7 @@ mod tests {
         let reply = reply.unwrap();
         assert!(reply.streamed);
         assert_eq!(emitted, vec![(true, "Thinking...".to_string()), (false, "All ".to_string()), (false, "done.".to_string())]);
-        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(310), output_tokens: Some(42), context_window: None }));
+        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(310), output_tokens: Some(42), context_window: None, compact_window: None }));
         assert_eq!(reply.assistant["responses_output"][0]["content"][0]["text"], "All done.");
     }
 
@@ -5501,12 +5521,18 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, vec![(true, "Think".to_string()), (false, "Hi ".to_string()), (false, "there".to_string())]);
-        assert!(events.contains(&Event::Usage(Usage { input_tokens: Some(100), output_tokens: Some(20), context_window: None })), "{events:?}");
+        assert!(
+            events.contains(&Event::Usage(Usage { input_tokens: Some(100), output_tokens: Some(20), context_window: None, compact_window: None })),
+            "{events:?}"
+        );
 
         b.prompt(&[PromptPart::Text("second".into())]);
         let events = wait_for_turn(&mut b);
         assert!(events.iter().any(|e| matches!(e, Event::Text { thought: false, text } if text == "Fallback ok.")), "{events:?}");
-        assert!(events.contains(&Event::Usage(Usage { input_tokens: Some(250), output_tokens: Some(12), context_window: None })), "{events:?}");
+        assert!(
+            events.contains(&Event::Usage(Usage { input_tokens: Some(250), output_tokens: Some(12), context_window: None, compact_window: None })),
+            "{events:?}"
+        );
 
         let sent = seen.lock().unwrap();
         assert_eq!(sent[0]["stream"], true);

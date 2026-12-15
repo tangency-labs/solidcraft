@@ -20,8 +20,10 @@ const TOL: f64 = 1e-6;
 
 #[cfg(test)]
 thread_local! {
-    /// How many plates [`plate_solid`] has built on this thread.
+    /// How many plates [`plate_solid`] has built (not given again) on this thread.
     static PLATE_SOLIDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many plates [`plate_solid`] was asked for (built or given again) on this thread.
+    static PLATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One fitted end: the member's planar end face, the member, and its number in the plate names
@@ -106,6 +108,26 @@ pub struct FacePlate {
     pub slot: Expr,
 }
 
+/// The mating surface: holes through the member face each end plate bolts to (found at each
+/// evaluation, never stored), at the type's hole positions, with their own diameter, slot length
+/// (0 = round holes) and chamfers. Never set together with a face plate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(deny_unknown_fields)]
+pub struct Mating {
+    /// The hole diameter. None: the end plate's hole diameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Hole Diameter")]
+    pub hole: Option<Expr>,
+    #[walk(length = "Slot")]
+    pub slot: Expr,
+    /// The chamfer on the face against the end plate.
+    #[walk(length = "Hole Top Chamfer")]
+    pub hole_top: Expr,
+    /// The chamfer where the hole leaves the member (a tube: the far wall's outside).
+    #[walk(length = "Hole Bottom Chamfer")]
+    pub hole_bottom: Expr,
+}
+
 /// The profile axis an end's cut tilts about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
@@ -157,7 +179,7 @@ pub struct HoleAt {
 }
 
 /// The ends of a hole's slot centreline, `slot` apart (the same point twice for a round hole).
-fn slot_ends(h: &HoleAt, slot: f64) -> (Vec2, Vec2) {
+pub(crate) fn slot_ends(h: &HoleAt, slot: f64) -> (Vec2, Vec2) {
     let half = if h.vertical { Vec2::new(0.0, slot / 2.0) } else { Vec2::new(slot / 2.0, 0.0) };
     let c = Vec2::new(h.x, h.y);
     (c - half, c + half)
@@ -266,9 +288,111 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
 /// the member (z = 0, the Top a person reads) to the face away from it (z = `t`, the Bottom),
 /// with its edge chamfers (`ch[1]`, the field `top` shown as Bottom Chamfer, on the outline at
 /// z = t; `ch[2]`, the field `bottom` shown as Top Chamfer, at z = 0) and hole chamfers (`ch[3]`,
-/// `ch[4]` the same way). Refuses
-/// chamfers that are negative or add up to the plate's thickness or more.
+/// `ch[4]` the same way). Refuses chamfers that are negative or add up to the plate's thickness
+/// or more. The same numbers give the same solid, so one built lately for them is given again
+/// ([`PLATES_KEPT`]): an edit evaluates every connector after it again, and a hole tool or a
+/// symmetric plate's other hand often has a plate's numbers already.
 pub fn plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel::Body> {
+    #[cfg(test)]
+    PLATE_CALLS.set(PLATE_CALLS.get() + 1);
+    let key = PlateKey::of(p, holes);
+    let kept = PLATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(|k| *k == key);
+    if let Some(body) = kept {
+        return Ok(body);
+    }
+    let body = build_plate_solid(p, holes)?;
+    let value = body.clone();
+    // Dropped after the lock: the plate another thread put meanwhile, or the oldest.
+    let dropped = PLATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(key, value, |k, new| k == new);
+    drop(dropped);
+    Ok(body)
+}
+
+/// The most plate solids [`plate_solid`] keeps.
+const PLATES_KEPT: usize = 64;
+
+static PLATES: std::sync::Mutex<Recent<PlateKey, Body>> = std::sync::Mutex::new(Recent::new(PLATES_KEPT));
+
+/// What a plate solid is built from: every number of the plate and its holes, exactly, and the
+/// kernel's rigor and healing, so a plate built fast is never given to certified work (nor the
+/// reverse), as the evaluation's own cache keeps them apart. In tests also the thread, so tests
+/// running side by side never see each other's plates (they count the plates built).
+#[derive(PartialEq)]
+struct PlateKey {
+    bits: Vec<u64>,
+    rigor: kernel::rigor::Rigor,
+    heals: bool,
+    #[cfg(test)]
+    thread: std::thread::ThreadId,
+}
+
+impl PlateKey {
+    fn of(p: &PlateNums, holes: &[HoleAt]) -> PlateKey {
+        // Every field by name: a field added to either is a compile error here until keyed.
+        let PlateNums { x0, x1, y0, y1, t, hole, slot, limit, ch } = *p;
+        let mut bits: Vec<u64> = [x0, x1, y0, y1, t, hole, slot, limit].iter().chain(&ch).map(|v| v.to_bits()).collect();
+        for &HoleAt { x, y, vertical } in holes {
+            bits.extend([x.to_bits(), y.to_bits(), u64::from(vertical)]);
+        }
+        PlateKey {
+            bits,
+            rigor: kernel::rigor::rigor(),
+            heals: kernel::heals_tolerance_defects(),
+            #[cfg(test)]
+            thread: std::thread::current().id(),
+        }
+    }
+}
+
+/// A few values by key, the least lately used dropped past `cap`: what the Endplate Connector
+/// keeps between evaluations ([`plate_solid`], the mating wall scans). Looked up in order, so
+/// `cap` stays small.
+pub(crate) struct Recent<K, V> {
+    items: std::collections::VecDeque<(K, V)>,
+    cap: usize,
+}
+
+impl<K, V: Clone> Recent<K, V> {
+    pub(crate) const fn new(cap: usize) -> Recent<K, V> {
+        Recent { items: std::collections::VecDeque::new(), cap }
+    }
+
+    /// The value of the first key `is` takes, now the latest used.
+    pub(crate) fn get(&mut self, is: impl Fn(&K) -> bool) -> Option<V> {
+        let i = self.items.iter().position(|(k, _)| is(k))?;
+        let item = self.items.remove(i)?;
+        let value = item.1.clone();
+        self.items.push_back(item);
+        Some(value)
+    }
+
+    /// Keeps `value` for `key` in place of any key `same` takes as it (another thread's, put
+    /// meanwhile), dropping the least lately used past the cap. What it no longer keeps, for the
+    /// caller to drop outside its lock.
+    pub(crate) fn put(&mut self, key: K, value: V, same: impl Fn(&K, &K) -> bool) -> Vec<(K, V)> {
+        let mut dropped = Vec::new();
+        if self.cap == 0 {
+            dropped.push((key, value));
+            return dropped;
+        }
+        if let Some(i) = self.items.iter().position(|(k, _)| same(k, &key)) {
+            dropped.extend(self.items.remove(i));
+        }
+        while self.items.len() >= self.cap {
+            dropped.extend(self.items.pop_front());
+        }
+        self.items.push_back((key, value));
+        dropped
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+/// [`plate_solid`], built.
+fn build_plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel::Body> {
     #[cfg(test)]
     PLATE_SOLIDS.set(PLATE_SOLIDS.get() + 1);
     let invalid = DocError::Invalid;
@@ -398,9 +522,19 @@ pub struct EndFrame {
     pub section: Vec<Vec<[f64; 2]>>,
 }
 
+/// How far behind the end face the end plate's back face (the face welded to the member) lies:
+/// for inward plates the depth the member is cut back, the end plate's thickness `t` and the face
+/// plate's `face_t`; for outward ones 0, on the end face itself (#30889).
+pub fn back_depth(direction: crate::end_cap::Direction, t: f64, face_t: Option<f64>) -> f64 {
+    match direction {
+        crate::end_cap::Direction::Inward => t + face_t.unwrap_or(0.0),
+        crate::end_cap::Direction::Outward => 0.0,
+    }
+}
+
 /// How far `p` lies from `origin` along `dir` (a unit `dir`; a longer one scales it): the
 /// kernel's [`kernel::affine::distance_along`].
-fn along(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
+pub(crate) fn along(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
     kernel::affine::distance_along(origin.into(), dir.into(), p.into())
 }
 
@@ -526,6 +660,23 @@ pub fn end_frame(
 }
 
 impl EndFrame {
+    /// The section where the member, cut back `depth` behind its end face (an inward plate's
+    /// pocket), meets the plane there: the end plate's back face, in plate mm (#30889). Every line
+    /// along the member reaches that plane `depth / cos θ` back, so on a face tilted by θ the
+    /// section moves `depth·tan θ` along the tilt; on a square end, or at depth 0, it is
+    /// [`EndFrame::section`].
+    pub fn section_at(&self, depth: f64) -> Vec<Vec<[f64; 2]>> {
+        let n = self.plane.normal() * f64::from(self.hand);
+        // `end_frame` refuses a face not clearly across the member, so this is well above 0.
+        let across = along(Vec3::ZERO, n, self.out);
+        if !(depth.is_finite() && across > 1e-3) {
+            return self.section.clone();
+        }
+        let back = self.out * (-depth / across);
+        let (du, dv) = (along(Vec3::ZERO, self.plane.x, back), along(Vec3::ZERO, self.plane.y, back));
+        self.section.iter().map(|lp| lp.iter().map(|q| [q[0] + du, q[1] + dv]).collect()).collect()
+    }
+
     /// How deep a cut parallel to the end face goes before it meets the member's other end: less
     /// than `len` on a mitred end's short side. Samples the member's edges (a round end counts
     /// where it reaches furthest), so only evaluation asks, not the editor's scan for ends that
@@ -584,13 +735,19 @@ pub fn holes_at(vals: &BTreeMap<String, Value>, holes: &[Hole]) -> Result<Vec<Ho
     holes.iter().map(|h| Ok(HoleAt { x: len(&h.x)?, y: len(&h.y)?, vertical: h.vertical })).collect()
 }
 
-/// The plate built in plate coordinates for each hand an end has, `[right, left]`: the left-handed
-/// one is its mirror image (x negated), so placing it with its x reversed is a rigid motion.
-fn both_hands(p: &PlateNums, holes: &[HoleAt], hands: [bool; 2]) -> Result<[Option<Body>; 2]> {
-    let right = if hands[0] { Some(plate_solid(p, holes)?) } else { None };
+/// The solid `build` makes of a plate (by default [`plate_solid`]) in plate coordinates for each
+/// hand an end has, `[right, left]`: the left-handed one is its mirror image (x negated), so
+/// placing it with its x reversed is a rigid motion.
+pub(crate) fn both_hands(
+    p: &PlateNums,
+    holes: &[HoleAt],
+    hands: [bool; 2],
+    build: impl Fn(&PlateNums, &[HoleAt]) -> Result<Body>,
+) -> Result<[Option<Body>; 2]> {
+    let right = if hands[0] { Some(build(p, holes)?) } else { None };
     let left = if hands[1] {
         let holes: Vec<HoleAt> = holes.iter().map(|h| HoleAt { x: -h.x, ..*h }).collect();
-        Some(plate_solid(&PlateNums { x0: -p.x1, x1: -p.x0, ..*p }, &holes)?)
+        Some(build(&PlateNums { x0: -p.x1, x1: -p.x0, ..*p }, &holes)?)
     } else {
         None
     };
@@ -599,7 +756,7 @@ fn both_hands(p: &PlateNums, holes: &[HoleAt], hands: [bool; 2]) -> Result<[Opti
 
 /// A copy of the plate of `fr`'s hand from `solids` ([`both_hands`]), its face against the member
 /// `z0` out along the end's outward normal.
-fn place(solids: &[Option<Body>; 2], fr: &EndFrame, z0: f64) -> Result<Body> {
+pub(crate) fn place(solids: &[Option<Body>; 2], fr: &EndFrame, z0: f64) -> Result<Body> {
     let [right, left] = solids;
     let solid = if fr.hand < 0 { left } else { right };
     let solid = solid.as_ref().ok_or_else(|| DocError::Invalid("the plate for this end wasn't built".into()))?;
@@ -663,9 +820,12 @@ pub fn fresh_marks(doc: &mut Document, ids: &[u64]) {
 /// longer fits is skipped and named in `warning`; the feature fails only when every end is.
 pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     let invalid = DocError::Invalid;
-    let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, direction } = &f.kind else {
+    let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, mating, direction } = &f.kind else {
         return Err(invalid("not an Endplate Connector".into()));
     };
+    if face.is_some() && mating.is_some() {
+        return Err(invalid("an Endplate Connector has a face plate or a mating surface, not both".into()));
+    }
     if ends.is_empty() {
         return Err(invalid("pick at least one member end".into()));
     }
@@ -719,13 +879,15 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     }
     // Every plate solid is built here, at most once per kind and hand; the ends only place copies.
     let hands = [1, -1].map(|h| fitted.iter().any(|(_, _, fr)| fr.hand == h));
-    let end_solids = both_hands(&ep, &at, hands)?;
-    let face_solids = fp.map(|p| both_hands(&p, &at, hands)).transpose()?;
+    let end_solids = both_hands(&ep, &at, hands, plate_solid)?;
+    let face_solids = fp.map(|p| both_hands(&p, &at, hands, plate_solid)).transpose()?;
     let (end_z, face_z) = if inward { (-(t + ft), -ft) } else { (0.0, t) };
     // Body-name slots are fixed by end: 2·i for end i's plate, 2·i + 1 for its face plate. A
     // stored name (a pin or a rename) in its slot wins.
     let named = |slot: usize, label: String| f.body_names.get(slot).filter(|n| !n.is_empty()).cloned().unwrap_or(label);
     let mut filled: Vec<usize> = Vec::new();
+    // The ends that got their plate, by number, for the mating faces.
+    let mut placed: Vec<(u32, EndFrame)> = Vec::new();
     for (i, name, fr) in &fitted {
         let (slot, face_slot) = (2 * i, 2 * i + 1);
         let made = (|| -> Result<_> {
@@ -759,6 +921,17 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
             st.bodies.push(ModelBody::traced_new(body_name, crate::lineage::numbered_tool(body), f.id));
             filled.push(slot);
         }
+        if let Some(end) = ends.get(*i) {
+            placed.push((end.number, fr.clone()));
+        }
+    }
+    // The mating faces, found with every plate placed and nothing cut into them yet, then their
+    // holes cut; their check lines join the warnings.
+    st.mating.remove(&f.id);
+    if mating.is_some() && !placed.is_empty() {
+        let report = crate::end_plate_mating::mate(doc, vals, f, st, &placed)?;
+        skipped.extend(report.lines.iter().cloned());
+        st.mating.insert(f.id, std::sync::Arc::new(report));
     }
     *warning = crate::eval::import_warning(&skipped);
     // The slots left empty, so the session pins each name in its own (`Feature::body_name_slots_left_out`).
@@ -885,7 +1058,7 @@ fn plate_checks(p: &PlateNums, holes: &[HoleAt], d: f64, section: Option<&[Vec<[
 }
 
 /// The distance between segments `a`–`b` and `c`–`d`.
-fn seg_dist(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
+pub(crate) fn seg_dist(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
     let to3 = |v: Vec2| Vec3::new(v.x, v.y, 0.0);
     let (m, n) = solidcraft_geom::mesh_distance::closest_on_segments(to3(a), to3(b), to3(c), to3(d));
     m.dist(n)
@@ -903,13 +1076,13 @@ fn cuts_steel(section: &[Vec<[f64; 2]>], a: Vec2, b: Vec2, r: f64) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Expr, FeatureKind, PlaneRef};
     use cad_geom::det::DetMath;
     use solidcraft_kernel::api::{Plane, Vec3};
 
-    fn e(s: &str) -> Expr {
+    pub(crate) fn e(s: &str) -> Expr {
         Expr::from(s)
     }
 
@@ -1125,7 +1298,7 @@ mod tests {
         PlateNums { x0: -50.0, x1: 50.0, y0: -50.0, y1: 50.0, t: 10.0, hole: 18.0, slot: 0.0, limit: 0.0, ch: [0.0, top, bottom, 0.0, 0.0] }
     }
 
-    fn volume(b: &solidcraft_kernel::Body) -> f64 {
+    pub(crate) fn volume(b: &solidcraft_kernel::Body) -> f64 {
         b.volume_at(1e-6).unwrap()
     }
 
@@ -1156,6 +1329,84 @@ mod tests {
         let full = plate_region(&p, &holes).unwrap().area() * 12.0;
         let v = volume(&plate_solid(&p, &holes).unwrap());
         assert!(v < full - 1.0, "volume {v} not less than {full}");
+    }
+
+    /// Whether `a` and `b` have the same faces, in the same order, with the same edges.
+    fn same_faces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
+        a.face_count() == b.face_count()
+            && a.vertex_count() == b.vertex_count()
+            && (0..a.face_count()).all(|i| a.face_edge_polylines(i) == b.face_edge_polylines(i))
+    }
+
+    #[test]
+    fn plate_solids_are_built_once_per_numbers_and_again_when_they_change() {
+        let p = PlateNums { ch: [5.0, 1.0, 1.0, 0.5, 0.5], ..nums(20.0) };
+        let holes = [at(-30.0, 50.0, true), at(30.0, -50.0, false)];
+        PLATE_SOLIDS.set(0);
+        let first = plate_solid(&p, &holes).unwrap();
+        let again = plate_solid(&p, &holes).unwrap();
+        assert_eq!(PLATE_SOLIDS.get(), 1, "the same numbers are built once");
+        assert!(again.same_shape(&first));
+        // What is given again is what a fresh build gives.
+        let fresh = build_plate_solid(&p, &holes).unwrap();
+        assert!(!fresh.same_shape(&first));
+        assert!((volume(&fresh) - volume(&first)).abs() < 1e-9 * volume(&first));
+        assert!(same_faces(&fresh, &first));
+        // Any number changed is built: the thickness, a chamfer, a hole moved, one fewer or turned.
+        PLATE_SOLIDS.set(0);
+        let changed = [
+            (PlateNums { t: 14.0, ..p }, holes.to_vec()),
+            (PlateNums { ch: [5.0, 1.0, 1.5, 0.5, 0.5], ..p }, holes.to_vec()),
+            (p, vec![holes[0], at(30.0, -40.0, false)]),
+            (p, vec![holes[0]]),
+            (p, vec![holes[0], at(30.0, -50.0, true)]),
+        ];
+        for (n, h) in &changed {
+            let b = plate_solid(n, h).unwrap();
+            assert!(!b.same_shape(&first));
+            assert!(same_faces(&b, &build_plate_solid(n, h).unwrap()));
+        }
+        assert_eq!(PLATE_SOLIDS.get(), 2 * changed.len());
+    }
+
+    #[test]
+    fn recent_keeps_the_latest_used_and_drops_the_oldest_past_its_cap() {
+        let same = |a: &u32, b: &u32| a == b;
+        let mut r: Recent<u32, &str> = Recent::new(2);
+        assert!(r.put(1, "a", same).is_empty());
+        assert!(r.put(2, "b", same).is_empty());
+        assert_eq!(r.get(|k| *k == 1), Some("a"));
+        // 2 is now the least lately used, and given back to be dropped.
+        assert_eq!(r.put(3, "c", same), vec![(2, "b")]);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r.get(|k| *k == 2), None);
+        assert_eq!(r.get(|k| *k == 1), Some("a"));
+        assert_eq!(r.get(|k| *k == 3), Some("c"));
+        // A key put again (two threads that both built it) is kept once, the latest value.
+        assert_eq!(r.put(1, "A", same), vec![(1, "a")]);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r.get(|k| *k == 1), Some("A"));
+        let mut none: Recent<u32, u32> = Recent::new(0);
+        assert_eq!(none.put(1, 1, |a, b| a == b), vec![(1, 1)]);
+        assert_eq!(none.get(|_| true), None);
+    }
+
+    #[test]
+    fn a_plate_built_fast_is_never_given_to_certified_work() {
+        // Chamfered, so the fast build may leave faces unchecked.
+        let p = PlateNums { ch: [5.0, 1.0, 1.0, 0.5, 0.5], ..nums(0.0) };
+        let holes = [at(-30.0, 50.0, false)];
+        PLATE_SOLIDS.set(0);
+        let fast = kernel::with_rigor(kernel::rigor::Rigor::Fast, || plate_solid(&p, &holes)).unwrap();
+        let certified = kernel::with_rigor(kernel::rigor::Rigor::Certified, || plate_solid(&p, &holes)).unwrap();
+        assert_eq!(PLATE_SOLIDS.get(), 2, "each rigor builds its own");
+        assert!(!certified.same_shape(&fast));
+        assert!(certified.unchecked_faces().is_empty(), "{:?}", certified.unchecked_faces());
+        // Each is given again to work of its own rigor.
+        let again = kernel::with_rigor(kernel::rigor::Rigor::Fast, || plate_solid(&p, &holes)).unwrap();
+        assert!(again.same_shape(&fast));
+        assert!(plate_solid(&p, &holes).unwrap().same_shape(&certified));
+        assert_eq!(PLATE_SOLIDS.get(), 2);
     }
 
     #[test]
@@ -1323,7 +1574,7 @@ mod tests {
     }
 
     /// A sketch on XY of `lines`, each from its first point to its second.
-    fn lines_sketch(lines: &[[[f64; 2]; 2]]) -> FeatureKind {
+    pub(crate) fn lines_sketch(lines: &[[[f64; 2]; 2]]) -> FeatureKind {
         let mut sk = solidcraft_sketch::Sketch::new();
         for [a, b] in lines {
             let a = sk.add_point(Vec2::new(a[0], a[1]), None).unwrap();
@@ -1334,7 +1585,7 @@ mod tests {
     }
 
     /// A Frame Member named `name` along each of `lines`, in `profile`, with `extra` fields.
-    fn member_kind(sketch: u64, profile: serde_json::Value, name: &str, extra: serde_json::Value) -> FeatureKind {
+    pub(crate) fn member_kind(sketch: u64, profile: serde_json::Value, name: &str, extra: serde_json::Value) -> FeatureKind {
         let mut p = serde_json::json!({"type": "frame_member", "path_sketch": sketch, "body_name": name,
             "profile": {"source": "library", "profile": profile}});
         for (k, v) in extra.as_object().into_iter().flatten() {
@@ -1343,22 +1594,22 @@ mod tests {
         serde_json::from_value(p).unwrap()
     }
 
-    fn tube() -> serde_json::Value {
+    pub(crate) fn tube() -> serde_json::Value {
         serde_json::json!({"kind": "rect_tube", "width": "40", "height": "40", "wall": "3"})
     }
 
-    fn beam(height: &str) -> serde_json::Value {
+    pub(crate) fn beam(height: &str) -> serde_json::Value {
         serde_json::json!({"kind": "i_beam", "height": height, "width": "100", "web": "6", "flange": "8"})
     }
 
     /// Adds one member along `line` and returns the Frame Member's id.
-    fn add_member(doc: &mut Document, line: [[f64; 2]; 2], profile: serde_json::Value, name: &str, extra: serde_json::Value) -> u64 {
+    pub(crate) fn add_member(doc: &mut Document, line: [[f64; 2]; 2], profile: serde_json::Value, name: &str, extra: serde_json::Value) -> u64 {
         let sketch = doc.add_feature(lines_sketch(&[line]), None).unwrap();
         doc.add_feature(member_kind(sketch, profile, name, extra), None).unwrap()
     }
 
     /// The end of body `name` whose face lies on the plane `p·dir = at` (normal along `dir`).
-    fn end_at(doc: &Document, st: &ModelState, name: &str, dir: Vec3, at: f64, number: u32) -> End {
+    pub(crate) fn end_at(doc: &Document, st: &ModelState, name: &str, dir: Vec3, at: f64, number: u32) -> End {
         let b = st.body(name).unwrap_or_else(|| panic!("no body {name}: {:?}", st.bodies.iter().map(|b| &b.name).collect::<Vec<_>>()));
         let i = (0..b.body.face_count())
             .find(|i| b.body.planar_face(*i).is_some_and(|f| f.normal().dot(dir).abs() > 1.0 - 1e-9 && (f.origin.dot(dir) - at).abs() < 1e-6))
@@ -1370,7 +1621,7 @@ mod tests {
         End { plane, member, number }
     }
 
-    fn rect(x0: f64, x1: f64, y0: f64, y1: f64, t: f64) -> Plate {
+    pub(crate) fn rect(x0: f64, x1: f64, y0: f64, y1: f64, t: f64) -> Plate {
         let z = || e("0");
         Plate {
             x0: e(&x0.to_string()),
@@ -1385,7 +1636,7 @@ mod tests {
     }
 
     /// An Endplate Connector `EP-1` on `ends`, of the first end's variant, with M16 bolts.
-    fn connector(
+    pub(crate) fn connector(
         doc: &Document,
         st: &ModelState,
         ends: Vec<End>,
@@ -1395,11 +1646,11 @@ mod tests {
         direction: crate::end_cap::Direction,
     ) -> FeatureKind {
         let variant = end_frame(doc, &doc.evaluation_values(), 0, st, ends.first().unwrap()).unwrap().variant;
-        FeatureKind::FrameEndPlate { mark: "EP-1".into(), variant, ends, plate, holes, bolt: e("16"), slot: e("0"), face, direction }
+        FeatureKind::FrameEndPlate { mark: "EP-1".into(), variant, ends, plate, holes, bolt: e("16"), slot: e("0"), face, mating: None, direction }
     }
 
     /// Evaluates `doc`; the end plate feature `fid` must not fail. Its warning and the state.
-    fn run(doc: &Document, fid: u64) -> (Option<String>, std::sync::Arc<ModelState>) {
+    pub(crate) fn run(doc: &Document, fid: u64) -> (Option<String>, std::sync::Arc<ModelState>) {
         let mut model = crate::Model::new();
         model.evaluate(doc);
         let r = model.results.iter().find(|r| r.id == fid).unwrap();
@@ -1407,12 +1658,12 @@ mod tests {
         (r.warning.clone(), model.state())
     }
 
-    fn bounds(st: &ModelState, name: &str) -> solidcraft_geom::Aabb3 {
+    pub(crate) fn bounds(st: &ModelState, name: &str) -> solidcraft_geom::Aabb3 {
         st.body(name).unwrap_or_else(|| panic!("no body {name}")).body.exact_bounds().unwrap()
     }
 
     /// A 600 tube `T` along X from the origin, evaluated.
-    fn tube_doc() -> (Document, std::sync::Arc<ModelState>) {
+    pub(crate) fn tube_doc() -> (Document, std::sync::Arc<ModelState>) {
         let mut doc = Document::new("end plates");
         add_member(&mut doc, [[0.0, 0.0], [600.0, 0.0]], tube(), "T", serde_json::json!({}));
         let mut model = crate::Model::new();
@@ -1460,9 +1711,13 @@ mod tests {
         let kind = connector(&doc, &st, ends, rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], Some(face), crate::end_cap::Direction::Inward);
         let fid = doc.add_feature(kind, None).unwrap();
         PLATE_SOLIDS.set(0);
+        PLATE_CALLS.set(0);
         let (_, st) = run(&doc, fid);
-        // Two ends, one of each hand: an end plate and a face plate each way, never one per end.
-        assert_eq!(PLATE_SOLIDS.get(), 4);
+        // Two ends, one of each hand: an end plate and a face plate asked for each way, never
+        // one per end. Neither plate has holes and each is symmetric, so its other hand has its
+        // very numbers and is given again ([`plate_solid`]), not built.
+        assert_eq!(PLATE_CALLS.get(), 4);
+        assert_eq!(PLATE_SOLIDS.get(), 2);
         let t = bounds(&st, "T");
         assert!((t.min.x - 22.0).abs() < 1e-6 && (t.max.x - 578.0).abs() < 1e-6, "{t:?}");
         let (ep, fp) = (bounds(&st, "EP-1.1"), bounds(&st, "EP-1.1 FP"));
@@ -1743,6 +1998,55 @@ mod tests {
     }
 
     #[test]
+    fn an_inward_plate_s_section_is_where_the_cut_back_member_meets_its_back_face() {
+        // The L of 40 tubes mitred at (600, 0), each member's 45° end in turn (one of each hand).
+        // Behind an inward plate 10 thick and a face plate 12 the member is cut back 22, and meets
+        // the end plate's back face with its section moved 22 along the tilt (#30889); at depth 0
+        // (an outward plate, on the end face itself) the section is the end face's own.
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let p: Vec<usize> = [(0.0, 0.0), (600.0, 0.0), (600.0, 400.0)].iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        sk.add_line_pts(p[0], p[1], None).unwrap();
+        sk.add_line_pts(p[1], p[2], None).unwrap();
+        let mut doc = Document::new("end plates");
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(member_kind(sketch, tube(), "T", serde_json::json!({"corner": "mitre"})), None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let dir = Vec3::new(1.0, 1.0, 0.0).normalized().unwrap();
+        let mut hands = Vec::new();
+        for along_y in [false, true] {
+            let name = st.bodies.iter().find(|b| (b.body.exact_bounds().unwrap().min.x > 1.0) == along_y).unwrap().name.clone();
+            let end = end_at(&doc, &st, &name, dir, 600.0 * dir.x, 1);
+            let fr = end_frame(&doc, &doc.evaluation_values(), 0, &st, &end).unwrap();
+            hands.push(fr.hand);
+            assert_eq!(fr.section_at(0.0), fr.section, "{name}");
+            let mut doc = doc.clone();
+            let face = FacePlate { plate: rect(-50.0, 50.0, -50.0, 50.0, 12.0), slot: e("0") };
+            let kind = connector(&doc, &st, vec![end], rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], Some(face), crate::end_cap::Direction::Inward);
+            let fid = doc.add_feature(kind, None).unwrap();
+            let (_, cut) = run(&doc, fid);
+            // The cut-back member's corners on the back face, in plate mm.
+            let n = fr.plane.normal() * f64::from(fr.hand);
+            let back = fr.plane.origin - n * 22.0;
+            let member = &cut.body(&name).unwrap().body;
+            let met: solidcraft_geom::Aabb2 = (0..member.vertex_count())
+                .filter_map(|i| member.vertex_point(i))
+                .filter(|v| (*v - back).dot(n).abs() < 1e-6)
+                .map(|v| Vec2::new((v - back).dot(fr.plane.x), (v - back).dot(fr.plane.y)))
+                .collect();
+            let box_of = |s: &[Vec<[f64; 2]>]| -> solidcraft_geom::Aabb2 { s.first().into_iter().flatten().map(|q| Vec2::new(q[0], q[1])).collect() };
+            let (drawn, face_own) = (box_of(&fr.section_at(22.0)), box_of(&fr.section));
+            for (got, want) in [(drawn.min, met.min), (drawn.max, met.max)] {
+                assert!((got - want).len() < 1e-6, "{name}: the section at 22 {drawn:?}, the member meets the back face over {met:?}");
+            }
+            assert!((drawn.min - face_own.min).len() > 20.0, "{name}: moved 22 along the tilt: {drawn:?} from {face_own:?}");
+        }
+        hands.sort_unstable();
+        assert_eq!(hands, [-1, 1], "one end of each hand");
+    }
+
+    #[test]
     fn an_inward_stack_reaching_past_a_short_mitred_members_other_end_is_refused() {
         // An L of 40 tubes mitred at (100, 0): the first member's mitred end is 100 from its
         // square one at the centre but only 100 - 20 on the corner side (56.6 across the face).
@@ -1798,6 +2102,46 @@ mod tests {
         assert!(err.contains("isn't flat"), "{err}");
     }
 
+    pub(crate) fn mating() -> Mating {
+        Mating { hole: Some(e("18")), slot: e("6"), hole_top: e("1"), hole_bottom: e("0.5") }
+    }
+
+    #[test]
+    fn a_connector_with_mating_round_trips_through_the_format() {
+        let (mut doc, st) = tube_doc();
+        let ends = vec![end_at(&doc, &st, "T", Vec3::X, 0.0, 1)];
+        let mut kind = connector(&doc, &st, ends, rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], None, crate::end_cap::Direction::Outward);
+        let FeatureKind::FrameEndPlate { mating: m, .. } = &mut kind else { panic!() };
+        *m = Some(mating());
+        let fid = doc.add_feature(kind.clone(), None).unwrap();
+        let back = Document::from_json(&doc.to_json_checked().unwrap()).unwrap();
+        assert_eq!(back.feature(fid).unwrap().kind, kind);
+    }
+
+    #[test]
+    fn a_connector_with_both_face_and_mating_is_an_error_on_the_feature() {
+        let (mut doc, st) = tube_doc();
+        let end = |n| end_at(&doc, &st, "T", Vec3::X, if n == 1 { 0.0 } else { 600.0 }, n);
+        let face = FacePlate { plate: rect(-50.0, 50.0, -50.0, 50.0, 12.0), slot: e("0") };
+        let mut both =
+            connector(&doc, &st, vec![end(1)], rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], Some(face), crate::end_cap::Direction::Outward);
+        let FeatureKind::FrameEndPlate { mating: m, .. } = &mut both else { panic!() };
+        *m = Some(mating());
+        let mut good = connector(&doc, &st, vec![end(2)], rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], None, crate::end_cap::Direction::Outward);
+        let FeatureKind::FrameEndPlate { mark, .. } = &mut good else { panic!() };
+        *mark = "EP-2".into();
+        let bad = doc.add_feature(both, None).unwrap();
+        let good = doc.add_feature(good, None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let err = model.results.iter().find(|r| r.id == bad).unwrap().error.clone().unwrap_or_default();
+        assert!(err.contains("a face plate or a mating surface, not both"), "{err}");
+        // The rest of the design still evaluates.
+        assert!(model.results.iter().find(|r| r.id == good).unwrap().error.is_none());
+        let st = model.state();
+        assert!(st.body("EP-2.2").is_some() && st.body("T").is_some() && st.body("EP-1.1").is_none());
+    }
+
     #[test]
     fn end_plate_feature_round_trips() {
         let top = Plane::new(Vec3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y).unwrap();
@@ -1820,6 +2164,7 @@ mod tests {
             bolt: e("16"),
             slot: e("0"),
             face: Some(FacePlate { plate: Plate { hole: Some(e("20")), edge_limit: Some(e("6")), ..plate() }, slot: e("10") }),
+            mating: None,
             direction: crate::end_cap::Direction::Inward,
         };
         let json = serde_json::to_value(&kind).unwrap();

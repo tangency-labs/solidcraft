@@ -47,7 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&RADIUS_CONTRACT)
         .output(output_schema_for::<MinimumRadii>)
-        .params("curves?: [sketch curve ids] (sketch?) | edges?: [[x,y,z]…] | faces?: [[x,y,z]…] (default: every face of every body); the smallest radius of curvature of each and where it is"),
+        .params("curves?: [sketch curve ids] (sketch?) | edges?: [[x,y,z]…] | faces?: [[x,y,z]…] (default: every face of every shown body; hidden bodies are left out, and no pick finds them); the smallest radius of curvature of each and where it is"),
     CommandSpec::new("inspect.isocurve", "Isocurve Analysis", crate::checked!("inspect.isocurve", isocurves))
         .at("SKETCH", "INSPECT")
         .icon("iso_analysis")
@@ -107,8 +107,14 @@ fn teeth_exact(teeth: &[crate::kernel::CombTooth]) -> Vec<(Vec3, f64, Vec3)> {
 }
 
 /// The comb of the body edge whose exact curve passes nearest `at`, over the model's B-rep bodies
-/// (mesh bodies have no curves): `density` exact teeth along it.
-fn edge_teeth(st: &solidcraft_doc::ModelState, at: Vec3, density: usize) -> Result<Option<Vec<(Vec3, f64, Vec3)>>> {
+/// (mesh bodies have no curves): `density` exact teeth along it. `None` when there is none, or
+/// it is on a body `shown` leaves out.
+fn edge_teeth(
+    st: &solidcraft_doc::ModelState,
+    at: Vec3,
+    density: usize,
+    shown: impl Fn(&solidcraft_doc::ModelBody) -> bool,
+) -> Result<Option<Vec<(Vec3, f64, Vec3)>>> {
     let mut best: Option<(f64, &solidcraft_doc::ModelBody, usize)> = None;
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         if let Some((d, edge)) = crate::kernel::comb_edge_near(&b.body, at)?
@@ -117,7 +123,9 @@ fn edge_teeth(st: &solidcraft_doc::ModelState, at: Vec3, density: usize) -> Resu
             best = Some((d, b, edge));
         }
     }
-    match best {
+    // The nearest edge is the one picked; one of a body `shown` leaves out is no edge there, not
+    // the next shown body's.
+    match best.filter(|(_, b, _)| shown(b)) {
         Some((_, b, edge)) => Ok(Some(teeth_exact(&crate::kernel::edge_comb(&b.body, edge, density)?))),
         None => Ok(None),
     }
@@ -132,7 +140,8 @@ fn pick_teeth(s: &Session, pick: &CombPick, density: usize) -> Result<Vec<(Strin
     let cmd = "inspect.curvature_comb";
     match pick {
         CombPick::Curve { sketch, curve } => {
-            let st = s.model.state();
+            // The sketch as it is shown: a placed component's where its occurrence puts it.
+            let st = s.world_state()?;
             let ss = st.sketch(*sketch).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
             let ci = ss.sketch.curve_index(curve).ok_or_else(|| bad(cmd, format!("unknown curve `{curve}`")))?;
             let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
@@ -142,7 +151,7 @@ fn pick_teeth(s: &Session, pick: &CombPick, density: usize) -> Result<Vec<(Strin
         CombPick::Edge { at } => {
             // The edge as it is shown: a placed component's where its occurrence puts it.
             let world = s.world_state()?;
-            let teeth = edge_teeth(&world, *at, density)?.ok_or_else(|| bad(cmd, "no edge there"))?;
+            let teeth = edge_teeth(&world, *at, density, |_| true)?.ok_or_else(|| bad(cmd, "no edge there"))?;
             Ok(vec![(format!("edge@{},{},{}", at.x, at.y, at.z), teeth)])
         }
         CombPick::Face { at, count } => {
@@ -265,22 +274,21 @@ fn min_of(teeth: &[(Vec3, f64, Vec3)]) -> Option<(f64, Vec3)> {
     teeth.iter().filter(|t| t.1.abs() > 1e-9).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|t| (1.0 / t.1.abs(), t.0))
 }
 
-/// The face of a body at `at` (nearest triangle): (body index, face index).
-fn face_at(st: &solidcraft_doc::ModelState, at: Vec3) -> Option<(usize, u32)> {
+/// The facet nearest `at` of a mesh body `shown` takes, within 1 mm: (body index, facet). A mesh
+/// body has no exact faces, so its facets answer ([`super::mesh::nearest_facet`]); a B-rep body is
+/// never taken here, its faces are found exactly.
+fn mesh_facet_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<(usize, u32)> {
     let mut best: Option<(f64, usize, u32)> = None;
-    for (bi, b) in st.bodies.iter().enumerate() {
-        let m = b.mesh();
-        for (ti, t) in m.triangles.iter().enumerate() {
-            let [a, bb, c] = t.map(|i| m.positions.get(i as usize).copied().unwrap_or_default());
-            let d = at.dist(closest_on_triangle(at, a, bb, c));
-            if best.is_none_or(|x| d < x.0) {
-                best = Some((d, bi, m.tri_face.get(ti).copied().unwrap_or(0)));
-            }
+    for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| shown(b)) {
+        let Some((f, d)) = super::mesh::nearest_facet(b, at) else { continue };
+        if best.is_none_or(|x| d < x.0) {
+            best = Some((d, bi, f));
         }
     }
     best.filter(|b| b.0 < 1.0).map(|b| (b.1, b.2))
 }
 
+#[cfg(test)]
 fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     // Project onto the plane, then clamp to the edges if outside.
     let n = (b - a).cross(c - a);
@@ -344,15 +352,15 @@ fn face_min_radius(m: &solidcraft_geom::Mesh, first: u32, count: u32) -> Vec<Opt
 
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.minimum_radius";
-    let st = s.model.state();
-    // Edges and faces are picked, and every face listed, on the bodies as they are shown: a placed
-    // component's where its occurrence puts it, each placement once.
+    // Curves, edges and faces are read, and every face listed, as they are shown: a placed
+    // component's where its occurrence puts it, each body placement once. A hidden body's edges
+    // and faces are neither picked nor listed, as the other analyses leave hidden bodies out.
     let world = s.world_state()?;
     let mut items: Vec<(String, Option<(f64, Vec3)>)> = Vec::new();
     let curves = string_list(cmd, p, "curves")?;
     if !curves.is_empty() {
         let id = super::sketch_store::target(s, p, cmd)?;
-        let ss = st.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
+        let ss = world.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
         for c in curves.iter().take(1000) {
             let ci = ss.sketch.curve_index(c).ok_or_else(|| bad(cmd, format!("unknown curve `{c}`")))?;
             let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
@@ -364,7 +372,7 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(edges) = p.get("edges").and_then(Value::as_array) {
         for e in edges.iter().take(1000) {
             let at = vec3(e).ok_or_else(|| bad(cmd, "`edges` must be points [x,y,z]"))?;
-            let teeth = edge_teeth(&world, at, 400)?.ok_or_else(|| bad(cmd, "no edge there"))?;
+            let teeth = edge_teeth(&world, at, 400, |b| s.body_visible(&b.name))?.ok_or_else(|| bad(cmd, "no edge there"))?;
             items.push((format!("edge@{},{},{}", at.x, at.y, at.z), min_of(&teeth)));
         }
     }
@@ -373,17 +381,36 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
         None => Vec::new(),
     };
     for at in &faces {
-        let (bi, f) = face_at(&world, *at).ok_or_else(|| bad(cmd, "no face there"))?;
+        let item = format!("face@{},{},{}", at.x, at.y, at.z);
+        // A B-rep face's from its exact surface (#32050); a mesh body has only its mesh. A pick
+        // reaches as far as the mesh's did: 1 mm, or the body's pick tolerance where larger.
+        if let Some((body, f)) = face_within(s, &world, *at, PICK_REACH).filter(|(b, _)| !b.body.is_mesh()) {
+            items.push((item, exact_or_mesh(crate::kernel::face_min_radius(&body.body, f), || mesh_face_radius(&body.mesh(), f))));
+            continue;
+        }
+        let (bi, f) = mesh_facet_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh()).ok_or_else(|| bad(cmd, "no face there"))?;
         let m = world.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
-        items.push((format!("face@{},{},{}", at.x, at.y, at.z), face_min_radius(&m, f, 1).into_iter().next().flatten()));
+        items.push((item, face_min_radius(&m, f, 1).into_iter().next().flatten()));
     }
     if items.is_empty() {
-        // Every face of every body, each body's faces in one pass over its mesh.
-        for b in &world.bodies {
-            let m = b.mesh();
-            let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
-            for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
-                items.push((format!("{}:face{f}", b.name), found));
+        // Every face of every body: a B-rep body's from each face's exact surface, a mesh body's
+        // in one pass over its mesh.
+        for b in world.bodies.iter().filter(|b| s.body_visible(&b.name)) {
+            if b.body.is_mesh() {
+                let m = b.mesh();
+                let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
+                for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
+                    items.push((format!("{}:face{f}", b.name), found));
+                }
+            } else {
+                // A face the exact reading refuses keeps its mesh reading, so one face never ends
+                // the listing; the mesh is read only for such a face, once per body.
+                let mut mesh = None;
+                for f in 0..b.body.record().faces.len().min(100_000) {
+                    let found =
+                        exact_or_mesh(crate::kernel::face_min_radius(&b.body, f), || mesh_face_radius(mesh.get_or_insert_with(|| b.mesh()), f));
+                    items.push((format!("{}:face{f}", b.name), found));
+                }
             }
         }
     }
@@ -392,17 +419,37 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, MinimumRadii { items, min_radius: overall.map(|o| o.0), at: overall.map(|o| o.1.into()), param_warnings: Vec::new() })
 }
 
+/// How far from a face a pick of it may be at least (mm), as far as the mesh pick reached.
+const PICK_REACH: f64 = 1.0;
+
+/// A face's exact smallest radius found, or its mesh reading where the exact reading is refused
+/// (a surface the kernel cannot read, trims it cannot rebuild): one face never fails the reply.
+fn exact_or_mesh<E>(exact: std::result::Result<Option<(f64, Vec3)>, E>, mesh: impl FnOnce() -> Option<(f64, Vec3)>) -> Option<(f64, Vec3)> {
+    exact.unwrap_or_else(|_| mesh())
+}
+
+/// Face `face`'s smallest radius on the mesh `m` (a face index past `u32` has none).
+fn mesh_face_radius(m: &solidcraft_geom::Mesh, face: usize) -> Option<(f64, Vec3)> {
+    let f = u32::try_from(face).ok()?;
+    face_min_radius(m, f, 1).into_iter().next().flatten()
+}
+
 /// Isocurves each way when the call does not say (`count`), and most faces one call may pick.
 const DEFAULT_ISO_COUNT: usize = 8;
 
 /// The visible model body whose face is nearest `at` (within its pick tolerance), and that face.
 fn iso_face_at<'a>(s: &Session, st: &'a solidcraft_doc::ModelState, at: Vec3) -> Option<(&'a solidcraft_doc::ModelBody, usize)> {
+    face_within(s, st, at, 0.0)
+}
+
+/// [`iso_face_at`] with the reach at least `floor` (mm) on any body, however small.
+fn face_within<'a>(s: &Session, st: &'a solidcraft_doc::ModelState, at: Vec3, floor: f64) -> Option<(&'a solidcraft_doc::ModelBody, usize)> {
     st.bodies
         .iter()
         .filter(|b| s.body_visible(&b.name))
         .filter_map(|b| {
             let (d, f) = solidcraft_doc::appearance::nearest_face(b, at)?;
-            (d <= solidcraft_doc::appearance::pick_tolerance(b)).then_some((d, b, f))
+            (d <= solidcraft_doc::appearance::pick_tolerance(b).max(floor)).then_some((d, b, f))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, b, f)| (b, f))
@@ -483,8 +530,14 @@ impl Session {
 fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.center_of_mass";
     let names = string_list(cmd, p, "bodies")?;
+    let definitions = s.model.state();
     // The world state, as Measure reads: placed occurrences where they are, each placement once.
     let st = s.world_state()?;
+    // A name that is no body is refused, as inspect.interference refuses it: left out, the answer
+    // was the centre of the other bodies alone.
+    if let Some(n) = names.iter().find(|n| st.body(n).is_none()) {
+        return Err(bad(cmd, super::no_body(n, st.bodies.iter().map(|b| b.name.as_str()))));
+    }
     let mut out = Vec::new();
     let (mut vol, mut mass, mut moment) = (0.0, 0.0, Vec3::ZERO);
     let mut skipped = Vec::new();
@@ -498,10 +551,14 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
         // Volume and centre alone: the topology counts a full measure adds are not wanted here,
         // and on curved faces counting them can take as long as the integration (#24991). A
         // full measure already worked out is read back.
-        let measured = if b.has_cached_measure() {
-            b.measure().map(|m| (m.volume, m.centroid))
+        // A perforated sheet's holes are not in its B-rep: as Measure, take them off what it measures.
+        let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty());
+        let measured = if perforated {
+            super::inspect::measure_body(b, Some(&definitions)).map(|m| (m.volume, m.centroid))
+        } else if b.has_cached_measure() {
+            b.measure().map(|m| (m.volume, m.centroid)).map_err(EngineError::from)
         } else {
-            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid))
+            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid)).map_err(EngineError::from)
         };
         let (volume, centroid) = match measured {
             Ok((v, c)) if v.is_finite() && c.is_finite() => (v, c),
@@ -525,8 +582,7 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
             cmd,
             match skipped.first() {
                 Some(why) => format!("no body to measure: `{}`: {}", why.body, why.reason),
-                None if names.is_empty() => "there are no bodies".to_string(),
-                None => "no such bodies".to_string(),
+                None => "there are no bodies".to_string(),
             },
         ));
     }
@@ -723,6 +779,62 @@ mod tests {
             assert!(!at.is_empty() && at.iter().all(|x| (95.0..=105.0).contains(x)), "found on the moved cylinder: {r}");
             assert!((r["min_radius"].as_f64().unwrap() - 5.0).abs() < 1e-6, "{r}");
         }
+    }
+
+    /// Minimum Radius Analysis leaves a hidden body out, as Isocurve Analysis and the other
+    /// analyses do: with nothing picked it listed the hidden body's faces and answered its smaller
+    /// radius, and a point on the hidden body picked one of its edges or faces. Shown again, it is
+    /// measured.
+    #[test]
+    fn minimum_radius_leaves_hidden_bodies_out() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 8, "height": 10, "body_name": "Wide"})).unwrap();
+        s.execute("solid.cylinder", &json!({"base": [50, 0, 0], "radius": 2, "height": 10, "operation": "new_body", "body_name": "Thin"})).unwrap();
+        s.execute("browser.visibility", &json!({"items": ["Thin"], "visible": false})).unwrap();
+        let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 8.0).abs() < 0.4, "the shown cylinder's radius: {r}");
+        let listed: Vec<&str> = r["items"].as_array().unwrap().iter().map(|i| i["item"].as_str().unwrap()).collect();
+        assert!(!listed.is_empty() && listed.iter().all(|i| i.starts_with("Wide:")), "{listed:?}");
+        assert!(s.execute("inspect.minimum_radius", &json!({"faces": [[52, 0, 5]]})).is_err(), "no shown face there");
+        assert!(s.execute("inspect.minimum_radius", &json!({"edges": [[52, 0, 10]]})).is_err(), "no shown edge there");
+        s.execute("browser.visibility", &json!({"items": ["Thin"], "visible": true})).unwrap();
+        let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 2.0).abs() < 0.2, "shown again: {r}");
+        let r = s.execute("inspect.minimum_radius", &json!({"faces": [[52, 0, 5]]})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 2.0).abs() < 0.2, "{r}");
+        let r = s.execute("inspect.minimum_radius", &json!({"edges": [[52, 0, 10]]})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 2.0).abs() < 0.2, "the rim's radius: {r}");
+    }
+
+    /// A body name that is no body is refused, not left out of the answer.
+    #[test]
+    fn center_of_mass_refuses_a_name_that_is_no_body() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        let r = s.execute("inspect.center_of_mass", &json!({"bodies": ["Block", "Blokc"]}));
+        let why = r.expect_err("a misspelled body is not left out").to_string();
+        assert!(why.contains("Blokc"), "{why}");
+    }
+
+    /// A placed component's sketch curves are combed and measured where the sketch is shown, as
+    /// its edges and faces are.
+    #[test]
+    fn a_moved_components_sketch_curves_are_inspected_where_they_are_shown() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let c = s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 5})).unwrap()["curves"][0].clone();
+        let sketch = s.active_sketch.unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": "Part:1", "translate": [100, 0, 0], "move_grounded": true})).unwrap();
+        let comb = s.execute("inspect.curvature_comb", &json!({"sketch": sketch, "curves": [c], "density": 8})).unwrap();
+        for (foot, k) in &tooth_curvatures(&comb, 0) {
+            assert!(((foot[0] - 100.0).det_hypot(foot[1]) - 5.0).abs() < 1e-9, "on the moved circle: {foot:?}");
+            assert!((k - 0.2).abs() < 1e-9, "{k}");
+        }
+        let r = s.execute("inspect.minimum_radius", &json!({"sketch": sketch, "curves": [c]})).unwrap();
+        assert!((95.0 - 1e-6..=105.0 + 1e-6).contains(&r["at"][0].as_f64().unwrap()), "{r}");
     }
 
     /// A face comb follows the surface: on a cylinder's side the iso curves round it read 1/R at

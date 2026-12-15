@@ -15,6 +15,7 @@ use crate::SolveApp;
 use crate::history_bar;
 use crate::ui_kit::Item;
 use solidcraft_engine::doc::Document;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
 
@@ -188,7 +189,7 @@ pub(crate) fn transport_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
 /// which with `history_steps_component` off also lists the components marked out of the bar.
 /// A cut another component owns that the bar lists because it changed one of this component's
 /// bodies stays: it belongs to that component's history (#25288).
-pub(crate) fn clear_targets(app: &SolveApp) -> (Vec<u64>, Vec<u64>) {
+pub(crate) fn clear_targets(app: &SolveApp) -> (Vec<u64>, Vec<ObjectId>) {
     let doc = &app.session.doc;
     let view = crate::timeline_fold::owned_view(app);
     match view.shown() {
@@ -416,7 +417,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::SurfaceSweep { .. } => "surface_sweep",
         FeatureKind::SurfaceLoft { .. } => "surface_loft",
         FeatureKind::SurfaceOffset { .. } => "surface_offset",
-        FeatureKind::SurfaceMidsurface { .. } => "surface_offset",
+        FeatureKind::SurfaceMidsurface { .. } => "surface_midsurface",
         FeatureKind::SurfaceRuled { .. } => "surface_ruled",
         FeatureKind::SurfaceUntrim { .. } => "surface_untrim",
         FeatureKind::SurfaceBlend { .. } => "surface_blend",
@@ -503,6 +504,8 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Patch { .. } => "surface_patch",
         FeatureKind::Stitch { .. } => "surface_stitch",
         FeatureKind::Thicken { .. } => "surface_thicken",
+        // A law extension (a strip at an angle to the surface) has its own drawing.
+        FeatureKind::SurfaceExtend { mode: solidcraft_engine::doc::ExtendMode::Law, .. } => "surface_extend_law",
         FeatureKind::SurfaceExtend { .. } => "surface_extend",
         FeatureKind::SurfaceTrim { .. } => "surface_trim",
         FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => "surface_fillet",
@@ -512,7 +515,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
 
 /// The icon a History folder takes from its features when Preferences says so: theirs, when every
 /// feature in it (and in the folders inside it) has the same icon and it holds no joints.
-pub(crate) fn folder_kind_icon(app: &SolveApp, id: u64) -> Option<&'static str> {
+pub(crate) fn folder_kind_icon(app: &SolveApp, id: ObjectId) -> Option<&'static str> {
     if !app.preferences.history_folder_kind_icon {
         return None;
     }
@@ -576,14 +579,14 @@ pub(crate) fn delete_features(app: &mut SolveApp, ids: Vec<u64>) {
 
 /// Delete timeline folders with their features (`contents`, nested folders' included) after the
 /// same check as [`delete_features`] (#7219).
-pub(crate) fn delete_folders(app: &mut SolveApp, groups: Vec<u64>, contents: Vec<u64>) {
+pub(crate) fn delete_folders(app: &mut SolveApp, groups: Vec<ObjectId>, contents: Vec<u64>) {
     let checks = contents.iter().map(|id| ("timeline.dependents".to_string(), json!({ "feature": id }))).collect();
     app.check_delete(checks, crate::deferred::AfterCheck::Timeline { features: contents, groups });
 }
 
 /// [`delete_features`] once each feature's `timeline.dependents` report is in; `groups` are
 /// timeline folders deleted with them.
-pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups: Vec<u64>, reports: &[Value]) {
+pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups: Vec<ObjectId>, reports: &[Value]) {
     // Each report is about one feature alone, so it names the others being deleted too: those
     // go anyway and are left out of the confirmation.
     let deleting: Vec<&str> = ids.iter().filter_map(|id| app.session.doc.feature(*id)).map(|f| f.name.as_str()).collect();
@@ -610,7 +613,7 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
 }
 
 /// `timeline.delete`'s parameters for these features and timeline folders.
-pub(crate) fn delete_params(features: &[u64], groups: &[u64]) -> Value {
+pub(crate) fn delete_params(features: &[u64], groups: &[ObjectId]) -> Value {
     if groups.is_empty() { json!({ "features": features }) } else { json!({ "features": features, "groups": groups }) }
 }
 
@@ -1417,7 +1420,7 @@ pub(crate) fn tick_playback(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// A folder's Edit Holes item, when it holds holes only: one Hole dialog for all of them.
-pub(crate) fn edit_holes_item(app: &SolveApp, folder: u64) -> Option<Item> {
+pub(crate) fn edit_holes_item(app: &SolveApp, folder: ObjectId) -> Option<Item> {
     crate::hole_folder::holes(app, folder).map(|_| Item::action("ui.history.editHoles", "Edit Holes", "hole").with(json!({"folder":folder})))
 }
 
@@ -1425,7 +1428,7 @@ pub(crate) fn run_holes_item(app: &mut SolveApp, item: &Item) -> bool {
     if item.id != "ui.history.editHoles" {
         return false;
     }
-    if let Some(folder) = item.params.as_ref().and_then(|p| p.get("folder")).and_then(Value::as_u64)
+    if let Some(folder) = item.params.as_ref().and_then(|p| p.get("folder")).and_then(ObjectId::from_json)
         && let Err(why) = crate::hole_folder::open(app, folder)
     {
         app.set_status(why, true);
@@ -1699,8 +1702,8 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
             // its tray right of its last feature, at its end (#24332).
             history_bar::Action::Reorder { step, slot, before } => {
                 let x = ui.input(|i| i.pointer.hover_pos()).map_or(f32::NEG_INFINITY, |p| p.x);
-                let past: Vec<u64> = heads.iter().filter(|(_, left)| *left <= x).map(|(id, _)| *id).collect();
-                let within: Vec<u64> = tails.iter().filter(|(_, right)| x <= *right).map(|(id, _)| *id).collect();
+                let past: Vec<ObjectId> = heads.iter().filter(|(_, left)| *left <= x).map(|(id, _)| *id).collect();
+                let within: Vec<ObjectId> = tails.iter().filter(|(_, right)| x <= *right).map(|(id, _)| *id).collect();
                 crate::timeline_folders::drop_feature(app, &history.folders, step, position(slot, before), before, marker.min(n), &past, &within);
             }
         }
@@ -1718,7 +1721,7 @@ fn click_feature(app: &mut SolveApp, order: &[u64], id: u64, modifiers: egui::Mo
     } else if modifiers.command || modifiers.ctrl {
         toggle_feature(app, id);
     } else if !modifiers.any() && crate::browser::pick_sketch_into_dialog(app, id) {
-        // Extrude, Revolve or Emboss took every profile of the sketch (#6106).
+        // The open form took every profile of the sketch (#6106, #7381).
     } else {
         select_one(app, id);
     }
@@ -1736,9 +1739,9 @@ struct BarSteps<'a> {
     marker: usize,
     marker_view: usize,
     /// Each open folder's id and its chip's left edge, as drawn.
-    heads: &'a mut Vec<(u64, f32)>,
+    heads: &'a mut Vec<(ObjectId, f32)>,
     /// Each open folder's id and its tray's right edge, as drawn.
-    tails: &'a mut Vec<(u64, f32)>,
+    tails: &'a mut Vec<(ObjectId, f32)>,
 }
 
 impl history_bar::Contents for BarSteps<'_> {
@@ -1764,7 +1767,7 @@ impl history_bar::Contents for BarSteps<'_> {
             .collect();
         let editing = crate::timeline_scope::focus(app).unwrap_or(0);
         // The open runs and folders the entries are in, innermost last: a folder's id, a run's none.
-        let mut open: Vec<Option<u64>> = Vec::new();
+        let mut open: Vec<Option<ObjectId>> = Vec::new();
         for entry in history.entries.iter().copied() {
             let i = match entry {
                 crate::timeline_fold::Entry::Feature(i) => i,
@@ -1860,9 +1863,10 @@ impl history_bar::Contents for BarSteps<'_> {
 }
 
 /// Select what the features `ids` made, so the browser shows it: each one's bodies, or the
-/// feature itself when it made none. While the browser's rows start closed
-/// (Preferences › Layout), the first body is also found there, as Find in Browser on a body
-/// does: the rows down to it open.
+/// feature itself when it made none. The first body is also found there, as Find in Browser on a
+/// body does: the rows down to it open, whether the browser's rows start closed or open
+/// (Preferences › Layout), since that setting only decides how rows are first drawn (#25420,
+/// #30594).
 pub(crate) fn find_in_browser(app: &mut SolveApp, ids: &[u64]) {
     // A construction plane, axis or point is found in its Construction folder (#15355).
     if let [id] = ids
@@ -1890,9 +1894,7 @@ pub(crate) fn find_in_browser(app: &mut SolveApp, ids: &[u64]) {
         return;
     }
     let _ = app.run("select.set", json!({ "items": items }));
-    if !crate::browser::rows_start_open(app)
-        && let Some(first) = bodies.first()
-    {
+    if let Some(first) = bodies.first() {
         crate::browser::reveal_body(app, first);
     }
 }
@@ -1900,6 +1902,7 @@ pub(crate) fn find_in_browser(app: &mut SolveApp, ids: &[u64]) {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use solidcraft_engine::doc::ids::ObjectId;
     use solidcraft_engine::doc::{FeatureKind, PlaneRef};
 
     use crate::scenario::Harness;
@@ -1912,7 +1915,7 @@ mod tests {
         for x in [8, 16, 24, 32] {
             h.app.run("solid.hole", json!({"position": [x, 10, 20], "diameter": 4, "name": format!("H{x}")})).unwrap();
         }
-        let group = |h: &mut Harness, p: serde_json::Value| h.app.run("timeline.group", p).unwrap()["group"].as_u64().unwrap();
+        let group = |h: &mut Harness, p: serde_json::Value| ObjectId::from_json(&h.app.run("timeline.group", p).unwrap()["group"]).unwrap();
         let inner = group(&mut h, json!({"name": "Inner", "features": ["H8", "H16"]}));
         // Holes, and a folder of holes inside: all one kind.
         let holes = group(&mut h, json!({"name": "Holes", "features": ["H24"], "groups": [inner]}));
@@ -1954,7 +1957,7 @@ mod tests {
                         .unwrap(),
                 );
             }
-            let folder = h.app.run("timeline.group", json!({"name":"Joints", "joints":joints})).unwrap()["group"].as_u64().unwrap();
+            let folder = ObjectId::from_json(&h.app.run("timeline.group", json!({"name":"Joints", "joints":joints})).unwrap()["group"]).unwrap();
             crate::timeline_folders::set_open(&mut h.app, folder, false);
             h.frames(4);
             // The History bar shows a folder as a chip; the History beside the Browser as a row.
@@ -2418,6 +2421,7 @@ mod tests {
             placements: Vec::new(),
             components: Vec::new(),
             occurrences: Vec::new(),
+            seeds: Vec::new(),
             join: false,
             blend_copies_together: false,
             pattern: PatternKind::Path {
@@ -2436,6 +2440,7 @@ mod tests {
                 from_seed: true,
                 skip: Vec::new(),
                 skip_members: Vec::new(),
+                straight_spacing: false,
             },
         };
         assert_eq!(super::icon_of(&feature), solidcraft_engine_app::find_command("solid.pattern.path").unwrap().icon);

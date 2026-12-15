@@ -845,6 +845,101 @@ fn a_bore_rim_round_that_builds_beside_the_seam_keeps_the_bore() {
     assert!((after - 38_417.104_504).abs() < 1e-5, "{after}");
 }
 
+/// What a blend takes off a round opening's rim on a plate's top, the opening running out through
+/// the plate's side `side` from its axis: at each depth to `deep`, the disc the blend opens to
+/// (radius `cut`) less the opening's own (radius `wall`), each cut off at the side.
+fn off_open_rim(side: f64, deep: f64, wall: impl Fn(f64) -> f64, cut: impl Fn(f64) -> f64) -> f64 {
+    let inside = |r: f64| {
+        r * r * (std::f64::consts::PI - (side / r).min(1.0).acos())
+            + side * (r * r - side * side).max(0.0).sqrt()
+    };
+    // Simpson in t, the depth deep t^2 (a ball's section starts level with the top)
+    let n = 4000;
+    let sum: f64 = (0..=n)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(n);
+            let z = deep * t * t;
+            let weight = match i {
+                0 => 1.0,
+                i if i == n => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * (inside(cut(z)) - inside(wall(z))) * 2.0 * deep * t
+        })
+        .sum();
+    sum / (3.0 * f64::from(n))
+}
+
+/// Countersinks whose flat bottom's circle just touches the plate's side, their mouth open
+/// there: the same chamfer or round of the rim on each of the plate's sides. Facing Y the
+/// cone's seam splits its wall into two faces, which meet again where the bottom touches the
+/// side: they go all the way round and leave no gap, and joined across the seam they were
+/// refused as too small for the blend (solidcraft#32170).
+#[test]
+fn an_open_countersink_that_touches_the_side_takes_its_rim_s_blend_on_every_side() {
+    all_fixes();
+    let mut failed = Vec::new();
+    // the radii at the plate's top and at the bottom, the depth, the blend and its size
+    for (top, bottom, deep, kind, size) in [
+        (4.0, 2.0, 4.0, Blend::Chamfer, 2.5),
+        (4.0, 2.0, 4.0, Blend::Chamfer, 3.0),
+        (4.0, 2.0, 4.0, Blend::Round, 2.0),
+        (2.0, 1.0, 4.0, Blend::Chamfer, 1.5),
+        (2.0, 1.0, 4.0, Blend::Round, 2.0),
+        (3.0, 1.0, 8.0, Blend::Chamfer, 2.0),
+        (3.0, 1.0, 8.0, Blend::Round, 2.0),
+        (3.0, 0.5, 11.0, Blend::Chamfer, 0.8),
+    ] {
+        let slant = f64::hypot(deep, top - bottom);
+        let (sin, cos) = ((top - bottom) / slant, deep / slant);
+        let wall = |z: f64| top - z * sin / cos;
+        let off = if matches!(kind, Blend::Chamfer) {
+            off_open_rim(bottom, size * cos, wall, |z| {
+                top + size - z * (1.0 + sin) / cos
+            })
+        } else {
+            off_open_rim(bottom, size * (1.0 - sin), wall, |z| {
+                top + size * (1.0 - sin) / cos - (z * (2.0 * size - z)).sqrt()
+            })
+        };
+        for facing in [0.0, 90.0, 180.0, 270.0_f64] {
+            // the side the mouth is open to, `facing` degrees from +X; the rim's two ends lie
+            // `end` degrees either side of it
+            let end = (bottom / top).acos().to_degrees();
+            let at = |r: f64, deg: f64| {
+                let (sin, cos) = deg.to_radians().sin_cos();
+                [r * cos, r * sin]
+            };
+            let [x, y] = at(30.0 - bottom, facing);
+            let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 20.0]).unwrap();
+            let sink = make_cone([x, y, 20.0 - deep], bottom, top, deep).unwrap();
+            let b = boolean(plate, sink, BooleanOp::Subtract).unwrap().unwrap();
+            let given = volume(&b);
+            let mut edges: Vec<usize> = [end + 1.0, 180.0, 359.0 - end]
+                .map(|deg| {
+                    let [u, v] = at(top, facing + deg);
+                    edge_near(&b, [x + u, y + v, 20.0])
+                })
+                .to_vec();
+            edges.dedup();
+            match blended_counts(&b, kind, size, &edges) {
+                Ok((got, _)) if (given - got - off).abs() < 1e-3 => {}
+                Ok((got, _)) => {
+                    failed.push(format!(
+                        "{kind:?} {size} on {top}, {bottom}, {deep} facing {facing}: {} for {off}",
+                        given - got
+                    ));
+                }
+                Err(e) => failed.push(format!(
+                    "{kind:?} {size} on {top}, {bottom}, {deep} facing {facing}: {e}"
+                )),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// A cylinder r 15 along X (x -30 to 30), its seam at `xseam` degrees about X from +Y toward
 /// +Z, joined with a cylinder r 10 along Z (z -30 to 30), its seam at `zseam` degrees about Z
 /// from +X. The two intersection curves are mirror images under z -> -z. The X seam at 90
@@ -1026,5 +1121,61 @@ fn a_round_beside_a_seam_that_ends_on_its_edge_equals_its_twin() {
                 reference.0
             );
         }
+    }
+}
+
+/// The socket of solidcraft#21939: a 10 x 5 x 10 block at (-5, 0, 0), a channel r 0.9 cut 6 up
+/// from (0, -`d`, 5), its seam at `seam` degrees from +X, and a sphere r 1 about (0, 0, 5) cut.
+/// The channel leaves the face y = 0 at x = +-sqrt(0.81 - d^2) and runs over the socket's top.
+fn socket_under_channel(d: f64, seam: f64) -> Body {
+    let block = make_box([-5.0, 0.0, 0.0], [10.0, 5.0, 10.0]).unwrap();
+    let channel = seam_at(make_cylinder([0.0; 3], 0.9, 6.0).unwrap(), seam);
+    channel
+        .transform(&translation([0.0, -d, 5.0]).unwrap())
+        .unwrap();
+    let b = boolean(block, channel, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let socket = make_sphere([0.0, 0.0, 5.0], 1.0).unwrap();
+    boolean(b, socket, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// solidcraft#21939: a round of 0.2 on the socket's rim (its edges on the face y = 0) with the
+/// channel's seam at 35.128 degrees. For `d` below 0.9 sin 35.128 = 0.5179 the seam's ruling
+/// lies inside the block, just past where the channel leaves the face, and splits the channel
+/// into its face and a sliver beside the rim's +X end: at d = 0.5 the sliver's edge on the
+/// socket is 0.025 long, and the round's end runs on along the channel past it. A seam is the
+/// surface's parameterisation, so the round is the one the same part gives with the channel's
+/// seam at 180 degrees, outside the block.
+#[test]
+fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
+    all_fixes();
+    let rim = |degrees: f64| {
+        let t = degrees.to_radians();
+        [t.cos(), 0.0, 5.0 + t.sin()]
+    };
+    for d in [0.497, 0.5, 0.51] {
+        let pieces = |b: &Body| {
+            let mut edges = Vec::new();
+            for p in [rim(-90.0), rim(-155.0), rim(20.0), rim(200.0)] {
+                let e = edge_within(b, p, 1e-6);
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+            }
+            edges
+        };
+        let twin = socket_under_channel(d, 180.0);
+        let reference = blended_counts(&twin, Blend::Round, 0.2, &pieces(&twin))
+            .unwrap_or_else(|e| panic!("d {d}: the twin (seam at 180) builds: {e}"));
+        let b = socket_under_channel(d, 35.128);
+        let got = blended_counts(&b, Blend::Round, 0.2, &pieces(&b))
+            .unwrap_or_else(|e| panic!("d {d}: {e}"));
+        assert!(
+            rel(got.0, reference.0) < 1e-9,
+            "d {d}: volume {} against the twin's {}",
+            got.0,
+            reference.0
+        );
     }
 }
