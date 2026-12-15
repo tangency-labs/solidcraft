@@ -4232,11 +4232,7 @@ impl Session {
         // live document stays the same document otherwise (undo, checkpoints and Save rely on it).
         let patterns_components = has_component_pattern(&self.doc);
         if patterns_components {
-            let state = self.model.state();
-            let mut doc = (*self.doc).clone();
-            if solidcraft_doc::reconcile_component_patterns(&mut doc, &state).is_ok() && doc != *self.doc {
-                *self.doc_mut() = doc;
-            }
+            self.reconcile_component_patterns_if_changed();
         }
         self.revision += 1;
         self.prune_occurrence_state();
@@ -4255,9 +4251,7 @@ impl Session {
         // Occurrences moved by expressions follow the parameters they name (#8192); features that
         // read where a part is placed are evaluated again for where it now is.
         if cmd::follow_expressed_moves(self) {
-            self.model.evaluate(&self.doc);
-            self.evaluations = self.evaluations.saturating_add(1);
-            self.sync_capture_position_state();
+            self.evaluate_after_occurrence_move(patterns_components);
         }
         self.prune_sheet_sketch_edit();
         let held = std::mem::take(&mut self.hold_after_body_move);
@@ -4267,21 +4261,22 @@ impl Session {
                 cmd::joints::hold_after_body_move(self, &held);
             }
             // A solve that moves parts changes what features reading where a part is placed
-            // (a mirror of a placed body) make: the model is evaluated again for the placements
-            // the design now holds, and the joints solved for that model, a few times at most.
+            // (a mirror of a placed body, or a component pattern whose seed moved) make: the
+            // model is evaluated again for the placements the design now holds, and the joints
+            // solved for that model, a few times at most.
             let mut evaluated_after_solve = false;
             for _ in 0..3 {
                 let before = self.doc.clone();
                 if let Some(solution) = self.solve_joints() {
                     solved = Some(solution);
                 }
-                if Arc::ptr_eq(&before, &self.doc) || !joint_solve_moved(&before.occurrences, &self.doc.occurrences) {
+                let moved = !Arc::ptr_eq(&before, &self.doc) && joint_solve_moved(&before.occurrences, &self.doc.occurrences);
+                drop(before);
+                if !moved {
                     evaluated_after_solve = false;
                     break;
                 }
-                self.model.evaluate(&self.doc);
-                self.evaluations = self.evaluations.saturating_add(1);
-                self.sync_capture_position_state();
+                self.evaluate_after_occurrence_move(patterns_components);
                 evaluated_after_solve = true;
             }
             if want_joint_report && evaluated_after_solve {
@@ -4296,7 +4291,12 @@ impl Session {
             }
         }
         // Mirrored occurrences follow their sources, where the joints left them.
+        let gen_before_mirrors = self.doc_generation;
         cmd::follow_mirrors(self);
+        if patterns_components && self.doc_generation != gen_before_mirrors && self.reconcile_component_patterns_if_changed() {
+            self.model.evaluate(&self.doc);
+            self.evaluations = self.evaluations.saturating_add(1);
+        }
         cmd::motion::associative::refresh(self);
         if let Some(id) = self.active_sketch
             && self.doc.feature(id).is_none()
@@ -4323,6 +4323,37 @@ impl Session {
             )
         });
         solved
+    }
+
+    /// Reconcile component pattern copies against the current model and occurrence poses,
+    /// returning `true` when the document changed. Only replaces `self.doc` when placements
+    /// actually change so unchanged refreshes keep the exact same `Arc<Document>`.
+    fn reconcile_component_patterns_if_changed(&mut self) -> bool {
+        let state = self.model.state();
+        let mut doc = (*self.doc).clone();
+        if solidcraft_doc::reconcile_component_patterns(&mut doc, &state).is_ok() && doc != *self.doc {
+            self.set_doc(doc);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Re-evaluate the model after occurrences moved (by expressed moves or a joint solve),
+    /// placing component pattern copies from any moved seed before the model rebuilds and again
+    /// if that rebuild changes geometry a pattern reads.
+    fn evaluate_after_occurrence_move(&mut self, patterns_components: bool) {
+        if patterns_components {
+            self.reconcile_component_patterns_if_changed();
+        }
+        self.model.evaluate(&self.doc);
+        self.evaluations = self.evaluations.saturating_add(1);
+        self.sync_capture_position_state();
+        if patterns_components && self.reconcile_component_patterns_if_changed() {
+            self.model.evaluate(&self.doc);
+            self.evaluations = self.evaluations.saturating_add(1);
+            self.sync_capture_position_state();
+        }
     }
 
     /// Whether [`Session::refresh_with_joint_report`] just finished refreshing this exact
