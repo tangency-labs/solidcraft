@@ -9023,7 +9023,7 @@ fn shell_separates_a_free_standing_pocket_liner() {
         }
         let volumes: Vec<_> = bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
         let outer = 100.0 * 100.0 * 50.0 - 96.0 * 96.0 * 48.0;
-        let liner = PI * ((22.0_f64.powi(2) - 20.0_f64.powi(2)) * 30.0 + 22.0_f64.powi(2) * 2.0);
+        let liner = PI * ((cad_geom::det::powi(22.0_f64, 2) - cad_geom::det::powi(20.0_f64, 2)) * 30.0 + cad_geom::det::powi(22.0_f64, 2) * 2.0);
         assert!((volumes[0] - outer).abs() < outer * 1e-9, "{volumes:?}");
         assert!((volumes[1] - liner).abs() < liner * 1e-9, "{volumes:?}");
         assert!((volumes.iter().sum::<f64>() - outer - liner).abs() < (outer + liner) * 1e-9);
