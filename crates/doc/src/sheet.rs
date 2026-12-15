@@ -781,6 +781,8 @@ pub struct BendInfo {
     pub radius: f64,
     pub up: bool,
     pub allowance: f64,
+    /// The bend's own K-factor, where it unfolds by another than the sheet's (#32315).
+    pub k_factor: Option<f64>,
     pub length: f64,
     /// Center line in flat coordinates, from `start` to `end`. A bend row runs along the bend with
     /// the material of the panel the bend was made on (the joint's `a` panel) on the left of its
@@ -1361,6 +1363,7 @@ mod tests {
                 radius: 2.5,
                 up: true,
                 allowance: 0.0,
+                k_factor: None,
                 length: 100.0,
                 start: Vec2::ZERO,
                 end: Vec2::new(100.0, 0.0),

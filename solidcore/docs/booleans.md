@@ -286,13 +286,16 @@ the orientation of the sector's face use does. One case differs from upstream. A
 the sheet (an edge of B lying in a face or on an edge of A) the one sector is the whole turn round
 the edge, from one side of the sheet to the other: the faces of A on both sides are found in it,
 and read from its face use both got one class, so neither part of a body cut through was closed.
-There the side is the one the face of A leaves the edge on, from the binormals at the edge
-(`edge::lamina_side_at_edge`, `topology/edge.rs`), for a flood set that holds A's faces on one side
-of the edge only (`on_one_side`, `merge/p4.rs`). Two cases have no side of the sheet to read and
-keep upstream's reading, so their results are what they were: a face leaving the edge within 10° of
-the sheet (lying back on it, or running on in its plane past the edge), and a flood set that holds
-A's faces on both sides of the edge, where the sheet touches A and parts nothing. A reading that
-fails at every point of the edge fails the slice.
+At such an edge, classify B in A's material sector (`lamina_side_classify_at_edge`,
+`query/edge.rs`). When B enters the material, each side of B borders one wall of A. The wall's
+edge use facing the material runs opposite to the edge use on that side of B, as radial partners
+do. This also decides a cut from a concave edge that leaves more than half a turn of material
+on one side. Both walls can then point into the same half-space of B's tangent plane.
+
+Without a material sector that B divides, read the half-space the face of A leaves into, as
+before. A face within 10° of B's plane gives no half-space reading. A flood set that reaches
+both walls can mean a touch from outside (`on_one_side`, `merge/p4.rs`). In either case keep
+the original sector's reading. A reading that fails at every point of the edge fails the slice.
 
 ## 5. Coincident and near-coincident faces
 
@@ -691,6 +694,22 @@ its arcs, which reaches the corner: one point, the box and the sphere meeting th
 along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 apart at 1e-5: one
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
+
+Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
+points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
+`intersect/curve_class/p3.rs`) is a curve of its own even when it is shorter than the intersector's
+tolerance, when it lies inside both objects. An end piece of that kind that is not kept (outside an
+object) is cut off at the end of an open curve instead of moving the curve's end to its far side. A
+boundary one object finds two points from the other's interval end, inside that interval, with its
+own piece between them inside it, stays a boundary of its own instead of being snapped onto that
+end, when the interval's middle has the end's class (`homogenize_boundaries`, `p6.rs`). When a face
+splits, a definition within the splitting edge's tolerance is on neither child's interior; it
+follows the new child when each of its ends has an imprinted vertex there and one of them only there
+(`final_vertices_child`, `proto_topology/p2.rs`). A plane on the flat top of a faceted body whose
+corner vertex lies 1.4e-5 below it crosses the two thin wall triangles at that corner in pieces 7e-7
+long: each piece's ends are 7e-7 apart with tolerances of 5e-7, two points. Dropped as shorter than
+the 1e-6 tolerance, they left the cut's loop open (`solidcore-ops` `split/tests.rs`,
+`a_faceted_body_cut_on_its_flat_top_splits`).
 
 For a chart vertex on a smooth closed material edge, overlapping crossing regions can
 reach the old rim even when the new intersection lies on a different face. During lookup

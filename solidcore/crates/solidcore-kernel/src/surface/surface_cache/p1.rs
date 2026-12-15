@@ -206,6 +206,7 @@ const OP_HALFSPACE: &str = "surface::surface_cache::p1::check_bounding_plane_sep
 const OP_COPY: &str = "surface::surface_cache::p1::AltSrfCache::copy_of_curves";
 const OP_AUX: &str = "surface::surface_cache::p1::SurfaceCache::aux";
 const OP_POLAR: &str = "surface::surface_cache::p1::SurfaceCache::build_polar_box";
+const OP_BASE_TREE: &str = "surface::surface_cache::p1::SurfaceCache::build_tree_for_derived_cache";
 const OP_FIND: &str = "surface::surface_cache::p1::SurfaceCache::find_unmarked_leaf_node";
 const OP_CONT: &str = "surface::surface_cache::p1::SurfaceCache::surface_continuity";
 const OP_REGION: &str = "surface::surface_cache::p1::SurfaceCache::connected_region";
@@ -1888,6 +1889,208 @@ impl PolarMemo {
     }
 }
 
+/// A node's data with its object handles translated by `map`.
+fn map_aux<O: Copy, P>(
+    a: &BezierAux2d<O>,
+    map: &impl Fn(O) -> Result<P>,
+) -> Result<BezierAux2d<P>> {
+    let mut vertex_list = Vec::new();
+    for v in &a.vertex_list {
+        vertex_list.push(VertexListItem {
+            vertexuse: v.vertexuse.map(map).transpose()?,
+            uv_point: v.uv_point,
+            uv_tol: v.uv_tol,
+        });
+    }
+    Ok(BezierAux2d {
+        polar_box: a.polar_box,
+        is_tess_only: a.is_tess_only,
+        uv_domain: a.uv_domain,
+        has_inside_part: a.has_inside_part,
+        corner_nodes: a.corner_nodes,
+        vertex_list,
+        edgeuse_list: a
+            .edgeuse_list
+            .iter()
+            .map(|&o| map(o))
+            .collect::<Result<_>>()?,
+        poly_edge_list: a
+            .poly_edge_list
+            .iter()
+            .map(|&o| map(o))
+            .collect::<Result<_>>()?,
+        chord_height_satisfied: a.chord_height_satisfied,
+        angle_tol_satisfied: a.angle_tol_satisfied,
+        owning_tree_node: a.owning_tree_node,
+    })
+}
+
+/// The settings and state bits of a [`SurfaceCache`] that are plain values: those a build
+/// of its tree can read, and those it can write.
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // upstream's SmBoolean members
+struct BaseTreeScalars {
+    uv_domain: Extent2d,
+    opts: SurfaceCacheOptions,
+    iso_curve_tolerance: f64,
+    tessellation_algorithm: TessAlgorithmType,
+    start_fast_subdivision_angle_deg: f64,
+    switch_to_fast_subdivision: bool,
+    trim_subdivision_factor: f64,
+    trimmed_dispatch: bool,
+    have_t_surface_cache: bool,
+    face_was_modified: bool,
+    process_boundary_curves: bool,
+    point_test_enabled: bool,
+    face_containment_done: FaceContainment,
+    subdivision_handle_count: u64,
+}
+
+/// [`BaseTreeScalars`] to compare: the numbers bit for bit.
+type BaseTreeScalarBits = (
+    [u64; 13],
+    TessAlgorithmType,
+    [bool; 6],
+    FaceContainment,
+    u64,
+);
+
+impl BaseTreeScalars {
+    fn bits(&self) -> BaseTreeScalarBits {
+        (
+            [
+                self.uv_domain.min().x.to_bits(),
+                self.uv_domain.min().y.to_bits(),
+                self.uv_domain.max().x.to_bits(),
+                self.uv_domain.max().y.to_bits(),
+                self.opts.chord_height_tolerance.to_bits(),
+                self.opts.ang_tol_rad.to_bits(),
+                self.opts.aspect_ratio_3d.to_bits(),
+                self.opts.max_side_length_3d.to_bits(),
+                self.opts.min_side_length_3d.to_bits(),
+                self.opts.min_side_length_ratio_uv.to_bits(),
+                self.iso_curve_tolerance.to_bits(),
+                self.start_fast_subdivision_angle_deg.to_bits(),
+                self.trim_subdivision_factor.to_bits(),
+            ],
+            self.tessellation_algorithm,
+            [
+                self.switch_to_fast_subdivision,
+                self.trimmed_dispatch,
+                self.have_t_surface_cache,
+                self.face_was_modified,
+                self.process_boundary_curves,
+                self.point_test_enabled,
+            ],
+            self.face_containment_done,
+            self.subdivision_handle_count,
+        )
+    }
+}
+
+/// What a build of a trimmed cache's base tree reads besides the surface's value: the
+/// kernel inputs ([`LazyPolarInputs`], with the owner zone tolerance of the cache's
+/// surface), the face that surface reaches, the cache's own settings as the build
+/// finds them ([`BaseTreeScalars`]), and what the surface says of its net besides its
+/// value: whether it holds a definition and whether the net is fitted. Copies that share
+/// the memo can differ in those two (an evaluation copy drops the definition, an exact
+/// copy keeps it), and the build reads them for the tree's
+/// [`Tree::boxes_hold_pieces`]. The cache is otherwise as it was made
+/// ([`SurfaceCache::base_tree_key`]).
+type BaseTreeKey = (
+    LazyPolarInputs,
+    Option<object::ObjectRef>,
+    BaseTreeScalarBits,
+    [bool; 2],
+);
+
+/// What a build of a trimmed cache's base tree writes: the tree, the patches with their
+/// construction Beziers, the node data, the continuities, the bounding planes and the
+/// settings after it. Every object handle in them is the cache's surface handle, held
+/// here as `()`.
+#[derive(Debug)]
+struct BaseTreeParts {
+    tree: Tree<()>,
+    patches: Vec<BezierPatch<()>>,
+    auxs: Vec<BezierAux2d<()>>,
+    u_continuities: Vec<ContinuityType>,
+    v_continuities: Vec<ContinuityType>,
+    bounding_planes: PatchBoundaryBoundingPlanes,
+    scalars: BaseTreeScalars,
+}
+
+/// What a [`BaseTreeMemo`] keeps under a key.
+#[derive(Debug, Clone)]
+enum BaseTreeKept {
+    /// A build under the key was seen.
+    Noted,
+    /// What the second build under the key made.
+    Parts(std::sync::Arc<BaseTreeParts>),
+}
+
+/// One key's entry of a [`BaseTreeMemo`].
+type BaseTreeEntry = (BaseTreeKey, BaseTreeKept);
+
+/// Not upstream (#26359): the decomposition a trimmed cache of a surface starts from (the
+/// tree `SmSurfaceCache::BuildTree` builds for a derived cache, before any face boundary
+/// is implanted), kept on the surface. A face cut by many tools in turn has its trimmed
+/// cache made again after each cut, since its boundary changed, and each of them built
+/// this same decomposition from the surface's whole net. The decomposition is a function
+/// of the surface's value and of [`BaseTreeKey`], so the memo follows the rules of the
+/// surface's continuity memo, which carries it: an exact copy (an evaluation copy,
+/// [`Surface::clone_exact_bounded`]) shares it, a [`Clone`] starts an empty one and an
+/// edit through `&mut` replaces it with an empty one. The first build under a key is
+/// only noted and the second is kept, so a surface whose cache is made once copies and
+/// keeps nothing; one key is kept at a time. A hit gives what a fresh build gives, so no
+/// result depends on the memo or on who filled it. Only the kinds whose value is their
+/// own are kept ([`polar_memo_kind`]).
+#[derive(Default)]
+pub(crate) struct BaseTreeMemo(
+    std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Option<BaseTreeEntry>>>>,
+);
+
+impl core::fmt::Debug for BaseTreeMemo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // the memo is not part of the surface's observable state
+        f.write_str("BaseTreeMemo")
+    }
+}
+
+impl BaseTreeMemo {
+    /// An empty memo of its own.
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    /// A memo shared with this one (for an exact copy of the surface).
+    pub(crate) fn share(&self) -> Self {
+        let slot = std::sync::Arc::clone(self.0.get_or_init(std::sync::Arc::default));
+        let shared = std::sync::OnceLock::new();
+        let _ = shared.set(slot);
+        Self(shared)
+    }
+
+    /// What is kept under `key`: `None` when no build under it was seen.
+    fn get(&self, key: &BaseTreeKey) -> Option<BaseTreeKept> {
+        let slot = self.0.get()?;
+        let kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.as_ref()
+            .filter(|(k, _)| k == key)
+            .map(|(_, kept)| kept.clone())
+    }
+
+    /// Keeps `kept` under `key`, in place of what was kept.
+    fn put(&self, key: &BaseTreeKey, kept: BaseTreeKept) {
+        let slot = self.0.get_or_init(std::sync::Arc::default);
+        let mut slot_kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot_kept = Some((*key, kept));
+    }
+}
+
 /// Whether `surface`'s polar box is kept in its [`PolarMemo`]: B-spline, plane, cone,
 /// sphere and torus surfaces build it from their own value (their net, their own
 /// `EvaluateNormal`), as their continuity and boundary memos; the other kinds hold
@@ -2174,37 +2377,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         map: impl Fn(O) -> Result<P>,
         map_surface: impl Fn(O) -> Result<Option<P>>,
     ) -> Result<SurfaceCache<P>> {
-        let map_aux = |a: &BezierAux2d<O>| -> Result<BezierAux2d<P>> {
-            let mut vertex_list = Vec::new();
-            for v in &a.vertex_list {
-                vertex_list.push(VertexListItem {
-                    vertexuse: v.vertexuse.map(&map).transpose()?,
-                    uv_point: v.uv_point,
-                    uv_tol: v.uv_tol,
-                });
-            }
-            Ok(BezierAux2d {
-                polar_box: a.polar_box,
-                is_tess_only: a.is_tess_only,
-                uv_domain: a.uv_domain,
-                has_inside_part: a.has_inside_part,
-                corner_nodes: a.corner_nodes,
-                vertex_list,
-                edgeuse_list: a
-                    .edgeuse_list
-                    .iter()
-                    .map(|&o| map(o))
-                    .collect::<Result<_>>()?,
-                poly_edge_list: a
-                    .poly_edge_list
-                    .iter()
-                    .map(|&o| map(o))
-                    .collect::<Result<_>>()?,
-                chord_height_satisfied: a.chord_height_satisfied,
-                angle_tol_satisfied: a.angle_tol_satisfied,
-                owning_tree_node: a.owning_tree_node,
-            })
-        };
+        let map_aux = |a: &BezierAux2d<O>| map_aux(a, &map);
         let mut patches = Vec::new();
         for p in &self.patches {
             patches.push(BezierPatch {
@@ -2267,6 +2440,199 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             pole_memo: None,
             lazy_polar: LazyPolarBoxes::default(),
         })
+    }
+
+    /// [`SurfaceCache::build_tree`] for a derived cache (`BuildTree(&sBezierBlock)`), the
+    /// tree taken from the surface's [`BaseTreeMemo`] when it keeps the one this build
+    /// would make.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`SurfaceCache::build_tree`].
+    pub(crate) fn build_tree_for_derived_cache(&mut self, k: &Kernel) -> Result<()> {
+        let key = self.base_tree_key(k);
+        let kept = key
+            .as_ref()
+            .and_then(|(key, _)| self.surface.base_tree_memo().get(key));
+        if let (Some((_, handle)), Some(BaseTreeKept::Parts(parts))) = (&key, &kept) {
+            // the build polls; a kept tree answers a cancelled kernel no more than it does
+            k.check_cancelled(OP_BASE_TREE)?;
+            return self.restore_base_tree(parts, *handle);
+        }
+        k.work_counters.add_derived_cache_tree_build();
+        self.build_tree(k, true)?;
+        if let Some((key, handle)) = key {
+            // (the first build under a key is noted, the second kept)
+            let parts = if kept.is_some() {
+                self.base_tree_parts(handle)?
+            } else {
+                None
+            };
+            self.surface
+                .base_tree_memo()
+                .put(&key, parts.map_or(BaseTreeKept::Noted, BaseTreeKept::Parts));
+        }
+        Ok(())
+    }
+
+    /// The key of this cache's base tree in its surface's [`BaseTreeMemo`], with the
+    /// surface handle; `None` when the build must not be memoised: the memo is off
+    /// ([`Kernel::memoize_curve_caches`]) or a proof is counting work, the surface is
+    /// not a pure value ([`polar_memo_kind`]) or has no handle, or the cache is not as
+    /// [`SurfaceCache::new`] left it in something the key does not hold. A cancel token
+    /// that counts its polls keeps the memo, as it keeps the surface's other memos: a
+    /// kernel counting its polls does the work, and counts the work, of one that does
+    /// not.
+    fn base_tree_key(&self, k: &Kernel) -> Option<(BaseTreeKey, O)> {
+        let handle = self.surface_handle?;
+        if k.context.proof_work().is_some() || !polar_memo_kind(&self.surface) {
+            return None;
+        }
+        let as_made = self.tree.is_none()
+            && self.patches.is_empty()
+            && self.auxs.is_empty()
+            && self.alt_caches.is_empty()
+            && self.subdivision_surfaces.is_empty()
+            && self.subdivision_handles.is_none()
+            && self.u_continuities.is_empty()
+            && self.v_continuities.is_empty()
+            && self.iso_boundary_curves.is_none()
+            && self.bounding_planes == PatchBoundaryBoundingPlanes::new(self.uv_domain);
+        if !as_made {
+            return None;
+        }
+        let kernel = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)?
+            .with_owner_zone_tol(self.surface.owner_zone_tol_3d());
+        let inputs: LazyPolarInputs = (
+            kernel,
+            k.blend_net_tolerance.get().to_bits(),
+            k.uncertified(),
+        );
+        Some((
+            (
+                inputs,
+                self.surface.reached_face(),
+                self.base_tree_scalars().bits(),
+                [
+                    self.surface.procedural_definition().is_some(),
+                    self.surface.net_is_fitted(),
+                ],
+            ),
+            handle,
+        ))
+    }
+
+    fn base_tree_scalars(&self) -> BaseTreeScalars {
+        BaseTreeScalars {
+            uv_domain: self.uv_domain,
+            opts: self.opts,
+            iso_curve_tolerance: self.iso_curve_tolerance,
+            tessellation_algorithm: self.tessellation_algorithm,
+            start_fast_subdivision_angle_deg: self.start_fast_subdivision_angle_deg,
+            switch_to_fast_subdivision: self.switch_to_fast_subdivision,
+            trim_subdivision_factor: self.trim_subdivision_factor,
+            trimmed_dispatch: self.trimmed_dispatch,
+            have_t_surface_cache: self.have_t_surface_cache,
+            face_was_modified: self.face_was_modified,
+            process_boundary_curves: self.process_boundary_curves,
+            point_test_enabled: self.point_test_enabled,
+            face_containment_done: self.face_containment_done,
+            subdivision_handle_count: self.subdivision_handle_count,
+        }
+    }
+
+    /// What the base tree build just made of this cache, to keep; `None` when it made
+    /// something the parts do not hold (a subdivision surface, an alternate cache, an
+    /// iso boundary curve) or named an object other than the surface (`handle`).
+    fn base_tree_parts(&self, handle: O) -> Result<Option<std::sync::Arc<BaseTreeParts>>> {
+        let Some(tree) = &self.tree else {
+            return Ok(None);
+        };
+        if !self.subdivision_surfaces.is_empty()
+            || !self.alt_caches.is_empty()
+            || self.iso_boundary_curves.is_some()
+            || self.subdivision_handles.is_some()
+            || self.surface_handle != Some(handle)
+        {
+            return Ok(None);
+        }
+        let other = core::cell::Cell::new(false);
+        let map = |o: O| {
+            if o != handle {
+                other.set(true);
+            }
+            Ok(())
+        };
+        let tree = tree.map_objects(map)?;
+        let mut patches = Vec::new();
+        for p in &self.patches {
+            patches.push(BezierPatch {
+                aux: map_aux(&p.aux, &map)?,
+                bezier: p.bezier.clone(),
+                u_curve_conts: p.u_curve_conts,
+                v_curve_conts: p.v_curve_conts,
+                pseudo_box: p.pseudo_box,
+            });
+        }
+        let mut auxs = Vec::new();
+        for a in &self.auxs {
+            auxs.push(map_aux(a, &map)?);
+        }
+        if other.get() {
+            return Ok(None);
+        }
+        Ok(Some(std::sync::Arc::new(BaseTreeParts {
+            tree,
+            patches,
+            auxs,
+            u_continuities: self.u_continuities.clone(),
+            v_continuities: self.v_continuities.clone(),
+            bounding_planes: self.bounding_planes.clone(),
+            scalars: self.base_tree_scalars(),
+        })))
+    }
+
+    /// Makes this cache what the base tree build that `parts` was taken of would make
+    /// it: the cache is as that one was before its build ([`SurfaceCache::base_tree_key`]).
+    fn restore_base_tree(&mut self, parts: &BaseTreeParts, handle: O) -> Result<()> {
+        self.lazy_polar.clear();
+        let map = |()| Ok(handle);
+        self.tree = Some(parts.tree.map_objects(map)?);
+        let mut patches = Vec::new();
+        for p in &parts.patches {
+            patches.push(BezierPatch {
+                aux: map_aux(&p.aux, &map)?,
+                bezier: p.bezier.clone(),
+                u_curve_conts: p.u_curve_conts,
+                v_curve_conts: p.v_curve_conts,
+                pseudo_box: p.pseudo_box,
+            });
+        }
+        self.patches = patches;
+        let mut auxs = Vec::new();
+        for a in &parts.auxs {
+            auxs.push(map_aux(a, &map)?);
+        }
+        self.auxs = auxs;
+        self.u_continuities.clone_from(&parts.u_continuities);
+        self.v_continuities.clone_from(&parts.v_continuities);
+        self.bounding_planes = parts.bounding_planes.clone();
+        let s = parts.scalars;
+        self.uv_domain = s.uv_domain;
+        self.opts = s.opts;
+        self.iso_curve_tolerance = s.iso_curve_tolerance;
+        self.tessellation_algorithm = s.tessellation_algorithm;
+        self.start_fast_subdivision_angle_deg = s.start_fast_subdivision_angle_deg;
+        self.switch_to_fast_subdivision = s.switch_to_fast_subdivision;
+        self.trim_subdivision_factor = s.trim_subdivision_factor;
+        self.trimmed_dispatch = s.trimmed_dispatch;
+        self.have_t_surface_cache = s.have_t_surface_cache;
+        self.face_was_modified = s.face_was_modified;
+        self.process_boundary_curves = s.process_boundary_curves;
+        self.point_test_enabled = s.point_test_enabled;
+        self.face_containment_done = s.face_containment_done;
+        self.subdivision_handle_count = s.subdivision_handle_count;
+        Ok(())
     }
 
     /// The fast-drop state bits of this cache, read in place.

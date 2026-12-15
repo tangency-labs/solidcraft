@@ -339,7 +339,7 @@ fn run_importer<R>(
         // Keep settings staged while the caller validates the output. Any early return drops the
         // private host and its pending settings without publishing them.
         let (mut host, imported) = result?;
-        let imported = imported?;
+        let imported = imported.map_err(|error| super::messages::with_log(error, std::mem::take(&mut host.messages)))?;
         if solidcraft_doc::progress::cancelled() {
             return Err(HostError::Cancelled.into());
         }
