@@ -383,6 +383,7 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         }
         let (next, step_gone) = match fillet_carrying(&out, at, radius, turn) {
             Ok(step) => step,
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
             Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => {
                 return Err(if e.to_string().contains("cancelled") { e } else { crate::watch::cancelled_error("fillet") });
             }
@@ -414,14 +415,18 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
 /// stops the work, as in [`edges_within`], so the caller does not get SMLib's refusal instead;
 /// any other failure leaves the pick with the rest.
 fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -> Result<bool> {
+    Ok(!carried_or_empty(found, "rounding lone picks in turn")?.is_empty())
+}
+
+/// A failed search leaves no support to extend. A stop must still reach the caller,
+/// including one raised while classifying the two contact lines of a single round.
+fn carried_or_empty<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>, what: &str) -> Result<Vec<T>> {
     match found {
-        Ok(found) => Ok(!found.is_empty()),
+        Ok(found) => Ok(found),
         Err(solidcore_ops::Error::Cancelled) => Err(crate::watch::cancelled_error("fillet")),
-        Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. })) => {
-            Err(crate::body::ops_failure("rounding lone picks in turn", e))
-        }
+        Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. })) => Err(crate::body::ops_failure(what, e)),
         Err(_) if cancelled() => Err(crate::watch::cancelled_error("fillet")),
-        Err(_) => Ok(false),
+        Err(_) => Ok(Vec::new()),
     }
 }
 
@@ -555,7 +560,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, constant_round: bool, b
     let Some(form) = body.ops_body() else { return Ok(None) };
     let (ops, order) = &*form;
     let plan = if constant_round { solidcore_ops::blend::carried_round_faces_ordered } else { solidcore_ops::carried_faces_ordered };
-    let Ok(found) = plan(ops, order, e, reach) else { return Ok(None) };
+    let found = carried_or_empty(crate::watch::under_stop(|| plan(ops, order, e, reach)), "finding the faces of an inside blend")?;
     if found.is_empty() {
         return Ok(None);
     }
@@ -5322,29 +5327,81 @@ mod tests {
         crate::chamfer(&body, &pick, named).unwrap_or_else(|e| panic!("{named}: {e}"));
     }
 
-    /// The step and the window each interrupt one of the two contact lines of the round.
-    #[test]
-    fn an_inside_round_runs_past_a_step_and_a_window_on_opposite_faces() {
+    fn stepped_bracket_with_window(window_start: f64) -> Body {
         let mut body = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         for (low, high) in [
             (Vec3::new(-2.0, -2.0, -2.0), Vec3::new(6.0, 6.0, 12.0)),
             (Vec3::new(5.0, -2.0, -2.0), Vec3::new(12.0, 5.5, 4.0)),
-            (Vec3::new(1.0, 5.0, 5.0), Vec3::new(5.25, 12.0, 8.0)),
+            (Vec3::new(1.0, 5.0, window_start), Vec3::new(5.25, 12.0, 8.0)),
         ] {
             let tool = crate::box_solid(low, high).unwrap();
             body = crate::boolean(&body, &tool, crate::BoolOp::Cut).unwrap().unwrap();
         }
+        body
+    }
+
+    /// Each contact line leaves a wall, but never at the same height as the other.
+    #[test]
+    fn an_inside_round_runs_past_a_step_and_a_window_on_opposite_faces() {
+        let body = stepped_bracket_with_window(5.0);
         let pick = Vec3::new(6.0, 6.0, 5.0);
         let (round, gone) = fillet_removing(&body, &[pick], 1.0, FilletTurn::Mitre).unwrap();
         assert!(gone.is_empty());
         assert!(round.validity().is_empty());
         let m = crate::measure(&round).unwrap();
         assert_eq!(m.shells, 1);
+        let want = rounded_bracket_volume();
+        assert!((m.volume - want).abs() < 1e-6, "{} vs {want}", m.volume);
+    }
+
+    fn rounded_bracket_volume() -> f64 {
         // Each truncated tip loses the integral of 1 - sqrt(1 - x²) from 0 to d.
         let tip = |d: f64| d - 0.5 * (d * (1.0 - d * d).sqrt() + d.det_asin());
         let before = 640.0 - 4.0 * 5.5 * 4.0 - 4.25 * 4.0 * 3.0;
-        let want = before + 10.0 * (1.0 - std::f64::consts::FRAC_PI_4) - 4.0 * tip(0.5) - 3.0 * tip(0.25);
-        assert!((m.volume - want).abs() < 1e-6, "{} vs {want}", m.volume);
+        before + 10.0 * (1.0 - std::f64::consts::FRAC_PI_4) - 4.0 * tip(0.5) - 3.0 * tip(0.25)
+    }
+
+    /// Between heights 2 and 4 neither wall can support the requested radius.
+    #[test]
+    fn an_inside_round_cannot_bridge_overlapping_gaps_in_both_walls() {
+        let body = stepped_bracket_with_window(2.0);
+        let pick = Vec3::new(6.0, 6.0, 5.0);
+        let (edges, _) = crate::blend_smlib::picked_edges(&body, &[pick]).unwrap();
+        let &[edge] = edges.as_slice() else { panic!("expected one inside edge") };
+        let form = body.ops_body().unwrap();
+        let faces = solidcore_ops::blend::carried_round_faces_ordered(&form.0, &form.1, edge, 1.0).unwrap();
+        assert_eq!(faces.len(), 2);
+        assert!(faces.iter().all(|face| !face.together));
+        assert!(fillet_removing(&body, &[pick], 1.0, FilletTurn::Mitre).is_err());
+    }
+
+    /// A second bracket faces the first across an uncut 10 mm cube. The lone-pick
+    /// retry must trim both rounds to the same walls whichever pick comes first.
+    #[test]
+    fn two_inside_rounds_run_past_opposite_openings_in_either_order() {
+        let mut body = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 30.0, 10.0)).unwrap();
+        for (low, high) in [
+            (Vec3::new(-2.0, -2.0, -2.0), Vec3::new(6.0, 6.0, 12.0)),
+            (Vec3::new(5.0, -2.0, -2.0), Vec3::new(12.0, 5.5, 4.0)),
+            (Vec3::new(1.0, 5.0, 5.0), Vec3::new(5.25, 10.0, 8.0)),
+            (Vec3::new(-2.0, 24.0, -2.0), Vec3::new(6.0, 32.0, 12.0)),
+            (Vec3::new(5.0, 24.5, -2.0), Vec3::new(12.0, 32.0, 4.0)),
+            (Vec3::new(1.0, 20.0, 5.0), Vec3::new(5.25, 25.0, 8.0)),
+        ] {
+            let tool = crate::box_solid(low, high).unwrap();
+            body = crate::boolean(&body, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        }
+        let a = Vec3::new(6.0, 6.0, 5.0);
+        let b = Vec3::new(6.0, 24.0, 5.0);
+        let want = 1000.0 + 2.0 * rounded_bracket_volume();
+        for picks in [[a, b], [b, a]] {
+            let (round, gone) = fillet_removing(&body, &picks, 1.0, FilletTurn::Mitre).unwrap();
+            assert!(gone.is_empty());
+            assert!(round.validity().is_empty());
+            let m = crate::measure(&round).unwrap();
+            assert_eq!(m.shells, 1);
+            assert!((m.volume - want).abs() < 1e-6, "{} vs {want}", m.volume);
+        }
     }
 
     /// An L-bracket with 35 mm inside legs rounded at r = 36 (past both inside faces) must stay
