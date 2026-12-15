@@ -433,7 +433,7 @@ pub struct TreeState {
     /// The saved view whose row was clicked last, for F2; it lasts as a folder pick does.
     picked_view: Option<String>,
     /// Canvases picked in the tree.
-    pub picked_canvases: Vec<u64>,
+    pub picked_canvases: Vec<ObjectId>,
     /// Joints picked in the tree (a hidden one shows highlighted while it is picked).
     pub picked_joints: Vec<u64>,
     /// Motion links picked in the tree, as `joint.list` numbers them (#6825).
@@ -2654,12 +2654,24 @@ fn occurrence_rows_inner(
     count_placement_row(|work| work.rows += 1);
     let (appearance, colour_bar, cut) =
         placement_paint(app, path, placement.component, &mut placement.hover_bodies, on_screen, rows.searching().is_some());
+    // A catalogue part adds its configuration after the placement name. Keep the instance
+    // number visible even when the Browser is too narrow for the name itself (#32770).
+    let keep_name_end = app.session.doc.parts.get(&placement.component).and_then(|part| {
+        let name = placement.name.as_str();
+        let (base, number) = name.rsplit_once(':')?;
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let start = base.rfind(part.size.trim()).unwrap_or(base.len());
+        Some((name, name.get(start..)?))
+    });
     let row = Row {
         depth,
         fold: folds.then_some(open),
         eye: Some(own_visible),
         icon: "component",
         label: &placement.label,
+        keep_name_end,
         swatch: appearance.swatch,
         colour_bar,
         secondary: &appearance.name,
@@ -3475,7 +3487,8 @@ pub const CANVASES: &str = "c0/canvases";
 
 /// The Canvases folder (reference images) with an eye per canvas.
 fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let mut canvases: Vec<(u64, String, bool, bool)> = app.session.doc.canvases.iter().map(|c| (c.id, c.name.clone(), c.visible, c.locked)).collect();
+    let mut canvases: Vec<(ObjectId, String, bool, bool)> =
+        app.session.doc.canvases.iter().map(|c| (c.id, c.name.clone(), c.visible, c.locked)).collect();
     let searching = app.tree.search.on();
     if let Some(hits) = app.tree.search.hits() {
         canvases.retain(|c| hits.canvas(c.0));
@@ -3572,7 +3585,7 @@ pub fn point_cloud_items(app: &SolveApp, id: u64) -> Vec<Item> {
 }
 
 /// The menu of a canvas.
-pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub fn canvas_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     let canvas = app.session.doc.canvases.iter().find(|c| c.id == id);
     // A locked canvas (#12310) is not moved, calibrated or deleted until it is unlocked.
     let locked = canvas.is_some_and(|c| c.locked);
@@ -3592,7 +3605,7 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // Show/Hide and Lock take the same canvases, locked ones with them.
     let set: Vec<_> = app.session.doc.canvases.iter().filter(|c| c.id == id || picked.contains(&id) && picked.contains(&c.id)).collect();
     let (show, lock) = (!set.iter().any(|c| c.visible), !set.iter().all(|c| c.locked));
-    let set: Vec<u64> = set.iter().map(|c| c.id).collect();
+    let set: Vec<ObjectId> = set.iter().map(|c| c.id).collect();
     vec![
         Item::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
         Item::action("ui.calibrateCanvas", "Calibrate", "measure").with(json!({ "canvas": id })).off_because(placed.clone()),
@@ -3615,7 +3628,7 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
 /// undo step. Tracing a region (#20798) takes one click on the image and a colour tolerance.
 #[derive(Clone, Debug)]
 pub struct CanvasPanel {
-    pub canvas: u64,
+    pub canvas: ObjectId,
     pub calibrate: bool,
     pub straighten: bool,
     /// Trace Region: a click on the image picks the region (`points`), then Trace runs
@@ -3645,7 +3658,7 @@ pub struct CanvasPanel {
 }
 
 impl CanvasPanel {
-    pub fn new(app: &SolveApp, canvas: u64, calibrate: bool) -> Self {
+    pub fn new(app: &SolveApp, canvas: ObjectId, calibrate: bool) -> Self {
         // Calibration starts from the image's left and right edge midpoints.
         let (a, b, d) = app
             .session
@@ -3675,12 +3688,12 @@ impl CanvasPanel {
     }
 
     /// The Straighten card: pick two points along an edge of the image, then the direction.
-    pub fn straighten(app: &SolveApp, canvas: u64) -> Self {
+    pub fn straighten(app: &SolveApp, canvas: ObjectId) -> Self {
         CanvasPanel { straighten: true, ..CanvasPanel::new(app, canvas, false) }
     }
 
     /// The Trace Region card: click the shape to trace, set the tolerance, then Trace.
-    pub fn trace(app: &SolveApp, canvas: u64) -> Self {
+    pub fn trace(app: &SolveApp, canvas: ObjectId) -> Self {
         CanvasPanel { trace: true, ..CanvasPanel::new(app, canvas, false) }
     }
 
