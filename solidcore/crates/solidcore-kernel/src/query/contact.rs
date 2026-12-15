@@ -914,6 +914,10 @@ fn point_trim_lower(
     want: f64,
     tested: &mut usize,
 ) -> Result<f64> {
+    // A requested lower bound can be unreachable, for example when the closest
+    // point of the supporting surface is on a trim. Keep the current certified
+    // bound and let the enclosing face search reduce its reach instead.
+    const MAX_POINT_PIECES: usize = 64;
     k.check_cancelled("query::contact::penetration")?;
     if let SurfaceKind::Plane(plane) = face.surface.kind() {
         if let Some(lower) = plane_distance_lower_bound(plane, point) {
@@ -925,10 +929,6 @@ fn point_trim_lower(
     let domain = &body.face(face.face)?.uv_domain;
     let (pieces, slack) = pieces_about(k, &face.surface, Some(domain), point)?;
     let mut heap = BinaryHeap::from(pieces);
-    // A requested lower bound can be unreachable, for example when the closest
-    // point of the supporting surface is on a trim. Keep the current certified
-    // bound and let the enclosing face search reduce its reach instead.
-    const MAX_POINT_PIECES: usize = 64;
     let mut local = 0;
     while let Some(piece) = heap.pop() {
         let lower = (piece.lower - slack).max(0.0);
