@@ -47,6 +47,37 @@ pub fn app_info() -> craft_dock::AppInfo {
     craft_dock::AppInfo::new("SolidCraft", env!("CARGO_PKG_VERSION"))
 }
 
+/// SolidCraft's look as it draws it now: its palette (its theme, the user's accent, the colour
+/// vision mode), whether it is dark, and its icon colours. Compared each frame; the look is built
+/// from it only when it changed ([`look_of`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type LookNow = (solidcraft_theme::Tokens, bool, Option<crate::icon_svg::Palette>);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn look_now() -> LookNow {
+    (solidcraft_theme::Tokens::get(), solidcraft_theme::is_dark(), crate::icon_svg::theme_palette_state().map(|(_, palette)| palette))
+}
+
+/// The look an app docked in SolidCraft takes as its own (feature `look`): every table a theme
+/// file sets, written from what SolidCraft draws with.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn look_of((tokens, dark, icons): LookNow) -> craft_dock::protocol::Look {
+    let crate::theme_files::LookTables { colors, radii, borders, icon_palette } = crate::theme_files::look_tables(&tokens, icons);
+    craft_dock::protocol::Look { dark, colors, radii, borders, icon_palette }
+}
+
+/// SolidCraft's keys for each action both apps have (feature `keys`): the user's own, else the
+/// keyboard profile's, else the defaults.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn bindings_of(app: &SolveApp) -> craft_dock::protocol::Bindings {
+    crate::keymap::action_keys(app)
+        .map(|(action, keys)| {
+            let chords = keys.iter().filter_map(|key| crate::keymap::shortcut(key)).map(craft_dock::input::chord_of).collect();
+            (action.to_owned(), chords)
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub struct State {
     #[cfg(not(target_arch = "wasm32"))]
@@ -132,6 +163,17 @@ pub(crate) fn options_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         let _ = app;
         Vec::new()
     }
+}
+
+/// SolidCraft's shortcuts for this frame's keys (`shortcuts`, the toolbar's), each key to its owner:
+/// while the app inside has the keyboard, only on the keys SolidCraft keeps (its window's and those of
+/// the commands it owns, [`crate::keymap::kept_while_docked`]); the rest stay for the app inside,
+/// whose panel forwards them later in the frame.
+pub(crate) fn shortcuts(app: &mut SolveApp, ctx: &egui::Context, shortcuts: impl FnOnce(&mut SolveApp, &egui::Context)) {
+    #[cfg(not(target_arch = "wasm32"))]
+    desktop::shortcuts(app, ctx, shortcuts);
+    #[cfg(target_arch = "wasm32")]
+    shortcuts(app, ctx);
 }
 
 /// Show the Simulation workspace, starting FieldCraft when it is not running.
@@ -445,7 +487,7 @@ mod desktop {
 
     use craft_dock::host::{Host, HostConfig, HostEvent};
     use craft_dock::locate::Known;
-    use craft_dock::protocol::{Grid, GridPlane, Look, Role, SaveOutcome, UpAxis, ViewState, VisualStyle};
+    use craft_dock::protocol::{Grid, GridPlane, Role, SaveOutcome, UpAxis, ViewState, VisualStyle};
     use craft_dock::ui::GuestPanel;
     use serde_json::{Value, json};
     use solidcraft_engine::schema::dock::DockApp;
@@ -511,8 +553,10 @@ mod desktop {
         design: Option<(u64, u64, Option<String>, bool)>,
         /// The view the user made in the app's viewport, not yet taken as SolidCraft's own.
         view: Option<ViewState>,
-        /// The colours and darkness last given to the app (feature `look`).
-        look_key: Option<(u64, bool)>,
+        /// The look last given to the app, as it was made (feature `look`).
+        look: Option<super::LookNow>,
+        /// The actions the app asked for with a key pressed in it (feature `keys`), run next frame.
+        pressed: Vec<String>,
         /// What the user last copied in the app, for this window's clipboard.
         copied: Option<String>,
         /// The app's runs of SolidCraft's commands, waiting for this frame (feature `commands`).
@@ -556,6 +600,29 @@ mod desktop {
     fn available(app: &SolveApp) -> bool {
         let state = &app.dock_workspace.desktop;
         state.hosted.is_some() || (state.render_state.is_some() && craft_dock::locate::locate(&known(DockApp::Fieldcraft)).is_some())
+    }
+
+    /// Take out of `events` the keys and typing that go to the app inside: every key SolidCraft does
+    /// not keep (`keeps`), with the text, copy, cut and paste events.
+    pub(super) fn take_guest_keys(events: &mut Vec<egui::Event>, keeps: impl Fn(egui::Key, egui::Modifiers) -> bool) -> Vec<egui::Event> {
+        let (guest, host): (Vec<_>, Vec<_>) = std::mem::take(events).into_iter().partition(|event| match event {
+            egui::Event::Key { key, modifiers, .. } => !keeps(*key, *modifiers),
+            egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => true,
+            _ => false,
+        });
+        *events = host;
+        guest
+    }
+
+    pub(super) fn shortcuts(app: &mut SolveApp, ctx: &egui::Context, shortcuts: impl FnOnce(&mut SolveApp, &egui::Context)) {
+        let Some(hosted) = app.dock_workspace.desktop.hosted.as_ref().filter(|hosted| hosted.host.guest_has_keyboard()) else {
+            shortcuts(app, ctx);
+            return;
+        };
+        let guest = ctx.input_mut(|input| take_guest_keys(&mut input.events, |key, modifiers| hosted.host.keeps(key, modifiers)));
+        shortcuts(app, ctx);
+        // Back for the app inside: its panel forwards them when it is drawn.
+        ctx.input_mut(|input| input.events.extend(guest));
     }
 
     pub(super) fn enter(app: &mut SolveApp) -> Result<(), String> {
@@ -661,7 +728,8 @@ mod desktop {
             stopped: None,
             design: None,
             view: None,
-            look_key: None,
+            look: None,
+            pressed: Vec::new(),
             copied: None,
             guest_runs: Vec::new(),
             asking: Vec::new(),
@@ -845,7 +913,8 @@ mod desktop {
             let mut inside = Desktop { host: &mut hosted.host, panel_at: hosted.panel_at };
             super::delegate::cancel_stopped(&mut app.delegated, &mut hosted.asking, &mut inside, hosted.known.label, ctx);
         }
-        share_look(app);
+        share_look_and_keys(app);
+        press_for_guest(app);
         if !shown {
             share_design(app, false);
         }
@@ -882,35 +951,44 @@ mod desktop {
         }
     }
 
-    /// SolidCraft's look, as resolved (its theme, the user's accent, the colour vision mode), for the
-    /// app inside to take as its own (feature `look`). Built again only when the colours change.
-    fn share_look(app: &mut SolveApp) {
-        let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
-        let tokens = solidcraft_theme::Tokens::get();
-        let key = (solidcraft_ui_kit::theme_files::color_key(&tokens), solidcraft_theme::is_dark());
-        // Once the app has said hello: before, it is not known whether it takes a look.
-        if hosted.look_key == Some(key) || !hosted.host.is_connected() {
+    /// SolidCraft's look for the app inside to take as its own (feature `look`), built again only
+    /// when what it is made from changed; and its keys for the actions both apps have (feature
+    /// `keys`), which the host sends only when they changed.
+    fn share_look_and_keys(app: &mut SolveApp) {
+        // Once the app has said hello: before, it is not known whether it takes them.
+        if !app.dock_workspace.desktop.hosted.as_ref().is_some_and(|hosted| hosted.host.is_connected()) {
             return;
         }
-        hosted.host.set_look(&look_of(tokens, key.1));
-        hosted.look_key = Some(key);
+        let bindings = super::bindings_of(app);
+        let kept = crate::keymap::kept_while_docked(app);
+        let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
+        hosted.host.set_keys(&bindings);
+        hosted.host.keep_keys(kept);
+        let now = super::look_now();
+        if hosted.look != Some(now) {
+            hosted.host.set_look(&super::look_of(now));
+            hosted.look = Some(now);
+        }
     }
 
-    /// Every colour of `tokens` by its theme-file name, as `#rrggbbaa` (alpha not premultiplied,
-    /// as a theme file writes it).
-    fn look_of(mut tokens: solidcraft_theme::Tokens, dark: bool) -> Look {
-        let colors = solidcraft_ui_kit::theme_files::keys()
-            .into_iter()
-            .filter_map(|key| {
-                let slot = solidcraft_ui_kit::theme_files::slot(&mut tokens, key)?;
-                let hex = slot.iter().map(|c| {
-                    let [r, g, b, a] = c.to_srgba_unmultiplied();
-                    format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
-                });
-                Some((key.to_owned(), hex.collect()))
-            })
-            .collect();
-        Look { dark, colors }
+    /// The actions the app asked for with a key pressed in it (`keys.pressed`), each run as if its key
+    /// were pressed in this window: the key goes into a later frame's input, where SolidCraft keeps
+    /// it. Only the actions whose commands SolidCraft owns.
+    fn press_for_guest(app: &mut SolveApp) {
+        let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
+        for action in std::mem::take(&mut hosted.pressed) {
+            let Some(shortcut) = crate::keymap::owned_key(app, &action) else {
+                log::warn!("dock: {} asked for {action}, which is not SolidCraft's to run", super::LABEL);
+                continue;
+            };
+            let (key, modifiers) = (shortcut.logical_key, shortcut.modifiers);
+            app.synthetic.extend([
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            ]);
+        }
     }
 
     /// SolidCraft's view as the protocol carries it: the camera as drawn (the projection the view
@@ -1034,6 +1112,11 @@ mod desktop {
                 HostEvent::View(view) => hosted.view = Some(view),
                 HostEvent::LookTaken { result: Err(failure), .. } => log::warn!("dock: {label} kept its own look: {failure}"),
                 HostEvent::LookTaken { result: Ok(()), .. } => {}
+                HostEvent::KeysTaken { result: Ok(taken), .. } => {
+                    log::info!("dock: {label} follows SolidCraft's keys for {:?}; not for {:?}", taken.applied, taken.refused)
+                }
+                HostEvent::KeysTaken { result: Err(failure), .. } => log::warn!("dock: {label} kept its own keys: {failure}"),
+                HostEvent::KeyPressed(action) => hosted.pressed.push(action),
                 HostEvent::Saved { outcome, .. } => {
                     log::info!("dock: {label} answered a save: {outcome:?}");
                     said.push(match outcome {
@@ -1366,6 +1449,20 @@ mod desktop {
 
         /// The app inside is offered SolidCraft's reading commands and those that change only what
         /// the user sees, never one that switches the design, changes a setting or is saved with it.
+        /// While the docked app has the keyboard, a key SolidCraft keeps stays SolidCraft's and every
+        /// other key, with the typing, goes to the app; pointer events stay where they are.
+        #[test]
+        fn each_key_goes_to_its_owner() {
+            let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            let save = key(egui::Key::S, egui::Modifiers::COMMAND);
+            let undo = key(egui::Key::Z, egui::Modifiers::COMMAND);
+            let pointer = egui::Event::PointerMoved(egui::pos2(1.0, 2.0));
+            let mut events = vec![pointer.clone(), save.clone(), undo.clone(), egui::Event::Text("z".into())];
+            let guest = super::take_guest_keys(&mut events, |k, m| k == egui::Key::S && m == egui::Modifiers::COMMAND);
+            assert_eq!(events, vec![pointer, save]);
+            assert_eq!(guest, vec![undo, egui::Event::Text("z".into())]);
+        }
+
         #[test]
         fn the_docked_app_is_offered_no_command_that_switches_the_design_or_a_setting() {
             let offered: Vec<&str> = super::offered().iter().map(|(spec, _)| spec.id).collect();
@@ -1584,5 +1681,53 @@ mod web {
         if again && let Err(error) = app.run("app.dock.open", json!({})) {
             app.set_status(error, true);
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod look_tests {
+    use serde_json::json;
+
+    use crate::theme_files::{LookTables, from_value, look_of_tables};
+
+    /// A theme that sets radii, border roles and icon colours besides its colours, on the base the
+    /// interface is in (SolidCraft applies a theme with its base's darkness).
+    fn workshop(radius_md: u8) -> serde_json::Value {
+        let base = if solidcraft_theme::is_dark() { "dark" } else { "light" };
+        json!({"format": crate::theme_files::FORMAT, "name": "Workshop", "base": base,
+            "colors": {"panel": "#f4efe6", "accent": "#c0562f"},
+            "radii": {"radius_md": radius_md, "control_radius": 2},
+            "borders": {"control": {"width": 1, "color": "#6a5f50"},
+                "bevel": {"width": 1, "highlight": "#ffffff", "light": "#eeeeee", "shadow": "#888888", "dark_shadow": "#444444"}},
+            "icon_palette": {"solid": ["#c0562f", "#a8461f", "#e08a63"]}})
+    }
+
+    /// The look an app docked in SolidCraft takes is everything the theme in use sets: read back,
+    /// it is SolidCraft's palette and icon colours.
+    #[test]
+    fn the_docked_look_is_everything_the_theme_in_use_sets() {
+        let file = from_value(&workshop(3)).expect("the theme reads");
+        let _theme = crate::theme::scoped_file(&file);
+        let now = super::look_now();
+        let look = super::look_of(now);
+        assert_eq!((look.radii.get("radius_md"), look.radii.get("control_radius")), (Some(&json!(3)), Some(&json!(2))));
+        assert!(look.borders.contains_key("control") && look.borders.contains_key("bevel"), "{:?}", look.borders);
+        assert!(look.icon_palette.contains_key("solid"), "{:?}", look.icon_palette);
+        let tables = LookTables { colors: look.colors, radii: look.radii, borders: look.borders, icon_palette: look.icon_palette };
+        assert_eq!(look_of_tables(look.dark, &tables), Ok((now.0, now.2)));
+    }
+
+    /// A theme change that moves only a radius is a new look, which the host sends again.
+    #[test]
+    fn a_theme_that_changes_only_a_radius_is_a_new_look() {
+        let before = {
+            let file = from_value(&workshop(3)).expect("the theme reads");
+            let _theme = crate::theme::scoped_file(&file);
+            super::look_now()
+        };
+        let file = from_value(&workshop(6)).expect("the theme reads");
+        let _theme = crate::theme::scoped_file(&file);
+        assert_ne!(super::look_now(), before);
+        assert_ne!(super::look_of(super::look_now()), super::look_of(before));
     }
 }

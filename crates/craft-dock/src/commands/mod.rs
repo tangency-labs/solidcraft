@@ -192,7 +192,7 @@ impl Side {
     /// an earlier run may have changed it since the catalogue was published.
     pub fn take(&mut self, req: u64, request: Request) -> Taken {
         match request {
-            Request::List(Empty {}) => Taken::Answer(serde_json::to_value(&self.catalogue).map_err(unwritable)),
+            Request::List(Empty {}) => Taken::Answer(serde_json::to_value(&self.catalogue).map_err(Failure::unwritable)),
             Request::Run(run) => match self.catalogue.find(&run.name) {
                 None => Taken::Answer(Err(unknown(&run.name))),
                 Some(_) => {
@@ -213,11 +213,6 @@ impl Side {
     pub fn answered(&mut self, req: u64) {
         self.runs.remove(&req);
     }
-}
-
-/// A catalogue or reply that did not write: a bug of the side that answers.
-fn unwritable(e: serde_json::Error) -> Failure {
-    Failure::new(Class::Defect, crate::envelope::UNWRITABLE, format!("the answer did not write: {e}"))
 }
 
 #[cfg(test)]

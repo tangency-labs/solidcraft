@@ -5,6 +5,8 @@
 //! The channel never carries pixels or design data: pixels cross as shared GPU textures, design
 //! data stays in the apps' own files.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -50,6 +52,10 @@ pub const VIEW: (&str, u32) = ("view", 1);
 /// Feature `look`: the host's look as it resolved it, which the guest takes as its own (`look.set`).
 pub const LOOK: (&str, u32) = ("look", 1);
 
+/// Feature `keys`: the host's keyboard shortcuts for the actions both apps have, which the guest
+/// follows while docked (`keys.set`; the actions are [`crate::keys::actions`]).
+pub const KEYS: (&str, u32) = ("keys", 1);
+
 /// Feature `clipboard`: what the user copies in the guest goes to the host's clipboard
 /// (`clipboard.copied`), and a paste into the guest brings the host's (`clipboard.paste`).
 pub const CLIPBOARD: (&str, u32) = ("clipboard", 1);
@@ -61,7 +67,7 @@ pub const IFRAME: (&str, u32) = ("iframe", 1);
 
 /// Every feature this crate speaks, at the version it speaks: what a host lists.
 pub const ALL: &[(&str, u32)] =
-    &[CORE, FRAMES, TOOL_SETS, CLIPBOARD, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK, crate::undock::UNDOCK, crate::mcp::MCP];
+    &[CORE, FRAMES, TOOL_SETS, CLIPBOARD, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK, KEYS, crate::undock::UNDOCK, crate::mcp::MCP];
 
 /// What a desktop host requires of a guest: it shows it through shared textures only.
 pub const DESKTOP_PRESENTATION: &[(&str, u32)] = &[FRAMES];
@@ -90,6 +96,8 @@ pub mod codes {
     pub const MCP_BUSY: &str = "mcp.busy";
     /// `mcp.call`: the call's roots are not folders the guest can keep it to.
     pub const MCP_ROOTS: &str = "mcp.roots";
+    /// `keys.set`: a newer set arrived before the guest took this one; the newer one is taken.
+    pub const KEYS_REPLACED: &str = "keys.replaced";
 }
 
 /// What a part of the guest's interface is, which says where a host puts it.
@@ -149,15 +157,44 @@ pub struct Camera {
     pub clear: Option<[f32; 4]>,
 }
 
-/// The host's look: dark or light, and every colour of the shared kit's tokens by the name a theme
-/// file gives it (`solidcraft_ui_kit::theme_files::keys`), each as `#rrggbbaa` (a list for the
-/// tokens that hold several). A guest takes the names it knows and keeps its own colour for any it
-/// was not sent, so either side may know a token the other does not.
+/// The host's look as it resolved it: dark or light, and every table a theme file sets, in the
+/// theme file's own form (`solidcraft_ui_kit::theme_files`). `colors` holds every colour of the
+/// shared kit's tokens by its theme-file name, each `#rrggbb` or `#rrggbbaa` (a list for the tokens
+/// that hold several); `radii` the corner radii in points; `borders` and `icon_palette` the border
+/// roles and icon colours. Each as a theme file writes it. A guest takes the names it knows and keeps its own
+/// value for any it was not sent, so either side may know a name the other does not.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Look {
     pub dark: bool,
-    pub colors: std::collections::BTreeMap<String, Vec<String>>,
+    pub colors: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub radii: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub borders: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub icon_palette: BTreeMap<String, Value>,
 }
+
+/// A key and the modifiers held with it, as a keyboard shortcut names it (feature `keys`). `key` is
+/// the W3C `KeyboardEvent.key` value of the key pressed with no modifier; `command` is the
+/// platform's command key (Command on macOS, Control elsewhere), `ctrl` Control held besides it
+/// on macOS. [`crate::input::chord_of`] and [`crate::input::shortcut_of`] convert egui's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Chord {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ctrl: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alt: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shift: bool,
+}
+
+/// The keys of each action the host has, by the action's id ([`crate::keys::actions`]): all its
+/// keys, the first the one menus show; none when the user took its key away.
+pub type Bindings = BTreeMap<String, Vec<Chord>>;
 
 /// Which world axis is up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,6 +529,27 @@ pub struct LookSet {
     pub look: Look,
 }
 
+/// `keys.pressed`: a key of `action`, whose command the host owns, was pressed in the guest; the host
+/// runs the action as if the key had been pressed in its own window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyPressed {
+    pub action: String,
+}
+
+/// `keys.set`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeysSet {
+    pub bindings: Bindings,
+}
+
+/// The answer to `keys.set`: the actions the guest bound to the host's keys, and the ones it has
+/// no command for, each with why.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeysTaken {
+    pub applied: Vec<String>,
+    pub refused: BTreeMap<String, String>,
+}
+
 /// `input.pointer`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PointerInput {
@@ -566,6 +624,7 @@ messages! {
         "view.changed" (VIEW) => ViewChanged(ViewSet),
         "document.modified" (DOCUMENT) => Modified(Modified),
         "clipboard.copied" (CLIPBOARD) => Copied(Clipboard),
+        "keys.pressed" (KEYS) => KeyPressed(KeyPressed),
     }
 }
 
@@ -576,6 +635,7 @@ messages! {
         "design.open" (DESIGN) => DesignOpen(DesignOpen) -> Empty,
         "design.change" (DESIGN) => DesignChange(DesignChange) -> Empty,
         "look.set" (LOOK) => LookSet(LookSet) -> Empty,
+        "keys.set" (KEYS) => KeysSet(KeysSet) -> KeysTaken,
     }
 }
 

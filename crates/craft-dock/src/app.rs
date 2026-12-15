@@ -230,6 +230,8 @@ impl<A: DockableApp> Shell<A> {
                 | HostEvent::Design { .. }
                 | HostEvent::View(_)
                 | HostEvent::LookTaken { .. }
+                | HostEvent::KeysTaken { .. }
+                | HostEvent::KeyPressed(_)
                 | HostEvent::Modified(_)
                 | HostEvent::Progress(_)
                 | HostEvent::Catalogue { .. }
