@@ -2222,7 +2222,7 @@ impl Body {
         tolerance: f64,
     ) -> Result<bool> {
         let (min, max) = self.loose_bounds()?;
-        let [start, middle, end] =
+        let [start, reference_point, end] =
             cad_geom::affine::line_covering_box(through, axis, min, max).ok_or(Error::Argument)?;
         let line = solidcore_record::brep::Curve::Line { start, end };
         let segment =
@@ -2233,7 +2233,7 @@ impl Body {
             faces,
             &line,
             [0.0, 1.0],
-            [middle, plane_normal],
+            [reference_point, plane_normal],
             true,
         )?;
         cuts.dedup();
@@ -2247,7 +2247,7 @@ impl Body {
             Ok::<_, Error>(false)
         };
         for (&a, &b) in cuts.iter().zip(cuts.iter().skip(1)) {
-            if on_trim(a + (b - a) * 0.5)? {
+            if on_trim(middle(a, b))? {
                 return Ok(true);
             }
         }
