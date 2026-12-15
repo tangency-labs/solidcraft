@@ -1680,6 +1680,24 @@ struct Drag {
     applied: Vec2,
     /// Frames the pointer has stayed where it is.
     still: u8,
+    /// The undo depth and top undo step after the preview drag's own last step (before the drag: at
+    /// its start): while both hold, the drag's step is the top one and no other step was added since.
+    owned: (usize, usize),
+    /// The preview drag has an undo step of its own.
+    stepped: bool,
+}
+
+impl Drag {
+    /// No undo step was added since the drag's own last step (or its start).
+    fn on_top(&self, app: &SolveApp) -> bool {
+        self.owned == undo_top(app)
+    }
+}
+
+/// The undo depth, and which step is on top (by the design it keeps).
+fn undo_top(app: &SolveApp) -> (usize, usize) {
+    let undo = &app.session.undo;
+    (undo.len(), undo.last().map_or(0, |step| Arc::as_ptr(&step.doc) as usize))
 }
 
 /// Frames a sheet drag's pointer rests before what the drag shows moves there: while it rests the
@@ -1723,7 +1741,10 @@ fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool
         return;
     }
     let depth = app.session.undo.len();
-    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth, press, moved: Vec2::ZERO, preview, applied: Vec2::ZERO, still: 0 }));
+    let owned = undo_top(app);
+    DRAG.with(|g| {
+        *g.borrow_mut() = Some(Drag { items, depth, press, moved: Vec2::ZERO, preview, applied: Vec2::ZERO, still: 0, owned, stepped: false })
+    });
 }
 
 /// Is a dimension text being dragged?
@@ -1745,10 +1766,13 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
         // While the pointer moves, only the way: the sheet shows it. Once it rests, the way so far
         // moves, in the drag's one undo step.
         let still = if by == drag.moved { drag.still.saturating_add(1) } else { 0 };
-        let applied = if still == PAUSE && by != drag.applied && move_sheet_items(app, &drag, by, false) { by } else { drag.applied };
+        let mut drag = drag;
+        if still == PAUSE && by != drag.applied && move_sheet_items(app, &mut drag, by, false) {
+            drag.applied = by;
+        }
         DRAG.with(|g| {
             if let Some(going) = g.borrow_mut().as_mut() {
-                (going.moved, going.still, going.applied) = (by, still, applied);
+                (going.moved, going.still, going.applied, going.owned, going.stepped) = (by, still, drag.applied, drag.owned, drag.stepped);
             }
         });
         return;
@@ -1835,19 +1859,20 @@ pub fn drag_end() {
     DRAG.with(|g| *g.borrow_mut() = None);
 }
 
-/// What a sheet drag shown as a preview moves, each from where it is, and how much further than the
-/// sheet now draws it the pointer has gone.
-pub(crate) fn preview() -> Option<(Vec<(Dragged, Vec2)>, Vec2)> {
-    DRAG.with(|g| g.borrow().as_ref().filter(|drag| drag.preview).map(|drag| (drag.items.clone(), drag.moved - drag.applied)))
+/// What a sheet drag shown as a preview moves, each from where it was when the drag began, how much
+/// further than the sheet now draws it the pointer has gone, and the pointer's whole way.
+pub(crate) fn preview() -> Option<(Vec<(Dragged, Vec2)>, Vec2, Vec2)> {
+    DRAG.with(|g| g.borrow().as_ref().filter(|drag| drag.preview).map(|drag| (drag.items.clone(), drag.moved - drag.applied, drag.moved)))
 }
 
 /// Stop a sheet drag shown as a preview where it began (Esc): what moved while the pointer rested
 /// goes back, by undoing the drag's one step.
 pub(crate) fn drag_cancel(app: &mut SolveApp) {
     let Some(drag) = DRAG.with(|g| g.borrow_mut().take()) else { return };
+    // Only the drag's own step: a command run while the button was held (a Delete, say) stays.
     if drag.preview
-        && drag.applied != Vec2::ZERO
-        && app.session.undo.len() > drag.depth
+        && drag.stepped
+        && drag.on_top(app)
         && let Err(error) = app.run("edit.undo", json!({}))
     {
         app.set_status(error, true);
@@ -1857,16 +1882,21 @@ pub(crate) fn drag_cancel(app: &mut SolveApp) {
 /// Stop dragging where the pointer let go. A sheet drag shown as a preview moves the rest of its way
 /// now, in its one undo step: `drawing.object.move`, or `drawing.balloon.edit` for an arrow tip.
 pub(crate) fn drag_finish(app: &mut SolveApp) {
-    let Some(drag) = DRAG.with(|g| g.borrow_mut().take()) else { return };
+    let Some(mut drag) = DRAG.with(|g| g.borrow_mut().take()) else { return };
     if drag.preview && drag.moved != drag.applied {
-        move_sheet_items(app, &drag, drag.moved, true);
+        let to = drag.moved;
+        move_sheet_items(app, &mut drag, to, true);
     }
 }
 
 /// Moves what a sheet drag shown as a preview drags to the pointer's way `to`, from the way already
 /// moved, in the drag's one undo step (true: it moved). `report` puts a refusal in the status bar:
-/// on release, not while the pointer rests.
-fn move_sheet_items(app: &mut SolveApp, drag: &Drag, to: Vec2, report: bool) -> bool {
+/// on release, not while the pointer rests. When another command ran since the drag's own last
+/// step, that step is no longer on top: this move is a step of its own, and the other command's
+/// stays.
+fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool) -> bool {
+    // The undo depth this move's steps fold back to, keeping one step for the drag.
+    let base = if drag.on_top(app) && drag.stepped { drag.owned.0.saturating_sub(1) } else { app.session.undo.len() };
     let encode = solidcraft_engine::doc::ids::encode;
     let run = |app: &mut SolveApp, id: &str, params: serde_json::Value| match app.run(id, params) {
         Ok(_) => true,
@@ -1895,7 +1925,9 @@ fn move_sheet_items(app: &mut SolveApp, drag: &Drag, to: Vec2, report: bool) -> 
         moved &= run(app, "drawing.object.move", json!({"objects": objects, "labels": labels, "by_mm": [step.x, step.y]}));
     }
     // Each move keeps the design as it was before the drag: one undo step for the whole drag.
-    app.session.undo.truncate(drag.depth + 1);
+    app.session.undo.truncate(base + 1);
+    drag.stepped |= app.session.undo.len() > base;
+    drag.owned = undo_top(app);
     moved
 }
 

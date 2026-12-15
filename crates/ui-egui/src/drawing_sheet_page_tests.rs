@@ -3575,6 +3575,55 @@ fn a_balloon_tip_drag_edits_once_on_release() {
     assert!((placed - (tip + way)).len() < 1e-6, "the tip went where the pointer went: {placed:?}, {:?}", tip + way);
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(h.app.session.doc.to_json(), original, "one undo puts it back");
+
+    // Rested part of the way, then moved on: the tip the drag shows is where the release puts it,
+    // its whole way from where it began, though the sheet already holds the rested part.
+    let (first, second) = (egui::vec2(-15.0, 10.0), egui::vec2(-10.0, 20.0));
+    drag_in_frames(&mut h, from, first, 20);
+    h.frames(3);
+    assert_ne!(h.app.session.doc.to_json(), original, "the rest moved the tip");
+    for k in 1..=20 {
+        h.frame_with(vec![egui::Event::PointerMoved(from + first + second * (k as f32 / 20.0))]);
+    }
+    let (items, way, whole) = crate::dim_view::preview().expect("the drag shows where it goes");
+    let shown = centre + items[0].1 + whole;
+    let all = at.paper(from + first + second) - at.paper(from);
+    assert!((whole - all).len() < 1e-6 && way.len() < whole.len(), "the whole way, of which the rest moved part: {whole:?} {way:?}");
+    release(&mut h, from + first + second);
+    let record = h.app.session.drawing("drawing.inspect").unwrap();
+    let placed = Vec2::from(record.balloons.by_id(balloon).unwrap().tip.unwrap()) + centre;
+    assert!((placed - shown).len() < 1e-6, "the tip shown is where it went: {shown:?}, {placed:?}");
+    assert!((placed - (tip + all)).len() < 1e-6, "and where the pointer went: {placed:?}, {:?}", tip + all);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the rest and the release are one undo step");
+}
+
+/// Esc after a rest undoes only the drag's own step: a command run while the button was still held
+/// (a Delete of another object) stays done.
+#[test]
+fn esc_after_another_command_mid_drag_leaves_that_command_done() {
+    use solidcraft_engine::Sel;
+    let (mut h, _) = plate_sheet();
+    let record = h.app.session.drawing("drawing.inspect").unwrap();
+    let (drawing, dimension) = (record.id, record.dimensions[0].id);
+    let sheet = solidcraft_engine::doc::ids::encode(record.sheets[0].id);
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let from = screen_of(&mut h, table);
+    let by = egui::vec2(40.0, 25.0);
+    drag_in_frames(&mut h, from, by, 20);
+    h.frames(3);
+    assert!(crate::dim_view::preview().is_some(), "the drag is still going");
+    let rested = h.app.session.doc.to_json();
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: dimension }];
+    h.app.run("selection.delete", json!({})).unwrap();
+    let deleted = h.app.session.doc.to_json();
+    assert_ne!(deleted, rested, "the delete ran");
+    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![esc]);
+    release(&mut h, from + by);
+    let record = h.app.session.drawing("drawing.inspect").unwrap();
+    assert!(record.dimensions.iter().all(|d| d.id != dimension), "Esc left the delete done");
+    assert_eq!(h.app.session.doc.to_json(), deleted, "Esc undid nothing");
 }
 
 /// What the pointer is over, and what is selected, is lit in the accent colour as in a sketch,
@@ -5210,6 +5259,52 @@ fn a_drag_picture_holds_the_pixels_its_meshes_paint() {
     let over = mesh(&[([1.0, 1.0], blue), ([3.0, 1.0], blue), ([1.0, 3.0], blue)], &[0, 1, 2]);
     let pixels = picture_of([&red, &over], [2, 2], [2, 2], 2.0);
     assert_eq!(pixels[0], Color32::from_rgba_premultiplied(127, 0, 128, 255), "blue over red");
+}
+
+/// A view of many long diagonal lines costs its drag picture about the lines' length, not their
+/// boxes: 200 lines a pixel wide across a 1,000 x 1,000 picture test at most 5 pixel centres a row
+/// each (their boxes hold 200 million), and paint the same pixels as a test of every centre in
+/// each box (#30733).
+#[test]
+fn a_drag_picture_of_long_diagonal_lines_tests_only_the_pixels_along_them() {
+    use egui::epaint::Vertex;
+    let ink = Color32::from_rgba_premultiplied(0, 0, 90, 90);
+    let mut lines = egui::Mesh::default();
+    for k in 0..200u32 {
+        let x = k as f32 * 5.0;
+        let at = lines.vertices.len() as u32;
+        for [px, py] in [[x, 0.0], [x + 1.0, 0.0], [x + 1001.0, 1000.0], [x + 1000.0, 1000.0]] {
+            lines.vertices.push(Vertex { pos: Pos2::new(px - 500.0, py), uv: egui::epaint::WHITE_UV, color: ink });
+        }
+        lines.indices.extend([at, at + 1, at + 2, at, at + 2, at + 3]);
+    }
+    let size = [1000, 1000];
+    let (pixels, tested) = picture_counted([&lines], [0, 0], size, 1.0);
+    assert!(tested <= 200 * 2 * 1000 * 5, "tested {tested} pixel centres");
+    // Every centre of each triangle's box, as the picture was first made.
+    let mut every = vec![Color32::TRANSPARENT; size[0] * size[1]];
+    let place = |v: &Vertex| [v.pos.x, v.pos.y];
+    let edge = |p0: [f32; 2], p1: [f32; 2], p: [f32; 2]| (p1[0] - p0[0]) * (p[1] - p0[1]) - (p1[1] - p0[1]) * (p[0] - p0[0]);
+    let counts = |w: f32, p0: [f32; 2], p1: [f32; 2]| w > 0.0 || (w == 0.0 && (p1[1] < p0[1] || (p1[1] == p0[1] && p1[0] > p0[0])));
+    for t in lines.indices.chunks(3) {
+        let (a, mut b, mut c) = (place(&lines.vertices[t[0] as usize]), place(&lines.vertices[t[1] as usize]), place(&lines.vertices[t[2] as usize]));
+        if edge(a, b, c) < 0.0 {
+            std::mem::swap(&mut b, &mut c);
+        }
+        let (x0, x1) = (a[0].min(b[0]).min(c[0]).max(0.0) as usize, (a[0].max(b[0]).max(c[0]).ceil() as usize).min(size[0]));
+        let (y0, y1) = (a[1].min(b[1]).min(c[1]).max(0.0) as usize, (a[1].max(b[1]).max(c[1]).ceil() as usize).min(size[1]));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = [x as f32 + 0.5, y as f32 + 0.5];
+                if counts(edge(b, c, p), b, c) && counts(edge(c, a, p), c, a) && counts(edge(a, b, p), a, b) {
+                    every[y * size[0] + x] = ink;
+                }
+            }
+        }
+    }
+    let covered = every.iter().filter(|p| **p == ink).count();
+    assert!(covered > 100_000, "the lines cover {covered} pixels");
+    assert!(pixels == every, "the same pixels as testing every centre of each box");
 }
 
 /// A drag that brings ink outside the picture on screen draws the picture again where the drag

@@ -458,8 +458,8 @@ impl Canvas<'_> {
                 }
                 if self.response.drag_stopped() || !ui.input(|input| input.pointer.primary_down()) {
                     crate::dim_view::drag_finish(app);
-                } else if let Some((items, way)) = crate::dim_view::preview() {
-                    self.preview_placed(app, &items, way);
+                } else if let Some((items, way, whole)) = crate::dim_view::preview() {
+                    self.preview_placed(app, &items, way, whole);
                 }
             }
         } else if let Some(drag) = state.drag {
@@ -511,7 +511,7 @@ impl Canvas<'_> {
     /// Where a sheet drag shown as a preview puts what it moves, as [`Self::preview`] shows a view's:
     /// each thing's own marks moved by `way`, in the accent colour. A balloon's arrow still ends on
     /// its tip, and a dragged tip's arrow still starts at its balloon: a line shows each.
-    fn preview_placed(&self, app: &SolveApp, items: &[(crate::dim_view::Dragged, Vec2)], way: Vec2) {
+    fn preview_placed(&self, app: &SolveApp, items: &[(crate::dim_view::Dragged, Vec2)], way: Vec2, whole: Vec2) {
         use crate::dim_view::Dragged;
         let t = Tokens::get();
         let page = &app.drawing_workspace.page;
@@ -537,9 +537,11 @@ impl Canvas<'_> {
                         self.painter.line_segment([self.at.screen(tip), self.at.screen(at + way)], arrow);
                     }
                 }
+                // `from` is where the tip was when the drag began, before any of the way moved: the
+                // tip goes the whole way from there, as the release writes it.
                 Dragged::BalloonTip(id) => {
                     if let Some((centre, at)) = balloon(*id) {
-                        let tip = self.at.screen(centre + *from + way);
+                        let tip = self.at.screen(centre + *from + whole);
                         self.painter.line_segment([self.at.screen(at), tip], arrow);
                         self.painter.circle_filled(tip, t.space_2, t.accent);
                     }

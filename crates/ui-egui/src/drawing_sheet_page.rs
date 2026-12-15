@@ -2246,10 +2246,18 @@ fn picture_area(origin: [i32; 2], size: [usize; 2], ppp: f32) -> Rect {
 ///
 /// The meshes are a sheet's marks: their texture is the atlas's white texel, so it isn't sampled.
 fn picture_of<'a>(meshes: impl IntoIterator<Item = &'a egui::Mesh>, origin: [i32; 2], size: [usize; 2], ppp: f32) -> Vec<Color32> {
+    picture_counted(meshes, origin, size, ppp).0
+}
+
+/// [`picture_of`], and how many pixel centres it tested. Each triangle is walked row by row between
+/// its edges, not over its whole box, so a long diagonal line costs about its length, not its
+/// width times its height (#30733).
+fn picture_counted<'a>(meshes: impl IntoIterator<Item = &'a egui::Mesh>, origin: [i32; 2], size: [usize; 2], ppp: f32) -> (Vec<Color32>, usize) {
     let [width, height] = size;
+    let mut tested = 0usize;
     let mut pixels = vec![Color32::TRANSPARENT; width * height];
     if width == 0 || height == 0 {
-        return pixels;
+        return (pixels, 0);
     }
     let place = |v: &egui::epaint::Vertex| [v.pos.x * ppp - origin[0] as f32, v.pos.y * ppp - origin[1] as f32];
     let rgba = |c: Color32| [c.r(), c.g(), c.b(), c.a()].map(f32::from);
@@ -2276,8 +2284,29 @@ fn picture_of<'a>(meshes: impl IntoIterator<Item = &'a egui::Mesh>, origin: [i32
             let (x0, x1) = range(a.0[0].min(b.0[0]).min(c.0[0]), a.0[0].max(b.0[0]).max(c.0[0]), width);
             let (y0, y1) = range(a.0[1].min(b.0[1]).min(c.0[1]), a.0[1].max(b.0[1]).max(c.0[1]), height);
             for y in y0..y1 {
-                for x in x0..x1 {
-                    let p = [x as f32 + 0.5, y as f32 + 0.5];
+                let cy = y as f32 + 0.5;
+                // Where this row's centres can lie inside each edge: w(x) = k + d x, kept where it is
+                // not negative, a pixel wider each way for rounding. The exact test below decides.
+                let (mut lo, mut hi) = (f32::NEG_INFINITY, f32::INFINITY);
+                for (p0, p1) in [(b.0, c.0), (c.0, a.0), (a.0, b.0)] {
+                    let d = -(p1[1] - p0[1]);
+                    let k = (p1[0] - p0[0]) * (cy - p0[1]) + (p1[1] - p0[1]) * p0[0];
+                    if d > 0.0 {
+                        lo = lo.max(-k / d);
+                    } else if d < 0.0 {
+                        hi = hi.min(-k / d);
+                    } else if k < 0.0 {
+                        hi = f32::NEG_INFINITY;
+                    }
+                }
+                if lo > hi {
+                    continue;
+                }
+                let first = ((lo - 0.5).floor() - 1.0).max(x0 as f32) as usize;
+                let last = ((hi - 0.5).ceil() + 2.0).clamp(0.0, x1 as f32) as usize;
+                for x in first..last {
+                    tested += 1;
+                    let p = [x as f32 + 0.5, cy];
                     let (wa, wb, wc) = (edge(b.0, c.0, p), edge(c.0, a.0, p), edge(a.0, b.0, p));
                     if !(counts(wa, b.0, c.0) && counts(wb, c.0, a.0) && counts(wc, a.0, b.0)) {
                         continue;
@@ -2291,7 +2320,7 @@ fn picture_of<'a>(meshes: impl IntoIterator<Item = &'a egui::Mesh>, origin: [i32
             }
         }
     }
-    pixels
+    (pixels, tested)
 }
 
 /// Lets go of the kept meshes no run uses any more (a run made again within a new clip leaves its old
