@@ -5732,6 +5732,87 @@ mod tests {
         assert!((area(&s, "Floor") - 200.0).abs() < 1e-6, "{}", area(&s, "Floor"));
     }
 
+    /// The issue's loft (#32917): a sheet through four fit-point splines (x 0…100, y 0…120)
+    /// and a flat wall at x = 50 longer than it (y −10…130, z ±30). The sheet is continued
+    /// straight past y = 0 and y = 120 to cut the wall, which keeps its whole length below the
+    /// sheet. The sheet's own cut is the wall's plane's, as before: its kept piece equals the
+    /// same trim with the wall shortened to y 10…110, which built before. Stitched, the two sew
+    /// along the sheet's length into one body.
+    #[test]
+    fn mutual_trim_continues_a_spline_sheet_short_of_a_wall() {
+        let build = |y0: f64, y1: f64| {
+            let mut s = Session::default();
+            let rows: [[f64; 8]; 4] = [
+                [0.0, 0.0, 30.0, 0.0, 60.0, 0.0, 100.0, 0.0],
+                [0.0, 0.0, 30.0, 8.0, 60.0, -4.0, 100.0, 2.4],
+                [0.0, 0.0, 30.0, -6.0, 60.0, 3.0, 100.0, -1.8],
+                [0.0, 0.0, 30.0, 10.0, 60.0, -5.0, 100.0, 3.0],
+            ];
+            for (i, r) in rows.iter().enumerate() {
+                let name = format!("S{i}");
+                let plane = json!({"origin": [0, 40 * i, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+                run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+                let points = json!([[r[0], r[1]], [r[2], r[3]], [r[4], r[5]], [r[6], r[7]]]);
+                run(&mut s, "sketch.spline.fit_point", json!({"sketch": name, "points": points}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            let sections: Vec<Value> = (0..4).map(|i| json!({"sketch": format!("S{i}"), "curves": ["s1"]})).collect();
+            run(&mut s, "surface.loft", json!({"sections": sections, "name": "Loft", "body_name": "Sheet"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+            run(&mut s, "sketch.line", json!({"sketch": "W", "points": [[50, y0], [50, y1]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "surface.extrude",
+                json!({"sketch": "W", "curves": ["l1"], "distance": 60, "direction": "symmetric", "body_name": "Wall", "name": "WallEx"}),
+            );
+            s
+        };
+        let trim = json!({"body": "Sheet", "with": "Wall", "keep": [20, 60, 0], "keep_with": [50, 60, -25]});
+        let mut contrast = build(10.0, 110.0);
+        run(&mut contrast, "surface.trim", trim.clone());
+        let mut s = build(-10.0, 130.0);
+        run(&mut s, "surface.trim", trim.clone());
+        assert!(
+            (area(&s, "Sheet") - area(&contrast, "Sheet")).abs() < area(&s, "Sheet") * 1e-9,
+            "{} vs {}",
+            area(&s, "Sheet"),
+            area(&contrast, "Sheet")
+        );
+        let wall = bbox(&s, "Wall");
+        assert!((wall.min.y + 10.0).abs() < 1e-6 && (wall.max.y - 130.0).abs() < 1e-6 && (wall.min.z + 30.0).abs() < 1e-6, "{wall:?}");
+        assert!(wall.max.z < 10.5, "the wall's top follows the sheet: {wall:?}");
+        let mut sewn = build(-10.0, 130.0);
+        let mut stitched = trim.clone();
+        stitched["stitch"] = json!(true);
+        stitched["extend"] = json!(true);
+        run(&mut sewn, "surface.trim", stitched);
+        assert!(sewn.world_state().unwrap().body("Wall").is_none(), "sewn into the sheet");
+        assert!((area(&sewn, "Sheet") - area(&s, "Sheet") - area(&s, "Wall")).abs() < 1e-6 * area(&sewn, "Sheet"));
+    }
+
+    /// Matrix 12a (#32917): a spline sheet, the cubic z = 30t(1 − t)(1 − 2t) at x = 100t drawn
+    /// along y 0…120, and a wall at x = 25 (y −10…130, z ±30) in a part moved 7 up. The sheet
+    /// is continued past its ends where the wall is shown, so the wall keeps, shown, z −23 up to
+    /// the sheet's 2.8125 over its whole length: 140 × 25.8125 = 3613.75.
+    #[test]
+    fn mutual_trim_continues_a_spline_sheet_to_a_wall_in_a_moved_part() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 60, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "F"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [100.0 / 3.0, 10], [200.0 / 3.0, -10], [100, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "F", "curves": ["s1"], "distance": 120, "direction": "symmetric", "body_name": "Sheet"}));
+        let sheet_box = bbox(&s, "Sheet");
+        assert!(sheet_box.min.y.abs() < 1e-9 && (sheet_box.max.y - 120.0).abs() < 1e-9, "{sheet_box:?}");
+        run(&mut s, "component.create", json!({"name": "WallPart", "grounded": false}));
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 25, "name": "Wall plane"}));
+        sheet(&mut s, "Wall plane", "Wall", [-10.0, -30.0], [130.0, 30.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "WallPart:1", "space": "world", "translate": [0, 0, 7]}));
+        run(&mut s, "surface.trim", json!({"body": "Sheet", "keep": [10, 60, 0], "with": "Wall", "keep_with": [25, 60, -15]}));
+        assert!((area(&s, "Wall") - 3613.75).abs() < 3613.75 * 1e-6, "{}", area(&s, "Wall"));
+    }
+
     /// The L of `mutual_trim_stitches_crossing_sheets_into_an_l`, with the wall in a part moved
     /// 7 mm along x: the wall is drawn at x = -7 so that it is shown at x = 0, across the root's
     /// floor. The two are cut where they are shown: stitched, the L of 200 at x 0…10, z 0…10, as

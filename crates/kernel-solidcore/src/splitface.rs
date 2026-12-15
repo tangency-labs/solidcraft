@@ -335,9 +335,19 @@ fn reach_of(body: &Body) -> Aabb3 {
     Aabb3 { min: b.min - pad, max: b.max + pad }
 }
 
-/// The tool as patches, one group for each field (a sketch tool: one for each curve).
-fn cutters(tool: &SplitTool, reach: &Aabb3) -> Result<Vec<Vec<Patch>>> {
-    match tool {
+/// The tool as patches, one group for each field (a sketch tool: one for each curve); a face
+/// tool continued as `against` says ([`face_form`]).
+fn cutters(tool: &SplitTool, reach: &Aabb3, against: Against) -> Result<Vec<Vec<Patch>>> {
+    cutters_reaching(tool, reach, against).map(|(groups, _)| groups)
+}
+
+/// [`cutters`], with how far a face tool's sides were continued (`None` for any other tool).
+fn cutters_reaching(tool: &SplitTool, reach: &Aabb3, against: Against) -> Result<(Vec<Vec<Patch>>, Option<[Option<f64>; 4]>)> {
+    if let SplitTool::Face { body, face } = tool {
+        let form = face_form(body, *face, against)?;
+        return Ok((vec![form.pieces], Some(form.reach)));
+    }
+    let groups = match tool {
         SplitTool::Plane(p) => {
             let (x, y) = (p.x.normalized(), p.normal().cross(p.x).normalized());
             let (Some(x), Some(y)) = (x, y) else { return Err(invalid("a split plane with no normal")) };
@@ -358,6 +368,94 @@ fn cutters(tool: &SplitTool, reach: &Aabb3) -> Result<Vec<Vec<Patch>>> {
             }
             wires.iter().map(|w| wire_patches(w, reach)).collect()
         }
+    };
+    groups.map(|g| (g, None))
+}
+
+/// What a face tool is continued into ([`face_form`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Against<'a> {
+    /// Not continued: the face's surface as it stands, for a question asked of the surface as
+    /// it is (Mutual Trim's probes of a sheet of several surfaces, which is then cut as it is or
+    /// as Surface Extend grows it), and for Split Body before its continued stage.
+    AsItIs,
+    /// Continued where a cut of the faces `faces` of `body` (every face where empty) would end
+    /// inside them, or with `solid` inside the solid ([`solidcore_ops::split::face_tool`]).
+    Faces { body: &'a Body, faces: &'a [usize], solid: bool },
+}
+
+/// A face tool as a split takes it: the patches that cut faces, the one surface that slices a
+/// solid, and how far each side of the face's box was continued (in the kernel's side order:
+/// u low, u high, v low, v high).
+struct FaceForm {
+    pieces: Vec<Patch>,
+    whole: Patch,
+    reach: [Option<f64>; 4],
+}
+
+/// Face `face` of `sheet` as a tool cutting what `against` names: its surface over its own box
+/// ([`face_patch`]: unbounded where the surface is), continued straight past each side of a
+/// bounded box where a cut by it ends inside the target, until that side has left the target's
+/// box (solidcore-ops' recipe on the kernel's one Ruled extension; nothing is computed here). A
+/// side that needs continuing and can't be is refused, saying why.
+fn face_form(sheet: &Body, face: usize, against: Against) -> Result<FaceForm> {
+    let own = face_patch(sheet, face)?;
+    let as_it_is = |own: Patch| FaceForm { pieces: vec![own.clone()], whole: own, reach: [None; 4] };
+    let Against::Faces { body, faces, solid } = against else { return Ok(as_it_is(own)) };
+    if own.domain.iter().flatten().any(|x| !x.is_finite()) {
+        return Ok(as_it_is(own));
+    }
+    let form = body.ops_body_result("split", || invalid("a mesh body can't be cut by a face"))?;
+    let (ops, order) = &*form;
+    let tool = solidcore_ops::split::Tool { surface: own.surface.clone(), domain: own.domain };
+    let reached =
+        solidcore_ops::split::face_tool(&tool, ops, order, faces, solid).map_err(|e| KernelError::Failed(format!("the split tool face: {e}")))?;
+    let patch = |t: solidcore_ops::split::Tool| Patch { surface: t.surface, domain: t.domain, flip: own.flip };
+    match reached {
+        solidcore_ops::split::Reached::AsItIs => Ok(as_it_is(own)),
+        solidcore_ops::split::Reached::Refused(why) => {
+            Err(invalid(format!("the tool face ends inside the surface, and its surface can't be continued past that edge: {}", not_continued(why))))
+        }
+        solidcore_ops::split::Reached::Continued(f) => {
+            let whole = patch(f.whole);
+            Ok(FaceForm { pieces: f.pieces.into_iter().map(patch).collect(), whole, reach: f.reach })
+        }
+    }
+}
+
+/// Why face tool `tool` can't cut `body`: a side of its box ends inside the body and its
+/// surface can't be continued past it ([`face_form`]), in words; `None` where it can, or for
+/// any other tool.
+pub(crate) fn not_continued_into(tool: &SplitTool, body: &Body) -> Result<Option<String>> {
+    let SplitTool::Face { body: sheet, face } = tool else { return Ok(None) };
+    let own = face_patch(sheet, *face)?;
+    if own.domain.iter().flatten().any(|x| !x.is_finite()) {
+        return Ok(None);
+    }
+    let form = body.ops_body_result("split", || invalid("a mesh body can't be cut by a face"))?;
+    let (ops, order) = &*form;
+    let t = solidcore_ops::split::Tool { surface: own.surface, domain: own.domain };
+    match solidcore_ops::split::face_tool(&t, ops, order, &[], false).map_err(|e| KernelError::Failed(format!("the split tool face: {e}")))? {
+        solidcore_ops::split::Reached::Refused(why) => Ok(Some(not_continued(why))),
+        _ => Ok(None),
+    }
+}
+
+/// Why a side of a face tool can't be continued, in words.
+pub(crate) fn not_continued(why: solidcore_ops::split::NotContinued) -> String {
+    use solidcore_ops::split::NotContinued as N;
+    let named = |d: Option<f64>, past: &str, none: &str| d.map_or_else(|| none.to_string(), |d| format!("{past} {d:.3} mm"));
+    match why {
+        N::ClosesToPoint => "the edge closes to a point there (a pole or an apex)".into(),
+        N::RoundAxis => "the surface turns round an axis there".into(),
+        N::Folds(d) => format!("continued straight on, it would fold back on itself {d:.3} mm past the edge, before it reaches across"),
+        N::NotProvedRegular(d) => {
+            format!("continued straight on, it can be proved not to fold back on itself only {d:.3} mm past the edge, short of reaching across")
+        }
+        N::WeightVanishes(d) => named(d, "its continuation keeps positive weights only up to", "its continuation's weights don't stay positive"),
+        N::NotExact(d) => named(d, "its continuation can't be made exactly past", "its continuation can't be made exactly"),
+        N::NoDirection(_) => "the surface has no direction across that edge at some point".into(),
+        N::NoNet => "its surface has no exact form to continue".into(),
     }
 }
 
@@ -565,7 +663,17 @@ impl ToolSide {
     /// The side field of `tool` (one field: a sketch tool with one curve), its patches reaching
     /// past `near`.
     pub(crate) fn of(tool: &SplitTool, near: &Body) -> Result<ToolSide> {
-        let mut groups = cutters(tool, &reach_of(near))?;
+        ToolSide::against(tool, near, Against::Faces { body: near, faces: &[], solid: false })
+    }
+
+    /// [`ToolSide::of`] with a face tool as it stands, never continued: for Mutual Trim's
+    /// probes of a sheet of several surfaces, which asks of the face as it is.
+    pub(crate) fn of_as_it_is(tool: &SplitTool, near: &Body) -> Result<ToolSide> {
+        ToolSide::against(tool, near, Against::AsItIs)
+    }
+
+    fn against(tool: &SplitTool, near: &Body, against: Against) -> Result<ToolSide> {
+        let mut groups = cutters(tool, &reach_of(near), against)?;
         match (groups.pop(), groups.is_empty()) {
             (Some(g), true) => Ok(ToolSide(g.iter().map(Measured::new).collect::<Result<_>>()?)),
             _ => Err(invalid("one tool at a time")),
@@ -595,7 +703,7 @@ pub use solidcraft_kernel_api::picks::{FieldKind, PieceSides};
 /// on one side of every field, so one point says which; a face that lies on a field says nothing,
 /// and nor does any piece about a closed 3D curve that turns no one way about its sweep.
 pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Result<PieceSides> {
-    let fields: Vec<ToolSide> = cutters(tool, &reach_of(split))?
+    let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces, solid: false })?
         .iter()
         .map(|g| g.iter().map(Measured::new).collect::<Result<Vec<_>>>().map(ToolSide))
         .collect::<Result<_>>()?;
@@ -688,7 +796,7 @@ pub(crate) fn field_count(tool: &SplitTool) -> Result<usize> {
 /// and how many there are. Faces are in one region when they meet at an edge the tool does not
 /// run along; an edge along the tool (a split line) parts them.
 pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usize)> {
-    let fields: Vec<ToolSide> = cutters(tool, &reach_of(split))?
+    let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces: &[], solid: false })?
         .iter()
         .map(|g| g.iter().map(Measured::new).collect::<Result<Vec<_>>>().map(ToolSide))
         .collect::<Result<_>>()?;
@@ -813,23 +921,30 @@ pub(crate) fn split_any(body: &Body, faces: &[usize], tool: &SplitTool) -> Resul
 /// [`split_any`], `None` where the tool misses every listed face instead of that refusal; a tool
 /// that stops inside the faces, and every other failure, is still an error.
 pub(crate) fn split_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>)>> {
-    split_or_none(body, faces, tool).map(|s| s.map(|(b, map, _)| (b, map)))
+    split_or_none(body, faces, tool, true).map(|s| s.map(|(b, map, _)| (b, map)))
+}
+
+/// [`split_if_crossed`] with a face tool as it stands, never continued: for a question asked of
+/// the face as it is (Mutual Trim's probes of a sheet of several surfaces).
+pub(crate) fn split_if_crossed_as_it_is(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>)>> {
+    split_or_none(body, faces, tool, false).map(|s| s.map(|(b, map, _)| (b, map)))
 }
 
 /// [`split_if_crossed`], with for each listed face how many faces it became besides itself (0:
 /// the tool missed it).
 pub(crate) fn split_counted_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
-    split_or_none(body, faces, tool)
+    split_or_none(body, faces, tool, true)
 }
 
 /// The split, the body face each result face came from, and for each listed face how many faces
 /// it became besides itself.
 fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
-    split_or_none(body, faces, tool)?.ok_or_else(|| invalid("the tool does not cross the selected faces"))
+    split_or_none(body, faces, tool, true)?.ok_or_else(|| invalid("the tool does not cross the selected faces"))
 }
 
-/// [`split`], `None` where the tool misses every listed face.
-fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+/// [`split`], `None` where the tool misses every listed face; a face tool continued where its cut
+/// would end inside the listed faces when `continued` ([`face_form`]), else as it stands.
+fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
     const NAME: &str = "split face";
     body.require_brep(NAME)?;
     let total = body.face_count();
@@ -840,7 +955,9 @@ fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Optio
         return Err(invalid("a face is listed twice"));
     }
     let reach = reach_of(body);
-    let tools = smlib_tools(&cutters(tool, &reach)?, &reach)?;
+    let against = if continued { Against::Faces { body, faces, solid: false } } else { Against::AsItIs };
+    let (groups, continued) = cutters_reaching(tool, &reach, against)?;
+    let tools = smlib_tools(&groups, &reach)?;
     if tools.is_empty() {
         return Ok(None);
     }
@@ -854,7 +971,7 @@ fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Optio
         let refs: Vec<&solidcraft_smlib::ssi::Surface> = tools.iter().collect();
         let Some((r, made)) = sb
             .split_faces(&at, &refs)
-            .map_err(|e| if matches!(e, solidcraft_smlib::Error::ToolStopsShort) { stops_short(tool) } else { failed(NAME, e) })?
+            .map_err(|e| if matches!(e, solidcraft_smlib::Error::ToolStopsShort) { stops_short(tool, continued) } else { failed(NAME, e) })?
         else {
             return Ok(None);
         };
@@ -871,14 +988,20 @@ fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Optio
 }
 
 /// The refusal for a tool that runs into the faces and ends inside them, so it cuts nothing off.
-/// A face tool is already taken over its surface's whole extent ([`face_patch`]) and an open
-/// sketch curve past its ends, so extending them is no help.
-fn stops_short(tool: &SplitTool) -> KernelError {
-    invalid(match tool {
-        SplitTool::Face { .. } => "the tool face doesn't reach across the surface, even extended",
-        SplitTool::Curves { .. } => "the sketch curves don't reach across the surface, even extended",
-        SplitTool::Curves3d { .. } => "the 3D curves don't reach across the surface, even extended",
-        SplitTool::Plane(_) => "the plane doesn't reach across the surface",
+/// An open sketch curve is taken past its ends, so extending it is no help. A face tool is its
+/// surface continued past the sides of its box where its cut ends inside ([`face_form`];
+/// `continued`: how far each side was), so a face tool still stopping short says how far it was
+/// continued; one continued nowhere ends where its surface does (a cone at its apex).
+fn stops_short(tool: &SplitTool, continued: Option<[Option<f64>; 4]>) -> KernelError {
+    let far = continued.into_iter().flatten().flatten().fold(None, |m: Option<f64>, d| Some(m.map_or(d, |m| m.max(d))));
+    invalid(match (tool, far) {
+        (SplitTool::Face { .. }, Some(d)) => {
+            format!("the tool face doesn't reach across the surface: continued {d:.3} mm past its edge along its surface, it still ends inside it")
+        }
+        (SplitTool::Face { .. }, None) => "the tool face's surface ends inside the surface".into(),
+        (SplitTool::Curves { .. }, _) => "the sketch curves don't reach across the surface, even extended".into(),
+        (SplitTool::Curves3d { .. }, _) => "the 3D curves don't reach across the surface, even extended".into(),
+        (SplitTool::Plane(_), _) => "the plane doesn't reach across the surface".into(),
     })
 }
 
@@ -922,9 +1045,15 @@ fn new_lines(split: &Body, h: &History) -> Result<Vec<Vec<Vec3>>> {
 /// is, and where that does not cut the body into closed solids, the whole sheet as it is), or
 /// one sketch line swept along its direction. Every part is closed with the piece of the
 /// tool's surface inside the body; parts on the tool's back come first, each side's in
-/// face order. A body the tool misses comes back whole, and so does one it only nicks: a face
-/// that ends inside the body leaves no part that is a closed solid. Each part's history is over
-/// `[body]`: its faces the body's (or pieces of them), the section new.
+/// face order. A body the tool misses comes back whole, and so does one it only nicks.
+///
+/// A face tool goes in stages, given geometry before made geometry: its surface as it reaches
+/// by itself; its smooth sheet as it is; the whole sheet as it is (#17250); and where none of
+/// those cuts the body into closed solids, a face alone on its surface continued straight past
+/// the sides of its box that end inside the body ([`split_continued`], #15508). Where that last
+/// stage is needed and the surface can't be continued, the refusal says why; a sheet of several
+/// surfaces is not continued (it comes back whole). Each part's history is over `[body]`: its
+/// faces the body's (or pieces of them), the section new.
 pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
     let _span = solidcraft_profile::span("kernel", "split_body");
     body.require_brep(SPLIT_BODY)?;
@@ -952,10 +1081,32 @@ pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
     // belongs to is, across any crease between its faces (#17250): a loft between two spline
     // curves meets itself at creases under a degree, and its picked face alone stops short.
     let whole = whole_sheet(sheet, *face)?;
-    if whole.len() == smooth.len() || closed_solids(&parts)? {
+    let parts = if whole.len() == smooth.len() || closed_solids(&parts)? { parts } else { split_by_sheet(body, sheet, *face, &whole)? };
+    // The last stage: the face alone on its surface, continued straight past the sides of its
+    // box that end inside the body. A sheet of several surfaces is not continued here.
+    if smooth.len() > 1 || closed_solids(&parts)? {
         return Ok(parts);
     }
-    split_by_sheet(body, sheet, *face, &whole)
+    match split_continued(body, sheet, *face)? {
+        Some(continued) if closed_solids(&continued)? => Ok(continued),
+        _ => Ok(parts),
+    }
+}
+
+/// [`split_body`]'s last stage: `body` sliced by face `face` of `sheet` as one surface, continued
+/// straight past each side of its box whose iso-curve meets the body's inside ([`face_form`]
+/// against the solid). `None` where no side is continued (the surface as it reaches already
+/// did what it can). A side that needs continuing and can't be is refused, saying why.
+fn split_continued(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
+    let form = face_form(sheet, face, Against::Faces { body, faces: &[], solid: true })?;
+    if form.reach.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let reach = reach_of(body);
+    let Some(surface) = smlib_tools(&[vec![form.whole.clone()]], &reach)?.pop() else {
+        return Ok(None);
+    };
+    sliced(body, form.whole.flip, |sb| sb.split_body(&surface)).map(Some)
 }
 
 /// Split a body with faces of another body exactly as they are, bounded where they end and never
@@ -1014,11 +1165,11 @@ fn closed_solids(parts: &[Body]) -> Result<bool> {
     Ok(true)
 }
 
-/// [`split_body`] by `tool` as one surface: a plane, a face's surface extended, or one sketch
-/// line swept along its direction.
+/// [`split_body`] by `tool` as one surface: a plane, a face's surface as it reaches by itself
+/// (unbounded where it is), or one sketch line swept along its direction.
 fn split_by(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
     let reach = reach_of(body);
-    let groups = cutters(tool, &reach)?;
+    let groups = cutters(tool, &reach, Against::AsItIs)?;
     let [group] = groups.as_slice() else { return Err(invalid("a body is split by a plane or a face")) };
     let [patch] = group.as_slice() else { return Err(invalid("a body is split by a plane, a face or one sketch line")) };
     let Some(surface) = smlib_tools(std::slice::from_ref(group), &reach)?.pop() else {
@@ -1481,19 +1632,110 @@ mod tests {
         assert_eq!(nicked.len(), 1, "{info:?}");
     }
 
-    /// A face that ends inside the body only nicks it: Split Body leaves the body whole, never a
-    /// lamina and a body with a slit, neither of them closed (#17192). One span alone runs over
-    /// x -3…3 and ends inside the cube 0…10.
+    /// A face that ends inside the body never leaves a lamina and a body with a slit (#17192):
+    /// one span alone runs over x -3…3 and ends inside the cube 0…10, and Split Body's last stage
+    /// continues it straight past its edge (#15508, #32917). Test change: it split nothing
+    /// before. The span is y = 5 − 3t² + 2t³ at x = −3 + 6t; its end tangent at t = 1 is level,
+    /// so its continuation is y = 4 past x = 3. The part under it is
+    /// 10 (∫ y dx over x 0…3 + 7 · 4) = 10 (12.5625 + 28) = 3245/8 = 405.625, and 594.375 above.
+    /// (Credit: the rename and the closed form follow Werner1303's #28034.)
     #[test]
-    fn a_face_that_ends_inside_the_body_leaves_it_whole() {
+    fn a_face_that_ends_inside_the_body_splits_with_its_surface_continued() {
         let sheet = spans(&[[5.0, 5.0, 4.0, 4.0]]);
         assert_eq!(sheet.face_count(), 1);
         let cube = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         let parts = split_body(&cube, &SplitTool::Face { body: &sheet, face: 0 }).unwrap();
-        let info: Vec<_> = parts.iter().map(|b| (measure(b).unwrap().volume, b.face_count())).collect();
-        assert_eq!(parts.len(), 1, "{info:?}");
-        assert!(rel(measure(&parts[0]).unwrap().volume, 1000.0) < 1e-9, "{info:?}");
-        assert_eq!(parts[0].face_count(), 6, "{info:?}");
+        let v = volumes(&parts);
+        assert!(closed_solids(&parts).unwrap() && v.len() == 2, "{v:?}");
+        assert!(rel(v[0], 405.625) < 1e-9 && rel(v[1], 594.375) < 1e-9, "{v:?}");
+    }
+
+    /// Split Body by one cubic Bézier face that ends inside the box (#15508, the cases of
+    /// Werner1303's #28034, credited): poles (−10, 10) (10, 25) (30, 0) (50, 20), so x = −10 + 60t
+    /// is linear in t and the areas under it are exact.
+    /// - Extruded over z 5…15 in a box z 0…20 (x 0…40, y 0…30): continued up and down, its rows
+    ///   along z straight, so the part under it is 4825/9 × 20.
+    /// - Drawn over z −5…25 in a box x −20…60: continued past both ends along its end tangents
+    ///   (Ruled), y = 10 + 0.75(x + 10) before x = −10 and y = 20 + (x − 50) past x = 50, both
+    ///   inside y 0…30 there. The section under it is 62.5 + 825 + 250 = 1137.5 (∫ y dx over the
+    ///   cubic is 60 × the poles' mean, 13.75), so 22750 and 25250. Test change against #28034:
+    ///   there the cubic itself ran on (Natural); here its tangent lines do.
+    /// - A loft of that cubic at z = 5 and one with poles (−10, 15) (10, 5) (30, 20) (50, 10) at
+    ///   z = 15: ruled, so continued in z it stays straight, and the part under it is the middle
+    ///   section's area (the poles' mean y, 12.5, 15, 10, 15) times the height, 93250/9.
+    /// - A box the face's surface never reaches stays whole.
+    #[test]
+    fn a_spline_face_ending_inside_the_body_splits_with_its_surface_continued() {
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let curve = vec![Seg2::Cubic { p0: p(-10.0, 10.0), p1: p(10.0, 25.0), p2: p(30.0, 0.0), p3: p(50.0, 20.0) }];
+        let split = |lo: Vec3, hi: Vec3, start: f64, end: f64| {
+            let block = box_solid(lo, hi).unwrap();
+            let sheet = crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&curve), start, end).unwrap();
+            assert_eq!(sheet.face_count(), 1);
+            let parts = split_body(&block, &SplitTool::Face { body: &sheet, face: 0 }).unwrap();
+            (volumes(&parts), closed_solids(&parts).unwrap())
+        };
+        let (v, closed) = split(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0), 5.0, 15.0);
+        let under = 4825.0 / 9.0 * 20.0;
+        assert!(closed && v.len() == 2, "{v:?}");
+        assert!(rel(v[0], under) < 1e-9 && rel(v[1], 24000.0 - under) < 1e-9, "{v:?} vs {under}");
+        let (v, closed) = split(Vec3::new(-20.0, 0.0, 0.0), Vec3::new(60.0, 30.0, 20.0), -5.0, 25.0);
+        assert!(closed && v.len() == 2, "{v:?}");
+        assert!(rel(v[0], 22750.0) < 1e-9 && rel(v[1], 25250.0) < 1e-9, "{v:?}");
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let second = vec![Seg2::Cubic { p0: p(-10.0, 15.0), p1: p(10.0, 5.0), p2: p(30.0, 20.0), p3: p(50.0, 10.0) }];
+        let loft = crate::loft_sheet(&[(Plane::XY.offset(5.0), curve.clone()), (Plane::XY.offset(15.0), second)]).unwrap();
+        assert_eq!(loft.face_count(), 1);
+        let parts = split_body(&block, &SplitTool::Face { body: &loft, face: 0 }).unwrap();
+        let v = volumes(&parts);
+        assert!(closed_solids(&parts).unwrap() && v.len() == 2, "{v:?}");
+        assert!(rel(v[0], 93250.0 / 9.0) < 1e-9 && rel(v[1], 24000.0 - 93250.0 / 9.0) < 1e-9, "{v:?}");
+        let (v, closed) = split(Vec3::new(0.0, 100.0, 0.0), Vec3::new(40.0, 130.0, 20.0), 5.0, 15.0);
+        assert!(!closed && v.len() == 1 && rel(v[0], 24000.0) < 1e-9, "{v:?}");
+    }
+
+    /// Matrix 16: a closed B-spline tool, a whole rational circle of radius 5 about the z axis
+    /// (nine points, weights 1 and √½) drawn over z 2…8 inside a box 20 × 20 × 10 (z 0…10):
+    /// its round direction closes, so only its ends are continued, straight up and down, and
+    /// it cuts the core out, 250π, from the rest, 4000 − 250π.
+    #[test]
+    fn a_closed_spline_tube_inside_the_body_cuts_its_core_out() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let ring = [
+            (5.0, 0.0, 1.0),
+            (5.0, 5.0, h),
+            (0.0, 5.0, 1.0),
+            (-5.0, 5.0, h),
+            (-5.0, 0.0, 1.0),
+            (-5.0, -5.0, h),
+            (0.0, -5.0, 1.0),
+            (5.0, -5.0, h),
+            (5.0, 0.0, 1.0),
+        ];
+        let points: Vec<Vec3> = [2.0, 8.0].iter().flat_map(|z| ring.map(|(x, y, _)| Vec3::new(x, y, *z))).collect();
+        let weights: Vec<f64> = [0, 1].iter().flat_map(|_| ring.map(|(_, _, w)| w)).collect();
+        let knots = [vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let tube = crate::nurbs_sheet(&solidcraft_geom::bspline::NurbsSurface::new([2, 1], knots, &points, &weights).unwrap()).unwrap();
+        let block = box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let parts = split_body(&block, &SplitTool::Face { body: &tube, face: 0 }).unwrap();
+        let v = volumes(&parts);
+        let core = 250.0 * std::f64::consts::PI;
+        assert!(closed_solids(&parts).unwrap() && v.len() == 2, "{v:?}");
+        assert!(rel(v[0], core) < 1e-6 && rel(v[1], 4000.0 - core) < 1e-6, "{v:?}");
+    }
+
+    /// Split Face by a spline face short of the faces it cuts: the box top (z = 10, x 0…10) cut by
+    /// the single span of [`a_face_that_ends_inside_the_body_splits_with_its_surface_continued`]
+    /// continued past x = 3 along y = 4: two pieces, 10 · (∫ y dx over x 0…3 + 28) = 405.625 /
+    /// 10 = 40.5625 and 59.4375 of the top's 100.
+    #[test]
+    fn split_face_by_a_short_spline_face_cuts_it_through() {
+        let sheet = spans(&[[5.0, 5.0, 4.0, 4.0]]);
+        let cube = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let s = split_faces(&cube, &[top(&cube, 10.0)], &SplitTool::Face { body: &sheet, face: 0 }).unwrap();
+        let mut tops: Vec<f64> = s.faces(0.01).unwrap().iter().filter(|f| (f.centroid.z - 10.0).abs() < 1e-6).map(|f| f.area).collect();
+        tops.sort_by(f64::total_cmp);
+        assert!(tops.len() == 2 && rel(tops[0], 40.5625) < 1e-9 && rel(tops[1], 59.4375) < 1e-9, "{tops:?}");
     }
 
     /// A single-face open sheet that crosses the body cuts it through into closed solids (#18891).

@@ -250,9 +250,12 @@ pub struct Taper {
 pub enum SplitTool<'a, F> {
     /// A plane (unbounded).
     Plane(Plane),
-    /// The surface of another body's face (`face` in that body's face order), extended. Split
-    /// Body by a face of a surface body joined tangentially to others cuts with their smooth
-    /// sheet as it is, or with the whole sheet where that does not cut through.
+    /// The surface of another body's face (`face` in that body's face order), extended: a plane,
+    /// a cylinder or a cone runs on by itself; a bounded surface (a spline's) is continued
+    /// straight past the edges of its box where its cut would end inside what it cuts, and a
+    /// side that can't be continued is refused with the reason. Split Body by a face of a
+    /// surface body joined tangentially to others cuts with their smooth sheet as it is, or with
+    /// the whole sheet where that does not cut through, and only then with the face continued.
     Face {
         /// The body the face is on.
         body: &'a F,

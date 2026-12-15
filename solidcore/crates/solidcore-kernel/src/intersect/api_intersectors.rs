@@ -1238,6 +1238,104 @@ pub(crate) fn intersect_curve_face_keeping(
     found(hits, OP_CURVE_FACE)
 }
 
+/// Where a curve meets a face, and how the face classifies the meeting ([`curve_face_contacts`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Contact {
+    /// Inside the face, off its boundary.
+    Inside,
+    /// On an edge of the face's boundary.
+    Edge(crate::topology::EdgeId),
+    /// On a vertex of the face's boundary.
+    Vertex(crate::topology::VertexId),
+    /// On the boundary, the face's classification naming no edge or vertex.
+    Boundary,
+}
+
+/// One meeting of a curve with a face ([`curve_face_contacts`]): the curve's parameters where
+/// it starts and ends (equal for a point), and where it lies against the face (a range by its
+/// UV middle).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaceContact {
+    /// The curve's parameters, `[start, end]`.
+    pub t: [f64; 2],
+    /// Where it lies against the face.
+    pub contact: Contact,
+}
+
+/// (Not upstream) [`intersect_curve_face_within`]'s solutions, each with the face's own
+/// classification of it ([`BrepFaceServices::face_point_classify`] at the default zone
+/// tolerance, as the hits are kept): inside the face, or on its boundary at an edge or a
+/// vertex. A solution the face classifies outside is dropped, as there. Every solution is
+/// kept, so a caller tells a curve that crosses a face's inside from one that only meets its
+/// rim, which the hits' points alone do not say.
+///
+/// # Errors
+///
+/// `SM_ERR` for a face without surface; those of the solve and of the face classification.
+/// No solution is an empty list, not an error.
+pub fn curve_face_contacts(
+    k: &Kernel,
+    curve: &Curve,
+    b: &mut Brep,
+    f: FaceId,
+    tolerance: f64,
+) -> Result<Vec<FaceContact>> {
+    let surface = crate::topology::face::p2::surface(b, f)?
+        .ok_or_else(|| {
+            Failure::new(OP_CURVE_FACE, IntersectFailure::FaceWithoutSurface)
+                .with_status(SM_ERR)
+                .into_error()
+        })?
+        .clone_for_evaluation()?;
+    let uv_domain = crate::topology::face::p2::uv_domain(b, f)?;
+    let services = BrepFaceServices::new(b);
+    let solutions = curve_face_solutions(k, curve, &services, f, &surface, &uv_domain, tolerance)?;
+    let mut out = Vec::with_capacity(solutions.len());
+    for (range, start, end) in solutions {
+        let (t0, t1) = (
+            start.param(0)?,
+            if range {
+                end.param(0)?
+            } else {
+                start.param(0)?
+            },
+        );
+        let mut uv = Point2::new(start.param(1)?, start.param(2)?);
+        if range {
+            uv = Point2::new(
+                0.5 * (start.param(1)? + end.param(1)?),
+                0.5 * (start.param(2)? + end.param(2)?),
+            );
+        }
+        let (class, object) = services.face_point_classify(
+            k,
+            CacheObject::Face(f),
+            uv,
+            zone_tol3d(k, USE_DEFAULT),
+        )?;
+        let contact = if class == PointClassType::Face.code() {
+            Contact::Inside
+        } else if class == PointClassType::Edge.code() {
+            match object {
+                Some(CacheObject::Edge(e) | CacheObject::Curve(e)) => Contact::Edge(e),
+                _ => Contact::Boundary,
+            }
+        } else if class == PointClassType::Vertex.code() {
+            match object {
+                Some(CacheObject::Vertex(v)) => Contact::Vertex(v),
+                _ => Contact::Boundary,
+            }
+        } else {
+            continue;
+        };
+        out.push(FaceContact {
+            t: [t0.min(t1), t0.max(t1)],
+            contact,
+        });
+    }
+    Ok(out)
+}
+
 /// `SmApiIntersectCurveBrep`: [`intersect_curve_face`] over every face of `b` with a
 /// surface (`GetFaces` order), each point or overlap reported once: a point within
 /// `0.001` of an earlier one, or an overlap whose ends match an earlier one (a curve
