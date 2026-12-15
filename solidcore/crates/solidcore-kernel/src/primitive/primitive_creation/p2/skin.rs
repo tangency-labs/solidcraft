@@ -703,12 +703,21 @@ fn net_on_a_line(surface: &Surface, d: f64) -> bool {
 /// Whether every one of `points` lies within `d` of the line through the first and the one
 /// farthest from it (of points within `d` of the first, that point), each distance with its
 /// rounding ([`ROUNDING`]) added: a curve or surface lies on a line exactly when its control
-/// points do (in the hull of its control points, with positive weights). No points: no.
+/// points do (in the hull of its control points, with positive weights). No points, or a point
+/// that is not finite: no.
 #[must_use]
 pub fn points_on_a_line(points: &[Vec3], d: f64) -> bool {
     let Some(&first) = points.first() else {
         return false;
     };
+    // A coordinate that is not finite is no point on a line: the farthest point and the
+    // distances below would pass over it (a NaN compares false).
+    if !points
+        .iter()
+        .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+    {
+        return false;
+    }
     let far = points.iter().copied().fold(first, |far, p| {
         if (p - first).length() > (far - first).length() {
             p
