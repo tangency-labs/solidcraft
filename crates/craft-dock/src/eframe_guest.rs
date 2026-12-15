@@ -228,8 +228,10 @@ pub(crate) fn pace(
     let mut runs = Vec::new();
     let mut designs = Vec::new();
     let mut changed = true;
+    // A frame may be drawn: the host granted one (`frame.next`), or, undocked, the window system.
     let mut may_draw = true;
-    let mut requested = false;
+    // A frame was asked of whichever grants them, since the time given.
+    let mut requested: Option<Instant> = None;
     let mut closing = false;
     let mut repaint_at: Option<Instant> = None;
     // The user closed the undocked window, or it failed: the host is told, and decides.
@@ -250,6 +252,7 @@ pub(crate) fn pace(
             window_closed |= !undocked;
             changed = true;
             may_draw = true;
+            requested = None;
         }
         // The user's asks go to the host, which decides (rule 6).
         if std::mem::take(&mut window_closed) {
@@ -258,16 +261,16 @@ pub(crate) fn pace(
         if let Some(docked) = crate::undock::take_ask(&offscreen.ctx) {
             guest.undock_wanted(docked)?;
         }
-        // Undocked, the host grants no frames: the window takes one whenever it is due.
-        let may_draw_now = may_draw || undocked;
         // Ask before waiting: the answer is what ends the wait.
-        if changed && !may_draw_now && !requested {
-            guest.request_frame()?;
-            requested = true;
+        if changed && !may_draw && requested.is_none() {
+            ask_frame(guest, offscreen, undocked)?;
+            requested = Some(Instant::now());
         }
-        let ready = changed && may_draw_now;
-        // The earliest of a repaint egui asked for and the textures' trim.
-        let wake = [repaint_at, guest.trim_due()].into_iter().flatten().min();
+        let ready = changed && may_draw;
+        // The earliest of a repaint egui asked for, the textures' trim, and a pass with no frame for
+        // a window that grants none (below).
+        let unshown = requested.filter(|_| undocked).map(|at| at + IDLE);
+        let wake = [repaint_at, guest.trim_due(), unshown].into_iter().flatten().min();
         let timeout = match (ready, wake) {
             (true, _) if drawable(guest, undocked) => Duration::ZERO,
             // Every texture is with the host: wait for a release rather than spin.
@@ -280,6 +283,10 @@ pub(crate) fn pace(
             Some(pumped) => {
                 changed |= pumped.changed;
                 window_closed |= pumped.close_requested;
+                if pumped.redraw && undocked {
+                    may_draw = true;
+                    requested = None;
+                }
                 Duration::ZERO
             }
             None => timeout,
@@ -310,7 +317,7 @@ pub(crate) fn pace(
                 }
                 GuestEvent::FrameNext => {
                     may_draw = true;
-                    requested = false;
+                    requested = None;
                 }
                 GuestEvent::Save { req } => {
                     saves.push(req);
@@ -339,7 +346,7 @@ pub(crate) fn pace(
                     crate::surfaces::give_camera(&offscreen.ctx, camera);
                     changed = true;
                     may_draw = true;
-                    requested = false;
+                    requested = None;
                 }
                 GuestEvent::Shown(_) => changed = true,
                 GuestEvent::View(view) => {
@@ -367,6 +374,7 @@ pub(crate) fn pace(
                     undocked = offscreen.undocked();
                     changed = true;
                     may_draw = true;
+                    requested = None;
                 }
                 GuestEvent::UndockIn { req } => {
                     overtake(guest, moving.take())?;
@@ -376,6 +384,7 @@ pub(crate) fn pace(
                     undocked = false;
                     changed = true;
                     may_draw = true;
+                    requested = None;
                 }
                 // Withdrawn before the app took it: answered here. One the app has is its to answer.
                 GuestEvent::Cancel(req) => {
@@ -403,9 +412,14 @@ pub(crate) fn pace(
         }
         // A save or a command is due even while the panel is hidden, when no `frame.next` comes: a
         // pass that draws nothing hands it to the app. (A save that needs a file chosen in the
-        // panel waits until the panel shows.)
-        let may_draw_now = may_draw || undocked;
-        if (!saves.is_empty() || !runs.is_empty() || !designs.is_empty()) && !(changed && may_draw_now && drawable(guest, undocked)) {
+        // panel waits until the panel shows.) A window the window system does not show grants no
+        // frame either: the app's own passes (a job's answer) run without one, at most every IDLE.
+        let window_unshown = undocked && changed && requested.is_some_and(|at| at.elapsed() >= IDLE);
+        let due = !saves.is_empty() || !runs.is_empty() || !designs.is_empty() || window_unshown;
+        if due && !(changed && may_draw && drawable(guest, undocked)) {
+            if window_unshown {
+                requested = Some(Instant::now());
+            }
             let step = Step {
                 closing: false,
                 tool_sets: tool_sets.take(),
@@ -430,11 +444,11 @@ pub(crate) fn pace(
         if guest.trim_textures()? {
             changed = true;
         }
-        if changed && !may_draw_now && !requested {
-            guest.request_frame()?;
-            requested = true;
+        if changed && !may_draw && requested.is_none() {
+            ask_frame(guest, offscreen, undocked)?;
+            requested = Some(Instant::now());
         }
-        if !(changed && may_draw_now) {
+        if !(changed && may_draw) {
             continue;
         }
         // A hidden panel is not drawn: only the placed parts are. Undocked, the pass draws into the
@@ -477,7 +491,7 @@ pub(crate) fn pace(
         }
         may_draw = false;
         // egui asks for its next pass now (an animation) or after a delay (a blinking cursor, a
-        // tooltip); either way the frame is asked of the host when it is due.
+        // tooltip); either way the frame is asked of the host (or the window system) when it is due.
         changed = pass.repaint_delay.is_zero();
         repaint_at = (!changed && pass.repaint_delay < Duration::from_secs(3600)).then(|| started + pass.repaint_delay);
     }
@@ -490,5 +504,16 @@ fn overtake(guest: &mut Guest, moving: Option<Move>) -> Result<()> {
         Some(Move::In(req)) => guest.undock_answer(req, Ok(())),
         Some(Move::Out(req)) => guest.undock_answer(req, Err(Failure::refused(codes::UNDOCK_REFUSED, "taken back before its window showed"))),
         None => Ok(()),
+    }
+}
+
+/// Ask for the next frame of whoever grants them: the host (`frame.request`), or, undocked, the
+/// window system.
+fn ask_frame(guest: &mut Guest, offscreen: &OffscreenUi, undocked: bool) -> Result<()> {
+    if undocked {
+        offscreen.request_window_frame();
+        Ok(())
+    } else {
+        guest.request_frame()
     }
 }

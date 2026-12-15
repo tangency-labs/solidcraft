@@ -30,6 +30,9 @@ pub(crate) struct Pumped {
     pub changed: bool,
     /// The user closed the window: the guest goes back into its host, which decides when.
     pub close_requested: bool,
+    /// The window system asks for the frame [`OwnWindow::request_frame`] asked for (on Wayland, once
+    /// the compositor will show it): draw it now.
+    pub redraw: bool,
 }
 
 /// The GPU objects the window draws with: the guest's, the same as for the host's panel.
@@ -199,6 +202,15 @@ impl OwnWindow {
         }
     }
 
+    /// Ask the window system for a frame: it answers with [`Pumped::redraw`] when it will show one.
+    /// A window it does not show (hidden, on another workspace) gets none, and a frame drawn into
+    /// it anyway could wait forever to be presented.
+    pub fn request_frame(&self) {
+        if let Some(open) = &self.handler.open {
+            open.window.request_redraw();
+        }
+    }
+
     /// The input of the next pass, from the window's events since the last.
     pub fn take_input(&mut self, ctx: &egui::Context) -> Option<egui::RawInput> {
         let open = self.handler.open.as_mut()?;
@@ -298,6 +310,7 @@ impl ApplicationHandler for Handler {
         }
         match &event {
             WindowEvent::CloseRequested => self.pumped.close_requested = true,
+            WindowEvent::RedrawRequested => self.pumped.redraw = true,
             // egui-winit asks for no repaint on these, but the frame must be drawn at the new scale.
             WindowEvent::ScaleFactorChanged { .. } => self.pumped.changed = true,
             _ => {}

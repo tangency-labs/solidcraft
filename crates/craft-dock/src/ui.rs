@@ -158,6 +158,11 @@ impl OffscreenUi {
         self.window.pump(timeout)
     }
 
+    /// Ask the window system for the window's next frame ([`OwnWindow::request_frame`]).
+    pub(crate) fn request_window_frame(&self) {
+        self.window.request_frame();
+    }
+
     /// What eframe hands an app as `CreationContext::wgpu_render_state` and
     /// `Frame::wgpu_render_state`: the guest's device and this interface's renderer.
     pub fn render_state(&self, guest: &Guest) -> egui_wgpu::RenderState {
