@@ -2062,12 +2062,13 @@ pub fn build_step_wall_surface(
         r2.reverse_parameterization(&i2)?;
     }
 
-    ruled_with_proved_analytic(k, r1, r2, None, tol)
+    ruled_with_proved_analytic(k, r1, r2, None, true, tol)
 }
 
 /// The ruled surface between the rails `r1` and `r2` (`u` linear), adopting an analytic
 /// `Plane` or `Cone` only where [`curve_on_surfaces`] proves both rails and the mid ruling lie
-/// on it within `tol`: the one ruling for step walls and lamina corner steps alike. Where
+/// on it within `tol` (a `Cone` only where `cone`): the one ruling for step walls and lamina
+/// corner steps alike. Where
 /// `r2` is collapsed onto `apex` (a corner step's cone), the apex's distance from the
 /// surface stands for `r2`'s proof, which a curve of one point cannot give.
 ///
@@ -2080,6 +2081,7 @@ fn ruled_with_proved_analytic(
     r1: BSplineCurve,
     r2: BSplineCurve,
     apex: Option<Point3>,
+    cone: bool,
     tol: f64,
 ) -> Result<Surface> {
     let ruled = BSplineSurface::create_ruled_surface(&r1, &r2, SurfParamType::U)?;
@@ -2101,10 +2103,8 @@ fn ruled_with_proved_analytic(
     // degree <= 2 implicit surfaces, proving u ∈ {0, 0.5, 1} encloses the whole ruled surface.
     match surf.copy_and_add_analytics(k) {
         Ok(analytic)
-            if matches!(
-                analytic.kind(),
-                SurfaceKind::Plane(_) | SurfaceKind::Cone(_)
-            ) =>
+            if matches!(analytic.kind(), SurfaceKind::Plane(_))
+                || (cone && matches!(analytic.kind(), SurfaceKind::Cone(_))) =>
         {
             let check_surf = match analytic.kind() {
                 SurfaceKind::Cone(_) => {
@@ -2162,9 +2162,11 @@ pub enum CornerStepRail {
     Apex(Point3),
 }
 
-/// The surface of a lamina corner step (#32027): the ruled surface between its two sides,
-/// a cone from the segment to the apex where one side is a single corner, adopting an exact
-/// `Plane` or `Cone` by the same proof as a step wall ([`build_step_wall_surface`]).
+/// The surface of a lamina corner step (#32027): the ruled surface between its two sides (to
+/// the apex where one side is a single corner), adopting a `Plane` by the same proof as a step
+/// wall ([`build_step_wall_surface`]). A plane proved on the boundary rulings holds along each
+/// ruling within the proof's `tol` (the distance is affine along a line), which the step
+/// records as its tolerance; a proved cone would not be enclosed that way, so none is adopted.
 ///
 /// The two sides run the same way (first wall's corner to second's), so each ruling joins
 /// one wall's two corners and the surface's boundary rulings are the walls' end rulings.
@@ -2194,7 +2196,7 @@ pub fn build_corner_step_surface(
         | (CornerStepRail::Apex(apex), CornerStepRail::Segment { curve, interval }) => {
             let rail = curve_to_bspline_rail(k, curve, *interval)?;
             let collapsed = collapsed_rail(&rail, *apex)?;
-            return ruled_with_proved_analytic(k, rail, collapsed, Some(*apex), tol);
+            return ruled_with_proved_analytic(k, rail, collapsed, Some(*apex), false, tol);
         }
         (CornerStepRail::Apex(_), CornerStepRail::Apex(_)) => {
             return Err(failed(OffsetFailure::Defect {
@@ -2202,7 +2204,7 @@ pub fn build_corner_step_surface(
             }));
         }
     };
-    ruled_with_proved_analytic(k, r1, r2, None, tol)
+    ruled_with_proved_analytic(k, r1, r2, None, false, tol)
 }
 
 /// `rail` collapsed onto `apex`: the same degree, knots and weights, every control point at
