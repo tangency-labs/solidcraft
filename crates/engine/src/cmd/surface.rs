@@ -189,20 +189,18 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "too many edges"));
         }
         let body = str_(p, "body").map(str::to_string);
-        add_feature(
-            s,
-            p,
-            FeatureKind::Patch {
-                sketch: None,
-                profiles: ProfileSel::All,
-                profiles_3d: Vec::new(),
-                body: body.map(BodyName),
-                edges: edges.into_iter().map(Position).collect(),
-                crown,
-                continuity: continuity.clone(),
-                points,
-            },
-        )?
+        let kind = FeatureKind::Patch {
+            sketch: None,
+            profiles: ProfileSel::All,
+            profiles_3d: Vec::new(),
+            body: body.map(BodyName),
+            edges: edges.into_iter().map(Position).collect(),
+            crown,
+            continuity: continuity.clone(),
+            points,
+            shown_pick: false,
+        };
+        add_feature(s, p, pick_frame(s, kind))?
     } else {
         if !continuity.is_g0() || !points.is_empty() {
             return Err(bad(cmd, "`continuity` and `points` are for a patch on a loop of edges"));
@@ -223,6 +221,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             crown,
             continuity: PatchContinuity::default(),
             points,
+            shown_pick: false,
         };
         add_feature(s, p, kind)?
     };
@@ -478,8 +477,9 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
         holes: holes.map(|h| h.into_iter().map(Position).collect()),
         outer,
         in_place: bool_(p, "in_place").unwrap_or(false),
+        shown_pick: false,
     };
-    add_feature(s, p, kind)
+    add_feature(s, p, pick_frame(s, kind))
 }
 
 /// The profiles and curves a surface builder takes: `curves`, and `profiles` (all of them when
@@ -662,6 +662,45 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
     Ok(FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave, sampled_ends })
 }
 
+/// Sets `shown_pick` on an Offset Surface, Ruled, Untrim or Patch by edges being made: true when
+/// its source is placed apart from the component the feature is made in (without a body named,
+/// any body). An edit that keeps the body and picks keeps what the feature had, so one saved with
+/// picks where the sheet is modelled stays so.
+fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
+    use FeatureKind::{Patch, SurfaceOffset, SurfaceRuled, SurfaceUntrim};
+    let old = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind);
+    let kept = match (old, &kind) {
+        (Some(SurfaceOffset { body: a, faces: x, shown_pick, .. }), SurfaceOffset { body: b, faces: y, .. }) if a == b && x == y => Some(*shown_pick),
+        (Some(SurfaceRuled { body: a, edges: x, shown_pick, .. }), SurfaceRuled { body: b, edges: y, .. }) if a == b && x == y => Some(*shown_pick),
+        (Some(SurfaceUntrim { face: a, shown_pick, .. }), SurfaceUntrim { face: b, .. }) if a == b => Some(*shown_pick),
+        (Some(Patch { body: a, edges: x, shown_pick, .. }), Patch { body: b, edges: y, .. }) if a == b && x == y => Some(*shown_pick),
+        _ => None,
+    };
+    let shown = kept.unwrap_or_else(|| {
+        let body: Option<&str> = match &kind {
+            SurfaceOffset { body, .. } | Patch { body, .. } => body.as_ref().map(|b| &**b),
+            SurfaceRuled { body, .. } => Some(body),
+            SurfaceUntrim { face, .. } => Some(&face.body),
+            _ => None,
+        };
+        let Some(inverse) = solidcraft_doc::mat_inverse(&s.placed_document().component_transform(s.active_component)) else {
+            return false;
+        };
+        let frames = s.body_frames();
+        let apart = |m: &solidcraft_doc::Mat| !solidcraft_doc::is_identity(&solidcraft_doc::mat_mul(&inverse, m));
+        match body {
+            Some(body) => frames.iter().find(|(_, own, _)| own == body).is_some_and(|(_, _, m)| apart(m)),
+            None => frames.iter().any(|(_, _, m)| apart(m)),
+        }
+    });
+    if let SurfaceOffset { shown_pick, .. } | SurfaceRuled { shown_pick, .. } | SurfaceUntrim { shown_pick, .. } | Patch { shown_pick, .. } =
+        &mut kind
+    {
+        *shown_pick = shown;
+    }
+    kind
+}
+
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.offset";
     let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
@@ -681,8 +720,9 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         chain: bool_(p, "chain").unwrap_or(false),
         tolerance,
         stays_surface: stays_surface(p, cmd)?,
+        shown_pick: false,
     };
-    add_feature(s, p, kind)
+    add_feature(s, p, pick_frame(s, kind))
 }
 
 /// An optional length or expression under `key`: `None` when absent or null; a value given that
@@ -1162,8 +1202,9 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
         face: face.map(FacePick),
         far,
         stays_surface: stays_surface(p, cmd)?,
+        shown_pick: false,
     };
-    add_feature(s, p, kind)
+    add_feature(s, p, pick_frame(s, kind))
 }
 
 /// `names` with the names of another placement of the active component's bodies (`Sheet (Part:2)`,
@@ -3340,6 +3381,78 @@ mod tests {
         assert_eq!(edge_count(&s, "A"), 10, "kept as saved");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(edge_count(&s, "A"), 7, "the rebuilt sheet, sewn where B is shown");
+    }
+
+    /// The faces of `body` as (area, unit normal), from `model.faces`.
+    fn flat_faces(s: &mut Session, body: &str) -> Vec<(f64, [f64; 3])> {
+        let listed = run(s, "model.faces", json!({"body": body}));
+        let number = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
+        listed["faces"]
+            .as_array()
+            .map(|faces| {
+                faces
+                    .iter()
+                    .map(|f| (number(&f["area"]), [number(&f["plane_normal"][0]), number(&f["plane_normal"][1]), number(&f["plane_normal"][2])]))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Unstitch and Reverse Normal take the face the point lies on, however near it is to an edge
+    /// of a long face. A 100 × 100 × 1 plate: (50, 1, 1) is on its top, 1 mm from the front wall,
+    /// whose display triangle has a middle and corners nearer the point than the top's have.
+    #[test]
+    fn a_face_pick_beside_an_edge_of_a_long_face_takes_that_face() {
+        for (point, z) in [([50.0, 1.0, 1.0], 1.0), ([1.0, 50.0, 1.0], 1.0), ([50.0, 3.0, 0.0], 0.0)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 100]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Square", "distance": 1}));
+            run(&mut s, "surface.unstitch", json!({"body": "Body1", "faces": [point]}));
+            let taken = bbox(&s, "Body2");
+            assert!((area(&s, "Body2") - 10_000.0).abs() < 1e-6, "{point:?}: {} mm2 taken", area(&s, "Body2"));
+            assert!((taken.min.z - z).abs() < 1e-9 && (taken.max.z - z).abs() < 1e-9, "{point:?}: {taken:?}");
+
+            // The five faces left are one sheet: turn over the other wide face, picked the same way.
+            let other = [point[0], point[1], 1.0 - z];
+            let before = flat_faces(&mut s, "Body1");
+            run(&mut s, "surface.reverse_normal", json!({"body": "Body1", "faces": [other]}));
+            let after = flat_faces(&mut s, "Body1");
+            let turned: Vec<f64> = before.iter().zip(&after).filter(|(a, b)| a.1 != b.1).map(|(a, _)| a.0).collect();
+            assert!(turned.len() == 1 && (turned[0] - 10_000.0).abs() < 1e-6, "{point:?}: turned faces of area {turned:?}");
+        }
+    }
+
+    #[test]
+    fn a_surface_fillet_to_a_solid_face_picked_beside_an_edge_rounds_onto_that_face() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 1, "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 10], [100, 10]], "ids": ["w"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["w"], "distance": 11, "body_name": "Wall"}));
+        let fillet = json!({"a": {"body": "Wall", "point": [50, 10, 8]}, "b": {"body": "Plate", "point": [50, 1, 1]}, "radius": 2});
+        run(&mut s, "surface.fillet", fillet);
+        // The wall above the round, 100 x 8, and a quarter cylinder of radius 2 along it.
+        let want = 800.0 + std::f64::consts::PI * 100.0;
+        assert!((area(&s, "Wall") - want).abs() < 1e-6, "{}", area(&s, "Wall"));
+        let b = s.model.state().body("Wall").unwrap().body.outline_bounds();
+        assert!((b.min.z - 1.0).abs() < 1e-6 && (b.min.y - 8.0).abs() < 1e-6, "on the plate's top: {b:?}");
+    }
+
+    /// `unstitch-face-near-edge-0.64.0.sc`: the plate above unstitched at (50, 1, 1) by SolidCraft
+    /// 0.64.0, which took the 100 mm² front wall. It opens showing what it saved; the rebuild
+    /// beside the window takes the top the point lies on, says so, and Undo shows it.
+    #[test]
+    fn an_unstitch_saved_by_0_64_beside_an_edge_rebuilds_once() {
+        let mut s = opened_0_62_0("unstitch-face-near-edge-0.64.0.sc");
+        assert!((area(&s, "Body2") - 100.0).abs() < 1e-6, "shown as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert!((area(&s, "Body2") - 100.0).abs() < 1e-6, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "Body2") - 10_000.0).abs() < 1e-6, "the top, on which the point lies");
     }
 
     /// A cylindrical wall's seam is used twice by its face; only the two circular rims are open.
@@ -6130,6 +6243,90 @@ mod tests {
 
     fn exact(s: &Session, body: &str, i: usize) -> bool {
         solidcraft_doc::naming::face_name_exact(s.model.state().body(body).unwrap(), i)
+    }
+
+    /// Offset, Ruled, Untrim (a copy) and Patch by edges of a sheet in another, moved part: picked
+    /// where the sheet is shown, and made there. The result follows a reopen.
+    #[test]
+    fn surfaces_made_from_a_sheet_in_a_moved_part_are_made_where_it_is_shown() {
+        for (cmd, params, low, high) in [
+            ("surface.offset", json!({"body": "Sheet", "faces": [[105, 5, 0]], "distance": 3}), [100.0, 0.0, 3.0], [110.0, 10.0, 3.0]),
+            (
+                "surface.ruled",
+                json!({"body": "Sheet", "edges": [[105, 0, 0]], "distance": 3, "mode": "normal"}),
+                [100.0, 0.0, 0.0],
+                [110.0, 0.0, 3.0],
+            ),
+            ("surface.untrim", json!({"face": {"body": "Sheet", "point": [105, 5, 0]}, "outer": true}), [100.0, 0.0, 0.0], [110.0, 10.0, 0.0]),
+            (
+                "surface.patch",
+                json!({"body": "Sheet", "edges": [[105, 0, 0], [110, 5, 0], [105, 10, 0], [100, 5, 0]]}),
+                [100.0, 0.0, 0.0],
+                [110.0, 10.0, 0.0],
+            ),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [10.0, 10.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+            let reply = run(&mut s, cmd, params.clone());
+            let made = reply["created_bodies"][0].as_str().unwrap().to_string();
+            let check = |s: &Session, what: &str| {
+                let st = s.world_state().unwrap();
+                let bb = st.body(&made).unwrap().mesh().bounds();
+                assert_eq!([bb.min.x, bb.min.y, bb.min.z].map(f64::round), low, "{cmd} {what}");
+                assert_eq!([bb.max.x, bb.max.y, bb.max.z].map(f64::round), high, "{cmd} {what}");
+            };
+            check(&s, "made");
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "reopened");
+            run(&mut s, "timeline.redefine", json!({"feature": reply["feature"], "command": cmd, "params": params}));
+            check(&s, "edited");
+        }
+    }
+
+    /// An offset made in the root before the sheet's part was moved has its pick where the sheet
+    /// is modelled. It stays there when the part moves less than the sheet's size, so that the pick
+    /// lies on the shown sheet too, after a reopen and after an edit that keeps the pick.
+    #[test]
+    fn an_offset_made_before_its_sheet_was_moved_stays_where_it_was_picked() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let params = json!({"body": "Sheet", "faces": [[5, 5, 0]], "distance": 3});
+        let made = run(&mut s, "surface.offset", params.clone());
+        let feature = made["feature"].clone();
+        let made = made["created_bodies"][0].as_str().unwrap().to_string();
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [3, 0, 0]}));
+        let check = |s: &Session| {
+            let bb = bbox(s, &made);
+            assert!(bb.min.x.abs() < 1e-9 && (bb.max.x - 10.0).abs() < 1e-9, "{bb:?}");
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.offset", "params": params}));
+        check(&s);
+        assert!(!s.doc.to_json().contains("\"shown_pick\""));
+    }
+
+    /// Untrim of a solid's face copies it even with `in_place`: the copy is made again when the
+    /// solid's part moves.
+    #[test]
+    fn an_untrimmed_copy_of_a_solids_face_follows_its_part() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 5, "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+        let face = json!({"face": {"body": "Block", "point": [105, 5, 5]}, "outer": true, "in_place": true});
+        let made = run(&mut s, "surface.untrim", face)["created_bodies"][0].as_str().unwrap().to_string();
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [3, 0, 0]}));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for (s, how) in [(&s, "cached"), (&cold, "fresh")] {
+            let bb = bbox(s, &made);
+            assert!((bb.min.x - 103.0).abs() < 1e-6 && (bb.max.x - 113.0).abs() < 1e-6, "{how}: {bb:?}");
+        }
     }
 
     /// Two 20 × 10 sheets crossing at right angles (z = 0 and x = 0, both y = 0…10), trimmed by

@@ -2376,7 +2376,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.edge_names.clear();
         } else {
             s.flush_deferred_edits();
-            nf.edge_names = solidcraft_doc::surface_edge_names(&s.model.state_before(id), &nf.kind);
+            nf.edge_names = solidcraft_doc::surface_edge_names(&s.doc, &s.model.state_before(id), nf.component, &nf.kind);
         }
     }
     // New or reordered flange edges (or edges re-sent at the same coordinates): their names now, so
@@ -3856,16 +3856,18 @@ fn with_ahead(mut broken: Vec<(String, String)>, ahead: &[(String, Vec<String>)]
 }
 
 /// The edges a patch on edges or a boundary surface picks, each list with the body it is given
-/// on, in the order their names are kept (`solidcraft_doc::surface_edge_names`). `None` for every
-/// other kind.
-fn surface_edge_picks(kind: &FeatureKind) -> Option<Vec<(Option<String>, Vec<cad_values::Vec3>)>> {
+/// on, in the order their names are kept (`solidcraft_doc::surface_edge_names`), after whether
+/// they are picked where the bodies are shown. `None` for every other kind.
+type SurfaceEdgePicks = (bool, Vec<(Option<String>, Vec<cad_values::Vec3>)>);
+
+fn surface_edge_picks(kind: &FeatureKind) -> Option<SurfaceEdgePicks> {
     match kind {
-        FeatureKind::Patch { body, edges, continuity, .. } => {
+        FeatureKind::Patch { body, edges, continuity, shown_pick, .. } => {
             let body = body.as_ref().map(|b| b.0.clone());
-            Some(vec![(body.clone(), solidcraft_doc::plain(edges)), (body, continuity.edges.iter().map(|e| e.edge.0).collect())])
+            Some((*shown_pick, vec![(body.clone(), solidcraft_doc::plain(edges)), (body, continuity.edges.iter().map(|e| e.edge.0).collect())]))
         }
         FeatureKind::SurfaceNetwork { u, v, .. } => {
-            Some(u.iter().chain(v).map(|c| (c.body.as_ref().map(|b| b.0.clone()), solidcraft_doc::plain(&c.edges))).collect())
+            Some((false, u.iter().chain(v).map(|c| (c.body.as_ref().map(|b| b.0.clone()), solidcraft_doc::plain(&c.edges))).collect()))
         }
         _ => None,
     }
