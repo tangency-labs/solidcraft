@@ -1799,6 +1799,20 @@ mod tests {
         assert_eq!(held.held_record_reads(), Some((false, 0)));
     }
 
+    #[test]
+    fn body_contact_between_held_boxes_keeps_an_undecided_verdict() {
+        // The 7 mm diagonal gives the same contact reach as the 0.0014 mm gap.
+        let size = Vec3::new(2.0, 3.0, 6.0);
+        let corner = Vec3::new(2.0014, 0.0, 0.0);
+        let target = hold(crate::box_solid(Vec3::ZERO, size).unwrap());
+        let tool = hold(crate::box_solid(corner, corner + size).unwrap());
+
+        let contact = target.meets(&tool);
+        assert!(matches!(contact, Err(crate::KernelError::ContactUndecided(_))), "{contact:?}");
+        assert_eq!(target.held_record_reads(), Some((false, 0)));
+        assert_eq!(tool.held_record_reads(), Some((false, 0)));
+    }
+
     /// A held body mirrored or scaled is its kernel's ([`HeldBody::transformed`]): the same record
     /// as solidcore's transform of its own body, with a history over the held body that checks.
     /// A drilled box mirrored across x = 0 and scaled by 2 along z.
