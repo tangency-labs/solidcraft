@@ -11763,7 +11763,11 @@ fn a_face_pattern_is_built_again_when_the_component_of_its_body_is_turned() {
         assert!(r["warning"].is_null(), "{active}: {r}");
         assert_solid(&mut s, Some(21), 144000.0 - 3.0 * 800.0);
 
-        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "axis": [0, 0, 1], "angle": "90 deg", "origin": [200, 0, 0]}));
+        run(
+            &mut s,
+            "occurrence.move",
+            json!({"occurrence": "Part:1", "space": "world", "axis": [0, 0, 1], "angle": "90 deg", "origin": [200, 0, 0]}),
+        );
         if active == "root" {
             assert_solid(&mut s, Some(16), 144000.0 - 2.0 * 800.0);
         } else {
@@ -11820,7 +11824,13 @@ fn a_face_pattern_by_name_is_on_the_body_the_name_finds() {
         let listed = run(s, "model.faces", json!({"body": body}));
         // The pocket's floor and walls are the faces with their middles between the plate's faces.
         let middle = |face: &Value| face["centroid"][2].as_f64().unwrap();
-        listed["faces"].as_array().unwrap().iter().filter(|f| middle(f) > 5.5 && middle(f) < 9.5).map(|f| f["name"].as_str().unwrap().to_string()).collect()
+        listed["faces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| middle(f) > 5.5 && middle(f) < 9.5)
+            .map(|f| f["name"].as_str().unwrap().to_string())
+            .collect()
     };
     let (names_a, names_b) = (pocket_names(&mut s, "PlateA"), pocket_names(&mut s, "PlateB"));
     assert_eq!((names_a.len(), names_b.len()), (5, 5), "{names_a:?} {names_b:?}");
