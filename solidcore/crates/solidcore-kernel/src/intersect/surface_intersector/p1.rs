@@ -376,6 +376,13 @@ impl TsectPnt {
         self.corner = other.corner;
     }
 
+    /// Not upstream (#27201): true when the UV point on surface `srf` is classified on a
+    /// side of its domain (start, end or both, in u or in v).
+    #[must_use]
+    pub const fn is_on_domain_side(&self, srf: SrfIndex) -> bool {
+        is_boundary_type(self.u_param_type(srf)) || is_boundary_type(self.v_param_type(srf))
+    }
+
     /// True when either UV point is classified on a natural domain boundary or
     /// outside it (`IsBounded`).
     #[must_use]
@@ -696,6 +703,9 @@ pub struct SurfaceIntersector<'s> {
     /// [`Self::last_through_parameter`] is not that point: upstream records it only while
     /// clipping an extension of an arc ([`Self::doing_extension_clipping`]).
     pub traced_end_parameter: Option<f64>,
+    /// Not upstream (#30537): the trace is running the extension back from its start (the
+    /// second pass of `DoPointIntersection`), for [`Self::on_extension`].
+    pub extending_back: bool,
     /// `m_bCurveIsClosed`.
     pub curve_is_closed: bool,
     /// Not upstream: the `trace_step` calls left to the start-point loop of
@@ -728,6 +738,12 @@ pub struct SurfaceIntersector<'s> {
     pub(crate) points: Vec<TsectPnt>,
     /// `m_pStartPoint`.
     pub start_point: Option<TsectId>,
+    /// Not upstream: the boundary start point the trace running now began at. A closed curve
+    /// that only touches the domain's boundary, at that point, comes back round to it, and the
+    /// trace closes there as one from [`Self::start_point`] does; without it the trace went round
+    /// the curve until it reached [`MAX_TRACE_POINTS`](super::p4::MAX_TRACE_POINTS) (a sphere
+    /// cut touching a cylinder's seam went round nine times).
+    pub boundary_start: Option<TsectId>,
     /// `m_pEndPoint`.
     pub end_point: Option<TsectId>,
     /// `m_vCurvePoints`.
@@ -940,6 +956,7 @@ impl<'s> SurfaceIntersector<'s> {
             extension_left_closure: false,
             extension_closed: false,
             traced_end_parameter: None,
+            extending_back: false,
             curve_is_closed: false,
             trace_steps_left: u64::MAX,
             start_loop_trace_steps: super::p4::MAX_START_LOOP_TRACE_STEPS,
@@ -951,6 +968,7 @@ impl<'s> SurfaceIntersector<'s> {
             do_boundary_point_on_curve_test: true,
             points: Vec::new(),
             start_point: None,
+            boundary_start: None,
             end_point: None,
             curve_points: Vec::new(),
             start_points: Vec::new(),
@@ -1031,6 +1049,15 @@ impl<'s> SurfaceIntersector<'s> {
     #[must_use]
     pub fn through_points(&self) -> &[TsectId] {
         &self.through_points
+    }
+
+    /// Not upstream (#30537): whether the trace has no given point left to reach: it has
+    /// passed its last through point and has no end point, or it runs back from its
+    /// start. From there on it follows the surfaces' continuations past the points it was
+    /// given, until a side of their extended domains or one of the extension's limits.
+    #[must_use]
+    pub fn on_extension(&self) -> bool {
+        self.extending_back || (self.through_points.is_empty() && self.end_point.is_none())
     }
 
     /// True when `id` is linked on one of the three lists.

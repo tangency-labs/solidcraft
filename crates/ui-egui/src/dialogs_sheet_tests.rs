@@ -8,7 +8,7 @@ use crate::dialogs::{apply_commands, for_feature as edit_dialog};
 
 /// A 100 x 60 base flange on XY (2.5 mm steel).
 fn plate(mode: crate::ui_kit::LayoutMode) -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("sketch.create", &json!({"plane": "XY", "name": "Base"})).unwrap();
     s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
     s.execute("sketch.finish", &json!({})).unwrap();
@@ -1370,12 +1370,85 @@ fn edge_reference_cards_keep_overrides_with_their_rims_and_corner_actions_in_one
     }
 }
 
+/// Resizing the actual Flange editor preserves the rim and its overrides while its
+/// range endpoints reflow. Keyboard edits still reach the same segment.
+#[test]
+fn split_flange_keeps_its_bindings_when_the_panel_narrows() {
+    fn evidence(h: &mut crate::scenario::Harness, name: &str) {
+        let Some(dir) = std::env::var_os("SOLIDCRAFT_FLANGE_RESPONSIVE_EVIDENCE") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let screen = h.ctx.content_rect();
+        crate::icons::clear_texture_cache(&h.ctx);
+        let mut frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            h.app.logic(ui.ctx());
+            h.app.ui(ui);
+        });
+        let mut textures = std::collections::HashMap::from([(egui::TextureId::default(), h.ctx.fonts(|fonts| fonts.image()))]);
+        crate::ui_kit::test_textures_update(&mut textures, &frame.textures_delta);
+        frame.textures_delta.clear();
+        crate::ui_kit::test_raster(&h.ctx, frame.shapes, frame.pixels_per_point, screen, &textures)
+            .save(dir.join(format!("flange-split-{name}.png")))
+            .unwrap();
+    }
+
+    let mut h = crate::scenario::Harness::new();
+    let feature = two_stretch_flange(&mut h);
+    h.app.edit_feature(feature);
+    let dialog = h.app.dialog.as_mut().unwrap();
+    let source = edge_point_list(&dialog.inputs)[0];
+    let Kind::Sheet(Sm::Flange { own, .. }) = &mut dialog.kind else { panic!("expected edge flange") };
+    let slot = own_slot(own, source);
+    own[slot].2 = "24 mm".into();
+    let commands = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let expected = commands(&h);
+    assert_eq!(expected[0].1["params"]["edges"][0]["height"], "24 mm");
+    let rect = |name| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name}"));
+    let mut previous_focus = None;
+    let [(from, to), (narrow_from, narrow_to)] = [(1280, "regular"), (240, "compact")].map(|(width, name)| {
+        h.call("ui.resize", json!({"width":width,"height":720}));
+        h.frames(5);
+        if previous_focus.is_some() {
+            assert_eq!(h.ctx.memory(|m| m.focused()), previous_focus, "resizing keeps the active endpoint");
+        }
+        h.step(&json!({"widget":"Segment 1 from"})).unwrap();
+        let body = rect("dialog:body:viewport");
+        let edge_to_end = rect("dialog:flange:edge:1").union(rect("dialog:widget:Segment 1 to"));
+        h.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":body.center().y - edge_to_end.center().y,"unit":"point"}));
+        for _ in 0..120 {
+            if !h.ctx.input(|input| input.is_scrolling()) {
+                break;
+            }
+            h.frame();
+        }
+        let from = rect("dialog:widget:Segment 1 from");
+        let to = rect("dialog:widget:Segment 1 to");
+        assert!(body.contains_rect(from.union(to)), "{name}: both endpoints must be visible after scrolling: {from:?}, {to:?}, {body:?}");
+        assert!(rect("dialog:flange:edge:1").top() < rect("dialog:Edge 1 height").top());
+        assert!(rect("dialog:Edge 1 height").bottom() <= rect("dialog:heading:Segment 1").top());
+        assert!(rect("dialog:heading:Segment 1").bottom() <= from.top());
+        assert!(to.bottom() <= rect("dialog:widget:Segment 1 angle").top());
+        let focused = h.ctx.memory(|m| m.focused()).expect("the selected range editor");
+        assert_eq!(*previous_focus.get_or_insert(focused), focused, "the same endpoint keeps its editor ID");
+        assert_eq!(commands(&h), expected);
+        evidence(&mut h, name);
+        (from, to)
+    });
+    h.run(&json!([{"key":"A","cmd":true},{"text":"0.00"}])).unwrap();
+    assert_eq!(restored_stretches(&h)[0][0], ("0.00".to_owned(), "0.3".to_owned()));
+    assert_eq!(commands(&h), expected);
+    assert_eq!(from.center().y, to.center().y, "regular: {from:?}, {to:?}");
+    assert!(from.right() < to.left());
+    assert!(narrow_from.bottom() <= narrow_to.top(), "compact: {narrow_from:?}, {narrow_to:?}");
+    assert_eq!(narrow_from.left(), narrow_to.left());
+}
+
 /// A second host can discover collapsed children, edit a nested action, and reorder picks
 /// without an egui context. Reference keys continue to identify the same authored geometry.
 #[test]
 fn flange_body_exposes_reference_edits_to_a_headless_host() {
     use crate::dialogs::tool_body::{Picks, ToolBody, describe};
-    use solidcraft_panel_layout::form::{Accessory, Control, Element, Field};
+    use solidcraft_ui_intent::form::{Control, Element, Field};
 
     #[derive(Default)]
     struct Host {
@@ -1395,13 +1468,16 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
                 self.paths.push(path.clone());
                 match field.element {
                     Element::Section { children, .. } => self.walk(&path, children),
-                    Element::ReferenceCard { children, .. } => {
+                    Element::Reference { children, .. } => {
                         self.reference_cards.push((parent.into(), path.clone()));
                         self.walk(&path, children);
                     }
-                    Element::Accessory(Accessory::RemovableHeading { removed, .. }) if activate => {
-                        *removed = true;
-                        self.activations += 1;
+                    Element::Group { children, delete, .. } => {
+                        if activate {
+                            *delete.clicked = true;
+                            self.activations += 1;
+                        }
+                        self.walk(&path, children);
                     }
                     Element::Control(Control::Icons { leading: Some(action), .. }) if activate && action.visible => {
                         *action.clicked = true;
@@ -1446,7 +1522,7 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
         }
 
         fn fields(&mut self, fields: Vec<Field<'_>>) {
-            solidcraft_panel_layout::form::validate(&fields).unwrap();
+            solidcraft_ui_intent::form::validate(&fields).unwrap();
             self.walk("", fields);
         }
     }
@@ -1498,11 +1574,17 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
         add_segment(rows);
         rows.last_mut().unwrap().height = height.into();
     }
-    let heading = |id| format!("{}/stretch_{id}_heading", edges[0]);
-    let first = heading(rows[0].id);
-    let middle = heading(rows[1].id);
-    let last = heading(rows[2].id);
+    let ids = [rows[0].id, rows[1].id, rows[2].id];
+    let [first, middle, last] = ids.map(|id| format!("{}/stretch_{id}_heading", edges[0]));
     let before = params(&app, &dialog);
+    host.activate.clear();
+    host.inspect(&mut app, &mut dialog);
+    for (group, id) in [&first, &middle, &last].into_iter().zip(ids) {
+        for role in ["range", "angle", "height", "way"] {
+            let child = format!("{group}/stretch_{id}_{role}");
+            assert!(host.paths.contains(&child), "{child}");
+        }
+    }
     host.activate = middle.clone();
     host.inspect(&mut app, &mut dialog);
     host.activate.clear();
@@ -1787,7 +1869,7 @@ fn flange_dialog_offers_material_outside_and_tangent_bend_positions() {
 /// brings the body, the faces and the edges back.
 #[test]
 fn convert_takes_the_faces_picked_and_the_bend_edges() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 30, "body_name": "Tray"})).unwrap();
     s.execute("solid.shell", &json!({"faces": [[50, 30, 30]], "thickness": 2})).unwrap();
     let mut app = SolveApp::new(s, Services::default());
@@ -1836,7 +1918,7 @@ fn convert_takes_the_faces_picked_and_the_bend_edges() {
 /// beside the block it was made from. Edit Feature brings all of it back.
 #[test]
 fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 30, "body_name": "Block"})).unwrap();
     let mut app = SolveApp::new(s, Services::default());
     app.start("sheet.convert");
@@ -1892,7 +1974,7 @@ fn convert_takes_the_body_its_bends_and_the_faces_it_skips() {
 /// body.
 #[test]
 fn recognize_makes_the_bodys_rule_and_convert_points_to_it() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 30, "body_name": "Tray"})).unwrap();
     s.execute("solid.shell", &json!({"faces": [[50, 30, 30]], "thickness": 2})).unwrap();
     s.execute("sketch.create", &json!({"plane": "XY", "name": "Open"})).unwrap();
@@ -1929,7 +2011,7 @@ fn recognize_makes_the_bodys_rule_and_convert_points_to_it() {
 /// than a sixth of the rim's 116.6 across (√(100² + 60²) = 116.62; 6 · 30 = 180).
 #[test]
 fn recognize_reads_the_body_from_its_surface_face_pick() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 30, "body_name": "Tray"})).unwrap();
     s.execute("solid.shell", &json!({"faces": [[50, 30, 30]], "thickness": 2, "direction": "inside"})).unwrap();
     let app = SolveApp::new(s, Services::default());
@@ -2179,6 +2261,47 @@ fn flat_pattern_pans_and_zooms_like_the_design_viewport() {
             }
         }
     }
+}
+
+/// The flat pattern is drawn flat whatever the model view's perspective setting says, so a drag
+/// pans it and the wheel zooms it the same with perspective on as off.
+#[test]
+fn flat_pattern_pans_and_zooms_the_same_with_perspective_on() {
+    use egui::{Event, Modifiers, PointerButton};
+    let none = Modifiers::NONE;
+    let [off, on] = [false, true].map(|perspective| {
+        let mut app = flat_app("solidcraft", crate::ui_kit::LayoutMode::Docked);
+        app.ui.perspective = perspective;
+        app.ui.auto_ortho_faces = false;
+        let ctx = crate::fonts::test_context();
+        let mut t = 0.0;
+        frame(&mut app, &ctx, &mut t, none, vec![]);
+        frame(&mut app, &ctx, &mut t, none, vec![]);
+        let (at, to) = (pos2(300.0, 250.0), pos2(360.0, 250.0));
+        let button = PointerButton::Middle;
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerMoved(at)]);
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerButton { pos: at, button, pressed: true, modifiers: none }]);
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerMoved(to)]);
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerButton { pos: to, button, pressed: false, modifiers: none }]);
+        frame(
+            &mut app,
+            &ctx,
+            &mut t,
+            none,
+            vec![Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, 3.0),
+                modifiers: none,
+                phase: egui::TouchPhase::Move,
+            }],
+        );
+        for _ in 0..30 {
+            frame(&mut app, &ctx, &mut t, none, vec![]);
+        }
+        app.flat_view.cam
+    });
+    assert!(same_view(&off, &on), "off {:?} {}, on {:?} {}", off.target, off.distance, on.target, on.distance);
 }
 
 trait IntoNav {
@@ -3289,6 +3412,263 @@ fn a_dragged_segment_round_trip_keeps_every_other_edge_byte_identical() {
     assert_eq!(segment_rows(&h)[1], before[1], "edge 2 still comes back as it was");
 }
 
+/// The plate with its base flange, and the Flange window open on the edge picked at each of
+/// `edges` with Profile Sketch as given: the dialog as OK would send it.
+fn profile_dialog(edges: &[[f64; 3]], profile_sketch: bool) -> (SolveApp, crate::dialogs::Dialog) {
+    let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    app.session.selection = edges.iter().filter_map(|p| edge_sel(&app.session, Vec3::new(p[0], p[1], p[2]))).collect();
+    assert_eq!(app.session.selection.len(), edges.len());
+    app.start("sheet.flange");
+    let mut d = app.dialog.clone().unwrap();
+    if let Kind::Sheet(Sm::Flange { height, profile_sketch: on, .. }) = &mut d.kind {
+        *height = "20 mm".into();
+        *on = profile_sketch;
+    }
+    (app, d)
+}
+
+/// The id of the feature named `name`.
+fn feature_named(app: &SolveApp, name: &str) -> u64 {
+    app.session.doc.find_feature(name).map(|f| f.id).unwrap_or_else(|| panic!("no feature `{name}`"))
+}
+
+/// An edge flange from a profile sketch offers Edit Profile Sketch in the History bar's, the
+/// Browser's and the viewport's menus, and it opens the flange's sketch; a plain flange has none
+/// (#3516).
+#[test]
+fn a_flange_from_a_profile_sketch_offers_edit_profile_sketch_in_its_menus() {
+    let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    app.run("sheet.flange", json!({"edges": [[50, 60, 2.5]], "height": 20, "name": "Plain"})).unwrap();
+    app.run("sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20, "profile_sketch": true, "name": "Lip"})).unwrap();
+    assert!(app.session.model.results.iter().all(|r| r.error.is_none()), "{:?}", app.session.model.results);
+    let (plain, lip, sketch) = (feature_named(&app, "Plain"), feature_named(&app, "Lip"), feature_named(&app, "Lip Profile"));
+    let edit = |items: &[crate::ui_kit::Item]| items.iter().find(|i| i.label == "Edit Profile Sketch").cloned();
+    // The History bar's menu.
+    let item = edit(&crate::timeline::feature_items(&app, lip)).expect("the History bar offers Edit Profile Sketch");
+    assert_eq!(item.params, Some(json!({"sketch": sketch})));
+    assert!(edit(&crate::timeline::feature_items(&app, plain)).is_none(), "a plain flange has no profile sketch");
+    // The Browser's feature row.
+    let item = edit(&crate::context_menu::items(&app, &crate::context_menu::Target::Feature { id: lip })).expect("the Browser offers it");
+    assert!(item.enabled);
+    assert_eq!(item.params, Some(json!({"sketch": sketch})));
+    let item = edit(&crate::context_menu::items(&app, &crate::context_menu::Target::Feature { id: plain }));
+    assert!(item.is_none_or(|i| !i.enabled), "a plain flange has no profile sketch");
+    // The viewport's menu on a face the flange made.
+    let body = app.session.model.state().bodies[0].name.clone();
+    let faces =
+        crate::open_meshing::session_world(&app.session).body(&body).map(|b| solidcraft_engine::doc::naming::face_names(b).len()).unwrap_or(0);
+    let state = app.session.model.state();
+    let model_body = state.body(&body).expect("the sheet body");
+    let face = (0..faces).find(|&i| crate::context_menu::face_feature(&app, model_body, i) == Some(lip)).expect("a face of the flange");
+    drop(state);
+    app.run("select.set", json!({"items": [{"type": "face", "body": body, "index": face, "point": [0, 0, 0]}]})).unwrap();
+    let item = edit(&crate::context_menu::items(&app, &crate::context_menu::Target::Viewport)).expect("the viewport offers it");
+    assert!(item.enabled);
+    assert_eq!(item.params, Some(json!({"sketch": sketch})));
+    crate::context_menu::run_item(&mut app, &item, egui::pos2(0.0, 0.0));
+    assert_eq!(app.session.active_sketch, Some(sketch), "Edit Profile Sketch opens the flange's sketch");
+}
+
+/// Review of #18498: no Preferences row. A new Flange window's Profile Sketch starts as the last
+/// one left it, unticked until chosen, and the choice is kept in egui's persisted memory, so it
+/// lasts across sessions. Ticked, OK on one plain edge draws the sketch and makes the flange from
+/// it (#3516).
+#[test]
+fn a_new_flange_window_starts_with_the_last_profile_sketch_choice_across_sessions() {
+    let session = || {
+        let mut h = crate::scenario::Harness::new();
+        *h.app = plate(crate::ui_kit::LayoutMode::Floating);
+        h.app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+        h
+    };
+    let open = |h: &mut crate::scenario::Harness| -> bool {
+        h.app.dialog = None;
+        h.app.session.selection = edge_sel(&h.app.session, Vec3::new(50.0, 0.0, 2.5)).into_iter().collect();
+        h.app.start("sheet.flange");
+        h.frames(2);
+        match &h.app.dialog.as_ref().unwrap().kind {
+            Kind::Sheet(Sm::Flange { ty, profile_sketch, .. }) => {
+                assert_eq!(*ty, 1, "an edge flange");
+                *profile_sketch
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut h = session();
+    assert!(!open(&mut h), "unticked until chosen");
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(c[0].1.get("profile_sketch").is_none() && c[0].1.get("profile").is_none(), "{}", c[0].1);
+    if let Some(Kind::Sheet(Sm::Flange { profile_sketch, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *profile_sketch = true;
+    }
+    h.frames(2);
+    assert!(open(&mut h), "the next window starts as the last one left it");
+    // A new session whose egui memory is the one the last session kept.
+    let kept = h.ctx.memory(|m| m.clone());
+    let mut next = session();
+    next.ctx.memory_mut(|m| *m = kept);
+    assert!(open(&mut next), "the choice lasts across sessions");
+    let c = apply_commands(&next.app, next.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["profile_sketch"], json!(true), "{}", c[0].1);
+    let sketches = |app: &SolveApp| app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).count();
+    let before = sketches(&next.app);
+    run_all(&mut next.app, c);
+    assert_eq!(sketches(&next.app), before + 1, "the flange's profile sketch is drawn");
+    let f = next.app.session.doc.features.last().unwrap();
+    assert!(matches!(f.kind, FeatureKind::SheetFlange { profile: Some(_), .. }), "the flange is made from it");
+    assert!(next.app.session.model.results.iter().all(|r| r.error.is_none()), "{:?}", next.app.session.model.results);
+    // Unticked again, the next window starts unticked.
+    if let Some(Kind::Sheet(Sm::Flange { profile_sketch, .. })) = next.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *profile_sketch = false;
+    }
+    next.frames(2);
+    assert!(!open(&mut next));
+}
+
+/// Review of #3516: an angle given to an edge since removed still goes with the edge left (the
+/// command gets it as an object, not a plain point), which the command refuses with a profile.
+/// The dialog says so instead of sending it; one plain edge stays fine.
+#[test]
+fn profile_sketch_refuses_an_edge_with_an_angle_of_its_own() {
+    let (app, mut d) = profile_dialog(&[[50.0, 0.0, 2.5], [50.0, 60.0, 2.5]], true);
+    let first = edge_point_list(&d.inputs)[0];
+    if let Kind::Sheet(Sm::Flange { own, .. }) = &mut d.kind {
+        let slot = own_slot(own, first);
+        own[slot].1 = "45 deg".into();
+    }
+    // The second edge is taken out of the picks.
+    d.inputs[0].items.truncate(1);
+    let edges = flange_edges_segmented(&d.inputs, own_of(&d), &[]).unwrap();
+    assert!(matches!(edges.as_slice(), [e] if e.is_object()), "the edge left goes with its own angle: {edges:?}");
+    assert_eq!(apply_commands(&app, &d).unwrap_err(), PROFILE_PLAIN_EDGE);
+    // Without its own angle it is one plain edge again.
+    if let Kind::Sheet(Sm::Flange { own, .. }) = &mut d.kind {
+        own.clear();
+    }
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["edges"], json!([[50.0, 0.0, 2.5]]));
+    assert_eq!(c[0].1["profile_sketch"], json!(true));
+}
+
+/// The edge's own angle and height, as the dialog holds them.
+fn own_of(d: &crate::dialogs::Dialog) -> &[(Vec3, String, String)] {
+    match &d.kind {
+        Kind::Sheet(Sm::Flange { own, .. }) => own,
+        _ => &[],
+    }
+}
+
+/// Review of #3516: a ticked Profile Sketch is never dropped for a plain flange. Height From
+/// other than the outer sharp, several edges and further bends each get a message saying what to
+/// change, and with Profile Sketch cleared each makes its plain flange as before.
+#[test]
+fn profile_sketch_is_refused_not_dropped_where_it_cannot_be_made() {
+    let one = [[50.0, 0.0, 2.5]];
+    let two = [[50.0, 0.0, 2.5], [50.0, 60.0, 2.5]];
+    let cases: [(&[[f64; 3]], usize, bool, &str); 3] =
+        [(&one, 1, false, PROFILE_HEIGHT_FROM), (&two, 0, false, PROFILE_ONE_EDGE), (&one, 0, true, PROFILE_NO_BENDS)];
+    for (edges, from, bend, why) in cases {
+        let (mut app, mut d) = profile_dialog(edges, true);
+        if let Kind::Sheet(Sm::Flange { height_from, then, .. }) = &mut d.kind {
+            *height_from = from;
+            if bend {
+                then.push(("45 deg".into(), "10 mm".into(), false));
+            }
+        }
+        assert_eq!(apply_commands(&app, &d).unwrap_err(), why);
+        // Cleared, the plain flange goes as before.
+        if let Kind::Sheet(Sm::Flange { profile_sketch, .. }) = &mut d.kind {
+            *profile_sketch = false;
+        }
+        let c = apply_commands(&app, &d).unwrap();
+        assert!(c[0].1.get("profile_sketch").is_none(), "{}", c[0].1);
+        run_all(&mut app, c);
+        assert!(app.session.model.results.iter().all(|r| r.error.is_none()), "{why}: {:?}", app.session.model.results);
+        assert!(matches!(app.session.doc.features.last().unwrap().kind, FeatureKind::SheetFlange { profile: None, .. }));
+    }
+}
+
+/// Review of #3516: a flange from a profile sketch reopens with Profile Sketch ticked and keeps
+/// its sketch, drawing no other; cleared, the edit sends `profile: null` and the flange becomes a
+/// plain one. An edit of a plain flange offers no Profile Sketch (it can't draw one).
+#[test]
+fn an_edited_flange_keeps_or_clears_its_profile_sketch() {
+    let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    app.run("sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20, "profile_sketch": true, "name": "Lip"})).unwrap();
+    let (lip, sketch) = (feature_named(&app, "Lip"), feature_named(&app, "Lip Profile"));
+    let count = app.session.doc.features.len();
+    let mut e = edit_dialog(&app, lip, None).unwrap();
+    assert!(
+        matches!(&e.kind, Kind::Sheet(Sm::Flange { profile_sketch: true, editing: true, profile: Some(p), .. }) if *p == sketch),
+        "it reopens ticked, with its sketch"
+    );
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    assert_eq!(c[0].1["params"]["profile"], json!(sketch), "{}", c[0].1);
+    assert!(c[0].1["params"].get("profile_sketch").is_none(), "no second sketch: {}", c[0].1);
+    run_all(&mut app, c);
+    assert_eq!(app.session.doc.features.len(), count, "redefined in place, with no sketch drawn");
+    let profile_of = |app: &SolveApp| match app.session.doc.feature(lip).map(|f| &f.kind) {
+        Some(FeatureKind::SheetFlange { profile, .. }) => profile.map(|s| s.0),
+        _ => panic!("not a flange"),
+    };
+    assert_eq!(profile_of(&app), Some(sketch));
+    // Cleared: an explicit null, and the flange is a plain one.
+    if let Kind::Sheet(Sm::Flange { profile_sketch, .. }) = &mut e.kind {
+        *profile_sketch = false;
+    }
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["profile"], Value::Null, "{}", c[0].1);
+    run_all(&mut app, c);
+    assert_eq!(profile_of(&app), None, "the profile is cleared");
+    assert!(app.session.model.results.iter().all(|r| r.error.is_none()), "{:?}", app.session.model.results);
+    // A plain flange reopened: ticking Profile Sketch can't draw one in an edit, and says so.
+    let mut e = edit_dialog(&app, lip, None).unwrap();
+    assert!(matches!(&e.kind, Kind::Sheet(Sm::Flange { profile_sketch: false, editing: true, profile: None, .. })));
+    let c = apply_commands(&app, &e).unwrap();
+    assert!(c[0].1["params"].get("profile").is_none() && c[0].1["params"].get("profile_sketch").is_none(), "{}", c[0].1);
+    if let Kind::Sheet(Sm::Flange { profile_sketch, .. }) = &mut e.kind {
+        *profile_sketch = true;
+    }
+    assert_eq!(apply_commands(&app, &e).unwrap_err(), PROFILE_ONLY_NEW);
+}
+
+/// The window shows Profile Sketch for a new edge flange and for an edited flange that has a
+/// profile, and not for an edited plain flange.
+#[test]
+fn the_flange_window_shows_profile_sketch_where_it_applies() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    h.app.run("sheet.flange", json!({"edges": [[50, 60, 2.5]], "height": 20, "name": "Plain"})).unwrap();
+    h.app.run("sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20, "profile_sketch": true, "name": "Lip"})).unwrap();
+    h.app.session.selection = edge_sel(&h.app.session, Vec3::new(0.0, 30.0, 2.5)).into_iter().collect();
+    h.app.start("sheet.flange");
+    h.frames(6);
+    assert!(h.widget("Profile Sketch").is_some(), "a new edge flange offers it");
+    h.step(&json!({"widget": "Profile Sketch"})).unwrap();
+    h.frames(2);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Sheet(Sm::Flange { profile_sketch: true, .. })), "a click ticks it");
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none());
+    for (name, shown) in [("Lip", true), ("Plain", false)] {
+        let id = h.app.session.doc.find_feature(name).map(|f| f.id).unwrap();
+        h.app.edit_feature(id);
+        h.frames(6);
+        assert_eq!(h.widget("Profile Sketch").is_some(), shown, "{name}");
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_none(), "{name}");
+    }
+}
+
 /// A 100 x 60 sheet with a base flange, and the Press-in Hardware dialog open with a place on its top face.
 fn hardware_dialog_on(place: Option<[f64; 3]>) -> (SolveApp, Dialog) {
     let mut app = plate(crate::ui_kit::LayoutMode::Docked);
@@ -3602,4 +3982,29 @@ fn flange_dialog_passes_picked_body_when_multiple_sheets_share_an_edge() {
         3,
         "flange picked on the translated second occurrence must transform into ChildSheet's definition frame"
     );
+}
+
+/// The window shows no box for an unfold's fixed point, so OK keeps the stored one: a hat's top
+/// stays at z 56 to 58.5, where it was unfolded about.
+#[test]
+fn editing_an_unfold_keeps_its_fixed_point() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    let profile = json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"});
+    app.run("sketch.create", profile).unwrap();
+    app.run("sketch.line", json!({"points": [[-29, 0], [-21.55, 0], [-21.55, 56], [21.55, 56], [21.55, 0], [29, 0]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let hat = json!({"type": "contour", "sketch": "Profile", "curves": ["l1", "l2", "l3", "l4", "l5"], "distance": "40 mm", "flip": true});
+    app.run("sheet.flange", hat).unwrap();
+    let id = app.run("sheet.unfold", json!({"fixed": [0, 0, 58.5]})).unwrap()["feature"].as_u64().unwrap();
+    let before = app.session.doc.feature(id).unwrap().kind.clone();
+    let flat = app.session.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"].clone();
+    assert!((flat["max"][2].as_f64().unwrap_or(0.0) - 58.5).abs() < 1e-6, "{flat}");
+    let d = edit_dialog(&app, id, None).unwrap();
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
+    assert_eq!(app.session.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"], flat);
+    // A script's `fixed: null` still takes it away.
+    app.run("timeline.redefine", json!({"feature": id, "command": "sheet.unfold", "params": {"fixed": null}})).unwrap();
+    assert_ne!(app.session.doc.feature(id).unwrap().kind, before);
 }

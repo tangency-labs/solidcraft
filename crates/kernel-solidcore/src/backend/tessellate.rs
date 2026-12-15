@@ -14,3 +14,22 @@ impl Tessellate for Solidcore {
         solidcore_tess::triangulate_union(regions).map_err(|e| TessRefused(e.to_string()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_adapters_fills_are_solidcore_tess() {
+        let square = vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+        let hole = vec![[1.0, 1.0], [1.0, 2.0], [2.0, 2.0], [2.0, 1.0]];
+        let loops = vec![square.clone(), hole];
+        assert_eq!(Solidcore.triangulate_planar(&loops).ok(), solidcore_tess::triangulate_planar(&loops).ok());
+        let other = vec![[3.0, 0.0], [6.0, 0.0], [6.0, 3.0], [3.0, 3.0]];
+        let regions = vec![vec![square], vec![other]];
+        assert_eq!(Solidcore.triangulate_union(&regions).ok(), solidcore_tess::triangulate_union(&regions).ok());
+        // a refusal carries solidcore's words whole
+        let words = solidcore_tess::triangulate_planar(&[]).unwrap_err().to_string();
+        assert_eq!(Solidcore.triangulate_planar(&[]), Err(TessRefused(words)));
+    }
+}

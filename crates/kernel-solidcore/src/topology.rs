@@ -8,455 +8,21 @@
 //! is the name the record would give, whichever kernel holds the body and however it orders its
 //! lists.
 
+use solidcore_record::brep::history::{EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
 use std::collections::HashMap;
 
-use solidcore_record::brep::history::{EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
-use solidcore_record::brep::{self, Brep};
-use solidcraft_kernel_api::{HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldRegion, HeldShell, HeldTopology};
+use solidcraft_kernel_api::HeldHistory;
 
 use crate::{KernelError, Result};
 
-/// A body's topology in canonical indices: each face's loops, each edge's vertices and the
-/// places it is used. No geometry.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Topology {
-    /// Per face, its loops in stored order.
-    pub faces: Vec<Vec<TopoLoop>>,
-    /// Per edge, its vertices and its uses.
-    pub edges: Vec<TopoEdge>,
-    /// How many vertices the body has.
-    pub vertices: usize,
-    /// How many bounded material regions (lumps) the body has: regions past the infinite one
-    /// that are not voids.
-    pub material_regions: usize,
-    /// How many shells the body has, of every kind, in every region.
-    pub shells: usize,
-    /// How many of them are shells of faces (not a wire or a lone vertex).
-    pub face_shells: usize,
-}
-
-/// A face's loop in canonical indices.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TopoLoop {
-    /// Edges in order round the loop, each with whether the loop runs along it.
-    Edges(Vec<(u32, bool)>),
-    /// One vertex.
-    Vertex(u32),
-}
-
-/// An edge in canonical indices.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TopoEdge {
-    /// Its start and end vertices.
-    pub vertices: [u32; 2],
-    /// Where loops use it: face, loop and position in the loop, in the order the canonical walk
-    /// meets them.
-    pub uses: Vec<TopoUse>,
-}
-
-/// One place a loop uses an edge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TopoUse {
-    pub face: u32,
-    pub r#loop: u32,
-    pub position: u32,
-}
-
-/// The canonical index of each of a kernel's ids ([`canonical`]), and the kernel's id of each
-/// canonical index.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Numbering {
-    pub faces: HashMap<u64, u32>,
-    pub edges: HashMap<u64, u32>,
-    pub vertices: HashMap<u64, u32>,
-    /// Per canonical face index, the kernel's id of the face.
-    pub face_ids: Vec<u64>,
-    /// Per canonical edge index, the kernel's id of the edge.
-    pub edge_ids: Vec<u64>,
-    /// Per canonical vertex index, the kernel's id of the vertex.
-    pub vertex_ids: Vec<u64>,
-}
-
-impl Numbering {
-    /// The kernel's id of canonical face `face`; `None` past the body's faces.
-    pub fn face_id(&self, face: usize) -> Option<u64> {
-        self.face_ids.get(face).copied()
-    }
-
-    /// The kernel's id of canonical edge `edge`; `None` past the body's edges.
-    pub fn edge_id(&self, edge: usize) -> Option<u64> {
-        self.edge_ids.get(edge).copied()
-    }
-
-    /// The kernel's id of canonical vertex `vertex`; `None` past the body's vertices.
-    pub fn vertex_id(&self, vertex: usize) -> Option<u64> {
-        self.vertex_ids.get(vertex).copied()
-    }
-}
-
-/// Numbers in order of first appearance.
-struct Order {
-    of: HashMap<u64, u32>,
-    walked: Vec<u64>,
-}
-
-impl Order {
-    fn new() -> Order {
-        Order { of: HashMap::new(), walked: Vec::new() }
-    }
-
-    fn meet(&mut self, id: u64) -> Result<()> {
-        if !self.of.contains_key(&id) {
-            let next = u32::try_from(self.walked.len()).map_err(|_| bad("more items than an index holds"))?;
-            self.of.insert(id, next);
-            self.walked.push(id);
-        }
-        Ok(())
-    }
-
-    fn index(&self, id: u64, what: &str) -> Result<u32> {
-        self.of.get(&id).copied().ok_or_else(|| bad(&format!("the walk does not reach {what} {id}")))
-    }
-}
+/// The walk into canonical order and the topology it gives: kernel-api's, under the paths the
+/// adapter always used.
+pub use solidcraft_kernel_api::topology::{
+    BodyTopology, Numbering, TopoEdge, TopoLoop, TopoUse, Topology, TopologyError, Uses, canonical, of_record, record_topology,
+};
 
 fn bad(what: &str) -> KernelError {
     KernelError::Invalid(format!("a held body's topology: {what}"))
-}
-
-/// `t` numbered into canonical order: the topology in canonical indices, and the index of each
-/// of the kernel's ids. An error names what does not hold: an id listed twice, a face, edge or
-/// vertex used but not listed, or one listed that the walk does not reach.
-pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering)> {
-    let faces: HashMap<u64, &HeldFace> = unique(t.faces.iter().map(|f| (f.id, f)), "face")?;
-    let edges: HashMap<u64, &HeldEdge> = unique(t.edges.iter().map(|e| (e.id, e)), "edge")?;
-
-    // Faces in order of first appearance, walking regions, shells, oriented faces; each face
-    // walked backwards when it is first met reversed.
-    let mut face_order = Order::new();
-    let mut backwards = HashMap::new();
-    for shell in t.regions.iter().flat_map(|r: &HeldRegion| &r.shells) {
-        if let HeldShell::Faces { faces: oriented, .. } = shell {
-            for &(id, forward) in oriented {
-                if !faces.contains_key(&id) {
-                    return Err(bad(&format!("a shell uses face {id}, which is not listed")));
-                }
-                backwards.entry(id).or_insert(!forward);
-                face_order.meet(id)?;
-            }
-        }
-    }
-    if face_order.walked.len() != faces.len() {
-        return Err(bad("a face no shell uses"));
-    }
-
-    // Edges in order of first appearance, walking faces, loops in stored order, oriented edges
-    // (from the last to the first in a face walked backwards), then wires walking shells.
-    let mut edge_order = Order::new();
-    for id in &face_order.walked {
-        let back = backwards.get(id).copied().unwrap_or(false);
-        for l in faces.get(id).map(|f| f.loops.as_slice()).unwrap_or_default() {
-            if let HeldLoop::Edges(list) = l {
-                let mut walk: Vec<u64> = list.iter().map(|&(e, _)| e).collect();
-                if back {
-                    walk.reverse();
-                }
-                for e in walk {
-                    edge_order.meet(e)?;
-                }
-            }
-        }
-    }
-    for shell in t.regions.iter().flat_map(|r| &r.shells) {
-        let wires = match shell {
-            HeldShell::Faces { wires, .. } => wires.as_slice(),
-            HeldShell::Wire { edges } => edges.as_slice(),
-            HeldShell::Vertex { .. } => &[],
-        };
-        for &e in wires {
-            edge_order.meet(e)?;
-        }
-    }
-    for &e in &edge_order.walked {
-        if !edges.contains_key(&e) {
-            return Err(bad(&format!("a loop or wire uses edge {e}, which is not listed")));
-        }
-    }
-    if edge_order.walked.len() != edges.len() {
-        return Err(bad("an edge no loop or wire uses"));
-    }
-
-    // Vertices in order of first appearance, walking edges (start, then end), then vertex loops
-    // walking faces and loops, then vertex shells.
-    let mut vertex_order = Order::new();
-    for e in &edge_order.walked {
-        for &v in edges.get(e).map(|e| e.vertices.as_slice()).unwrap_or_default() {
-            vertex_order.meet(v)?;
-        }
-    }
-    for id in &face_order.walked {
-        for l in faces.get(id).map(|f| f.loops.as_slice()).unwrap_or_default() {
-            if let HeldLoop::Vertex(v) = l {
-                vertex_order.meet(*v)?;
-            }
-        }
-    }
-    for shell in t.regions.iter().flat_map(|r| &r.shells) {
-        if let HeldShell::Vertex { vertex } = shell {
-            vertex_order.meet(*vertex)?;
-        }
-    }
-
-    // Each shell once: one shell bounds the regions on both its sides, so it is listed in each,
-    // and is told by the least face, edge or vertex id it holds, whatever order each listing
-    // gives them in (a face, an edge or a vertex belongs to one shell).
-    let shells: std::collections::HashSet<(u8, Option<u64>)> = t
-        .regions
-        .iter()
-        .flat_map(|r| &r.shells)
-        .map(|s| match s {
-            HeldShell::Faces { faces, wires } => (0, faces.iter().map(|f| f.0).min().or_else(|| wires.iter().copied().min())),
-            HeldShell::Wire { edges } => (1, edges.iter().copied().min()),
-            HeldShell::Vertex { vertex } => (2, Some(*vertex)),
-        })
-        .collect();
-    let mut topology = Topology {
-        faces: Vec::with_capacity(face_order.walked.len()),
-        edges: Vec::with_capacity(edge_order.walked.len()),
-        vertices: vertex_order.walked.len(),
-        material_regions: t.regions.iter().skip(1).filter(|r| !r.void).count(),
-        shells: shells.len(),
-        face_shells: shells.iter().filter(|(kind, _)| *kind == 0).count(),
-    };
-    for e in &edge_order.walked {
-        let held = edges.get(e).ok_or_else(|| bad("an edge lost"))?;
-        let vertices = [vertex_order.index(held.vertices[0], "vertex")?, vertex_order.index(held.vertices[1], "vertex")?];
-        topology.edges.push(TopoEdge { vertices, uses: Vec::new() });
-    }
-    for (f, id) in face_order.walked.iter().enumerate() {
-        let face = u32::try_from(f).map_err(|_| bad("more faces than an index holds"))?;
-        let back = backwards.get(id).copied().unwrap_or(false);
-        let mut loops = Vec::new();
-        for (l, held) in faces.get(id).map(|f| f.loops.as_slice()).unwrap_or_default().iter().enumerate() {
-            let r#loop = u32::try_from(l).map_err(|_| bad("more loops than an index holds"))?;
-            loops.push(match held {
-                HeldLoop::Edges(list) => {
-                    let mut out = Vec::with_capacity(list.len());
-                    for &(e, forward) in list {
-                        out.push((edge_order.index(e, "edge")?, forward));
-                    }
-                    // An edge's uses are listed as the walk meets them: backwards round a face
-                    // walked backwards.
-                    let mut at: Vec<usize> = (0..out.len()).collect();
-                    if back {
-                        at.reverse();
-                    }
-                    for p in at {
-                        let position = u32::try_from(p).map_err(|_| bad("a loop longer than an index holds"))?;
-                        if let Some(te) = out.get(p).and_then(|&(edge, _)| topology.edges.get_mut(edge as usize)) {
-                            te.uses.push(TopoUse { face, r#loop, position });
-                        }
-                    }
-                    TopoLoop::Edges(out)
-                }
-                HeldLoop::Vertex(v) => TopoLoop::Vertex(vertex_order.index(*v, "vertex")?),
-            });
-        }
-        topology.faces.push(loops);
-    }
-    Ok((
-        topology,
-        Numbering {
-            faces: face_order.of,
-            edges: edge_order.of,
-            vertices: vertex_order.of,
-            face_ids: face_order.walked,
-            edge_ids: edge_order.walked,
-            vertex_ids: vertex_order.walked,
-        },
-    ))
-}
-
-/// A body's topology as naming reads it ([`crate::Body::topology`]): the record's, borrowed,
-/// for a body solidcore holds (or another kernel's that gives no topology: that read is counted),
-/// or the one its kernel gave, numbered into canonical order ([`canonical`]). The same faces,
-/// edges, vertices and uses in the same order either way, so a name built on it is the same.
-#[derive(Clone, Copy, Debug)]
-pub enum BodyTopology<'a> {
-    Record(&'a Brep),
-    Held(&'a Topology),
-}
-
-/// One edge's uses ([`BodyTopology::edge_uses`]), in the record's order.
-#[derive(Clone, Debug)]
-pub enum Uses<'a> {
-    Record(std::slice::Iter<'a, brep::EdgeUseRef>),
-    Held(std::slice::Iter<'a, TopoUse>),
-}
-
-impl Iterator for Uses<'_> {
-    type Item = TopoUse;
-
-    fn next(&mut self) -> Option<TopoUse> {
-        match self {
-            Uses::Record(it) => it.next().map(|u| TopoUse { face: u.face, r#loop: u.r#loop, position: u.position }),
-            Uses::Held(it) => it.next().copied(),
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match self {
-            Uses::Record(it) => it.size_hint(),
-            Uses::Held(it) => it.size_hint(),
-        }
-    }
-}
-
-impl ExactSizeIterator for Uses<'_> {}
-
-impl<'a> BodyTopology<'a> {
-    /// How many faces.
-    pub fn face_count(self) -> usize {
-        match self {
-            BodyTopology::Record(r) => r.faces.len(),
-            BodyTopology::Held(t) => t.faces.len(),
-        }
-    }
-
-    /// How many edges.
-    pub fn edge_count(self) -> usize {
-        match self {
-            BodyTopology::Record(r) => r.edges.len(),
-            BodyTopology::Held(t) => t.edges.len(),
-        }
-    }
-
-    /// How many vertices.
-    pub fn vertex_count(self) -> usize {
-        match self {
-            BodyTopology::Record(r) => r.vertices.len(),
-            BodyTopology::Held(t) => t.vertices,
-        }
-    }
-
-    /// How many bounded material regions (lumps): regions past the infinite one that are not
-    /// voids.
-    pub fn material_region_count(self) -> usize {
-        match self {
-            BodyTopology::Record(r) => r.material_regions().len(),
-            BodyTopology::Held(t) => t.material_regions,
-        }
-    }
-
-    /// How many shells, of every kind.
-    pub fn shell_count(self) -> usize {
-        match self {
-            BodyTopology::Record(r) => r.shells.len(),
-            BodyTopology::Held(t) => t.shells,
-        }
-    }
-
-    /// How many shells of faces (not a wire or a lone vertex).
-    pub fn face_shell_count(self) -> usize {
-        match self {
-            BodyTopology::Record(r) => r.shells.iter().filter(|s| matches!(s, brep::Shell::Faces { .. })).count(),
-            BodyTopology::Held(t) => t.face_shells,
-        }
-    }
-
-    /// How many places round the faces' loops there are, over every face: each edge of an edge
-    /// loop, and one for a loop of one vertex.
-    pub fn loop_places(self) -> usize {
-        match self {
-            BodyTopology::Record(r) => {
-                r.faces.iter().flat_map(|f| &f.loops).map(|l| if let brep::Loop::Edges { edges } = l { edges.len() } else { 1 }).sum()
-            }
-            BodyTopology::Held(t) => t.faces.iter().flatten().map(|l| if let TopoLoop::Edges(edges) = l { edges.len() } else { 1 }).sum(),
-        }
-    }
-
-    /// Edge `e`'s uses: face, loop and position of each, the primary use first. `None` past the
-    /// edges.
-    pub fn edge_uses(self, e: usize) -> Option<Uses<'a>> {
-        match self {
-            BodyTopology::Record(r) => r.edges.get(e).map(|e| Uses::Record(e.uses.iter())),
-            BodyTopology::Held(t) => t.edges.get(e).map(|e| Uses::Held(e.uses.iter())),
-        }
-    }
-
-    /// Edge `e`'s start and end vertices.
-    pub fn edge_vertices(self, e: usize) -> Option<[u32; 2]> {
-        match self {
-            BodyTopology::Record(r) => r.edges.get(e).map(|e| e.vertices),
-            BodyTopology::Held(t) => t.edges.get(e).map(|e| e.vertices),
-        }
-    }
-
-    /// The faces of edge `e`'s two uses, in use order, when it has exactly two; `None` for a
-    /// wire, boundary or non-manifold edge, or past the edges.
-    pub fn edge_face_pair(self, e: usize) -> Option<[u32; 2]> {
-        let mut uses = self.edge_uses(e)?;
-        if uses.len() != 2 {
-            return None;
-        }
-        Some([uses.next()?.face, uses.next()?.face])
-    }
-
-    /// Face `f`'s edge loops in stored order, each its edges in order round it with whether the
-    /// loop runs along each; a loop of one vertex is left out. `None` past the faces.
-    pub fn face_edge_loops(self, f: usize) -> Option<Vec<Vec<(u32, bool)>>> {
-        match self {
-            BodyTopology::Record(r) => Some(
-                r.faces
-                    .get(f)?
-                    .loops
-                    .iter()
-                    .filter_map(|l| match l {
-                        brep::Loop::Edges { edges } => Some(edges.iter().map(|u| (u.edge, u.forward)).collect()),
-                        brep::Loop::Vertex { .. } => None,
-                    })
-                    .collect(),
-            ),
-            BodyTopology::Held(t) => Some(
-                t.faces
-                    .get(f)?
-                    .iter()
-                    .filter_map(|l| match l {
-                        TopoLoop::Edges(edges) => Some(edges.clone()),
-                        TopoLoop::Vertex(_) => None,
-                    })
-                    .collect(),
-            ),
-        }
-    }
-
-    /// Face `f`'s loops in stored order, a loop of one vertex included. `None` past the faces.
-    pub fn face_loops(self, f: usize) -> Option<Vec<TopoLoop>> {
-        match self {
-            BodyTopology::Record(r) => Some(
-                r.faces
-                    .get(f)?
-                    .loops
-                    .iter()
-                    .map(|l| match l {
-                        brep::Loop::Edges { edges } => TopoLoop::Edges(edges.iter().map(|u| (u.edge, u.forward)).collect()),
-                        brep::Loop::Vertex { vertex } => TopoLoop::Vertex(*vertex),
-                    })
-                    .collect(),
-            ),
-            BodyTopology::Held(t) => t.faces.get(f).cloned(),
-        }
-    }
-
-    /// The faces edge `e` bounds: each once, in the order of its uses. Empty past the edges.
-    pub fn edge_faces(self, e: usize) -> Vec<usize> {
-        let mut faces: Vec<usize> = Vec::with_capacity(2);
-        for u in self.edge_uses(e).into_iter().flatten() {
-            if !faces.contains(&(u.face as usize)) {
-                faces.push(u.face as usize);
-            }
-        }
-        faces
-    }
 }
 
 /// A held body's history ([`HeldHistory`]) in canonical indices: each face and edge of the body
@@ -467,7 +33,18 @@ impl<'a> BodyTopology<'a> {
 /// the topology does not have or one it has that the history leaves out, an origin on an
 /// operand past the operands or on an id its operand does not have. What it gives is checked as
 /// every history is ([`crate::history::BodyHistory::check`]) by whoever keeps it.
-pub fn renumber_history(h: &HeldHistory, result: &Numbering, topology: BodyTopology<'_>, operands: &[Option<&Numbering>]) -> Result<History> {
+///
+/// A history that names faces only (no edge at all, of a body that has edges) gets each edge's
+/// origins from the faces on each side ([`edge_origins_from_faces`]), read over the operands'
+/// topologies (`operand_topologies`, canonical, as the operands' records number them; `None`
+/// where it is not known).
+pub fn renumber_history(
+    h: &HeldHistory,
+    result: &Numbering,
+    topology: BodyTopology<'_>,
+    operands: &[Option<&Numbering>],
+    operand_topologies: &[Option<BodyTopology<'_>>],
+) -> Result<History> {
     if operands.len() != h.operands {
         return Err(bad(&format!("a history over {} operands, given {}", h.operands, operands.len())));
     }
@@ -502,6 +79,15 @@ pub fn renumber_history(h: &HeldHistory, result: &Numbering, topology: BodyTopol
     }
     let faces = faces.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| bad("the history leaves a face out"))?;
 
+    if h.edges.is_empty() && topology.edge_count() > 0 {
+        let meets: Vec<HashMap<[usize; 2], Vec<usize>>> = operand_topologies.iter().map(|t| t.map(face_pairs).unwrap_or_default()).collect();
+        let together = face_pairs(topology);
+        let edges = (0..topology.edge_count())
+            .map(|e| EdgeProv { faces: topology.edge_faces(e), origins: edge_origins_from_faces(&faces, topology, &together, &meets, e) })
+            .collect();
+        return Ok(History { operands: h.operands, faces, edges });
+    }
+
     let mut edges: Vec<Option<Vec<EdgeOrigin>>> = vec![None; topology.edge_count()];
     for (id, origins) in &h.edges {
         let at = result.edges.get(id).ok_or_else(|| bad(&format!("the history names edge {id}, which the topology does not have")))?;
@@ -529,89 +115,56 @@ pub fn renumber_history(h: &HeldHistory, result: &Numbering, topology: BodyTopol
     Ok(History { operands: h.operands, faces, edges })
 }
 
-/// `items` by id, an error when an id is listed twice.
-fn unique<'a, T>(items: impl Iterator<Item = (u64, &'a T)>, what: &str) -> Result<HashMap<u64, &'a T>> {
-    let mut out = HashMap::new();
-    for (id, item) in items {
-        if out.insert(id, item).is_some() {
-            return Err(bad(&format!("{what} {id} is listed twice")));
+/// The faces of edge `e` of `topology`'s two uses, lower index first: the same face twice for a
+/// seam (two uses on one face). `None` for an edge without exactly two uses: a sheet's open
+/// boundary (one use) is not a seam, and neither is a wire or a non-manifold edge.
+fn sides(topology: BodyTopology<'_>, e: usize) -> Option<[usize; 2]> {
+    let [f, g] = topology.edge_face_pair(e)?.map(|f| f as usize);
+    Some([f.min(g), f.max(g)])
+}
+
+/// Each pair of faces of `topology` that meet ([`sides`]), and the edges they meet along.
+fn face_pairs(topology: BodyTopology<'_>) -> HashMap<[usize; 2], Vec<usize>> {
+    let mut pairs: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    for e in 0..topology.edge_count() {
+        if let Some(pair) = sides(topology, e) {
+            pairs.entry(pair).or_default().push(e);
         }
     }
-    Ok(out)
+    pairs
 }
 
-/// A record's topology as a kernel would give it, its ids the record's own indices: what the
-/// loopback kernel answers ([`crate::loopback`]), and what the walk is checked against.
-pub fn of_record(r: &Brep) -> HeldTopology {
-    let id = |i: u32| u64::from(i);
-    let regions = r
-        .regions
-        .iter()
-        .map(|region| HeldRegion {
-            void: region.void,
-            shells: region
-                .shells
-                .iter()
-                .filter_map(|&s| r.shells.get(s as usize))
-                .map(|shell| match shell {
-                    brep::Shell::Faces { faces, wires } => HeldShell::Faces {
-                        faces: faces.iter().map(|f| (id(f.face), f.forward)).collect(),
-                        wires: wires.iter().map(|&e| id(e)).collect(),
-                    },
-                    brep::Shell::Wire { edges } => HeldShell::Wire { edges: edges.iter().map(|&e| id(e)).collect() },
-                    brep::Shell::Vertex { vertex } => HeldShell::Vertex { vertex: id(*vertex) },
-                })
-                .collect(),
-        })
-        .collect();
-    let faces = r
-        .faces
-        .iter()
-        .zip(0u64..)
-        .map(|(f, i)| HeldFace {
-            id: i,
-            loops: f
-                .loops
-                .iter()
-                .map(|l| match l {
-                    brep::Loop::Edges { edges } => HeldLoop::Edges(edges.iter().map(|e| (id(e.edge), e.forward)).collect()),
-                    brep::Loop::Vertex { vertex } => HeldLoop::Vertex(id(*vertex)),
-                })
-                .collect(),
-        })
-        .collect();
-    let edges = r.edges.iter().zip(0u64..).map(|(e, i)| HeldEdge { id: i, vertices: e.vertices.map(id) }).collect();
-    HeldTopology { regions, faces, edges }
-}
-
-/// A record's topology in its own indices, as [`canonical`] gives a held body's.
-pub fn record_topology(r: &Brep) -> Topology {
-    Topology {
-        faces: r
-            .faces
-            .iter()
-            .map(|f| {
-                f.loops
-                    .iter()
-                    .map(|l| match l {
-                        brep::Loop::Edges { edges } => TopoLoop::Edges(edges.iter().map(|e| (e.edge, e.forward)).collect()),
-                        brep::Loop::Vertex { vertex } => TopoLoop::Vertex(*vertex),
-                    })
-                    .collect()
-            })
-            .collect(),
-        edges: r
-            .edges
-            .iter()
-            .map(|e| TopoEdge {
-                vertices: e.vertices,
-                uses: e.uses.iter().map(|u| TopoUse { face: u.face, r#loop: u.r#loop, position: u.position }).collect(),
-            })
-            .collect(),
-        vertices: r.vertices.len(),
-        material_regions: r.material_regions().len(),
-        shells: r.shells.len(),
-        face_shells: r.shells.iter().filter(|s| matches!(s, brep::Shell::Faces { .. })).count(),
+/// The origins of edge `e` of a body whose history names its faces only (`faces`, in canonical
+/// indices), read from the faces on each side of it ([`sides`]), as solidcore's own operations
+/// give them: where the two faces each come from one face of the same operand, and those two met
+/// along exactly one edge there (`meets`: each operand's [`face_pairs`]; a seam of one face is
+/// its own pair), and `e` is the only edge between its two faces in the result (`together`: the
+/// result's [`face_pairs`]; two faces that meet again elsewhere after the operation would both
+/// carry the one edge), that edge carried on; else, where the two sides have different origins, the
+/// meeting of those sides ([`EdgeOrigin::meet`]); else none (a split line between two pieces of
+/// one face, a sheet's open boundary, an edge on more than two faces). A kernel whose history names faces and not edges
+/// gets its edges named this way.
+fn edge_origins_from_faces(
+    faces: &[FaceProv],
+    topology: BodyTopology<'_>,
+    together: &HashMap<[usize; 2], Vec<usize>>,
+    meets: &[HashMap<[usize; 2], Vec<usize>>],
+    e: usize,
+) -> Vec<EdgeOrigin> {
+    let Some([f, g]) = sides(topology, e) else { return Vec::new() };
+    let (Some(a), Some(b)) = (faces.get(f), faces.get(g)) else { return Vec::new() };
+    let alone = together.get(&[f, g]).is_some_and(|edges| edges.len() == 1);
+    if alone
+        && let ([FaceOrigin::Face { operand, face: fa }], [FaceOrigin::Face { operand: other, face: fb }]) = (&a.origins[..], &b.origins[..])
+        && operand == other
+        && (fa != fb || f == g)
+        && let Some([edge]) = meets.get(*operand).and_then(|m| m.get(&[*fa.min(fb), *fa.max(fb)])).map(Vec::as_slice)
+    {
+        return vec![EdgeOrigin::Edge { operand: *operand, edge: *edge }];
+    }
+    match (Side::new(a.origins.iter().copied()), Side::new(b.origins.iter().copied())) {
+        (Some(a), Some(b)) if a != b => vec![EdgeOrigin::meet(a, b)],
+        _ => Vec::new(),
     }
 }
 
@@ -619,6 +172,8 @@ pub fn record_topology(r: &Brep) -> Topology {
 mod tests {
     use super::*;
     use solidcore_record::Vec3;
+    use solidcore_record::brep::Brep;
+    use solidcraft_kernel_api::{HeldEdge, HeldFace, HeldLoop, HeldRegion, HeldShell, HeldTopology};
 
     /// `t` as another kernel might give it: its own ids (not the record's indices) and its lists
     /// in another order.
@@ -690,6 +245,112 @@ mod tests {
             assert_eq!(numbering.edges.len(), record.edges.len(), "{what}");
             assert_eq!(numbering.vertices.len(), record.vertices.len(), "{what}");
         }
+    }
+
+    /// A history that names faces only gets its edges from the faces on each side: for a drilled
+    /// box, exactly the edge origins solidcore's own cut gives (the box's edges carried on, the
+    /// hole's rims where the cylinder meets the box's faces, the cylinder's seam carried on).
+    #[test]
+    fn a_history_of_faces_only_gets_its_edges_from_the_faces_either_side() {
+        let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let tool = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let told = drilled.history().expect("a cut's history").clone();
+        let given =
+            HeldHistory { operands: 2, faces: told.faces.iter().enumerate().map(|(f, prov)| (f as u64, prov.clone())).collect(), edges: Vec::new() };
+        let (_, result) = canonical(&of_record(drilled.record())).unwrap();
+        let derived = renumber_history(&given, &result, drilled.topology(), &[None, None], &[Some(boxed.topology()), Some(tool.topology())]).unwrap();
+        assert_eq!(derived.faces, told.faces);
+        assert_eq!(derived.edges, told.edges);
+        // With the operands' topologies unknown, no edge is carried on: each is where its sides meet.
+        let blind = renumber_history(&given, &result, drilled.topology(), &[None, None], &[None, None]).unwrap();
+        assert!(blind.edges.iter().flat_map(|e| &e.origins).all(|o| matches!(o, EdgeOrigin::Meet { .. })));
+        // A history that names some edges and leaves others out is still refused.
+        let partial = HeldHistory { edges: vec![(0, Vec::new())], ..given };
+        assert!(renumber_history(&partial, &result, drilled.topology(), &[None, None], &[None, None]).is_err());
+    }
+
+    /// Two result edges between the same two faces do not both carry the one edge their origin
+    /// faces met along: a D-shaped slab's flat and curved walls meet twice, so with those walls
+    /// coming from two faces of a box that meet along one edge, both their edges are meetings.
+    #[test]
+    fn two_edges_between_one_pair_of_faces_are_meetings_not_one_edge_twice() {
+        use solidcore_record::brep::history::Change;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let d = Loop2 {
+            segs: vec![
+                Seg2::Arc { center: Vec2::ZERO, radius: 5.0, start: 0.0, sweep: std::f64::consts::PI },
+                Seg2::Line { a: Vec2::new(-5.0, 0.0), b: Vec2::new(5.0, 0.0) },
+            ],
+        };
+        let slab = crate::extrude(&Plane::XY, &[Region2 { outer: d, holes: vec![] }], 0.0, 10.0).unwrap().pop().unwrap();
+        let st = slab.topology();
+        // The slab's flat and curved walls: the one pair of its faces that meet twice.
+        let twice_met: Vec<([usize; 2], Vec<usize>)> = face_pairs(st).into_iter().filter(|(_, edges)| edges.len() == 2).collect();
+        let [([flat, curved], twice)] = &twice_met[..] else { panic!("one pair of faces meeting twice: {twice_met:?}") };
+        let (flat, curved, twice) = (*flat, *curved, twice.clone());
+        // Two box faces that meet along one edge, and the rest for the slab's other faces.
+        let bt = boxed.topology();
+        let [x, y] = bt.edge_faces(0)[..] else { panic!("a box edge between two faces") };
+        let mut others = (0..bt.face_count()).filter(|f| *f != x && *f != y);
+        let given = HeldHistory {
+            operands: 1,
+            faces: (0..st.face_count())
+                .map(|f| {
+                    let from = if f == flat {
+                        x
+                    } else if f == curved {
+                        y
+                    } else {
+                        others.next().unwrap()
+                    };
+                    (f as u64, FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: from }], change: Change::Modified })
+                })
+                .collect(),
+            edges: Vec::new(),
+        };
+        let (_, result) = canonical(&of_record(slab.record())).unwrap();
+        let derived = renumber_history(&given, &result, st, &[None], &[Some(bt)]).unwrap();
+        for e in twice {
+            assert!(matches!(derived.edges[e].origins[..], [EdgeOrigin::Meet { .. }]), "edge {e}: {:?}", derived.edges[e].origins);
+        }
+    }
+
+    /// A sheet's open boundary is not a seam: in a cylindrical sheet's face-only history its seam
+    /// (two uses on the one face) carries the seam it came from, and its two rims (one use each)
+    /// carry nothing, rather than three edges read as seams of one face.
+    #[test]
+    fn a_sheets_open_rims_are_not_seams_and_its_seam_keeps_its_origin() {
+        use solidcore_record::brep::history::Change;
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let circle = vec![Seg2::Arc { center: Vec2::ZERO, radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }];
+        let sheet = crate::surfaces::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        let st = sheet.topology();
+        let given = HeldHistory {
+            operands: 1,
+            faces: (0..st.face_count())
+                .map(|f| (f as u64, FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: f }], change: Change::Modified }))
+                .collect(),
+            edges: Vec::new(),
+        };
+        let (_, result) = canonical(&of_record(sheet.record())).unwrap();
+        let derived = renumber_history(&given, &result, st, &[None], &[Some(st)]).unwrap();
+        let (mut seams, mut rims) = (0, 0);
+        for e in 0..st.edge_count() {
+            match st.edge_face_pair(e) {
+                Some([f, g]) if f == g => {
+                    seams += 1;
+                    assert_eq!(derived.edges[e].origins, vec![EdgeOrigin::Edge { operand: 0, edge: e }], "seam {e}");
+                }
+                None => {
+                    rims += 1;
+                    assert!(derived.edges[e].origins.is_empty(), "rim {e}: {:?}", derived.edges[e].origins);
+                }
+                Some(_) => {}
+            }
+        }
+        assert!(seams >= 1 && rims >= 2, "{seams} seams, {rims} rims");
     }
 
     /// A kernel that gives a record's topology in its own ids and order, and the record only

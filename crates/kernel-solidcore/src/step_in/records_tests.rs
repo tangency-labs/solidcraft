@@ -4,7 +4,7 @@
 //! broken one fails its import with the reason, never a panic.
 
 use super::super::{IDENTITY, StepMetadata, StepNode, step_import};
-use super::{ImportRecords, RecordBody, RecordMesh, SharedRecords, records_import, records_noted, records_text};
+use super::{ImportRecords, RecordBody, RecordMesh, SharedRecords, records_digest, records_import, records_noted, records_text};
 use crate::measure;
 use solidcore_record::brep::{self, Brep};
 
@@ -34,6 +34,7 @@ fn kept(text: &str) -> ImportRecords {
         .collect();
     let tree = vec![StepNode {
         name: "part".into(),
+        occurrence: None,
         transform: IDENTITY,
         metadata: StepMetadata::default(),
         bodies: (0..bodies.len()).collect(),
@@ -220,7 +221,7 @@ fn a_copy_of_nothing_it_can_use_is_left_out_with_why() {
         (vec![records.bodies[0].clone(), copy(usize::MAX)], "does not come before it"),
     ] {
         let n = bodies.len();
-        let r = ImportRecords { bodies, tree: Vec::new(), ..records.clone() };
+        let r = ImportRecords::new(bodies, Vec::new(), records.warnings.clone(), records.system.clone());
         let imp = records_import(&r).unwrap();
         assert!(imp.warnings.iter().any(|w| w.contains(why)), "{why}: {:?}", imp.warnings);
         assert!(!imp.bodies.is_empty() && imp.bodies.len() < n, "{why}: {}", imp.bodies.len());
@@ -230,14 +231,14 @@ fn a_copy_of_nothing_it_can_use_is_left_out_with_why() {
     if let Some(b) = broken.brep.as_mut() {
         b.edges.clear();
     }
-    let r = ImportRecords { bodies: vec![broken, copy(0)], tree: Vec::new(), ..records.clone() };
+    let r = ImportRecords::new(vec![broken, copy(0)], Vec::new(), records.warnings.clone(), records.system.clone());
     let imp = records_import(&r).unwrap();
     assert!(imp.bodies.is_empty() && imp.warnings.iter().any(|w| w.contains("was not imported")), "{:?}", imp.warnings);
     // A copy of an original whose own placement is refused still comes in where it is placed,
     // the part counted once.
     let mut unplaced = records.bodies[0].clone();
     unplaced.placement = Some([[f64::NAN; 4]; 4]);
-    let r = ImportRecords { bodies: vec![unplaced, copy(0)], tree: Vec::new(), ..records.clone() };
+    let r = ImportRecords::new(vec![unplaced, copy(0)], Vec::new(), records.warnings.clone(), records.system.clone());
     let imp = records_import(&r).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     assert!(imp.warnings.iter().any(|w| w.contains("not finite")), "{:?}", imp.warnings);
@@ -467,7 +468,7 @@ fn shared_records_wire_compatible_and_ptr_eq_short_circuit() {
     assert_ne!(nan_a, nan_b);
 }
 
-/// The zero-allocation streaming digest on [`ImportRecords`] matches
+/// The zero-allocation streaming digest of [`ImportRecords`] ([`records_digest`]) matches
 /// `text_key(&serde_json::to_string(r))` and SHA-256 of the serialised bytes bit-for-bit, caches
 /// lazily, starts fresh on [`Clone`], and refreshes after [`ImportRecords::invalidate_digest`].
 #[test]
@@ -515,17 +516,17 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
     let (want_hash, want_len, _) = super::super::text_key(&text, None);
     let want_sha = format!("{:x}", Sha256::digest(text.as_bytes()));
 
-    let first = records.digest().unwrap();
+    let first = records_digest(&records).unwrap();
     assert_eq!(first.hash, want_hash);
     assert_eq!(first.bytes, want_len);
     assert_eq!(first.sha256, want_sha);
-    assert!(std::ptr::eq(first, records.digest().unwrap()), "subsequent calls return the cached digest");
+    assert!(std::ptr::eq(first, records_digest(&records).unwrap()), "subsequent calls return the cached digest");
 
     // Cloning does not carry a stale cache into a mutated clone.
     let mut cloned = records.clone();
     cloned.warnings.push("clone note".into());
     let cloned_text = records_text(&cloned).unwrap();
-    let cloned_digest = cloned.digest().unwrap();
+    let cloned_digest = records_digest(&cloned).unwrap();
     assert_eq!((cloned_digest.hash, cloned_digest.bytes, None), super::super::text_key(&cloned_text, None));
     assert_eq!(cloned_digest.sha256, format!("{:x}", Sha256::digest(cloned_text.as_bytes())));
     assert_ne!(cloned_digest.sha256, want_sha);
@@ -534,7 +535,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
     records.warnings.push("mutated note".into());
     records.invalidate_digest();
     let mutated_text = records_text(&records).unwrap();
-    let mutated_digest = records.digest().unwrap();
+    let mutated_digest = records_digest(&records).unwrap();
     assert_eq!((mutated_digest.hash, mutated_digest.bytes, None), super::super::text_key(&mutated_text, None));
     assert_eq!(mutated_digest.sha256, format!("{:x}", Sha256::digest(mutated_text.as_bytes())));
 }
@@ -594,6 +595,7 @@ fn parallel_records_import_preserves_order_geometry_copies_and_placements() {
 
     let tree = vec![StepNode {
         name: "Asm".into(),
+        occurrence: None,
         transform: IDENTITY,
         metadata: StepMetadata::default(),
         bodies: (0..8).collect(),
@@ -659,7 +661,10 @@ fn native_records_from_bodies_round_trip_exactly_without_smlib() {
     };
     let bx = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap().with_color(Some([0.2, 0.4, 0.6])).with_paint(Some(paint));
     let cyl = crate::cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::Z, 5.0, 12.0).unwrap();
-    let inputs = [super::NativeRecordBody { name: "Plate".into(), body: &bx }, super::NativeRecordBody { name: "Pin".into(), body: &cyl }];
+    let inputs = [
+        super::NativeRecordBody { name: "Plate".into(), body: &bx, issues: Vec::new() },
+        super::NativeRecordBody { name: "Pin".into(), body: &cyl, issues: Vec::new() },
+    ];
     let (records, imp) = super::records_from_bodies("Bracket", &inputs).unwrap();
     assert!(records.native);
     assert_eq!(records.bodies.len(), 2);
@@ -764,6 +769,7 @@ fn parallel_records_import_matches_serial_and_respects_cancellation() {
     indices.push(broken_idx);
     combined.tree.push(StepNode {
         name: "assembly".into(),
+        occurrence: None,
         transform: IDENTITY,
         metadata: StepMetadata::default(),
         bodies: indices,
@@ -905,7 +911,7 @@ fn records_from_bodies_matches_the_previous_path_exactly() {
     // Faces the source body names unchecked travel as before (those inside its face count).
     let (_, last) = named.last().cloned().unwrap();
     named.push(("unchecked".into(), last.with_unchecked_faces(vec![0, 99])));
-    let entries: Vec<_> = named.iter().map(|(n, b)| super::NativeRecordBody { name: n.clone(), body: b }).collect();
+    let entries: Vec<_> = named.iter().map(|(n, b)| super::NativeRecordBody { name: n.clone(), body: b, issues: Vec::new() }).collect();
     let (old_records, old_bodies) = old_records_from_bodies(&entries);
     let (new_records, imp) = super::records_from_bodies("Part", &entries).unwrap();
     assert_eq!(new_records.bodies.len(), old_records.len());
@@ -931,7 +937,7 @@ fn records_from_bodies_checks_a_ready_record_once_not_again() {
     let bodies = imported_parity_bodies();
     let mut ready = 0;
     for (name, src) in &bodies {
-        let entries = [super::NativeRecordBody { name: name.clone(), body: src }];
+        let entries = [super::NativeRecordBody { name: name.clone(), body: src, issues: Vec::new() }];
         crate::body::path_counts::take();
         let _ = old_records_from_bodies(&entries);
         let before = crate::body::path_counts::take();
@@ -982,4 +988,87 @@ fn import_path_bench() {
             ready.len()
         );
     }
+}
+
+#[test]
+fn native_records_from_bodies_preserve_body_issues_across_json_reload_without_flagging_healthy_bodies() {
+    use solidcore_record::Vec3;
+    let healthy = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let needs_repair = crate::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let open_shell = crate::box_solid(Vec3::new(40.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+
+    let needs_detail = "solid 'Bracket': needs repair before it can be modelled: SMLib's check fails it: SmBSplineCurve::Test #13";
+    let open_detail = "solid 'Shell': imported as an open body (the shell is not closed)";
+    let left_detail = "solid 'Shell': left out: face #2: degenerate";
+
+    let inputs = [
+        super::NativeRecordBody { name: "Healthy".into(), body: &healthy, issues: Vec::new() },
+        super::NativeRecordBody {
+            name: "BracketRenamed".into(),
+            body: &needs_repair,
+            issues: vec![super::ImportIssue {
+                kind: super::IssueKind::NeedsRepair,
+                item: Some(99),
+                part: "Bracket".into(),
+                paths: Vec::new(),
+                faces: 0,
+                times: 1,
+                detail: needs_detail.into(),
+            }],
+        },
+        super::NativeRecordBody {
+            name: "Shell".into(),
+            body: &open_shell,
+            issues: vec![
+                super::ImportIssue {
+                    kind: super::IssueKind::OpenBody,
+                    item: Some(100),
+                    part: "Shell".into(),
+                    paths: Vec::new(),
+                    faces: 0,
+                    times: 1,
+                    detail: open_detail.into(),
+                },
+                super::ImportIssue {
+                    kind: super::IssueKind::FaceLeftOut,
+                    item: Some(100),
+                    part: "Shell".into(),
+                    paths: Vec::new(),
+                    faces: 1,
+                    times: 1,
+                    detail: left_detail.into(),
+                },
+            ],
+        },
+    ];
+
+    let (records, imp) = super::records_from_bodies("Subasm", &inputs).unwrap();
+    assert_eq!(imp.warnings, vec![needs_detail, open_detail, left_detail]);
+    assert_eq!(imp.report.issues.len(), 3);
+    assert_eq!(imp.report.issues[0].item, Some(2));
+    assert_eq!(imp.report.issues[0].kind, super::IssueKind::NeedsRepair);
+    assert_eq!(imp.report.issues[1].item, Some(3));
+    assert_eq!(imp.report.issues[1].kind, super::IssueKind::OpenBody);
+    assert_eq!(imp.report.issues[2].item, Some(3));
+    assert_eq!((imp.report.issues[2].kind, imp.report.issues[2].faces), (super::IssueKind::FaceLeftOut, 1));
+
+    // JSON round-trip and cold records_import_shared preserve identical issues and clean warnings
+    // without touching SMLib.
+    let decoded: ImportRecords = serde_json::from_str(&records_text(&records).unwrap()).unwrap();
+    let cold = super::records_import_shared(&decoded).unwrap();
+    assert_eq!(cold.warnings, imp.warnings);
+    assert_eq!(cold.report, imp.report);
+    assert!(cold.bodies.iter().all(|b| !b.body.holds_kernel_form()));
+    // Healthy body (item 1) has no issues attached.
+    assert!(!cold.report.issues.iter().any(|i| i.item == Some(1)));
+
+    // `records_noted` keeps decoded body issues and appends file notes cleanly.
+    let file_note = "declared volume differs by 1%".to_string();
+    let (noted_records, noted_imp) = records_noted(decoded, &cold, vec![file_note.clone()]).unwrap();
+    let reloaded_noted = records_import(&noted_records).unwrap();
+    assert_eq!(reloaded_noted.warnings, noted_imp.warnings);
+    assert_eq!(reloaded_noted.report, noted_imp.report);
+    assert_eq!(reloaded_noted.report.issues.len(), 4);
+    assert_eq!(reloaded_noted.report.issues[3].kind, super::IssueKind::File);
+    assert_eq!(reloaded_noted.report.issues[3].detail, file_note);
 }

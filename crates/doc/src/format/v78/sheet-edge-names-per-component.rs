@@ -16,6 +16,7 @@
 //! release opens a design saved with this change with its notice that a newer SolidCraft saved it,
 //! reads all features as usual, and preserves any unknown fields (`crates/doc/src/newer_file.rs`).
 
+use cad_geom::det::DetMath;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -330,7 +331,7 @@ fn dist_to_segment_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len_sq = dx * dx + dy * dy;
     let t = if len_sq > 1e-18 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
-    (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
+    (p[0] - (a[0] + t * dx)).det_hypot(p[1] - (a[1] + t * dy))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -659,9 +660,7 @@ impl<'a> FeatureIndex<'a> {
         if self.comp_moved_before(comp, at) || component_has_non_identity_placement(self.doc, comp) {
             return Ok(PickMatch::Unknown);
         }
-        let Some(frame) = sketch_feat
-            .get("plane")
-            .and_then(|p| parse_plane_json(p, self.features, &self.first_by_id, component_of(sketch_feat), 0))
+        let Some(frame) = sketch_feat.get("plane").and_then(|p| parse_plane_json(p, self.features, &self.first_by_id, component_of(sketch_feat), 0))
         else {
             return Ok(PickMatch::Unknown);
         };
@@ -711,7 +710,7 @@ impl<'a> FeatureIndex<'a> {
 /// How far `p` lies off the line through `s` and `e`.
 fn off(p: [f64; 2], s: [f64; 2], e: [f64; 2]) -> f64 {
     let (tx, ty) = (e[0] - s[0], e[1] - s[1]);
-    ((p[0] - s[0]) * ty - (p[1] - s[1]) * tx).abs() / tx.hypot(ty)
+    ((p[0] - s[0]) * ty - (p[1] - s[1]) * tx).abs() / tx.det_hypot(ty)
 }
 
 fn along(p: [f64; 2], q: [f64; 2], s: [f64; 2], e: [f64; 2]) -> bool {
@@ -798,7 +797,7 @@ impl SketchLines {
             if finite {
                 max_coord = max_coord.max(a[0].abs() + a[1].abs()).max(b[0].abs() + b[1].abs());
             }
-            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let len = (b[0] - a[0]).det_hypot(b[1] - a[1]);
             if finite && len >= LONG_LINE {
                 let (t, d) = line_key(*a, *b, len);
                 if t.is_finite() && d.is_finite() {
@@ -821,7 +820,7 @@ impl SketchLines {
             return Alone::No;
         };
         let (a, b) = (*a, *b);
-        let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let len = (b[0] - a[0]).det_hypot(b[1] - a[1]);
         if !(len > 1e-9) {
             self.alone_cache.insert(idx, false);
             return Alone::No;
@@ -956,9 +955,7 @@ impl Sheet<'_, '_> {
         }
         let b = self.base;
         if let Some(line) = edge.strip_prefix("base:") {
-            if source == BaseSource::ComponentSole
-                && !self.index.verify_component_pick(self.base_idx, at, edge_idx, line, side, self.sketch_cache)?
-            {
+            if source == BaseSource::ComponentSole && !self.index.verify_component_pick(self.base_idx, at, edge_idx, line, side, self.sketch_cache)? {
                 return Ok(FacesOutcome::None);
             }
             let sketch_idx = self.index.sketches.get(&self.sketch).copied();
@@ -1073,7 +1070,8 @@ pub fn step(v: &mut Value) -> Result<()> {
         let Some((base_idx, source)) = index.base_of(at) else { continue };
         let Some(base) = features.get(base_idx) else { continue };
         let (Some(b), Some(sketch)) = (id(base), base.get("sketch").and_then(Value::as_u64)) else { continue };
-        let mut sheet = Sheet { index: &index, base_idx, base: b, sketch, sketch_cache: &mut sketch_cache, first_split: &mut first_split, work: &mut work };
+        let mut sheet =
+            Sheet { index: &index, base_idx, base: b, sketch, sketch_cache: &mut sketch_cache, first_split: &mut first_split, work: &mut work };
         for (k, name) in names.iter().enumerate() {
             let Some(n) = name.as_str() else { continue };
             if !is_legacy_edge_name(n) {
@@ -1167,7 +1165,8 @@ mod tests {
         // and component 1 also has a hem created after component 7's base referencing the
         // already-migrated EdgeFlange1 — both without and with an explicit `body: "Body1"`.
         for hem2_body in [None, Some("Body1")] {
-            let mut hem2 = json!({"id": 14, "name": "Hem2", "type": "sheet_hem", "component": 1, "edges": [[50, 0, 20]], "edge_names": ["F5.0:far:top"]});
+            let mut hem2 =
+                json!({"id": 14, "name": "Hem2", "type": "sheet_hem", "component": 1, "edges": [[50, 0, 20]], "edge_names": ["F5.0:far:top"]});
             if let Some(body) = hem2_body {
                 hem2["body"] = json!(body);
             }
@@ -1236,11 +1235,7 @@ mod tests {
 
     #[test]
     fn leaves_v62_covered_single_sheet_designs_untouched_and_handles_mismatched_body() {
-        let single = upgraded(json!([
-            sketch(1, 0, 0.0),
-            base(2, 1, 0, Some("Body1")),
-            flange_at(3, 0, None, [50.0, 0.0, 2.0], "base:l1:top"),
-        ]));
+        let single = upgraded(json!([sketch(1, 0, 0.0), base(2, 1, 0, Some("Body1")), flange_at(3, 0, None, [50.0, 0.0, 2.0], "base:l1:top"),]));
         assert_eq!(single[2], json!(["base:l1:top"]));
 
         let mismatch = upgraded(json!([

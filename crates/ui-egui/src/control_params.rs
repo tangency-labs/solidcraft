@@ -133,8 +133,15 @@ impl IdOrName {
 pub(crate) struct Execute {
     #[serde(alias = "id")]
     pub command: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_or_null")]
     pub params: Value,
+}
+
+/// A command's parameters: an object, or null for none. Text or a list would run the command as
+/// if it were given none.
+fn object_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_object() || v.is_null() { Ok(v) } else { Err(serde::de::Error::custom("`params` must be an object")) }
 }
 
 impl Execute {
@@ -353,7 +360,12 @@ pub(crate) struct Start {
 /// `ui.menu`: close the menu, open one at a point, or say what is open.
 pub(crate) enum Menu {
     Close,
-    Open { at: Xy, target: crate::context_menu::Target },
+    /// `pen`: as a pen's right-click (the view's menu opens as the pen wheel).
+    Open {
+        at: Xy,
+        target: crate::context_menu::Target,
+        pen: bool,
+    },
     Describe,
 }
 
@@ -363,6 +375,7 @@ impl Menu {
         field::<f64>(p, "x")?;
         field::<f64>(p, "y")?;
         field::<crate::context_menu::Target>(p, "target")?;
+        let pen = field::<bool>(p, "pen")?.unwrap_or(false);
         if field::<bool>(p, "close")?.unwrap_or(false) {
             return Ok(Menu::Close);
         }
@@ -370,7 +383,7 @@ impl Menu {
             return Ok(Menu::Describe);
         }
         let at = parse::<Xy>(p)?;
-        Ok(Menu::Open { at, target: field(p, "target")?.unwrap_or_default() })
+        Ok(Menu::Open { at, target: field(p, "target")?.unwrap_or_default(), pen })
     }
 }
 
@@ -380,7 +393,7 @@ pub(crate) struct Help {
     pub item: Option<String>,
 }
 
-/// `ui.render {path?, width?, height?, grid?, axes?}`: `grid` and `axes` as the window shows
+/// `ui.render {path?, width?, height?, grid?, axes?, labels?}`: `grid` and `axes` as the window shows
 /// them when left out.
 #[derive(Deserialize)]
 pub(crate) struct Render {
@@ -391,6 +404,13 @@ pub(crate) struct Render {
     pub height: f64,
     pub grid: Option<bool>,
     pub axes: Option<bool>,
+    pub labels: Option<RenderLabels>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RenderLabels {
+    Bodies,
 }
 
 impl Render {

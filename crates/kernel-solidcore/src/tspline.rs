@@ -1,4 +1,4 @@
-//! T-spline sheets: a T-spline surface (`solidcraft_geom::tspline`) as a surface body of NURBS
+//! T-spline sheets: a T-spline surface (`solidcore_nurbs::tspline`) as a surface body of NURBS
 //! faces. A T-mesh without T-junctions becomes one clamped tensor face; otherwise each Bézier
 //! element is a face, and the faces share their edges and vertices — a side that meets two
 //! neighbours is split at the T-point between them — so the sheet is one sewn open shell.
@@ -6,11 +6,12 @@
 //! Every edge is an exact piece of its patch's side (a Bézier segment of the side's control
 //! points) and its pcurve on each face it bounds a straight line in that patch's parameters.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use solidcore_nurbs::tspline::{BezierPatch, TSpline};
 use solidcore_record::brep as b;
-use solidcraft_geom::bspline::{BezierPatch, HPoint, NurbsSurface, SplineError, bezier_segment};
-use solidcraft_geom::tspline::TSpline;
+use solidcraft_geom::bspline::{HPoint, NurbsSurface, SplineError, bezier_segment};
 
 use crate::body::Body;
 use crate::surfaces::{Parts, spline_curve, spline_surface, surface_body, uv_line};
@@ -20,10 +21,11 @@ use crate::{KernelError, Result};
 /// `∂S/∂s × ∂S/∂t`).
 pub fn tspline_sheet(ts: &TSpline) -> Result<Body> {
     if ts.mesh().is_regular() {
-        let n = ts.to_nurbs().and_then(|n| n.clamped()).map_err(spline_err)?;
+        let t = ts.to_tensor().and_then(|t| t.clamped()).map_err(tspline_err)?;
+        let n = NurbsSurface::from_homogeneous(t.degree, t.knots, t.ctrl).map_err(spline_err)?;
         return crate::surfaces::tensor_sheet(&n);
     }
-    let patches = ts.bezier_elements().map_err(spline_err)?;
+    let patches = ts.bezier_elements().map_err(tspline_err)?;
     surface_body(&patch_faces(&patches)?.canonical()?.brep)
 }
 
@@ -64,7 +66,7 @@ fn recharted(surface: &NurbsSurface, boundaries: &[Vec<[f64; 2]>], tolerance: f6
         surface
             .derivs([u, v])
             .and_then(|(_, a, c)| solidcore_ops::form_curves::transverse_sine(a, c))
-            .is_none_or(|angle| angle < 0.5_f64.to_radians().sin())
+            .is_none_or(|angle| angle < 0.5_f64.to_radians().det_sin())
     });
     if singular { crate::fill::rechart_tensor(&body, surface, boundaries, tolerance) } else { Ok((body, 0.0)) }
 }
@@ -173,6 +175,10 @@ fn nurbs_region_sheet_with_budget(surface: &NurbsSurface, boundaries: &[Vec<[f64
 }
 
 fn spline_err(e: SplineError) -> KernelError {
+    KernelError::Invalid(format!("t-spline: {e}"))
+}
+
+fn tspline_err(e: solidcore_nurbs::tspline::SplineError) -> KernelError {
     KernelError::Invalid(format!("t-spline: {e}"))
 }
 
@@ -301,10 +307,10 @@ fn patch_faces(patches: &[BezierPatch]) -> Result<Parts> {
 
 #[cfg(test)]
 mod tests {
+    use solidcore_nurbs::tspline::{Cut, TSpline, Tensor};
     use solidcore_record::Vec3;
-    use solidcraft_geom::bspline::NurbsSurface;
+    use solidcraft_geom::bspline::{HPoint, NurbsSurface};
     use solidcraft_geom::prelude::*;
-    use solidcraft_geom::tspline::{Cut, TSpline};
 
     use super::tspline_sheet;
     use crate::fuzz::Rng;
@@ -322,7 +328,8 @@ mod tests {
             }
         }
         let w: Vec<f64> = (0..pts.len()).map(|_| 0.7 + 0.6 * rng.unit()).collect();
-        TSpline::from_nurbs(&NurbsSurface::new([3, 3], [ku, kv], &pts, &w).unwrap()).unwrap()
+        let ctrl = pts.iter().zip(&w).map(|(p, w)| HPoint::weighted(*p, *w)).collect();
+        TSpline::from_tensor(&Tensor { degree: [3, 3], knots: [ku, kv], ctrl }).unwrap()
     }
 
     /// Distance from `p` to the T-spline: nearest of a sample grid, then Gauss–Newton.
@@ -383,7 +390,7 @@ mod tests {
 
     #[test]
     fn generic_planar_tensor_and_trimmed_sheets_keep_their_original_uv_map() {
-        use solidcraft_geom::brep::eval::SurfaceEval;
+        use solidcore_ops::eval_surface::ExactSurface;
         let knots = [vec![2.0, 2.0, 2.0, 5.0, 5.0, 5.0], vec![-3.0, -3.0, -3.0, 7.0, 7.0, 7.0]];
         let mut points = Vec::new();
         let mut weights = Vec::new();
@@ -402,7 +409,7 @@ mod tests {
         ] {
             let face = &body.record().faces[0];
             assert_eq!(face.domain, domain);
-            let exact = SurfaceEval::new(face.parameters()).unwrap();
+            let exact = ExactSurface::new(face.parameters()).unwrap();
             for uv in [[2.6, -0.7], [3.1, 2.4], [4.3, 5.8]] {
                 assert!(exact.point(uv).unwrap().dist(surface.eval(uv[0], uv[1]).unwrap()) < 1e-11, "original UV map at{uv:?}");
             }
@@ -425,17 +432,18 @@ mod tests {
         assert_eq!(supported.edge_count(), exact.edge_count());
         assert_eq!(supported.record().faces[0].surface, exact.record().faces[0].surface);
         assert_eq!(supported.record().faces[0].domain, exact.record().faces[0].domain);
-        let eval = solidcraft_geom::brep::eval::SurfaceEval::new(supported.record().faces[0].parameters()).unwrap();
+        let eval = solidcore_ops::eval_surface::ExactSurface::new(supported.record().faces[0].parameters()).unwrap();
         for uv in [[0.1, 0.2], [0.5, 0.5], [0.8, 0.7]] {
             assert!(eval.point(uv).unwrap().dist(surface.eval(uv[0], uv[1]).unwrap()) < 1e-12);
         }
     }
     #[test]
     fn fitted_planar_tensor_sheets_use_regular_supports_with_exact_rational_trims() {
+        use solidcore_ops::eval_curve::ExactCurve;
+        use solidcore_ops::eval_surface::ExactSurface;
         use solidcore_record::brep::{self as b, Curve2};
-        use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
+        use solidcraft_feature_forms::primitives::Parameters;
         use solidcraft_geom::bspline::HPoint;
-        use solidcraft_geom::subdivision::primitives::Parameters;
         let cage = Parameters { kind: "plane".into(), dimensions: [10.0; 3], segments: [1; 3], ..Default::default() }.build().unwrap();
         let fitted = cage.fit_patches(0.05).unwrap().patches.remove(0);
         let controls = fitted
@@ -455,17 +463,17 @@ mod tests {
         ] {
             let r = body.record();
             assert!(matches!(r.faces[0].surface, b::Surface::Plane { .. }));
-            let support = SurfaceEval::new(r.faces[0].parameters()).unwrap();
+            let support = ExactSurface::new(r.faces[0].parameters()).unwrap();
             for boundary in &r.faces[0].loops {
                 let b::Loop::Edges { edges } = boundary else { panic!("edge loop") };
                 for edge_use in edges {
                     assert!(matches!(edge_use.pcurve, Curve2::RationalSpline { .. }));
                     let edge = &r.edges[edge_use.edge as usize];
                     assert!(matches!(edge.curve, b::Curve::RationalSpline { .. }));
-                    let exact = CurveEval::new(edge.parameters()).unwrap();
+                    let exact = ExactCurve::read(edge.parameters()).unwrap();
                     for f in [0.0, 0.13, 0.57, 0.91, 1.0] {
                         let t = edge.interval[0] * (1.0 - f) + edge.interval[1] * f;
-                        let uv = crate::curves::pcurve_eval(&edge_use.pcurve, t).unwrap();
+                        let uv = solidcore_ops::pcurve::eval(&edge_use.pcurve, t).unwrap();
                         let lifted = support.derivs(uv[0], uv[1]).unwrap().0;
                         assert!(lifted.dist(exact.point(t).unwrap()) < 1e-10);
                     }
@@ -488,7 +496,7 @@ mod tests {
         let (body, deviation) = super::fitted_nurbs_sheet(&surface, 0.0).unwrap();
         assert_eq!(deviation, 0.0);
         assert!(matches!(body.record().faces[0].surface, solidcore_record::brep::Surface::Spline { .. }));
-        let exact = solidcraft_geom::brep::eval::SurfaceEval::new(body.record().faces[0].parameters()).unwrap();
+        let exact = solidcore_ops::eval_surface::ExactSurface::new(body.record().faces[0].parameters()).unwrap();
         let centre = exact.derivs(0.5, 0.5).unwrap().0;
         assert!((centre.z - 5.625e-9).abs() < 1e-20);
     }
@@ -509,14 +517,14 @@ mod tests {
         let record = body.record();
         let face = &record.faces[0];
         assert!(matches!(face.surface, solidcore_record::brep::Surface::Spline { .. }));
-        let exact = solidcraft_geom::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
+        let exact = solidcore_ops::eval_surface::ExactSurface::new(face.parameters()).unwrap();
         assert!((exact.derivs(0.5, 0.5).unwrap().0.z - 5.625e-9).abs() < 1e-20);
         let [solidcore_record::brep::Loop::Edges { edges }] = face.loops.as_slice() else { panic!("expected one trim") };
         for use_ in edges {
             let edge = &record.edges[use_.edge as usize];
             let t = f64::midpoint(edge.interval[0], edge.interval[1]);
-            let p = solidcraft_geom::brep::eval::CurveEval::new(edge.parameters()).unwrap().point(t).unwrap();
-            let [u, v] = crate::curves::pcurve_eval(&use_.pcurve, t).unwrap();
+            let p = solidcore_ops::eval_curve::ExactCurve::read(edge.parameters()).unwrap().point(t).unwrap();
+            let [u, v] = solidcore_ops::pcurve::eval(&use_.pcurve, t).unwrap();
             assert!(exact.derivs(u, v).unwrap().0.dist(p) < 2e-7);
         }
     }
@@ -543,7 +551,7 @@ mod tests {
 
     #[test]
     fn sculpted_open_subdivision_charts_retain_their_rim_and_pass_native_checks() {
-        use solidcraft_geom::subdivision::primitives::Parameters;
+        use solidcraft_feature_forms::primitives::Parameters;
         for picked in [2, 4] {
             let mut cage = Parameters { kind: "face".into(), dimensions: [10.0; 3], segments: [2; 3], ..Default::default() }.build().unwrap();
             cage.points[picked].z = 2.0;
@@ -594,9 +602,10 @@ mod tests {
 
     #[test]
     fn dissolved_subdivision_cusps_use_exact_pole_charts_and_close_as_cad() {
+        use solidcore_ops::eval_curve::ExactCurve;
+        use solidcore_ops::eval_surface::ExactSurface;
         use solidcore_record::brep;
-        use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
-        use solidcraft_geom::subdivision::primitives::Parameters;
+        use solidcraft_feature_forms::primitives::Parameters;
         let cube = Parameters { segments: [1; 3], dimensions: [10.0; 3], ..Default::default() }.build().unwrap();
         let cage = cube.dissolve_edge([cube.faces[0][0], cube.faces[0][1]]).unwrap();
         assert!(cage.faces.iter().any(|face| face.len() > 4));
@@ -609,15 +618,15 @@ mod tests {
             let native = solidcraft_smlib::Brep::from_record(record, true).unwrap();
             assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
             for face in &record.faces {
-                let support = SurfaceEval::new(face.parameters()).unwrap();
+                let support = ExactSurface::new(face.parameters()).unwrap();
                 for boundary in &face.loops {
                     let brep::Loop::Edges { edges } = boundary else { panic!("edge loop") };
                     for edge_use in edges {
                         let edge = &record.edges[edge_use.edge as usize];
-                        let curve = CurveEval::new(edge.parameters()).unwrap();
+                        let curve = ExactCurve::read(edge.parameters()).unwrap();
                         for f in [0.0, 0.13, 0.57, 0.91, 1.0] {
                             let t = edge.interval[0] * (1.0 - f) + edge.interval[1] * f;
-                            let uv = crate::curves::pcurve_eval(&edge_use.pcurve, t).unwrap();
+                            let uv = solidcore_ops::pcurve::eval(&edge_use.pcurve, t).unwrap();
                             assert!(support.point(uv).unwrap().dist(curve.point(t).unwrap()) < 1e-10);
                         }
                     }
@@ -635,9 +644,10 @@ mod tests {
 
     #[test]
     fn recharted_leaf_trims_keep_original_curves_and_exact_native_pcurves() {
+        use solidcore_ops::eval_curve::ExactCurve;
+        use solidcore_ops::eval_surface::ExactSurface;
         use solidcore_record::brep;
-        use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
-        use solidcraft_geom::subdivision::primitives::Parameters;
+        use solidcraft_feature_forms::primitives::Parameters;
         let mut cage = Parameters { kind: "face".into(), dimensions: [10.0; 3], segments: [2; 3], ..Default::default() }.build().unwrap();
         cage.points[2].z = 2.0;
         let source = cage.fit_patches(0.05).unwrap().patches.remove(0);
@@ -652,16 +662,16 @@ mod tests {
             let original_curves = crate::edge_geometry(&exact, &(0..exact.edge_count()).collect::<Vec<_>>()).unwrap();
             let record = fitted.record();
             for face in &record.faces {
-                let support = SurfaceEval::new(face.parameters()).unwrap();
+                let support = ExactSurface::new(face.parameters()).unwrap();
                 for boundary in &face.loops {
                     let brep::Loop::Edges { edges } = boundary else { panic!("edge loop") };
                     for edge_use in edges {
                         let edge = &record.edges[edge_use.edge as usize];
-                        let curve = CurveEval::new(edge.parameters()).unwrap();
+                        let curve = ExactCurve::read(edge.parameters()).unwrap();
                         for fraction in [0.0, 0.13, 0.57, 0.91, 1.0] {
                             let t = edge.interval[0] * (1.0 - fraction) + edge.interval[1] * fraction;
                             let point = curve.point(t).unwrap();
-                            let uv = crate::curves::pcurve_eval(&edge_use.pcurve, t).unwrap();
+                            let uv = solidcore_ops::pcurve::eval(&edge_use.pcurve, t).unwrap();
                             assert!(support.point(uv).unwrap().dist(point) < 1e-7);
                             if edge.uses.len() == 1 {
                                 assert!(original_curves.iter().any(|old| {
@@ -693,7 +703,7 @@ mod tests {
 
     #[test]
     fn sharp_thickened_subdivision_sheet_sews_without_singular_planar_supports() {
-        use solidcraft_geom::subdivision::primitives::Parameters;
+        use solidcraft_feature_forms::primitives::Parameters;
         let cage = Parameters { kind: "face".into(), dimensions: [10.0; 3], segments: [2; 3], ..Default::default() }
             .build()
             .unwrap()

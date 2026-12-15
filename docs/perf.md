@@ -35,18 +35,71 @@ reply carries its own profile while recording.
 
 # Keeping main fast: the speed and quality gate (2026-12-04, #26304)
 
-Every pull request that reaches a kernel rig area runs that area's cases, and the ladder, and
-compares them with what main recorded for the same cases on its own rig run (no second build). It
-fails on a case it makes more than 2× and 0.25 s slower (confirmed by 3 more runs of its build), on
-an output that opens up or gets twice as dense, and on twice the calls into the kernel with a
-slower case. See `tests/kernel-cases/README.md` ("The speed and
-quality gate") for the rules, and run `cargo xtask perf` before pushing to see the same comparison.
+The rig's cases, and the ladder, run on two builds side by side: locally with `cargo xtask perf
+--area <area>` (or `--ladder`), which you run before pushing a kernel speed change, and nightly on
+main against last night's main (2026-12-08: no longer on every pull request, whose extra build and
+repeated runs cost too much CI). A case made more than 2× and 0.25 s slower (confirmed by 3 more
+runs of each build), an output that opens up or gets twice as dense, or twice the calls into the
+kernel with a slower case fails locally and opens an issue nightly. See `tests/kernel-cases/README.md`
+("The speed and quality gate") for the rules.
 The gate sees only what the cases exercise: on the release binaries it caught #25995 (7.5× and 129
 faces against 46), #24689 (3.1×) and #22596 (9.8×), and #25994 failed its checks; #23681 (28 ms a
 call on a small part) stayed under the 0.25 s floor. A case that scales with the model (holes,
 patterns, faces) catches that kind; such cases go to solidcore's corpus.
 
 # Design loading
+
+## STEP import: the trim-curve check of a body's repair reads each spline once (2026-12-14)
+
+A body's tolerance repair checks each trim curve it cleans against the original
+(`clean_degenerate_trims`). The check is a certified distance bound between the two curves
+(`heal::stitch::bounds::centred`), once per knot span of the trim. It splits the pair into up to
+4,096 cells. Each cell enclosed both curves four times and their rates twice, and each of those
+validated the whole spline: every knot and every control point. The rates copied the spline too.
+A cell only needs the control points of the spans it meets. So the work grew with the cells times
+the spans times the control points. On the public Sherpa Mini extruder STEP, one solid (the rear
+housing, `housing_rear_nema14`) spent 39 minutes there on one thread.
+
+Now a spline is validated and its data built once per bound. Each cell checks only that its range
+lies in the spline's interval: once the spline's storage is accepted, that is all the validation
+still decides. The spans a range meets and a knot's multiplicity are found by bisection in the
+nondecreasing knot vector, not by reading every knot. For a pair of 400-point splines the bound
+read a whole spline 32,514 times before and reads it at most 6 times now
+(`the_centred_bound_reads_each_whole_spline_a_fixed_number_of_times`).
+`a_spline_checked_once_encloses_each_cell_as_checking_it_per_cell_does` compares every box, rate
+and refusal of both paths, bit for bit, over more than 3,000 ranges.
+
+Cold imports with `solidcraft-cli bench-open` and `SOLIDCRAFT_NO_MODEL_CACHE=1`, main and the
+change alternating, on Linux, Intel Core i7-12800H, 20 threads, `profiling` build. The V0 files are
+one user's FreeCAD designs of a Voron V0 printer:
+
+| File | Bodies | Runs | Before | After | Repair of the slowest solid |
+|---|---:|---:|---:|---:|---:|
+| Sherpa Mini extruder STEP ([Annex Engineering](https://github.com/Annex-Engineering/Sherpa_Mini-Extruder/blob/e95e98dcb83f523c33f022acfd5be4893082ae3c/CAD/sherpa_mini_release_2_rev1.STEP)) | 51 | 1 | 38:58 | 3:21 | 2,327 s → 190 s |
+| V0 core assembly (FreeCAD, 61 MB) | 1,116 | 1 | 42:44 | 6:33 | the same housing part |
+| V0 Tri/Hex assembly (FreeCAD, 22 MB) | 2,986 | 2 | 2:57.1–2:57.3 | 2:40.5–2:41.3 | |
+| CATALYST board (FreeCAD, 26 MB) | 1,918 | 2 | 1:10.2–1:10.6 | 1:08.4–1:08.6 | |
+| V0-2 printer (FreeCAD, 5 MB) | 201 | 3 | 24.1 s (23.6–24.5) | 23.3 s (21.6–23.4) | |
+
+Every file imports the same bodies and triangles, and the measurements of the saved designs
+(each body's volume, area, bounds and mass) are identical, each read by the build that saved it.
+
+## STEP import: a solid with voids decides its shells' sides on the volume estimate first (2026-12-12)
+
+A solid with voids certified every shell's volume sign with the kernel's enclosure
+(`solidcore_step::kernel::shell_volume_positive`), one enclosure per shell, each on a body
+converted from the whole record. A six-shell part therefore ran six enclosures per read, and an
+import reads a part twice: at the stated tolerance, then at the finer one its smallest feature
+needs. `solidcore_step::kernel::shell_volume_positive_at_its_place` now tries the
+translation-invariant volume estimate first, as `solid_faces_out` has for a solid without voids:
+an estimate that puts the shell on the side its place gives it (the outer shell out, a void into
+its cavity) keeps that side, and only an estimate that does not asks for the certified enclosure,
+which alone turns a shell. The estimate settles only a shell whose sides the file writes
+consistently: after parity repair every shell's absolute side is still certified, as the import's
+stage 13 requires. A six-shell part whose voids are written as declared runs no enclosure
+per read (`a_solid_with_five_voids_is_oriented_without_an_enclosure`), while a void written
+facing out is still certified and turned. The file's shell order is still declared as kept only
+when every shell's side is known this way (`enclosing_shell_first`).
 
 ## STEP import: a solid with voids keeps the order its file declares (2026-12-02)
 
@@ -58,9 +111,10 @@ through the faces of the outer shell. The work grows with the voids times the ou
 in an assembly from a user, one part with 10 voids and 1,700 faces spent 15 s there.
 
 The reader now says when the order is the file's and certain: a solid with voids whose outer
-shell was certified to face out and every void into its cavity
-(`solidcore_step::topology::Solid::enclosing_shell_first`). The import then makes SMLib's body
-with that order kept (`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
+shell faces out and every void into its cavity, certified or met by the volume estimate on the
+side its place gives it (`solidcore_step::topology::Solid::enclosing_shell_first`). The import
+then makes SMLib's body with that order kept
+(`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
 test, and the body says its order is proven. A copy of the part moved to another place keeps it
 too. Whether each void really lies inside the outer shell is still the modelling check's to say,
 as for any body.
@@ -79,6 +133,34 @@ Both bodies are the same: `a_record_with_its_enclosing_shell_first_keeps_its_ord
 (`crates/smlib`) compares their exports and volume and counts the containment tests, none when the
 order is kept. A file built the same way, opened with `solidcraft-cli bench-open`, took
 3.63 s to import before (3.61–3.90 s, three runs) and 1.76 s after (1.73–1.94 s).
+
+## STEP import: periodic-seam completion skips enclosing-shell ray tests (2026-12-07)
+
+The previous change removed `put_enclosing_shells_first` from `from_record_enclosing_first` when
+building the final SMLib body, but `solidcore_ops::pcurve::complete_periodic_seams_noted` still
+converted each imported record via `solidcore_convert::brep::to_kernel`, which ran
+`put_enclosing_shells_first` again on every solid with voids. Neither periodic-seam completion nor
+`to_record` reads a region's shell list order (`to_record` derives each region's outer shell
+topologically via face-use mates from the infinite region), and the temporary kernel body is
+discarded immediately after `to_record`.
+
+`solidcore_convert::brep::to_kernel_enclosing_first` now constructs the temporary kernel body
+without re-running `put_enclosing_shells_first`, and `complete_periodic_seams_noted` calls it.
+Measured on `release` builds (3 runs each, Windows 11, 24 threads) via
+`solidcraft_kernel_solidcore::step_import_shared` against `upstream/main` (`1014683ca1`):
+
+| Model | Bodies | Before median (range) | After median (range) | Delta |
+|---|---:|---:|---:|---:|
+| Assembly A (25 bodies; one 3,774-face part with 33 voids) | 25 | 16,005 ms (15,942–16,967) | 9,120 ms (9,088–9,832) | -43.0% (1.76×) |
+| Assembly B (28 bodies; voided parts) | 28 | 7,830 ms (7,808–8,242) | 6,228 ms (6,226–6,379) | -20.5% (1.26×) |
+| Assembly C (53 bodies) | 53 | 4,071 ms (4,059–4,205) | 3,903 ms (3,894–4,279) | -4.1% |
+| A4Tv2 assembly (262 bodies; includes a 954-face part with 5 voids) | 262 | 47,331 ms (44,166–47,624) | 46,305 ms (43,558–49,063) | -2.2% |
+| Assembly D (34 bodies, no voids) | 34 | 12,002 ms (11,779–12,108) | 12,008 ms (11,807–12,147) | +0.05% |
+| Part E (1 body, no voids) | 1 | 3,149 ms (3,103–3,840) | 3,176 ms (3,121–3,866) | +0.9% |
+
+All 80 in-repo STEP corpus files (`tests/kernel-cases/import`, `tests/step-conformance`,
+`tests/step-regressions`, `tests/synthetic-step/step`, `solidcore-step/tests/fixtures`) produced
+identical body and warning counts (80/80 ok, 89 bodies, 85 warnings, 0 diffs).
 
 ## An imported SVG: one search, and a preview imported once (2026-11-25)
 

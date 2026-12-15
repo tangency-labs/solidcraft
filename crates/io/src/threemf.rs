@@ -79,6 +79,11 @@ impl MeshObject {
     fn tagged(&self) -> bool {
         !self.tri_faces.is_empty()
     }
+
+    /// No colour, see-through or face look of its own.
+    fn plain(&self) -> bool {
+        self.color.is_none() && self.transparency <= 0.0 && self.looks.is_empty()
+    }
 }
 
 fn esc(s: &str) -> String {
@@ -138,8 +143,10 @@ fn indexed(m: &MeshObject) -> (Vec<[f64; 3]>, Vec<Tri>) {
     (verts, tris)
 }
 
-/// Make a tessellation watertight: merge vertices closer than `eps` and split triangles at
-/// vertices lying on their open sides (T-junctions between separately meshed faces).
+/// Make a tessellation watertight: merge vertices closer than `eps` (or bit-equal vertices
+/// including `-0.0` / `+0.0` when `eps <= 0.0` or non-finite) and split triangles at vertices
+/// lying on their open sides (T-junctions between separately meshed faces, when `eps` is finite
+/// and positive).
 pub fn weld(positions: &[Vec3], triangles: &[[u32; 3]], eps: f64) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     let (v, t, _) = weld_tagged(positions, triangles, &[], eps);
     (v, t)
@@ -162,54 +169,85 @@ pub fn weld_tagged_lines(
     eps: f64,
     lines: &[Vec<Vec3>],
 ) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>, Vec<Vec<u32>>) {
-    // Merge on a grid of cell `eps` (a vertex joins one already in its own or a neighbour cell).
-    let cell = |p: Vec3| [(p.x / eps).round() as i64, (p.y / eps).round() as i64, (p.z / eps).round() as i64];
-    let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+    let is_finite = |p: Vec3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    let origin = positions.iter().copied().find(|&p| is_finite(p)).unwrap_or(Vec3::ZERO);
+    const MAX_CELL: f64 = 4.5e18;
+    let scaled = |p: Vec3, limit: f64| -> Option<[f64; 3]> {
+        let d = p - origin;
+        let q = [d.x / eps, d.y / eps, d.z / eps];
+        q.into_iter().all(|c| c.is_finite() && c.abs() < limit).then_some(q)
+    };
+    let spatial = eps.is_finite() && eps > 0.0 && positions.iter().all(|&p| !is_finite(p) || scaled(p, MAX_CELL).is_some());
     let mut verts: Vec<Vec3> = Vec::new();
     let mut remap = Vec::with_capacity(positions.len());
-    for p in positions {
-        let c = cell(*p);
-        let mut found = None;
-        'search: for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    for &i in grid.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]).into_iter().flatten() {
-                        if verts.get(i as usize).is_some_and(|q| q.dist(*p) <= eps) {
-                            found = Some(i);
-                            break 'search;
-                        }
-                    }
-                }
-            }
-        }
-        let i = match found {
-            Some(i) => i,
-            None => {
+    let mut paths: Vec<Vec<u32>>;
+    if spatial {
+        // Merge on a mesh-local grid of cell `eps` so large world translations cannot saturate `i64`.
+        let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+        for p in positions {
+            let Some(q) = scaled(*p, MAX_CELL) else {
                 let i = u32::try_from(verts.len()).unwrap_or(u32::MAX);
                 verts.push(*p);
-                grid.entry(c).or_default().push(i);
-                i
-            }
-        };
-        remap.push(i);
-    }
-    // The lines' points: the vertex each was welded to.
-    let find = |p: &Vec3| -> Option<u32> {
-        let c = cell(*p);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    for &i in grid.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]).into_iter().flatten() {
-                        if verts.get(i as usize).is_some_and(|q| q.dist(*p) <= eps) {
-                            return Some(i);
+                remap.push(i);
+                continue;
+            };
+            let c = [q[0].round() as i64, q[1].round() as i64, q[2].round() as i64];
+            let mut found = None;
+            'search: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        for &i in grid.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]).into_iter().flatten() {
+                            if verts.get(i as usize).is_some_and(|q| q.dist(*p) <= eps) {
+                                found = Some(i);
+                                break 'search;
+                            }
                         }
                     }
                 }
             }
+            let i = match found {
+                Some(i) => i,
+                None => {
+                    let i = u32::try_from(verts.len()).unwrap_or(u32::MAX);
+                    verts.push(*p);
+                    grid.entry(c).or_default().push(i);
+                    i
+                }
+            };
+            remap.push(i);
         }
-        None
-    };
-    let mut paths: Vec<Vec<u32>> = lines.iter().map(|l| l.iter().map(find).collect::<Option<Vec<u32>>>().unwrap_or_default()).collect();
+        // The lines' points: the vertex each was welded to.
+        let find = |p: &Vec3| -> Option<u32> {
+            let q = scaled(*p, MAX_CELL + 2.0)?;
+            let c = [q[0].round() as i64, q[1].round() as i64, q[2].round() as i64];
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        for &i in grid.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]).into_iter().flatten() {
+                            if verts.get(i as usize).is_some_and(|q| q.dist(*p) <= eps) {
+                                return Some(i);
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+        paths = lines.iter().map(|l| l.iter().map(find).collect::<Option<Vec<u32>>>().unwrap_or_default()).collect();
+    } else {
+        // Exact bit-equality merge (`+ 0.0` normalizes -0.0 to 0.0).
+        let key = |p: Vec3| [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits()];
+        let mut seen: HashMap<[u64; 3], u32> = HashMap::with_capacity(positions.len());
+        for p in positions {
+            let next = u32::try_from(verts.len()).unwrap_or(u32::MAX);
+            let i = *seen.entry(key(*p)).or_insert_with(|| {
+                verts.push(*p);
+                next
+            });
+            remap.push(i);
+        }
+        paths = lines.iter().map(|l| l.iter().map(|p| seen.get(&key(*p)).copied()).collect::<Option<Vec<u32>>>().unwrap_or_default()).collect();
+    }
     for path in &mut paths {
         path.dedup();
     }
@@ -227,88 +265,96 @@ pub fn weld_tagged_lines(
     // it would not be split at the vertices on it and would stay open once the fold goes.
     let (mut tris, mut tags) = cancel_folds(tris, tags);
     // T-junctions: split open sides at open-side vertices lying on them.
-    for pass in 0..8 {
-        // A split can make a fold too (a piece of a split triangle on the same vertices as another,
-        // the other way round): drop it before the next search, for the same reason as above.
-        if pass > 0 {
-            (tris, tags) = cancel_folds(tris, tags);
-        }
-        let mut half: HashMap<(u32, u32), usize> = HashMap::new();
-        for t in &tris {
-            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                *half.entry((a, b)).or_default() += 1;
+    if spatial {
+        for pass in 0..8 {
+            // A split can make a fold too (a piece of a split triangle on the same vertices as another,
+            // the other way round): drop it before the next search, for the same reason as above.
+            if pass > 0 {
+                (tris, tags) = cancel_folds(tris, tags);
             }
-        }
-        let open: Vec<(u32, u32)> = half.keys().filter(|(a, b)| !half.contains_key(&(*b, *a))).copied().collect();
-        if open.is_empty() || open.len() > 200_000 {
-            break;
-        }
-        let mut cand: Vec<u32> = open.iter().flat_map(|(a, b)| [*a, *b]).collect();
-        cand.sort_unstable();
-        cand.dedup();
-        let near = SideGrid::new(&cand, &verts, &open, eps);
-        let mut around = Vec::new();
-        // Vertices on each open side, ordered from its start.
-        let mut splits: HashMap<(u32, u32), Vec<(f64, u32)>> = HashMap::new();
-        for &(a, b) in &open {
-            let (Some(pa), Some(pb)) = (verts.get(a as usize), verts.get(b as usize)) else { continue };
-            let d = *pb - *pa;
-            let l2 = d.dot(d);
-            if !(l2 > 0.0) {
-                continue;
+            let mut half: HashMap<(u32, u32), (usize, u32)> = HashMap::new();
+            for t in &tris {
+                for (a, b, opp) in [(t[0], t[1], t[2]), (t[1], t[2], t[0]), (t[2], t[0], t[1])] {
+                    let entry = half.entry((a, b)).or_insert((0, opp));
+                    entry.0 += 1;
+                }
             }
-            // The open-side vertices near the side, in the order of `cand`; all of them when the
-            // grid cannot narrow it down.
-            let looked = near.as_ref().is_some_and(|g| g.around(*pa, *pb, cand.len(), &mut around));
-            let mut on: Vec<(f64, u32)> = if looked { around.as_slice() } else { cand.as_slice() }
-                .iter()
-                .filter(|v| **v != a && **v != b)
-                .filter_map(|v| {
-                    let p = *verts.get(*v as usize)?;
-                    let t = (p - *pa).dot(d) / l2;
-                    (t > 1e-9 && t < 1.0 - 1e-9 && (*pa + d * t).dist(p) <= eps * 4.0).then_some((t, *v))
-                })
-                .collect();
-            if !on.is_empty() {
-                on.sort_by(|x, y| x.0.total_cmp(&y.0));
-                splits.insert((a, b), on);
+            let open: Vec<(u32, u32)> = half.keys().filter(|(a, b)| !half.contains_key(&(*b, *a))).copied().collect();
+            if open.is_empty() || open.len() > 200_000 {
+                break;
             }
-        }
-        if splits.is_empty() {
-            break;
-        }
-        for (side, on) in &splits {
-            split_sides.insert(*side, on.iter().map(|(_, v)| *v).collect());
-        }
-        let mut next = Vec::with_capacity(tris.len() + splits.len() * 2);
-        let mut next_tags = Vec::with_capacity(next.capacity());
-        for (t, tag) in tris.iter().zip(&tags) {
-            // Rotate so the split side (if any) is (t0, t1); split one side per pass.
-            let rot = [[t[0], t[1], t[2]], [t[1], t[2], t[0]], [t[2], t[0], t[1]]];
-            match rot.iter().find_map(|r| splits.get(&(r[0], r[1])).map(|s| (r, s))) {
-                Some((r, s)) => {
-                    let mut prev = r[0];
-                    for (_, v) in s {
-                        next.push([prev, *v, r[2]]);
-                        next_tags.push(*tag);
-                        prev = *v;
+            let mut cand: Vec<u32> = open.iter().flat_map(|(a, b)| [*a, *b]).collect();
+            cand.sort_unstable();
+            cand.dedup();
+            let near = SideGrid::new(&cand, &verts, &open, eps);
+            let mut around = Vec::new();
+            // Vertices on each open side, ordered from its start.
+            let mut splits: HashMap<(u32, u32), Vec<(f64, u32)>> = HashMap::new();
+            for &(a, b) in &open {
+                let (Some(pa), Some(pb)) = (verts.get(a as usize), verts.get(b as usize)) else { continue };
+                let d = *pb - *pa;
+                let l2 = d.dot(d);
+                if !(l2 > 0.0) {
+                    continue;
+                }
+                // The open-side vertices near the side, in the order of `cand`; all of them when the
+                // grid cannot narrow it down. Exclude the owning triangle's opposite corner.
+                let single_opp = half.get(&(a, b)).and_then(|&(count, opp)| (count == 1).then_some(opp));
+                let looked = near.as_ref().is_some_and(|g| g.around(*pa, *pb, cand.len(), &mut around));
+                let mut on: Vec<(f64, u32)> = if looked { around.as_slice() } else { cand.as_slice() }
+                    .iter()
+                    .filter(|v| **v != a && **v != b && Some(**v) != single_opp)
+                    .filter_map(|v| {
+                        let p = *verts.get(*v as usize)?;
+                        let t = (p - *pa).dot(d) / l2;
+                        (t > 1e-9 && t < 1.0 - 1e-9 && (*pa + d * t).dist(p) <= eps * 4.0).then_some((t, *v))
+                    })
+                    .collect();
+                if !on.is_empty() {
+                    on.sort_by(|x, y| x.0.total_cmp(&y.0));
+                    splits.insert((a, b), on);
+                }
+            }
+            if splits.is_empty() {
+                break;
+            }
+            for (side, on) in &splits {
+                split_sides.insert(*side, on.iter().map(|(_, v)| *v).collect());
+            }
+            let mut next = Vec::with_capacity(tris.len() + splits.len() * 2);
+            let mut next_tags = Vec::with_capacity(next.capacity());
+            for (t, tag) in tris.iter().zip(&tags) {
+                // Rotate so the split side (if any) is (t0, t1); split one side per pass.
+                let rot = [[t[0], t[1], t[2]], [t[1], t[2], t[0]], [t[2], t[0], t[1]]];
+                match rot.iter().find_map(|r| splits.get(&(r[0], r[1])).filter(|s| s.iter().any(|(_, v)| *v != r[2])).map(|s| (r, s))) {
+                    Some((r, s)) => {
+                        let mut prev = r[0];
+                        for (_, v) in s {
+                            if prev != *v && *v != r[2] && r[2] != prev {
+                                next.push([prev, *v, r[2]]);
+                                next_tags.push(*tag);
+                                prev = *v;
+                            }
+                        }
+                        if prev != r[1] && r[1] != r[2] && r[2] != prev {
+                            next.push([prev, r[1], r[2]]);
+                            next_tags.push(*tag);
+                        }
                     }
-                    next.push([prev, r[1], r[2]]);
-                    next_tags.push(*tag);
-                }
-                None => {
-                    next.push(*t);
-                    next_tags.push(*tag);
+                    None => {
+                        next.push(*t);
+                        next_tags.push(*tag);
+                    }
                 }
             }
+            tris = next;
+            tags = next_tags;
         }
-        tris = next;
-        tags = next_tags;
-    }
-    let (tris, tags) = cancel_folds(tris, tags);
-    if !split_sides.is_empty() {
-        for path in &mut paths {
-            *path = expand_splits(path, &split_sides);
+        (tris, tags) = cancel_folds(tris, tags);
+        if !split_sides.is_empty() {
+            for path in &mut paths {
+                *path = expand_splits(path, &split_sides);
+            }
         }
     }
     (verts, tris, tags, paths)
@@ -474,12 +520,33 @@ pub fn model_xml_with(objects: &[MeshObject], metadata: &[(&str, &str)]) -> Stri
     model_xml_parts(objects, &[], metadata)
 }
 
-/// [`model_xml_with`], with `parts`: each a name and the indices of two or more `objects` written
-/// as one object whose `<components>` are their meshes, built once, so a slicer loads them as
-/// one object with parts (#8139). An index out of range or already in an earlier part is left
-/// out of it, and a part left with fewer than two objects is not made: those objects are built
-/// on their own, as every object not in a part is.
+/// How [`model_xml_parts_as`] writes a part (two or more objects that go together).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PartsAs {
+    /// One object whose `<components>` are the meshes of its objects (#8139): a reader that
+    /// keeps an object's components together keeps them as parts of one object.
+    #[default]
+    Components,
+    /// One object with one mesh that holds the triangles of each of its objects, each object
+    /// indexed on its own so it stays a closed shell of its own, and its triangles keep its
+    /// colour (#28199). Every slicer places such an object as one, where SuperSlicer
+    /// 2.7.62 splits an object with components into its parts and drops each onto the bed,
+    /// so a body that stood above or beside another ends up inside it. A part with a face
+    /// tagged object is written as components: one mesh has one face numbering.
+    OneMesh,
+}
+
+/// [`model_xml_parts_as`] with its parts written as [`PartsAs::Components`].
 pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], metadata: &[(&str, &str)]) -> String {
+    model_xml_parts_as(objects, parts, metadata, PartsAs::Components)
+}
+
+/// [`model_xml_with`], with `parts`: each a name and the indices of two or more `objects` written
+/// as one object, as `parts_as` says, built once, so a slicer loads them as one object (#8139).
+/// An index out of range or already in an earlier part is left out of it, and a part left with
+/// fewer than two objects is not made: those objects are built on their own, as every object not
+/// in a part is.
+pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)], metadata: &[(&str, &str)], parts_as: PartsAs) -> String {
     let mut x = String::new();
     x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let ft = if objects.iter().any(MeshObject::tagged) { format!(" xmlns:ft=\"{FACE_TAGS_NS}\"") } else { String::new() };
@@ -513,10 +580,43 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
         }
         x.push_str("  </basematerials>\n");
     }
+    // Each part's kept members, in the order given (a member already in an earlier part, out of
+    // range or named twice is left out), and the parts written as one mesh.
+    let mut in_part = vec![false; objects.len()];
+    let mut kept_parts: Vec<(&String, Vec<usize>)> = Vec::new();
+    for (name, members) in parts {
+        let mut kept: Vec<usize> = Vec::new();
+        for &k in members {
+            if k < objects.len() && !in_part[k] && !kept.contains(&k) {
+                kept.push(k);
+            }
+        }
+        if kept.len() < 2 {
+            continue;
+        }
+        for &k in &kept {
+            in_part[k] = true;
+        }
+        kept_parts.push((name, kept));
+    }
+    let one_mesh = |members: &[usize]| parts_as == PartsAs::OneMesh && members.iter().all(|&k| objects.get(k).is_some_and(|o| !o.tagged()));
+    let mut merged = vec![false; objects.len()];
+    for (_, kept) in kept_parts.iter().filter(|(_, kept)| one_mesh(kept)) {
+        for &k in kept {
+            if let Some(slot) = merged.get_mut(k) {
+                *slot = true;
+            }
+        }
+    }
     for (k, o) in objects.iter().enumerate() {
+        // a member of a part written as one mesh is written in that part's object only
+        if merged.get(k).copied().unwrap_or(false) {
+            continue;
+        }
         let id = k + 2;
         let own = first.get(k).copied().unwrap_or(0);
-        let mat = if colored { format!(" pid=\"1\" pindex=\"{own}\"") } else { String::new() };
+        // An object with no colour of its own takes none, so it reads back as it was.
+        let mat = if colored && !o.plain() { format!(" pid=\"1\" pindex=\"{own}\"") } else { String::new() };
         let faces = if o.tagged() { format!(" ft:faces=\"{}\"", o.faces.max(1)) } else { String::new() };
         let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\"{mat}{faces}>", esc(&o.name));
         x.push_str("   <mesh>\n    <vertices>\n");
@@ -545,26 +645,20 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
     }
     // Each part an object after the meshes it names (a component refers back), built in their
     // place; the meshes in it are not built on their own.
-    let mut in_part = vec![false; objects.len()];
     let mut built: Vec<usize> = Vec::new();
-    for (name, members) in parts {
-        let mut kept: Vec<usize> = Vec::new();
-        for &k in members {
-            if k < objects.len() && !in_part[k] && !kept.contains(&k) {
-                kept.push(k);
-            }
-        }
-        if kept.len() < 2 {
-            continue;
-        }
+    for (name, kept) in &kept_parts {
         let id = objects.len() + 2 + built.len();
-        let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\">", esc(name));
-        x.push_str("   <components>\n");
-        for &k in &kept {
-            in_part[k] = true;
-            let _ = writeln!(x, "    <component objectid=\"{}\"/>", k + 2);
+        if one_mesh(kept) {
+            let painted = colored && kept.iter().any(|&k| objects.get(k).is_some_and(|o| !o.plain()));
+            one_mesh_object(&mut x, id, name, objects, kept, painted.then_some(first.as_slice()));
+        } else {
+            let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\">", esc(name));
+            x.push_str("   <components>\n");
+            for &k in kept {
+                let _ = writeln!(x, "    <component objectid=\"{}\"/>", k + 2);
+            }
+            x.push_str("   </components>\n  </object>\n");
         }
-        x.push_str("   </components>\n  </object>\n");
         built.push(id);
     }
     x.push_str(" </resources>\n <build>\n");
@@ -576,6 +670,42 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
     }
     x.push_str(" </build>\n</model>\n");
     x
+}
+
+/// One object `id` named `name` whose mesh holds the triangles of `members` of `objects`
+/// ([`PartsAs::OneMesh`]): each member indexed on its own (its vertices welded among its own
+/// only, so two bodies that touch stay two closed shells), after the vertices of the members
+/// before it. With `first` (the base material index of each object's own colour, when the file
+/// is coloured) the object takes its first member's colour and each triangle its own member's
+/// colour or face look.
+fn one_mesh_object(x: &mut String, id: usize, name: &str, objects: &[MeshObject], members: &[usize], first: Option<&[usize]>) {
+    let lead = members.first().and_then(|&k| first.and_then(|f| f.get(k))).copied();
+    let mat = lead.map_or(String::new(), |own| format!(" pid=\"1\" pindex=\"{own}\""));
+    let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\"{mat}>", esc(name));
+    x.push_str("   <mesh>\n    <vertices>\n");
+    let meshes: Vec<(usize, (Vec<[f64; 3]>, Vec<Tri>))> = members.iter().filter_map(|&k| objects.get(k).map(|o| (k, indexed(o)))).collect();
+    for (_, (verts, _)) in &meshes {
+        for v in verts {
+            let _ = writeln!(x, "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", v[0] as f32, v[1] as f32, v[2] as f32);
+        }
+    }
+    x.push_str("    </vertices>\n    <triangles>\n");
+    let mut base = 0u32;
+    for (k, (verts, tris)) in &meshes {
+        let own = first.and_then(|f| f.get(*k)).copied();
+        let looks = objects.get(*k).map_or(0, |o| o.looks.len());
+        for t in tris {
+            let [a, b, c] = t.v.map(|i| i.saturating_add(base));
+            let _ = write!(x, "     <triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"");
+            if let Some(own) = own {
+                let look = if t.look > 0 && (t.look as usize) <= looks { t.look as usize } else { 0 };
+                let _ = write!(x, " pid=\"1\" p1=\"{}\"", own + look);
+            }
+            x.push_str("/>\n");
+        }
+        base = base.saturating_add(u32::try_from(verts.len()).unwrap_or(u32::MAX));
+    }
+    x.push_str("    </triangles>\n   </mesh>\n  </object>\n");
 }
 
 /// A 3MF package of meshes.
@@ -596,6 +726,17 @@ pub fn write_3mf_parts(
     metadata: &[(&str, &str)],
     thumbnail: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    write_3mf_parts_as(objects, parts, metadata, thumbnail, PartsAs::Components)
+}
+
+/// [`write_3mf_parts`] with its parts written as `parts_as` says ([`model_xml_parts_as`]).
+pub fn write_3mf_parts_as(
+    objects: &[MeshObject],
+    parts: &[(String, Vec<usize>)],
+    metadata: &[(&str, &str)],
+    thumbnail: Option<&[u8]>,
+    parts_as: PartsAs,
+) -> Result<Vec<u8>> {
     if objects.is_empty() {
         return Err(IoError::Empty);
     }
@@ -612,7 +753,7 @@ pub fn write_3mf_parts(
     let rels = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"{MODEL_REL}\"/>\n{thumbnail_rel}</Relationships>\n"
     );
-    let model = model_xml_parts(objects, parts, metadata);
+    let model = model_xml_parts_as(objects, parts, metadata, parts_as);
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let package = [("[Content_Types].xml", content_types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", model.as_bytes())];
     for (name, data) in package.into_iter().chain(thumbnail.map(|png| ("Metadata/thumbnail.png", png))) {
@@ -1421,6 +1562,56 @@ pub(crate) mod tests {
         assert!(x.contains("name=\"A\"") && !x.contains("name=\"B\""), "{x}");
     }
 
+    /// #28199: a part written as one mesh is one object with no components, whose mesh holds the
+    /// triangles of every member, each member indexed on its own: two members on the same points
+    /// (bodies that touch) keep their own vertices, so each stays a closed shell. Each triangle
+    /// keeps its member's colour, the object takes the first member's. An object not in the part
+    /// is built on its own as before, and a part with a face tagged member stays components.
+    #[test]
+    fn a_part_written_as_one_mesh_keeps_each_member_a_shell_of_its_own() {
+        let mut cube = tetra("Cube");
+        cube.color = Some([1.0, 0.0, 0.0]);
+        let mut dome = tetra("Dome");
+        dome.color = Some([0.0, 0.0, 1.0]);
+        let objects = [cube, dome, tetra("Loose")];
+        let parts = [("Bracket:1".to_string(), vec![0, 1])];
+        let x = model_xml_parts_as(&objects, &parts, &[], PartsAs::OneMesh);
+        assert!(!x.contains("<components>"), "{x}");
+        assert_eq!(x.matches("<mesh>").count(), 2, "the part's mesh and Loose's: {x}");
+        // base materials: Cube 0, Dome 1, Loose 2; Loose is id 4, the part id 5
+        assert!(x.contains("<object id=\"5\" type=\"model\" name=\"Bracket:1\" pid=\"1\" pindex=\"0\">"), "{x}");
+        let part = x.split("name=\"Bracket:1\"").nth(1).and_then(|r| r.split("</object>").next()).unwrap_or_default();
+        assert_eq!(part.matches("<vertex ").count(), 8, "both members' vertices, not welded together: {part}");
+        assert_eq!(part.matches("<triangle ").count(), 8, "{part}");
+        assert_eq!(part.matches("p1=\"0\"").count(), 4, "Cube's triangles in its colour: {part}");
+        assert_eq!(part.matches("p1=\"1\"").count(), 4, "Dome's triangles in its colour: {part}");
+        assert!(part.contains("<triangle v1=\"4\" v2=\"6\" v3=\"5\""), "Dome's first triangle after Cube's vertices: {part}");
+        let build = x.split("<build>").nth(1).unwrap_or_default();
+        assert_eq!(build.matches("<item ").count(), 2, "{x}");
+        assert!(build.contains("objectid=\"4\"") && build.contains("objectid=\"5\""), "{x}");
+        // Read back: Loose, then the part with every triangle of its members.
+        let bytes = write_3mf_parts_as(&objects, &parts, &[], None, PartsAs::OneMesh).unwrap();
+        let (read, warnings) = read_3mf(&bytes).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(read.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Loose", "Bracket:1"]);
+        assert_eq!(read[1].triangles.len(), 8);
+        // Loose has no colour of its own and takes none from the file's base materials.
+        assert_eq!((read[0].color, read[1].color), (None, Some([1.0, 0.0, 0.0])));
+        // A part of plain members in a coloured file points at no material, nor do its triangles.
+        let mut red = tetra("Red");
+        red.color = Some([1.0, 0.0, 0.0]);
+        let plain = [tetra("Cube"), tetra("Dome"), red];
+        let x = model_xml_parts_as(&plain, &parts, &[], PartsAs::OneMesh);
+        let part = x.split("name=\"Bracket:1\"").nth(1).and_then(|r| r.split("</object>").next()).unwrap_or_default();
+        assert!(part.starts_with('>') && !part.contains("pid="), "{x}");
+        // Components stay the default, and a part with a tagged member stays components.
+        assert_eq!(model_xml_parts_as(&objects, &parts, &[], PartsAs::Components), model_xml_parts(&objects, &parts, &[]));
+        let mut tagged = objects.clone();
+        tagged[0].tri_faces = vec![1, 1, 1, 1];
+        tagged[0].faces = 1;
+        assert_eq!(model_xml_parts_as(&tagged, &parts, &[], PartsAs::OneMesh), model_xml_parts(&tagged, &parts, &[]));
+    }
+
     /// A see-through object writes its alpha; triangles of faces with colours of their own
     /// point at their entries.
     #[test]
@@ -2172,12 +2363,16 @@ pub(crate) mod tests {
                     Some((r, s)) => {
                         let mut prev = r[0];
                         for (_, v) in s {
-                            next.push([prev, *v, r[2]]);
-                            next_tags.push(*tag);
+                            if prev != *v && *v != r[2] && r[2] != prev {
+                                next.push([prev, *v, r[2]]);
+                                next_tags.push(*tag);
+                            }
                             prev = *v;
                         }
-                        next.push([prev, r[1], r[2]]);
-                        next_tags.push(*tag);
+                        if prev != r[1] && r[1] != r[2] && r[2] != prev {
+                            next.push([prev, r[1], r[2]]);
+                            next_tags.push(*tag);
+                        }
                     }
                     None => {
                         next.push(*t);
@@ -2543,5 +2738,80 @@ pub(crate) mod tests {
             parse_ms / ITERS as f64,
             read_ms / ITERS as f64,
         );
+    }
+
+    /// #20804: `weld_tagged_lines` at `0.0` merges bit-equal coordinates (including `-0.0` /
+    /// `+0.0`) without collapsing arbitrarily close distinct vertices, drops degenerate triangles,
+    /// cancels opposite-winding folds, and remaps tracked polylines cleanly.
+    #[test]
+    fn weld_at_zero_distance_merges_exact_bits_and_cancels_folds() {
+        let positions = vec![
+            Vec3::new(0.0, 0.0, 0.0),   // 0
+            Vec3::new(-0.0, 0.0, -0.0), // 1 -> bit-equal to 0 after + 0.0
+            Vec3::new(1e-12, 0.0, 0.0), // 2 -> distinct at eps = 0.0
+            Vec3::new(1.0, 0.0, 0.0),   // 3
+            Vec3::new(0.0, 1.0, 0.0),   // 4
+            Vec3::new(1.0, 0.0, 0.0),   // 5 -> bit-equal to 3
+            Vec3::new(0.0, 0.0, 1.0),   // 6
+        ];
+        let triangles = vec![
+            [0, 1, 4], // becomes degenerate after 0 == 1
+            [0, 3, 4], // kept (tag 10)
+            [2, 5, 6], // kept with distinct vertex 2 (tag 20)
+            [1, 6, 4], // opposite-winding pair (tag 30)
+            [0, 4, 6], // cancels [1, 6, 4] (tag 40)
+        ];
+        let tags = vec![1, 10, 20, 30, 40];
+        let lines = vec![vec![Vec3::new(-0.0, 0.0, -0.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(1e-12, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)]];
+        let (verts, tris, out_tags, paths) = weld_tagged_lines(&positions, &triangles, &tags, 0.0, &lines);
+        assert_eq!(verts.len(), 5);
+        assert_eq!(tris.len(), 2);
+        assert_eq!(out_tags, vec![10, 20]);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].len(), 3, "duplicate -0.0/+0.0 point in path should dedup: {:?}", paths[0]);
+        assert_ne!(verts[paths[0][0] as usize], verts[paths[0][1] as usize]);
+        assert_eq!(verts[tris[1][0] as usize], Vec3::new(1e-12, 0.0, 0.0));
+    }
+
+    /// #20804: T-junction splitting along side `(r[0], r[1])` must skip emitting degenerate pieces
+    /// when an open-side vertex on the split matches `r[2]` (the triangle's opposite corner),
+    /// while still splitting non-degenerate open sides normally.
+    #[test]
+    fn weld_t_junction_split_skips_degenerate_pieces_at_third_vertex() {
+        let positions = vec![
+            Vec3::new(0.0, 0.0, 0.0),  // 0
+            Vec3::new(2.0, 0.0, 0.0),  // 1
+            Vec3::new(1.0, 0.02, 0.0), // 2 (sliver vertex within 4*eps of side 0-1)
+            Vec3::new(0.0, 1.0, 0.0),  // 3
+            Vec3::new(2.0, 1.0, 0.0),  // 4
+            Vec3::new(1.0, 3.0, 0.0),  // 5
+            Vec3::new(1.0, 1.02, 0.0), // 6 (valid split vertex within 4*eps of side 3-4)
+            Vec3::new(1.0, 5.0, 0.0),  // 7
+            Vec3::new(3.0, 5.0, 0.0),  // 8
+        ];
+        let triangles = vec![[0, 1, 2], [3, 4, 5], [6, 7, 8]];
+        let tags = vec![7, 8, 9];
+        let (_, tris, out_tags, _) = weld_tagged_lines(&positions, &triangles, &tags, 0.01, &[]);
+        assert!(tris.iter().all(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]), "degenerate split emitted: {tris:?}");
+        assert_eq!(tris.len(), out_tags.len());
+        assert_eq!(out_tags.iter().filter(|&&t| t == 7).count(), 1, "sliver triangle 7 must be preserved intact: {out_tags:?}");
+        assert_eq!(out_tags.iter().filter(|&&t| t == 8).count(), 2, "side 3-4 splits cleanly into 2 triangles: {out_tags:?}");
+        assert!(out_tags.contains(&9));
+
+        // Translated mesh near (1e8, 1e8, 1e8) at small retry tolerance must keep distinct vertices
+        // separate instead of saturating the weld grid.
+        let far = Vec3::new(1e8, 1e8, 1e8);
+        let far_pos = vec![
+            far + Vec3::new(0.0, 0.0, 0.0),
+            far + Vec3::new(1.0, 0.0, 0.0),
+            far + Vec3::new(0.0, 1.0, 0.0),
+            far + Vec3::new(2.0, 0.0, 0.0),
+            far + Vec3::new(2.0, 0.0, 1e-5),
+            far + Vec3::new(3.0, 0.0, 0.0),
+            far + Vec3::new(2.0, 1.0, 0.0),
+        ];
+        let (far_verts, far_tris, _, _) = weld_tagged_lines(&far_pos, &[[0, 1, 2], [4, 5, 6]], &[1, 2], 1e-11, &[]);
+        assert_eq!(far_verts.len(), 7, "distant distinct vertices must not merge at eps=1e-11");
+        assert_eq!(far_tris.len(), 2);
     }
 }

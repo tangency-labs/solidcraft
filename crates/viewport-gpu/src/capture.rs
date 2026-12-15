@@ -733,13 +733,14 @@ fn frame_with_slot(
         images: Vec::new(),
         clouds: Vec::new(),
         analysis: analysis_uniform(mode, access.as_ref()),
-        analysis_colors: scene.analysis.map_or([0.0; 36], |a| analysis_colors(&a.colors)),
+        analysis_colors: scene.analysis.map_or([0.0; 44], |a| analysis_colors(&a.colors)),
         access,
         outline: true,
         eye: [eye[0], eye[1], eye[2], if cam.fov > 0.0 { 1.0 } else { 0.0 }],
         ao_radius: 0.0,
         ao_samples: crate::view::AO_SAMPLES,
         occlusion: false,
+        coarse_lod_px: None,
         edge_px: crate::view::EDGE_PX,
         sky: sky_uniform(cam.up),
         ssaa: 1.0,
@@ -1017,7 +1018,7 @@ fn background_pipeline(device: &wgpu::Device, samples: u32, depth: wgpu::Texture
 mod tests {
     use super::*;
     use crate::view::{TRI_COLOR_AT, TRI_SIZE};
-    use solidcore_tess::Mesh;
+    use cad_mesh::Mesh;
     use std::sync::Arc;
 
     /// One triangle facing the camera.

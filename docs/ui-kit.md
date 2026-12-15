@@ -272,7 +272,7 @@ rules. Its compass is 110 pt; the 48 pt Shots strip clears the docks by 8 pt.
   "Position (G0)", "Tangent (G1)", "Curvature (G2)", "Curvature change (G3)", "Smooth curvature
   change (G4)", with a hover line per level and the command word `g0` … `g4`. A feature passes the
   run of levels it builds exactly (`continuity::Levels`); the others are hidden, never greyed. The
-  table and its portable form fields live in `solidcraft_panel_layout::continuity` (re-exported
+  table and its portable form fields live in `solidcraft_ui_intent::continuity` (re-exported
   as `ui_kit::continuity`), so a tool body builds the field without desktop widgets:
   `continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]))`, with
   the hover text from `Levels::help` (`ui_kit::continuity::help` translates it), and
@@ -467,7 +467,7 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `SelectionBar`, `SelectionAction`, `SelectionBarResponse` | Selection count, labelled actions and clear control inside the owning card. | `selected_bg`, `form_primary/ink`, `control_*`, `radius_lg`, `space_*` |
 | `Panel::feature_with_left` | Scrolling feature body and pinned bottom actions with a left footer slot, for forms that keep a live-apply control alongside Cancel/OK. | Shared feature and footer tokens |
 | `segmented_icons`, `IconSegment` | Equal icon choices and mixed states | segment tokens, icon palette |
-| `checkbox`, `checkbox_indeterminate`, `checkbox_icon`, `checkbox_row`, `checkbox_grid`, `options` | One box/tick painter for inline, mixed, full-row, grid and menu choices; `checkbox_icon` adds a command icon between box and label (Customize Toolbar) | `space_14/3/2`, `space_16`, `radius_sm`, `control_fill/border`, `form_primary/ink`, `hover`, `on_accent` |
+| `checkbox`, `checkbox_indeterminate`, `checkbox_icon`, `checkbox_row`, `checkbox_row_with_help`, `checkbox_grid`, `options` | One box/tick painter for inline, mixed, full-row, grid and menu choices; `checkbox_icon` adds a command icon between box and label (Customize Toolbar); `checkbox_row_with_help` shows a help text as its tooltip instead of the label | `space_14/3/2`, `space_16`, `radius_sm`, `control_fill/border`, `form_primary/ink`, `hover`, `on_accent` |
 | `text_emphasis` | Bold/italic with translated accessible names | form control/font tokens |
 | `tool_choices`, `ToolChoice`, `toggle_icon` | Wrapped command modes or independent icon toggles | sketch mode/icon tokens, `accent` |
 | `list_picker` | Selectable row with caller identity and native checked state | `control_height`, form selection tokens |

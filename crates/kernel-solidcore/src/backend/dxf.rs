@@ -165,3 +165,43 @@ impl Dxf for Solidcore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use solidcore_ops::dxf as ops;
+    use solidcore_record::{Seg2, Vec2};
+
+    use super::*;
+
+    const ENCODING: ScalarEncoding = ScalarEncoding { length: Some, dimensionless: Some, min_ellipse_ratio: 1e-12, turn_snap_radians: 1e-12 };
+    const OPS_ENCODING: ops::export::ScalarEncoding =
+        ops::export::ScalarEncoding { length: Some, dimensionless: Some, min_ellipse_ratio: 1e-12, turn_snap_radians: 1e-12 };
+
+    #[test]
+    fn the_adapters_dxf_geometry_is_solidcore_ops() {
+        let p = Vec2::new;
+        assert_eq!(<Solidcore as Dxf>::MAX_PATH_ITEMS, ops::export::MAX_PATH_ITEMS);
+        let segs = [Seg2::Line { a: p(0.0, 0.0), b: p(4.0, 0.0) }, Seg2::Line { a: p(4.0, 0.0), b: p(4.0, 3.0) }];
+        let routed = Solidcore.path_shapes(&segs, false, PathStyle::Polyline, ENCODING).unwrap();
+        let direct = ops::export::path_shapes(&segs, false, ops::export::PathStyle::Polyline, OPS_ENCODING).unwrap();
+        assert_eq!(format!("{routed:?}"), format!("{direct:?}"));
+        let b = Solidcore.union_bounds(p(0.0, 0.0), p(1.0, 1.0), p(-1.0, 0.5), p(0.5, 2.0));
+        let k = ops::export::union_bounds(p(0.0, 0.0), p(1.0, 1.0), p(-1.0, 0.5), p(0.5, 2.0));
+        assert_eq!((b.min, b.max), (k.min, k.max));
+        let v = Vertex { at: p(0.0, 0.0), bulge: 1.0 };
+        let kv = ops::export::PathVertex { at: p(0.0, 0.0), bulge: 1.0 };
+        assert_eq!(Solidcore.bulged_edge_points(v, p(2.0, 0.0)).unwrap(), ops::export::bulged_edge_points(kv, p(2.0, 0.0)).unwrap());
+        assert_eq!(Solidcore.bulge_arc(v, p(2.0, 0.0)), ops::export::bulge_arc(kv, p(2.0, 0.0)));
+        assert_eq!(Solidcore.scale_point(p(1.5, 2.0), 25.4), ops::import::scale_point(p(1.5, 2.0), 25.4));
+        assert_eq!(Solidcore.ellipse_support(p(0.0, 0.0), p(2.0, 0.0), 0.5), EllipseSupport::Valid);
+        assert_eq!(Solidcore.ellipse_support(p(0.0, 0.0), p(0.0, 0.0), 0.5), EllipseSupport::InvalidMajor);
+        // a refusal carries solidcore's words and piece whole
+        let bad = [Seg2::Line { a: p(f64::NAN, 0.0), b: p(4.0, 0.0) }];
+        let k = ops::export::admit_path(&bad, ops::export::PathStyle::Exact).unwrap_err();
+        let r = Solidcore.admit_path(&bad, PathStyle::Exact).unwrap_err();
+        assert_eq!((r.piece, r.reason), (k.piece, k.reason));
+        let k = ops::export::scaled_positive(-1.0, 2.0).unwrap_err();
+        let r = Solidcore.scaled_positive(-1.0, 2.0).unwrap_err();
+        assert_eq!((r.piece, r.reason), (k.piece, k.reason));
+    }
+}
