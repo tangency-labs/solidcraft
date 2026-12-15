@@ -6560,6 +6560,19 @@ fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
     assert_eq!(d.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 1, 1, 1]);
     crate::dialogs_extremum::set_method(d, 2);
     assert_eq!(d.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 0, 1, 1, 1], "the centre is left to pick");
+    // Each direction takes its Min or Max with it, there and back.
+    let ends = |d: &mut Dialog, set: Option<(bool, [bool; 3])>| {
+        let Kind::Extremum(e) = &mut d.kind else { panic!("the Extremum form") };
+        if let Some((min, then)) = set {
+            (e.min, e.then_min) = (min, then);
+        }
+        (e.min, e.then_min)
+    };
+    ends(d, Some((false, [true, false, true])));
+    crate::dialogs_extremum::set_method(d, 0);
+    assert_eq!(ends(d, None), (true, [false, true, false]));
+    crate::dialogs_extremum::set_method(d, 1);
+    assert_eq!(ends(d, None), (false, [true, false, true]));
     h.frames(4);
     h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
     h.settle();
@@ -6586,4 +6599,28 @@ fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
     assert_eq!(h.app.preview.error, None);
     assert_eq!(tie(&h), None);
     assert!(!hidden(&h), "a third direction picked stays in sight");
+}
+
+/// Edit Feature on an extremum one of whose two faces is gone shows the face that is left and
+/// keeps the saved list whole, so OK can't quietly search less; picking anew replaces it (#32752).
+#[test]
+fn editing_an_extremum_keeps_a_searched_face_that_is_gone() {
+    use solidcraft_engine::doc::FeatureKind;
+    use solidcraft_engine::doc::construct::{End, Extremum, GeoRef, PointDef};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+    let then = json!([{"dir": {"axis": "X"}}, {"dir": {"axis": "Y"}}]);
+    let of = json!([{"face": [20, 15, 20]}, {"face": [40, 15, 10]}]);
+    h.app.run("construct.extremum.linear", json!({"of": of, "direction": {"axis": "Z"}, "then": then})).unwrap();
+    let FeatureKind::ConstructionPoint { def, .. } = h.app.session.doc.features.last().unwrap().kind.clone() else { panic!("a point") };
+    let PointDef::Extremum { mut of, .. } = def else { panic!("an extremum") };
+    let GeoRef::Face { name, .. } = &mut of[1] else { panic!("a face") };
+    *name = Some("F99:gone".into());
+    let measure = Extremum::Along { dir: GeoRef::World { axis: "Z".into() }, end: End::Max, sense: None };
+    let saved = serde_json::to_value(&of).unwrap();
+    let mut d = crate::dialogs_extremum::for_edit(&h.app.session, &PointDef::Extremum { of, measure, then: Vec::new() }).unwrap();
+    assert_eq!(d.inputs[0].items.len(), 1, "the face that is left is shown");
+    assert_eq!(crate::dialogs_extremum::commands(&h.app, &d).unwrap()[0].1["of"], saved);
+    d.inputs[0].items = vec![Sel::Body { name: "Box".into() }];
+    assert_eq!(crate::dialogs_extremum::commands(&h.app, &d).unwrap()[0].1["of"], json!([{"body": "Box"}]));
 }

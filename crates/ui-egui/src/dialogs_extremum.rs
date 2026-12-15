@@ -30,6 +30,9 @@ const AXIS: Accept = EDGES | AXES | FACES | CURVES;
 /// A point.
 const POINT: Accept = VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS;
 
+/// A design as it was when something was worked out from it ([`crate::dialogs::measured_design`]).
+type Design = (String, usize, u64);
+
 /// The form's own state: the method, and which end of each measure it takes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Extremum {
@@ -39,9 +42,9 @@ pub struct Extremum {
     pub min: bool,
     /// Each Then row takes the least along its direction.
     pub then_min: [bool; 3],
-    /// The tie the form's parameters leave, and the parameters it was found for: worked out
-    /// again only when they change.
-    pub(crate) tie: Option<(Value, Option<solidcraft_engine::cmd::ExtremumTie>)>,
+    /// The tie the form's parameters leave, and the parameters and the design it was found for:
+    /// worked out again only when they change.
+    pub(crate) tie: Option<((Value, Design), Option<solidcraft_engine::cmd::ExtremumTie>)>,
     /// The third direction of a distance showed in the last frame.
     third: bool,
 }
@@ -109,8 +112,9 @@ pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     Some((Kind::Extremum(e), inputs))
 }
 
-/// Change the method, keeping what is searched and the directions picked: a linear extremum's
-/// direction is a distance's first Then row and back; an axis or a centre goes.
+/// Change the method, keeping what is searched and the directions picked, each with its Min or
+/// Max: a linear extremum's direction is a distance's first Then row and back; an axis or a
+/// centre goes, and its end with it.
 pub fn set_method(d: &mut Dialog, method: usize) {
     let Kind::Extremum(e) = &mut d.kind else { return };
     if e.method == method || method >= METHODS.len() {
@@ -118,6 +122,16 @@ pub fn set_method(d: &mut Dialog, method: usize) {
     }
     let was_linear = e.method == 0;
     e.method = method;
+    let mut ends: Vec<bool> = e.then_min.to_vec();
+    if was_linear {
+        ends.insert(0, std::mem::take(&mut e.min));
+    } else if method == 0 {
+        e.min = ends.remove(0);
+    }
+    ends.resize(e.then_min.len(), false);
+    for (flag, end) in e.then_min.iter_mut().zip(ends) {
+        *flag = end;
+    }
     let e = e.clone();
     let was = std::mem::replace(&mut d.inputs, inputs(&e));
     let items = |i: usize| was.get(i).map(|input| input.items.clone()).unwrap_or_default();
@@ -320,11 +334,10 @@ pub fn for_edit(s: &solidcraft_engine::Session, def: &solidcraft_engine::doc::co
     for (row, t) in then.iter().enumerate().take(e.most_then()) {
         keep(&mut d, &then_key(row), 2 + row, &t.dir);
     }
-    // What is searched: every part shown, the saved list kept while they all are.
+    // What is searched: the parts still there. The whole saved list is kept until they are picked
+    // anew, so one that is gone is never dropped unasked: the point keeps failing for it.
     let parts: Vec<Sel> = of.iter().filter_map(shown).collect();
-    if parts.len() == of.len()
-        && let (Ok(saved), Ok(v)) = (serde_json::to_value(of), serde_json::to_value(&parts))
-    {
+    if let (Ok(saved), Ok(v)) = (serde_json::to_value(of), serde_json::to_value(&parts)) {
         d.extra.insert("of".into(), saved);
         d.extra.insert(shown_key("of"), v);
     }
@@ -339,10 +352,12 @@ pub fn for_edit(s: &solidcraft_engine::Session, def: &solidcraft_engine::doc::co
 pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj, d: &mut Dialog) {
     let Ok(cmds) = commands(app, d) else { return };
     let Some((cmd, params)) = cmds.into_iter().next() else { return };
+    let editing = d.editing.as_ref().map(|(id, _)| *id);
     let Kind::Extremum(e) = &mut d.kind else { return };
-    if e.tie.as_ref().is_none_or(|(p, _)| *p != params) {
-        let tie = solidcraft_engine::cmd::extremum_tie(&app.session, &cmd, &params);
-        e.tie = Some((params, tie));
+    let asked = (params, crate::dialogs::measured_design(&app.session));
+    if e.tie.as_ref().is_none_or(|(of, _)| *of != asked) {
+        let tie = solidcraft_engine::cmd::extremum_tie(&app.session, &cmd, &asked.0, editing);
+        e.tie = Some((asked, tie));
     }
     let Some((_, Some(tie))) = &e.tie else { return };
     let t = solidcraft_theme::Tokens::get();

@@ -216,6 +216,33 @@ impl PointDef {
         };
         first.into_iter().chain(then.iter().filter_map(|t| t.sense.as_ref())).collect()
     }
+
+    /// Keeps the way `was`, the extremum this one is edited from, saved for each direction still
+    /// picked as it was there, in whichever row: an edit reads the directions afresh, and a
+    /// rebuild may have turned an edge round since it was picked. A direction turned too far from
+    /// the saved way has just been picked again, so it takes the way it points now.
+    pub fn keep_senses(&mut self, was: &PointDef) {
+        let PointDef::Extremum { measure: old, then: old_then, .. } = was else { return };
+        let mut saved: Vec<(&GeoRef, Vec3)> = old_then.iter().filter_map(|t| Some((&t.dir, t.sense?))).collect();
+        if let Extremum::Along { dir, sense: Some(sense), .. } = old {
+            saved.push((dir, *sense));
+        }
+        let keep = |dir: &GeoRef, sense: &mut Option<Vec3>| {
+            let Some(now) = *sense else { return };
+            if let Some((_, kept)) = saved.iter().find(|(g, _)| *g == dir)
+                && cad_geom::vec_geom::picked_direction(now, Some(*kept), SENSE_TURN).is_ok()
+            {
+                *sense = Some(*kept);
+            }
+        };
+        let PointDef::Extremum { measure, then, .. } = self else { return };
+        if let Extremum::Along { dir, sense, .. } = measure {
+            keep(dir, sense);
+        }
+        for t in then {
+            keep(&t.dir, &mut t.sense);
+        }
+    }
 }
 
 impl Extremum {

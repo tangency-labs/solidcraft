@@ -267,8 +267,11 @@ pub fn extreme(b: &Body, faces: &[usize], edges: &[usize], measure: ExtremeMeasu
         ExtremeMeasure::Nearest(c) => ops_extreme::ExtremeMeasure::Nearest(centre(c)),
     };
     let then: Vec<[f64; 3]> = then.iter().map(|&d| arr(d)).collect();
-    let found =
-        ops.extreme(order, faces, edges, measure, &then, tol).map_err(|e| crate::KernelError::Invalid(format!("the extreme can't be found: {e}")))?;
+    let found = ops.extreme(order, faces, edges, measure, &then, tol).map_err(|e| match e {
+        // Stopped work is no answer: passed on as a stop, not as an input refused.
+        e if crate::body::ops_stopped(&e) => crate::KernelError::Stopped(format!("the extreme: {e}")),
+        e => crate::KernelError::Invalid(format!("the extreme can't be found: {e}")),
+    })?;
     let touches = found
         .touches
         .iter()

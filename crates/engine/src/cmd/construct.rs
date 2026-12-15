@@ -667,7 +667,8 @@ fn extremum_parts(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelS
 }
 
 /// An extremum point, read from an extremum command's parameters, with its picks named in `st`.
-fn extremum_def(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<PointDef> {
+/// Edited from the feature `editing`, a direction it already took keeps the way it was picked.
+fn extremum_def(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState, editing: Option<u64>) -> Result<PointDef> {
     let of = extremum_parts(s, cmd, p, st)?;
     let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st);
     let end = || end_param(p.get("end"), cmd, "end");
@@ -696,7 +697,11 @@ fn extremum_def(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelSta
             Ok(Toward { dir, end: end_param(t.get("end"), cmd, "then end")?, sense })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(PointDef::Extremum { of, measure, then })
+    let mut def = PointDef::Extremum { of, measure, then };
+    if let Some(FeatureKind::ConstructionPoint { def: was, .. }) = editing.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
+        def.keep_senses(was);
+    }
+    Ok(def)
 }
 
 /// The construction points, read from `cmd`'s parameters as that command reads them (`None`:
@@ -719,7 +724,7 @@ pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
         "construct.point.edge_plane" => PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")? },
         "construct.point.along_path" => PointDef::AlongPath { path: pick("path")?, t: t_param(s, p, cmd)?, chain: chain_param(p, cmd)? },
         "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p, st)? },
-        "construct.extremum.linear" | "construct.extremum.cylindrical" | "construct.extremum.spherical" => extremum_def(s, cmd, p, st)?,
+        "construct.extremum.linear" | "construct.extremum.cylindrical" | "construct.extremum.spherical" => extremum_def(s, cmd, p, st, s.redefining)?,
         _ => return Ok(None),
     }))
 }
@@ -733,10 +738,10 @@ pub struct ExtremumTie {
 }
 
 /// The tie an extremum command's parameters leave ([`ExtremumTie`]); `None` where they settle one
-/// point, or do not make an extremum the model can answer.
-pub fn extremum_tie(s: &Session, cmd: &str, p: &Value) -> Option<ExtremumTie> {
+/// point, or do not make an extremum the model can answer. `editing`: the extremum they edit.
+pub fn extremum_tie(s: &Session, cmd: &str, p: &Value, editing: Option<u64>) -> Option<ExtremumTie> {
     let st = pick_names(s).ok()?;
-    let def = picked_point_in(s, cmd, p, &st).ok()??;
+    let def = extremum_def(s, cmd, p, &st, editing).ok()?;
     let vals = s.doc.evaluation_values();
     let reached = solidcraft_doc::construct::extremum_reach(&s.doc, &vals, &st, &def).ok()?;
     if reached.extreme.point().is_some() {

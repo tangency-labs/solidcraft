@@ -654,6 +654,48 @@ fn an_extremum_that_a_change_ties_fails_until_a_direction_settles_it() {
     assert!(near(point(&reopened, "E"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&reopened, "E"));
 }
 
+/// An edge can come back from a rebuild turned round. The point keeps the end it was picked at,
+/// through an edit that leaves the edge picked too; here the saved way is turned instead, which is
+/// the same to the two. A direction that has turned square to its saved way fails, and picking
+/// the same edge again settles it.
+#[test]
+fn an_edit_keeps_the_way_an_extremum_direction_was_picked() {
+    use solidcraft_doc::FeatureKind;
+    use solidcraft_doc::construct::{Extremum, PointDef};
+    let def = |s: &mut Session, set: Option<Vec3>| {
+        let id = s.doc.features.iter().find(|f| f.name == "E").unwrap().id;
+        let FeatureKind::ConstructionPoint { def: PointDef::Extremum { measure: Extremum::Along { dir, sense, .. }, .. }, .. } =
+            &mut s.doc_mut().feature_mut(id).unwrap().kind
+        else {
+            panic!("a linear extremum")
+        };
+        if set.is_some() {
+            *sense = set;
+        }
+        (serde_json::to_value(&*dir).unwrap(), sense.unwrap())
+    };
+    let mut s = part();
+    let then = json!([{"dir": {"axis": "X"}}, {"dir": {"axis": "Y"}}]);
+    let of = json!([{"body": "Box"}]);
+    run(&mut s, "construct.extremum.linear", json!({"of": of, "direction": {"edge": [40, 30, 10]}, "then": then, "name": "E"}));
+    let picked = point(&s, "E");
+    let (edge, way) = def(&mut s, None);
+    assert!(near(picked, Vec3::new(40.0, 30.0, if way.z > 0.0 { 20.0 } else { 0.0 })), "{picked:?} {way:?}");
+    let params = json!({"of": of, "direction": edge, "then": then});
+    let redefine = json!({"feature": "E", "command": "construct.extremum.linear", "params": params});
+
+    def(&mut s, Some(-way));
+    run(&mut s, "timeline.redefine", redefine.clone());
+    let other = Vec3::new(40.0, 30.0, 20.0 - picked.z);
+    assert!(near(point(&s, "E"), other), "{:?}", point(&s, "E"));
+    assert_eq!(def(&mut s, None).1, -way, "the way it was picked is kept");
+
+    def(&mut s, Some(Vec3::new(1.0, 0.0, 0.0)));
+    run(&mut s, "timeline.redefine", redefine);
+    assert_eq!(failure(&s, "E"), None);
+    assert!(near(point(&s, "E"), picked), "{:?}", point(&s, "E"));
+}
+
 /// What an extremum cannot use is refused, and adds nothing: no parts, parts of two bodies, a
 /// direction parallel to the first, a third in the plane of the first two, too many directions,
 /// an unknown body or end, and the tool without its method or with one it has not got.
