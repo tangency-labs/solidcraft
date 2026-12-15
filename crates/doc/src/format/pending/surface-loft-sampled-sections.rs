@@ -5,7 +5,8 @@
 //! surface loft `sampled_sections`, so a design saved before keeps the surface it was saved with
 //! and what refers to its faces and edges (a fillet, an extension, a face split) still finds them,
 //! as #20545's `sampled_ends` does for sampled ends. A new surface loft has no mark, and a
-//! redefine drops it. The last release opens a design with this change with a warning about the
+//! redefine that does not say it drops it; an edit in the Surface Loft dialog keeps it, as it
+//! keeps what else the dialog does not show. The last release opens a design with this change with a warning about the
 //! newer format, builds every such loft sampled, as it always did, and keeps the field it cannot
 //! read when saving.
 use std::collections::{BTreeMap, BTreeSet};

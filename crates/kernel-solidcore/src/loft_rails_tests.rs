@@ -1358,7 +1358,13 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
         })
     };
     let flat = loft_sheet_space_with_rails(&[ell(0.0), ell(10.0)], &[], RailFit::Scale).unwrap_err();
-    assert_eq!(flat, KernelError::DegenerateStrip { section: 0, curve: 0 });
+    assert_eq!(flat, KernelError::DegenerateStrip { section: 0, curve: 0, column: false });
+    assert!(flat.to_string().contains("curve 1 of sections 1 and 2"), "{flat}");
+    // Three copies along the leg: skinned at degree 2 through the whole column of legs, every
+    // section's on the line, so the refusal names the column, not a pair of its sections.
+    let column = loft_sheet_space_with_rails(&[ell(0.0), ell(10.0), ell(20.0)], &[], RailFit::Scale).unwrap_err();
+    assert_eq!(column, KernelError::DegenerateStrip { section: 0, curve: 0, column: true });
+    assert!(column.to_string().contains("curve 1 of every section"), "{column}");
     // A third section off the line: skinned at degree 2 across all three, the strip between the
     // two copies of the leg bends off it, so it has area and the loft builds.
     let lifted = SpaceLoftSection::Space(PointPath {

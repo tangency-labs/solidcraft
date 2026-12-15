@@ -1092,6 +1092,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     })
                     .unwrap_or_default();
                 let unrailed = rails.is_empty();
+                // The exact loft has no crown (both ends g0), but the sampled blend this used to
+                // be refused a stored crown out of its range: a file that says one still is.
+                if unrailed && !crown.iter().all(|c| c.is_finite() && (-0.9..=3.0).contains(c)) {
+                    return Err(DocError::Invalid("a loft's crown must be between -0.9 and 3".into()));
+                }
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
                 // The pieces of one drawn curve are one curve for the loft (#17014).
@@ -1111,12 +1116,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         format!("the sections are too large to loft through their own curves ({why})")
                     }
                     // A strip with no area (a section moved along its own straight piece).
-                    Err(kernel::KernelError::DegenerateStrip { section, curve }) if unrailed && !closed => format!(
-                        "curve {} of sections {} and {} lies on one straight line, so the loft through the sections' own curves would have a strip with no area",
-                        curve.saturating_add(1),
-                        section.saturating_add(1),
-                        section.saturating_add(2)
-                    ),
+                    Err(kernel::KernelError::DegenerateStrip { section, curve, column }) if unrailed && !closed => {
+                        // A skin through three or more sections passes through the whole column.
+                        let which = if column {
+                            format!("curve {} of every section", curve.saturating_add(1))
+                        } else {
+                            format!("curve {} of sections {} and {}", curve.saturating_add(1), section.saturating_add(1), section.saturating_add(2))
+                        };
+                        format!("{which} lies on one straight line, so the loft through the sections' own curves would have a strip with no area")
+                    }
                     made => {
                         let name = new_name(st, f, 0);
                         st.bodies.push(ModelBody::new(name, made?, f.id));
