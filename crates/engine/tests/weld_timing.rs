@@ -7,7 +7,7 @@ use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldPick, WeldRecord, WeldSettings};
 use solidcraft_doc::weld_joints::{DEFAULT_REACH_MM, find_joints_among, welds_on_joints};
 use solidcraft_engine::Session;
-use solidcraft_engine::weld_beads::{build_weld_preview_noted, weld_groove_shape, weld_runs_closed};
+use solidcraft_engine::weld_beads::{build_weld_preview_noted, weld_groove, weld_runs_closed};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -273,7 +273,7 @@ fn weld_timing_on_the_playground_models() {
             solidcraft_profile::reset();
             solidcraft_profile::set_enabled(true);
             let start = Instant::now();
-            let groove = weld_groove_shape(&w, &world);
+            let groove = weld_groove(&w, &world).map(|(shape, _)| shape);
             let groove_ms = ms(start);
             let start = Instant::now();
             let closed = weld_runs_closed(&w, &world);

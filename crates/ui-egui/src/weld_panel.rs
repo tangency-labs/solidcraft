@@ -71,9 +71,9 @@ impl WeldType {
 }
 
 /// The icon of a groove weld made with the groove at `groove` in the document's list
-/// (`solidcraft_engine::doc::weld::GROOVES`): that groove's elementary symbol.
+/// (`solidcraft_engine::doc::weld::ALL_GROOVES`): that groove's elementary symbol.
 fn groove_icon(groove: usize) -> &'static str {
-    const ICONS: [&str; 11] = [
+    const ICONS: [&str; 13] = [
         "weld_symbol_square",
         "weld_symbol_v",
         "weld_symbol_bevel",
@@ -85,6 +85,8 @@ fn groove_icon(groove: usize) -> &'static str {
         "weld_symbol_k",
         "weld_symbol_uu",
         "weld_symbol_jj",
+        "weld_symbol_flare_bevel",
+        "weld_symbol_flare_v",
     ];
     ICONS.get(groove).copied().unwrap_or("weld_symbol_v")
 }
@@ -348,6 +350,19 @@ pub struct WeldPanelState {
     pub float_angle: String,
     /// A floating weld's second leg, or its groove, below the sketch's plane.
     pub flip_up: bool,
+    /// Tangent Chain while sketch curves are picked: whether a curve picked brings every curve that
+    /// carries it on smoothly. None: no curve is picked. The dialog fills it.
+    pub sketch_chain: Option<bool>,
+    /// A floating groove's root face c and root radius R as typed, mm; empty: ISO 9692-1's.
+    pub root_face: String,
+    pub root_radius: String,
+    /// How wide a floating groove opens at the top, W, mm: what its other sizes give, or as typed,
+    /// which sets its angle; with the sizes it was last worked out from.
+    pub groove_width: String,
+    pub width_from: String,
+    /// The groove was read from the plates picked, with its gap and angles. The dialog fills both.
+    pub groove_read: bool,
+    pub read_marks: Option<solidcraft_engine::doc::weld_build::GrooveMarks>,
 }
 
 impl Default for WeldPanelState {
@@ -435,6 +450,13 @@ impl Default for WeldPanelState {
             floating: false,
             float_angle: String::new(),
             flip_up: false,
+            sketch_chain: None,
+            root_face: String::new(),
+            root_radius: String::new(),
+            groove_width: String::new(),
+            width_from: String::new(),
+            groove_read: false,
+            read_marks: None,
         }
     }
 }
@@ -455,6 +477,42 @@ impl WeldPanelState {
     /// The list of picks (chips) the weld type shows.
     pub(crate) fn pick_list(&mut self) -> &mut Vec<String> {
         sections::picks(self)
+    }
+
+    /// The groove's name in the document's list.
+    pub fn groove_name(&self) -> &'static str {
+        solidcraft_engine::doc::weld::ALL_GROOVES.get(self.groove).copied().unwrap_or("v")
+    }
+
+    /// A floating groove's depth: its plates' thickness (the one its empty box stands for where
+    /// none is typed), or how deep a partial one goes. None while its box holds no number.
+    pub fn float_depth(&self) -> Option<f64> {
+        let (text, basic) = if self.partial_penetration {
+            (&self.size.s, 3.0)
+        } else {
+            (&self.size.t, solidcraft_engine::doc::weld_float::basic_depth(self.groove_name()))
+        };
+        if text.trim().is_empty() { Some(basic) } else { crate::ui_kit::parse_number(text) }
+    }
+
+    /// A floating groove's preparation as typed, an empty or unread box left out.
+    pub fn groove_asked(&self) -> solidcraft_engine::doc::weld_float::GrooveAsked {
+        let number = |text: &str| crate::ui_kit::parse_number(text);
+        solidcraft_engine::doc::weld_float::GrooveAsked {
+            gap: number(&self.root_gap),
+            angle: number(&self.float_angle),
+            root_face: number(&self.root_face),
+            radius: number(&self.root_radius),
+        }
+    }
+
+    /// A floating groove's dimensions, its empty boxes filled in; None for another weld, or a
+    /// groove that cannot be cut so.
+    pub fn groove_dims(&self) -> Option<solidcraft_engine::doc::weld_float::GrooveDims> {
+        if !(self.floating && self.weld_type == WeldType::Butt) {
+            return None;
+        }
+        solidcraft_engine::doc::weld_float::groove_dims(self.groove_name(), self.float_depth()?, &self.groove_asked()).ok()
     }
 
     pub fn where_kind(&self) -> WhereKind {
@@ -734,6 +792,8 @@ pub enum WeldPanelEvent {
     TypePicked(WeldType),
     Pick(WhereKind),
     PicksChanged,
+    /// Tangent Chain ticked or unticked, for the sketch curves picked.
+    SketchChain(bool),
     UseFit(usize),
     PickAgain(usize),
     InspectNotice(usize),

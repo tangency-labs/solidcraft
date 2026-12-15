@@ -161,7 +161,8 @@ fn a_groove_prepared_as_iso_9692_1_fills_its_plates() {
     let path = lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)]);
     // every section of a groove filled along the path, checked, and their volume
     let filled = |groove: &str, depth: f64, gap: Option<f64>, angle: Option<f64>, flips: (bool, bool)| -> f64 {
-        let sections = groove_sections(groove, depth, gap, angle, flips.0, flips.1).unwrap();
+        let asked = GrooveAsked { gap, angle, ..GrooveAsked::default() };
+        let sections = groove_sections(groove, depth, &asked, flips.0, flips.1).unwrap();
         sections.iter().map(|section| volume(&one(&path, section, &flat()).0)).sum()
     };
     let tan = |deg: f64| deg.to_radians().tan();
@@ -185,14 +186,82 @@ fn a_groove_prepared_as_iso_9692_1_fills_its_plates() {
             close(filled(groove, depth, None, None, flips), area * 100.0, &format!("{groove} {flips:?}"));
         }
     }
-    assert_eq!(groove_sections("x", 20.0, None, None, false, false).unwrap().len(), 2, "an X: one section per face");
+    let own = GrooveAsked::default();
+    assert_eq!(groove_sections("x", 20.0, &own, false, false).unwrap().len(), 2, "an X: one section per face");
     // an angle typed: a V's α is its whole opening, 60° here
     close(filled("v", 6.0, Some(0.0), Some(60.0), (false, false)), 25.0 * tan(30.0) * 100.0, "a V opened 60° with no gap");
     for groove in ["u", "j", "uu", "jj"] {
         filled(groove, 40.0, None, None, (false, false));
     }
-    assert!(matches!(groove_sections("w", 6.0, None, None, false, false), Err(FloatRefusal::Invalid(_))), "unknown");
-    assert!(groove_sections("u", 3.0, None, None, false, false).is_err(), "too shallow for its radius");
+    assert!(matches!(groove_sections("w", 6.0, &own, false, false), Err(FloatRefusal::Invalid(_))), "unknown");
+    assert!(groove_sections("u", 3.0, &own, false, false).is_err(), "too shallow for its radius");
+}
+
+/// A groove's dimensions with what is not asked filled in, the whole angle its symbol writes (a
+/// U's both flanks), its width at the top, and the angle back from that width; a root face and a
+/// radius of one's own. Every groove of the list builds at the depth it opens with. A flare's and a
+/// square groove's width is no angle's to set.
+#[test]
+fn a_groove_s_width_and_angle_set_each_other() {
+    let own = GrooveAsked::default();
+    let v = groove_dims("v", 6.0, &own).unwrap();
+    assert_eq!((v.gap, v.angle, v.included, v.root_face, v.radius), (2.0, Some(50.0), Some(50.0), Some(1.0), None));
+    assert!((v.width - (2.0 + 10.0 * 25f64.to_radians().tan())).abs() < 1e-12, "{v:?}");
+    let u = groove_dims("u", 15.0, &own).unwrap();
+    assert_eq!((u.angle, u.included, u.radius), (Some(10.0), Some(20.0), Some(6.0)));
+    for (groove, angle) in [("v", 50.0), ("x", 50.0), ("bevel", 47.5), ("u", 10.0), ("jj", 15.0)] {
+        let depth = basic_depth(groove);
+        let width = groove_dims(groove, depth, &own).unwrap().width;
+        let back = angle_for_width(groove, depth, &own, width).unwrap();
+        assert!((back - angle).abs() < 1e-6, "{groove}: {back}");
+        assert!(angle_for_width(groove, depth, &own, 0.5).is_err(), "{groove}: narrower than its gap");
+    }
+    let asked = GrooveAsked { root_face: Some(0.0), gap: Some(0.0), angle: Some(90.0), radius: None };
+    assert!((groove_dims("v", 6.0, &asked).unwrap().width - 12.0).abs() < 1e-9, "flanks at 45 degrees from the root");
+    for &groove in crate::weld::ALL_GROOVES {
+        let dims = groove_dims(groove, basic_depth(groove), &own).unwrap_or_else(|e| panic!("{groove}: {e}"));
+        assert!(dims.width > dims.gap || groove == "square", "{groove}: {dims:?}");
+    }
+    let flare = groove_dims("flare_v", 10.0, &GrooveAsked { gap: Some(1.0), ..own }).unwrap();
+    assert_eq!((flare.width, flare.angle), (11.0, None));
+    assert!(angle_for_width("flare_v", 10.0, &own, 12.0).is_err() && angle_for_width("square", 6.0, &own, 12.0).is_err());
+}
+
+/// Part of a path over its corner, and a fillet's end shapes as on parts: a taper's 45-degree ramp
+/// takes `A · c` off an end, `c = 2√2` the section's centroid out from the root; a round end takes
+/// more off than nothing and less than its whole reach; on an arc too, and a weld shorter than its
+/// two ends still builds. A closed path has none.
+#[test]
+fn a_length_of_a_path_and_shaped_ends_build_as_on_parts() {
+    let bent = exact_path(&lines(&[v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0), v(40.0, 30.0, 0.0)])).unwrap();
+    let part = sub_path(&bent, [30.0, 50.0]).unwrap();
+    assert_eq!(part, lines(&[v(30.0, 0.0, 0.0), v(40.0, 0.0, 0.0), v(40.0, 10.0, 0.0)]));
+    assert_eq!(sub_path(&bent, [0.0, 70.0]).unwrap(), bent);
+    assert!(sub_path(&bent, [80.0, 90.0]).is_err());
+
+    let shaped = |path: &[PathSeg], ends: [End; 2]| -> f64 {
+        let got = float_weld_ended(path, UP, &fillet(), &flat(), ends).unwrap();
+        assert_eq!(got.welds.len(), 1, "{ends:?}");
+        check(&got.welds[0], &format!("{ends:?}"));
+        volume(&got.welds[0])
+    };
+    let straight = lines(&[v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0)]);
+    let ramp = AREA * 2.0 * 2f64.sqrt();
+    close(shaped(&straight, [End::Taper, End::Square]), AREA * 40.0 - ramp, "tapered start");
+    close(shaped(&straight, [End::Taper, End::Taper]), AREA * 40.0 - 2.0 * ramp, "both tapered");
+    let round = shaped(&straight, [End::Square, End::Round]);
+    assert!(round < AREA * 40.0 && round > AREA * (40.0 - LEG), "rounded end: {round}");
+    let arc = [PathSeg::Arc { a: v(50.0, 0.0, 0.0), center: Vec3::ZERO, axis: v(0.0, 0.0, 1.0), angle: FRAC_PI_2 }];
+    let whole = shaped(&arc, [End::Square; 2]);
+    for ends in [[End::Taper; 2], [End::Round; 2]] {
+        let got = shaped(&arc, ends);
+        assert!(got < whole && got > 0.8 * whole, "{ends:?} on an arc: {got} of {whole}");
+        let short = shaped(&lines(&[v(0.0, 0.0, 0.0), v(5.0, 0.0, 0.0)]), ends);
+        assert!(short > 0.0 && short < 5.0 * AREA, "{ends:?} on a short weld: {short}");
+    }
+    let square = lines(&[v(0.0, 0.0, 0.0), v(20.0, 0.0, 0.0), v(20.0, 20.0, 0.0), v(0.0, 20.0, 0.0), v(0.0, 0.0, 0.0)]);
+    let (ends, none) = (shaped(&square, [End::Round; 2]), shaped(&square, [End::Square; 2]));
+    assert!((ends - none).abs() < 1e-9, "a closed path has no ends");
 }
 
 /// A floating edge weld's cap 6 wide melted 2 into the edges, flat: 12 mm² along 100. Tacks 10

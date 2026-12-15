@@ -20,6 +20,8 @@ mod weld_tests {
                     length_mm: None,
                     intermittent: None,
                     contour: None,
+                    gap_mm: None,
+                    angle_deg: None,
                 }),
                 other_side: None,
                 all_round: false,
@@ -247,7 +249,7 @@ mod weld_tests {
                 if *typ == "butt" {
                     settings.penetration = if *key == "s" { "partial" } else { "full" }.into();
                     // t is a floating groove's thickness: on a butt weld with a path only
-                    settings.path = (*key == "t").then(|| crate::weld::WeldPath { sketch: 1, curves: vec!["c1".into()] });
+                    settings.path = (*key == "t").then(|| crate::weld::WeldPath { sketch: 1, curves: vec!["c1".into()], contours: Vec::new() });
                 }
                 if *typ == "tack" {
                     settings.size.insert("l".into(), 5.);

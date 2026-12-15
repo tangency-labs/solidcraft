@@ -20606,17 +20606,30 @@ fn path_segments(ps: &SolvedSketch, ids: &[String], start: Vec3) -> Result<Vec<k
     path_segments_at(&curves_in(ps, ids), start, None)
 }
 
-/// A floating weld's path (T79): the curves `ids` of sketch `sketch` in `st`, chained from the
-/// first one's start as a sweep's path is, and the sketch's normal, the weld's up (Q19).
-pub(crate) fn weld_path(st: &ModelState, sketch: u64, ids: &[String]) -> Result<(Vec<kernel::PathSeg>, Vec3)> {
+/// What a floating weld follows in `st` (T79): the curves `path` names chained from the first one's
+/// start as a sweep's path is, then the outline of each contour it names, found again as a
+/// feature's profiles are; and the sketch's normal, the weld's up (Q19).
+pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result<crate::weld_float::FloatPath> {
+    let (sketch, ids) = (path.sketch, &path.curves);
     let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+    let up = ss.plane.normal();
+    let mut found = crate::weld_float::FloatPath { paths: Vec::new(), regions: Vec::new(), up: [up.x, up.y, up.z] };
     // a 3D curve has no planar segments: its chain starts at its end nearest the sketch's origin
     let start = ids
         .first()
         .and_then(|id| ss.sketch.curve_index(id))
         .and_then(|ci| ss.sketch.segs(ci).first().map(|seg| ss.plane.to_world(seg.start())))
         .unwrap_or(ss.plane.origin);
-    Ok((path_segments(ss, ids, start)?, ss.plane.normal()))
+    if !ids.is_empty() {
+        found.paths.push(path_segments(ss, ids, start)?);
+    }
+    for contour in &path.contours {
+        for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new() })? {
+            found.paths.push(region.outer.segs.iter().map(|seg| kernel::PathSeg::of_sketch(&ss.plane, seg)).collect());
+            found.regions.push((ss.plane, region));
+        }
+    }
+    Ok(found)
 }
 
 /// The path segments of a sweep's path on a body's edges (#2216): the chain the picked edges

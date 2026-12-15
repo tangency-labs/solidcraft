@@ -94,16 +94,51 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
         let named = format!("{}: {}", tr(state.weld_type.info().label), solidcraft_ui_text::tr_by_id(&description));
         let rows = [Report::Note("type_description".into(), named)];
         render(sink, [Field::content("type_description", Content::Report(&rows))]);
-        // weld playground (English only): the welds a spot or a seam builds as, by name; choosing
-        // one sets the process number that makes it
+        // weld playground (English only): the welds a type builds as, by name. A groove's is its
+        // shape: chosen on a sketch, read from the plates on parts (15 Dec)
+        match state.weld_type {
+            WeldType::Butt if state.groove_read => {
+                let read = format!("{} (read from the plates)", symbol_form::GROOVE_NAMES.get(state.groove).copied().unwrap_or("V"));
+                render(sink, [Field::value("builds_as", "Builds as", &read)]);
+            }
+            WeldType::Butt => {
+                render(sink, [Field::choice("builds_as", "Builds as", &mut state.groove, &symbol_form::GROOVE_NAMES)]);
+            }
+            // (a layer on a sketch is one smooth layer: rows are laid on parts only)
+            WeldType::Surfacing if state.floating => state.surfacing_rows = false,
+            WeldType::Surfacing => {
+                let mut rows = usize::from(state.surfacing_rows);
+                render(sink, [Field::choice("builds_as", "Builds as", &mut rows, &["One smooth layer", "Separate rows"])]);
+                state.surfacing_rows = rows == 1;
+            }
+            WeldType::Tack => {
+                let modes = [tr!("ui.weld.tack.pitch"), tr!("ui.weld.tack.count"), tr!("ui.weld.tack.points")];
+                // (on a sketch tacks are laid by pitch or count)
+                let offered = if state.floating { &modes[..2] } else { &modes[..] };
+                render(sink, [Field::choice("builds_as", "Builds as", &mut state.tack_mode, offered)]);
+            }
+            _ => {}
+        }
+        // a spot's, a seam's or a stud's is made by its process: choosing one sets the number
         let kinds: &[(&str, &str)] = match state.weld_type {
             WeldType::Spot => {
                 &[("Resistance spot", "21"), ("Projection weld", "23"), ("Fusion lap spot (arc)", "141"), ("Fusion lap spot (beam)", "52")]
             }
             WeldType::Seam => &[("Resistance seam", "22"), ("Fusion lap seam", "141"), ("Stake weld (beam seam over a web)", "52")],
+            WeldType::Stud => &[("Drawn arc", "78"), ("Short-cycle drawn arc", "784"), ("Tip ignition", "786")],
             _ => &[],
         };
-        if !kinds.is_empty() {
+        if state.weld_type == WeldType::Stud {
+            let current = kinds.iter().rposition(|(_, process)| state.process.starts_with(process)).unwrap_or(0);
+            let mut selected = current;
+            let labels: Vec<&str> = kinds.iter().map(|(label, _)| *label).collect();
+            render(sink, [Field::choice("builds_as", "Builds as", &mut selected, &labels)]);
+            if selected != current
+                && let Some((_, process)) = kinds.get(selected)
+            {
+                state.process = (*process).into();
+            }
+        } else if !kinds.is_empty() {
             let p = state.process.as_str();
             let current = if p.starts_with("23") && state.weld_type == WeldType::Spot {
                 1
@@ -143,6 +178,14 @@ pub(crate) fn picks(state: &mut WeldPanelState) -> &mut Vec<String> {
 /// message catalogs before the weld tool ships).
 fn how_to(state: &WeldPanelState) -> &'static [&'static str] {
     let beam = state.process.starts_with("51") || state.process.starts_with("52");
+    if state.floating && state.weld_type.floats() {
+        return match state.weld_type {
+            WeldType::Surfacing => {
+                &["1. Click inside a closed contour of the sketch, or the lines round it.", "2. More contours of the same sketch: click each one."]
+            }
+            _ => &["1. Click the sketch's lines, or inside a closed contour to go round it.", "2. The weld follows the sketch when it changes."],
+        };
+    }
     match state.weld_type {
         WeldType::Fillet => &[
             "1. Click the edge where the two parts meet. One face of the standing part works too.",
@@ -196,18 +239,6 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         for (step, id) in how_to(state).iter().zip(["how_to_1", "how_to_2", "how_to_3"]) {
             render(sink, [Field::hint(id, step)]);
         }
-        if state.weld_type == WeldType::Tack {
-            render(
-                sink,
-                [Field::segments(
-                    "tack_mode",
-                    "",
-                    &mut state.tack_mode,
-                    &[tr!("ui.weld.tack.pitch"), tr!("ui.weld.tack.count"), tr!("ui.weld.tack.points")],
-                    &["ui.weld.tack.pitch", "ui.weld.tack.count", "ui.weld.tack.points"],
-                )],
-            );
-        }
         let kind = state.where_kind();
         let groove = state.weld_type == WeldType::Butt;
         let stud = state.weld_type == WeldType::Stud;
@@ -242,6 +273,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         let help = tr(if can_pick { hint } else { "ui.weld.create.local_picks" });
         let prompt = tr(pick_label).to_owned();
         let in_role: Vec<usize> = state.pick_roles.clone();
+        let sketch_chain = state.sketch_chain;
         let selected = picks(state);
         let mut hovered = None;
         for (role, name) in roles.iter().enumerate() {
@@ -258,7 +290,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 available: can_pick,
                 clearable: count > 0,
                 expanded: None,
-                chain: None,
+                chain: sketch_chain.filter(|_| role == 0),
                 listed: (count > 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &item_label, missing: 0, turn: None }),
                 colour: Some(crate::weld_panel::pick_colour(role).to_array()),
             };
@@ -278,6 +310,8 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             } else if let Some(&i) = outcome.removed.and_then(|index| mine.get(index)) {
                 selected.remove(i);
                 *event = WeldPanelEvent::PicksChanged;
+            } else if let Some(on) = outcome.chain {
+                *event = WeldPanelEvent::SketchChain(on);
             } else if outcome.activate {
                 *event = WeldPanelEvent::Pick(kind);
             }
@@ -286,9 +320,21 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             }
         }
         state.pick_hovered = hovered;
-        // the side is a choice only where the bead can be built on either: a fillet's corner on
-        // the other side of the standing part, a groove weld from the plates' other face
-        if sided(state) {
+        // on a sketch (T79): left or right of the path where the two differ, and above or below it
+        if state.floating && state.weld_type.floats() {
+            if path_sided(state) {
+                let (sides, targets) = (["Left of the path", "Right of the path"], ["weld:side:left", "weld:side:right"]);
+                render(sink, [Field::segments("side", "Side", &mut state.side, &sides, &targets)]);
+            } else {
+                state.side = 0;
+            }
+            render(sink, [Field::toggle("flip_up", "Below the sketch", &mut state.flip_up)]);
+            if state.weld_type == WeldType::Edge {
+                return;
+            }
+        } else if sided(state) {
+            // the side is a choice only where the bead can be built on either: a fillet's corner on
+            // the other side of the standing part, a groove weld from the plates' other face
             side_choice(sink, state, "side", "Side");
             let side_hint = if groove {
                 "Other side: welded from the opposite face. Both: one bead from each face of the double groove."
@@ -303,7 +349,8 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         // cannot build)
         // a fillet all around its joint: a bead on each side of the standing part; a run that
         // is closed by itself (a ring round a stud, a rod or a tube) is all around as it is
-        if state.weld_type == WeldType::Fillet {
+        // (a sketch has no joint to go round)
+        if state.weld_type == WeldType::Fillet && !state.floating {
             render(sink, [Field::toggle("all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
             let hint = if state.closed_run {
                 Some("This joint runs closed (a ring): the bead goes all the way round, with no ends and no other side.")
@@ -323,6 +370,16 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             render(sink, [Field::choice("corners", "Corners", &mut state.corners, &["Mitred", "Rounded", "Wrapped"])]);
         }
     });
+}
+
+/// Whether a floating weld lies otherwise on the left of its path than on the right: a fillet's first
+/// leg, and a groove with one plate prepared (that plate).
+fn path_sided(state: &WeldPanelState) -> bool {
+    match state.weld_type {
+        WeldType::Fillet => true,
+        WeldType::Butt => matches!(state.groove_name(), "bevel" | "hy" | "j" | "k" | "jj" | "flare_bevel"),
+        _ => false,
+    }
 }
 
 /// Whether the bead can be built on the arrow side, the other side or both: a fillet (not one
@@ -762,7 +819,9 @@ fn icon_name(kind: NoticeKind) -> &'static str {
 fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     // (a root gap and an added fillet do not change the bead: never kept; the gap is the gap
     // between the plates as modelled)
-    state.root_gap.clear();
+    if !state.floating {
+        state.root_gap.clear();
+    }
     state.add_fillet = false;
     // what is inside, said on the closed row (English for now). Density is not in the panel (7 Dec,
     // weld playground): it goes in the weld table; a saved weld's density is kept as it is.

@@ -22,7 +22,7 @@ pub(in crate::weld_panel) fn symbol_band(ui: &mut Ui, height: f32, state: &WeldP
     let response = at_button(ui, m, rect, "symbol", "", Button::Normal).backing_on_hover_text(tr!("ui.weld.symbol_tip"));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr!("ui.weld.symbol_tip")));
     // the reset button sits inside the drawing's button, so the drawing keeps clear of its row
-    let label = "Reset weld symbol position";
+    let label = "Reset position";
     let row = t.control_height * 0.6;
     let mut drawing = rect;
     if state.editing {

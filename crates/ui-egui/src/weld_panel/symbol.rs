@@ -7,7 +7,7 @@ use solidcraft_feature_weld::symbol_drawing as weld;
 /// placeholder where one is required), for the symbol's bare shape while a size box holds no
 /// number.
 fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engine::doc::weld::WeldSettings> {
-    use solidcraft_engine::doc::weld::{GROOVES, ROOTS, WeldSettings, WeldSpans};
+    use solidcraft_engine::doc::weld::{ROOTS, WeldPath, WeldSettings, WeldSpans};
     let typ = state.weld_type.info().label.strip_prefix("ui.weld.type.").ok_or(weld::Invalid("unknown panel type"))?;
     let number = |text: &str, what: &'static str| crate::ui_kit::parse_number(text).ok_or(weld::Invalid(what));
     let mut size = std::collections::BTreeMap::new();
@@ -87,6 +87,17 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         Vec::new()
     };
     let picks = if spot_picks.is_empty() { Default::default() } else { std::iter::once(("point".to_owned(), spot_picks)).collect() };
+    // on a sketch: a path of some kind is all the symbol reads of it, and a groove's thickness and
+    // preparation are the panel's own (no plates show them)
+    let floating = state.floating && state.weld_type.floats();
+    let asked = if floating && state.weld_type == WeldType::Butt { state.groove_asked() } else { Default::default() };
+    if floating
+        && state.weld_type == WeldType::Butt
+        && !state.partial_penetration
+        && let Some(t) = state.float_depth()
+    {
+        size.insert("t".into(), t);
+    }
     Ok(WeldSettings {
         other_side,
         picks,
@@ -95,7 +106,12 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         weld_type: typ.into(),
         size,
         size_by_leg: state.size_by_leg,
-        groove: GROOVES.get(state.groove).copied().unwrap_or("v").into(),
+        groove: state.groove_name().into(),
+        path: floating.then(|| WeldPath { sketch: 0, curves: vec!["path".into()], contours: Vec::new() }),
+        root_gap: asked.gap,
+        angle: asked.angle,
+        root_face: asked.root_face,
+        root_radius: asked.radius,
         tack_mode: ["pitch", "count", "points"].get(state.tack_mode).copied().unwrap_or("pitch").into(),
         root: ROOTS.get(state.root).copied().unwrap_or("as_welded").into(),
         penetration: if state.partial_penetration && sized { "partial" } else { "full" }.into(),
@@ -124,7 +140,12 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
 }
 
 pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
-    settings(state, true)?.symbol()
+    let mut symbol = settings(state, true)?.symbol()?;
+    // a groove between plates carries its gap and angles as the plates are cut
+    if let Some(marks) = state.read_marks.filter(|_| state.weld_type == WeldType::Butt && state.groove_read) {
+        symbol.mark_groove(Some(marks.gap), marks.angles);
+    }
+    Ok(symbol)
 }
 /// Manufacturing side. A weld on both sides is kept as the arrow side with `both_sides`.
 fn on_other_side(state: &WeldPanelState) -> bool {

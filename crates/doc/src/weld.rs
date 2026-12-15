@@ -21,6 +21,9 @@ pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x",
 /// Flare grooves (T350): a round beside a flat face, and two rounds side by side. The record
 /// accepts them; the panel does not list them yet (Q277).
 pub const FLARE_GROOVES: &[&str] = &["flare_bevel", "flare_v"];
+/// [`GROOVES`], then [`FLARE_GROOVES`]: every shape the Weld panel lists under Builds as (15 Dec;
+/// Q277 kept the flares out of it until then).
+pub const ALL_GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k", "uu", "jj", "flare_bevel", "flare_v"];
 /// Butt roots: as welded, melt-through, a backing run, and a backing strip left in place or
 /// taken off after welding (ISO 2553:2019 supplementary symbols M and MR; T50).
 pub const ROOTS: &[&str] = &["as_welded", "melt_through", "backing_run", "backing_permanent", "backing_removable"];
@@ -94,13 +97,20 @@ pub struct WeldSection {
     pub skip: bool,
 }
 /// A floating weld's path (T79): curves of one sketch, by id, chained end to end from the first
-/// one's start. The weld is built along them as they are drawn now, so it follows the sketch.
+/// one's start, and closed contours of it. The weld is built along them as they are drawn now, so
+/// it follows the sketch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WeldPath {
     /// The sketch's feature id.
     pub sketch: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curves: Vec<String>,
+    /// Closed contours picked whole, each by the curves of its outer loop (found again as a
+    /// feature's profiles are, [`crate::ProfileSel::Curves`]): the weld runs round each, a
+    /// surfacing weld fills it, its holes left out. Left out of the file when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contours: Vec<Vec<String>>,
 }
 impl WeldPath {
     /// As many curves as a sweep's path takes.
@@ -108,10 +118,11 @@ impl WeldPath {
     const MAX_ID_BYTES: usize = 256;
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.curves.is_empty() || self.curves.len() > Self::MAX_CURVES {
+        let ids = || self.curves.iter().chain(self.contours.iter().flatten());
+        if ids().next().is_none() || ids().count() > Self::MAX_CURVES || self.contours.iter().any(Vec::is_empty) {
             return Err(format!("a weld's path needs 1 to {} sketch curves", Self::MAX_CURVES));
         }
-        if self.curves.iter().any(|id| id.is_empty() || id.len() > Self::MAX_ID_BYTES || id.chars().any(char::is_control)) {
+        if ids().any(|id| id.is_empty() || id.len() > Self::MAX_ID_BYTES || id.chars().any(char::is_control)) {
             return Err("a weld's path names a curve by an id that is empty, too long or has control characters".into());
         }
         Ok(())
@@ -390,10 +401,16 @@ pub struct WeldSettings {
     pub path: Option<WeldPath>,
     /// A floating weld's angle in degrees, over 0 and under 180: a fillet's between its legs
     /// (Q183), a groove's opening α (V, Y) or bevel β (bevel, half-Y, U, J). None: 90 for a
-    /// fillet, the groove's own ([`crate::weld_float::groove_section`]). Left out of the file when
+    /// fillet, the groove's own ([`crate::weld_float::groove_dims`]). Left out of the file when
     /// none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub angle: Option<f64>,
+    /// A floating groove's root face `c` and the radius `R` at a U's or J's root, in millimetres.
+    /// None: the groove's own ([`crate::weld_float::groove_dims`]). Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_face: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_radius: Option<f64>,
     /// A floating weld's second leg (a groove's depth) below the sketch's plane, not above it
     /// (Q181). Left out of the file when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -457,6 +474,8 @@ impl Default for WeldSettings {
             sections: Vec::new(),
             path: None,
             angle: None,
+            root_face: None,
+            root_radius: None,
             flip_up: false,
         }
     }
@@ -699,6 +718,8 @@ impl WeldSettings {
                 "concave" => Some(Contour::Concave),
                 _ => Some(Contour::Convex),
             },
+            gap_mm: None,
+            angle_deg: None,
         };
         // spots in a row labelled once: n (e), e centre to centre (ISO 2553:2019 5.8, Table 6
         // No. 5.1); otherwise each spot has a symbol of its own. shortcut: AWS A2.4's series form
@@ -718,18 +739,42 @@ impl WeldSettings {
                 _ => None,
             })
             .flatten()
-            .map(|kind| WeldSide { kind, size: None, length_mm: None, intermittent: None, contour: None });
-        // an X or a K welded from one side shows the side welded only, as its bead does
-        let (arrow_side, other_side) = if self.both_sides {
+            .map(|kind| WeldSide { kind, size: None, length_mm: None, intermittent: None, contour: None, gap_mm: None, angle_deg: None });
+        // an X or a K welded from one side shows the side welded only, as its bead does; on a
+        // sketch both faces are welded
+        let (arrow_side, other_side) = if self.both_sides || (double && self.path.is_some()) {
             (Some(side.clone()), Some(side))
-        } else if self.side == "other" {
+        } else if self.side == "other" && self.path.is_none() {
+            // (on a sketch the side is left or right of the path, no far side of a joint)
             (backing, Some(side))
         } else {
             (Some(side), backing)
         };
-        let symbol = Weld { arrow_side, other_side, all_round: self.all_around, field: self.field_weld, tail: self.symbol_tail(false) };
+        let mut symbol = Weld { arrow_side, other_side, all_round: self.all_around, field: self.field_weld, tail: self.symbol_tail(false) };
+        // a floating groove has no plates drawn to read its gap and angle from
+        if let Some(dims) = self.float_groove() {
+            symbol.mark_groove(Some(dims.gap), [dims.included, None]);
+        }
         symbol.validate()?;
         Ok(symbol)
+    }
+
+    /// A floating groove weld's depth, where it has one: its plates' thickness `t`, or the depth
+    /// `s` a partial one reaches.
+    pub fn float_depth(&self) -> Option<f64> {
+        let key = if self.penetration == "partial" { "s" } else { "t" };
+        self.size.get(key).copied().filter(|_| self.path.is_some() && self.weld_type == "butt")
+    }
+
+    /// The preparation a floating groove weld asks for, what it leaves unsaid left out.
+    pub fn groove_asked(&self) -> crate::weld_float::GrooveAsked {
+        crate::weld_float::GrooveAsked { gap: self.root_gap, angle: self.angle, root_face: self.root_face, radius: self.root_radius }
+    }
+
+    /// A floating groove weld's dimensions, what is not given filled in
+    /// ([`crate::weld_float::groove_dims`]); None for another weld, or one that cannot be cut so.
+    pub fn float_groove(&self) -> Option<crate::weld_float::GrooveDims> {
+        crate::weld_float::groove_dims(&self.groove, self.float_depth()?, &self.groove_asked()).ok()
     }
 
     /// The source ids its points carry ([`WeldPick::source`]).
@@ -768,8 +813,16 @@ impl WeldSettings {
             if self.picks.values().any(|group| !group.is_empty()) {
                 return Err("a floating weld's path takes the place of its picks: give one or the other".into());
             }
-        } else if self.angle.is_some() || self.flip_up || (self.weld_type == "butt" && self.size.contains_key("t")) {
-            return Err("an angle, an up flip and a groove's thickness t belong to a floating weld (one with a path)".into());
+        } else if self.angle.is_some()
+            || self.flip_up
+            || self.root_face.is_some()
+            || self.root_radius.is_some()
+            || (self.weld_type == "butt" && self.size.contains_key("t"))
+        {
+            return Err("an angle, an up flip and a groove's thickness t, root face and radius belong to a floating weld (with a path)".into());
+        }
+        if self.root_face.is_some_and(|c| c != 0.0 && !dimension(c)) || self.root_radius.is_some_and(|r| !dimension(r)) {
+            return Err("a groove's root face must be 0 or more and its root radius over 0, at most 100000 mm".into());
         }
         if self.angle.is_some_and(|a| !(a.is_finite() && a > 0.0 && a < 180.0)) {
             return Err("a floating weld's angle is over 0 and under 180 degrees".into());

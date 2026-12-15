@@ -207,10 +207,27 @@ pub struct WeldSide {
     pub length_mm: Option<f64>,
     pub intermittent: Option<Intermittent>,
     pub contour: Option<Contour>,
+    /// A groove weld's root gap `b`, written inside its sign (ISO 2553:2019 6.2, Table 7; AWS
+    /// A2.4:2012 7.3.1). Both sides of a double groove hold it; it is drawn on one of them only,
+    /// as 6.2 asks. Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_mm: Option<f64>,
+    /// A groove weld's included angle in degrees, written outside its sign (ISO 2553:2019 6.3,
+    /// Table 8). Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f64>,
 }
 
 impl WeldSide {
     pub fn validate(&self) -> Result<()> {
+        if let Some(gap) = self.gap_mm {
+            dimension(gap)?;
+            require(self.kind.is_butt(), "a root gap belongs to a groove weld")?;
+        }
+        if let Some(angle) = self.angle_deg {
+            require(angle.is_finite() && (MIN_ANGLE_DEG..360.0).contains(&angle), "an included angle must be from 0.1 to under 360 degrees")?;
+            require(self.kind.is_butt(), "an included angle belongs to a groove weld")?;
+        }
         if let Some(size) = self.size {
             dimension(size.value())?;
             if let Size::DeepPenetrationThroat { total_mm, nominal_mm } = size {
@@ -266,11 +283,27 @@ pub struct Weld {
     pub tail: Option<String>,
 }
 
+/// The smallest included angle a symbol writes, in degrees: one that still shows at a tenth.
+const MIN_ANGLE_DEG: f64 = 0.1;
+
 fn dimension(value: f64) -> Result<()> {
     require(value.is_finite() && (MIN_DIMENSION_MM..=MAX_DIMENSION_MM).contains(&value), "dimension must be finite and between 1e-6 and 100000 mm")
 }
 
 impl Weld {
+    /// Write a groove's root gap and included angles ([the arrow side's, the other side's]; the
+    /// other side takes the arrow side's where it has none) on its groove signs, each to a tenth.
+    /// A gap or angle that rounds to nothing is left off, as is every sign that is no groove's.
+    pub fn mark_groove(&mut self, gap_mm: Option<f64>, angles_deg: [Option<f64>; 2]) {
+        let tenth = |v: Option<f64>| v.map(|v| (v * 10.0).round() / 10.0).filter(|v| v.is_finite() && *v >= MIN_ANGLE_DEG);
+        let (gap, [arrow, other]) = (tenth(gap_mm), angles_deg.map(tenth));
+        for (side, angle) in [(&mut self.arrow_side, arrow), (&mut self.other_side, other.or(arrow))] {
+            if let Some(side) = side.as_mut().filter(|s| s.kind.is_butt()) {
+                (side.gap_mm, side.angle_deg) = (gap, angle);
+            }
+        }
+    }
+
     /// Check after deserializing and before accepting an edit. Encoded-input boundaries must
     /// additionally cap bytes/nesting before parsing. Text and geometry also call this check.
     pub fn validate(&self) -> Result<()> {
@@ -312,6 +345,12 @@ impl Weld {
                     if let Size::UnequalLegs { second_mm, .. } = size {
                         text.push_str(&format!(", second leg={second_mm} mm"));
                     }
+                }
+                if let Some(gap) = s.gap_mm {
+                    text.push_str(&format!(", root gap={gap} mm"));
+                }
+                if let Some(angle) = s.angle_deg {
+                    text.push_str(&format!(", included angle={angle} degrees"));
                 }
                 if let Some(length) = s.length_mm {
                     text.push_str(&format!(", length={length} mm"));
@@ -387,6 +426,10 @@ impl Default for Style {
 pub enum TextRole {
     Size(Side),
     Length(Side),
+    /// A groove's root gap, inside its sign.
+    Gap(Side),
+    /// A groove's included angle, outside its sign.
+    Angle(Side),
     Tail,
 }
 
@@ -495,7 +538,8 @@ impl Weld {
             let (side, left_label) = match label.role {
                 TextRole::Size(s) => (s, true),
                 TextRole::Length(s) => (s, false),
-                TextRole::Tail => continue,
+                // (placed with their sign below)
+                TextRole::Gap(_) | TextRole::Angle(_) | TextRole::Tail => continue,
             };
             let (y, sign) = position(side);
             label.baseline =
@@ -519,6 +563,22 @@ impl Weld {
                     let path = crate::symbol_mark::weld_contour_mark(face, tangent, outward, g, mark_contour(contour))
                         .map_err(|_| Invalid("contour mark geometry is out of range"))?;
                     stroke(&mut drawing.items, vec![path], false, d);
+                }
+                // the gap inside the sign, on one side of the line only (ISO 2553:2019 6.2); the
+                // included angle outside it, past the contour mark, on every side (6.3)
+                let gap = s.gap_mm.filter(|_| side == Side::Arrow || self.arrow_side.as_ref().is_none_or(|a| a.gap_mm.is_none()));
+                let beyond = height + if s.contour.is_some() { CONTOUR_ROOM * g } else { 0.0 };
+                for (value, role, high, x_at, y_at, unit) in [
+                    (gap, TextRole::Gap(side), GAP_HIGH * h, x + w * opening(s.kind), GAP_AT * height, ""),
+                    (s.angle_deg, TextRole::Angle(side), ANGLE_HIGH * h, x + w / 2.0, beyond + (0.5 * ANGLE_HIGH + 0.2) * h, "°"),
+                ] {
+                    let Some(value) = value else { continue };
+                    let text = format!("{}{unit}", format_number(value)?.0);
+                    let width = measure(&text, high);
+                    require(width.is_finite() && width > 0.0 && width <= 1000.0, "text metric must be finite, positive and at most 1000 mm")?;
+                    // centred at `x_at`, `y_at` out from the line; capitals are some 0.7 of the height
+                    let baseline = Vec2::new(x_at - width / 2.0, y + sign * y_at - 0.35 * high);
+                    drawing.text.push(Text { role, text, baseline, height_mm: high, width_mm: width });
                 }
             }
         }
@@ -633,6 +693,25 @@ fn mark_contour(contour: Contour) -> crate::symbol_mark::WeldContour {
         Contour::Flush => WeldContour::Flush,
         Contour::Convex => WeldContour::Convex,
         Contour::Concave => WeldContour::Concave,
+    }
+}
+
+/// The lettering of a groove's root gap and of its angle, as parts of the symbol's own: smaller,
+/// so the gap stands inside the sign.
+const GAP_HIGH: f64 = 0.6;
+const ANGLE_HIGH: f64 = 0.7;
+/// How far out from the line the gap stands, as a part of the sign's height: where a V is open.
+const GAP_AT: f64 = 0.8;
+/// What a contour mark takes outside the sign, as a part of the symbol's height: half off the
+/// face, and an arc's rise of 0.2 ([`crate::symbol_mark::weld_contour_mark`]).
+const CONTOUR_ROOM: f64 = 0.7;
+
+/// Where across a groove's sign, as a part of its width, the gap has the most room: the middle of
+/// a sign open both ways, nearer the upright of one that leans one way.
+fn opening(kind: Kind) -> f64 {
+    match kind {
+        Kind::SingleBevelButt | Kind::BevelBroadRootButt | Kind::FlareBevelButt => 0.35,
+        _ => 0.5,
     }
 }
 

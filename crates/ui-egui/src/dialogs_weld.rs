@@ -66,8 +66,8 @@ struct Jobs {
 struct Built {
     /// Its beads, what the user is told about them and its path's length, or why there are none.
     beads: Result<solidcraft_engine::weld_beads::WeldPreview, String>,
-    /// For a butt weld, the shape of the groove the plates are cut to.
-    groove: Option<&'static str>,
+    /// For a butt weld, the shape of the groove the plates are cut to, its gap and its angles.
+    groove: Option<(&'static str, Option<solidcraft_engine::doc::weld_build::GrooveMarks>)>,
     /// For a fillet, whether its run is closed round the joint (a ring round a stud or a tube).
     closed: bool,
     /// What it was built from: the weld and the model.
@@ -334,7 +334,10 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     let key = {
         let mut asked = p.clone();
         if let Some(fields) = asked.as_object_mut() {
-            fields.remove("groove");
+            // (on a sketch the groove is what is built)
+            if !matches!(&d.kind, Kind::Weld(state) if state.panel.floating) {
+                fields.remove("groove");
+            }
             fields.remove("symbol");
         }
         asked.to_string()
@@ -350,7 +353,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 state.jobs.build = Some((
                     key,
                     off_thread(move || Built {
-                        groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
+                        groove: solidcraft_engine::weld_beads::weld_groove(&settings, &world),
                         closed: solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world),
                         // (the start its From/To or intermittent lengths chose afresh is saved in
                         // the settings kept with the preview, for OK to place)
@@ -379,11 +382,14 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             read_closed(state, built.closed);
             // the figure shows the groove the plates are cut to: set when the plates read as
             // another groove than before, so a groove named by hand after that is kept
-            if built.groove != state.read_groove {
+            let read = built.groove.map(|(shape, _)| shape);
+            state.panel.read_marks = built.groove.and_then(|(_, marks)| marks);
+            state.panel.groove_read = read.is_some();
+            if read != state.read_groove {
                 // an edited weld opens with the groove it was saved with
                 let saved = state.editing.is_some() && state.read_groove.is_none();
-                state.read_groove = built.groove;
-                if !saved && let Some(groove) = built.groove.and_then(|g| solidcraft_engine::doc::weld::GROOVES.iter().position(|x| *x == g)) {
+                state.read_groove = read;
+                if !saved && let Some(groove) = read.and_then(|g| solidcraft_engine::doc::weld::ALL_GROOVES.iter().position(|x| *x == g)) {
                     state.panel.groove = groove;
                 }
             }
@@ -430,15 +436,17 @@ fn collect_for_type(d: &mut Dialog) {
     // pointer where the type has no use for one (a surfacing weld's face); a plug weld takes
     // the hole's rim too
     let accept = {
-        use crate::selection::{EDGES, FACES, POINTS, VERTICES};
+        use crate::selection::{Accept, EDGES, FACES, POINTS, PROFILES, SKETCH_LINES, VERTICES};
+        const SKETCHED: Accept = SKETCH_LINES | PROFILES;
         let accept = match state.panel.weld_type {
-            // sketch curves too where the type floats: a weld along them with no part (T79)
-            WeldType::Surfacing => FACES | crate::selection::SKETCH_LINES,
+            // sketch curves and closed contours too where the type floats: a weld along them with
+            // no part (T79)
+            WeldType::Surfacing => FACES | SKETCHED,
             WeldType::Plug => FACES | EDGES,
             WeldType::Spot => FACES | VERTICES | POINTS,
             WeldType::Stud => FACES | EDGES | VERTICES | POINTS,
             WeldType::Tack if state.panel.tack_mode == 2 => FACES | EDGES | VERTICES | POINTS,
-            WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Tack => FACES | EDGES | crate::selection::SKETCH_LINES,
+            WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Tack => FACES | EDGES | SKETCHED,
             WeldType::Seam => FACES | EDGES,
         };
         // Size up to armed: the weld may reach an edge, a face or a corner
@@ -452,9 +460,53 @@ fn collect_for_type(d: &mut Dialog) {
         let mut faces = crate::selection::ItemSet::default();
         input.items.retain(|sel| !matches!(sel, Sel::Face { .. }) || faces.insert(sel));
     }
-    let floating = input.items.iter().any(|sel| sketch_curve(sel).is_some());
+    let floating = input.items.iter().any(|sel| sketched(sel).is_some());
+    // Tangent Chain, offered for a sketch's curves and on from the first one picked
+    if !floating {
+        input.chain = None;
+        input.chain_seeds.clear();
+        input.chain_written.clear();
+    } else if input.chain.is_none() {
+        input.chain = Some(true);
+    }
+    let chain = input.chain.filter(|_| input.items.iter().any(|sel| sketch_curve(sel).is_some()));
+    let none = input.items.is_empty();
     if let Kind::Weld(state) = &mut d.kind {
-        state.panel.floating = floating;
+        let p = &mut state.panel;
+        (p.floating, p.sketch_chain) = (floating, chain);
+        // what was read of plates no longer picked
+        if none || floating {
+            (p.groove_read, p.read_marks) = (false, None);
+        }
+        if floating {
+            // no joint to go round and no far side of a part: neither is offered (15 Dec)
+            (p.both_sides, p.all_around, p.closed_run) = (false, false, false);
+            // tacks are laid along a sketch by pitch or count
+            if p.weld_type == WeldType::Tack && p.tack_mode == 2 {
+                p.tack_mode = 0;
+            }
+        }
+    }
+}
+
+/// `sel`, and where it is a sketch's curve every curve that carries it on smoothly (Tangent Chain,
+/// [`solidcraft_engine::doc::sketch::Sketch::tangent_chain`]).
+pub(crate) fn tangent_curves(s: &solidcraft_engine::Session, sel: &Sel) -> Vec<Sel> {
+    let alone = vec![sel.clone()];
+    let Some((sketch, id)) = sketch_curve(sel) else { return alone };
+    let state = s.model.state();
+    let Some(solved) = state.sketch(sketch) else { return alone };
+    let Some(start) = solved.sketch.curve_index(id) else { return alone };
+    let chain = solved.sketch.tangent_chain(start, solidcraft_engine::geom::TANGENT_CHAIN);
+    let on = chain.into_iter().skip(1).filter_map(|c| solved.sketch.curves.get(c));
+    alone.into_iter().chain(on.map(|c| Sel::ExternalSketchCurve { sketch, id: c.id.clone() })).collect()
+}
+
+/// The sketch a pick of a floating weld's path is in: a curve of it, or a closed contour.
+fn sketched(sel: &Sel) -> Option<u64> {
+    match sel {
+        Sel::Profile { sketch, .. } => Some(*sketch),
+        _ => sketch_curve(sel).map(|(sketch, _)| sketch),
     }
 }
 
@@ -556,7 +608,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "other_side":other_side,
         "weld_type":weld_type, "picks":{}, "size":size,
         "symbol_standard":p.symbol_standard,
-        "groove":solidcraft_engine::doc::weld::GROOVES.get(p.groove).copied().unwrap_or("v"),
+        "groove":p.groove_name(),
         "penetration":if p.partial_penetration {"partial"} else {"full"},
         "root":root,
         "tack_mode":tack_mode,
@@ -628,6 +680,14 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
             object.insert("flip_up".into(), json!(p.flip_up));
             if let Some(text) = line(&p.float_angle).filter(|_| matches!(p.weld_type, WeldType::Fillet | WeldType::Butt)) {
                 object.insert("angle".into(), crate::ui_kit::parse_number(&text).map_or_else(|| json!(text), |v| json!(v)));
+            }
+            // a groove's root face and radius, where it has them; a square or a flare groove none
+            if p.weld_type == WeldType::Butt && p.groove_dims().is_none_or(|d| d.angle.is_some()) {
+                for (key, text) in [("root_face", &p.root_face), ("root_radius", &p.root_radius)] {
+                    if let Some(text) = line(text) {
+                        object.insert(key.into(), json!(text));
+                    }
+                }
             }
         }
         object.retain(|key, value| key == "symbol" || !value.is_null());
@@ -776,6 +836,11 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
                 size.insert((*key).into(), json!(value));
             }
         }
+        // a floating groove with no plate thickness typed yet: the one its box shows
+        let floats = state.panel.floating && state.panel.weld_type == WeldType::Butt && !state.panel.partial_penetration;
+        if floats && !size.contains_key("t") {
+            size.insert("t".into(), json!(solidcraft_engine::doc::weld_float::basic_depth(state.panel.groove_name())));
+        }
         // partial penetration with no depth typed yet: a basic depth, so the weld builds
         if state.panel.weld_type == WeldType::Butt && state.panel.partial_penetration && !size.contains_key("s") {
             size.insert("s".into(), json!(3.0));
@@ -789,13 +854,16 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
             size.insert("a".into(), json!(3.0));
         }
     }
-    // sketch curves picked: a floating weld along them (T79), all of one sketch, in pick order
-    let curves: Vec<(u64, &str)> = d.inputs.first().map(|i| i.items.iter().filter_map(sketch_curve).collect()).unwrap_or_default();
-    if let Some(&(sketch, _)) = curves.first() {
-        if curves.iter().any(|&(other, _)| other != sketch) {
+    // sketch curves and contours picked: a floating weld along them (T79), all of one sketch, in
+    // pick order
+    let items = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+    if let Some(sketch) = items.iter().find_map(sketched) {
+        if items.iter().filter_map(sketched).any(|other| other != sketch) {
             return Err(tr!("ui.weld.path.one_sketch").into());
         }
-        p["path"] = json!({"sketch": sketch, "curves": curves.iter().map(|&(_, id)| id).collect::<Vec<_>>()});
+        let curves: Vec<&str> = items.iter().filter_map(sketch_curve).map(|(_, id)| id).collect();
+        let profiles: Vec<usize> = items.iter().filter_map(|sel| if let Sel::Profile { index, .. } = sel { Some(*index) } else { None }).collect();
+        p["path"] = json!({"sketch": sketch, "curves": curves, "profiles": profiles});
     }
     let mut picks = d.inputs.first().map(|i| grouped(state, &i.items)).unwrap_or_default();
     // an edited weld keeps its saved start; one no longer at the joint's end is chosen afresh
@@ -820,6 +888,7 @@ fn chip(sel: &Sel) -> Option<String> {
         Sel::Edge { body, index, .. } => Some(tr!("ui.weld.pick.edge", body = body, index = &index.to_string()).to_string()),
         Sel::Vertex { point, .. } => Some(format!("{:.1}, {:.1}, {:.1}", point.x, point.y, point.z)),
         Sel::SketchCurve { id, .. } | Sel::ExternalSketchCurve { id, .. } => Some(id.clone()),
+        Sel::Profile { index, .. } => Some(format!("Contour {}", index + 1)),
         _ => None,
     }
 }
@@ -949,14 +1018,27 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
             _ => None,
         })
         .collect();
-    // a floating weld (T79): its sketch curves, its angle and its side of the sketch
+    // a floating weld (T79): its sketch curves and contours, its preparation and its side of the
+    // sketch
     if let Some(path) = &s.path {
-        items.extend(path.curves.iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: Some(path.sketch) }));
+        items.extend(path.curves.iter().map(|id| Sel::ExternalSketchCurve { sketch: path.sketch, id: id.clone() }));
+        if let Some(solved) = app.session.model.state().sketch(path.sketch) {
+            let found = path.contours.iter().filter_map(|ids| solidcraft_engine::doc::sketch::profile_by_curves(&solved.profiles, ids).ok());
+            items.extend(found.map(|index| Sel::Profile { sketch: path.sketch, index }));
+        }
+        let text = |v: Option<f64>| v.map(|v| v.to_string()).unwrap_or_default();
         p.floating = true;
-        p.float_angle = s.angle.map(|a| a.to_string()).unwrap_or_default();
+        (p.float_angle, p.root_gap, p.root_face, p.root_radius) = (text(s.angle), text(s.root_gap), text(s.root_face), text(s.root_radius));
         p.flip_up = s.flip_up;
     }
     if let Some(input) = d.inputs.first_mut() {
+        // Tangent Chain on, as for a new weld, with the curves saved as they are: only a curve
+        // picked from now on brings its chain
+        if s.path.is_some() {
+            input.chain = Some(true);
+            input.chain_seeds = items.iter().map(|x| (x.clone(), Some(vec![x.clone()]))).collect();
+            input.chain_written = items.clone();
+        }
         input.items = items;
     }
     chips(&mut d, false);
@@ -999,7 +1081,7 @@ fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSett
         _ => Face::Convex,
     };
     p.blend_toes = s.blend_toes;
-    p.groove = solidcraft_engine::doc::weld::GROOVES.iter().position(|g| *g == s.groove).unwrap_or(p.groove);
+    p.groove = solidcraft_engine::doc::weld::ALL_GROOVES.iter().position(|g| *g == s.groove).unwrap_or(p.groove);
     p.partial_penetration = s.penetration == "partial";
 }
 
@@ -1137,6 +1219,10 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         WeldPanelEvent::DefineSymbol => d.refuse(app, tr!(app, "ui.weld.create.symbol_unavailable").into()),
         WeldPanelEvent::Pick(_) | WeldPanelEvent::PickAgain(_) => app.set_status(tr!(app, "ui.weld.pick_in_view").to_string(), false),
         WeldPanelEvent::PicksChanged => chips(d, true),
+        WeldPanelEvent::SketchChain(on) => {
+            d.set_input_chain(&app.session, 0, on);
+            chips(d, false);
+        }
         WeldPanelEvent::SizeUpTo => arm_size_up_to(app, d),
         WeldPanelEvent::EditMade(id) => edit_made(app, d, id),
         // W79: the panel's symbol look as the design's default, one undo step of its own

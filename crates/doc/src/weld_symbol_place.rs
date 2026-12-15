@@ -269,8 +269,8 @@ fn prepared_toward(settings: &WeldSettings, parts: &[(&str, &Body)], tie: &Tie) 
 /// weld stands on (the sketch's normal; the other way with `flip_up`). None for a weld picked on
 /// parts, or a path that is not there.
 pub fn float_tie(settings: &WeldSettings, state: &crate::ModelState) -> Option<Tie> {
-    let (path, up) = crate::weld_build::float_path(settings, state)?.ok()?;
-    let [a, b] = match *path.first()? {
+    let crate::weld_float::FloatPath { paths, up, .. } = crate::weld_build::float_path(settings, state)?.ok()?;
+    let [a, b] = match *paths.first()?.first()? {
         solidcraft_kernel::PathSeg::Line { a, b } => [a, b],
         solidcraft_kernel::PathSeg::Arc { a, .. } => [a, a],
         _ => return None,

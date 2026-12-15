@@ -4,7 +4,7 @@
 use crate::Session;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldPick, WeldSettings};
-use solidcraft_doc::weld_build::{BuiltWeld, WeldBuildRefusal};
+use solidcraft_doc::weld_build::{BuiltWeld, GrooveMarks, WeldBuildRefusal};
 use solidcraft_doc::{Mat, ModelBody, ModelState, apply_point};
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel::api::record::Vec3;
@@ -305,11 +305,12 @@ fn built_saving_start(settings: &mut WeldSettings, world: &ModelState) -> Result
 }
 
 /// The shape of the groove a butt weld of `settings` lies in, as the two plates are cut on the
-/// model `world` (one of [`solidcraft_doc::weld::GROOVES`]); `None` for another weld type or
-/// picks that name no pair of plates. Slow like the preview: for a thread of its own.
-pub fn weld_groove_shape(settings: &WeldSettings, world: &ModelState) -> Option<&'static str> {
+/// model `world` (one of [`solidcraft_doc::weld::ALL_GROOVES`]), with its root gap and angles for
+/// the weld's symbol; `None` for another weld type or picks that name no pair of plates. Slow like
+/// the preview: for a thread of its own.
+pub fn weld_groove(settings: &WeldSettings, world: &ModelState) -> Option<(&'static str, Option<GrooveMarks>)> {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    solidcraft_doc::weld_build::groove_shape_of(settings, &parts)
+    solidcraft_doc::weld_build::groove_of(settings, &parts)
 }
 
 /// Whether a fillet weld of `settings` runs closed round its joint on the model `world` (a ring
