@@ -706,11 +706,7 @@ fn refused(e: Refused) -> String {
     match e {
         Refused::Cancelled => "drawing the view was cancelled".into(),
         Refused::Pieces { most, hidden } if hidden > most / 2 => format!("{e}: {WITHOUT_HIDDEN}"),
-        Refused::Work
-        | Refused::Pieces { .. }
-        | Refused::MeshBuffers(_)
-        | Refused::ViewNodes(_)
-        | Refused::SketchPoints(_) => {
+        Refused::Work | Refused::Pieces { .. } | Refused::MeshBuffers(_) | Refused::ViewNodes(_) | Refused::SketchPoints(_) => {
             format!("{e}: {SIMPLIFY_VIEW}")
         }
         Refused::EyePlane | Refused::Invalid(_) => e.to_string(),
