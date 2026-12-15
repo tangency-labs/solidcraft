@@ -183,7 +183,10 @@ mod tests {
         assert_eq!(largest_triangle_centroid([large, small]), Some(centre));
         assert_eq!(largest_triangle_centroid([small, large]), Some(centre));
         let moved = large.map(|p| p + Vec3::Z);
-        assert_eq!(largest_triangle_centroid([large, moved]), Some(centre + Vec3::Z));
+        assert_eq!(
+            largest_triangle_centroid([large, moved]),
+            Some(centre + Vec3::Z)
+        );
         assert_eq!(largest_triangle_centroid([]), None);
     }
 
