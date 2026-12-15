@@ -56,6 +56,7 @@ mod construct_auto;
 mod control_net;
 pub(crate) mod delete;
 pub(crate) mod diagnostics;
+mod dock;
 mod dogbone;
 mod drag_scope;
 mod drawing;
@@ -570,6 +571,16 @@ pub struct CommandSpec {
     pub selection: Option<FromSelection>,
     /// The part of the design it works on: the model unless it says otherwise.
     pub part: Part,
+    /// It changes only what the user sees of the open design (the camera, the selection): nothing
+    /// saved, no setting, no other tab. What an app docked in SolidCraft may run besides the
+    /// commands that only read (`crate::cmd::dock`).
+    pub shows_only: bool,
+    /// It changes the design tab shown (another tab, an edit in place): a batch's later steps, or
+    /// its rollback, would land in another design.
+    pub switches_design: bool,
+    /// Another program answers it, on a later frame (an app docked in the window): only a control
+    /// request of its own runs it, never a batch step or the window's own run of a command.
+    pub delegated: bool,
 }
 
 impl CommandSpec {
@@ -594,6 +605,9 @@ impl CommandSpec {
             output: None,
             selection: None,
             part: Part::Model,
+            shows_only: false,
+            switches_design: false,
+            delegated: false,
         }
     }
     /// This registered operation starts a new edit and commits any open sketch first.
@@ -665,6 +679,26 @@ impl CommandSpec {
     pub const fn enabled(mut self, e: Enabled) -> Self {
         self.enabled = e;
         self
+    }
+    /// Reviewed to change only what the user sees of the open design: the camera or the selection.
+    pub const fn shows_only(mut self) -> Self {
+        self.shows_only = true;
+        self
+    }
+    /// Another program answers it.
+    pub const fn delegated(mut self) -> Self {
+        self.delegated = true;
+        self
+    }
+    /// It changes the design tab shown.
+    pub const fn switches_design(mut self) -> Self {
+        self.switches_design = true;
+        self
+    }
+    /// Whether an app docked in SolidCraft may run it: it only reads, or it changes only what the
+    /// user sees and leaves no undo step; never one that switches the design shown.
+    pub fn docked_app_may_run(&self) -> bool {
+        !self.switches_design && (self.effect == craft_plugin::Effect::Read || (self.shows_only && !self.undoable))
     }
     /// Explicitly reviewed to leave the design and authoring state unchanged.
     pub const fn read_only(mut self) -> Self {
@@ -997,6 +1031,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(view_navigation::COMMANDS.iter());
     v.extend(tab_layouts::COMMANDS.iter());
     v.extend(tab_views::COMMANDS.iter());
+    v.extend(dock::COMMANDS.iter());
     v.extend(documents::COMMANDS.iter());
     v.extend(generator::COMMANDS.iter());
     v.extend(view_pick::COMMANDS.iter());

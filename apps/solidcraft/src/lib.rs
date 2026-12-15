@@ -128,6 +128,9 @@ struct App {
     up: bool,
     /// Started over the control channel: the window doesn't ask for the foreground.
     take_focus_unwanted: bool,
+    /// Running inside another app's window (craft-dock): the host owns this process's life, so
+    /// closing it starts nothing again.
+    docked: bool,
     /// Coming forward after a close that asks about unsaved designs.
     come_forward: come_forward::ComeForward,
     /// The main window when our own runner runs it (`own_runner`); eframe's `Frame` has it otherwise.
@@ -702,6 +705,9 @@ impl App {
 
     /// The next start, after a lost device or into an update or a graphics restart, if one is due.
     fn start_next(&mut self) {
+        if self.docked {
+            return;
+        }
         // A successor started below with design files would otherwise hand them back to this
         // closing window and end (#19340).
         single_instance::stop();
@@ -1934,10 +1940,20 @@ pub fn run() -> eframe::Result {
     }
     // Windows and Linux: a launch that opens the app runs it as a child and starts it again after
     // a crash (returns only in that child, or when not watching).
+    // Started by another app to run inside its window (craft-dock, docs/docking-protocol.md):
+    // the host owns this process's life, its window, the menu bar and the input devices. A guest
+    // skips everything below that belongs to a window of its own, and writes nothing to the
+    // user's settings: no start counting, no graphics records, no single-instance endpoint.
+    let docked = craft_dock::is_docked();
+    // Windows and Linux: a launch that opens the app runs it as a child and starts it again after
+    // a crash (returns only in that child, or when not watching). Never a guest: a restarted guest
+    // would have lost its channel to the host.
     #[cfg(not(target_os = "macos"))]
-    watchdog::supervise();
+    if !docked {
+        watchdog::supervise();
+    }
     // A start after a crash: open what the crashed run had open.
-    let restart = watchdog::claim().flatten();
+    let restart = if docked { None } else { watchdog::claim().flatten() };
     #[cfg(target_os = "macos")]
     objc2_foundation::NSProcessInfo::processInfo().setProcessName(objc2_foundation::ns_string!("SolidCraft"));
     mark("main");
@@ -2086,6 +2102,7 @@ pub fn run() -> eframe::Result {
         && !sample
         && control_port.is_none()
         && restart.is_none()
+        && !docked
         && let Some(endpoint) = settings.as_deref().and_then(single_instance::Endpoint::in_settings)
     {
         // A window from before the raise request refuses it, and this launch starts a window of its
@@ -2120,11 +2137,12 @@ pub fn run() -> eframe::Result {
     // An organization's `LogFolder` policy moves it; when that folder can't be written the log
     // stays in the data folder and says so. Read here because the logger comes first: the app's
     // own read of the policy later logs any value it ignores.
-    let managed = solidcraft_ui_egui::policy::load().log_folder().map(std::path::Path::to_path_buf);
+    // A guest keeps a log of its own: two processes would rotate one file under each other.
+    let managed = solidcraft_ui_egui::policy::load().log_folder().map(|folder| if docked { folder.join("docked") } else { folder.to_path_buf() });
     let moved = managed.as_deref().and_then(solidcraft_ui_egui::log_file::install);
     if moved.is_none() {
         if let Some(dir) = solidcraft_engine::recovery::data_dir() {
-            solidcraft_ui_egui::log_file::install(&dir.join("logs"));
+            solidcraft_ui_egui::log_file::install(&dir.join(if docked { "logs-docked" } else { "logs" }));
         }
         if let Some(folder) = &managed {
             log::warn!("policy: LogFolder {} can't be written; the log stays in the data folder", folder.display());
@@ -2146,7 +2164,7 @@ pub fn run() -> eframe::Result {
     // and after a few in a row this one starts in safe mode (docs/book/src/guide/troubleshooting.md).
     let mut notes: Vec<String> = Vec::new();
     let mut failed_starts = 0;
-    if let Some(dir) = &settings {
+    if let Some(dir) = settings.as_ref().filter(|_| !docked) {
         notes.extend(startup::check_settings(dir, &[solidcraft_ui_egui::prefs::STORAGE_KEY]));
         failed_starts = startup::begin(dir);
     }
@@ -2162,7 +2180,8 @@ pub fn run() -> eframe::Result {
     // Persist the one-start guard before any adapter, device or depth-format probe.
     // Recovery launches and explicit overrides must not consume a pending UI choice.
     let backend_override = std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty());
-    let backend_path = settings.as_ref().map(|dir| dir.join("graphics.json"));
+    // A guest draws on the GPU and API its host already draws on, and keeps no graphics records.
+    let backend_path = settings.as_ref().filter(|_| !docked).map(|dir| dir.join("graphics.json"));
     let backend_launch = match backend_path.as_ref().map(|path| startup::prepare_backend_start(path, !cpu_renderer && !backend_override)).transpose()
     {
         Ok(launch) => launch.unwrap_or_default(),
@@ -2256,7 +2275,7 @@ pub fn run() -> eframe::Result {
     if previous_failed {
         gpu_probe::forget(settings.as_deref());
     }
-    let probe = if cpu_renderer {
+    let probe = if cpu_renderer || docked {
         gpu_probe::Choice::default()
     } else {
         let build = format!("{} {}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::commit());
@@ -2372,14 +2391,21 @@ pub fn run() -> eframe::Result {
     #[cfg(target_os = "macos")]
     native_crash_macos::install();
     #[cfg(target_os = "macos")]
-    watchdog::start_helper(solidcraft_engine::crash::native_paths().map(|(native, _)| native), restart.as_ref());
+    if !docked {
+        watchdog::start_helper(solidcraft_engine::crash::native_paths().map(|(native, _)| native), restart.as_ref());
+    }
     // Windows with only OpenGL to start: the system title bar instead of ours (#2063).
     let started = match &wgpu_options.wgpu_setup {
         eframe::egui_wgpu::WgpuSetup::CreateNew(setup) => setup.instance_descriptor.backends,
         _ => eframe::wgpu::Backends::all(),
     };
-    let custom_titlebar = CUSTOM_TITLEBAR && app_titlebar_wanted() && !startup::system_title_bar(cfg!(target_os = "windows"), started);
+    let custom_titlebar = !docked && CUSTOM_TITLEBAR && app_titlebar_wanted() && !startup::system_title_bar(cfg!(target_os = "windows"), started);
     solidcraft_engine::crash::phase("window");
+    // A guest opens the device the window would (`WgpuSetupCreateNew::device_descriptor`).
+    let guest_device = match &wgpu_options.wgpu_setup {
+        eframe::egui_wgpu::WgpuSetup::CreateNew(setup) => Some(setup.device_descriptor.clone()),
+        _ => None,
+    };
     // The control channel's wake (#743): eframe's event loop proxy, handed over when the loop
     // starts, so the control server serves requests without waiting for a GUI frame.
     let wake = control_server::Wake::default();
@@ -2445,10 +2471,12 @@ pub fn run() -> eframe::Result {
     }
     // Files opened from Finder and the Dock arrive as events, not arguments.
     #[cfg(target_os = "macos")]
-    open_documents::install();
+    if !docked {
+        open_documents::install();
+    }
     let created = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let created_in_app = created.clone();
-    let starting = settings.clone();
+    let starting = settings.clone().filter(|_| !docked);
     let instance_dir = settings.clone();
     let attempt_in_app = backend_attempt.clone();
     // A tracked full-graphics launch reports how it went (`startup::SafeGraphics`).
@@ -2526,10 +2554,10 @@ pub fn run() -> eframe::Result {
         // macOS: AppKit must not move the window from a press on a tab or a bar button. On our
         // own runner the `CreationContext` has no window, so this takes the runner's (#13005).
         #[cfg(target_os = "macos")]
-        if !native_titlebar_macos::install(creation_window) {
+        if !docked && !native_titlebar_macos::install(creation_window) {
             solidcraft_engine::note!("SolidCraft window: could not stop native title bar drags; tabs may move the window");
         }
-        app.integrated_titlebar = cfg!(target_os = "macos");
+        app.integrated_titlebar = cfg!(target_os = "macos") && !docked;
         app.cpu_meshing = safe_mode || safe;
         app.safe_graphics = safe;
         app.graphics_probe_failed = probe_failed;
@@ -2585,13 +2613,17 @@ pub fn run() -> eframe::Result {
         // `--control`/the environment name a port for this run; otherwise the preference (off
         // by default) opens its port, and turning it off or on later takes effect at once
         // (docs/control-protocol.md).
-        let ctx = cc.egui_ctx.clone();
-        let control_wake = wake.clone();
-        solidcraft_ui_egui::control_switch::launch(
-            &mut app,
-            Box::new(move |listen| control_server::start(listen, ctx.clone(), control_wake.clone())),
-            control_port,
-        );
+        // A guest opens a port only when its launch names one: the preference's port belongs to
+        // the user's own SolidCraft.
+        if !docked || control_port.is_some() {
+            let ctx = cc.egui_ctx.clone();
+            let control_wake = wake.clone();
+            solidcraft_ui_egui::control_switch::launch(
+                &mut app,
+                Box::new(move |listen| control_server::start(listen, ctx.clone(), control_wake.clone())),
+                control_port,
+            );
+        }
         // The agent chat's MCP bridge reaches the app through an endpoint of its own, started
         // on a free port the first time the chat connects (docs/agent-chat.md).
         let ctx = cc.egui_ctx.clone();
@@ -2599,7 +2631,7 @@ pub fn run() -> eframe::Result {
         app.agent_chat.control_starter = Some(Box::new(move |tx| control_server::listen_agent(tx, ctx.clone(), &wake)));
         // Later launches with a file hand it to this window instead of opening another app. Not
         // when driven over the control channel or by `--new-instance`.
-        if !new_instance && !sample && control_port.is_none() {
+        if !new_instance && !sample && control_port.is_none() && !docked {
             single_instance::start(instance_dir.as_deref(), &cc.egui_ctx);
         }
         // `--read-only` covers the files named on the command line: the first this many of `files`.
@@ -2630,7 +2662,7 @@ pub fn run() -> eframe::Result {
         let files = if let (Some(_), Some(dir)) = (&restore, recovery_dir.as_deref()) {
             solidcraft_engine::recovery::begin_reopen(dir, &restore_files);
             restore_files
-        } else if files.is_empty() && !sample && control_port.is_none() {
+        } else if files.is_empty() && !sample && control_port.is_none() && !docked {
             let (reopen, skipped) = solidcraft_ui_egui::documents::reopen_plan(&app, recovery_dir.as_deref());
             if !skipped.is_empty() {
                 let names: Vec<String> = skipped
@@ -2721,20 +2753,24 @@ pub fn run() -> eframe::Result {
                     if let Some(autosave) = app.autosave.as_mut() {
                         autosave.keep_current = true;
                     }
-                    solidcraft_engine::recovery::prune_open_designs(dir);
+                    // The open-designs list belongs to the user's own SolidCraft.
+                    if !docked {
+                        solidcraft_engine::recovery::prune_open_designs(dir);
+                    }
                     // After a crash: its unsaved designs come back without asking.
                     if let Some(runs) = &restore {
                         solidcraft_ui_egui::recovery_ui::restore_after_crash(app, runs);
                     }
-                    // Safe mode keeps autosaving but offers nothing: the entries wait for a normal start.
-                    if safe_mode {
+                    // Safe mode and a guest keep autosaving but offer nothing: the entries wait for a
+                    // normal start.
+                    if safe_mode || docked {
                         app.recoverable.clear();
                     }
                 }
                 // Tell the user about crashes since the last start (after the recovery offer is set up).
                 // A start that restored the designs after a crash says so in its note instead of
                 // opening the crash report; the report is listed there as any other.
-                if restore.is_none() {
+                if restore.is_none() && !docked {
                     solidcraft_ui_egui::crash_ui::announce(app, &crashed);
                 }
                 if !notes.is_empty() {
@@ -2742,16 +2778,24 @@ pub fn run() -> eframe::Result {
                 }
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 {
-                    a.space_mouse = Some(space_mouse::SpaceMouse::start(_ctx, a.nav_bridge.claim()));
+                    // The host reads the 3D mouse.
+                    if !docked {
+                        a.space_mouse = Some(space_mouse::SpaceMouse::start(_ctx, a.nav_bridge.claim()));
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 {
                     let app = &mut a.solve;
-                    let native_menu = match native_menu::NativeMenu::new(app, _ctx) {
-                        Ok(menu) => Some(menu),
-                        Err(error) => {
-                            app.set_status(format!("System menu: {error}"), true);
-                            None
+                    // The menu bar is the host's.
+                    let native_menu = if docked {
+                        None
+                    } else {
+                        match native_menu::NativeMenu::new(app, _ctx) {
+                            Ok(menu) => Some(menu),
+                            Err(error) => {
+                                app.set_status(format!("System menu: {error}"), true);
+                                None
+                            }
                         }
                     };
                     app.native_file_menu = native_menu.is_some();
@@ -2781,7 +2825,8 @@ pub fn run() -> eframe::Result {
             window_frames: 0,
             frames: 0,
             up: false,
-            take_focus_unwanted: control_port.is_some(),
+            take_focus_unwanted: control_port.is_some() || docked,
+            docked,
             come_forward: come_forward::ComeForward::default(),
             native_window,
             gpu,
@@ -2802,13 +2847,40 @@ pub fn run() -> eframe::Result {
         })
     };
     let mut kept = None;
-    let result = if own_runner {
+    let result = if docked {
+        // Drawn into the host's panel as the window would draw: egui's pass at one sample with no
+        // depth (the 3D view keeps its own MSAA and depth offscreen).
+        let guest = craft_dock::eframe_guest::Options {
+            renderer: eframe::egui_wgpu::RendererOptions { msaa_samples: 1, ..Default::default() },
+            device: guest_device,
+            // Saving from a host (FieldCraft's File › Save) comes with SolidCraft's side of the
+            // `document` feature; until then a host is told SolidCraft cannot save from it.
+            document: false,
+            // SolidCraft offers no parts of its own yet: a host shows its whole window.
+            parts: Vec::new(),
+            commands: false,
+            design: false,
+            view: false,
+            // As a guest SolidCraft keeps its own look until it takes a host's (feature `look`).
+            look: false,
+        };
+        craft_dock::eframe_guest::run(
+            &solidcraft_ui_egui::dock_workspace::app_info(),
+            Vec::new(),
+            guest,
+            Box::new(move |cc| make(cc, None).map(|app| Box::new(app) as Box<dyn eframe::App>)),
+        )
+        .map_err(|e| eframe::Error::AppCreation(Box::new(e)))
+    } else if own_runner {
         own_runner::run(options, make, own_x11, &own_wake, &mut kept)
     } else {
         eframe::run_native("SolidCraft", options, Box::new(move |cc| make(cc, None).map(|app| Box::new(app) as Box<dyn eframe::App>)))
     };
-    control_server::remove_token_file();
-    single_instance::stop();
+    // A guest opened no token file or single-instance endpoint; these belong to the user's own SolidCraft.
+    if !docked {
+        control_server::remove_token_file();
+        single_instance::stop();
+    }
     if result.is_ok()
         && let Some(app) = &mut kept
     {

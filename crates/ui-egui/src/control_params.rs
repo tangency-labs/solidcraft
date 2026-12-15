@@ -320,7 +320,8 @@ pub(crate) struct Shortcut {
     pub replace: bool,
 }
 
-/// `ui.workspace {workspace?}`: built-in name or `plugin:<package>/<workspace>`.
+/// `ui.workspace {workspace?}`: built-in name (`design`, `drawing`, `render`, `simulation`) or
+/// `plugin:<package>/<workspace>`.
 #[derive(Deserialize)]
 pub(crate) struct WorkspaceParams {
     pub workspace: Option<String>,

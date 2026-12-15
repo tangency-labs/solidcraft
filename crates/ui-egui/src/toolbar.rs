@@ -2213,9 +2213,13 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         let render = crate::render_workspace::active(app);
         let drawing = crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app);
         let plugin_workspace = app.plugin_workspaces.active_label();
+        let fieldcraft = crate::dock_workspace::active(app);
+        let fieldcraft_name = crate::dock_workspace::switcher_name();
         let switcher = app_bar::Switcher {
             name: if let Some((name, _)) = plugin_workspace.as_ref() {
                 name
+            } else if fieldcraft {
+                fieldcraft_name.as_str()
             } else if render {
                 tr!(app, "ui.render")
             } else if drawing {
@@ -2226,6 +2230,8 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             caption: tr!(app, "ui.ribbon_workspace"),
             icon: if let Some((_, icon)) = plugin_workspace.as_ref() {
                 icon
+            } else if fieldcraft {
+                crate::dock_workspace::ICON
             } else if render {
                 "ws_render"
             } else if drawing {
@@ -2252,6 +2258,10 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
             crate::context_menu::open_for(app, at, crate::context_menu::Target::WorkspaceOptions);
         }
         crate::scenario::publish_rect("toolbar", r);
+        if fieldcraft {
+            crate::dock_workspace::ribbon(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top()), r.max));
+            return None;
+        }
         if crate::plugin_workspaces::active_id(app).is_some() {
             return crate::plugin_workspaces::ribbon(app, ui, Rect::from_min_max(pos2(ribbon_left, r.top()), r.max), folded);
         }

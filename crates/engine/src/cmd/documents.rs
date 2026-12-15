@@ -28,6 +28,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DocumentListResult>)
         .params("no parameters → documents: [{document_id, name, path, active, dirty}] of the open designs in tab order; active_document_id: the design every other command acts on; shown_document_id: the design on screen, only when the caller's commands run in a background tab; start_page: true while the window's File / Start page covers the designs, so the active design is not on screen (document.activate with its id shows it). The command line and headless servers have one design and no Start page; read-only"),
     CommandSpec::new("document.activate", "Show Design", crate::checked!("document.activate", activate))
+        .switches_design()
         .any_part()
         .icon("list")
         .noundo()
@@ -36,6 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DocumentActivateResult>)
         .params("document_id: an open design's id, from document.list, document.revision or file.new with new_tab → document_id, name, path; shows that design's tab, closing the window's File / Start page when it covers the designs (also for the design already active), and every command after this one acts on it. Never edits a design or opens a dialog; an id that no open design has is an error"),
     CommandSpec::new("document.close", "Close design", crate::checked!("document.close", close))
+        .switches_design()
         .any_part()
         .icon("close")
         .noundo()

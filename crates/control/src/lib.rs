@@ -12,13 +12,16 @@ pub mod auth;
 mod cancel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod client;
+mod delegated;
 mod effect;
 mod request;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;
 
 pub use cancel::Cancel;
+pub use cancel::Progress;
 pub use cancel::Ticket;
+pub use delegated::{Delegated, Delegations};
 pub use effect::Effect;
 pub use request::ControlRequest;
 pub use request::ControlResponse;
@@ -31,6 +34,11 @@ pub use request::KeptFeature;
 pub use request::Subscriber;
 pub use request::cancelled_chat_response;
 pub use request::chat_turn_cancelled;
+
+/// How long a long request (a batch, or any request on a patient connection) waits for the app's
+/// reply before the server says it is still running (the server's `Waits::long` by default): the
+/// control channel's ceiling for a request.
+pub const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// How an error from the client (`client`, native only) starts when a request is still running
 /// in the app after the wait. Outside the client so callers on every target can test for it.

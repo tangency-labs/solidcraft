@@ -346,7 +346,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     ) && !fit_id.starts_with("settings.");
     // History changes and session swaps can return to the first-body fitting window.
     let history_may_fit = app.session.undo.len() <= 2
-        || SWITCHES_DESIGN.contains(&fit_id)
+        || switches_design_id(fit_id)
         || (OPENS_A_TAB.contains(&fit_id) && params.get("new_tab").and_then(Value::as_bool) == Some(true))
         || matches!(fit_id, "edit.undo" | "edit.restore_checkpoint" | "doc.open" | "doc.recover" | "sketch.finish");
     // A previewed step (`motion.play` with `preview`) only shows a pose: it adds no body, so it
@@ -405,10 +405,11 @@ const MAX_BATCH: usize = 10_000;
 /// bypass.
 const LOADS_A_FILE: [&str; 5] = ["doc.open", "file.insert_step", "file.insert_mesh", "pointcloud.insert", "pointcloud.reload"];
 
-/// Edit in Place, Finish Edit, the next or previous tab, Show Design and Close design change the
-/// active design tab: a batch's rollback, or a script's later steps, would land in the wrong design.
-const SWITCHES_DESIGN: [&str; 6] =
-    ["component.edit_in_place", "component.finish_edit", "view.next_tab", "view.previous_tab", "document.activate", "document.close"];
+/// Whether command `id` changes the active design tab (its `switches_design`): a batch's rollback,
+/// or a script's later steps, would land in the wrong design.
+fn switches_design_id(id: &str) -> bool {
+    solidcraft_engine::find_command(id).is_some_and(|spec| spec.switches_design)
+}
 
 /// Commands that open a design in a tab of its own, and show it, when `new_tab` is true.
 const OPENS_A_TAB: [&str; 2] = ["file.new", "doc.open"];
@@ -421,7 +422,8 @@ fn is_command(command: Option<&str>, id: &str) -> bool {
 /// The command of `step` when it goes to another design's tab.
 fn switches_design(step: &Value) -> Option<&'static str> {
     let new_tab = step.get("params").and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true);
-    SWITCHES_DESIGN.into_iter().chain(OPENS_A_TAB.into_iter().filter(|_| new_tab)).find(|id| is_command(command(step), id))
+    let spec = command(step).and_then(solidcraft_engine::find_command)?;
+    (spec.switches_design || (new_tab && OPENS_A_TAB.contains(&spec.id))).then_some(spec.id)
 }
 
 /// Package I/O runs through the dedicated worker, so it cannot share a synchronous batch.
@@ -442,6 +444,9 @@ pub(crate) fn batch_refusal(steps: &[Value]) -> Option<String> {
     }
     if let Some((i, c)) = steps.iter().enumerate().find_map(|(i, step)| switches_design(step).map(|c| (i, c))) {
         return Some(format!("engine.batch unavailable: step {i} ({c}) switches to another design"));
+    }
+    if let Some((i, refusal)) = steps.iter().enumerate().find_map(|(i, step)| command(step).and_then(delegated_alone).map(|r| (i, r))) {
+        return Some(format!("engine.batch unavailable: step {i}: {refusal}"));
     }
     let (i, c) = steps.iter().enumerate().find_map(|(i, step)| LOADS_A_FILE.into_iter().find(|id| is_command(command(step), id)).map(|c| (i, c)))?;
     Some(format!("engine.batch unavailable: step {i} ({c}) loads a file"))
@@ -1072,6 +1077,36 @@ pub(crate) fn host_save(app: &mut SolveApp, req: &ControlRequest) -> bool {
     true
 }
 
+/// Why command `id` runs only as a control request of its own, when it does: another program
+/// answers it on a later frame (`delegated`), so neither a batch nor the window's own run of a
+/// command can wait for it.
+pub(crate) fn delegated_alone(id: &str) -> Option<String> {
+    let spec = solidcraft_engine::find_command(id).filter(|spec| spec.delegated)?;
+    Some(format!("{} runs in the app docked in this window; send it on its own (engine.execute)", spec.id))
+}
+
+/// The docking command (`app.dock.run`, `app.dock.commands`) `req` runs, if it runs one.
+fn docked_command(req: &ControlRequest) -> Option<&'static str> {
+    if !matches!(req.method.as_str(), "engine.execute" | "command") {
+        return None;
+    }
+    command(&req.params).and_then(solidcraft_engine::find_command).filter(|spec| spec.delegated).map(|spec| spec.id)
+}
+
+/// `req`, a docking command for the app inside: delegated to it
+/// ([`crate::dock_workspace::start_control`]), its files kept to `scope`'s roots.
+fn dock_request(app: &mut SolveApp, req: &ControlRequest, id: &'static str, scope: Option<vfs::PathScope>, level: Option<ParamCheck>) -> Outcome {
+    let execute: params::Execute = match params::parse(&req.params) {
+        Ok(execute) => execute,
+        Err(e) => return err(e),
+    };
+    let roots = scope.map(|scope| scope.roots().iter().map(|root| root.to_string_lossy().into_owned()).collect());
+    match crate::dock_workspace::start_control(app, id, execute.params(), roots, level, req) {
+        Ok(()) => Outcome::Deferred,
+        Err(e) => err(e),
+    }
+}
+
 fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
     let level = match request_param_check(&req.method, &req.params) {
         Ok(level) => level,
@@ -1081,6 +1116,9 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
         Ok(scope) => scope,
         Err(e) => return err(e),
     };
+    if let Some(id) = docked_command(req) {
+        return dock_request(app, req, id, scope, level);
+    }
     if matches!(req.method.as_str(), "assistant.wait" | "ui.intent") {
         let mut p = req.params.clone();
         if let Some(o) = p.as_object_mut() {
@@ -1647,15 +1685,17 @@ fn ui_workspace(app: &mut SolveApp, q: params::WorkspaceParams) -> Outcome {
 }
 
 /// The workspace shown, including namespaced plugin workspaces.
-fn current_workspace(app: &SolveApp) -> &str {
+fn current_workspace(app: &SolveApp) -> String {
     if let Some(id) = crate::plugin_workspaces::active_id(app) {
+        id.to_owned()
+    } else if let Some(id) = crate::dock_workspace::current_id(app) {
         id
     } else if crate::drawing_workspace::active(app) {
-        "drawing"
+        "drawing".to_owned()
     } else if crate::render_workspace::active(app) {
-        "render"
+        "render".to_owned()
     } else {
-        "design"
+        "design".to_owned()
     }
 }
 
@@ -2685,7 +2725,7 @@ fn ui_view_background(session: &solidcraft_engine::Session, cam: &mut Camera, bg
 fn background_only_refusal(id: &str) -> Option<String> {
     let foreground_only = solidcraft_engine::panels::commands::is_command(id)
         || LOADS_A_FILE.contains(&id)
-        || SWITCHES_DESIGN.contains(&id)
+        || switches_design_id(id)
         || id.starts_with("tab.")
         || id.starts_with("window.")
         || id.starts_with("settings.")

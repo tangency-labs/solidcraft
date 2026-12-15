@@ -10,7 +10,7 @@ use solidcraft_engine::doc::Mat;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::view::{
-    GridFade, GridPlane, colors, grid_ext, grid_lines, grid_plane, grid_step, sketch_lines_in_own_color, sketch_lines_with_sampler,
+    GridFade, GridLayout, GridPlane, colors, grid_ext, grid_plane, grid_step, sketch_lines_in_own_color, sketch_lines_with_sampler,
 };
 use solidcraft_engine::{SectionPlane, Sel};
 use solidcraft_viewport::{Camera, Mat4, Rgb};
@@ -1069,7 +1069,12 @@ pub fn projection(app: &SolveApp, rect: Rect) -> Proj {
 /// ground (#4214). The scene's radius is not the radius the picture frames, so the planes of the
 /// projection itself are the ones that count.
 fn picture_far(app: &SolveApp, cam: &Camera) -> f64 {
-    cam.clip_bounds(&solidcraft_engine::render::view_bounds(&scene_bounds(app))).1
+    cam.clip_bounds(&picture_bounds(app)).1
+}
+
+/// The box the picture keeps in view: its clipping planes come from it and the camera.
+pub(crate) fn picture_bounds(app: &SolveApp) -> solidcraft_viewport::vec::Bounds {
+    solidcraft_engine::render::view_bounds(&scene_bounds(app))
 }
 
 /// Sketches drawn in the viewport: the active one, and finished ones not yet used by a feature.
@@ -1529,31 +1534,13 @@ fn base_scene_key_with_names(
 /// the sketch scene whenever the snapped grid and its fade stay identical.
 fn ground_grid_key(app: &SolveApp, proj: &Proj) -> (u8, [u64; 3], u64, u64, u64) {
     let half_height = app.cam.half_height();
-    let major = grid_step(half_height).1;
-    let tf = app.cam.to_frame(app.cam.target);
-    let back = app.cam.to_frame(app.cam.back());
     let plane = if app.preferences.grid_follows_view {
         let last = app.viewport.grid_plane.lock().map_or(GridPlane::Ground, |g| *g);
-        grid_plane(back, last)
+        grid_plane(app.cam.to_frame(app.cam.back()), last)
     } else {
         GridPlane::Ground
     };
-    let (u, v) = plane.axes();
-    let (n, slant) = match plane {
-        GridPlane::Ground => (Vec3::Z, back.z),
-        GridPlane::Xz => (-Vec3::Y, -back.y),
-        GridPlane::Yz => (Vec3::X, back.x),
-    };
-    let ext = grid_ext(half_height, major, slant);
-    let centre = grid_centre(tf, back, n, ext);
-    let (cu, cv) = match plane {
-        GridPlane::Ground => (centre.x, centre.y),
-        GridPlane::Xz => (centre.x, centre.z),
-        GridPlane::Yz => (centre.y, centre.z),
-    };
-    let c = u * ((cu / major).round() * major) + v * ((cv / major).round() * major);
-    let far_reach = solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), app.cam.from_frame(c), app.cam.from_frame(n));
-    let fade = GridFade::new(half_height, slant, ext, far_reach);
+    let GridLayout { c, fade, .. } = GridLayout::ground(&app.cam, picture_far(app, &proj.cam), plane);
     let plane_tag = match plane {
         GridPlane::Ground => 0,
         GridPlane::Xz => 1,
@@ -4861,7 +4848,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // would take; otherwise the ground plane: XY with Z up, XZ with Y up (laid out in the
         // camera's Z-up frame), or the upright origin plane facing the view when the ground is
         // seen edge-on.
-        let (c, u, v, slant, ext, far_reach, w3): (Vec3, Vec3, Vec3, f64, f64, f64, Box<dyn Fn(Vec3) -> [f32; 3]>) = if let Some(pl) = &sketch_plane {
+        let (layout, w3): (GridLayout, Box<dyn Fn(Vec3) -> [f32; 3]>) = if let Some(pl) = &sketch_plane {
             let (c, u, v) = solidcraft_engine::view::sketch_grid_frame(pl, app.cam.target, major);
             // How steeply the sketch's plane is seen: the grid reaches as far on it as the view
             // is wide, so the fade with the distance does too (#4214). The sketch's plane is in
@@ -4870,48 +4857,26 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             let slant = app.cam.back().dot(n);
             let ext = grid_ext(app.cam.half_height(), major, slant);
             let far_reach = solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), c, n);
-            (c, u, v, slant, ext, far_reach, Box::new(|p| p.to_f32()))
+            // The grid fades out with the distance from the middle of the view (#4214), gone
+            // before its own edge, which is therefore never seen.
+            let fade = GridFade::new(app.cam.half_height(), slant, ext, far_reach);
+            (GridLayout { c, u, v, origin: pl.origin, fade }, Box::new(|p| p.to_f32()))
         } else {
-            let tf = app.cam.to_frame(app.cam.target);
             // On the ground (XY) unless the Grid follows the view preference is on (#1470); then on
             // the plane the last frame drew, so the choice is hysteretic near the thresholds (#1993).
-            let (u, v) = if app.preferences.grid_follows_view {
-                app.viewport.grid_plane.lock().map_or((Vec3::X, Vec3::Y), |mut last| {
+            let plane = if app.preferences.grid_follows_view {
+                app.viewport.grid_plane.lock().map_or(GridPlane::Ground, |mut last| {
                     *last = grid_plane(app.cam.to_frame(app.cam.back()), *last);
-                    last.axes()
+                    *last
                 })
             } else {
-                (Vec3::X, Vec3::Y)
+                GridPlane::Ground
             };
-            // Centred where the view's axis meets the ground, the part of the ground in the middle
-            // of the view (#3087): the camera's target may lie off the ground (above a part, or
-            // below the ground after an orbit), and zoomed in, a grid round the point under the
-            // target was off screen. Seen at a slant the ground stretches across the view, so the
-            // grid reaches further.
-            let back = app.cam.to_frame(app.cam.back());
-            let n = u.cross(v);
-            let slant = back.dot(n);
-            let ext = grid_ext(app.cam.half_height(), major, slant);
-            let centre = grid_centre(tf, back, n, ext);
-            let snap = |a: Vec3| a * ((centre.dot(a) / major).round() * major);
-            let c = snap(u) + snap(v);
-            // The far plane cuts the ground, and the grid's plane is the camera's frame's.
-            let far_reach =
-                solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), app.cam.from_frame(c), app.cam.from_frame(n));
-            (c, u, v, slant, ext, far_reach, Box::new(|p| app.cam.from_frame(p).to_f32()))
+            // Centred where the view's axis meets the ground, in the camera's frame: the shared
+            // layout FieldCraft draws too, inside SolidCraft.
+            (GridLayout::ground(&app.cam, picture_far(app, &proj.cam), plane), Box::new(|p| app.cam.from_frame(p).to_f32()))
         };
-        // The grid fades out with the distance from the middle of the view (#4214): it used to
-        // stop at a fixed distance, so its edge showed as a cut across the picture. Each line is
-        // now drawn in pieces, each as faint as the fade makes it there, and the grid is gone
-        // before its own edge, which is therefore never seen.
-        let fade = GridFade::new(app.cam.half_height(), slant, ext, far_reach);
         let (grid, grid_major) = (c4(tk.grid), c4(tk.grid_major));
-        // Near a switch of the spacing the outgoing and incoming levels cross-fade (#9570), each
-        // line on its own place on the plane: the grid's centre on each axis, from the plane's
-        // origin (the sketch plane's, or the camera frame's).
-        let origin = sketch_plane.as_ref().map_or(Vec3::ZERO, |pl| pl.origin);
-        let (at_u, at_v) = ((c - origin).dot(u), (c - origin).dot(v));
-        // Two lines through the point `c + u * t`: one along v, one along u.
         let mut minor_colors: [Option<crate::gpu::PaletteIndex>; 256] = [None; 256];
         let mut major_colors: [Option<crate::gpu::PaletteIndex>; 256] = [None; 256];
         let mut grid_color = |sc: &mut GpuScene, col: [u8; 4], major_share: f32, alpha: f32| {
@@ -4926,22 +4891,12 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                 sc.color(rgba)
             }
         };
-        for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
-            let lines = grid_lines(app.cam.half_height(), at, fade.end, 300);
-            sc.under.reserve(lines.len() * 25 * crate::gpu::LINE_SIZE);
-            for line in lines {
-                let t = line.offset;
-                // A line two levels share with different kinds blends between the minor and
-                // the major look.
-                let col = grid_blend(grid, grid_major, line.major);
-                let wd = 0.7 + 0.3 * line.major;
-                let base = c + across * t;
-                fade.for_each_piece(t, |s0, s1, alpha| {
-                    let col = grid_color(&mut sc, col, line.major, alpha * line.weight);
-                    sc.under_line(w3(base + along * s0), w3(base + along * s1), col, wd);
-                });
-            }
-        }
+        // Near a switch of the spacing the outgoing and incoming levels cross-fade (#9570), each
+        // line on its own place on the plane, in pieces as faint as the fade makes them.
+        layout.for_each_piece(app.cam.half_height(), |piece| {
+            let col = grid_color(&mut sc, grid_blend(grid, grid_major, piece.major), piece.major, piece.alpha);
+            sc.under_line(w3(piece.a), w3(piece.b), col, piece.width);
+        });
     }
     // While a dimension's value is typed, the open sketch as that value leaves it. Sampled past
     // the display cache, which holds the design's own solve for picking.
@@ -14719,22 +14674,6 @@ fn grid_blend(minor: [u8; 4], major: [u8; 4], share: f32) -> [u8; 4] {
 
 fn grid_colour(c: [u8; 4], alpha: f32) -> [u8; 4] {
     [c[0], c[1], c[2], (f64::from(c[3]) * f64::from(alpha)).round().clamp(0.0, 255.0) as u8]
-}
-
-/// Where the ground grid is centred: where the view's axis (`back`, through the camera's target
-/// `tf`) meets the plane through the origin with normal `n`, so the middle of the view has grid
-/// (#3087). At a grazing slant, return smoothly toward the point under the target: the actual
-/// intersection runs beyond the visible grid and jumps to the other side at the horizon.
-fn grid_centre(tf: Vec3, back: Vec3, n: Vec3, ext: f64) -> Vec3 {
-    let height = tf.dot(n);
-    let under = tf - n * height;
-    let slant = back.dot(n);
-    // Use the same minimum slant as grid_ext and GridFade. Above it, this is the view-axis
-    // intersection; below it, the offset tends continuously to zero instead of infinity.
-    let reach_slant = slant.abs().max(0.25);
-    let along = (back - n * slant) * (-height * slant / (reach_slant * reach_slant));
-    let len = along.len();
-    if len > ext && len > 0.0 { under + along * (ext / len) } else { under + along }
 }
 
 /// Whether any interactive sketch drag is active (geometry, dimension label, text handle, or 3D sketch).
@@ -27484,6 +27423,7 @@ mod nav_mode_tests;
 mod grid_plane_tests {
     use super::*;
     use cad_geom::det::DetMath;
+    use solidcraft_engine::view::grid_centre;
     use solidcraft_viewport::{StandardView, UpAxis};
 
     fn plane(view: StandardView, up: UpAxis) -> (Vec3, Vec3) {

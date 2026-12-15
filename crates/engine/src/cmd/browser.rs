@@ -156,6 +156,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ViewListResult>)
         .doc_only(),
     CommandSpec::new("view.apply", "Restore Named View", crate::checked!("view.apply", view_apply))
+        .shows_only()
         .icon("camera")
         .noundo()
         .contract(&VIEW_APPLY_CONTRACT)

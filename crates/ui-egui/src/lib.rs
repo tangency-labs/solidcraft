@@ -125,6 +125,7 @@ pub mod dim_view;
 mod dimension_create_ui_tests;
 #[cfg(test)]
 mod dock_dialog_ui_tests;
+pub mod dock_workspace;
 pub mod documents;
 #[cfg(test)]
 mod documents_close_tests;
@@ -1059,6 +1060,7 @@ pub struct SolveApp {
     pub(crate) insert_remeasure: Option<dialogs_insert_drawing::Remeasure>,
     pub viewport: viewport::ViewportState,
     pub render_workspace: render_workspace::State,
+    pub dock_workspace: dock_workspace::State,
     pub drawing_workspace: drawing_workspace::State,
     pub tool: Option<tools::Tool>,
     pub(crate) ink_color: Option<[u8; 3]>,
@@ -1348,6 +1350,8 @@ pub struct SolveApp {
     pub frame_rate: frame_rate::FrameRate,
     /// The operations under way, in the view's corner ([`operations`]).
     pub operations: operations::Panel,
+    /// Control requests another program answers later (a docked app), each shown as an operation.
+    pub(crate) delegated: solidcraft_control::Delegations,
     pub synthetic: Vec<egui::Event>,
     /// The window's time and the time egui was given in the last frame that took queued input
     /// ([`SolveApp::synthetic_input`]); none between bursts.
@@ -1613,6 +1617,7 @@ impl SolveApp {
             insert_remeasure: None,
             viewport: viewport::ViewportState::default(),
             render_workspace,
+            dock_workspace: Default::default(),
             drawing_workspace: Default::default(),
             tool: None,
             ink_color: None,
@@ -1751,6 +1756,7 @@ impl SolveApp {
             personal_materials: Vec::new(),
             portable_prefs: std::sync::Mutex::new(None),
             operations: operations::Panel::default(),
+            delegated: Default::default(),
             synthetic: Vec::new(),
             synthetic_clock: None,
             synthetic_primary_press: false,
@@ -1958,6 +1964,7 @@ impl SolveApp {
         if built.msaa_fallback {
             self.msaa_compatibility = true;
         }
+        dock_workspace::adopt(self, rs);
         let (installed, stats, tess_ready) = solidcraft_viewport_egui::adopt(rs, built.built);
         self.viewport.gpu = Some(installed);
         self.viewport.gpu_preparing = false;
@@ -2328,6 +2335,9 @@ impl SolveApp {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
         let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
+        if let Some(refusal) = control::delegated_alone(id) {
+            return Err(refusal);
+        }
         crate::sketch_view::sync(self)?;
         self.sketch_view_named = params.get("view").is_some_and(|view| !view.is_null());
         let finished_sketch = crate::sketch_view::prepare_edit(self, id, &params)?;
@@ -2591,6 +2601,7 @@ impl SolveApp {
             Some(layout) if layout.starts_with("tab.layout.") => r.and_then(|v| view_setups::command(self, layout, v)),
             Some("view.set_compass") => r.and_then(|v| documents::set_compass(self, v)),
             Some(view) if view.starts_with("tab.view.") => r.and_then(|v| documents::view_command(self, view, v)),
+            Some(id) if id.starts_with("app.dock.") => r.and_then(|v| dock_workspace::command(self, id, v)),
             Some(window) if window.starts_with("tab.window.") || window == "window.options.use_as_default" => {
                 r.and_then(|v| view_windows::command(self, window, v))
             }
@@ -6448,6 +6459,7 @@ impl SolveApp {
             self.home.open = false;
         }
         self.ui.layout.publish(ui.ctx());
+        dock_workspace::frame(self, ui.ctx());
         self.preferences.dialog_buttons.publish(ui.ctx());
         self.preferences.toast_place.publish(ui.ctx());
         scenario::clear_handles();
@@ -6588,7 +6600,8 @@ impl SolveApp {
         // visible paint. Place independent controls and finish result navigation
         // against those footprints; the render domain stays unchanged.
         self.viewport.host_windows = ui_kit::Container::host_window_regions(ui.ctx());
-        if let Some(rect) = self.viewport.rect.filter(|rect| rect.is_positive() && rect.is_finite()) {
+        // The FieldCraft workspace draws FieldCraft's own view controls, not these.
+        if let Some(rect) = self.viewport.rect.filter(|rect| rect.is_positive() && rect.is_finite() && !dock_workspace::active(self)) {
             if view_tiles::shown(self) {
                 view_tiles::card_controls(self, ui);
             }
@@ -6615,7 +6628,11 @@ impl SolveApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
-        if view_tiles::shown(self) && (self.preferences.workspace_follows_view || !drawing_workspace::active(self)) {
+        if dock_workspace::active(self) {
+            // The FieldCraft workspace: FieldCraft in the viewport, below the ribbon.
+            dim_view::set_model_drawn(Vec::new());
+            dock_workspace::show(self, ui);
+        } else if view_tiles::shown(self) && (self.preferences.workspace_follows_view || !drawing_workspace::active(self)) {
             view_tiles::show(self, ui);
         } else if self.docs.views.active().kind == solidcraft_views::ViewKind::Sheet && !dialogs_sheet::flat_active(self) {
             dim_view::set_model_drawn(Vec::new());
@@ -6638,6 +6655,8 @@ impl SolveApp {
             render_workspace::show(self, ui);
         } else {
             viewport::show(self, ui);
+            // FieldCraft's results on the design, while it runs inside.
+            dock_workspace::layer(self, ui);
         }
         view_window_drag::paint_hover_outline(self, ui);
     }

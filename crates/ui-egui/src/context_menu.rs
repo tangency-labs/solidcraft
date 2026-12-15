@@ -886,28 +886,38 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             // Design, then Drawing (the owner's order), then Render: the workspaces there are. Ones still
             // to come aren't listed.
             let plugin = crate::plugin_workspaces::active_id(app).is_some();
+            let fieldcraft = crate::dock_workspace::active(app);
             let mut items = vec![
-                act("ui.workspace.design", "Design", "ws_design").with(json!({"workspace":"design"})).key(if rendering || drawing || plugin {
-                    ""
-                } else {
-                    "current"
-                }),
+                act("ui.workspace.design", "Design", "ws_design")
+                    .with(json!({"workspace":"design"}))
+                    .key(if rendering || drawing || plugin || fieldcraft { "" } else { "current" }),
                 act("ui.workspace.drawing", "Drawing", "ws_drawing")
                     .with(json!({"workspace":"drawing"}))
-                    .key(if drawing { "current" } else { "" })
+                    .key(if drawing && !fieldcraft { "current" } else { "" })
                     .on(if app.preferences.workspace_follows_view {
                         crate::workspace::switcher_available(app)
                     } else {
                         app.session.active_sketch.is_none() && app.tool.is_none() && app.dialog.is_none() && !app.file_load.busy()
                     }),
-                act("ui.workspace.render", "Render", "ws_render").with(json!({"workspace":"render"})).key(if rendering { "current" } else { "" }).on(
-                    if app.preferences.workspace_follows_view {
+                act("ui.workspace.render", "Render", "ws_render")
+                    .with(json!({"workspace":"render"}))
+                    .key(if rendering && !fieldcraft { "current" } else { "" })
+                    .on(if app.preferences.workspace_follows_view {
                         crate::workspace::switcher_available(app)
                     } else {
                         crate::render_workspace::entry_open(app)
-                    },
-                ),
+                    }),
             ];
+            // Simulation, when FieldCraft is on this computer: another app, opened inside SolidCraft.
+            for (id, label) in crate::dock_workspace::menu_rows(app) {
+                items.push(
+                    act(&format!("ui.workspace.{id}"), &label, crate::dock_workspace::ICON).with(json!({ "workspace": id })).key(if fieldcraft {
+                        "current"
+                    } else {
+                        ""
+                    }),
+                );
+            }
             items.extend(crate::plugin_workspaces::switcher_items(app));
             items
         }
@@ -3178,6 +3188,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             }
         }
         id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.render" | "ui.workspace.drawing")
+            || id == "ui.workspace.simulation"
             || id.starts_with("ui.workspace.plugin:") =>
         {
             let result = p.get("workspace").and_then(Value::as_str).map_or(Ok(()), |workspace| crate::workspace::enter(app, workspace));
@@ -4174,6 +4185,14 @@ struct WorkspaceStyle {
 }
 
 fn workspace_style(item: &Item) -> Option<WorkspaceStyle> {
+    if item.params.as_ref().and_then(|params| params.get("workspace")).and_then(Value::as_str) == Some(crate::dock_workspace::WORKSPACE) {
+        return Some(WorkspaceStyle {
+            slug: crate::dock_workspace::WORKSPACE,
+            description: "ui.workspace_simulation_description",
+            tabs: "ui.workspace_simulation_tabs",
+            ramp: None,
+        });
+    }
     if item.params.as_ref().and_then(|params| params.get("workspace")).and_then(Value::as_str).is_some_and(|id| id.starts_with("plugin:")) {
         return Some(WorkspaceStyle {
             slug: "plugin",
