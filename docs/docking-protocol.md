@@ -791,17 +791,20 @@ host   note     design.close   {}
 One design open in both apps: the host's open design is the guest's geometry (SolidCraft's design
 is what FieldCraft meshes and simulates). The file is named, never sent (rule 4).
 
-- `design.open` names the host's design file: the saved file, or, while the design has never been
-  saved or has unsaved changes, a copy the host writes for the guest in a folder of its own (`name`
-  is the design's name, for the guest's interface). The guest opens it as its geometry, the way its
-  own Open would, keeping its model (mesh, loads, steps, results) in its own file that refers to
-  the design. The answer says it took it; a `Failure` (`Refused`, `design.unreadable`) says why it
-  could not, and the host shows that.
-- `design.change` names the file again after the design changed: after every host save, and, for a
-  copy, after an edit settles. The host sends it while the guest runs, its panel shown or hidden:
-  an edit made in another workspace goes to the guest once the user pauses (SolidCraft: half a
-  second), so the guest has taken it, in the background, by the time its workspace shows. The guest
-  takes the new geometry and keeps what still applies to it, as it does when the design file it
+- `design.open` names another design than the last (or the first): its file, the saved file, or,
+  while the design has never been saved or has unsaved changes, a copy the host writes for the
+  guest in a folder of its own (`name` is the design's name, for the guest's interface). The guest
+  opens it as its geometry, the way its own Open would, keeping its model (mesh, loads, steps,
+  results) in its own file that refers to the design. The answer says it took it; a `Failure`
+  (`Refused`, `design.unreadable`) says why it could not, and the host shows that.
+- `design.change` names the same design again after it changed, in whatever file holds it now:
+  after every host save, and, for a copy, after an edit settles. An edit that moves a saved design
+  to its copy, and the save that moves it back, are changes of the same design, never another
+  `design.open`: the host tells its designs apart by its own identity of each, not by their files.
+  The host sends it while the guest runs, its panel shown or hidden: an edit made in another
+  workspace goes to the guest once the user pauses (SolidCraft: half a second), so the guest has
+  taken it, in the background, by the time its workspace shows. The guest takes the new geometry
+  and keeps what still applies to it, as it does when the design file it
   refers to changes on disk. A newer `design.change` sent while one is still being taken cancels the
   older one (`core.cancel`).
 - `bodies` names the bodies the host's user is working on, as the guest names them after opening

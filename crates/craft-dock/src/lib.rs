@@ -80,7 +80,7 @@ impl From<surface::SurfaceError> for Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub use guest::{Guest, GuestEvent};
-pub use host::{Host, HostConfig, HostEvent};
+pub use host::{DesignId, Host, HostConfig, HostEvent};
 pub use protocol::ToolSet;
 pub use session::AppInfo;
 pub use transport::desktop::is_docked;
