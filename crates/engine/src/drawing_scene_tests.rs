@@ -12360,6 +12360,31 @@ fn automatic_marks_keep_to_their_kinds_and_radius_limits() {
     }
 }
 
+/// A boss's rim is a round edge, not a hole (#32487): a plate with a Ø6 hole and a Ø12 boss draws
+/// two crosses; round edges off keeps the hole's only, and holes off with round edges on keeps the
+/// boss's only.
+#[test]
+fn automatic_marks_tell_a_boss_from_a_hole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 100, "body_name": "Plate"}));
+    let hole = json!({"radius": 3, "height": 22, "base": [75, -1, 25], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
+    let boss = json!({"radius": 6, "height": 8, "base": [25, -8, 75], "axis": "Y", "operation": "join", "targets": ["Plate"], "name": "Boss"});
+    run(&mut s, "solid.cylinder", boss);
+    let (mut s, sheet, [front, _]) = front_and_top_of(s);
+    let view = ids::encode(front);
+    let crosses = |s: &mut Session, kinds: Value| {
+        run(s, "drawing.auto_center_mark.set", json!({"view": view, "enabled": true, "kinds": kinds}));
+        let scene = settled(s, sheet).scene;
+        assert_eq!(bytes(&scene), bytes(&built(s, sheet).scene));
+        crosses_and_circles(&scene, front).0.len()
+    };
+    assert_eq!(crosses(&mut s, json!({"holes": true, "rounds": true})), 2, "the hole and the boss");
+    assert_eq!(crosses(&mut s, json!({"rounds": false})), 1, "the hole only");
+    assert_eq!(crosses(&mut s, json!({"holes": false, "rounds": true})), 1, "the boss only");
+    assert_eq!(crosses(&mut s, json!({"rounds": false})), 0, "neither");
+}
+
 /// The drawing's kinds reach each view that sets none of its own, and only those (#32487); its
 /// change alone redraws the sheet. The command changes only what it names, in one undo step, and
 /// back at the default the drawing saves no rule. A limit out of range, or a key the rule doesn't
