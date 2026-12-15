@@ -890,8 +890,14 @@ notch edge whose angles span half a turn or more about the face's axis (a frustu
 a notch's wall round 187° of it) is enclosed piece by piece. Before those turns, two faces on one cone that its seam splits apart (a
 notch's wall crossing its own seam) are joined into one face on the surface turned clear of both:
 one of them can be a sliver whose offset is empty. A joined face the shell keeps is split at its
-seam again. The second shell is the same solid as the first would be, and the first refusal stands
-where the second is refused too. A face that is not such a band is left, and the reason is kept as
+seam again. Last, a sphere whose rims do not run round its axis (a ball halved by a block's side
+that its axis runs along, both poles on the rim) is placed about the axis through its centre along
+the face's area vector, which puts a plane rim on a parallel: the offset's rim no longer meets a
+pole. This is done on a fresh copy, because a turn can run the sphere's seam across its face, pole to
+pole, and split it in two. That sphere is not put back, and that shell is kept only where it passes
+the full check. A shell made with the seam turned so keeps the poles on its rim, and stands only
+where the one with the sphere placed is refused. The second shell is the same solid as the first would be, and the first refusal stands where the
+second is refused too. A face that is not such a band is left, and the reason is kept as
 a value (`Leave`), not as an error. A turn that is tried and fails is a failure: the face keeps
 the seam it had, and the turn's typed cause goes into the shell's `SeamReport`
 (`shell_brep_simple_reporting`). It does not refuse the shell, because a seam turn moves no point
