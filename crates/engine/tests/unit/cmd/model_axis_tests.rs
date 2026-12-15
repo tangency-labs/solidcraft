@@ -510,5 +510,5 @@ fn plane_at_angle_takes_a_construction_axis_as_saved() {
     let redefine = json!({"base": "XY", "axis": axis, "angle": "30 deg", "direction_only": false});
     run(&mut s, "timeline.redefine", json!({"feature": id, "command": "construct.plane.at_angle", "params": redefine}));
     let plane = construction_planes(&s).into_iter().find(|p| p.1 == "Turned").map(|p| p.2).unwrap();
-    assert!((plane.normal().dot(Vec3::Z).abs() - (PI / 6.0).cos()).abs() < 1e-9, "turned 30 degrees: {plane:?}");
+    assert!((plane.normal().dot(Vec3::Z).abs() - cad_geom::det::cos(PI / 6.0)).abs() < 1e-9, "turned 30 degrees: {plane:?}");
 }
