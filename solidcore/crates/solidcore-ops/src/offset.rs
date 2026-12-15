@@ -649,6 +649,17 @@ pub fn shell_with(
             reason = "the asked thickness's size: a sign, not geometry"
         )]
         let inward = -thickness;
+        // A uniform prism opened at one end face: the body less the prism of its section moved
+        // in by the wall, in closed form, where the kernel proves the route covers it
+        // (`prism_shell`); every other shell as before.
+        if thickness < 0.0 && expect.solid() {
+            if let Some(made) = prism_shell::prism_shell(k, b, &open, inward)? {
+                return match contract {
+                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                    Contract::Closed => replace_closed(k, b, made, expect),
+                };
+            }
+        }
         if thickness < 0.0 && expect.solid() {
             // Proved: the expect proved the input a valid solid facing out just now. Closed: the
             // input counts as a solid by its topology (the contract), so its orientation is
@@ -1377,6 +1388,7 @@ pub fn draft_with(
     })?
 }
 
+mod prism_shell;
 mod surface;
 pub use surface::offset_surface;
 
