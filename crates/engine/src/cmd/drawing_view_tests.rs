@@ -1785,11 +1785,11 @@ fn a_saved_mirrored_bend_is_drawn_exact_once_opened() {
         Session::opened_at_validating_with_repairs(doc, Some(&cached), None, solidcraft_kernel::Validation::default()).0
     };
     let kept = open(&saved);
-    // A fingerprint the Mirror did not have when it was saved by 0.64.0: its result is refused.
+    // The fingerprint the Mirror had before the torus salt, as 0.64.0 saved it: its result is refused.
     let features = saved.records["features"].as_array_mut().unwrap();
     let last = features.last_mut().unwrap();
     let was = u64::from_str_radix(last["fingerprint"].as_str().unwrap(), 16).unwrap();
-    last["fingerprint"] = json!(format!("{:016x}", was ^ 0x5bd1_e995));
+    last["fingerprint"] = json!(format!("{:016x}", was ^ solidcraft_doc::mirror_torus_salt()));
     let mut rebuilt = open(&saved);
     assert!(rebuilt.model.last_recomputed > kept.model.last_recomputed, "{} vs {}", rebuilt.model.last_recomputed, kept.model.last_recomputed);
     let v = snap(&mut rebuilt, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden"}));

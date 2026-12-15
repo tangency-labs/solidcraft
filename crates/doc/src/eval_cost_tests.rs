@@ -12775,6 +12775,53 @@ fn saved_mirror_of_a_torus_rebuilds_once_and_one_without_keeps_its_result() {
     assert!(Model::adopt(&doc, &saved).is_ok());
 }
 
+/// A Mirror of features reflects each source's tool, not a body: a groove cut by a torus (a
+/// revolve of a circle works the same) is mirrored with no body made by the source in the model.
+/// Its Mirror is salted all the same, as the Mirror of bodies is, and one of a box is not (#26246).
+#[test]
+fn a_mirror_of_a_torus_cut_is_salted_and_one_of_a_box_cut_is_not() {
+    let mirrored = |cutter: FeatureKind| {
+        let mut doc = Document::new("mirror of a cut");
+        block(&mut doc, "Plate", Vec3::new(-40.0, -40.0, 0.0), [80.0, 80.0, 10.0]);
+        let cut = doc.add_feature(cutter, None).unwrap();
+        let id = doc
+            .add_feature(
+                FeatureKind::Mirror {
+                    features: vec![crate::FeatureId(cut)],
+                    plane: PlaneRef::Origin { name: "YZ".into() },
+                    bodies: Vec::new(),
+                    combine: false,
+                    placements: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let model = built(&doc);
+        let now = model.result(id).unwrap().fingerprint;
+        let old = mirror_fingerprint_before_salt(&doc, id, &model);
+        (now, old)
+    };
+    let torus = FeatureKind::Torus {
+        center: point_expr(Vec3::new(15.0, 0.0, 10.0)),
+        major: "10".into(),
+        minor: "3".into(),
+        operation: Operation::Cut,
+    };
+    let (now, old) = mirrored(torus);
+    assert_eq!(now, old ^ super::mirror_torus_salt());
+    let cutter = FeatureKind::Box {
+        corner: point_expr(Vec3::new(10.0, 0.0, 5.0)),
+        length: "5".into(),
+        width: "5".into(),
+        height: "10".into(),
+        operation: Operation::Cut,
+        centred: false,
+        turn: None,
+    };
+    let (now, old) = mirrored(cutter);
+    assert_eq!(now, old);
+}
+
 // Reproduce the previous hash without the tapped hole's thread marker.
 fn fingerprint_before_hole_thread_note(
     doc: &Document,

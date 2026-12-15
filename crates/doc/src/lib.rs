@@ -269,6 +269,8 @@ pub use eval::PlacedBodies;
 pub use eval::PreparedMeshImport;
 pub use eval::RevolveExtent;
 pub use eval::SavedModel;
+#[doc(hidden)]
+pub use eval::mirror_torus_salt;
 pub use eval::SketchCopy;
 pub use eval::SolvedSketch;
 pub use eval::THREAD_CLEARANCE_COSMETIC;
