@@ -2858,6 +2858,10 @@ pub fn run() -> eframe::Result {
             view: false,
             // As a guest SolidCraft keeps its own look until it takes a host's (feature `look`).
             look: false,
+            // A host cannot move SolidCraft into a window of its own yet: its interface does not
+            // yet show its own chrome, or a way back, when it has a host (docs/docking-protocol.md,
+            // Open questions).
+            undock: false,
         };
         craft_dock::eframe_guest::run(
             &solidcraft_ui_egui::dock_workspace::app_info(),
