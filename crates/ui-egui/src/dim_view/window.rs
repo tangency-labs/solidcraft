@@ -30,6 +30,7 @@
 
 use super::*;
 use crate::prefs::{DIMENSION_STEP_DEG, DIMENSION_STEP_MM, DimensionInput};
+use cad_geom::det::DetMath;
 use solidcraft_engine::doc::expr::{Kind, unit_info};
 
 /// The window's area.
@@ -92,7 +93,7 @@ fn places(amount: f64) -> usize {
     let a = amount.abs();
     (0..6)
         .find(|p| {
-            let scale = 10f64.powi(*p);
+            let scale = 10f64.det_powi(*p);
             ((a * scale).round() / scale - a).abs() <= a * 1e-9
         })
         .map_or(6, |p| p as usize)

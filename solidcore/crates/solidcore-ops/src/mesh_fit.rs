@@ -244,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn public_mesh_conversion_preserves_malformed_and_original_budget_refusals() {
+    fn public_mesh_conversion_preserves_malformed_and_current_budget_refusals() {
         let positions = [Vec3::ZERO, Vec3::new(1., 0., 0.), Vec3::new(0., 1., 0.)];
         assert!(matches!(
             reconstruct_mesh(&positions, &[[0, 1, 2]], 0.05),
@@ -258,14 +258,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            triangles.contains("50001 triangles") && triangles.contains("50000"),
+            triangles.contains(&format!("{} triangles", MAX_TRIANGLES + 1)),
+            "{triangles}"
+        );
+        assert!(
+            triangles.contains(&format!(
+                "reduce the mesh to {MAX_TRIANGLES} triangles or fewer"
+            )),
             "{triangles}"
         );
         let vertices = reconstruct_mesh(&vec![Vec3::ZERO; MAX_TRIANGLES * 3 + 1], &[], 0.05)
             .unwrap_err()
             .to_string();
+        let max_vertices = MAX_TRIANGLES * 3;
         assert!(
-            vertices.contains("150001 vertices") && vertices.contains("150000"),
+            vertices.contains(&format!("{} vertices", max_vertices + 1)),
+            "{vertices}"
+        );
+        assert!(
+            vertices.contains(&format!("more than the {max_vertices} conversion can take")),
             "{vertices}"
         );
         for tolerance in [f64::NAN, f64::INFINITY, 0., -1., 2.] {

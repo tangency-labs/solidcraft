@@ -65,6 +65,7 @@
 //! comes later. A J or U face reads its arc from an end square to the joint: one whose
 //! ends are both cut at an angle gives no section.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::affine;
 use solidcraft_kernel::api::UnitNormal;
@@ -841,7 +842,8 @@ impl Joint {
             .iter()
             .filter_map(|p| {
                 p.part
-                    .record()
+                    .try_record()
+                    .ok()?
                     .vertices
                     .iter()
                     .map(|v| affine::distance_along(o, self.d, v.point) - self.start)
@@ -1992,7 +1994,7 @@ fn one_seg(pieces: &[PlanarPiece]) -> Option<Seg2> {
 pub(crate) fn ends(s: &Seg2) -> (Vec2, Vec2) {
     match *s {
         Seg2::Arc { center, radius, start, sweep } => {
-            let at = |t: f64| Vec2::new(center.x + radius * t.cos(), center.y + radius * t.sin());
+            let at = |t: f64| Vec2::new(center.x + radius * t.det_cos(), center.y + radius * t.det_sin());
             (at(start), at(start + sweep))
         }
         Seg2::Line { a, b } => (a, b),

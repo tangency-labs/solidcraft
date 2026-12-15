@@ -103,6 +103,10 @@ pub const TABLE: &[(&str, Class)] = &[
     // the one boundary to cadmpeg (RFC 0021): FreeCAD, Rhino, OpenUSD and IGES files read into records
     ("cadmpeg", Class::Layer(3)),
     ("engine", Class::Layer(4)),
+    // command families in crates of their own, each built on the engine, and the crate that hands
+    // every family to the engine for each program (solidcraft_engine_app::install)
+    ("engine-cam", Class::Layer(4)),
+    ("engine-app", Class::Layer(4)),
     ("ui-egui", Class::Layer(5)),
     ("gpu", Class::Layer(5)),
     ("mcp", Class::Layer(5)),
@@ -187,6 +191,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-cell-grid"],
     &["kernel", "feature-contact"],
     &["kernel", "feature-fabrication"],
+    // feature-forms takes solidcore's Forms maths through the router (`form_services`)
+    &["kernel", "feature-forms"],
     &["kernel", "feature-frames"],
     &["kernel", "feature-holes"],
     &["kernel", "feature-mesh-fit"],
@@ -196,6 +202,10 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-weld"],
     &["feature-holes", "feature-fabrication"],
     &["feature-sheet-metal", "feature-plastic"],
+    // a command family builds on the engine; engine-app installs every family
+    &["engine", "engine-cam", "engine-app"],
+    // the engine's integration tests install every family first (dev only: cargo refuses a normal cycle)
+    &["engine-app", "engine"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
@@ -391,8 +401,47 @@ pub fn check(crates: &[Crate]) -> Vec<String> {
         Ok(found) => violations.extend(found),
         Err(error) => violations.push(error),
     }
+    match std::fs::read_to_string(crate::root().join(CAD_VALUES_MANIFEST)) {
+        Ok(text) => violations.extend(cad_values_deps(&text)),
+        Err(error) => violations.push(format!("{CAD_VALUES_MANIFEST}: {error}")),
+    }
     violations.sort();
     violations
+}
+
+/// The neutral values crate's manifest (docs/design/kernel-layer.md §3, "The neutral crate").
+const CAD_VALUES_MANIFEST: &str = "solidcore/crates/cad-values/Cargo.toml";
+
+/// `cad-values` names no solidcore crate in any dependency table (normal, build, dev, or a
+/// target's), the neutral maths crates included (its manifest: serde only): the record's schema moves into it, and kernel-api will depend on it alone, so it must
+/// never pull a kernel back in (§3, steps 4 and 5). It is not in the app workspace, so the
+/// metadata rules above never see its dependencies.
+fn cad_values_deps(manifest: &str) -> Vec<String> {
+    let doc: toml::Table = match manifest.parse() {
+        Ok(doc) => doc,
+        Err(error) => return vec![format!("{CAD_VALUES_MANIFEST}: {error}")],
+    };
+    let kinds = ["dependencies", "build-dependencies", "dev-dependencies"];
+    let mut tables: Vec<&toml::Table> = kinds.iter().filter_map(|k| doc.get(*k).and_then(toml::Value::as_table)).collect();
+    if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values().filter_map(toml::Value::as_table) {
+            tables.extend(kinds.iter().filter_map(|k| target.get(*k).and_then(toml::Value::as_table)));
+        }
+    }
+    let mut out: Vec<String> = tables
+        .iter()
+        .flat_map(|t| t.iter())
+        .filter(|(name, spec)| {
+            let package = spec.get("package").and_then(toml::Value::as_str).unwrap_or(name);
+            [package, name.as_str()].iter().any(|n| *n == "solidcore" || n.starts_with("solidcore-") || n.starts_with("step-"))
+        })
+        .map(|(name, _)| {
+            format!("cad-values depends on `{name}`; the neutral values crate names no solidcore crate (docs/design/kernel-layer.md §3)")
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The workspace-only metadata used for layer ordering stops at external packages. Ask Cargo
@@ -643,12 +692,25 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
 /// Crates kept in the solidcore subtree that any crate may depend on (docs/design/kernel-layer.md;
 /// solidcore/docs/layers.md): plain values and the display mesh a kernel and the app both name, and
 /// solidcore's open maths crates, the maths on plain numbers that app crates use instead of keeping
-/// their own (`solidcore-numerics`, `solidcore-geom` and `solidcore-nurbs` once they are cut out of
-/// the kernel; `cad-geom` and `cad-nurbs` until they fold into them). They hold no body, topology,
-/// record or kernel error, so they are not solidcore dependencies for the seam, adapter or coupling
-/// rules.
-pub const NEUTRAL_CRATES: &[&str] =
-    &["cad-values", "cad-mesh", "cad-nurbs", "cad-geom", "cad-refusals", "solidcore-numerics", "solidcore-geom", "solidcore-nurbs"];
+/// their own (`solidcore-numerics` and `solidcore-nurbs`, and `solidcore-geom` once it is cut out of
+/// the kernel; `cad-geom` until it folds into it), and `solidcore-failure`, the plain data of a
+/// failure (its kinds, codes and classes) that a kernel interface names and `cad-refusals` folds
+/// into (RFC 0024 §14.2), `solidcore-weld-values`, a weld bead operation's plain values, and
+/// `solidcore-par`, the one way threads that a call waits for are started (a browser build can
+/// install its worker pool there). They hold no body, topology, record or kernel error, so they are
+/// not solidcore dependencies for the seam, adapter or coupling rules.
+pub const NEUTRAL_CRATES: &[&str] = &[
+    "cad-values",
+    "cad-mesh",
+    "cad-geom",
+    "cad-refusals",
+    "solidcore-failure",
+    "solidcore-geom",
+    "solidcore-numerics",
+    "solidcore-nurbs",
+    "solidcore-par",
+    "solidcore-weld-values",
+];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";
@@ -1305,6 +1367,26 @@ mod tests {
     }
 
     #[test]
+    fn cad_values_names_no_solidcore_crate() {
+        let today = std::fs::read_to_string(crate::root().join(CAD_VALUES_MANIFEST)).unwrap_or_default();
+        assert!(today.contains("[dependencies]"), "read {CAD_VALUES_MANIFEST}");
+        assert_eq!(cad_values_deps(&today), Vec::<String>::new());
+        let plain = "[dependencies]\nserde = \"1\"\n[dev-dependencies]\nserde_json = \"1\"\n";
+        assert!(cad_values_deps(plain).is_empty());
+        for bad in [
+            "[dependencies]\nsolidcore-record = { path = \"../solidcore-record\" }\n",
+            "[dev-dependencies]\nsolidcore-ops = \"0.1\"\n",
+            "[build-dependencies]\nsolidcore = \"1\"\n",
+            "[target.'cfg(unix)'.dependencies]\nsolidcore-kernel = \"1\"\n",
+            "[dependencies]\nrecord = { package = \"solidcore-record\", version = \"1\" }\n",
+        ] {
+            assert_eq!(cad_values_deps(bad).len(), 1, "{bad}");
+        }
+        // not even the open maths crates: cad-values computes nothing
+        assert_eq!(cad_values_deps("[dependencies]\nsolidcore-numerics = \"1\"\n").len(), 1);
+    }
+
+    #[test]
     fn only_the_router_names_a_kernel_adapter() {
         let adapter = "solidcraft-kernel-solidcore";
         assert!(check(&[c(ROUTER_CRATE, &[(adapter, Normal, true), ("solidcraft-kernel-api", Normal, true)])]).is_empty());
@@ -1481,7 +1563,7 @@ mod tests {
 
     #[test]
     fn any_crate_may_use_the_open_maths_crates() {
-        for dep in ["cad-geom", "cad-nurbs", "solidcore-numerics", "solidcore-geom", "solidcore-nurbs"] {
+        for dep in ["cad-geom", "solidcore-numerics", "solidcore-geom", "solidcore-nurbs"] {
             assert!(!is_solidcore_name(dep), "{dep}");
             for path in ["crates/doc", "crates/sketch", "crates/feature-holes"] {
                 let c = [Crate {

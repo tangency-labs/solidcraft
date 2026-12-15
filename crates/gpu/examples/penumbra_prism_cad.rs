@@ -1,4 +1,7 @@
 //! Real SolidCraft sketch/extrusion and matched central-ray prism scenes.
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_gpu::wavefront;
@@ -23,6 +26,7 @@ fn capture(s: &mut Session, params: &Value, out: &Path, name: &str) -> Result<()
     Ok(())
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let output = std::env::args_os().nth(1).ok_or("usage: penumbra_prism_cad NEW_OUTPUT_DIR")?;
     fs::create_dir(&output)?;
     let out = fs::canonicalize(output)?;

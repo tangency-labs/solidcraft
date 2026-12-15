@@ -1,5 +1,8 @@
 //! ContactIndex scale qualification over the exact retained FP32 Opus shells.
 //! This is the self-contact phase only; not full topology or optical admission.
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 mod core {
     pub type V3 = [f32; 3];
 }
@@ -488,6 +491,7 @@ fn check(tris: &[[[f32; 3]; 3]], cancel: &CancelToken) -> Result<Value, Box<dyn 
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let a: Vec<_> = std::env::args_os().collect();
     if a.len() != 4 {
         return Err("usage: penumbra_opus_contact_probe OPUS.sc MASTER.json NEW_OUT_DIR".into());

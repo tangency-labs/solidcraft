@@ -2,7 +2,6 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{CloseResultParams, OutputSize, RESULT_VIEW_FORMS, ResultViewName, ResultViewParams, ResultViewResult};
-use crate::Session;
 use crate::schema::render_jobs::Job;
 use crate::schema::tests::{assert_keys, conforms};
 use crate::schema::{ParamCheck, input_schema_for, issues, output_schema_for};
@@ -138,7 +137,7 @@ fn the_two_commands_answer_as_their_output_schema_says() {
 /// already describe it. The Render workspace reads that key back as a job identity.
 #[test]
 fn a_guide_mask_answer_carries_the_result_identity() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.set_render_job_host(Some(solidcraft_render::job::CpuHost::cooperative())).unwrap();
     s.execute("render.settings.set", &json!({"name": "Tiny", "set": {"width": 8, "height": 8}})).unwrap();
     let started = s.execute("render.start", &json!({"setup": "Tiny"})).unwrap();

@@ -15,10 +15,16 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "pmi", "stamp"]);
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "path", "quality"]);
-    assert_keys(input_schema_for::<ExportStlParams>(), &["ascii", "bodies", "chord", "lay_on_print_faces", "path", "quality", "solids"]);
-    assert_keys(input_schema_for::<Export3mfParams>(), &["bodies", "chord", "lay_on_print_faces", "objects", "path", "quality"]);
+    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "persistent_face_names", "pmi", "stamp", "structure"]);
+    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality"]);
+    assert_keys(
+        input_schema_for::<ExportStlParams>(),
+        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids"],
+    );
+    assert_keys(
+        input_schema_for::<Export3mfParams>(),
+        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality"],
+    );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
         &["chord", "effort", "expand_linked", "images", "mesh_prefix", "mimic", "path", "place_meshes", "pose", "quality", "velocity"],
@@ -33,9 +39,11 @@ fn schemas_and_the_key_check_agree() {
         &[
             "bodies",
             "chord",
+            "curved_faces",
             "effort",
             "exact_brep",
             "expand_linked",
+            "flat_faces",
             "format",
             "gravity",
             "hierarchy",
@@ -44,6 +52,7 @@ fn schemas_and_the_key_check_agree() {
             "lay_on_print_faces",
             "mesh_prefix",
             "mimic",
+            "model_threads",
             "model_uris",
             "name",
             "objects",
@@ -121,7 +130,7 @@ fn open_values_are_read_as_the_handler_reads_them() {
     let schema = input_schema_for::<OpenParams>();
     assert_eq!(schema.as_value()["$defs"]["CloudUnits"]["enum"], json!(units));
     // The same words as pointcloud.insert says them.
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (key, bad) in [("units", json!("yd")), ("max_points", json!(0))] {
         let said = s.execute("pointcloud.insert", &json!({"path": "a.ply", key: bad})).unwrap_err().to_string();
         let mine = serde_json::from_value::<OpenParams>(json!({"path": "a.ply", key: bad})).unwrap_err().to_string();
@@ -226,6 +235,7 @@ fn replies_match_the_output_schema() {
         newer_file: None,
         warnings: None,
         link_warning: None,
+        print_faces_left_out: Vec::new(),
         param_warnings: Vec::new(),
         signature: None,
         drawing_file: None,
@@ -248,6 +258,7 @@ fn replies_match_the_output_schema() {
         }),
         warnings: Some(vec!["Saved by a newer SolidCraft".into(), "Not read: feature 3. Saving keeps it.".into()]),
         link_warning: None,
+        print_faces_left_out: Vec::new(),
         param_warnings: Vec::new(),
         signature: None,
         drawing_file: None,
@@ -261,7 +272,7 @@ fn replies_match_the_output_schema() {
     let rec = at("recovery");
     let mut ids = Vec::new();
     for _ in 0..2 {
-        let mut made = Session::default();
+        let mut made = crate::session();
         made.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
         let mut saver = Autosaver::new(std::path::Path::new(&rec), Duration::from_secs(3600)).unwrap_or_else(|e| panic!("{e}"));
         assert!(saver.save(&made).unwrap_or(false));
@@ -297,7 +308,7 @@ fn bad_calls_say_what_is_wrong_and_write_nothing() {
     let dir = std::env::temp_dir().join(format!("solidcraft-export-schemas-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
     for cmd in
         ["file.export_step", "file.export_stl", "file.export_3mf", "file.export_obj", "file.export_urdf", "file.export_sdf", "file.export_mjcf"]
@@ -355,7 +366,7 @@ fn mark_a_print_face(s: &mut Session) {
 
 /// 10 mm cubes in components A (grounded) and B, so a URDF and a 3MF with parts can be written.
 fn two_cubes() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (name, x) in [("A", 0), ("B", 20)] {
         run(&mut s, "component.activate", json!({"component": "root"}));
         run(&mut s, "component.create", json!({"name": name}));
@@ -483,7 +494,7 @@ fn the_export_type_reads_each_key_only_for_its_format() {
 /// prints included, by the type and by the handler alike.
 #[test]
 fn openusd_only_options_are_refused_for_every_other_format() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
     let calls = [
         (json!({"path": "robot.urdf", "purpose": "distribution"}), "`purpose` is for OpenUSD"),
@@ -591,6 +602,16 @@ fn export_replies_match_the_output_schema() {
             "skipped": ["BrokenBody"]
         });
         assert!(conforms(schema, schema, &reply_with_skipped));
+        // #24613: a STEP export with modelled threads says how many it modelled, and the schema
+        // declares that key (it accepts undeclared keys, so conforming alone would not show it).
+        let reply_with_threads = json!({
+            "path": at("n.step"),
+            "bytes": 2048,
+            "format": "Step",
+            "modelled_threads": 2
+        });
+        assert!(conforms(schema, schema, &reply_with_threads), "{reply_with_threads} doesn't match {schema}");
+        assert!(schema.to_string().contains("\"modelled_threads\""), "the export reply declares modelled_threads: {schema}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -613,4 +634,52 @@ fn a_misspelt_or_wrong_typed_export_key_is_reported() {
     assert!(e.contains("qualty"), "{e}");
     assert!(!dir.join("c.stl").exists(), "nothing written");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window can answer from a tab without loading the file. The counts then describe the
+/// in-memory design. A fresh load has its own fields, such as `print_faces_left_out`.
+#[test]
+fn doc_open_describes_a_reused_tab() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let described = s.execute("engine.describe", &json!({"command": "doc.open"})).unwrap();
+    let output = &described["output"];
+    let mut reused = json!({
+        "path": "plate.sc", "name": "Plate", "features": 2, "errors": 0,
+        "already_open": true, "reloaded": false, "dirty": true
+    });
+    assert!(conforms(output, output, &reused), "{reused}");
+    reused["dirty"] = json!(false);
+    reused["read_only"] = json!(true);
+    assert!(conforms(output, output, &reused), "{reused}");
+    for key in ["already_open", "reloaded", "dirty"] {
+        let mut bad = reused.clone();
+        bad[key] = json!("true");
+        assert!(!conforms(output, output, &bad), "{bad}");
+    }
+}
+
+/// The keys the desktop window adds to a `doc.open` reply when the design opened behind the shown
+/// one (`background`, `note`) are in the command's published output schema, and the engine's own
+/// reply leaves both out.
+#[test]
+fn doc_open_describes_the_opened_behind_keys_the_engine_leaves_out() {
+    let d = dir("behind");
+    let path = d.join("part.sc").to_string_lossy().to_string();
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
+    s.execute("file.save_as", &json!({"path": path})).unwrap_or_else(|e| panic!("{e}"));
+    let design = s.execute("doc.open", &json!({"path": path})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(design.get("background").is_none() && design.get("note").is_none(), "{design}");
+
+    let described = s.execute("engine.describe", &json!({"command": "doc.open"})).unwrap_or_else(|e| panic!("{e}"));
+    let output = &described["output"];
+    assert_eq!(output["properties"]["background"]["type"], "boolean", "{output}");
+    assert!(output["properties"]["note"].is_object(), "{output}");
+    let mut behind = design.clone();
+    behind["background"] = json!(true);
+    behind["note"] = json!("Opened behind the shown design.");
+    for reply in [&design, &behind] {
+        assert!(conforms(output, output, reply), "{reply} doesn't match {output}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }

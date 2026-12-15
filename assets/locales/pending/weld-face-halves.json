@@ -1,0 +1,10 @@
+{
+  "en": { "ui.weld.face_second": "Second half", "ui.weld.h1": "First half's height", "ui.weld.h2": "Second half's height" },
+  "ar": { "ui.weld.face_second": "النصف الثاني", "ui.weld.h1": "ارتفاع النصف الأول", "ui.weld.h2": "ارتفاع النصف الثاني" },
+  "de": { "ui.weld.face_second": "Zweite Hälfte", "ui.weld.h1": "Höhe der ersten Hälfte", "ui.weld.h2": "Höhe der zweiten Hälfte" },
+  "fr": { "ui.weld.face_second": "Seconde moitié", "ui.weld.h1": "Hauteur de la première moitié", "ui.weld.h2": "Hauteur de la seconde moitié" },
+  "he": { "ui.weld.face_second": "המחצית השנייה", "ui.weld.h1": "גובה המחצית הראשונה", "ui.weld.h2": "גובה המחצית השנייה" },
+  "ja": { "ui.weld.face_second": "2つ目の半分", "ui.weld.h1": "1つ目の半分の高さ", "ui.weld.h2": "2つ目の半分の高さ" },
+  "vi": { "ui.weld.face_second": "Nửa thứ hai", "ui.weld.h1": "Chiều cao nửa thứ nhất", "ui.weld.h2": "Chiều cao nửa thứ hai" },
+  "zh": { "ui.weld.face_second": "第二半", "ui.weld.h1": "第一半的高度", "ui.weld.h2": "第二半的高度" }
+}
