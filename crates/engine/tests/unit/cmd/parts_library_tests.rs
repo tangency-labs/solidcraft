@@ -65,20 +65,21 @@ fn iso_thin_nuts_and_unhardened_parallel_pins_follow_their_tables() {
     );
     // An M6 thin nut: 10 across flats and 3.2 high, with its cosmetic M6 thread. Resized, an M8
     // one: 13 across flats and 4 high.
+    let across_corners = |af: f64| 2.0 * af / 3.0_f64.sqrt();
     let mut n = crate::session();
     let out = run(&mut n, "parts.insert", json!({"family": "hex_nut_thin", "size": "M6"}));
     assert_eq!((out["name"].as_str(), out["thread"].as_str()), (Some("Thin Hex Nut M6"), Some("cosmetic")), "{out}");
     assert_eq!(part_number(&n, &out["component"]).as_deref(), Some("ISO 4035 M6"));
     assert!(n.model.state().threads.iter().any(|t| t.designation == "M6"), "{:?}", n.model.state().threads);
     let (lo, hi) = bounds(&n, "Thin Hex Nut M6");
-    let (flats, h) = ((hi[0] - lo[0]).min(hi[1] - lo[1]), hi[2] - lo[2]);
-    assert!((flats - 10.0).abs() < 1e-6 && (h - 3.2).abs() < 1e-6 && lo[2].abs() < 1e-6, "{lo:?} {hi:?}");
+    let (w, h) = ((hi[0] - lo[0]).max(hi[1] - lo[1]), hi[2] - lo[2]);
+    assert!((w - across_corners(10.0)).abs() < 1e-6 && (h - 3.2).abs() < 1e-6 && lo[2].abs() < 1e-6, "{lo:?} {hi:?}");
     let r = run(&mut n, "parts.resize", json!({"component": out["component"], "size": "M8"}));
     assert_eq!(r["name"], "Thin Hex Nut M8", "{r}");
     assert_eq!(part_number(&n, &r["component"]).as_deref(), Some("ISO 4035 M8"));
     let (lo, hi) = bounds(&n, "Thin Hex Nut M8");
-    let (flats, h) = ((hi[0] - lo[0]).min(hi[1] - lo[1]), hi[2] - lo[2]);
-    assert!((flats - 13.0).abs() < 1e-6 && (h - 4.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    let (w, h) = ((hi[0] - lo[0]).max(hi[1] - lo[1]), hi[2] - lo[2]);
+    assert!((w - across_corners(13.0)).abs() < 1e-6 && (h - 4.0).abs() < 1e-6, "{lo:?} {hi:?}");
     // A 2 x 10 pin: a rod of Ø2 under the seating plane. Left out, the length is the standard's
     // first at or above 4 d.
     let mut p = crate::session();

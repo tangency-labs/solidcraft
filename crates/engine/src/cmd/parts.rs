@@ -2084,7 +2084,10 @@ fn library(_s: &mut Session, p: &Value) -> Result<Value> {
                 .iter()
                 .map(|(d, crown)| json!({"size": format!("{d}"), "d": d, "max_round_length": crown}))
                 .collect(),
-            "parallel_pin_unhardened" => ISO_PIN.iter().map(|(d, c)| json!({"size": format!("{d}"), "d": d, "end_length": c})).collect(),
+            "parallel_pin_unhardened" => ISO_PIN
+                .iter()
+                .map(|(d, crown)| json!({"size": format!("{d}"), "d": d, "max_round_length": crown}))
+                .collect(),
             "bearing" => BEARINGS
                 .iter()
                 .map(|r| json!({"size": r.0, "bore": r.1, "outer": r.2, "width": r.3, "od_chamfer": r.4, "id_chamfer": r.5, "boundary": r.6}))
