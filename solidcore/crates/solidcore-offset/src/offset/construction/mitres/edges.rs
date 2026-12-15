@@ -232,6 +232,48 @@ fn proof_surface_at_displacement(
     Ok(None)
 }
 
+/// Whether the two faces of an edge (its uses `eu_a`, `eu_b`) turn sharply across it: the
+/// kernel's tangent-sector test fails at `tangency_tol_rad`, or their normals part by more than
+/// it at any of five stations along the edge, each compared at one edge parameter. The fast
+/// reject of [`classify_edge_pair`], which proves the edges this passes tangent or not; the
+/// joined sheet offset (tangency-labs/solidcraft#32027) sends a sheet with one such edge to the
+/// construction.
+///
+/// # Errors
+///
+/// Propagates kernel cancellation, missing edge topology and binormal errors.
+pub fn edge_turns_sharply(
+    k: &Kernel,
+    brep: &mut Brep,
+    eu_a: EdgeuseId,
+    eu_b: EdgeuseId,
+    tangency_tol_rad: f64,
+) -> Result<bool> {
+    let e_id = eu1::edge(brep, eu_a)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_a }))?;
+    let orig_ivl = edge::interval(brep, e_id)?;
+    let tol_deg = tangency_tol_rad.abs() * 180.0 / PI;
+    if !eu2::is_tangent_sector(k, brep, eu_a, tol_deg, false, true)? {
+        return Ok(true);
+    }
+    let cos_thresh = det::cos(tangency_tol_rad.abs());
+    let binorm_opts = eu3::BinormalOptions::default();
+    for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        k.check_cancelled(OP)?;
+        // Evaluate BOTH edgeuses at the same edge curve parameter so they are compared at the
+        // same physical point along the shared edge.
+        let param = orig_ivl.evaluate(frac);
+        let eval_a = eu3::evaluate_binormal(k, brep, eu_a, param, false, &binorm_opts)?;
+        let eval_b = eu3::evaluate_binormal(k, brep, eu_b, param, false, &binorm_opts)?;
+        let na = eval_a.face_normal.unitize()?;
+        let nb = eval_b.face_normal.unitize()?;
+        if na.dot(nb) < cos_thresh {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Classifies a manifold edge between `eu_a` (on `sheet_a`) and `eu_b` (on `sheet_b`).
 ///
 /// Uses `edge::interval` to map stations into the edge's real parameter range, checks
@@ -260,7 +302,6 @@ pub fn classify_edge_pair(
 
     let e_id = eu1::edge(brep, eu_a)?
         .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_a }))?;
-    let orig_ivl = edge::interval(brep, e_id)?;
     let orig_curve = brep
         .edge(e_id)?
         .curve
@@ -268,25 +309,8 @@ pub fn classify_edge_pair(
         .ok_or_else(|| failed(OffsetFailure::EdgeHasNoCurve { edge: Some(e_id) }))?;
 
     // 1. Fast reject via solidcore's own tangent-sector test + mapped-parameter normal check.
-    let tol_deg = options.tangency_tol_rad.abs() * 180.0 / PI;
-    if !eu2::is_tangent_sector(k, brep, eu_a, tol_deg, false, true)? {
+    if edge_turns_sharply(k, brep, eu_a, eu_b, options.tangency_tol_rad)? {
         return Ok(MitreKind::Sharp);
-    }
-
-    let cos_thresh = det::cos(options.tangency_tol_rad.abs());
-    let binorm_opts = eu3::BinormalOptions::default();
-    for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
-        k.check_cancelled(OP)?;
-        // Evaluate BOTH edgeuses at the same edge curve parameter so they are compared at the
-        // same physical point along the shared edge.
-        let param = orig_ivl.evaluate(frac);
-        let eval_a = eu3::evaluate_binormal(k, brep, eu_a, param, false, &binorm_opts)?;
-        let eval_b = eu3::evaluate_binormal(k, brep, eu_b, param, false, &binorm_opts)?;
-        let na = eval_a.face_normal.unitize()?;
-        let nb = eval_b.face_normal.unitize()?;
-        if na.dot(nb) < cos_thresh {
-            return Ok(MitreKind::Sharp);
-        }
     }
 
     let equal_disp = (sheet_a.displacement - sheet_b.displacement).abs() <= tol;

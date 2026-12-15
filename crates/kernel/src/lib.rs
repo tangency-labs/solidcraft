@@ -187,7 +187,8 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
-    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, RailFit, SweepOrientation, TrimKeep,
+    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCorners, RailFit, SweepOrientation,
+    TrimKeep,
 };
 pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
 /// What a file import brought in and its warnings, as values (kernel-api's), in every build.

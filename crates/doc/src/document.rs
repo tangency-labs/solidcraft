@@ -3824,6 +3824,12 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// How picked faces that turn sharply across an edge they share move (#32027): as one
+        /// sheet, each extended or trimmed to meet its neighbour, or each on its own, coming apart
+        /// there. New features save it; `None`, a design saved before it, builds apart, as it
+        /// always did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corners: Option<solidcraft_kernel::OffsetCorners>,
     },
     /// The mid-surfaces of `body`'s thin walls: for each pair of faces that face each other
     /// across material (`faces`, two points a pair, in order: the pairs chosen when the feature

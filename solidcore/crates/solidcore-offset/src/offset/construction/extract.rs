@@ -98,7 +98,7 @@ pub struct ConstructionOptions {
 
 /// Runs `fn` inside a `NotificationStores` scope that preserves and updates `brep`'s own
 /// internal attributes under [`attributes::result_key`].
-fn with_simple_notification_stores<R>(
+pub(super) fn with_simple_notification_stores<R>(
     brep: &mut Brep,
     f: impl FnOnce(&mut Brep, &mut NotificationStores<'_>) -> Result<R>,
 ) -> Result<R> {
@@ -233,6 +233,32 @@ pub fn extract_solid(
     labelled: &LabelledArrangement,
     options: &ExtractOptions,
 ) -> Result<Brep> {
+    let (mut brep, _) = extract_material(k, arrangement, labelled)?;
+    finish_extracted(k, &mut brep, options)?;
+
+    brep.refresh_cached_topology();
+    if !brep_is_manifold_solid(&brep)? {
+        return Err(failed(OffsetFailure::Defect {
+            why: "extracted boundary failed manifold solid verification",
+        }));
+    }
+
+    Ok(brep)
+}
+
+/// Steps 1 to 3 of [`extract_solid`]: the copy of [`Arrangement::complex`] reduced to the
+/// boundary `∂M` of its material cells, with its void flags set, and the map from the copy's
+/// entities back to the complex's (the joined sheet offset's `extract_sheet` reads its pieces
+/// through it).
+///
+/// # Errors
+///
+/// As [`extract_solid`], but for its manifold check.
+pub(super) fn extract_material(
+    k: &mut Kernel,
+    arrangement: &Arrangement,
+    labelled: &LabelledArrangement,
+) -> Result<(Brep, CopyBrepMap<EntityRef>)> {
     k.check_cancelled(OP)?;
 
     let mut material_orig_regions = BTreeSet::new();
@@ -284,12 +310,24 @@ pub fn extract_solid(
 
     bp5::make_manifold(k, &mut brep, Some(&material_copy_regions), false)?;
 
-    if bp1::regions(&brep, None)?.len() > 1 {
+    set_void_flags(k, &mut brep)?;
+    Ok((brep, copy_map))
+}
+
+/// Step 3 of [`extract_solid`]: the unbounded region found and made the infinite one, and the
+/// void flags set alternating from it (material inside each closed shell, void outside).
+///
+/// # Errors
+///
+/// [`OffsetFailure::Defect`] when the faces do not alternate cleanly between material and
+/// void; kernel topology errors.
+pub(super) fn set_void_flags(k: &mut Kernel, brep: &mut Brep) -> Result<()> {
+    if bp1::regions(brep, None)?.len() > 1 {
         let prev_edit = brep.editing_enabled();
         brep.set_editing_enabled(false);
         let inf_status = stitch::find_and_set_infinite_region(
             k,
-            &mut brep,
+            brep,
             None,
             bp1::SetRegionVoidType::InfiniteRegionSwap,
             None,
@@ -298,21 +336,36 @@ pub fn extract_solid(
         inf_status?;
     }
 
-    for region in bp1::regions(&brep, None)? {
+    for region in bp1::regions(brep, None)? {
         let is_inf = Some(region) == brep.infinite_region();
         brep.region_mut(region)?.is_void = i32::from(is_inf);
     }
-    if bp5::alternating_void_flags(&brep)?.is_none() {
+    if bp5::alternating_void_flags(brep)?.is_none() {
         return Err(failed(OffsetFailure::Defect {
             why: "extracted boundary faces do not alternate cleanly between material and void",
         }));
     }
-    bp5::set_alternating_void_flags(&mut brep)?;
+    bp5::set_alternating_void_flags(brep)?;
 
+    Ok(())
+}
+
+/// The finishing steps of an extraction ([`extract_solid`], and the joined sheet offset's
+/// `extract_sheet`): planar faces put on exact planes, redundant arrangement splits merged,
+/// and edges between analytic faces made exact, each as `options` asks.
+///
+/// # Errors
+///
+/// Propagates kernel geometry/topology errors and cancellation.
+pub(super) fn finish_extracted(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    options: &ExtractOptions,
+) -> Result<()> {
     if options.canonicalize_planes {
         let prev_edit = brep.editing_enabled();
         brep.set_editing_enabled(true);
-        let canon_res = with_simple_notification_stores(&mut brep, |brep, stores| {
+        let canon_res = with_simple_notification_stores(brep, |brep, stores| {
             let faces = bp1::faces(brep, None)?;
             for f in faces {
                 k.check_cancelled(OP)?;
@@ -327,25 +380,18 @@ pub fn extract_solid(
     if options.merge_redundant_splits {
         let prev_edit = brep.editing_enabled();
         brep.set_editing_enabled(true);
-        let merge_res = bp5::remove_topological_edges_and_vertices(k, &mut brep, None, None);
+        let merge_res = bp5::remove_topological_edges_and_vertices(k, brep, None, None);
         brep.set_editing_enabled(prev_edit);
         merge_res?;
     }
 
     if options.make_analytic_edges_exact {
-        with_simple_notification_stores(&mut brep, |brep, stores| {
+        with_simple_notification_stores(brep, |brep, stores| {
             make_edges_on_analytics_exact(k, brep, stores)
         })?;
     }
 
-    brep.refresh_cached_topology();
-    if !brep_is_manifold_solid(&brep)? {
-        return Err(failed(OffsetFailure::Defect {
-            why: "extracted boundary failed manifold solid verification",
-        }));
-    }
-
-    Ok(brep)
+    Ok(())
 }
 
 /// Runs the complete unified construction S1 -> S2 -> S3 -> S4 -> S5 (`tangency-labs/solidcraft#13827`)

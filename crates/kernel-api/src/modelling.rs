@@ -217,6 +217,19 @@ impl DraftCorner {
     pub const ALL: [DraftCorner; 3] = [DraftCorner::PreserveCurvature, DraftCorner::Tangent, DraftCorner::Round];
 }
 
+/// How Surface Offset moves picked faces that turn sharply across an edge they share
+/// (tangency-labs/solidcraft#32027).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OffsetCorners {
+    /// The faces move as one sheet: across the edge each is extended until the offsets meet, or
+    /// trimmed where they cross, so they keep sharing the edge.
+    Extended,
+    /// Each face moves on its own: across the edge the offsets come apart (or cross). Designs
+    /// saved before the choice existed build this way.
+    Apart,
+}
+
 /// The inner loops (holes) Untrim takes away from a face.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UntrimHoles<'a> {

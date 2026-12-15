@@ -1489,6 +1489,20 @@ pub fn offset_surface(_body: &Body, _faces: &[usize], _distance: f64, _tolerance
     refused("offset")
 }
 
+/// Faces `faces` of `body` offset by `distance`, their sharp edges as `corners` says.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_surface_with(
+    _body: &Body,
+    _faces: &[usize],
+    _distance: f64,
+    _tolerance: f64,
+    _corners: solidcraft_kernel_api::OffsetCorners,
+) -> Result<Body> {
+    refused("offset")
+}
+
 /// The sheet `body` thickened.
 ///
 /// # Errors

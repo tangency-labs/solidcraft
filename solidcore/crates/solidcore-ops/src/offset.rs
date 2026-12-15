@@ -13,6 +13,9 @@
 //! - [`thicken`]: a sheet thickened, or moved back by half first.
 //! - [`offset_sheet`]: every face of a sheet moved onto its surface's offset
 //!   (`SmApiOffsetBrepFull`).
+//! - [`offset_sheet_joined`]: a sheet's faces moved as one sheet, extended or trimmed to meet
+//!   across their sharp edges (the construction's one-sided thicken, #32027);
+//!   [`sheet_turns_sharply`] says whether a sheet has such an edge.
 //! - [`offset_solid`]: a closed solid grown or shrunk, its convex edges extended or rounded.
 //! - [`certified_offset_net`]: the certified B-spline that stands in for an implicit offset
 //!   surface where the offset cannot be kept (an export).
@@ -26,6 +29,9 @@
 use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
+use solidcore::offset::construction::extract::ConstructionOptions;
+use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
+use solidcore::offset::construction::mitres::edges::edge_turns_sharply;
 use solidcore::offset::draft::{draft_surface, refuse_closing_wall, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::offset_by_shell;
 use solidcore::offset::offset_executive::closed_thicken::{
@@ -360,6 +366,15 @@ fn offset_refused(
             ends,
             rims,
         },
+        OffsetFailure::SheetFaceVanishes { distance, .. } => {
+            OffsetRefusal::SheetFaceVanishes { distance }
+        }
+        OffsetFailure::SheetOffsetEmpty { distance } => {
+            OffsetRefusal::SheetOffsetEmpty { distance }
+        }
+        OffsetFailure::SheetNonManifold { edge } => OffsetRefusal::SheetNonManifold {
+            edge: edge_index(index(EntityRef::Edge(edge))),
+        },
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },
             None => unnamed(&o),
@@ -378,6 +393,14 @@ fn offset_refused(
 fn face_index(e: Option<RecordEntity>) -> Option<usize> {
     match e {
         Some(RecordEntity::Face(i)) => Some(i),
+        _ => None,
+    }
+}
+
+/// A record edge's index, `None` for another entity or none.
+fn edge_index(e: Option<RecordEntity>) -> Option<usize> {
+    match e {
+        Some(RecordEntity::Edge(i)) => Some(i),
         _ => None,
     }
 }
@@ -1023,6 +1046,79 @@ pub fn offset_sheet_with(body: &Body, distance: f64, contract: Contract) -> Resu
             Err(e) => Ok(Err(sheet_status(e, &in_list(b)))),
         }
     })?
+}
+
+/// The faces of the sheet `body` moved by `distance` along their normals as one sheet
+/// (tangency-labs/solidcraft#32027): faces meeting across a sharp edge extended until their
+/// offsets meet, or trimmed where they cross, each face on its source's exact (or certified)
+/// offset ([`construct_offset_sheet`], the `d` side of the one-sided thicken from `0` to
+/// `distance`). Faces that close (a block's six) give the offset solid. Each face of the result
+/// carries its source face's attributes (an application's provenance). Under `contract`, as
+/// [`offset_sheet_with`].
+///
+/// The body's faces must face one way across their shared edges (the caller turns them, as for
+/// a thicken).
+///
+/// # Errors
+/// [`Error::Argument`] for a distance not finite, zero or past 1e6; [`Error::OffsetRefused`]
+/// with [`OffsetRefusal::SheetFaceVanishes`] (the face named), [`OffsetRefusal::SheetOffsetEmpty`]
+/// or [`OffsetRefusal::SheetNonManifold`] (the edge named); the construction's other refusals.
+pub fn offset_sheet_joined(body: &Body, distance: f64, contract: Contract) -> Result<()> {
+    if !distance_ok(distance) {
+        return Err(Error::Argument);
+    }
+    with_body_proof("offset::offset_sheet_joined", body, |k, b, proof, kept| {
+        let expect = Expect::under(k, b, proof, contract)?;
+        match construct_offset_sheet(k, b, distance, &ConstructionOptions::default()) {
+            Ok(made) => match contract {
+                Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                Contract::Closed => replace_closed(k, b, made, expect),
+            },
+            Err(e) => Ok(Err(status(e, &in_lists(b)))),
+        }
+    })?
+}
+
+/// Whether two faces of `body` turn sharply across an edge they share: the construction's own
+/// fast test ([`edge_turns_sharply`], at its tangency angle), read only. A sheet with such an
+/// edge is one [`offset_sheet_joined`] joins; one without is all smooth or single faces, which a
+/// face-by-face offset sews (tangency-labs/solidcraft#32027).
+///
+/// # Errors
+/// The kernel's.
+pub fn sheet_turns_sharply(body: &Body) -> Result<bool> {
+    let tangency =
+        solidcore::offset::construction::mitres::MitreOptions::default().tangency_tol_rad;
+    read_body("offset::sheet_turns_sharply", body, |k, b| {
+        let mut work = b.clone_standing_for_self_keeping_definitions()?;
+        for e in work.edge_list().to_vec() {
+            let uses = solidcore::topology::edge::edgeuses(&work, e, None, None)?;
+            let [a, z] = uses.as_slice() else {
+                continue;
+            };
+            let (fa, fz) = (
+                solidcore::topology::edgeuse::p1::face(&work, *a)?,
+                solidcore::topology::edgeuse::p1::face(&work, *z)?,
+            );
+            if fa.is_none() || fa == fz {
+                continue;
+            }
+            if edge_turns_sharply(k, &mut work, *a, *z, tangency)? {
+                return Ok(Ok(true));
+            }
+        }
+        Ok(Ok(false))
+    })?
+}
+
+/// A face's or edge's index among the faces or edges of `b`, for a call that takes no
+/// [`Order`]; a vertex is unnamed.
+fn in_lists(b: &Brep) -> impl Fn(EntityRef) -> Option<RecordEntity> + '_ {
+    move |e| match e {
+        EntityRef::Face(f) => position(b.face_list(), f).map(RecordEntity::Face),
+        EntityRef::Edge(x) => position(b.edge_list(), x).map(RecordEntity::Edge),
+        _ => None,
+    }
 }
 
 /// A sheet offset's kernel error as the operation's ([`status`]). The kernel's sheet offset

@@ -35,6 +35,7 @@
 //! | [`OffsetFailure::PeriodicBranchAmbiguous`], [`OffsetFailure::PeriodicSeamIncidence`] | `SM_ERR` (solidcore-native)            |
 //! | [`OffsetFailure::ReachUncertified`]    | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::SeamOpened`]          | `SM_ERR` (solidcore-native)               |
+//! | [`OffsetFailure::SheetFaceVanishes`], [`OffsetFailure::SheetOffsetEmpty`], [`OffsetFailure::SheetNonManifold`] | `SM_ERR` (#32027, solidcore-native) |
 //! | [`OffsetFailure::SideMissesFace`]      | `SM_ERR` (#18252, solidcore-native)       |
 //! | [`OffsetFailure::SplitAtEdgeEnd`]      | `SM_ERR`                                  |
 //! | [`OffsetFailure::StageFailed`]         | the site's (`SM_ERR`, or `SM_ERR_NULL_POINTER` for an `NER`) |
@@ -600,6 +601,29 @@ pub enum OffsetFailure {
         /// The shell, of the operation's input.
         shell: ShellId,
     },
+    /// A sheet's faces offset joined across their sharp edges (#32027): the offset of `face`
+    /// by `distance` vanishes, trimmed away by its neighbours' offsets (an inward offset past
+    /// a narrow face), or left turned inside out. The offset is refused rather than built
+    /// without the face; a smaller distance keeps it.
+    SheetFaceVanishes {
+        /// The face of the input whose offset vanishes.
+        face: FaceId,
+        /// The offset distance asked for (signed, along the faces' normals).
+        distance: f64,
+    },
+    /// A sheet's faces offset joined across their sharp edges (#32027): the offset of every
+    /// face by `distance` vanishes (a closed sheet offset inward by its own thickness or
+    /// more), so nothing is left.
+    SheetOffsetEmpty {
+        /// The offset distance asked for (signed, along the faces' normals).
+        distance: f64,
+    },
+    /// A sheet's faces offset joined across their sharp edges (#32027): `edge` bounds three
+    /// or more of the faces, so which offsets meet across it is not decided. Not built.
+    SheetNonManifold {
+        /// The edge, of the operation's input.
+        edge: EdgeId,
+    },
     /// An inward shell of a closed solid by `distance` leaves no offset of it at all: the
     /// wall is as thick as the solid or thicker, so there is no cavity to take away
     /// (WR-454). A thinner wall passes.
@@ -938,6 +962,7 @@ impl OffsetFailure {
             | Self::NotCertified { face, .. }
             | Self::Collapses { face, .. }
             | Self::WallsMeetAcross { face, .. }
+            | Self::SheetFaceVanishes { face, .. }
             | Self::BossInsetsPart { face, .. }
             | Self::SeamOpened { face }
             | Self::SectionOrderLost {
@@ -983,6 +1008,7 @@ impl OffsetFailure {
             | Self::EdgeuseHasNoRadial { edgeuse }
             | Self::EdgeuseHasNoFaceuse { edgeuse } => Some(EntityRef::Edgeuse(edgeuse)),
             Self::BlendRailWithoutSupport { edge }
+            | Self::SheetNonManifold { edge }
             | Self::EdgeOffsetsUnpaired { edge }
             | Self::GapEndWithoutEdge { edge }
             | Self::GapCornerBlendNotMade { edge } => Some(EntityRef::Edge(edge)),
@@ -1023,6 +1049,7 @@ impl OffsetFailure {
             | Self::StageFailed
             | Self::Defect { .. }
             | Self::BrepNotGiven
+            | Self::SheetOffsetEmpty { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellVoidsTouch { .. }
@@ -1213,6 +1240,9 @@ impl OffsetFailure {
             | Self::VertexCurveNotArc
             | Self::VertexNotGiven
             | Self::WallsMeetAcross { .. }
+            | Self::SheetFaceVanishes { .. }
+            | Self::SheetOffsetEmpty { .. }
+            | Self::SheetNonManifold { .. }
             | Self::BossInsetsPart { .. }
             | Self::WallsTouch { .. } => false,
             Self::Failed(_) | Self::Missing(_) | Self::InvalidValue(_) | Self::Inconsistent(_) => {
@@ -1315,6 +1345,9 @@ impl OffsetFailure {
             | Self::VertexCurveNotArc
             | Self::VertexNotGiven
             | Self::WallsMeetAcross { .. }
+            | Self::SheetFaceVanishes { .. }
+            | Self::SheetOffsetEmpty { .. }
+            | Self::SheetNonManifold { .. }
             | Self::BossInsetsPart { .. }
             | Self::WallsTouch { .. } => false,
             Self::Defect { .. }
@@ -1403,6 +1436,9 @@ impl OffsetFailure {
             | Self::VertexArcsNotOneSphere
             | Self::VertexCurveNotArc
             | Self::WallsMeetAcross { .. }
+            | Self::SheetFaceVanishes { .. }
+            | Self::SheetOffsetEmpty { .. }
+            | Self::SheetNonManifold { .. }
             | Self::BossInsetsPart { .. } => SM_ERR,
             Self::DistanceUnresolved { .. } | Self::ToleranceUnresolved { .. } => {
                 SM_ERR_INVALID_INPUT
@@ -1464,12 +1500,15 @@ impl OffsetFailure {
             | Self::VertexArcMissesPlane { .. }
             | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellVoidsTouch { .. }
+            | Self::SheetNonManifold { .. }
             | Self::VertexCurveNotArc => ErrorKind::Unsupported,
             Self::Collapses { .. }
             | Self::ExtendedFaceCollapses { .. }
             | Self::MoveCollapses { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::WallsMeetAcross { .. }
+            | Self::SheetFaceVanishes { .. }
+            | Self::SheetOffsetEmpty { .. }
             | Self::BossInsetsPart { .. } => ErrorKind::OffsetCollapses,
             Self::Defect { .. }
             | Self::LoopGapEndsAmbiguous { .. }
@@ -2084,6 +2123,24 @@ impl core::fmt::Display for OffsetFailure {
                 f.write_str("invalid input: a face use of the body has no face")
             }
             Self::BrepNotGiven => f.write_str("invalid input: the operation was given no B-rep"),
+            Self::SheetFaceVanishes { face, distance } => write!(
+                f,
+                "the offset of face {} by {distance} would vanish: it is trimmed away by its \
+                 neighbours' offsets across their sharp edges; use a smaller distance, or \
+                 corners \"apart\" to move each face on its own",
+                face.index()
+            ),
+            Self::SheetOffsetEmpty { distance } => write!(
+                f,
+                "the offset by {distance} leaves nothing: every face's offset is trimmed away \
+                 by its neighbours'; use a smaller distance"
+            ),
+            Self::SheetNonManifold { edge } => write!(
+                f,
+                "edge {} bounds three or more of the faces, so the offsets meeting across it \
+                 are not decided; pick faces that meet two to an edge, or corners \"apart\"",
+                edge.index()
+            ),
             Self::ShellLeavesNoCavity { distance } => write!(
                 f,
                 "an inward shell by {distance} leaves no offset of the solid: the wall is as \
@@ -2906,6 +2963,32 @@ mod tests {
                 true,
             ),
             (
+                O::SheetFaceVanishes {
+                    face,
+                    distance: -21.0,
+                },
+                ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
+            ),
+            (
+                O::SheetNonManifold {
+                    edge: EdgeId::from_index(2),
+                },
+                ErrorKind::Unsupported,
+                false,
+                false,
+                false,
+            ),
+            (
+                O::SheetOffsetEmpty { distance: -10.0 },
+                ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
+            ),
+            (
                 O::ShellFaceNotOfBody { index: 1 },
                 ErrorKind::InvalidInput,
                 false,
@@ -3200,6 +3283,9 @@ mod tests {
                 O::ReachUncertified { .. } => "ReachUncertified",
                 O::SeamOpened { .. } => "SeamOpened",
                 O::SectionOrderLost { .. } => "SectionOrderLost",
+                O::SheetFaceVanishes { .. } => "SheetFaceVanishes",
+                O::SheetNonManifold { .. } => "SheetNonManifold",
+                O::SheetOffsetEmpty { .. } => "SheetOffsetEmpty",
                 O::SelfIntersectionWithoutUvCurve { .. } => "SelfIntersectionWithoutUvCurve",
                 O::ShellFaceNotOfBody { .. } => "ShellFaceNotOfBody",
                 O::ShellFeatureOverhangsRound { .. } => "ShellFeatureOverhangsRound",

@@ -659,6 +659,7 @@ pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
+pub use solidcraft_kernel_api::OffsetCorners;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -796,7 +797,7 @@ pub use surface_kind::same_surface;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::weld_section_ends;
-pub use surface_offset::offset_surface;
+pub use surface_offset::{offset_surface, offset_surface_with};
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;

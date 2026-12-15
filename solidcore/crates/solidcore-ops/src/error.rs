@@ -911,6 +911,7 @@ impl Error {
                 | OffsetRefusal::SideMissesFace { .. }
                 | OffsetRefusal::FeatureOverhangsOpening { .. }
                 | OffsetRefusal::SeamIncidence { .. }
+                | OffsetRefusal::SheetNonManifold { .. }
                 | OffsetRefusal::EdgeVanishes => Some(Remedy::Unsupported),
                 OffsetRefusal::DistanceUnresolved { resolution, .. } => {
                     resize(*resolution, Wall, Bound::AtLeast, true, None)
@@ -932,6 +933,8 @@ impl Error {
                 // build again past it); a smaller draft angle
                 OffsetRefusal::Collapses { .. }
                 | OffsetRefusal::WallsMeetAcross { .. }
+                | OffsetRefusal::SheetFaceVanishes { .. }
+                | OffsetRefusal::SheetOffsetEmpty { .. }
                 | OffsetRefusal::DraftConeCloses => SOME_SIZE,
                 // no wall size helps (the face bends nowhere the kernel's sizing looked); the
                 // extension is the kernel's, not a size the caller asks
@@ -1196,6 +1199,26 @@ pub enum OffsetRefusal {
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
+    /// A sheet's faces offset as one sheet (tangency-labs/solidcraft#32027): the face's offset
+    /// by `distance` is trimmed away by its neighbours' offsets across their sharp edges, or
+    /// turned inside out between them, so nothing of it would be left (the face is the error's).
+    SheetFaceVanishes {
+        /// The offset distance asked for (signed).
+        distance: f64,
+    },
+    /// A sheet's faces offset as one sheet: every face's offset by `distance` is trimmed away by
+    /// its neighbours', so nothing is left.
+    SheetOffsetEmpty {
+        /// The offset distance asked for (signed).
+        distance: f64,
+    },
+    /// A sheet's faces offset as one sheet: three or more faces share an edge, so which offsets
+    /// meet across it is not decided. `edge` is its record index, where the call's order holds
+    /// it.
+    SheetNonManifold {
+        /// The edge, by its record index.
+        edge: Option<usize>,
+    },
     /// A face's surface cannot be extended past its edges as far as the faces beside it need
     /// to meet it: the kernel's `SolidError::ExtendRefused`, not an `OffsetFailure` (a
     /// B-spline's weight would not stay positive within the distance, a sphere would run past
@@ -1384,6 +1407,25 @@ impl std::fmt::Display for OffsetRefusal {
             OffsetRefusal::EdgeVanishes => write!(
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
+            ),
+            OffsetRefusal::SheetFaceVanishes { distance } => write!(
+                f,
+                "its offset by {} is trimmed away by its neighbours' offsets across their sharp \
+                 edges, so nothing of it is left; use a smaller distance, or corners \"apart\" to \
+                 move each face on its own",
+                Length(*distance)
+            ),
+            OffsetRefusal::SheetOffsetEmpty { distance } => write!(
+                f,
+                "every face's offset by {} is trimmed away by its neighbours', so nothing is \
+                 left; use a smaller distance",
+                Length(*distance)
+            ),
+            OffsetRefusal::SheetNonManifold { edge } => write!(
+                f,
+                "{} bounds three or more of the faces, so the offsets meeting across it are \
+                 not decided; pick faces that meet two to an edge, or corners \"apart\"",
+                named("edge", *edge, "an edge")
             ),
             OffsetRefusal::NotExtended { refusal, largest } => {
                 let why = match refusal {
@@ -3476,6 +3518,20 @@ mod remedy_tests {
                 UNSUPPORTED,
             ),
             (offset(OffsetRefusal::EdgeVanishes), UNSUPPORTED),
+            // a joined sheet offset's own (#32027): a smaller distance keeps the face, an edge
+            // three faces share no size helps
+            (
+                offset(OffsetRefusal::SheetFaceVanishes { distance: -21.0 }),
+                SOME_SIZE,
+            ),
+            (
+                offset(OffsetRefusal::SheetOffsetEmpty { distance: -10.0 }),
+                SOME_SIZE,
+            ),
+            (
+                offset(OffsetRefusal::SheetNonManifold { edge: Some(2) }),
+                UNSUPPORTED,
+            ),
             // the extension is the kernel's, not a size the caller asks
             (
                 offset(OffsetRefusal::NotExtended {

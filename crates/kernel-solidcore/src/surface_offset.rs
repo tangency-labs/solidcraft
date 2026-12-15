@@ -2,18 +2,40 @@
 //! their normals, as a new surface body. Each face goes onto its surface's offset, SMLib's exact
 //! offset (`smlib_offset_sheet`) of the face on its own; the offsets are then stitched where they
 //! meet within the tolerance, so neighbouring faces moved to the same place along their shared
-//! edge (meeting smoothly) keep sharing it, and across a sharp edge they come apart. Faces that
+//! edge (meeting smoothly) keep sharing it. Across a sharp edge, faces moved with
+//! [`OffsetCorners::Extended`] stay joined, each extended until the offsets meet or trimmed where
+//! they cross (tangency-labs/solidcraft#32027, [`crate::surfaces::offset_faces_joined`]); with
+//! [`OffsetCorners::Apart`] ([`offset_surface`]) they come apart. Faces that
 //! close up make a solid. An offset SMLib cannot make (one that would fold a face over) is its
 //! error, never a fitted surface.
 
 use crate::body::Body;
-use crate::{KernelError, Result};
+use crate::{KernelError, OffsetCorners, Result};
 
 /// The picked faces of `body` (indices in its face order) offset by `distance` along their
-/// outward normals (negative: against them) into one surface body. `tolerance`: how far apart
-/// two offsets' edges may be and still be one edge. A distance of zero copies the faces. The
+/// outward normals (negative: against them) into one surface body, each on its own: across a
+/// sharp edge they come apart ([`OffsetCorners::Apart`]). `tolerance`: how far apart two
+/// offsets' edges may be and still be one edge. A distance of zero copies the faces. The
 /// history is over `[body]`: each face is the offset of the one it came from.
 pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    let picked = picked(body, faces, distance, tolerance)?;
+    crate::surfaces::offset_faces(body, &picked, distance, tolerance)
+}
+
+/// [`offset_surface`] with the picked faces' sharp edges as `corners` says: kept, each face
+/// extended or trimmed to meet its neighbour ([`OffsetCorners::Extended`]), or opened, each face
+/// on its own ([`OffsetCorners::Apart`], [`offset_surface`] itself).
+pub fn offset_surface_with(body: &Body, faces: &[usize], distance: f64, tolerance: f64, corners: OffsetCorners) -> Result<Body> {
+    let picked = picked(body, faces, distance, tolerance)?;
+    match corners {
+        OffsetCorners::Apart => crate::surfaces::offset_faces(body, &picked, distance, tolerance),
+        OffsetCorners::Extended => crate::surfaces::offset_faces_joined(body, &picked, distance, tolerance),
+    }
+}
+
+/// The faces `faces` of `body` each once, in the order given, with the distance and tolerance
+/// checked: [`offset_surface`]'s arguments.
+fn picked(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Vec<usize>> {
     body.require_brep("offset")?;
     if !(distance.is_finite() && distance.abs() < 1e6) {
         return Err(KernelError::Invalid("the offset distance must be finite".into()));
@@ -34,7 +56,7 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
     if picked.is_empty() {
         return Err(KernelError::Invalid("pick the faces to offset".into()));
     }
-    crate::surfaces::offset_faces(body, &picked, distance, tolerance)
+    Ok(picked)
 }
 
 #[cfg(test)]
@@ -165,5 +187,145 @@ mod tests {
         let out = offset_surface(&wall, &[0], 1.0, 0.01).unwrap();
         assert!(out.is_surface() && out.face_count() == 1, "{} faces", out.face_count());
         assert_eq!(edges(&out), 3, "the offset closes on its seam");
+    }
+
+    // ---- corners (tangency-labs/solidcraft#32027) ------------------------------------------
+
+    /// The sheet of the chains `chains` (lines in the xy plane) extruded 40 along z: each face's
+    /// normal is its line's direction crossed with z.
+    fn extruded(chains: &[Vec<(f64, f64)>]) -> Body {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let segs: Vec<Vec<Seg2>> = chains
+            .iter()
+            .map(|c| c.windows(2).map(|w| Seg2::Line { a: Vec2::new(w[0].0, w[0].1), b: Vec2::new(w[1].0, w[1].1) }).collect())
+            .collect();
+        crate::surfaces::extrude_sheet(&plane, &segs, 0.0, 40.0).unwrap()
+    }
+
+    /// The L of the matrix's rows: leg a (50 long, at `theta` degrees) into the corner, then leg b
+    /// along x (80), 40 high; the normals point away from the wedge, so a positive distance
+    /// separates the offsets at the corner.
+    fn l_sheet(theta: f64) -> Body {
+        let t = theta.to_radians();
+        extruded(&[vec![(50.0 * t.det_cos(), 50.0 * t.det_sin()), (0.0, 0.0), (80.0, 0.0)]])
+    }
+
+    /// Every face of `b`'s history is the offset of one face of `picked`, made new, and every
+    /// picked face has one.
+    fn offsets_of(b: &Body, picked: &[usize]) {
+        use crate::history::{Change, FaceOrigin};
+        let h = b.history().expect("a history");
+        let mut seen = std::collections::BTreeSet::new();
+        for f in &h.faces {
+            match f.origins.as_slice() {
+                [FaceOrigin::Offset { operand: 0, face }] if picked.contains(face) => {
+                    seen.insert(*face);
+                }
+                other => panic!("a face from {other:?}"),
+            }
+            assert_eq!(f.change, Change::Generated);
+        }
+        assert_eq!(seen.len(), picked.len(), "{seen:?}");
+    }
+
+    /// Rows 1 and 1′: the L at 90° offset by ±5 with its corner extended keeps one sheet of two
+    /// faces sharing the mitre: h (a + b ± 2 d) = 5600 / 4800, 7 edges, each face the offset of
+    /// its own. Apart, they come apart (5200, 8 edges).
+    #[test]
+    fn extended_corners_join_an_l_across_its_sharp_edge() {
+        let l = l_sheet(90.0);
+        for (d, want) in [(5.0, 5600.0), (-5.0, 4800.0), (2.0, 5360.0), (-2.0, 5040.0)] {
+            let out = offset_surface_with(&l, &[0, 1], d, 0.01, OffsetCorners::Extended).unwrap();
+            let m = measure(&out).unwrap();
+            assert!(out.is_surface() && rel(m.area, want) < 1e-9, "d {d}: {m:?}");
+            assert_eq!((out.face_count(), edges(&out)), (2, 7), "d {d}");
+            offsets_of(&out, &[0, 1]);
+        }
+        let out = offset_surface_with(&l, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap();
+        let m = measure(&out).unwrap();
+        assert!((m.bbox.min.x + 5.0).abs() < 1e-9 && (m.bbox.min.y + 5.0).abs() < 1e-9, "{m:?}");
+        let apart = offset_surface_with(&l, &[0, 1], 5.0, 0.01, OffsetCorners::Apart).unwrap();
+        assert!(rel(measure(&apart).unwrap().area, 5200.0) < 1e-9 && edges(&apart) == 8);
+    }
+
+    /// Rows 2, 3 and 14: at 45° and 135° each leg grows or shrinks by d cot(θ/2); at 45° moved
+    /// in by 20, leg a is 1.7157 long; by 21 it would vanish, refused naming it.
+    #[test]
+    fn extended_corners_extend_and_trim_at_other_angles_and_refuse_a_vanishing_face() {
+        let cot = |deg: f64| 1.0 / (deg.to_radians() / 2.0).det_tan();
+        for (theta, d) in [(45.0, 5.0), (45.0, -5.0), (135.0, 5.0), (135.0, -5.0), (45.0, -20.0)] {
+            let out = offset_surface_with(&l_sheet(theta), &[0, 1], d, 0.01, OffsetCorners::Extended).unwrap();
+            let want = 40.0 * (130.0 + 2.0 * d * cot(theta));
+            assert!(rel(measure(&out).unwrap().area, want) < 1e-9, "{theta}° by {d}");
+            assert_eq!((out.face_count(), edges(&out)), (2, 7));
+        }
+        let l = l_sheet(45.0);
+        let leg_a = face_at(&l, Vec3::new(10.0, 10.0, 20.0));
+        let e = offset_surface_with(&l, &[0, 1], -21.0, 0.01, OffsetCorners::Extended).unwrap_err().to_string();
+        assert!(e.contains(&format!("face {leg_a} by")) && e.contains("trimmed away") && e.contains("corners \"apart\""), "{e}");
+    }
+
+    /// Rows 7, 8, 10 and 25: a single face, and faces meeting smoothly (a tangent arc; a turn of
+    /// 5e-4 rad, under the tangency angle), take today's path: extended gives apart's body.
+    #[test]
+    fn extended_corners_leave_single_and_smooth_faces_as_they_were() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
+        let top = face_at(&b, Vec3::new(50.0, 30.0, 20.0));
+        let tangent = {
+            let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+            let segs = vec![
+                Seg2::Line { a: Vec2::new(-20.0, 0.0), b: Vec2::new(0.0, 0.0) },
+                Seg2::Arc { center: Vec2::new(0.0, -10.0), radius: 10.0, start: std::f64::consts::FRAC_PI_2, sweep: -std::f64::consts::FRAC_PI_2 },
+            ];
+            crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap()
+        };
+        let psi: f64 = 5e-4;
+        let near = extruded(&[vec![(-50.0, 0.0), (0.0, 0.0), (50.0 * psi.det_cos(), 50.0 * psi.det_sin())]]);
+        for (body, faces, d) in [
+            (&b, vec![top], 5.0),
+            (&b, vec![top], -5.0),
+            (&b, vec![top], 500.0),
+            (&tangent, vec![0, 1], 2.0),
+            (&tangent, vec![0, 1], -2.0),
+            (&near, vec![0, 1], 2.0),
+        ] {
+            let joined = offset_surface_with(body, &faces, d, 0.01, OffsetCorners::Extended).unwrap();
+            let apart = offset_surface(body, &faces, d, 0.01).unwrap();
+            assert_eq!(format!("{:?}", joined.record()), format!("{:?}", apart.record()), "{faces:?} by {d}");
+        }
+    }
+
+    /// Rows 16 and 21: the L moved and turned keeps its area; an L and a face apart from it are
+    /// two shells, the L joined and the face moved alone (5600 + 4000), each face the offset of
+    /// its own.
+    #[test]
+    fn extended_corners_follow_a_moved_body_and_keep_components_apart() {
+        let (s, c) = (30f64.to_radians().det_sin(), 30f64.to_radians().det_cos());
+        let m = [[1.0, 0.0, 0.0, 10.0], [0.0, c, -s, 20.0], [0.0, s, c, 30.0], [0.0, 0.0, 0.0, 1.0]];
+        let moved = crate::transform_matrix(&l_sheet(90.0), m).unwrap();
+        let out = offset_surface_with(&moved, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap();
+        assert!(rel(measure(&out).unwrap().area, 5600.0) < 1e-9);
+        assert_eq!((out.face_count(), edges(&out)), (2, 7));
+
+        let two = extruded(&[vec![(0.0, 50.0), (0.0, 0.0), (80.0, 0.0)], vec![(200.0, 0.0), (300.0, 0.0)]]);
+        let all: Vec<usize> = (0..two.face_count()).collect();
+        let out = offset_surface_with(&two, &all, 5.0, 0.01, OffsetCorners::Extended).unwrap();
+        assert!(rel(measure(&out).unwrap().area, 9600.0) < 1e-9);
+        assert_eq!(out.face_count(), 3);
+        assert_eq!(out.shell_count(), 2);
+        offsets_of(&out, &all);
+    }
+
+    /// Row 22: an L whose legs face different ways is refused as a thicken refuses it, naming
+    /// the faces; apart moves them.
+    #[test]
+    fn extended_corners_refuse_faces_facing_different_ways() {
+        let l = l_sheet(90.0);
+        let turned = crate::surfaces::reverse_faces(&l, &[Vec3::new(0.0, 25.0, 20.0)]).unwrap();
+        let e = offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap_err().to_string();
+        assert!(e.contains("face different ways") && e.contains("Reverse Normal"), "{e}");
+        assert!(offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Apart).is_ok());
     }
 }

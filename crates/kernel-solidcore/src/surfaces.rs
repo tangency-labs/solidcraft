@@ -1232,6 +1232,44 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
     Ok(result.with_checked_history(h, &record::counts(&[body])))
 }
 
+/// The faces `picked` of `body` (indices in its face order) offset by `distance` along their
+/// normals with their sharp edges joined (tangency-labs/solidcraft#32027): see
+/// [`crate::offset_surface_with`]. The picked faces are taken in components joined by the edges
+/// they share. A component with an edge its faces turn sharply across moves as one sheet
+/// (`imp::offset_sheet_joined`: across the edge its faces are extended until their offsets meet,
+/// or trimmed where they cross, each face on its source's offset); any other (one face, or faces
+/// meeting smoothly) is offset face by face as [`offset_faces`] does, sewn within `tolerance`.
+/// Components stay separate, as they are apart in `body`. A distance of zero copies the faces.
+/// Each face is the offset of the one it came from.
+pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    let r = body.record();
+    if distance == 0.0 {
+        return offset_faces(body, picked, distance, tolerance);
+    }
+    let parts = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>())?;
+    let components: Vec<Vec<usize>> =
+        parts.shells()?.into_iter().map(|shell| shell.into_iter().filter_map(|i| picked.get(i).copied()).collect()).collect();
+    let mut made: Vec<Body> = Vec::with_capacity(components.len());
+    for faces in &components {
+        let joined = if faces.len() > 1 { imp::offset_sheet_joined(r, faces, distance)? } else { None };
+        made.push(match joined {
+            Some((record, provenance)) => {
+                let joined = Body::from_smlib_record(record)?;
+                let h = provenance.map(|faces| record_history(joined.record(), 1, faces, |_, between, faces| record::meeting(between, faces)));
+                joined.with_checked_history(h, &record::counts(&[body]))
+            }
+            None => offset_faces(body, faces, distance, tolerance)?,
+        });
+    }
+    if made.len() == 1 {
+        return made.pop().ok_or_else(|| failed("offset: no faces were offset"));
+    }
+    // Each component's faces with their histories over `body`, put side by side unsewn: the
+    // components share no edge in `body`, so their offsets share none either.
+    let pieces = made.iter().map(|m| (m.record().clone(), m.history().map(|h| h.faces.clone()).unwrap_or_default())).collect();
+    sheet_of(pieces, false, &[body])
+}
+
 /// A planar surface extended: the chosen straight edges (picked by points on them) move outward in
 /// the face's plane by `distance`, their neighbours lengthened to meet them. The result's history
 /// is over `[body]`: the face is the body's face rebuilt, each edge the one it was moved from.
@@ -2882,6 +2920,110 @@ mod imp {
         let sheet = SmBrep::from_record(&one.brep, true).map_err(sm("offset"))?;
         let moved = sheet.offset_sheet(d).map_err(|e| offset_refused(d, e))?;
         if crate::validation::skipped() { moved.to_native().map_err(|e| failed(format!("SMLib offset: {e}"))) } else { checked(&moved, "offset") }
+    }
+
+    /// The faces `picked` of `r` offset by `d` as one sheet (`SmBrep::offset_sheet_joined`), when
+    /// their faces turn sharply across an edge they share: the result's record, with each face's
+    /// history (the offset of the picked face it came from; `None` where SMLib's history cannot
+    /// be read). `None` for faces that meet only smoothly, which the caller offsets face by face.
+    /// Faces facing different ways across a shared edge are refused by name, as a thicken refuses
+    /// them; SMLib's own refusals are worded by [`joined_refused`]. Checked unless the
+    /// evaluation's validation mode is off (`crate::validation`).
+    pub(super) fn offset_sheet_joined(r: &Brep, picked: &[usize], d: f64) -> Result<Option<(Brep, Option<Vec<FaceProv>>)>> {
+        let one = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>())?.canonical()?;
+        let (sheet, order) = crate::native::smlib_record_ordered(&one.brep)?;
+        if !sheet.turns_sharply().map_err(sm("offset"))? {
+            return Ok(None);
+        }
+        let picked_face = |canonical: usize| one.faces.get(canonical).and_then(|part| picked.get(*part).copied());
+        if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(&one.brep) {
+            let name = |f: u32| picked_face(f as usize).map_or_else(|| "?".to_owned(), |f| f.to_string());
+            return Err(invalid(format!(
+                "offset: faces {} and {} face different ways, so their offsets cannot be joined across the edge they share: turn them to one side with Reverse Normal first, or use corners \"apart\"",
+                name(a),
+                name(b)
+            )));
+        }
+        let tagged = sheet.tagged(0).map_err(sm("offset"))?;
+        let moved = tagged.offset_sheet_joined(d).map_err(|e| joined_refused(d, e, order.as_ref(), &one, picked))?;
+        if !crate::validation::skipped() {
+            let check = moved.check(CheckLevel::All).map_err(sm("offset"))?;
+            if !check.is_valid() {
+                return Err(failed(format!("SMLib offset: SMLib's check refuses the result: {check}")));
+            }
+        }
+        let (record, kept) = moved.to_native_ordered().map_err(|e| failed(format!("SMLib offset: {e}")))?;
+        let faces = order.and_then(|order| moved.history().ok().and_then(|raw| raw.history(&[order], &kept).ok())).and_then(|h| {
+            h.faces
+                .iter()
+                .map(|f| match f.origins.as_slice() {
+                    [FaceOrigin::Face { face, .. }] => {
+                        Some(FaceProv { origins: vec![FaceOrigin::Offset { operand: 0, face: picked_face(*face)? }], change: Change::Generated })
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        Ok(Some((record, faces)))
+    }
+
+    /// SMLib's refusal of a joined sheet offset by `d` (of the faces `picked` of a body, as the
+    /// record `one` holds them, in SMLib's numbering `order`), in the feature's words where it is
+    /// the joined offset's own: a face trimmed away by its neighbours (named by its index in the
+    /// body), every face trimmed away, an edge three faces share (named likewise). Anything else
+    /// as a face's own offset words it ([`offset_refused`]).
+    fn joined_refused(
+        d: f64,
+        e: solidcraft_smlib::Error,
+        order: Option<&solidcraft_smlib::history::Order>,
+        one: &Canonical,
+        picked: &[usize],
+    ) -> KernelError {
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as Sm;
+        let mm = crate::blend::trimmed_mm;
+        let canonical = |list: Option<&Vec<usize>>, i: usize| match list {
+            Some(list) if !list.is_empty() => list.get(i).copied(),
+            _ => Some(i),
+        };
+        let face = |i: usize| {
+            canonical(order.map(|o| &o.faces), i)
+                .and_then(|c| one.faces.get(c))
+                .and_then(|part| picked.get(*part))
+                .map_or_else(|| "?".to_owned(), |f| f.to_string())
+        };
+        let edge = |i: usize| canonical(order.map(|o| &o.edges), i).and_then(|c| one.edges.get(c)).map_or_else(|| "?".to_owned(), |e| e.to_string());
+        let refusal = match &e {
+            Sm::Refused(r) | Sm::RefusedWithDiagnostic { refusal: r, .. } => Some(r),
+            _ => None,
+        };
+        let words = match refusal {
+            Some(Ops::OffsetRefused { face: Some(f), why: Why::SheetFaceVanishes { .. } }) => Some(format!(
+                "offset: the offset of face {} by {} mm is trimmed away by its neighbours' offsets across their sharp edges, so nothing of it would be left; \
+                 use a smaller distance, or corners \"apart\" to move each face on its own",
+                face(*f),
+                mm(d)
+            )),
+            Some(Ops::OffsetRefused { face: None, why: Why::SheetFaceVanishes { .. } }) => Some(format!(
+                "offset: the offset of a face by {} mm is trimmed away by its neighbours' offsets across their sharp edges, so nothing of it would be left; \
+                 use a smaller distance, or corners \"apart\" to move each face on its own",
+                mm(d)
+            )),
+            Some(Ops::OffsetRefused { why: Why::SheetOffsetEmpty { .. }, .. }) => Some(format!(
+                "offset: every face's offset by {} mm is trimmed away by its neighbours', so nothing would be left; use a smaller distance",
+                mm(d)
+            )),
+            Some(Ops::OffsetRefused { why: Why::SheetNonManifold { edge: e }, .. }) => Some(format!(
+                "offset: edge {} bounds three or more of the picked faces, so which offsets meet across it is not decided; \
+                 pick faces that meet two to an edge, or use corners \"apart\"",
+                e.map_or_else(|| "?".to_owned(), edge)
+            )),
+            _ => None,
+        };
+        match words {
+            Some(words) => crate::failure::translated(e, |_| KernelError::Invalid(words)),
+            None => offset_refused(d, e),
+        }
     }
 
     pub(super) fn curves(plane: &Plane, chain: &[Numbered]) -> Result<Vec<Curve>> {

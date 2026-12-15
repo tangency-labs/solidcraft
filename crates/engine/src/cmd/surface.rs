@@ -111,7 +111,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_offset")
         .contract(&OFFSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; apart: each face moves on its own and they come apart there, as features saved before it build). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_midsurface")
@@ -652,8 +652,24 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         chain: bool_(p, "chain").unwrap_or(false),
         tolerance,
         stays_surface: stays_surface(p, cmd)?,
+        corners: Some(offset_corners(p, cmd)?),
     };
     add_feature(s, p, kind)
+}
+
+/// Surface Offset's `corners` (#32027): `"extended"` (the default: faces across a sharp edge move
+/// as one sheet, extended or trimmed to meet) or `"apart"` (each face on its own); anything else
+/// is refused rather than read as absent.
+fn offset_corners(p: &Value, cmd: &str) -> Result<solidcraft_kernel::OffsetCorners> {
+    use solidcraft_kernel::OffsetCorners;
+    match p.get("corners") {
+        None | Some(Value::Null) => Ok(OffsetCorners::Extended),
+        Some(v) => match v.as_str() {
+            Some("extended") => Ok(OffsetCorners::Extended),
+            Some("apart") => Ok(OffsetCorners::Apart),
+            _ => Err(bad(cmd, "`corners` must be \"extended\" or \"apart\"")),
+        },
+    }
 }
 
 /// An optional length or expression under `key`: `None` when absent or null; a value given that
@@ -4522,6 +4538,47 @@ mod tests {
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!((area(&cold, "Sleeve") - area(&s, "Sleeve")).abs() < 1e-9);
         assert!(s.execute("surface.offset", &json!({"distance": 1})).is_err());
+    }
+
+    /// Offset Surface's corners (#32027), row 17 of its matrix: a block's top and side (100 ×
+    /// 60 × 20) offset 5 out move as one sheet by default, extended to their mitre at x = 105,
+    /// z = 25: (105 + 25) · 60 = 7800, one shell. `apart` moves each face on its own (7200, two
+    /// shells). Undo, redo and reopening keep the result; a design saved before `corners` (the
+    /// feature without it) opens and builds apart. Any other value is refused.
+    #[test]
+    fn offset_surface_corners_extend_by_default_and_old_designs_build_apart() {
+        fn without_corners(v: &mut Value) {
+            match v {
+                Value::Object(m) => {
+                    m.remove("corners");
+                    m.values_mut().for_each(without_corners);
+                }
+                Value::Array(a) => a.iter_mut().for_each(without_corners),
+                _ => {}
+            }
+        }
+        let shells = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().body.shell_count();
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 20, "body_name": "Block"}));
+        let faces = json!([[50, 30, 20], [100, 30, 10]]);
+        run(&mut s, "surface.offset", json!({"faces": faces, "distance": 5, "body": "Block", "body_name": "Joined"}));
+        assert!((area(&s, "Joined") - 7800.0).abs() < 1e-9, "{}", area(&s, "Joined"));
+        assert_eq!(shells(&s, "Joined"), 1);
+        run(&mut s, "surface.offset", json!({"faces": faces, "distance": 5, "body": "Block", "corners": "apart", "body_name": "Apart"}));
+        assert!((area(&s, "Apart") - 7200.0).abs() < 1e-9 && shells(&s, "Apart") == 2);
+        let before = s.doc.features.len();
+        assert!(s.execute("surface.offset", &json!({"faces": faces, "distance": 5, "body": "Block", "corners": "round"})).is_err());
+        assert_eq!(s.doc.features.len(), before);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.world_state().unwrap().body("Apart").is_none());
+        run(&mut s, "edit.redo", json!({}));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "Joined") - 7800.0).abs() < 1e-9 && shells(&cold, "Joined") == 1);
+        let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        without_corners(&mut old);
+        let old = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        assert!((area(&old, "Joined") - 7200.0).abs() < 1e-9, "{}", area(&old, "Joined"));
+        assert_eq!(shells(&old, "Joined"), 2);
     }
 
     /// A positive Offset Surface distance goes outward from the solid on a mirrored body too
