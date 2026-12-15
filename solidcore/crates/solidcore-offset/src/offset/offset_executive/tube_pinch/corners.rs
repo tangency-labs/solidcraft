@@ -432,10 +432,11 @@ fn try_chain(
     tol: f64,
 ) -> Result<Option<Vec<(Curve, OrientType)>>> {
     let near = |p: Point3, q: Point3| p.distance(q) <= 10.0 * tol;
-    let mut left: Vec<(Curve, Point3, Point3)> = Vec::new();
+    // each curve of `extra` with its ends, taken out of its slot once used
+    let mut left: Vec<Option<(Curve, Point3, Point3)>> = Vec::new();
     for c in extra {
         let (a, z) = run_ends(k, c, OrientType::Same)?;
-        left.push((c.copy(k)?, a, z));
+        left.push(Some((c.copy(k)?, a, z)));
     }
     let mut out: Vec<(Curve, OrientType)> = Vec::new();
     let mut start_pt = None;
@@ -448,13 +449,15 @@ fn try_chain(
             Some(e) if near(z, e) => OrientType::Opposite,
             Some(e) => {
                 // a gap: a curve of `extra` from `e` to one end of this one
-                let Some(j) = left.iter().position(|(_, p, q)| {
-                    (near(*p, e) || near(*q, e))
-                        && [*p, *q].iter().any(|x| near(*x, a) || near(*x, z))
-                }) else {
+                let found = left.iter_mut().find(|slot| {
+                    slot.as_ref().is_some_and(|(_, p, q)| {
+                        (near(*p, e) || near(*q, e))
+                            && [*p, *q].iter().any(|x| near(*x, a) || near(*x, z))
+                    })
+                });
+                let Some((g, p, q)) = found.and_then(Option::take) else {
                     return Ok(None);
                 };
-                let (g, p, q) = left.swap_remove(j);
                 let (go, to) = if near(p, e) {
                     (OrientType::Same, q)
                 } else {
@@ -482,13 +485,14 @@ fn try_chain(
     // the loop closed, by a curve of `extra` where it is not
     if let (Some(s), Some(e)) = (start_pt, end_pt) {
         if !near(s, e) {
-            let Some(j) = left
-                .iter()
-                .position(|(_, p, q)| (near(*p, e) && near(*q, s)) || (near(*q, e) && near(*p, s)))
-            else {
+            let found = left.iter_mut().find(|slot| {
+                slot.as_ref().is_some_and(|(_, p, q)| {
+                    (near(*p, e) && near(*q, s)) || (near(*q, e) && near(*p, s))
+                })
+            });
+            let Some((g, p, _)) = found.and_then(Option::take) else {
                 return Ok(None);
             };
-            let (g, p, _) = left.swap_remove(j);
             out.push((
                 g,
                 if near(p, e) {
@@ -499,7 +503,7 @@ fn try_chain(
             ));
         }
     }
-    Ok(left.is_empty().then_some(out))
+    Ok(left.iter().all(Option::is_none).then_some(out))
 }
 
 /// `b` with `edits` made: the faces to rebuild remade on their surfaces from their loops' edited
