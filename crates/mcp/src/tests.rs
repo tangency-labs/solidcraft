@@ -6907,8 +6907,10 @@ fn ordinary_tool_calls_do_not_look_up_plugin_tools() {
     let unknown = raw_tool(&mut s, "no_such_tool", json!({}));
     assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
     // Each call is followed by the server's own `document.selection` question (the selection block).
+    // A name that is not SolidCraft's could be a docked app's tool: the app's capabilities say
+    // whether it has any.
     let asked: Vec<String> = seen.lock().unwrap().1.iter().filter(|m| *m != "document.selection").cloned().collect();
-    assert_eq!(asked, ["mcp.options", "engine.execute file.save", "engine.execute solid.box", "engine.execute file.new"]);
+    assert_eq!(asked, ["mcp.options", "engine.execute file.save", "engine.execute solid.box", "engine.execute file.new", "control.capabilities"]);
 }
 
 #[test]
@@ -7357,7 +7359,7 @@ fn initialize_advertises_resources_prompts_and_completions_capabilities() {
     let init =
         call(&mut s, 1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}));
     let caps = &init["result"]["capabilities"];
-    assert_eq!(caps["tools"], json!({"listChanged": false}), "{caps}");
+    assert_eq!(caps["tools"], json!({"listChanged": true}), "{caps}");
     assert_eq!(caps["resources"], json!({"subscribe": true, "listChanged": true}), "{caps}");
     assert_eq!(caps["prompts"], json!({"listChanged": false}), "{caps}");
     assert_eq!(caps["completions"], json!({}), "{caps}");
@@ -9871,6 +9873,143 @@ fn document_scoped_batch_preserves_explicit_app_refusal() {
     assert!(text.contains("read-only document cannot be modified"), "{r}");
     assert!(!text.contains("did not answer") && !text.contains("may have run"), "{r}");
     let _log = seen.lock().unwrap();
+}
+
+/// An app docked in the app, as `mcp.docked.tools` lists it, and every `mcp.docked.call` made to it.
+struct Docking {
+    apps: Value,
+    calls: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    sink: Option<std::sync::mpsc::Sender<Box<dyn FnMut(crate::ChangeEvent) + Send>>>,
+}
+
+/// What the docked app answers every call with: a picture and a line.
+fn docked_result() -> Value {
+    json!({"content": [{"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}, {"type": "text", "text": "solved"}], "isError": false})
+}
+
+impl crate::Backend for Docking {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        match method {
+            "mcp.docked.tools" => Ok(json!({"apps": self.apps})),
+            "mcp.docked.call" => {
+                let command = params["arguments"]["command"].as_str().unwrap_or_default().to_owned();
+                self.calls.lock().unwrap().push(params);
+                match command.as_str() {
+                    "bad" => Ok(json!({"bad_params": "execute: unknown command `bad`"})),
+                    "slow" => Err(format!("{} `mcp.docked.call` is still running in the app", crate::backend::STILL_RUNNING)),
+                    _ => Ok(json!({"result": docked_result()})),
+                }
+            }
+            "control.pending" => Ok(
+                json!({"pending": "`mcp.docked.call`", "method": "mcp.docked.call", "done": true, "reply": {"ok": true, "result": {"result": docked_result()}}}),
+            ),
+            _ => Ok(json!({})),
+        }
+    }
+    fn supports_docked_tools(&mut self) -> bool {
+        true
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "an app with another docked in it".into()
+    }
+    fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(crate::ChangeEvent) + Send>) -> crate::SubscribeOutcome {
+        match self.sink.take() {
+            Some(sink) => {
+                let _ = sink.send(on_event);
+                crate::SubscribeOutcome::Subscribed { initial: None, guard: Box::new(()) }
+            }
+            None => crate::SubscribeOutcome::Unsupported,
+        }
+    }
+}
+
+fn docked_tool(name: &str) -> Value {
+    json!({"name": name, "description": "Run one FieldCraft engine command.", "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}})
+}
+
+/// A docked app's tools are listed as `<id>_<name>` with a first line naming the app; a name MCP
+/// does not take and an app whose prefix starts one of SolidCraft's own tools are left out; a call
+/// goes to the app with its own name, and its result, picture included, comes back as it is,
+/// also through `pending`; arguments the app refuses are invalid params.
+#[test]
+fn docked_tools_are_listed_under_their_prefix_and_called_by_their_own_name() {
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let apps = json!([
+        {"id": "fieldcraft", "name": "FieldCraft", "tools": [docked_tool("execute"), docked_tool(&"x".repeat(60)), docked_tool("two words")]},
+        // `body_topology` is SolidCraft's own.
+        {"id": "body", "name": "Body", "tools": [docked_tool("pose")]},
+    ]);
+    let mut s = Server::new(Box::new(Docking { apps, calls: calls.clone(), sink: None }));
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let docked: Vec<&Value> =
+        tools.iter().filter(|t| t["name"].as_str().is_some_and(|n| n.starts_with("fieldcraft_") || n.starts_with("body_"))).collect();
+    let names: Vec<&str> = docked.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, ["body_topology", "fieldcraft_execute"], "{names:?}");
+    let execute = docked.iter().find(|t| t["name"] == "fieldcraft_execute").unwrap();
+    assert_eq!(execute["description"], "FieldCraft (docked in SolidCraft):\nRun one FieldCraft engine command.");
+    assert_eq!(execute["inputSchema"], docked_tool("execute")["inputSchema"]);
+    assert!(tools.iter().any(|t| t["name"] == "execute"), "SolidCraft's own `execute` stays");
+
+    let r = call(&mut s, 2, "tools/call", json!({"name": "fieldcraft_execute", "arguments": {"command": "solve.run"}}));
+    assert_eq!(r["result"], docked_result(), "{r}");
+    assert_eq!(*calls.lock().unwrap(), [json!({"app": "fieldcraft", "name": "execute", "arguments": {"command": "solve.run"}})]);
+    // Checked against the schema listed, and nothing reaches the app for a tool left out.
+    for (name, args) in [("fieldcraft_execute", json!({})), ("body_pose", json!({"command": "x"}))] {
+        let r = call(&mut s, 3, "tools/call", json!({"name": name, "arguments": args}));
+        assert_eq!(r["error"]["code"], -32602, "{name}: {r}");
+    }
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    // Arguments the app refuses are invalid params too.
+    let r = call(&mut s, 4, "tools/call", json!({"name": "fieldcraft_execute", "arguments": {"command": "bad"}}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert_eq!(r["error"]["message"], "execute: unknown command `bad`", "{r}");
+    // A call still running past the wait ends through `pending`, as the app's own tool result.
+    let r = call(&mut s, 5, "tools/call", json!({"name": "fieldcraft_execute", "arguments": {"command": "slow"}}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let r = call(&mut s, 6, "tools/call", json!({"name": "pending", "arguments": {}}));
+    assert_eq!(r["result"]["content"], docked_result()["content"], "{r}");
+}
+
+/// The client is told to list the tools again on reaching an app with docked apps, when the app
+/// says their tools changed, and when the app with docked tools listed goes away.
+#[test]
+fn docked_tool_changes_send_tools_list_changed() {
+    use std::io::{BufRead, Write};
+    let (sink, sinks) = std::sync::mpsc::channel();
+    let apps = json!([{"id": "fieldcraft", "name": "FieldCraft", "tools": [docked_tool("execute")]}]);
+    let backend = Docking { apps, calls: Default::default(), sink: Some(sink) };
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(backend));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut read = || {
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    writeln!(to_server, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{PROTOCOL_VERSION}"}}}}"#).unwrap();
+    writeln!(to_server, r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#).unwrap();
+    writeln!(to_server, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
+    to_server.flush().unwrap();
+    let changed = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+    assert_eq!(read()["result"]["capabilities"]["tools"], json!({"listChanged": true}));
+    // Subscribed once the client is initialized, to an app with docked apps.
+    assert_eq!(read(), changed);
+    assert!(read()["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "fieldcraft_execute"));
+    let mut on_event = sinks.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    on_event(crate::ChangeEvent::DockedToolsChanged);
+    assert_eq!(read(), changed);
+    on_event(crate::ChangeEvent::Closed);
+    assert_eq!(read(), changed);
+    drop(to_server);
+    handle.join().unwrap();
 }
 
 /// The calls the server makes of its session refuse text or list `params` too: each ran the

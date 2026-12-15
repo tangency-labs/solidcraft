@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::commands::{self, Catalogue, CommandSpec, Origin, Taken};
 use crate::envelope::{Class, Envelope, Failure, Progress};
+use crate::mcp;
 use crate::protocol::{
     ALL, AdapterId, AnyGuestNote, AnyGuestRequest, COMMANDS, Camera, Clipboard, DESIGN, DESKTOP_PRESENTATION, DOCUMENT, DesignChange, DesignOpen,
     Display, FrameNext, FrameReady, GuestNote, HelloFields, HostNote, HostRequest, LAYER3D, LOOK, Look, LookSet, POPUPS, Part, PartPlaced,
@@ -126,6 +127,19 @@ pub enum HostEvent {
         req: u64,
         result: std::result::Result<(), Failure>,
     },
+    /// The guest's answer to [`Host::mcp_tools`] request `req`: its MCP tools (feature `mcp`).
+    McpTools {
+        req: u64,
+        result: std::result::Result<Vec<Value>, Failure>,
+    },
+    /// The guest's answer to [`Host::mcp_call`] request `req`: the tool's `CallToolResult`, or why
+    /// it was not run or stopped (cancelled, the session ended).
+    McpCalled {
+        req: u64,
+        result: std::result::Result<Value, Failure>,
+    },
+    /// The guest's tools changed: list them again (feature `mcp`).
+    McpToolsChanged,
 }
 
 /// The frame currently on show.
@@ -193,6 +207,8 @@ enum Asked {
     List,
     UndockOut,
     UndockIn,
+    McpTools,
+    McpCall,
 }
 
 /// What the host does not send while the guest is in a window of its own: everything about the
@@ -407,6 +423,7 @@ impl Host {
             Inbound::Note(AnyGuestNote::Commands(commands::Note::Changed(changed)), _) => {
                 events.push(HostEvent::CommandsChanged { revision: changed.revision });
             }
+            Inbound::Note(AnyGuestNote::Mcp(mcp::GuestNote::ToolsChanged(Empty {})), _) => events.push(HostEvent::McpToolsChanged),
             // The feature that holds the request says what a cancel of it stops; the host answers
             // the guest's other requests at once.
             Inbound::Cancel(req) if self.commands.runs(req) => events.push(HostEvent::RunCancelled(req)),
@@ -858,6 +875,20 @@ impl Host {
         self.peer.request(Asked::List, &commands::Request::List(Empty {}), timeout)
     }
 
+    /// Ask the guest for its MCP tools (feature `mcp`): its answer is [`HostEvent::McpTools`] for
+    /// the returned request.
+    pub fn mcp_tools(&mut self) -> Result<u64> {
+        self.peer.request(Asked::McpTools, &mcp::HostRequest::Tools(Empty {}), None)
+    }
+
+    /// Call the guest's tool `name` with `arguments`, its files kept to `roots`, waiting at most
+    /// `timeout` (feature `mcp`): its answer is [`HostEvent::McpCalled`] for the returned request,
+    /// its progress [`HostEvent::Progress`]; [`Host::cancel_within`] asks the guest to stop it.
+    pub fn mcp_call(&mut self, name: &str, arguments: Value, roots: Option<Vec<String>>, timeout: Duration) -> Result<u64> {
+        let call = mcp::Call { name: name.to_owned(), arguments, roots };
+        self.peer.request(Asked::McpCall, &mcp::HostRequest::Call(call), Some(timeout))
+    }
+
     /// Stop the guest's work on request `req` (`core.cancel`): it still answers, with its result or
     /// as cancelled, within `grace`; past it the request is answered as cancelled, and the guest's
     /// late answer goes to nobody.
@@ -1068,6 +1099,8 @@ fn answered(req: u64, kind: Asked, outcome: std::result::Result<Value, Failure>)
         Asked::Run => Some(HostEvent::Ran { req, result: outcome }),
         Asked::Look => Some(HostEvent::LookTaken { req, result: read::<Empty>(kind, outcome)?.map(|_| ()) }),
         Asked::List => Some(HostEvent::Catalogue { req, result: read::<Catalogue>(kind, outcome)? }),
+        Asked::McpTools => Some(HostEvent::McpTools { req, result: read::<mcp::ToolList>(kind, outcome)?.map(|list| list.tools) }),
+        Asked::McpCall => Some(HostEvent::McpCalled { req, result: outcome }),
         Asked::Close => {
             // The guest exits after its answer; a refusal is only for the log.
             if let Err(failure) = read::<Empty>(kind, outcome)? {

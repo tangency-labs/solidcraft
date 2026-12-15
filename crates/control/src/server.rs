@@ -589,11 +589,13 @@ impl ClientInput {
         self.socket.set_read_timeout(None)
     }
 
-    /// Wait for a request's reply: `Ok(None)` when `wait` runs out first (or the window drops the
-    /// request), an error once the client hangs up. While the window works on it, look for EOF
+    /// Wait for a request's reply: `Ok(None)` when `wait` runs out first, the window hands the
+    /// request to another program (`job` delegated: the client then follows it with
+    /// `control.pending`, which shows its progress from the first update), or the window drops the
+    /// request; an error once the client hangs up. While the window works on it, look for EOF
     /// without consuming the next line. A client's unread pipelined input can mask EOF. A client
     /// that closes only its sending side counts as gone too: it is read for no more requests.
-    fn wait_for_reply(&self, reply: &Receiver<Value>, wait: Duration) -> std::io::Result<Option<Value>> {
+    fn wait_for_reply(&self, reply: &Receiver<Value>, job: &Ticket, wait: Duration) -> std::io::Result<Option<Value>> {
         const CHECK_INTERVAL: Duration = Duration::from_millis(100);
         const PEEK_WAIT: Duration = Duration::from_millis(1);
         let start = Instant::now();
@@ -617,7 +619,7 @@ impl ClientInput {
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
                 Err(e) => return Err(e),
             }
-            if start.elapsed() >= wait {
+            if start.elapsed() >= wait || job.is_delegated() {
                 return Ok(None);
             }
         }
@@ -1331,7 +1333,7 @@ impl Hub {
                             break;
                         }
                         (self.wake)();
-                        match reader.get_ref().wait_for_reply(&rrx, wait) {
+                        match reader.get_ref().wait_for_reply(&rrx, &job, wait) {
                             Ok(Some(r)) => r,
                             Ok(None) => {
                                 let r = json!({"ok": false, "running": true, "error": timeout_message(&what, effect, self.protocol.document())});

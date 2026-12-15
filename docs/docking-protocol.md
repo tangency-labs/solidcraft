@@ -884,7 +884,7 @@ without a second MCP server, connection or token.
 ```
 host   request  mcp.tools          {}                                      → { tools: [Tool] }
 guest  note     mcp.tools_changed  {}
-host   request  mcp.call           { name: String, arguments: Json }       → CallToolResult
+host   request  mcp.call           { name: String, arguments: Json, roots?: [String] }  → CallToolResult
 ```
 
 - `Tool` and `CallToolResult` are the Model Context Protocol's own (`name`, `description`,
@@ -903,9 +903,20 @@ host   request  mcp.call           { name: String, arguments: Json }       → C
   on `mcp.tools_changed`.
 - A call's progress and cancellation travel as `core.progress` and `core.cancel` on the `mcp.call`
   request, which the host maps to MCP's `notifications/progress` and `notifications/cancelled`.
+  A host gives the guest 5 s to stop a call it cancelled; past it the host settles the call as
+  cancelled itself, and the guest's late answer goes to nobody. Every call has a deadline: the
+  agent's own timeout, else the host's ceiling for a long request.
   A long call answers in the host's own way (SolidCraft: `still running:`, then `pending`).
 - The guest checks every call as its own MCP server does (schemas, read and write roots, limits):
-  the host passes calls through, it does not vouch for them.
+  the host passes calls through, it does not vouch for them. Arguments it refuses are a `Refused`
+  failure with code `core.bad_params`, which the host's MCP server answers as -32602.
+- **Roots.** The host sends with each call, as `roots`, the folders its agent may reach: the MCP
+  client's roots, or, when the client gave none, the host's own agent folder scope (SolidCraft: its
+  `--allow-path` folders and its recovery folder; not the folders of the designs the agent opened
+  or saved, which reach only names that are not hidden, as `roots` cannot say: a later version
+  may add a "visible names only" kind of root for them). The guest keeps
+  every file the call reads or writes inside them, and refuses any other path with `Refused`.
+  Without `roots` the host's agent is not confined, and neither is the call.
 - `mcp` serves agents; `commands` serves the apps and their scripts. A guest that has both lists
   the same actions in each, from one table.
 
@@ -1249,8 +1260,8 @@ The agents' messages join it when they are built.
 
 <!-- wire-examples -->
 ```
-guest {"req":1,"method":"session.hello","params":{"protocol":2,"app":{"id":"fieldcraft","name":"FieldCraft","version":"0.10.1"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1,"undock":1},"tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
-host  {"res":1,"result":{"app":{"id":"solidcraft","name":"SolidCraft","version":"0.64.0"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1,"undock":1},"display":{"size":{"width":3200,"height":1840},"scale":2.0,"dark":true,"shown":true,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"}}}}
+guest {"req":1,"method":"session.hello","params":{"protocol":2,"app":{"id":"fieldcraft","name":"FieldCraft","version":"0.10.1"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1,"undock":1,"mcp":1},"tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
+host  {"res":1,"result":{"app":{"id":"solidcraft","name":"SolidCraft","version":"0.64.0"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1,"undock":1,"mcp":1},"display":{"size":{"width":3200,"height":1840},"scale":2.0,"dark":true,"shown":true,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"}}}}
 host  {"note":"tool_sets.set","params":{"enabled":["mesh","model","results"]}}
 host  {"note":"part.placed","params":{"role":"Ribbon","serial":1,"size":{"width":2780,"height":176},"scale":2.0,"room":{"x":-52.0,"y":-30.0,"width":1600.0,"height":1000.0}}}
 host  {"note":"surface.resize","params":{"serial":1,"size":{"width":3200,"height":1840},"scale":2.0,"clear":{"x":0.0,"y":96.0,"width":1600.0,"height":824.0}}}
@@ -1278,20 +1289,25 @@ host  {"note":"surface.shown","params":{"shown":false}}
 host  {"note":"layer3d.camera","params":{"serial":1,"view":[1.0,0.0,0.0,0.0,0.0,0.0,-1.0,0.0,0.0,1.0,0.0,0.0,-60.0,-5.0,-154.25,1.0],"projection":[2.25,0.0,0.0,0.0,0.0,4.0,0.0,0.0,0.0,0.0,-1.0,-1.0,0.0,0.0,-0.125,0.0],"reversed_z":false,"clear":{"x":8.0,"y":104.0,"width":1584.0,"height":808.0}}}
 host  {"req":4,"method":"look.set","params":{"look":{"dark":true,"colors":{"accent":["#3d7eeaff"],"panel":["#1e1f22ff"]}}}}
 guest {"res":4,"error":{"class":"Refused","code":"look.refused","message":"the colour `panel` does not read"}}
-host  {"req":5,"method":"undock.out","params":{"rect":{"x":0.0,"y":48.0,"width":1600.0,"height":872.0}}}
-guest {"res":5,"result":{}}
-guest {"note":"undock.wanted","params":{"docked":true}}
-host  {"req":6,"method":"undock.in","params":{}}
-guest {"res":6,"result":{}}
-host  {"req":7,"method":"undock.out","params":{}}
+host  {"req":5,"method":"mcp.tools","params":{}}
+guest {"res":5,"result":{"tools":[{"name":"execute","description":"Run one FieldCraft engine command.","inputSchema":{"type":"object"}}]}}
+host  {"req":6,"method":"mcp.call","params":{"name":"execute","arguments":{"command":"solve.run","params":{}},"roots":["/home/me"]}}
+guest {"note":"core.progress","params":{"req":6,"done":120.0,"total":400.0,"message":"Iteration 120"}}
+guest {"res":6,"result":{"content":[{"type":"text","text":"solved: 400 iterations"}],"isError":false}}
+host  {"req":7,"method":"undock.out","params":{"rect":{"x":0.0,"y":48.0,"width":1600.0,"height":872.0}}}
 guest {"res":7,"result":{}}
-guest {"note":"undock.closed","params":{}}
+guest {"note":"undock.wanted","params":{"docked":true}}
 host  {"req":8,"method":"undock.in","params":{}}
 guest {"res":8,"result":{}}
-host  {"req":9,"method":"document.save","params":{}}
-guest {"res":9,"result":{"Saved":{"path":"/home/me/bracket.fieldcraft"}}}
-host  {"req":10,"method":"session.close","params":{}}
+host  {"req":9,"method":"undock.out","params":{}}
+guest {"res":9,"result":{}}
+guest {"note":"undock.closed","params":{}}
+host  {"req":10,"method":"undock.in","params":{}}
 guest {"res":10,"result":{}}
+host  {"req":11,"method":"document.save","params":{}}
+guest {"res":11,"result":{"Saved":{"path":"/home/me/bracket.fieldcraft"}}}
+host  {"req":12,"method":"session.close","params":{}}
+guest {"res":12,"result":{}}
 ```
 
 ## Version 1, the prototype

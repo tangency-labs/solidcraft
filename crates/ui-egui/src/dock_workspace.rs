@@ -223,6 +223,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop {
+    mod agents;
+
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -292,6 +294,8 @@ mod desktop {
         design_pending: Option<(DesignKey, std::time::Instant)>,
         /// Where the app's panel was last shown, in screen points: its own window opens there.
         panel_at: Option<egui::Rect>,
+        /// The app's MCP tools, for SolidCraft's agents (feature `mcp`).
+        agents: agents::Agents,
     }
 
     impl Hosted {
@@ -432,6 +436,7 @@ mod desktop {
             offered_enabled: None,
             design_pending: None,
             panel_at: None,
+            agents: agents::Agents::default(),
         });
         state.shown = true;
         Ok(program)
@@ -449,6 +454,7 @@ mod desktop {
                 hosted.ribbon.reset(render_state);
                 hosted.layer.reset(render_state);
             }
+            hosted.agents.end(&mut app.docked_tools, &mut app.delegated, &format!("{} was closed", hosted.known.label));
             log::info!("dock: closed {}", hosted.known.label);
         }
     }
@@ -697,6 +703,14 @@ mod desktop {
             let said = take_events(&mut app.delegated, hosted);
             tell(app, said);
         }
+        // The app's tools for SolidCraft's agents: their calls go out, and an app that stopped
+        // takes its tools with it.
+        if let Some(hosted) = &mut app.dock_workspace.desktop.hosted {
+            match &hosted.stopped {
+                Some(reason) => hosted.agents.end(&mut app.docked_tools, &mut app.delegated, reason),
+                None => hosted.agents.sync(&mut hosted.host, &mut app.docked_tools, &mut app.delegated, ctx),
+            }
+        }
     }
 
     /// One view of the design in both apps (feature `view`): the view the user made in the app's
@@ -847,6 +861,7 @@ mod desktop {
             match event {
                 HostEvent::Connected { app, tool_sets } => {
                     log::info!("dock: {app} is running inside SolidCraft");
+                    hosted.agents.connected(&mut hosted.host, app);
                     // Every one of its workspaces, shown as one (its tabs in one row), unless the
                     // opener chose (`app.dock.open {tool_sets}`).
                     if hosted.tool_sets.is_empty() && !tool_sets.is_empty() {
@@ -911,10 +926,13 @@ mod desktop {
                         log::warn!("dock: {label} sent its catalogue for request {req}, which nobody waits for");
                     }
                 }
+                // A control request's progress goes to it: an `app.dock.run`'s, or an agent's tool call's.
                 HostEvent::Progress(progress) => {
                     if let Some(asking) = hosted.asking.iter().find(|asking| asking.req == progress.req) {
                         let craft_dock::envelope::Progress { done, total, message, .. } = progress;
                         delegated.report(asking.key, solidcraft_control::Progress { done, total, message });
+                    } else {
+                        hosted.agents.progress(delegated, progress);
                     }
                 }
                 HostEvent::RunRequested { req, name, params, origin } => {
@@ -930,6 +948,9 @@ mod desktop {
                         }
                     }
                 }
+                HostEvent::McpTools { result, .. } => hosted.agents.listed(result),
+                HostEvent::McpToolsChanged => hosted.agents.list(&mut hosted.host),
+                HostEvent::McpCalled { req, result } => hosted.agents.called(delegated, req, result),
                 // The app's unsaved work is not shown yet: its own panel shows it.
                 HostEvent::Frame | HostEvent::ToolSetsChanged(_) | HostEvent::Modified(_) | HostEvent::CommandsChanged { .. } => {}
             }

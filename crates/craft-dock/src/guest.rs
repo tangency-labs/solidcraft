@@ -5,6 +5,7 @@
 //! on its own), adds each to the host, and for each frame draws into a free one and tells the host
 //! it is ready. The session ([`Peer`]) numbers, answers, cancels and gates the messages.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -12,8 +13,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::commands::{self, CommandSpec, Origin, Taken};
-use crate::envelope::{Envelope, Failure, Progress};
+use crate::envelope::{Class, Envelope, Failure, Progress};
 use crate::input::Translator;
+use crate::mcp;
 use crate::protocol::{
     AdapterId, AnyHostNote, AnyHostRequest, CLIPBOARD, Clipboard, DesignChange, DesignOpen, FRAMES, Format, FrameNext, FrameReady, GuestNote,
     HelloFields, HostNote, HostRequest, LookSet, Modified, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, SURFACES, SaveOutcome,
@@ -95,6 +97,8 @@ pub enum GuestEvent {
     UndockIn {
         req: u64,
     },
+    /// Another thread woke the guest ([`Guest::waker`]): the app has work for its window.
+    Wake,
 }
 
 /// The device a guest asks for when its app needs nothing beyond wgpu's defaults.
@@ -108,6 +112,42 @@ pub type DeviceDescriptor = std::sync::Arc<dyn Fn(&wgpu::Adapter) -> wgpu::Devic
 
 /// The channel's sending half, shared by the guest's session and its GPU waiter's [`NoteSender`].
 type Shared = Arc<Mutex<Sender>>;
+
+/// What the guest's loop waits for: the host's messages, what its tool calls say from their own
+/// threads (feature `mcp`), and wake-ups from the app's other threads.
+enum Inbox {
+    Host(Received<Envelope, Fd>),
+    Mcp(mcp::Event),
+    Wake,
+}
+
+/// The sending end of the guest's inbox: each item queued wakes the runner as well, once it has a
+/// waker ([`Guest::wake_with`]: its own window's event loop).
+#[derive(Clone)]
+struct Post {
+    tx: mpsc::Sender<Inbox>,
+    wake: Arc<OnceLock<WakeFn>>,
+}
+
+impl Post {
+    fn send(&self, item: Inbox) {
+        // The guest holds the receiving end as long as it lives; a send after it went goes nowhere.
+        let _ = self.tx.send(item);
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
+    }
+}
+
+/// Wakes [`Guest::wait`] from another thread, which then returns [`GuestEvent::Wake`].
+#[derive(Clone)]
+pub struct Waker(Post);
+
+impl Waker {
+    pub fn wake(&self) {
+        self.0.send(Inbox::Wake);
+    }
+}
 
 /// One surface's shared textures and the size the host shows it at.
 struct Pool {
@@ -187,8 +227,8 @@ enum Asked {
     Hello,
 }
 
-/// Wakes whatever the runner waits on besides the channel.
-type Waker = Box<dyn Fn() + Send + Sync>;
+/// Wakes whatever the runner waits on besides the guest's inbox.
+type WakeFn = Box<dyn Fn() + Send + Sync>;
 
 pub struct Guest {
     peer: Peer<Shared, Asked>,
@@ -197,9 +237,11 @@ pub struct Guest {
     gpu_waiter: mpsc::Sender<Queued>,
     /// How long the last announced frame took on the GPU, from its submission (microseconds).
     gpu_time_us: Arc<AtomicU64>,
-    rx: mpsc::Receiver<Received<Envelope, Fd>>,
-    /// Called by the channel's reader after each message it queues ([`Guest::wake_with`]).
-    wake: Arc<OnceLock<Waker>>,
+    rx: mpsc::Receiver<Inbox>,
+    /// The other end of `rx`, for the host's channel, the guest's tool calls and its wakers.
+    inbox: Post,
+    /// The tools the guest serves (feature `mcp`), once the app gave them.
+    mcp: Option<mcp::Served>,
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
@@ -227,8 +269,11 @@ pub struct Guest {
     closed: bool,
     /// The host's end of the channel closed (it exited or crashed), as opposed to a `session.close`.
     host_gone: bool,
-    /// The app's side of feature `commands`: its catalogue, the host's runs of it, their progress.
+    /// The app's side of feature `commands`: its catalogue and the host's runs of it.
     commands: commands::Side,
+    /// The newest progress on each of the host's open requests not sent yet: the session sends
+    /// at most [`crate::envelope::PROGRESS_PER_SECOND`] a second for one request.
+    progress: HashMap<u64, Progress>,
 }
 
 impl Guest {
@@ -260,16 +305,13 @@ impl Guest {
     ) -> Result<Guest> {
         let (tx, receiver) = desktop::connect_to_host()?;
         let (forward, rx) = mpsc::channel();
-        let wake: Arc<OnceLock<Waker>> = Arc::new(OnceLock::new());
-        let waker = wake.clone();
+        let inbox = Post { tx: forward, wake: Arc::new(OnceLock::new()) };
+        let forward = inbox.clone();
         receiver.listen(move |received: Received<Envelope, Fd>| {
             if let Received::Closed(reason) | Received::Malformed(reason) = &received {
                 log::info!("host channel closed: {reason}");
             }
-            let _ = forward.send(received);
-            if let Some(wake) = waker.get() {
-                wake();
-            }
+            forward.send(Inbox::Host(received));
         })?;
 
         let features: Features =
@@ -277,7 +319,12 @@ impl Guest {
         let parts = session::speaks(&features, SURFACES).then_some(parts);
         let fields = fields_of(&HelloFields { tool_sets: Some(tool_sets), parts })?;
         let hello = Hello { protocol: session::PROTOCOL, app: app.clone(), features, fields };
-        let (peer, Welcome { app: host, fields, .. }) = Peer::hello(Arc::new(Mutex::new(tx)), Asked::Hello, &hello, || rx.recv().ok())?;
+        // Nothing but the host's messages reaches the inbox before the session starts.
+        let from_host = || match rx.recv() {
+            Ok(Inbox::Host(received)) => Some(received),
+            Ok(Inbox::Mcp(_) | Inbox::Wake) | Err(_) => None,
+        };
+        let (peer, Welcome { app: host, fields, .. }) = Peer::hello(Arc::new(Mutex::new(tx)), Asked::Hello, &hello, from_host)?;
         let WelcomeFields { display } = read_fields(&fields).map_err(|e| Error(format!("the host's answer to session.hello: {e}")))?;
         let wanted = display.adapter.ok_or_else(|| Error("the host named no GPU to draw on".into()))?;
 
@@ -292,7 +339,8 @@ impl Guest {
             gpu_waiter,
             gpu_time_us,
             rx,
-            wake,
+            inbox,
+            mcp: None,
             instance,
             adapter,
             device,
@@ -311,15 +359,17 @@ impl Guest {
             closed: false,
             host_gone: false,
             commands: commands::Side::default(),
+            progress: HashMap::new(),
         };
         guest.new_pool(Surface::Panel, false)?;
         Ok(guest)
     }
 
-    /// Have every message from the host call `wake` once it is queued for [`Guest::wait`], for a
-    /// runner that waits on something else as well (its own window's event loop). Set once.
+    /// Have everything queued for [`Guest::wait`] (the host's messages, tool calls' events, wake-ups)
+    /// call `wake`, for a runner that waits on something else as well (its own window's event
+    /// loop). Set once.
     pub fn wake_with(&self, wake: impl Fn() + Send + Sync + 'static) -> Result<()> {
-        self.wake.set(Box::new(wake)).map_err(|_| Error("the guest already has a waker".into()))
+        self.inbox.wake.set(Box::new(wake)).map_err(|_| Error("the guest already has a waker".into()))
     }
 
     /// Whether the session agreed `feature` at its version or a later one.
@@ -388,18 +438,29 @@ impl Guest {
             return events;
         }
         let mut next = match self.rx.recv_timeout(timeout) {
-            Ok(received) => Some(received),
+            Ok(item) => Some(item),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Received::Closed("the channel's reader stopped".into())),
+            // The guest holds a sender itself: the inbox cannot disconnect.
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Inbox::Host(Received::Closed("the channel's reader stopped".into()))),
         };
-        while let Some(received) = next {
-            if let Some(inbound) = self.peer.receive::<AnyHostRequest, AnyHostNote, Fd>(received) {
-                self.take(&mut events, inbound);
+        while let Some(item) = next {
+            match item {
+                Inbox::Host(received) => {
+                    if let Some(inbound) = self.peer.receive::<AnyHostRequest, AnyHostNote, Fd>(received) {
+                        self.take(&mut events, inbound);
+                    }
+                }
+                Inbox::Mcp(event) => self.mcp_event(&mut events, event),
+                Inbox::Wake => events.push(GuestEvent::Wake),
             }
             if self.closed {
                 break;
             }
             next = self.rx.try_recv().ok();
+        }
+        // Progress the session held back goes when it may, also while no pass runs.
+        if let Err(e) = self.flush_progress() {
+            log::info!("progress was not sent: {e}");
         }
         events
     }
@@ -428,11 +489,32 @@ impl Guest {
                 }
                 HostRequest::LookSet(LookSet { look }) => GuestEvent::Look { req, look },
             }),
+            Inbound::Request { req, request: AnyHostRequest::Mcp(mcp::HostRequest::Tools(Empty {})) } => {
+                let listed = match &self.mcp {
+                    Some(served) => Ok(serde_json::json!({"tools": served.list().tools})),
+                    None => Err(no_tools()),
+                };
+                self.answer_or_close(events, req, listed);
+            }
+            Inbound::Request { req, request: AnyHostRequest::Mcp(mcp::HostRequest::Call(call)) } => {
+                let inbox = self.inbox.clone();
+                let events_of_call: Arc<dyn Fn(mcp::Event) + Send + Sync> = Arc::new(move |event| {
+                    inbox.send(Inbox::Mcp(event));
+                });
+                let started = match &mut self.mcp {
+                    Some(served) => served.start(req, call, events_of_call),
+                    None => Err(no_tools()),
+                };
+                if let Err(failure) = started {
+                    self.answer_or_close(events, req, Err(failure));
+                }
+            }
             Inbound::Note(AnyHostNote::Base(note), _) => self.take_note(events, note),
             // The guest runs none of the host's commands: a change of the host's catalogue is not
             // its news.
             Inbound::Note(AnyHostNote::Commands(commands::Note::Changed(_)), _) => {}
             // The feature that holds the request says what a cancel of it stops.
+            Inbound::Cancel(req) if self.mcp.as_mut().is_some_and(|served| served.cancel(req)) => {}
             Inbound::Cancel(req) if self.commands.runs(req) => events.push(GuestEvent::CancelRun(req)),
             Inbound::Cancel(req) => events.push(GuestEvent::Cancel(req)),
             Inbound::Response { kind: Asked::Hello, .. } | Inbound::Progress(_) | Inbound::Hello { .. } => {}
@@ -556,6 +638,43 @@ impl Guest {
         self.peer.goodbye(Reason::Crashed);
         self.host_gone = true;
         self.close(events);
+    }
+
+    /// What one of the guest's tool calls said from its thread (feature `mcp`).
+    fn mcp_event(&mut self, events: &mut Vec<GuestEvent>, event: mcp::Event) {
+        match event {
+            mcp::Event::Progress(progress) => self.progress(progress),
+            mcp::Event::Done { req, outcome } => {
+                if let Some(served) = &mut self.mcp {
+                    served.finished(req);
+                }
+                self.answer_or_close(events, req, outcome);
+            }
+        }
+    }
+
+    /// [`Guest::answer`]; a host that stopped listening closes the guest.
+    fn answer_or_close(&mut self, events: &mut Vec<GuestEvent>, req: u64, outcome: std::result::Result<Value, Failure>) {
+        if let Err(e) = self.answer(req, outcome) {
+            log::info!("the host stopped listening: {e}");
+            self.host_gone = true;
+            self.close(events);
+        }
+    }
+
+    /// Serve the app's MCP tools to the host (feature `mcp`).
+    pub fn serve_mcp(&mut self, tools: Arc<dyn mcp::Tools>) {
+        self.mcp = Some(mcp::Served::new(tools));
+    }
+
+    /// The app's tools changed (feature `mcp`): the host lists them again.
+    pub fn mcp_tools_changed(&mut self) -> Result<()> {
+        self.peer.note(&mcp::GuestNote::ToolsChanged(Empty {}), Vec::new()).map(|_| ())
+    }
+
+    /// Wakes [`Guest::wait`] from another thread.
+    pub fn waker(&self) -> Waker {
+        Waker(self.inbox.clone())
     }
 
     /// Answer the host's open request `req`; one answered already (cancelled) is not answered again.
@@ -773,17 +892,20 @@ impl Guest {
         Ok(())
     }
 
-    /// How far the host's run `progress.req` is: the newest is sent at the session's pace
-    /// ([`Guest::flush_progress`]).
+    /// How far the host's open request `progress.req` is (a run of a command, a tool call): the
+    /// newest is sent at the session's pace ([`Guest::flush_progress`]).
     pub fn progress(&mut self, progress: Progress) {
-        self.commands.progress(progress);
+        if self.peer.awaits(progress.req) {
+            self.progress.insert(progress.req, progress);
+        }
     }
 
     /// Send the progress that is due; what is not stays for a later call.
     pub fn flush_progress(&mut self) -> Result<()> {
-        for progress in self.commands.pending_progress() {
+        let held: Vec<Progress> = self.progress.values().cloned().collect();
+        for progress in held {
             if self.peer.progress(&progress)? || !self.peer.awaits(progress.req) {
-                self.commands.progress_sent(progress.req);
+                self.progress.remove(&progress.req);
             }
         }
         Ok(())
@@ -923,4 +1045,9 @@ fn open_device(
     let (device, queue) =
         pollster::block_on(adapter.request_device(&descriptor)).map_err(|e| Error(format!("could not open the GPU device: {e}")))?;
     Ok((instance, adapter, device, queue))
+}
+
+/// `mcp.tools` and `mcp.call` to a guest that agreed `mcp` and gave no tools.
+fn no_tools() -> Failure {
+    Failure::new(Class::Unavailable, codes::MCP_NO_TOOLS, "this app serves no tools")
 }
