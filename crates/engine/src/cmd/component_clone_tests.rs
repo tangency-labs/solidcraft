@@ -2692,3 +2692,16 @@ fn paste_new_recovers_positional_face_name_on_frozen_body() {
     assert_eq!(copied_faces[0].look.color, [0x00, 0xff, 0x00]);
     assert!(copied_faces[0].name.is_some());
 }
+
+#[test]
+fn a_component_of_seven_small_spheres_copies() {
+    let mut s = Session::default();
+    let id = component(&mut s, "Balls");
+    for i in 0..7 {
+        let name = format!("Ball{i}");
+        run(&mut s, "solid.sphere", json!({"radius": 4, "center": [10 * i, 0, 0], "operation": "new", "body_name": name}));
+    }
+    let before = volume(&mut s, id);
+    let copied = copy(&mut s, id);
+    near(volume(&mut s, copied["component"].as_u64().unwrap()), before);
+}

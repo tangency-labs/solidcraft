@@ -14,6 +14,9 @@ mod external;
 
 const CMD: &str = "component.paste_new";
 const MAX_WORK: usize = 10_000;
+/// Triangle-probe budget of the copy's geometry check. Seven 8 mm spheres meshed at the check's
+/// chord tolerance need about 60 million, so 50 million refused an ordinary component (#32994).
+const MAX_PROOF_WORK: usize = 200_000_000;
 
 fn mesh_distance(mesh: &solidcraft_geom::Mesh, point: cad_values::Vec3) -> f64 {
     mesh.triangles
@@ -2019,7 +2022,7 @@ fn build_to(
         // Precharge all 27 candidates, six possible replacements, their triangle
         // distances and the three containment rays before any proof traversal.
         proof_work = proof_work.saturating_add(mesh_a.triangles.len().saturating_add(mesh_b.triangles.len()).saturating_mul(27 * 7 * 4));
-        if proof_work > 50_000_000 {
+        if proof_work > MAX_PROOF_WORK {
             return Err(bad(CMD, "geometry verification exceeds copy work limit"));
         }
         for x in [0.2, 0.5, 0.8] {
