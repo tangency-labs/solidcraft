@@ -3498,17 +3498,21 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
 /// A 20 x 20 x 10 box in the home view, with a plugin whose one command has [`pick_schema`].
 fn box_and_pick_plugin() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
-    h.app.run("select.clear", json!({})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
-    h.settle();
+    box_in_home_view(&mut h);
     let mut seats = entry("seats", "edit", json!([]));
     seats.input_schema = pick_schema();
     h.app.plugin_menu.listed = vec![listed("inserts", vec![seats])];
     // The test's own list: the installed plugins are not read over it.
     h.app.plugin_menu.loaded = true;
     h
+}
+
+fn box_in_home_view(h: &mut Harness) {
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
 }
 
 /// Open the plugin's dialog. Its window is in the middle of the view: the picks below are made
@@ -3630,13 +3634,33 @@ fn closing_a_design_drops_its_paused_plugin_dialog_but_switching_keeps_it() {
     crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     h.frames(2);
     assert!(h.app.plugin_menu.dialog().unwrap().sketch_faces.is_some());
-    open_dialog(&mut h);
+    box_in_home_view(&mut h);
+    sketch_with_plugin_face(&mut h);
     assert_eq!(h.app.plugin_menu.dialogs.len(), 2);
     crate::documents::close(&mut h.app, 0, true);
     assert_eq!(h.app.plugin_menu.dialogs.len(), 1);
     assert_eq!(h.app.plugin_menu.dialog().unwrap().session, h.app.session.uid);
     crate::documents::close(&mut h.app, 0, true);
     assert!(h.app.plugin_menu.dialogs.is_empty());
+}
+
+#[test]
+fn closing_a_design_leaves_a_running_plugin_dialog_to_finish() {
+    let mut h = box_and_pick_plugin();
+    h.app.plugin_menu.listed[0].entries[0].input_schema = json!({"type":"object","properties":{}});
+    open_entry(&mut h.app, 0, 0);
+    run(&mut h.app).unwrap();
+    let request = h.app.control_held.pop_front().unwrap();
+    check_dispatch(&mut h.app, &request).unwrap();
+    request.ticket.computing(false);
+
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+    let other = h.app.session.doc.clone();
+    crate::documents::close(&mut h.app, 0, true);
+    assert!(request.ticket.back(), "closing the original tab must not stop the worker");
+    request.reply.send(json!({"ok":true,"result":{}})).unwrap();
+    poll(&mut h.app);
+    assert_eq!(h.app.session.doc, other, "the reply must not change the other design");
 }
 
 /// #29075: drawing a sketch on the selected face should not cost the plugin

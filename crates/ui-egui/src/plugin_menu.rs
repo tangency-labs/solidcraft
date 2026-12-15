@@ -1535,16 +1535,8 @@ pub(crate) fn forget_options(app: &mut SolveApp, plugin: &str) {
 /// A paused dialog cannot be cancelled from its window. Release it and its
 /// picks when the owning tab closes, even if another design is active.
 pub(crate) fn document_closing(menu: &mut State, session: u64) {
-    menu.dialogs.retain(|dialog| {
-        if dialog.session != session {
-            return true;
-        }
-        if let Some(running) = &dialog.running {
-            running.ticket.stop();
-            menu.folder_consents.remove(&running.serial);
-        }
-        false
-    });
+    // Only a paused picker belongs to this cleanup. Other dialogs keep their runs and replies.
+    menu.dialogs.retain(|dialog| dialog.session != session || dialog.sketch_faces.is_none());
 }
 
 /// The dialog of one plugin entry.
