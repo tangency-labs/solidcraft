@@ -15078,7 +15078,9 @@ fn stacked_tori_keep_a_twenty_nanometre_overlap() {
         ] {
             let a = solidcore_ops::make_torus([0.0; 3], major, minor).unwrap();
             let b = solidcore_ops::make_torus([0.0, 0.0, separation], major, minor).unwrap();
-            let result = boolean(a, b, op).unwrap().expect("the lens has positive volume");
+            let result = boolean(a, b, op)
+                .unwrap()
+                .expect("the lens has positive volume");
             assert!(result.is_manifold_solid().unwrap(), "scale {scale}, {op:?}");
             let actual = result.volume(1e-12).unwrap();
             assert!(
