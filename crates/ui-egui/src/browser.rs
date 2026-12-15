@@ -356,14 +356,20 @@ pub(crate) fn reveal_in_history(app: &mut SolveApp, id: u64) {
 #[path = "browser_model_tests.rs"]
 mod model_tests;
 
+#[cfg(test)]
+#[path = "browser_change_perf_tests.rs"]
+mod change_perf_tests;
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{BrowserEntry, Document, FeatureKind};
 
+use crate::browser_search::Placed;
 use crate::context_menu::{Target, isolate_bodies_item};
 use crate::ui_kit::Item;
 use solidcraft_theme::Tokens;
@@ -427,13 +433,13 @@ pub struct TreeState {
     /// The saved view whose row was clicked last, for F2; it lasts as a folder pick does.
     picked_view: Option<String>,
     /// Canvases picked in the tree.
-    pub picked_canvases: Vec<u64>,
+    pub picked_canvases: Vec<ObjectId>,
     /// Joints picked in the tree (a hidden one shows highlighted while it is picked).
     pub picked_joints: Vec<u64>,
     /// Motion links picked in the tree, as `joint.list` numbers them (#6825).
     pub picked_links: Vec<usize>,
     /// Folders picked in the feature history (features use the engine selection).
-    pub picked_timeline_groups: Vec<u64>,
+    pub picked_timeline_groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
     /// Last feature-history item clicked, for Shift ranges (`f:<id>` or `g:<id>`).
     pub timeline_anchor: Option<String>,
     /// Which part of the design the History bar shows (`timeline_scope`).
@@ -629,7 +635,7 @@ pub fn redefine_sketch(app: &mut SolveApp, id: u64) {
     app.tree.redefine_draft = Some(crate::sketch_attachment_ui::Draft::new(app, id));
 }
 
-fn find_group(app: &SolveApp, id: u64) -> Option<&solidcraft_engine::doc::BrowserGroup> {
+fn find_group(app: &SolveApp, id: ObjectId) -> Option<&solidcraft_engine::doc::BrowserGroup> {
     app.session.doc.browser_groups.iter().find(|g| g.id == id)
 }
 
@@ -744,28 +750,33 @@ fn offer_bodies(app: &mut SolveApp, names: &[String], take: Take) -> bool {
     true
 }
 
-/// The bodies in a group (none for sketch and plane groups). In a placement (`scope` `o:<ids>`)
-/// they are the bodies that placement shows, under their placed names.
-pub fn group_bodies(app: &SolveApp, id: u64, scope: &str) -> Vec<String> {
+/// The bodies in a group (none for sketch and plane groups). In a placement (`placed`) they are
+/// the bodies that placement shows, under their placed names; `state` is the one `placed` was
+/// indexed from.
+fn group_bodies(app: &SolveApp, state: &solidcraft_engine::doc::ModelState, id: ObjectId, placed: Placed<'_>) -> Vec<String> {
     if find_group(app, id).is_none_or(|g| g.folder != "bodies") {
         return Vec::new();
     }
     // Only bodies the placed world holds: none when it cannot be placed, or the placement is gone.
     let world = crate::open_meshing::session_world(&app.session);
-    let mut bodies = crate::browser_search::group_world_bodies(&app.session, id, &scope_path(scope));
+    let mut bodies = crate::browser_search::group_world_bodies_placed(&app.session, state, id, placed);
     bodies.retain(|b| world.body(b).is_some());
     bodies
 }
 
 /// Whether a group, the groups inside it and every item in them all show. If they do, Alt-click
 /// on the group's eye and the group's menu hide them all. If not, they show them all (#26012).
-pub(crate) fn group_contents_shown(app: &SolveApp, id: u64, scope: &str) -> bool {
-    let doc = &app.session.doc;
+pub(crate) fn group_contents_shown(app: &SolveApp, id: ObjectId, scope: &str) -> bool {
     let path = scope_path(scope);
     let state = app.session.model.state();
     // In a placement, one index names every body (`WorldNames`), not a scan of the design each.
-    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(doc, &state));
-    let placed = names.as_ref().map(|names| (names, path.as_slice()));
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
+    group_contents_shown_placed(app, id, scope, names.as_ref().map(|names| (names, path.as_slice())))
+}
+
+/// [`group_contents_shown`] with the placement's names already indexed (`placed`).
+fn group_contents_shown_placed(app: &SolveApp, id: ObjectId, scope: &str, placed: Placed<'_>) -> bool {
+    let doc = &app.session.doc;
     doc.browser_groups
         .iter()
         .filter(|g| doc.group_within(g.id, id))
@@ -775,12 +786,7 @@ pub(crate) fn group_contents_shown(app: &SolveApp, id: u64, scope: &str) -> bool
 /// Whether a group's item shows itself (its own eye), by the key the group lists it under. In a
 /// placement (`placed`: the design's names and the placement's path) a body is the one that
 /// placement shows, under its placed name.
-fn group_item_shown(
-    app: &SolveApp,
-    g: &solidcraft_engine::doc::BrowserGroup,
-    key: &str,
-    placed: Option<(&solidcraft_engine::doc::WorldNames<'_>, &[u64])>,
-) -> bool {
+fn group_item_shown(app: &SolveApp, g: &solidcraft_engine::doc::BrowserGroup, key: &str, placed: Placed<'_>) -> bool {
     let v = &app.session.visibility;
     match (g.folder.as_str(), placed) {
         ("bodies", Some((names, path))) => !v.hidden_bodies.contains(&names.name(key, g.component, path)),
@@ -791,7 +797,7 @@ fn group_item_shown(
 }
 
 /// Show everything in a group, or hide it all when all of it shows, as one undo step (#26012).
-pub fn toggle_group_contents(app: &mut SolveApp, id: u64, scope: &str) {
+pub fn toggle_group_contents(app: &mut SolveApp, id: ObjectId, scope: &str) {
     let show = !group_contents_shown(app, id, scope);
     let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/g{id}")], "contents": true, "visible": show }));
 }
@@ -853,7 +859,7 @@ pub fn toggle_sketches_folder(app: &mut SolveApp, component: u64, scope: &str) {
     let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/sketches")], "contents": true, "visible": show }));
 }
 
-pub fn group_name(app: &SolveApp, id: u64) -> Option<String> {
+pub fn group_name(app: &SolveApp, id: ObjectId) -> Option<String> {
     find_group(app, id).map(|g| g.name.clone())
 }
 
@@ -875,7 +881,7 @@ pub(crate) fn scope_shows(app: &SolveApp, scope: &str, component: u64) -> bool {
 
 /// Paste on a Bodies or Sketches folder or group: copied (or cut) bodies, or copied sketches and
 /// features, go into its component (that placement), and into the group.
-fn paste_item(app: &SolveApp, component: u64, scope: &str, folder: &str, group: Option<u64>) -> Item {
+fn paste_item(app: &SolveApp, component: u64, scope: &str, folder: &str, group: Option<ObjectId>) -> Item {
     let mut item = Item::action("ui.paste", "Paste", "paste")
         .key(&crate::ui_kit::chord_label("Ctrl+V"))
         .with(json!({ "component": component, "path": scope_path(scope), "group": group, "folder": folder }));
@@ -884,7 +890,7 @@ fn paste_item(app: &SolveApp, component: u64, scope: &str, folder: &str, group: 
 }
 
 /// The menu of a group row.
-pub fn group_items(app: &SolveApp, id: u64, scope: &str) -> Vec<Item> {
+pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     let Some(g) = find_group(app, id) else { return Vec::new() };
     let mut v = Vec::new();
     // Paste beside Rename, as the clipboard sits beside Delete and Rename in every menu.
@@ -905,15 +911,20 @@ pub fn group_items(app: &SolveApp, id: u64, scope: &str) -> Vec<Item> {
         // The group itself: its items keep their own state.
         Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/g{id}") })),
     ]);
+    // One index of the design's names serves both the label and Isolate below.
+    let path = scope_path(scope);
+    let state = app.session.model.state();
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
+    let placed = names.as_ref().map(|names| (names, path.as_slice()));
     // Everything in the group at once; Alt-click on the group's eye does the same (#26012).
-    let label = if group_contents_shown(app, id, scope) { tr!("browser.group_contents_hide") } else { tr!("browser.group_contents_show") };
+    let label =
+        if group_contents_shown_placed(app, id, scope, placed) { tr!("browser.group_contents_hide") } else { tr!("browser.group_contents_show") };
     let mut contents = Item::action("ui.groupContentsVisible", label, "eye").with(json!({ "group": id, "scope": scope }));
     contents.tip = Some(tr!("browser.group_contents_tip").into());
     v.push(contents);
     if g.folder == "bodies" {
-        v.push(isolate_bodies_item(app, &group_bodies(app, id, scope)));
+        v.push(isolate_bodies_item(app, &group_bodies(app, &state, id, placed)));
     }
-    let path = scope_path(scope);
     let fold_params = if path.is_empty() { json!({ "group": id }) } else { json!({ "path": path, "group": id }) };
     v.push(Item::sep());
     v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
@@ -1096,10 +1107,10 @@ fn pick_folder(app: &mut SolveApp, key: &str) {
 
 /// The group whose row was clicked last (its key ends in `/g<id>`), while that pick still holds
 /// and the group exists: F2 renames it (#10005).
-pub(crate) fn picked_group(app: &SolveApp) -> Option<u64> {
+pub(crate) fn picked_group(app: &SolveApp) -> Option<ObjectId> {
     let pick = app.tree.picked_folder.as_ref().filter(|pick| pick.current(app))?;
     let id = pick.key.rsplit_once("/g")?.1.parse().ok()?;
-    find_group(app, id).map(|g| g.id)
+    find_group(app, ObjectId::numbered(id)).map(|g| g.id)
 }
 
 /// The saved view whose row was clicked last, while that pick holds and the view exists: F2
@@ -1147,7 +1158,7 @@ pub fn selection_group(app: &SolveApp, target: &Target) -> Option<Value> {
 
 /// The group holding an item in a component's folder, then the groups holding that one, out to the
 /// folder.
-fn group_chain(app: &SolveApp, component: u64, folder: &str, key: &str) -> Vec<u64> {
+fn group_chain(app: &SolveApp, component: u64, folder: &str, key: &str) -> Vec<ObjectId> {
     let doc = &app.session.doc;
     std::iter::successors(doc.group_of_item(component, folder, key).map(|g| g.id), |id| doc.browser_group(*id).and_then(|g| g.parent))
         .take(solidcraft_engine::doc::MAX_GROUP_NESTING + 1)
@@ -1161,12 +1172,12 @@ pub fn group_action(app: &mut SolveApp, action: &str, p: &Value) {
             let folder = p.get("folder").and_then(Value::as_str).unwrap_or("bodies");
             let comp = p.get("component").and_then(Value::as_u64).unwrap_or(0);
             let items = p.get("items").cloned().unwrap_or(json!([]));
-            let parent = p.get("parent").and_then(Value::as_u64);
+            let parent = p.get("parent").and_then(ObjectId::from_json);
             // The placement whose menu it was (`path`): its rows fold under its own key, `o:<ids>`.
             let path: Vec<u64> =
                 p.get("path").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
             if let Ok(r) = app.run("browser.group", json!({ "component": comp, "folder": folder, "items": items, "parent": parent }))
-                && let Some(g) = r.get("group").and_then(Value::as_u64)
+                && let Some(g) = r.get("group").and_then(ObjectId::from_json)
             {
                 // The new group shows open, in its open folder and group, under its placement's
                 // row and the placements above that one, which start closed (#27732).
@@ -2639,12 +2650,24 @@ fn occurrence_rows_inner(
     count_placement_row(|work| work.rows += 1);
     let (appearance, colour_bar, cut) =
         placement_paint(app, path, placement.component, &mut placement.hover_bodies, on_screen, rows.searching().is_some());
+    // A catalogue part adds its configuration after the placement name. Keep the instance
+    // number visible even when the Browser is too narrow for the name itself (#32770).
+    let keep_name_end = app.session.doc.parts.get(&placement.component).and_then(|part| {
+        let name = placement.name.as_str();
+        let (base, number) = name.rsplit_once(':')?;
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let start = base.rfind(part.size.trim()).unwrap_or(base.len());
+        Some((name, name.get(start..)?))
+    });
     let row = Row {
         depth,
         fold: folds.then_some(open),
         eye: Some(own_visible),
         icon: "component",
         label: &placement.label,
+        keep_name_end,
         swatch: appearance.swatch,
         colour_bar,
         secondary: &appearance.name,
@@ -3460,7 +3483,8 @@ pub const CANVASES: &str = "c0/canvases";
 
 /// The Canvases folder (reference images) with an eye per canvas.
 fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let mut canvases: Vec<(u64, String, bool, bool)> = app.session.doc.canvases.iter().map(|c| (c.id, c.name.clone(), c.visible, c.locked)).collect();
+    let mut canvases: Vec<(ObjectId, String, bool, bool)> =
+        app.session.doc.canvases.iter().map(|c| (c.id, c.name.clone(), c.visible, c.locked)).collect();
     let searching = app.tree.search.on();
     if let Some(hits) = app.tree.search.hits() {
         canvases.retain(|c| hits.canvas(c.0));
@@ -3557,7 +3581,7 @@ pub fn point_cloud_items(app: &SolveApp, id: u64) -> Vec<Item> {
 }
 
 /// The menu of a canvas.
-pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub fn canvas_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     let canvas = app.session.doc.canvases.iter().find(|c| c.id == id);
     // A locked canvas (#12310) is not moved, calibrated or deleted until it is unlocked.
     let locked = canvas.is_some_and(|c| c.locked);
@@ -3577,7 +3601,7 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // Show/Hide and Lock take the same canvases, locked ones with them.
     let set: Vec<_> = app.session.doc.canvases.iter().filter(|c| c.id == id || picked.contains(&id) && picked.contains(&c.id)).collect();
     let (show, lock) = (!set.iter().any(|c| c.visible), !set.iter().all(|c| c.locked));
-    let set: Vec<u64> = set.iter().map(|c| c.id).collect();
+    let set: Vec<ObjectId> = set.iter().map(|c| c.id).collect();
     vec![
         Item::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
         Item::action("ui.calibrateCanvas", "Calibrate", "measure").with(json!({ "canvas": id })).off_because(placed.clone()),
@@ -3600,7 +3624,7 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
 /// undo step. Tracing a region (#20798) takes one click on the image and a colour tolerance.
 #[derive(Clone, Debug)]
 pub struct CanvasPanel {
-    pub canvas: u64,
+    pub canvas: ObjectId,
     pub calibrate: bool,
     pub straighten: bool,
     /// Trace Region: a click on the image picks the region (`points`), then Trace runs
@@ -3630,7 +3654,7 @@ pub struct CanvasPanel {
 }
 
 impl CanvasPanel {
-    pub fn new(app: &SolveApp, canvas: u64, calibrate: bool) -> Self {
+    pub fn new(app: &SolveApp, canvas: ObjectId, calibrate: bool) -> Self {
         // Calibration starts from the image's left and right edge midpoints.
         let (a, b, d) = app
             .session
@@ -3660,12 +3684,12 @@ impl CanvasPanel {
     }
 
     /// The Straighten card: pick two points along an edge of the image, then the direction.
-    pub fn straighten(app: &SolveApp, canvas: u64) -> Self {
+    pub fn straighten(app: &SolveApp, canvas: ObjectId) -> Self {
         CanvasPanel { straighten: true, ..CanvasPanel::new(app, canvas, false) }
     }
 
     /// The Trace Region card: click the shape to trace, set the tolerance, then Trace.
-    pub fn trace(app: &SolveApp, canvas: u64) -> Self {
+    pub fn trace(app: &SolveApp, canvas: ObjectId) -> Self {
         CanvasPanel { trace: true, ..CanvasPanel::new(app, canvas, false) }
     }
 
@@ -3909,7 +3933,7 @@ struct ItemDrag {
     folder: &'static str,
     keys: Vec<String>,
     /// Groups dragged by their rows (alone: a drag carries items or groups).
-    groups: Vec<u64>,
+    groups: Vec<ObjectId>,
 }
 
 impl ItemDrag {
@@ -3958,7 +3982,7 @@ fn arrange(doc: &solidcraft_engine::doc::Document, comp: u64, folder: &str, pref
         comp: u64,
         folder: &str,
         prefix: &str,
-        id: u64,
+        id: ObjectId,
         left: usize,
         take: &mut dyn FnMut(&str) -> Option<Row>,
     ) -> Option<cache::Group> {
@@ -3976,7 +4000,7 @@ fn arrange(doc: &solidcraft_engine::doc::Document, comp: u64, folder: &str, pref
     }
     let order = doc.ordered_entries(comp, folder, None);
     // Groups first, so an item in a group is never also listed loose.
-    let mut groups: std::collections::HashMap<u64, cache::Group> = std::collections::HashMap::new();
+    let mut groups: std::collections::HashMap<ObjectId, cache::Group> = std::collections::HashMap::new();
     for e in &order {
         if let BrowserEntry::Group(id) = e {
             groups.extend(build(doc, comp, folder, prefix, *id, solidcraft_engine::doc::MAX_GROUP_NESTING, &mut take).map(|g| (*id, g)));
@@ -4022,6 +4046,15 @@ fn folder_label(folder: &str) -> &'static str {
         "sketches" => "Sketches",
         _ => "Construction",
     }
+}
+
+/// What an item's eye says while it is on but the folder or group `key` around it is hidden, so
+/// the item still isn't drawn (#31170).
+pub(crate) fn hidden_by_folder(app: &SolveApp, key: &str) -> String {
+    let last = key.rsplit_once('/').map_or(key, |(_, last)| last);
+    let group = last.strip_prefix('g').and_then(|id| id.parse::<u64>().ok()).and_then(|id| find_group(app, ObjectId::numbered(id)));
+    let folder = group.map_or_else(|| solidcraft_ui_text::tr_label(folder_label(last)), |g| g.name.as_str());
+    tr!("browser.hidden_by_folder", folder = folder)
 }
 
 fn folder_static(folder: &str) -> &'static str {
@@ -4192,7 +4225,7 @@ fn folder_level(
     fstatic: &'static str,
     prefix: &str,
     level: &[cache::Row],
-    holder: Option<u64>,
+    holder: Option<ObjectId>,
     depth: usize,
     top: &[BrowserEntry],
     faded: bool,
@@ -4377,7 +4410,7 @@ fn entry_row(
     folder: &'static str,
     e: &Entry,
     depth: usize,
-    group: Option<u64>,
+    group: Option<ObjectId>,
     top: &[BrowserEntry],
     // A placement or folder above is hidden: the row fades, its eye stays its own.
     parent_hidden: bool,
@@ -4419,6 +4452,10 @@ fn entry_row(
     let built_key = built_key.filter(|_| !built.is_empty());
     let (selected, mark) = acts.lit.row(app, e);
     let visible = e.is_visible(app);
+    let eye_note = (visible && parent_hidden && (comp == 0 || path.is_some()))
+        .then(|| app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path.unwrap_or(&[])), comp, folder, &e.key))
+        .flatten()
+        .map(|key| hidden_by_folder(app, &key));
     let locked = match &e.sel {
         Some(Sel::Body { name }) => app.session.visibility.locked_bodies.contains(name),
         _ => e.locked,
@@ -4469,6 +4506,7 @@ fn entry_row(
             depth,
             fold: pattern_key.map(|_| patterns_open).or(built_key.as_ref().map(|_| built_open)),
             eye: Some(visible),
+            eye_note: eye_note.as_deref(),
             icon: e.icon,
             kind_tip: e.tip,
             label: marked.as_deref().unwrap_or(&e.label),
@@ -4704,8 +4742,8 @@ enum DropAction {
         comp: u64,
         folder: &'static str,
         keys: Vec<String>,
-        groups: Vec<u64>,
-        group: Option<u64>,
+        groups: Vec<ObjectId>,
+        group: Option<ObjectId>,
         before: Option<BrowserEntry>,
     },
     /// Out of groups, in this order of the folder's top level.
@@ -4713,7 +4751,7 @@ enum DropAction {
         comp: u64,
         folder: &'static str,
         keys: Vec<String>,
-        groups: Vec<u64>,
+        groups: Vec<ObjectId>,
         order: Vec<BrowserEntry>,
     },
     /// Into another component (bodies and sketches), dropped on the row of the placement `path`:
@@ -4744,7 +4782,7 @@ fn entry_json(e: &BrowserEntry) -> Value {
 }
 
 /// Items (strings) and groups (numbers), as the browser commands take them.
-fn entries_json(keys: &[String], groups: &[u64]) -> Vec<Value> {
+fn entries_json(keys: &[String], groups: &[ObjectId]) -> Vec<Value> {
     keys.iter().map(|k| json!(k)).chain(groups.iter().map(|g| json!(g))).collect()
 }
 
@@ -4979,8 +5017,20 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 /// Yes while components were moved without capturing their positions, except for the commands
 /// that capture, revert or keep moving, and the ones that join, ground or unjoin parts: putting
 /// an assembly together moves parts, and asking at every joint only got in the way (#26617).
+///
+/// A command that only reads the design never asks (#31977); where a moved component sits makes
+/// no difference to it. That is one its specification declares read-only (Measure, Inspect
+/// Design), or an analysis or report: an `inspect.` command that adds no undo step (Zebra, Draft,
+/// Interference; Section adds one and asks), Component Properties and Check Contact. Other
+/// commands that add no undo step still ask: some end a mode that moved parts (Finish Assemble)
+/// or write the shown model out (Save, the exports).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
+    let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
+        spec.effect == solidcraft_engine::plugin::Effect::Read
+            || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
+    });
     app.session.has_uncaptured_positions()
+        && !reads
         && !matches!(
             what,
             "component.capture_position"

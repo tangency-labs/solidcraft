@@ -249,12 +249,6 @@ pub(super) fn outside_sheet(d: &Drawing, sheet: u64, shown: &SheetScene, cmd: &s
             }
         }
     }
-    // Each image's box is the picture the sheet paints for it.
-    for group in crate::drawing_pictures::groups(d, sheet) {
-        if group.items.iter().any(|item| matches!(item, Item::Picture(picture) if off(picture.rect))) {
-            out.push(off_paper(CheckedKind::Image, group.object));
-        }
-    }
     // By the record each names, as the check lists them; a view's two findings keep their order.
     out.sort_by_cached_key(|f| ids::decode(&f.object.id));
     Ok(out)
@@ -262,8 +256,7 @@ pub(super) fn outside_sheet(d: &Drawing, sheet: u64, shown: &SheetScene, cmd: &s
 
 /// How a finding names a sheet object of `kind`: the one map for every finding on the objects a sheet
 /// lists, so a kind added to the sheet is a compile error here, not a refusal at run time. None for
-/// what is painted with the sheet's border (the border, the title block and the images on it), which
-/// a finding names by its sheet or reads on its own.
+/// a border, title block or provenance mark, which isn't checked as a placed object.
 fn checked_kind(kind: ObjectKind) -> Option<CheckedKind> {
     match kind {
         ObjectKind::View => Some(CheckedKind::View),
@@ -281,8 +274,8 @@ fn checked_kind(kind: ObjectKind) -> Option<CheckedKind> {
         ObjectKind::FeatureFrame => Some(CheckedKind::FeatureFrame),
         ObjectKind::DatumFeature => Some(CheckedKind::DatumFeature),
         ObjectKind::PartsList | ObjectKind::RevisionTable => Some(CheckedKind::Table),
-        // Images are painted with the border and aren't among the objects: read on their own.
-        ObjectKind::SheetImage | ObjectKind::SheetBorder | ObjectKind::DrawingBorder | ObjectKind::TitleBlock | ObjectKind::Provenance => None,
+        ObjectKind::SheetImage => Some(CheckedKind::Image),
+        ObjectKind::SheetBorder | ObjectKind::DrawingBorder | ObjectKind::TitleBlock | ObjectKind::Provenance => None,
     }
 }
 

@@ -491,6 +491,18 @@ impl<'c> CornerLookup<'c> {
         }
     }
 
+    /// Not upstream (#32020): whether one of the table's corners is an End at `vertex`.
+    #[must_use]
+    pub fn end_at(&self, vertex: VertexId) -> bool {
+        self.table.is_some_and(|corners| {
+            corners.iter().any(|c| {
+                c.vertex == Some(vertex)
+                    && c.blend
+                        .is_some_and(crate::blend::blend_corner::BlendCorner::is_end)
+            })
+        })
+    }
+
     /// The corner `id` (`GetFilletCorner()`, dereferenced).
     ///
     /// # Errors
@@ -677,6 +689,10 @@ pub struct FilletVertex {
     /// (`side_edgeuse_across_end_face_run_on`); `None` where it took no such step. The End
     /// sends a rail end on N to the global merge.
     pub end_face_run_on: Option<EdgeuseId>,
+    /// Not upstream (#32020): the vertex at the far end of the side edge (or of the last of its
+    /// pieces, split by seams) the rail's search found no meeting on, where another End of the
+    /// blend stands: the two Ends face each other along that edge. `None` otherwise.
+    pub facing_end: Option<VertexId>,
 }
 
 impl FilletVertex {
@@ -693,6 +709,7 @@ impl FilletVertex {
             corner,
             tangent_end: false,
             end_face_run_on: None,
+            facing_end: None,
         }
     }
 
@@ -1926,7 +1943,7 @@ impl FilletBrep {
         orig_face: FaceId,
         new_face: FaceId,
     ) -> Result<()> {
-        self.update_split_face_apart_from(k, v, target, orig_face, new_face, None)
+        self.update_split_face_apart_from(k, v, target, orig_face, new_face, SplitHints::default())
     }
 
     /// [`Self::update_split_face`] with a proved box holding the split-off face: a
@@ -1940,12 +1957,12 @@ impl FilletBrep {
         target: &mut Brep,
         orig_face: FaceId,
         new_face: FaceId,
-        new_face_box: Option<&Extent3d>,
+        split: SplitHints<'_>,
     ) -> Result<()> {
         let pos = self.vertex_point(v)?;
         let fv = self.fillet_vertex_mut(v)?;
         let pc = &mut fv.point_class;
-        if let Some(new_box) = new_face_box {
+        if let Some(new_box) = split.new_face_box {
             let would_classify = pc.face_object() == Some(EntityRef::Face(orig_face))
                 || pc.face() == Some(EntityRef::Face(orig_face));
             if would_classify {
@@ -1958,7 +1975,8 @@ impl FilletBrep {
         let mut which_face: i32 = -1; // Unset. values: 0: neither Face; 1: 1st Face; 2: 2nd Face; 3: both.
 
         if pc.face_object() == Some(EntityRef::Face(orig_face)) {
-            which_face = classify_face_point(k, target, pos, orig_face, new_face)?;
+            which_face =
+                classify_face_point_in(k, target, pos, orig_face, new_face, split.domains)?;
             if which_face == 2 {
                 pc.set_class_object(PointClassType::Face, Some(EntityRef::Face(new_face)));
             }
@@ -1967,7 +1985,8 @@ impl FilletBrep {
         // It also has another Face pointer:
         if pc.face() == Some(EntityRef::Face(orig_face)) {
             if which_face < 0 {
-                which_face = classify_face_point(k, target, pos, orig_face, new_face)?;
+                which_face =
+                    classify_face_point_in(k, target, pos, orig_face, new_face, split.domains)?;
             }
             if which_face == 2 {
                 pc.set_face(Some(EntityRef::Face(new_face)));
@@ -3176,6 +3195,43 @@ fn point_3d_classify(
     }
 }
 
+/// What a split's updates know about it, kept for all its objects (#2811, #6478).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SplitHints<'a> {
+    /// A proved box holding the split-off face: an object farther than the zone tolerance
+    /// from it cannot lie on that face.
+    pub(crate) new_face_box: Option<&'a Extent3d>,
+    /// The split's two faces' UV domains, worked out at its first classification.
+    pub(crate) domains: Option<&'a FaceDomains>,
+}
+
+/// Each face's UV domain from its trim curves ([`uv_domain_from_uv_trim_curves`]), worked
+/// out once and kept for one split's updates. They do not change the two faces' trims (a
+/// classification makes any missing UV trim curve before it reads the domain, and a made one
+/// is not made again), so every later classification of the split would work out the same
+/// domain. On the pegboard of #6478 this was a pass over all edge uses of a face with hundreds
+/// of hole loops, about 12 times per split.
+#[derive(Default)]
+pub(crate) struct FaceDomains(std::cell::RefCell<Vec<(FaceId, Extent2d)>>);
+
+impl FaceDomains {
+    fn get(&self, k: &Kernel, brep: &mut Brep, face: FaceId) -> Result<Extent2d> {
+        if let Some(&(_, d)) = self.0.borrow().iter().find(|(f, _)| *f == face) {
+            return Ok(d);
+        }
+        let d = face_trim_domain(k, brep, face)?;
+        self.0.borrow_mut().push((face, d));
+        Ok(d)
+    }
+}
+
+/// The face's UV domain from its trim curves, as [`classify_face_point`] reads it.
+fn face_trim_domain(k: &Kernel, brep: &mut Brep, face: FaceId) -> Result<Extent2d> {
+    k.work_counters.add_face_trim_domain();
+    let domain = face2::uv_domain(brep, face)?;
+    uv_domain_from_uv_trim_curves(k, brep, face, domain)
+}
+
 /// `sm_ClassifyFacePoint`: which of two faces that were one face before a split
 /// contains `pos`: `0` neither, `1` `orig_face` only, `2` `new_face` only, `3` both.
 /// Both surfaces get a normalised point drop (success only inside the face's trimmed UV
@@ -3195,9 +3251,24 @@ pub fn classify_face_point(
     orig_face: FaceId,
     new_face: FaceId,
 ) -> Result<i32> {
+    classify_face_point_in(k, brep, pos, orig_face, new_face, None)
+}
+
+/// [`classify_face_point`] reading the faces' domains from `domains`, the ones its split
+/// already worked out (#6478).
+pub(crate) fn classify_face_point_in(
+    k: &Kernel,
+    brep: &mut Brep,
+    pos: Point3,
+    orig_face: FaceId,
+    new_face: FaceId,
+    domains: Option<&FaceDomains>,
+) -> Result<i32> {
     k.work_counters.add_fillet_split_face_classification();
-    let face_domain1 = face2::uv_domain(brep, orig_face)?;
-    let face_domain1 = uv_domain_from_uv_trim_curves(k, brep, orig_face, face_domain1)?;
+    let face_domain1 = match domains {
+        Some(d) => d.get(k, brep, orig_face)?,
+        None => face_trim_domain(k, brep, orig_face)?,
+    };
 
     // Use Normalize: it should be over the Face it's in, and don't bother finding the
     // closest approach if it's not.
@@ -3206,8 +3277,10 @@ pub fn classify_face_point(
         success1 = false;
     }
 
-    let face_domain2 = face2::uv_domain(brep, new_face)?;
-    let face_domain2 = uv_domain_from_uv_trim_curves(k, brep, new_face, face_domain2)?;
+    let face_domain2 = match domains {
+        Some(d) => d.get(k, brep, new_face)?,
+        None => face_trim_domain(k, brep, new_face)?,
+    };
 
     let (stat2, mut success2, uv2, gap2) = normalized_drop(k, brep, new_face, pos, &face_domain2)?;
     if success2 && !face_domain2.contains_point(uv2, 0.0) {
