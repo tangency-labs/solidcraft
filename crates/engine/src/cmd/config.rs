@@ -3566,4 +3566,72 @@ mod tests {
         assert_eq!(s.doc.text_params, before);
         assert_eq!(back["matches"], true, "{back}");
     }
+
+    /// #33421: switching through a dead-centre row (a 700 mm rod reaching y = 700 mm at 90°)
+    /// must not leave later rows stuck in conflict, and `config.rebuild_all` must give the same
+    /// answer regardless of which row is active.
+    #[test]
+    fn switching_through_dead_centre_row_matches_fresh_open_and_rebuild_all_is_history_independent() {
+        let make_rod = || {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "h", "expression": "0 mm"}));
+            run(&mut s, "component.create", json!({"name": "Base"}));
+            run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [-10, -10, -20]}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "component.create", json!({"name": "Rod"}));
+            run(&mut s, "solid.box", json!({"length": 700, "width": 10, "height": 10, "corner": [0, 0, 0]}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let base = s.doc.occurrence_of(s.doc.find_component("Base").unwrap()).unwrap().id;
+            run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+            run(&mut s, "joint.origin", json!({"name": "BasePivot", "occurrence": "Base", "face": [0, 0, 0]}));
+            run(&mut s, "joint.origin", json!({"name": "HeightPlane", "occurrence": "Base", "face": [0, 10, -10]}));
+            run(&mut s, "joint.origin", json!({"name": "RodPivot", "occurrence": "Rod", "point": [0, 0, 0]}));
+            run(&mut s, "joint.origin", json!({"name": "RodTip", "occurrence": "Rod", "point": [700, 0, 0]}));
+            run(&mut s, "joint.create", json!({"type": "revolute", "a": "BasePivot", "b": "RodPivot", "flip": true, "name": "pivot"}));
+            run(&mut s, "joint.create", json!({"type": "point_on_plane", "a": "HeightPlane", "b": "RodTip", "offset": "h - 10 mm", "name": "tip"}));
+            run(&mut s, "config.configure", json!({"params": ["h"]}));
+            for (name, val) in [("h300", "300 mm"), ("h690", "690 mm"), ("h700", "700 mm"), ("hm300", "-300 mm"), ("hm690", "-690 mm")] {
+                run(&mut s, "config.row", json!({"name": name, "values": {"h": val}}));
+            }
+            s
+        };
+        let rod_mat = |s: &Session| s.doc.occurrence_of(s.doc.find_component("Rod").unwrap()).unwrap().transform;
+        let same_mat = |a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-4);
+        let rows = ["Default", "h300", "h690", "h700", "hm300", "hm690"];
+        let base_json = make_rod().doc.to_json();
+        let mut fresh: std::collections::BTreeMap<&str, [[f64; 4]; 4]> = std::collections::BTreeMap::new();
+        for &row in &rows {
+            let mut f = Session::new(solidcraft_doc::Document::from_json(&base_json).unwrap());
+            let r = run(&mut f, "config.activate", json!({"row": row}));
+            assert_eq!(r["errors"], json!([]), "fresh {row}: {r}");
+            assert!(f.joint_issues().errors.is_empty() && f.joint_issues().conflicts.is_empty(), "fresh {row}: {:?}", f.joint_issues());
+            fresh.insert(row, rod_mat(&f));
+        }
+
+        // Switch through rows in a deterministic pseudo-random order that hits dead-centre `h700`
+        // repeatedly, and verify every switch resolves cleanly to the fresh-open placement.
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&base_json).unwrap());
+        let mut seed: u64 = 0x5EED_33421;
+        for step in 0..36 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let row = if step % 5 == 0 { "h700" } else { rows[(seed >> 33) as usize % rows.len()] };
+            let r = run(&mut s, "config.activate", json!({"row": row}));
+            assert_eq!(r["errors"], json!([]), "step {step} -> {row}: {r}");
+            assert!(s.joint_issues().errors.is_empty() && s.joint_issues().conflicts.is_empty(), "step {step} -> {row}: {:?}", s.joint_issues());
+            assert!(same_mat(&rod_mat(&s), &fresh[row]), "step {step} -> {row} diverged from fresh open");
+        }
+
+        // Even after saving at dead-centre `h700` and reopening, `config.rebuild_all` reports zero
+        // failures (matching `config.rebuild_all` started from `h300`), and switching away works.
+        run(&mut s, "config.activate", json!({"row": "h700"}));
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let all_from_700 = run(&mut reopened, "config.rebuild_all", json!({}));
+        assert_eq!(all_from_700["failed"], 0, "rebuild_all from h700: {all_from_700}");
+        let after_reopen = run(&mut reopened, "config.activate", json!({"row": "h300"}));
+        assert_eq!(after_reopen["errors"], json!([]), "reopened h700 -> h300: {after_reopen}");
+        assert!(reopened.joint_issues().errors.is_empty() && reopened.joint_issues().conflicts.is_empty(), "{:?}", reopened.joint_issues());
+        assert!(same_mat(&rod_mat(&reopened), &fresh["h300"]));
+        let all_from_300 = run(&mut reopened, "config.rebuild_all", json!({}));
+        assert_eq!(all_from_300["failed"], 0, "rebuild_all from h300: {all_from_300}");
+    }
 }

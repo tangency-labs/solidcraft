@@ -3766,6 +3766,9 @@ fn close_group(
 }
 
 /// `close_group` moving the values `vars` (and the held ones), at the loops' size `scale`.
+/// When closing from the current joint values fails with no held value moving (for example after
+/// visiting a dead-centre pose whose Jacobian vanishes, #33421), retry from a defined rest start
+/// before reporting a conflict.
 fn close_group_by(
     tree: &Tree,
     closing: &[u64],
@@ -3778,14 +3781,87 @@ fn close_group_by(
     vars: Vec<(u64, usize)>,
 ) -> Option<BTreeMap<(u64, usize), f64>> {
     let bounds = limit_bounds(tree, &vars);
+    let stored: Vec<f64> = vars.iter().map(|(id, i)| vals.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
+    if let Some(moved) = close_group_from(tree, closing, around, moves, asm, work, vals, scale, &vars, &bounds, &stored, false) {
+        return Some(moved);
+    }
+    if !moves.is_empty() || !work.left() {
+        return None;
+    }
+    let base_start: Vec<f64> = vars
+        .iter()
+        .zip(stored.iter().zip(&bounds))
+        .map(|((id, i), (&cur, &(lo, hi)))| {
+            let j = tree.joints.get(id);
+            let fallback = if j.is_some_and(|j| j.kind.is_relation()) { cur } else { 0.0 };
+            j.and_then(|j| j.captured.as_ref().or(j.base_values.as_ref()).and_then(|v| v.get(*i)).copied()).unwrap_or(fallback).max(lo).min(hi)
+        })
+        .collect();
+    let zero_start: Vec<f64> = vars
+        .iter()
+        .zip(stored.iter().zip(&bounds))
+        .map(|((id, _), (&cur, &(lo, hi)))| {
+            let v = if tree.joints.get(id).is_some_and(|j| j.kind.is_relation()) { cur } else { 0.0 };
+            v.max(lo).min(hi)
+        })
+        .collect();
+    let mid_start: Vec<f64> =
+        base_start.iter().zip(&bounds).map(|(&b, &(lo, hi))| if lo.is_finite() && hi.is_finite() { 0.5 * (lo + hi) } else { b }).collect();
+    let mut candidates: Vec<Vec<f64>> = Vec::with_capacity(5);
+    let mut push_unique = |cand: Vec<f64>| {
+        if cand != stored && !candidates.contains(&cand) {
+            candidates.push(cand);
+        }
+    };
+    push_unique(base_start.clone());
+    push_unique(zero_start);
+    push_unique(mid_start.clone());
+    for sign in [1.0_f64, -1.0_f64] {
+        let nudged: Vec<f64> = vars
+            .iter()
+            .zip(mid_start.iter().zip(&bounds))
+            .enumerate()
+            .map(|(k, ((id, i), (&b, &(lo, hi))))| {
+                let delta = if tree.joints.get(id).is_some_and(|j| j.kind.is_angle(*i)) { 0.25 } else { 0.05 * scale };
+                let w = 0.5 + (k as f64 * 0.618_034).fract();
+                (b + sign * delta * w).max(lo).min(hi)
+            })
+            .collect();
+        push_unique(nudged);
+    }
+    for cand in candidates {
+        if !work.left() {
+            break;
+        }
+        if let Some(moved) = close_group_from(tree, closing, around, moves, asm, work, vals, scale, &vars, &bounds, &cand, true) {
+            return Some(moved);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn close_group_from(
+    tree: &Tree,
+    closing: &[u64],
+    around: &BTreeSet<u64>,
+    moves: &[(u64, usize, f64, f64)],
+    asm: &Assembly,
+    work: &LoopWork,
+    vals: &mut Values,
+    scale: f64,
+    vars: &[(u64, usize)],
+    bounds: &[(f64, f64)],
+    stored: &[f64],
+    restarted: bool,
+) -> Option<BTreeMap<(u64, usize), f64>> {
     // Closer than the conflict check needs: 1e-7 mm, and turns of 1e-10 rad across the loop.
     let tol = (1e-10 * scale).min(1e-7);
-    let stored: Vec<f64> = vars.iter().map(|(id, i)| vals.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
     // A ball joint moves by a turn from where it starts, as in a reach (`BallTurn`), not by its
     // angles: at pitch 0, where a ball made as built starts, they can't tilt it about its x, and a
     // loop that needs that tilt can't move (#14852).
-    let balls = reach::ball_turns(tree, &vars, &stored, &bounds);
-    let (mut x0, mut free) = (stored, bounds.clone());
+    let balls = reach::ball_turns(tree, vars, stored, bounds);
+    let (mut x0, mut free) = (stored.to_vec(), bounds.to_vec());
     for k in balls.iter().flat_map(|b| b.at..b.at + 3) {
         if let (Some(x), Some(b)) = (x0.get_mut(k), free.get_mut(k)) {
             (*x, *b) = (0.0, (f64::NEG_INFINITY, f64::INFINITY));
@@ -3808,7 +3884,7 @@ fn close_group_by(
                 *slot = from + (to - from) * t;
             }
         }
-        for ((id, i), (v, (lo, hi))) in vars.iter().zip(values(x).iter().zip(&bounds)) {
+        for ((id, i), (v, (lo, hi))) in vars.iter().zip(values(x).iter().zip(bounds)) {
             if let Some(slot) = into.get_mut(id).and_then(|q| q.get_mut(*i)) {
                 *slot = v.max(*lo).min(*hi);
             }
@@ -3864,47 +3940,55 @@ fn close_group_by(
     };
     // Already closed, with no held value moving. (A moving one is followed all the way: a
     // rocker driven a full turn ends where it started, but can't get there.)
-    if moves.is_empty() && gaps(&x0, 1.0).is_some_and(|r| largest(&r) <= tol) {
+    let mut x = x0;
+    if !(moves.is_empty() && gaps(&x, 1.0).is_some_and(|r| largest(&r) <= tol)) {
+        // A loop open at the start closes first. One that comes only to within the conflict check
+        // (`close_within`) moves on as closed as it is; with nothing held moving, one that started
+        // that close is left as it is.
+        let start = largest(&gaps(&x, 0.0)?);
+        let loose = loose_gap(scale);
+        let tol = match close_within(&mut |x| gaps(x, 0.0), &mut x, &free, tol, loose)? {
+            t if t > tol && moves.is_empty() && start <= t => {
+                if !restarted {
+                    return Some(BTreeMap::new());
+                }
+                t
+            }
+            t => t,
+        };
+        let (mut t, mut dt) = (if moves.is_empty() { 1.0 } else { 0.0 }, first);
+        let mut at = effective(&x, t);
+        while t < 1.0 {
+            if dt < first * 1e-4 {
+                return None;
+            }
+            let t1 = (t + dt).min(1.0);
+            let mut trial = x.clone();
+            // Each step as closed as the start, or within the conflict check where the loop's gap
+            // grows as it moves (axes a hair out of parallel, #6211).
+            if close_within(&mut |x| gaps(x, t1), &mut trial, &free, tol, loose).is_some() {
+                // A step that moved some loop value too far (through a link and a limit, or close to
+                // a dead point) is taken again in halves.
+                let next = effective(&trial, t1);
+                if stride(&at, &next) > 2.0 {
+                    dt *= 0.5;
+                    continue;
+                }
+                (x, t, dt, at) = (trial, t1, (dt * 2.0).min(first), next);
+            } else if !work.left() {
+                return None;
+            } else {
+                dt *= 0.5;
+            }
+        }
+        if largest(&gaps(&x, 1.0)?) > tol.max(loose) {
+            return None;
+        }
+    } else if !restarted {
         return Some(BTreeMap::new());
     }
-    // A loop open at the start closes first. One that comes only to within the conflict check
-    // (`close_within`) moves on as closed as it is; with nothing held moving, one that started
-    // that close is left as it is.
-    let mut x = x0;
-    let start = largest(&gaps(&x, 0.0)?);
-    let loose = loose_gap(scale);
-    let tol = match close_within(&mut |x| gaps(x, 0.0), &mut x, &free, tol, loose)? {
-        t if t > tol && moves.is_empty() && start <= t => return Some(BTreeMap::new()),
-        t => t,
-    };
-    let (mut t, mut dt) = (if moves.is_empty() { 1.0 } else { 0.0 }, first);
-    let mut at = effective(&x, t);
-    while t < 1.0 {
-        if dt < first * 1e-4 {
-            return None;
-        }
-        let t1 = (t + dt).min(1.0);
-        let mut trial = x.clone();
-        // Each step as closed as the start, or within the conflict check where the loop's gap
-        // grows as it moves (axes a hair out of parallel, #6211).
-        if close_within(&mut |x| gaps(x, t1), &mut trial, &free, tol, loose).is_some() {
-            // A step that moved some loop value too far (through a link and a limit, or close to
-            // a dead point) is taken again in halves.
-            let next = effective(&trial, t1);
-            if stride(&at, &next) > 2.0 {
-                dt *= 0.5;
-                continue;
-            }
-            (x, t, dt, at) = (trial, t1, (dt * 2.0).min(first), next);
-        } else if !work.left() {
-            return None;
-        } else {
-            dt *= 0.5;
-        }
-    }
-    if largest(&gaps(&x, 1.0)?) > tol.max(loose) {
-        return None;
-    }
+    drop(gaps);
+    place(&mut placing, &x, 1.0);
     // The values that changed from what is stored.
     let moved = vars
         .iter()
@@ -4224,6 +4308,121 @@ fn held_why(j: &Joint, grounded: impl Fn(u64) -> bool, named: impl Fn(u64) -> Op
     let name = |o: u64| if o == 0 { "the root".to_string() } else { named(o).unwrap_or_else(|| o.to_string()) };
     let held = if a == 0 || b == 0 { "held in place" } else { "grounded" };
     Some(format!("both its parts are {held} ({}, {}), so it can move neither", name(a), name(b)))
+}
+
+/// Reset the free (non-expression) DOF values of non-relation joints that belong to a closed
+/// kinematic loop back to their defined start (`captured`, `base_values`, or `0.0`, clamped to
+/// limits), leaving open-tree joints and relation slack DOFs untouched. Used before solving a
+/// configuration row so closed loops always converge to the same branch as a fresh open even after
+/// visiting a dead-centre pose (#33421).
+pub fn reset_loop_joints_to_start(doc: &mut Document) {
+    let grounded: BTreeSet<u64> = doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect();
+    let node = |occ: u64| if occ == 0 || grounded.contains(&occ) { 0 } else { occ };
+    let active: Vec<(u64, u64, u64)> =
+        doc.assembly.joints.iter().filter(|j| !j.suppressed).map(|j| (j.id, node(j.a.occurrence), node(j.b.occurrence))).collect();
+    let rigid = doc.rigid_group_joints();
+    let mut adj: BTreeMap<u64, Vec<(u64, usize)>> = BTreeMap::new();
+    let mut edge_count = 0usize;
+    for &(_, u, v) in &active {
+        let e = edge_count;
+        edge_count += 1;
+        adj.entry(u).or_default().push((v, e));
+        adj.entry(v).or_default().push((u, e));
+    }
+    for j in &rigid {
+        if j.suppressed {
+            continue;
+        }
+        let (u, v) = (node(j.a.occurrence), node(j.b.occurrence));
+        let e = edge_count;
+        edge_count += 1;
+        adj.entry(u).or_default().push((v, e));
+        adj.entry(v).or_default().push((u, e));
+    }
+    // Tarjan bridge-finding with parent-edge tracking (handles parallel edges between two parts).
+    let mut disc: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut low: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut bridges: BTreeSet<usize> = BTreeSet::new();
+    let mut timer = 0usize;
+    fn dfs(
+        u: u64,
+        parent_edge: Option<usize>,
+        adj: &BTreeMap<u64, Vec<(u64, usize)>>,
+        disc: &mut BTreeMap<u64, usize>,
+        low: &mut BTreeMap<u64, usize>,
+        bridges: &mut BTreeSet<usize>,
+        timer: &mut usize,
+    ) {
+        let d = *timer;
+        *timer += 1;
+        disc.insert(u, d);
+        low.insert(u, d);
+        if let Some(neighbors) = adj.get(&u) {
+            for &(v, e) in neighbors {
+                if Some(e) == parent_edge {
+                    continue;
+                }
+                if let Some(&dv) = disc.get(&v) {
+                    if let Some(lu) = low.get_mut(&u) {
+                        *lu = (*lu).min(dv);
+                    }
+                } else {
+                    dfs(v, Some(e), adj, disc, low, bridges, timer);
+                    let lv = low.get(&v).copied().unwrap_or(d);
+                    if let Some(lu) = low.get_mut(&u) {
+                        *lu = (*lu).min(lv);
+                    }
+                    if lv > d {
+                        bridges.insert(e);
+                    }
+                }
+            }
+        }
+    }
+    let nodes: Vec<u64> = adj.keys().copied().collect();
+    for u in nodes {
+        if !disc.contains_key(&u) {
+            dfs(u, None, &adj, &mut disc, &mut low, &mut bridges, &mut timer);
+        }
+    }
+    let mut loop_ids: BTreeSet<u64> = active.iter().enumerate().filter(|(e, _)| !bridges.contains(e)).map(|(_, &(id, _, _))| id).collect();
+    // Propagate across motion links touching any loop joint.
+    for _ in 0..doc.assembly.links.len() {
+        let mut added = false;
+        for link in &doc.assembly.links {
+            if loop_ids.contains(&link.a) && loop_ids.insert(link.b) {
+                added = true;
+            }
+            if loop_ids.contains(&link.b) && loop_ids.insert(link.a) {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    for joint in &mut doc.assembly.joints {
+        if !loop_ids.contains(&joint.id) || joint.kind.is_relation() {
+            continue;
+        }
+        let dofs = joint.kind.dofs().len();
+        if joint.values.len() < dofs {
+            joint.values.resize(dofs, 0.0);
+        }
+        let base = joint.captured.as_ref().or(joint.base_values.as_ref());
+        for i in 0..dofs {
+            if joint.exprs.values.get(i).and_then(|e| e.as_deref()).is_some() {
+                continue;
+            }
+            let mut v = base.and_then(|vals| vals.get(i)).copied().unwrap_or(0.0);
+            if let Some(Some((lo, hi))) = joint.limits.get(i) {
+                v = v.max(*lo).min(*hi);
+            }
+            if let Some(slot) = joint.values.get_mut(i) {
+                *slot = v;
+            }
+        }
+    }
 }
 
 /// Place occurrences from the joint graph.
