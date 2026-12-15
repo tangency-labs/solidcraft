@@ -7,6 +7,7 @@ use solidcraft_sketch::Sketch;
 
 use crate::construct::{AxisDef, GeoRef, PointDef};
 use crate::expr::{self, Expr, Kind};
+use crate::ids::ObjectId;
 use crate::names::{BodyName, FeatureId, SketchId, copy_name};
 use crate::points::{Dir, FacePick, Position};
 use crate::{DocError, Result};
@@ -3834,6 +3835,9 @@ pub enum FeatureKind {
     /// `carry_holes`: holes through both faces stay holes, those no wider than
     /// `suppress_holes_below` filled; `stitch`: one surface body sewn where sheets meet, else one
     /// per sheet (and per piece of a sheet a joint cut in pieces); `remove_original` takes the solid away.
+    /// `tolerance`: how far a freeform wall's sheet may lie from its true mid-surface (#24360);
+    /// `None`, each wall's default (1% of its thickness, at most 0.05 mm). Flat and round walls'
+    /// sheets are exact and do not read it.
     SurfaceMidsurface {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
@@ -3854,6 +3858,9 @@ pub enum FeatureKind {
         stitch: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         remove_original: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Tolerance")]
+        tolerance: Option<Expr>,
     },
     /// A strip of ruled surface `distance` wide hanging off the chain of `body`'s edges through
     /// `edges`, as a new surface body: along `mode` (`angle` from `direction`, or from the
@@ -7272,27 +7279,75 @@ pub struct NamedSelection {
 /// component, by key (body name, or the feature id of a sketch or construction plane).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BrowserGroup {
-    pub id: u64,
+    #[serde(deserialize_with = "read_numbered_group_id")]
+    pub id: ObjectId,
     pub name: String,
     #[serde(default)]
     pub component: u64,
     pub folder: String,
     /// The group that holds this one; `None` is the top level of its folder.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_numbered_group_parent")]
+    pub parent: Option<ObjectId>,
     /// The group's items and child groups in display order. A child group missing here still
     /// belongs to it (its `parent` says so) and is listed after the ones that are here.
     #[serde(default)]
     pub items: Vec<BrowserEntry>,
 }
 
+// A browser group's id and parent load only as whole numbers, as before groups held an ObjectId.
+// An order list tells a group from an item by the JSON type alone, so a group with a text id would
+// read back as an item after a save. This refusal stays until group entries have a saved form that
+// keeps their kind (#1017, the stage that gives groups random ids).
+fn read_numbered_group_id<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<ObjectId, D::Error> {
+    u64::deserialize(d).map(ObjectId::numbered)
+}
+
+fn read_numbered_group_parent<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<ObjectId>, D::Error> {
+    Option::<u64>::deserialize(d).map(|parent| parent.map(ObjectId::numbered))
+}
+
 /// One line of a browser order list: a group (a number in a saved design) or an item (a string:
 /// an item key or body name, so a body named `"1"` never clashes with group 1).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(untagged)]
 pub enum BrowserEntry {
-    Group(u64),
+    Group(ObjectId),
     Item(String),
+}
+
+/// A JSON number is a group and a string is an item, whatever the string holds: a body named
+/// with an id's 26 characters stays an item.
+impl<'de> Deserialize<'de> for BrowserEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<BrowserEntry, D::Error> {
+        d.deserialize_any(BrowserEntryVisitor)
+    }
+}
+
+/// Reads a [`BrowserEntry`]: a whole number or a string.
+struct BrowserEntryVisitor;
+
+impl serde::de::Visitor<'_> for BrowserEntryVisitor {
+    type Value = BrowserEntry;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a group's id (a whole number) or an item's key (a string)")
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, number: u64) -> std::result::Result<BrowserEntry, E> {
+        Ok(BrowserEntry::Group(ObjectId::numbered(number)))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, number: i64) -> std::result::Result<BrowserEntry, E> {
+        u64::try_from(number).map(|n| BrowserEntry::Group(ObjectId::numbered(n))).map_err(|_| E::custom("a group's id is not negative"))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> std::result::Result<BrowserEntry, E> {
+        Ok(BrowserEntry::Item(key.to_string()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, key: String) -> std::result::Result<BrowserEntry, E> {
+        Ok(BrowserEntry::Item(key))
+    }
 }
 
 impl From<&str> for BrowserEntry {
@@ -7345,11 +7400,11 @@ impl BrowserGroup {
 /// A saved history folder. Folders may nest; each feature or joint belongs to at most one folder.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimelineGroup {
-    pub id: u64,
+    pub id: ObjectId,
     pub name: String,
     /// The containing feature folder. `None` places the folder at the timeline root.
     #[serde(default)]
-    pub parent: Option<u64>,
+    pub parent: Option<ObjectId>,
     #[serde(default)]
     pub features: Vec<u64>,
     /// Joints stored in this timeline folder.
@@ -7359,7 +7414,7 @@ pub struct TimelineGroup {
 
 /// The first feature-history folder whose own and nested features do not form one
 /// uninterrupted run in the timeline.
-pub fn non_contiguous_timeline_group(features: &[Feature], groups: &[TimelineGroup]) -> Option<u64> {
+pub fn non_contiguous_timeline_group(features: &[Feature], groups: &[TimelineGroup]) -> Option<ObjectId> {
     let positions: std::collections::BTreeMap<u64, usize> = features.iter().enumerate().map(|(index, feature)| (feature.id, index)).collect();
     let mut stats = std::collections::BTreeMap::new();
     let mut children = std::collections::BTreeMap::new();
@@ -7379,8 +7434,8 @@ pub fn non_contiguous_timeline_group(features: &[Feature], groups: &[TimelineGro
             *child_count = child_count.saturating_add(1);
         }
     }
-    let parents: std::collections::BTreeMap<u64, Option<u64>> = groups.iter().map(|group| (group.id, group.parent)).collect();
-    let mut pending: Vec<u64> = groups.iter().filter(|group| children.get(&group.id) == Some(&0)).map(|group| group.id).collect();
+    let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> = groups.iter().map(|group| (group.id, group.parent)).collect();
+    let mut pending: Vec<ObjectId> = groups.iter().filter(|group| children.get(&group.id) == Some(&0)).map(|group| group.id).collect();
     while let Some(id) = pending.pop() {
         let (count, first, last) = stats.get(&id).copied().unwrap_or_default();
         if count > 0 && last.saturating_sub(first).saturating_add(1) != count {
@@ -7426,8 +7481,8 @@ impl Document {
         let largest = self
             .browser_groups
             .iter()
-            .map(|g| g.id)
-            .chain(self.timeline_groups.iter().map(|g| g.id))
+            .filter_map(|g| g.id.number())
+            .chain(self.timeline_groups.iter().filter_map(|g| g.id.number()))
             .chain(self.canvases.iter().map(|c| c.id))
             .chain(self.point_clouds.iter().map(|c| c.id))
             .chain(self.notes.iter().map(|n| n.id))
@@ -7456,8 +7511,8 @@ impl Document {
     /// A new design object's id: the one function that makes one. Today it is the numbered id
     /// [`Self::allocate_id`] reserves, so files and replies stay as they were; stage 4 of #1017
     /// makes it random.
-    pub fn new_object_id(&mut self) -> Result<crate::ids::ObjectId> {
-        Ok(crate::ids::ObjectId::numbered(self.allocate_id()?))
+    pub fn new_object_id(&mut self) -> Result<ObjectId> {
+        Ok(ObjectId::numbered(self.allocate_id()?))
     }
 
     /// The id [`Self::allocate_model_id`] gives next, reserving nothing.
@@ -8766,11 +8821,12 @@ impl Document {
 
     /// The deepest timeline folder spanning the insertion slot between `marker - 1` and
     /// `marker`. A slot at a folder's outer boundary is not inside that folder.
-    fn timeline_group_at_insertion(&self, marker: usize) -> Option<u64> {
+    fn timeline_group_at_insertion(&self, marker: usize) -> Option<ObjectId> {
         let before = self.features.get(marker.checked_sub(1)?)?.id;
         let after = self.features.get(marker)?.id;
         let direct = |feature| self.timeline_groups.iter().find(|group| group.features.contains(&feature)).map(|group| group.id);
-        let parents: std::collections::BTreeMap<u64, Option<u64>> = self.timeline_groups.iter().map(|group| (group.id, group.parent)).collect();
+        let parents: std::collections::BTreeMap<ObjectId, Option<ObjectId>> =
+            self.timeline_groups.iter().map(|group| (group.id, group.parent)).collect();
 
         let mut before_ancestors = std::collections::BTreeSet::new();
         let mut current = direct(before);
