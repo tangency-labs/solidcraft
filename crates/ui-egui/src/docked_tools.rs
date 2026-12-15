@@ -17,11 +17,14 @@ pub struct ToolCall {
     pub arguments: Value,
     /// The folders the agent's files are kept to; `None`: anywhere.
     pub roots: Option<Vec<String>>,
+    /// How long the caller waits for the answer: past it the call fails as timed out.
+    pub timeout: std::time::Duration,
     /// Gets how the call ended, once, from any thread.
     pub answer: Box<dyn FnOnce(Ended) + Send>,
     /// Takes how far the call is, from any thread.
     pub progress: Box<dyn Fn(Progress) + Send + Sync>,
-    /// Set when the caller asks the call to stop; it still answers.
+    /// Set when the caller asks the call to stop: it answers whether it stopped, or, past the
+    /// provider's grace, as cancelled.
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -135,6 +138,7 @@ mod tests {
         let call = calls.lock().unwrap().pop().unwrap();
         assert_eq!((call.name.as_str(), &call.arguments), ("execute", &json!({"command": "solve.run"})));
         assert!(call.roots.as_ref().is_some_and(|roots| !roots.is_empty()), "{:?}", call.roots);
+        assert_eq!(call.timeout, solidcraft_control::LONG_WAIT, "no timeout_ms: the control channel's ceiling");
         (call.progress)(Progress { done: 120.0, total: Some(400.0), message: Some("Iteration 120".into()) });
         assert_eq!(req.ticket.progress().map(|p| (p.done, p.total)), Some((120.0, Some(400.0))));
         assert_eq!(req.ticket.cancel(), Cancel::Asked);

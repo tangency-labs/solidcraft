@@ -487,13 +487,16 @@ pub(crate) struct AssistantReset {
     pub agent: Option<String>,
 }
 
-/// `mcp.docked.call {app, name, arguments?}`: tool `name` of the docked app `app`.
+/// `mcp.docked.call {app, name, arguments?, timeout_ms?}`: tool `name` of the docked app `app`.
 #[derive(Deserialize)]
 pub(crate) struct DockedCall {
     pub app: String,
     pub name: String,
     #[serde(default)]
     pub arguments: Value,
+    /// How long the caller waits; the control channel's ceiling when absent.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 /// `assistant.wait {document?, documents?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
