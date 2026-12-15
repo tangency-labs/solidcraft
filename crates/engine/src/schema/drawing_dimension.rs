@@ -569,8 +569,8 @@ pub struct AddParams {
     pub tolerance: Option<ToleranceParam>,
     /// Where its text's centre goes, in paper mm from the sheet's lower-left corner, as edit's drag
     /// takes it: it sets `offset_mm` and `text`, so the Dimension tool places a new one where the
-    /// pointer is. A `cylinder`'s line can run across it between its ends; a `faces` or
-    /// `silhouettes` dimension's drag refuses a line between the measured ends.
+    /// pointer is. For `cylinder`, `faces` and `silhouettes` dimensions, a line between the
+    /// measured ends runs across them there.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub text_to_mm: Option<Point2>,
@@ -655,8 +655,8 @@ pub struct DimensionSet {
     #[schemars(with = "bool")]
     pub diameter: Option<bool>,
     /// A drag: where the text's centre goes, in paper mm from the sheet's lower-left corner. It sets
-    /// `offset_mm` and `text`. A `cylinder`'s line can run across it between its ends; a `faces` or
-    /// `silhouettes` dimension's drag refuses a line between the measured ends.
+    /// `offset_mm` and `text`. For `cylinder`, `faces` and `silhouettes` dimensions, a line between the
+    /// measured ends runs across them there.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub text_to_mm: Option<Point2>,

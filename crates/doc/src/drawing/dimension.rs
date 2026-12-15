@@ -343,7 +343,7 @@ pub struct Dimension {
     /// drawing ([`Drawing::showing`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_model: Option<ModelDimension>,
-    /// A cylinder's dimension line across the cylinder, between its two silhouettes (#24363): its
+    /// A cylinder's, silhouettes' or faces' dimension line across them, between their two ends (#24363): its
     /// distance in paper millimetres along them from the lower of their ends across the line, in the
     /// view's own axes. With it, `offset_mm` is kept but unused while the line lies between the
     /// ends; once the model leaves it outside them, the dimension is laid out by `offset_mm` as
@@ -565,9 +565,11 @@ impl Drawing {
         };
         require(is_paper_coordinate(d.offset_mm) && text, off_paper)?;
         require(d.between_mm.is_none_or(|b| b >= 0.0 && is_paper_coordinate(b)), off_paper)?;
-        require(d.between_mm.is_none() || matches!(d.kind, DimensionKind::Cylinder { .. }), || {
-            "only a cylinder's line can run between its ends".to_owned()
-        })?;
+        require(
+            d.between_mm.is_none()
+                || matches!(d.kind, DimensionKind::Cylinder { .. } | DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. }),
+            || "only a cylinder's, silhouettes' or faces' line can run between its ends".to_owned(),
+        )?;
         require(d.decimals <= MAX_DECIMALS, || format!("it shows at most {MAX_DECIMALS} decimals"))?;
         require(d.text_height.is_none_or(|height| super::TEXT_HEIGHT_MM.contains(&height)), || {
             format!("its text height is {} to {} mm", super::TEXT_HEIGHT_MM.start(), super::TEXT_HEIGHT_MM.end())

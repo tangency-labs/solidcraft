@@ -4430,8 +4430,7 @@ fn a_drag_lands_where_an_exploded_view_draws_it() {
 }
 
 /// A drag with no place to put the dimension is refused, in words that say why, and the drawing and its
-/// undo steps are as they were: a chain's text (each sits on its member); a line between the side faces'
-/// ends (no offset draws it there); a drag with the fields it sets, or two drags; a point that puts the
+/// undo steps are as they were: a chain's text (each sits on its member); a drag with the fields it sets, or two drags; a point that puts the
 /// text or the line off the paper; a dimension whose view the sheet can't draw (shaded with lines); and
 /// one that lost its edge.
 #[test]
@@ -4439,7 +4438,6 @@ fn a_drag_that_cant_place_is_refused_and_changes_nothing() {
     let (mut s, view) = front_view();
     let length = add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}))["dimension"].clone();
     let chain = add(&mut s, view, json!({"chain": {"points": [[0, 0, 0], [80, 0, 0], [80, 0, 30]]}}))["dimension"].clone();
-    let faces = add(&mut s, view, json!({"faces": {"a": [0, 20, 15], "b": [80, 20, 15]}}))["dimension"].clone();
     let baseline = json!({"baseline": {"origin": [0, 0, 0], "targets": [[80, 0, 0], [80, 0, 30]], "direction": "horizontal"}});
     let set = add(&mut s, view, baseline)["dimension"].clone();
     fn refuses(s: &mut Session, cases: &[(&Value, Value, &str)]) {
@@ -4455,7 +4453,6 @@ fn a_drag_that_cant_place_is_refused_and_changes_nothing() {
         &mut s,
         &[
             (&chain, json!({"text_to_mm": [200, 190]}), "a chain's or a set's texts sit on their members"),
-            (&faces, json!({"line_through_mm": [200, 150]}), "the dimension line cannot be placed between the measured ends. Place it past an end."),
             (&set, json!({"line_through_mm": [200, 150]}), "outside what it measures"),
             (&set, json!({"text_to_mm": [200, 120]}), "a chain's or a set's texts sit on their members"),
             (&length, json!({"text_to_mm": [200, 190], "text": "centred"}), "a drag sets `offset_mm` and `text` itself"),
@@ -4823,17 +4820,20 @@ fn a_cylinders_drag_on_undrawn_or_invalid_section_is_refused() {
 /// A cylinder's diameter line can run across the cylinder, between its two silhouettes (#24363): a
 /// `line_through_mm` or `text_to_mm` between the ends of a boss or a bore on a full section view is
 /// taken in `add` and `edit`, draws the line at that place with no extension lines and the arrows
-/// inside, reads the same diameter, and a later drag past an end puts it back to the usual place.
+/// inside, reads the same diameter, and a later drag past an end, or an `offset_mm`, puts it back to
+/// the usual place. A text dragged there sits where it was dragged, and one so near an end that its
+/// lift would carry the line past it puts the line at the nearest place inside. Undo and redo keep it.
 #[test]
 fn a_cylinders_line_can_run_across_it_between_its_ends() {
     let (mut s, _, _, section, on_boss, on_bore) = sectioned_cylinder_views();
     let sec = ids::encode(section);
     // The boss's line is vertical across it (x 310 to 330), the bore's horizontal (y 130 to 160).
     let cases = [
-        (on_boss, 10.0, "Ø10.00", [320.0, 145.0], [322.0, 145.0], [380.0, 145.0]),
-        (on_bore, 12.0, "Ø12.00", [260.0, 145.0], [260.0, 147.0], [260.0, 200.0]),
+        (on_boss, 10.0, "Ø10.00", [320.0, 145.0], [322.0, 145.0], [380.0, 145.0], [[310.2, 150.0], [329.8, 150.0]]),
+        (on_bore, 12.0, "Ø12.00", [260.0, 145.0], [260.0, 147.0], [260.0, 200.0], [[260.0, 130.2], [260.0, 159.8]]),
     ];
-    for (face, value, text, at, nudged, past_end) in cases {
+    let saved = |s: &mut Session, id: &Value| run(s, INSPECT, json!({"dimension": id}))["record"]["between_mm"].clone();
+    for (face, value, text, at, nudged, past_end, near_ends) in cases {
         let kind = json!({"cylinder": {"face": face}});
         let added = run(&mut s, ADD, json!({"view": sec, "kind": kind, "line_through_mm": at}));
         reads(&added, value, text);
@@ -4843,20 +4843,63 @@ fn a_cylinders_line_can_run_across_it_between_its_ends() {
         assert!(!layout_arrows(&added).is_empty(), "{added}");
         let reread = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
         assert_eq!(layout_lines(&reread, "dimension_lines"), lines, "saved: {reread}");
+        let first = saved(&mut s, &added["dimension"]);
+        assert!(first.is_number(), "{reread}");
 
-        // The text dragged along the line's side moves the line with it.
+        // The line dragged along moves with it, and undo and redo keep each place.
         let (changed, moved) = drag_to(&mut s, &added, json!({"line_through_mm": nudged}));
         assert!(changed.as_array().unwrap().contains(&json!("between_mm")), "{changed}");
-        let moved = layout_lines(&moved, "dimension_lines");
-        assert!(moved.iter().all(|l| off_the_line(l, Vec2::from(nudged)) < 1e-9), "{moved:?}");
-        let (_, texted) = drag_to(&mut s, &added, json!({"text_to_mm": [at[0], 150.0]}));
-        reads(&texted, value, text);
+        let moved_lines = layout_lines(&moved, "dimension_lines");
+        assert!(moved_lines.iter().all(|l| off_the_line(l, Vec2::from(nudged)) < 1e-9), "{moved_lines:?}");
+        let second = saved(&mut s, &added["dimension"]);
+        assert_ne!(second, first);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(saved(&mut s, &added["dimension"]), first, "undone");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(saved(&mut s, &added["dimension"]), second, "redone");
 
-        // Past an end it is the usual dimension again.
+        // A text dragged between the ends sits where it was dragged: the line is placed less its lift.
+        let text_at = [at[0], 150.0];
+        let (changed, texted) = drag_to(&mut s, &added, json!({"text_to_mm": text_at}));
+        assert!(changed.as_array().unwrap().contains(&json!("text")), "{changed}");
+        reads(&texted, value, text);
+        assert!(box_centre(&texted).dist(Vec2::from(text_at)) < 1e-9, "{texted}");
+        assert!(layout_lines(&texted, "extension_lines").is_empty(), "{texted}");
+
+        // So near an end that the lift carries the line past it: still placed, inside.
+        for near in near_ends {
+            let (_, read) = drag_to(&mut s, &added, json!({"text_to_mm": near}));
+            reads(&read, value, text);
+            assert!(layout_lines(&read, "extension_lines").is_empty(), "{near:?}: {read}");
+            assert!(saved(&mut s, &added["dimension"]).is_number(), "{near:?}: {read}");
+        }
+
+        // An offset puts it back to the usual line, and so does a drag past an end.
+        let (changed, usual) = drag_to(&mut s, &added, json!({"offset_mm": 7.0}));
+        assert!(changed.as_array().unwrap().contains(&json!("between_mm")), "{changed}");
+        assert!(saved(&mut s, &added["dimension"]).is_null() && !layout_lines(&usual, "extension_lines").is_empty(), "{usual}");
+        drag_to(&mut s, &added, json!({"line_through_mm": at}));
+        assert!(saved(&mut s, &added["dimension"]).is_number());
         let (changed, past) = drag_to(&mut s, &added, json!({"line_through_mm": past_end}));
         assert!(changed.as_array().unwrap().contains(&json!("between_mm")), "{changed}");
-        assert!(!layout_lines(&past, "extension_lines").is_empty(), "{past}");
+        assert!(saved(&mut s, &added["dimension"]).is_null() && !layout_lines(&past, "extension_lines").is_empty(), "{past}");
     }
+}
+
+/// Two faces' line can run between them too (#24363): dragged to the middle of a box's side faces, the
+/// dimension reads their distance with its line across the box and no extension lines.
+#[test]
+fn a_faces_line_can_run_between_the_faces() {
+    let (mut s, view) = front_view();
+    let kind = json!({"faces": {"a": [0, 20, 15], "b": [80, 20, 15]}});
+    let added = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": kind, "line_through_mm": [200, 150]}));
+    reads(&added, 80.0, "80.00");
+    assert!(layout_lines(&added, "extension_lines").is_empty(), "{added}");
+    let lines = layout_lines(&added, "dimension_lines");
+    assert!(!lines.is_empty() && lines.iter().all(|l| off_the_line(l, Vec2::new(200.0, 150.0)) < 1e-9), "{added}");
+    let (changed, past) = drag_to(&mut s, &added, json!({"line_through_mm": [200, 300]}));
+    assert!(changed.as_array().unwrap().contains(&json!("between_mm")), "{changed}");
+    assert!(!layout_lines(&past, "extension_lines").is_empty(), "{past}");
 }
 
 /// A drawing whose units are micrometres spelled with Greek mu (`\u{3bc}m`) scales dimension

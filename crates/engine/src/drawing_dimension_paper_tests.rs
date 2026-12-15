@@ -1088,36 +1088,44 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     }
 
     // A shaft along x, radius 5, from x 0 to 40, and two faces seen edge-on: the line runs across them
-    // left of their left ends or right of their right ends; only a cylinder's can also run between them.
+    // left of their left ends or right of their right ends, or between them.
     let shaft = read(&[[0.0, 5.0], [40.0, 5.0], [0.0, -5.0], [40.0, -5.0]], "10.00");
     let faces = DimensionKind::Faces { a: face(), b: face(), direction: LinearDirection::Aligned };
-    for kind in [DimensionKind::Cylinder { face: face() }, faces] {
+    let silhouettes = DimensionKind::Silhouettes {
+        a: Silhouette { face: face(), side: SilhouetteSide::Near },
+        b: Silhouette { face: face(), side: SilhouetteSide::Near },
+        direction: LinearDirection::Aligned,
+    };
+    for kind in [DimensionKind::Cylinder { face: face() }, faces, silhouettes] {
         let d = dimension(kind, 10.0, TextPlace::Centred);
         for p in [at(-15.0, 2.0), at(55.0, 20.0)] {
             assert!(off_the_line(&after(&d, &shaft, Drag::Line(p)), p) < 1e-9, "{p:?}");
             assert!(box_centre(&after(&d, &shaft, Drag::Text(p))).dist(p) < 1e-9, "{p:?}");
         }
-        let middle = dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Line(at(20.0, 0.0)), TEXT_MM);
-        match d.kind {
-            // Only a cylinder's line can run between the ends (#24363): 20 from the lower of them across the line.
-            DimensionKind::Cylinder { .. } => {
-                let placed = middle.unwrap();
-                assert!(placed.between.is_some_and(|between| close(between, 20.0)), "{placed:?}");
-                assert!(close(placed.offset, 10.0), "its offset is kept: {placed:?}");
-                let (between, text) = (placed.between, placed.text);
-                let layout = laid(&Dimension { between_mm: between, text, ..d.clone() }, &shaft, &frame).unwrap().layout;
-                assert!(off_the_line(&layout, Vec2::new(20.0, 0.0)) < 1e-9 && lines_as(&layout, LineRole::Extension).is_empty(), "{layout:?}");
-                // Past an end it is the usual line again, with no `between_mm`.
-                let past =
-                    dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Line(at(55.0, 0.0)), TEXT_MM);
-                assert_eq!(past.unwrap().between, None);
-                // A line that has left the ends (the model changed) falls back to its offset.
-                let outside = Dimension { between_mm: Some(500.0), ..d.clone() };
-                let usual = laid(&Dimension { between_mm: None, ..d.clone() }, &shaft, &frame).unwrap().layout;
-                assert_eq!(laid(&outside, &shaft, &frame).unwrap().layout, usual);
-            }
-            _ => assert_eq!(middle, Err(NotDragged::BetweenEnds)),
+        // Between the ends the line runs across them (#24363): 20 from the lower of them across the line.
+        let drag = |drag: Drag| dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), drag, TEXT_MM);
+        let placed = drag(Drag::Line(at(20.0, 0.0))).unwrap();
+        assert!(placed.between.is_some_and(|between| close(between, 20.0)), "{placed:?}");
+        assert!(close(placed.offset, 10.0), "its offset is kept: {placed:?}");
+        let between =
+            |placed: Placed| laid(&Dimension { between_mm: placed.between, text: placed.text, ..d.clone() }, &shaft, &frame).unwrap().layout;
+        let layout = between(placed);
+        assert!(off_the_line(&layout, Vec2::new(20.0, 0.0)) < 1e-9 && lines_as(&layout, LineRole::Extension).is_empty(), "{layout:?}");
+        // A text dragged between them sits where it was dragged: the line is as far across as it is less its lift.
+        let p = at(20.0, 3.0);
+        let texted = between(drag(Drag::Text(p)).unwrap());
+        assert!(box_centre(&texted).dist(p) < 1e-9, "{p:?}: {texted:?}");
+        // A text just inside an end, whose lift would carry the line past it, puts the line at the nearest place inside.
+        for p in [at(0.2, 0.0), at(39.8, 0.0)] {
+            let near = drag(Drag::Text(p)).unwrap_or_else(|why| panic!("{p:?}: {why:?}"));
+            assert!(near.between.is_some_and(|between| between > 0.0 && between < 40.0), "{p:?}: {near:?}");
         }
+        // Past an end it is the usual line again, with no `between_mm`.
+        assert_eq!(drag(Drag::Line(at(55.0, 0.0))).unwrap().between, None);
+        // A line that has left the ends (the model changed) falls back to its offset.
+        let outside = Dimension { between_mm: Some(500.0), ..d.clone() };
+        let usual = laid(&Dimension { between_mm: None, ..d.clone() }, &shaft, &frame).unwrap().layout;
+        assert_eq!(laid(&outside, &shaft, &frame).unwrap().layout, usual);
     }
 
     // An angle and a cone, each with its vertex at the origin.
