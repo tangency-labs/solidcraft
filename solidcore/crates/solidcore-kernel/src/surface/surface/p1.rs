@@ -5582,6 +5582,215 @@ mod tests {
         assert!(!s.is_analytic().unwrap());
     }
 
+    /// #32979: a surface whose first derivatives are nearly parallel everywhere (below
+    /// `EFF_ZERO_DEG`) still has real 2D area when its cross-span width exceeds the 3D
+    /// tolerance, and must not be called degenerate. Nets collapsed onto a line or curve
+    /// (or narrower than the 3D tolerance) must still be refused.
+    #[test]
+    fn issue_32979_nearly_parallel_derivatives_with_real_area_not_degenerate() {
+        use crate::geom::assert_array::ObjectKey;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+
+        let k = &Kernel::default();
+        let make_bilinear = |p00: [f64; 3], p10: [f64; 3], p01: [f64; 3], p11: [f64; 3]| {
+            Surface::from(
+                BSplineSurface::create_bilinear_surface(
+                    Point3::from_array(p00),
+                    Point3::from_array(p10),
+                    Point3::from_array(p01),
+                    Point3::from_array(p11),
+                )
+                .unwrap(),
+            )
+        };
+
+        // Exact #32979 parallelogram: S(u, v) = (1000u + 1000v, 0.001v, 0), area 1 mm^2,
+        // derivative angle ~5.7e-5 deg < EFF_ZERO_DEG (1e-4 deg).
+        let para = make_bilinear(
+            [0.0, 0.0, 0.0],
+            [1000.0, 0.0, 0.0],
+            [1000.0, 0.001, 0.0],
+            [2000.0, 0.001, 0.0],
+        );
+        assert!(
+            !para
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                .unwrap(),
+            "#32979 parallelogram of 1 mm^2 must not be degenerate at DEGENERATE_TOL_3D"
+        );
+        assert!(
+            !para
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, 1.0e-5)
+                .unwrap(),
+            "#32979 parallelogram of 1 mm^2 must not be degenerate at 1e-5"
+        );
+        assert!(
+            para.assert_valid(k, None, 2, ObjectKey(0)).unwrap(),
+            "#32979 parallelogram must pass Level 2 surface check"
+        );
+
+        // Same parallelogram shifted far from the origin.
+        let shift = [100_000.0, -200_000.0, 50_000.0];
+        let shifted = make_bilinear(
+            [shift[0], shift[1], shift[2]],
+            [shift[0] + 1000.0, shift[1], shift[2]],
+            [shift[0] + 1000.0, shift[1] + 0.001, shift[2]],
+            [shift[0] + 2000.0, shift[1] + 0.001, shift[2]],
+        );
+        assert!(
+            !shifted
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                .unwrap(),
+            "far-from-origin #32979 parallelogram must not be degenerate"
+        );
+
+        // Reparametrized onto [0, 1000] x [0, 1000] (parameterization invariance).
+        let nl_reparam = NlSurface::new(
+            vec![
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1000.0, 0.001, 0.0, 1.0),
+                ],
+                vec![
+                    CPoint::new(1000.0, 0.0, 0.0, 1.0),
+                    CPoint::new(2000.0, 0.001, 0.0, 1.0),
+                ],
+            ],
+            1,
+            1,
+            vec![0.0, 0.0, 1000.0, 1000.0],
+            vec![0.0, 0.0, 1000.0, 1000.0],
+        )
+        .unwrap();
+        let reparam = Surface::from(BSplineSurface::from_nurb(nl_reparam, false));
+        assert!(
+            !reparam
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                .unwrap(),
+            "reparametrized #32979 parallelogram must not be degenerate"
+        );
+
+        // Thinner valid parallelogram (width 1e-4 mm >> 1e-6 mm, angle ~5.7e-6 deg).
+        let thin_valid = make_bilinear(
+            [0.0, 0.0, 0.0],
+            [1000.0, 0.0, 0.0],
+            [1000.0, 1.0e-4, 0.0],
+            [2000.0, 1.0e-4, 0.0],
+        );
+        assert!(
+            !thin_valid
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                .unwrap(),
+            "valid 1000 x 1e-4 parallelogram must not be degenerate"
+        );
+
+        // Non-planar sheared saddle with real area.
+        let saddle = make_bilinear(
+            [0.0, 0.0, 0.0],
+            [1000.0, 0.0, 0.0],
+            [1000.0, 0.001, 0.0],
+            [2000.0, 0.001, 0.001],
+        );
+        assert!(
+            !saddle
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                .unwrap(),
+            "sheared saddle with real area must not be degenerate"
+        );
+
+        // Collapsed nets that must still be refused as degenerate:
+        // 1. Collinear net on a single line.
+        let on_line = make_bilinear(
+            [0.0, 0.0, 0.0],
+            [1000.0, 0.0, 0.0],
+            [1000.0, 0.0, 0.0],
+            [2000.0, 0.0, 0.0],
+        );
+        assert!(
+            on_line
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                .unwrap(),
+            "collinear bilinear net must be degenerate"
+        );
+        // 2. Collinear net shifted far from the origin.
+        let on_line_far = make_bilinear(
+            [shift[0], shift[1], shift[2]],
+            [shift[0] + 1000.0, shift[1], shift[2]],
+            [shift[0] + 1000.0, shift[1], shift[2]],
+            [shift[0] + 2000.0, shift[1], shift[2]],
+        );
+        assert!(
+            on_line_far
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                .unwrap(),
+            "far-from-origin collinear net must be degenerate"
+        );
+        // 3. Strip genuinely narrower than DEGENERATE_TOL_3D (width 1e-8 < 1e-6).
+        let sub_tol = make_bilinear(
+            [0.0, 0.0, 0.0],
+            [1000.0, 0.0, 0.0],
+            [1000.0, 1.0e-8, 0.0],
+            [2000.0, 1.0e-8, 0.0],
+        );
+        assert!(
+            sub_tol
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                .unwrap(),
+            "strip narrower than 3D tolerance must be degenerate"
+        );
+        // 4. Tiny sub-domain of `para` whose width is 5e-7 < DEGENERATE_TOL_3D (1e-6).
+        let tiny_dom = Extent2d::from_bounds(0.0, 0.0, 0.0005, 0.0005);
+        assert!(
+            para.is_degenerate_curve(k, EFF_ZERO_DEG, Some(&tiny_dom), DEGENERATE_TOL_3D)
+                .unwrap(),
+            "sub-domain narrower than 3D tolerance must be degenerate"
+        );
+        // 5. Collapsed triangle on one line (one corner has zero derivatives).
+        let collapsed_tri = make_bilinear(
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+        );
+        assert!(
+            collapsed_tri
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                .unwrap(),
+            "collapsed triangle on one line must be degenerate"
+        );
+        // 6. Quadratic surface collapsed onto the parabola y = x^2: S(u, v) = (u+v, (u+v)^2, 0).
+        // In Bernstein basis on [0, 1]^2, u+v has coefficients i/2 + j/2, and
+        // (u+v)^2 = u^2 + 2uv + v^2 has exact Bezier ordinates:
+        // (i,j)=(0,0)->0, (0,1)->0, (0,2)->1, (1,0)->0, (1,1)->1/2, (1,2)->2,
+        // (2,0)->1, (2,1)->2, (2,2)->4.
+        let y_vals = [[0.0, 0.0, 1.0], [0.0, 0.5, 2.0], [1.0, 2.0, 4.0]];
+        let mut net = Vec::with_capacity(3);
+        for (i, row) in y_vals.iter().enumerate() {
+            let mut r = Vec::with_capacity(3);
+            for (j, &y) in row.iter().enumerate() {
+                let x = 0.5 * (i as f64 + j as f64);
+                r.push(CPoint::new(x, y, 0.0, 1.0));
+            }
+            net.push(r);
+        }
+        let nl_curve = NlSurface::new(
+            net,
+            2,
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let on_curve = Surface::from(BSplineSurface::from_nurb(nl_curve, false));
+        assert!(
+            on_curve
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                .unwrap(),
+            "quadratic surface collapsed onto parabola must be degenerate"
+        );
+    }
+
     #[test]
     fn snap_and_seams() {
         let s = bilinear();
