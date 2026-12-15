@@ -1182,6 +1182,16 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         eu2::is_tangent_sector(k, self.brep_mut(arena), u, tol_deg, false, true)
     }
 
+    fn edgeuse_is_coincident_tangent_sector(
+        &mut self,
+        k: &Kernel,
+        u: Handle,
+        tol_deg: f64,
+    ) -> Result<bool> {
+        let (arena, u) = u.edgeuse()?;
+        eu2::is_tangent_sector(k, self.brep_mut(arena), u, tol_deg, true, true)
+    }
+
     fn edgeuse_is_convex_radial_sector(
         &mut self,
         k: &Kernel,
@@ -1455,6 +1465,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
 
     fn is_local_operation(&self) -> bool {
         self.inner.operation() == OffsetOperation::LocalOperation
+    }
+
+    fn moves_face_surface(&self, face: Handle) -> bool {
+        match face.object {
+            Object::Topology(Arena::Original, EntityRef::Face(f)) => {
+                self.inner.moved_faces.contains(&f)
+            }
+            _ => false,
+        }
     }
 
     fn refines_thread_corners(&self) -> bool {

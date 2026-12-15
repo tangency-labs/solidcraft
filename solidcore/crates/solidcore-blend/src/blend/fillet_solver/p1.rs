@@ -744,6 +744,10 @@ pub struct FilletSolver {
     /// Not upstream (tangency-labs/solidcraft#21940): how the rail ends' feet on a closed base
     /// are named before the trace ([`RailEndNames`]).
     pub rail_end_names: RailEndNames,
+    /// Not upstream: the support plan of each end (0: the edge's start, 1: its end) where one
+    /// is kept (`FilletSession::plan_end_supports`).
+    pub(crate) end_plans:
+        [Option<crate::blend::fillet_executive::session::support_plan::EndPlan>; 2],
 }
 
 /// Not upstream (tangency-labs/solidcraft#21940): how [`FilletSolver`]'s rail ends' feet on a
@@ -833,6 +837,7 @@ impl FilletSolver {
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
+            end_plans: [None, None],
             chamfer: None,
             law_corner_pieces: Vec::new(),
         }
