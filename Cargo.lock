@@ -7015,6 +7015,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "solidcore-nurbs",
  "solidcore-ops",
  "solidcore-par",
  "solidcore-record",

@@ -177,7 +177,6 @@ crates/doc/src/eval_frame.rs:section_plane components=1
 crates/doc/src/eval_frame.rs:section_view normalized=1
 crates/doc/src/eval_frame.rs:turned_at components=2
 crates/doc/src/eval_more.rs:FaceSlice::outline dot=2,triangles=2
-crates/doc/src/eval_more.rs:chain_loops cross=1
 crates/doc/src/eval_more.rs:cone cross=1,normalized=1
 crates/doc/src/eval_more.rs:drill_box normalized=1
 crates/doc/src/eval_more.rs:extend_rib_ends normalized=1
@@ -1341,7 +1340,6 @@ crates/geom/src/paper/clip.rs:Clip::depth components=4
 crates/geom/src/paper/grid.rs:Walk::merged components=2
 crates/geom/src/paper/text.rs:TextRun::placement components=3
 crates/geom/src/section.rs:validate_plane dot=1
-crates/geom/src/tspline/mod.rs:TSpline::normal cross=1,normalized=1
 crates/gpu/src/path/media_hierarchy.rs:contacts triangles=3
 crates/gpu/src/path/media_hierarchy.rs:parents triangles=4
 crates/gpu/src/path/media_hierarchy.rs:winding triangles=1
