@@ -1208,7 +1208,7 @@ impl AutoKinds {
             format!("automatic centre mark radius limits are 0 to {MAX_RADIUS_LIMIT_MM} mm, the largest above 0 and not below the smallest")
         })?;
         let arc = self.min_arc_deg;
-        require(arc.is_finite() && (0.0..=360.0).contains(&arc), || "an automatic centre mark arc limit is 0 to 360 degrees".into())
+        require(arc.is_finite() && (0.0..=360.0).contains(&arc), || "automatic centre mark arc limit is 0 to 360 degrees".into())
     }
 }
 
