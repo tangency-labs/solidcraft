@@ -175,7 +175,7 @@ fn installed_library_generators_are_available_without_restart() {
     }
     let (fixture, _) = example();
     let root = crate::workshop::library::root().unwrap();
-    let zip_path = fixture.join("library.zip");
+    let zip_path = fixture.0.join("library.zip");
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
     for name in ["generator.toml", "tnut.sc"] {
         zip.start_file(
@@ -183,7 +183,7 @@ fn installed_library_generators_are_available_without_restart() {
             zip::write::SimpleFileOptions::default(),
         )
         .unwrap();
-        let bytes = std::fs::read(fixture.join(name)).unwrap();
+        let bytes = std::fs::read(fixture.0.join(name)).unwrap();
         let bytes =
             if name == "generator.toml" { String::from_utf8(bytes).unwrap().replace("tnut.sc", "metric-t-nut.sc").into_bytes() } else { bytes };
         zip.write_all(&bytes).unwrap();
@@ -214,8 +214,8 @@ fn installed_library_generators_are_available_without_restart() {
     // A standalone package comes first, so selecting the library cannot pass by default.
     let unrelated = installed::dir().unwrap().join("unrelated");
     std::fs::create_dir_all(&unrelated).unwrap();
-    std::fs::copy(fixture.join("tnut.sc"), unrelated.join("tnut.sc")).unwrap();
-    let manifest = std::fs::read_to_string(fixture.join("generator.toml")).unwrap();
+    std::fs::copy(fixture.0.join("tnut.sc"), unrelated.join("tnut.sc")).unwrap();
+    let manifest = std::fs::read_to_string(fixture.0.join("generator.toml")).unwrap();
     std::fs::write(unrelated.join("generator.toml"), manifest.replace("metric-t-nut", "unrelated").replace("TN-", "OTHER-")).unwrap();
     // Draw the real dialog with discovery enabled, then type the library's ordering code.
     let mut app = SolveApp::new(Session::default(), Services::default());
@@ -247,7 +247,7 @@ fn installed_library_generators_are_available_without_restart() {
     let standalone = installed::dir().unwrap().join("metric-t-nut");
     std::fs::create_dir_all(&standalone).unwrap();
     for name in ["generator.toml", "tnut.sc"] {
-        std::fs::copy(fixture.join(name), standalone.join(name)).unwrap();
+        std::fs::copy(fixture.0.join(name), standalone.join(name)).unwrap();
     }
     assert_eq!(installed::locate("metric-t-nut").unwrap(), standalone);
     assert_eq!(session.execute("generator.list", &json!({})).unwrap()["generators"].as_array().unwrap().len(), 1);
@@ -258,7 +258,7 @@ fn installed_library_generators_are_available_without_restart() {
     std::fs::remove_dir_all(root.join("test.parts")).unwrap();
     assert_eq!(session.execute("generator.list", &json!({})).unwrap()["generators"], json!([]));
     assert!(session.execute("generator.insert", &json!({"generator": "metric-t-nut", "code": "TN-40"})).is_err());
-    let _ = std::fs::remove_dir_all(fixture);
+    drop(fixture);
 }
 
 #[test]
