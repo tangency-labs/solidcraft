@@ -3665,19 +3665,19 @@ pub fn tube_regularity(
     breaks.sort_by(f64::total_cmp);
     breaks.dedup();
     let sigma = Ivl::from(if outward { side } else { -side });
-    // a circle between two surfaces turned about its axis: the exact closed form
+    // a circle between two surfaces turned about its axis: `max u . k` is one value all along
+    // it, enclosed at points of the edge (`circle_tube_bounds`); the tube is regular where
+    // `(d + tol) max u . k < 1`, kept a tolerance clear of the pinch, and folds where
+    // `d max u . k >= 1`, both decided in rounded interval arithmetic
     if let Some(pair) = pair.as_ref() {
-        if let Some(d_max) = circle_tube_limit(k, b, pair, &cn, sigma.mid(), &ivl)? {
-            // within the tolerance of the pinch the tube's two sides across the axis are
-            // within two tolerances of each other: left to the certificate (a refusal)
-            let margin = (1e-9 * d_max).max(b.tolerance());
-            if d < d_max - margin {
+        if let Some((lo, hi)) = circle_tube_bounds(k, b, pair, &cn, sigma, &ivl)? {
+            let tol = Ivl::from(b.tolerance());
+            if ((Ivl::from(d) + tol) * Ivl::from(hi)).hi < 1.0 {
                 return Ok(TubeRegularity::Regular);
             }
-            if d > d_max + margin {
-                // a radius the closed form itself takes as regular
+            if (Ivl::from(d) * Ivl::from(lo)).lo >= 1.0 {
                 return Ok(TubeRegularity::Folds {
-                    largest: Some(d_max - 2.0 * margin),
+                    largest: largest_clear(hi, b.tolerance()),
                 });
             }
         }
@@ -3731,25 +3731,26 @@ fn revolution_axis(b: &Brep, f: crate::topology::FaceId) -> Result<Option<(Vec3,
     Ok(Some((o, a * (1.0 / len), plane)))
 }
 
-/// Not upstream (#13685's closed form): the radius past which the tube about the edge of `pair`
-/// folds, where the edge is an arc of a circle on two surfaces turned about the circle's axis
-/// (a plane square to it, a coaxial cylinder, cone, sphere or torus; not two planes): `None`
-/// otherwise. There every point of the edge is every other turned about the axis, the normals
-/// and the curvature vector with it, so `max over the arc of u . k` is one value all along it,
-/// read at the edge's middle. The curvature vector points at the axis with length `1 / rho`,
-/// `rho` the edge's distance from the axis, and `u . k = cos(theta) / rho`, `theta` the angle
-/// between `u` and the direction to the axis: the tube folds past `d_max = rho / max cos(theta)`
-/// (infinite where every `u` faces away from the axis, and `rho` where the arc holds the
-/// direction to it). The certificate bounds the edge's NURBS form by intervals, which leaves it
-/// short of this on a circle (2.818 proved of 3).
-fn circle_tube_limit(
+/// Not upstream (#13685's closed form): where the edge of `pair` is an arc of a circle on two
+/// surfaces turned about the circle's axis (a plane square to it, a coaxial cylinder, cone,
+/// sphere, torus or other surface of revolution; not two planes), the enclosure `(lo, hi)` of
+/// `max over the arc of u . k`, which is then one value all along the edge; `None` otherwise.
+/// Every point of such an edge is every other turned about the axis, the face normals and the
+/// curvature vector with it, so the value is the same everywhere: `cos(theta) / rho`, `rho` the
+/// edge's distance from the axis and `theta` the least angle between the arc and the direction
+/// to the axis (#13685: the tube folds past `rho / max cos(theta)`). It is enclosed at the
+/// edge's ends, quarters and middle by [`tube_bounds`] over each single point, and the
+/// enclosures are joined (the lowest lower end, the highest upper end), so a decision from it
+/// holds at every one of them. The certificate's bound over pieces of the edge's NURBS form
+/// is wider by the pieces' width (2.818 proved of 3 on a radius-3 rim).
+fn circle_tube_bounds(
     k: &Kernel,
     b: &Brep,
     pair: &Pair,
     cn: &NurbsCurve,
-    sigma: f64,
+    sigma: Ivl,
     ivl: &crate::geom::extent1d::Extent1d,
-) -> Result<Option<f64>> {
+) -> Result<Option<(f64, f64)>> {
     if pair.a.definition.is_some() || pair.c.definition.is_some() {
         return Ok(None);
     }
@@ -3773,76 +3774,38 @@ fn circle_tube_limit(
     if !parallel || (!other.2 && !on_axis) {
         return Ok(None);
     }
-    let s0 = ivl.evaluate(0.5);
     k.check_cancelled(OP)?;
-    let Ok(ders) = curve_derivs_over(cn, Ivl::from(s0), 0, None) else {
-        return Ok(None);
-    };
-    let Some(p) = ders.first() else {
-        return Ok(None);
-    };
-    let at = Vec3::new(p.x.mid(), p.y.mid(), p.z.mid());
-    let rel = at - o;
-    let w = rel - a * rel.dot(a);
-    let rho = w.length();
-    if !(rho.is_finite() && rho > tol) {
-        return Ok(None);
-    }
-    let towards = w * (-1.0 / rho);
-    let (Ok(na), Ok(nc)) = (pair.a.f(Ivl::from(s0)), pair.c.f(Ivl::from(s0))) else {
-        return Ok(None);
-    };
-    let unit = |n: &I3| -> Option<Vec3> {
-        let v = Vec3::new(n[0].mid(), n[1].mid(), n[2].mid());
-        let l = v.length();
-        (l.is_finite() && l > 0.0).then(|| v * (sigma / l))
-    };
-    let (Some(ua), Some(uc)) = (unit(&na), unit(&nc)) else {
-        return Ok(None);
-    };
-    // both normals in the plane of the axis and the edge's point (the meridian), at angles
-    // from the direction to the axis
-    let e_r = towards * -1.0;
-    let angle = |u: Vec3| -> Option<f64> {
-        let off_plane = u.dot(a.cross(e_r)).abs();
-        (off_plane <= 1e-9).then(|| det::atan2(u.dot(a), u.dot(towards)))
-    };
-    let (Some(ta), Some(tc)) = (angle(ua), angle(uc)) else {
-        return Ok(None);
-    };
-    // the arc between them is the shorter way round (they are not opposite: the edge has a
-    // tube); it holds the direction to the axis (angle 0) where it runs through 0
-    let span = tc - ta;
-    let span = if span > core::f64::consts::PI {
-        span - 2.0 * core::f64::consts::PI
-    } else if span < -core::f64::consts::PI {
-        span + 2.0 * core::f64::consts::PI
-    } else {
-        span
-    };
-    if (span.abs() - core::f64::consts::PI).abs() <= 1e-9 {
-        return Ok(None);
-    }
-    let holds_axis = {
-        let (lo, hi) = if span >= 0.0 {
-            (ta, ta + span)
-        } else {
-            (ta + span, ta)
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for j in 0..=4u32 {
+        let s = ivl.evaluate(f64::from(j) / 4.0);
+        let Some((l, h)) = tube_bounds(cn, Some(pair), sigma, Ivl::from(s), Some(0.0)) else {
+            return Ok(None);
         };
-        // some turn of angle 0 in [lo, hi]
-        let n = (lo / (2.0 * core::f64::consts::PI)).ceil();
-        n * 2.0 * core::f64::consts::PI <= hi
-    };
-    let max_cos = if holds_axis {
-        1.0
-    } else {
-        ua.dot(towards).max(uc.dot(towards))
-    };
-    Ok(Some(if max_cos > 0.0 {
-        rho / max_cos
-    } else {
-        f64::INFINITY
-    }))
+        lo = lo.min(l);
+        hi = hi.max(h);
+    }
+    // (a lower end of minus infinity: the normals not read, no fold proved)
+    Ok(hi.is_finite().then_some((lo, hi)))
+}
+
+/// The largest radius `r` proved to keep a tube a tolerance `tol` clear of its fold where
+/// `max u . k <= hi`: `(r + tol) hi < 1` in rounded interval arithmetic; `None` for none.
+fn largest_clear(hi: f64, tol: f64) -> Option<f64> {
+    if !(hi.is_finite() && hi > 0.0) {
+        return None;
+    }
+    let mut r = (Ivl::from(1.0) / Ivl::from(hi)).lo - tol;
+    for _ in 0..64 {
+        if r.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return None;
+        }
+        if ((Ivl::from(r) + Ivl::from(tol)) * Ivl::from(hi)).hi < 1.0 {
+            return Some(r);
+        }
+        // a few units in the last place down
+        r -= r * 4.0 * f64::EPSILON;
+    }
+    None
 }
 
 /// Edge `e`'s curve as NURBS data (a line, a conic or a B-spline curve); `None` for a curve with
