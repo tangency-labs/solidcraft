@@ -486,6 +486,40 @@ fn a_sections_open_corners_follow_the_drafts_corner_mode() {
     }
 }
 
+/// A circle is one arc and has no corner, so its section is the moved circle in every corner
+/// mode (#32789 review): Round and Tangent sent it through the per-corner path, whose single kept
+/// segment read as "the taper closes the profile", so a tapered profile with a round hole was
+/// refused in those modes.
+#[test]
+fn a_circles_section_is_the_moved_circle_in_every_corner_mode() {
+    let hole = Loop2::circle(Vec2::new(5.0, 5.0), 2.0);
+    let carrier = crate::build::section_loop(&hole, 0.5, crate::DraftCorner::PreserveCurvature).unwrap();
+    for corner in [crate::DraftCorner::Round, crate::DraftCorner::Tangent] {
+        let section = crate::build::section_loop(&hole, 0.5, corner).unwrap_or_else(|e| panic!("{corner:?}: {e}"));
+        assert_eq!(section, carrier, "{corner:?}");
+    }
+    assert!(matches!(carrier.as_slice(), [Seg2::Arc { radius, .. }] if (radius - 2.5).abs() < 1e-12), "{carrier:?}");
+}
+
+/// A notched square with a short chamfer at one corner, its walls moved 0.75 in (#32789 review):
+/// the chamfer is taken away in the first round, so a second round works the corners out again.
+/// Each of the notch's two inner corners gets one arc of radius 0.75, and the section closes.
+/// Before, the first round's arcs were kept beside the second's: four arcs and a gap of 1.06.
+#[test]
+fn a_round_section_keeps_only_the_last_rounds_corner_arcs() {
+    let pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 9.8), (9.8, 10.0), (6.0, 10.0), (6.0, 6.0), (4.0, 6.0), (4.0, 10.0), (0.0, 10.0)];
+    let notched = Loop2::polygon(&pts.map(|(x, y)| Vec2::new(x, y)));
+    let section = crate::build::section_loop(&notched, -0.75, crate::DraftCorner::Round).unwrap();
+    let arcs: Vec<&Seg2> = section.iter().filter(|s| matches!(s, Seg2::Arc { .. })).collect();
+    assert_eq!(arcs.len(), 2, "{section:?}");
+    for (centre, arc) in [Vec2::new(6.0, 6.0), Vec2::new(4.0, 6.0)].into_iter().zip(&arcs) {
+        assert!(matches!(arc, Seg2::Arc { center, radius, .. } if center.dist(centre) < 1e-12 && (radius - 0.75).abs() < 1e-12), "{arc:?}");
+    }
+    for (a, b) in section.iter().zip(section.iter().cycle().skip(1)) {
+        assert!(a.end().dist(b.start()) < 1e-9, "{section:?}");
+    }
+}
+
 #[test]
 fn a_twisted_sweep_round_a_closed_path_joins_its_ends() {
     // An 8 x 8 square round a circle of radius 30, a quarter turn of twist (onto itself): Pappus.

@@ -3,7 +3,7 @@
 //! ([`planar_face_record`]).
 
 use cad_geom::det::DetMath;
-use cad_geom::loop_corner::{arc_between, circles_cross, moved_corner};
+use cad_geom::loop_corner::{arc_between, circles_cross, moved_corner, opening_corner};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -639,10 +639,11 @@ pub fn offset_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
 /// the old corner between the two pieces' moved ends, as the wall's cone about the corner does,
 /// and [`DraftCorner::Tangent`] runs each moved piece on along its end tangent until the two
 /// meet, as the flat faces do. [`DraftCorner::PreserveCurvature`] continues each wall as itself,
-/// as above. Each piece is followed by the corner pieces after it, in the loop's order.
+/// as above. Each piece is followed by the corner pieces after it, in the loop's order. A loop of
+/// one arc (a circle) has no corner, so every mode moves it as [`offset_loop`] does.
 pub(crate) fn section_loop(lp: &Loop2, d: f64, corner: DraftCorner) -> Result<Vec<Seg2>> {
     let all_arcs = lp.segs.iter().all(|s| matches!(s, Seg2::Arc { .. }));
-    if d == 0.0 || (all_arcs && corner == DraftCorner::PreserveCurvature) {
+    if d == 0.0 || lp.segs.len() == 1 || (all_arcs && corner == DraftCorner::PreserveCurvature) {
         return Ok(offset_loop(lp, d)?.into_iter().flatten().collect());
     }
     let mut extra = Vec::new();
@@ -904,6 +905,9 @@ fn offset_segments(lp: &Loop2, d: f64, section: Option<DraftCorner>, extra: &mut
         if kept.len() < 2 {
             return Err(closes());
         }
+        // Corner pieces are worked out again for this round's kept segments: a round that takes
+        // a line away leaves the earlier round's pieces describing corners that changed.
+        extra.clear();
         // Where each kept segment starts and ends once moved, and the corners where two moved
         // segments run into each other (the one before, the one after).
         let (mut starts, mut ends) = (vec![Vec2::ZERO; n], vec![Vec2::ZERO; n]);
@@ -936,20 +940,9 @@ fn offset_segments(lp: &Loop2, d: f64, section: Option<DraftCorner>, extra: &mut
                 // A corner the walls open out at, built round or with flat faces: each piece
                 // keeps its own moved end, and the corner pieces join them.
                 _ if adjacent && turn * d > 0.0 && matches!(section, Some(DraftCorner::Round | DraftCorner::Tangent)) => {
-                    let (end, start) = (prev.end() + right(tin) * d, s.start() + right(tout) * d);
-                    let v = s.start();
-                    if section == Some(DraftCorner::Round) {
-                        let from = end - v;
-                        extra.push((
-                            k,
-                            Seg2::Arc { center: v, radius: d.abs(), start: from.y.det_atan2(from.x), sweep: turn.det_atan2(tin.dot(tout)) },
-                        ));
-                    } else {
-                        let m = mitre(prev.end(), tin, s.start(), tout, d);
-                        extra.push((k, Seg2::Line { a: end, b: m }));
-                        extra.push((k, Seg2::Line { a: m, b: start }));
-                    }
-                    (end, start)
+                    let c = opening_corner(prev.end(), tin, s.start(), tout, d, section == Some(DraftCorner::Round));
+                    extra.extend(c.pieces.into_iter().flatten().map(|p| (k, p)));
+                    (c.end, c.start)
                 }
                 (None, None) => {
                     let m = mitre(prev.end(), tin, s.start(), tout, d);

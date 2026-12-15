@@ -162,9 +162,100 @@ pub fn arc_between(arc: &Seg2, a: Vec2, b: Vec2) -> Option<Seg2> {
     })
 }
 
+/// A corner a tapered loop's walls open out at, closed as the draft's corner mode builds it
+/// (#32786): the incoming segment's end and the outgoing one's start, each moved `d` to its right,
+/// and the pieces that join them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenCorner {
+    /// The incoming segment's end, moved.
+    pub end: Vec2,
+    /// The outgoing segment's start, moved.
+    pub start: Vec2,
+    /// From `end` to `start`, in order: one arc (round), or the two runs along the end tangents
+    /// to where they cross (tangent; one line where the tangents are parallel).
+    pub pieces: [Option<Seg2>; 2],
+}
+
+/// Closes the corner between an incoming segment ending at `p` with unit tangent `tin` and an
+/// outgoing one starting at `q` with unit tangent `tout`, both moved `d` to their right, at a
+/// corner the walls open out at (`tin x tout` has the sign of `d`). `round`: an arc of radius
+/// `|d|` about `q`, as a cone about the corner gives at one height; otherwise each moved segment
+/// runs on along its end tangent until the two meet, as flat faces do.
+#[must_use]
+pub fn opening_corner(p: Vec2, tin: Vec2, q: Vec2, tout: Vec2, d: f64, round: bool) -> OpenCorner {
+    let right = |t: Vec2| Vec2::new(t.y, -t.x);
+    let (end, start) = (p + right(tin) * d, q + right(tout) * d);
+    let turn = tin.cross(tout);
+    let pieces = if round {
+        let from = end - q;
+        [
+            Some(Seg2::Arc {
+                center: q,
+                radius: d.abs(),
+                start: from.y.det_atan2(from.x),
+                sweep: turn.det_atan2(tin.dot(tout)),
+            }),
+            None,
+        ]
+    } else if turn.abs() < 1e-12 {
+        [Some(Seg2::Line { a: end, b: start }), None]
+    } else {
+        // end + t tin = start - u tout: t = ((start - end) x tout) / (tin x tout).
+        let m = end + tin * ((start - end).cross(tout) / turn);
+        [
+            Some(Seg2::Line { a: end, b: m }),
+            Some(Seg2::Line { a: m, b: start }),
+        ]
+    };
+    OpenCorner { end, start, pieces }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A square corner turning left, (1, 0) then (0, 1), at the origin, the walls moved 1 to the
+    /// right (outwards, so they open out): the incoming end moves to (0, -1) and the outgoing start
+    /// to (1, 0). Round joins them by the quarter arc of radius 1 about the corner, from -90 deg
+    /// through +90 deg; Tangent runs the line y = -1 on and the line x = 1 back to where they
+    /// cross, (1, -1).
+    #[test]
+    fn an_opening_corner_is_closed_round_or_by_its_tangents() {
+        let (o, tin, tout) = (
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(0.0, 1.0),
+        );
+        let round = opening_corner(o, tin, o, tout, 1.0, true);
+        assert_eq!(
+            (round.end, round.start),
+            (Vec2::new(0.0, -1.0), Vec2::new(1.0, 0.0))
+        );
+        let [Some(arc), None] = round.pieces else {
+            panic!("{round:?}")
+        };
+        assert!(
+            matches!(arc, Seg2::Arc { radius, .. } if radius == 1.0),
+            "{arc:?}"
+        );
+        assert!(
+            arc.start().dist(round.end) < 1e-15 && arc.end().dist(round.start) < 1e-15,
+            "{arc:?}"
+        );
+        let flat = opening_corner(o, tin, o, tout, 1.0, false);
+        let [Some(Seg2::Line { a, b }), Some(Seg2::Line { a: c, b: e })] = flat.pieces else {
+            panic!("{flat:?}")
+        };
+        assert_eq!(
+            (a, b, c, e),
+            (
+                flat.end,
+                Vec2::new(1.0, -1.0),
+                Vec2::new(1.0, -1.0),
+                flat.start
+            )
+        );
+    }
 
     /// A circle of radius 1e6 about (-1e6, 0) and one of radius 0.002 about (0, -0.001) cross
     /// 0.001 from the small one's centre (#32786 review): the point lies on both circles, within
