@@ -3050,7 +3050,15 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
     let reply = |value: Result<Value, serde_json::Error>| value.map_err(|e| format!("{id}: {e}"));
     if id == "document.list" {
         let DocumentListParams {} = read_params(id, p)?;
-        let documents: Vec<OpenDocument> = open_sessions(app)
+        // An Assistant turn working in a background tab acts on that tab's design, not on the
+        // shown one.
+        let active = crate::agent_chat::dispatching_turn(app)
+            .and_then(|turn| crate::agent_chat::turn_target_tab(app, &turn))
+            .and_then(|tab| app.docs.tab_index(tab))
+            .unwrap_or(app.docs.active);
+        let sessions = open_sessions(app);
+        let active_document_id = sessions.get(active).map_or_else(|| app.session.document_id.clone(), |s| s.document_id.clone());
+        let documents: Vec<OpenDocument> = sessions
             .into_iter()
             .enumerate()
             .map(|(i, s)| OpenDocument {
@@ -3058,12 +3066,13 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
                 name: tab_name(app, s),
                 // A caller kept to some folders is not told where a design outside them lives.
                 path: s.path.clone().filter(|p| solidcraft_engine::io::vfs::check(p).is_ok()),
-                active: i == app.docs.active,
+                active: i == active,
                 dirty: s.is_dirty(),
             })
             .collect();
         return reply(serde_json::to_value(DocumentListResult {
-            active_document_id: app.session.document_id.clone(),
+            shown_document_id: Some(app.session.document_id.clone()).filter(|shown| *shown != active_document_id),
+            active_document_id,
             documents,
             // The File / Start page hides every design tab (#24254).
             start_page: app.home.open,
@@ -8633,6 +8642,25 @@ mod tests {
         h.frames(2);
         assert_eq!((h.app.docs.closing, h.app.session.revision), (None, revision), "the start page has nothing to close");
         assert!(h.app.home.open);
+    }
+
+    /// #31816: Ctrl+W on a drawing sheet closes the view shown, as on the model: the key used to
+    /// go to the sheet's own shortcuts and do nothing.
+    #[test]
+    fn ctrl_w_closes_the_sheet_shown() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.session.mark_saved();
+        h.frames(2);
+        let kinds = |h: &crate::scenario::Harness| views_info(&h.app, 0).iter().map(|(v, _)| format!("{:?}", v.kind)).collect::<Vec<_>>();
+        assert_eq!(kinds(&h), ["Model", "Sheet"], "the drawing opened as its sheet's view");
+        assert!(crate::drawing_workspace::active(&h.app), "the sheet is shown");
+        h.step(&json!({"key": "W", "cmd": true})).unwrap();
+        h.frames(2);
+        assert_eq!(kinds(&h), ["Model"], "the sheet's view closed");
+        assert_eq!((h.app.docs.count(), h.app.docs.closing), (1, None), "the design stays open");
     }
 
     #[test]
