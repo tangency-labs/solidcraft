@@ -2150,7 +2150,7 @@ mod tests {
         doc.plastic.rules.push(housing);
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
         png.extend([0, 0, 0, 4, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0]);
-        let canvas = doc.allocate_id().unwrap();
+        let canvas = doc.new_object_id().unwrap();
         doc.canvases.push(crate::canvas::Canvas {
             id: canvas,
             name: "Canvas1".into(),
@@ -3914,6 +3914,14 @@ mod tests {
             });
             let mut back = read(&json).unwrap_or_else(|e| panic!("{field}: {e}"));
             assert_eq!(back.next_id, 101, "{field}");
+            if field == "canvases" {
+                // A canvas's id saves as the number it loaded as (#1017), and a text id does not load.
+                let saved: Value = serde_json::from_str(&back.to_json()).unwrap();
+                assert_eq!(saved["canvases"][0]["id"], json!(100));
+                let text = json.replace("\"id\":100", "\"id\":\"00000000000000000000000034\"");
+                assert_ne!(text, json, "the canvas's id is in the file");
+                assert!(read(&text).is_err(), "a canvas's text id is refused");
+            }
             back.browser_groups.clear();
             back.timeline_groups.clear();
             back.canvases.clear();
