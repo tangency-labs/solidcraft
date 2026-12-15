@@ -9,6 +9,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::add_feature;
+use super::surface::pick_on_body;
 use crate::params::{bad, str_, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::surface_match::MatchSurfaceParams;
@@ -41,12 +42,12 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&target).is_none() {
         return Err(bad(cmd, format!("no body `{target}`")));
     }
-    let faces: Vec<solidcraft_kernel::api::record::Vec3> =
+    let mut faces: Vec<solidcraft_kernel::api::record::Vec3> =
         p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if faces.len() > 64 {
         return Err(bad(cmd, "too many points on the face to rebuild"));
     }
-    let edges: Vec<solidcraft_kernel::api::record::Vec3> =
+    let mut edges: Vec<solidcraft_kernel::api::record::Vec3> =
         p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, "`edges` must list 1 to 10000 points on the target's edge chain"));
@@ -55,6 +56,16 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
         None => Continuity::G2,
         Some(v) => crate::params::continuity(cmd, Some(v), "`order`", Construction::Match)?,
     };
+    // The target is met as it is modelled in the body's frame, so the picks are taken there only
+    // where the two are shown as one.
+    let at_body = pick_on_body(s, &body, cmd)?;
+    if let Some(m) = at_body
+        && pick_on_body(s, &target, cmd)? == at_body
+    {
+        for point in faces.iter_mut().chain(&mut edges) {
+            *point = solidcraft_doc::apply_point(&m, *point);
+        }
+    }
     add_feature(
         s,
         p,
@@ -116,6 +127,7 @@ mod tests {
         run(s, "surface.extrude", json!({"sketch": "Skirt sketch", "curves": [arc], "distance": 30, "body_name": "Skirt"}));
     }
 
+    #[cfg(feature = "solidcore")]
     /// The seam of a matched skirt, measured back off the two bodies: how far the rebuilt boundary
     /// is from the picked seam line, the angle between the two surfaces' normals across it, and
     /// the continuity it holds.
@@ -126,6 +138,7 @@ mod tests {
         solidcraft_kernel::seam_continuity(&made, &target, &picks(s)).unwrap()
     }
 
+    #[cfg(feature = "solidcore")]
     /// `surface.match`: a skirt meets a cylinder's wall seam at g2; the body keeps its name, undo
     /// and redo move it back and forth, a cold reopen gives the same seam, and what cannot be
     /// matched is refused.

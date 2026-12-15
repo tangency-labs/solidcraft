@@ -1,6 +1,9 @@
 //! Edits of a mesh's points the router answers, as `solidcraft_kernel::mesh_edit`: a shape key's
 //! weighted move ([`deform`]), whether a placement turns the mesh inside out
-//! ([`reverses_winding`]) and a point placed by it ([`placed_point`]).
+//! ([`reverses_winding`]), a point placed by it ([`placed_point`]), and a mirror's maths: a point
+//! snapped onto a coordinate plane ([`snap_to_plane`]), where an edge crosses it ([`crossing`]),
+//! a point reflected across it ([`mirror`]) and the plane distances a placed frame's tolerances
+//! map to ([`plane_snap_limit`], [`mirror_seam_limit`]).
 //!
 //! The router asks the kernel that runs the call ([`crate::which`]). solidcore's mesh edits are the
 //! one implementation: the solidcore build asks them through its adapter. The stub build has no
@@ -52,6 +55,62 @@ pub fn placed_point(matrix: &Matrix, point: Vec3, unit: f64) -> Option<Vec3> {
     }
 }
 
+/// `point` with its `axis` coordinate set to zero where it lies within `tolerance` of the plane;
+/// `None` always in the stub build.
+pub fn snap_to_plane(point: [f64; 3], axis: usize, tolerance: f64) -> Option<[f64; 3]> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Some(me::snap_to_plane(point, axis, tolerance)),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("mesh_edit::snap_to_plane", None),
+    }
+}
+
+/// Where the segment from `a` to `b` crosses the `axis` coordinate plane; `None` for an axis past
+/// the third, and always in the stub build.
+pub fn crossing(a: [f64; 3], b: [f64; 3], axis: usize) -> Option<[f64; 3]> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => me::crossing(a, b, axis),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("mesh_edit::crossing", None),
+    }
+}
+
+/// `point` reflected across the `axis` coordinate plane, and whether it lies within `seam_limit`
+/// of the plane (it is then put on the plane and merged with its reflection); `None` always in the
+/// stub build.
+pub fn mirror(point: [f64; 3], axis: usize, seam_limit: f64) -> Option<([f64; 3], bool)> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Some(me::mirror(point, axis, seam_limit)),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("mesh_edit::mirror", None),
+    }
+}
+
+/// An object-space snap distance `tolerance` mapped into the placed frame's `axis` coordinate
+/// plane; `None` for a frame that scale makes unusable, and always in the stub build.
+pub fn plane_snap_limit(matrix: &Matrix, axis: usize, tolerance: f64) -> Option<f64> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => me::plane_snap_limit(matrix, axis, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("mesh_edit::plane_snap_limit", None),
+    }
+}
+
+/// An object-space merge distance `tolerance` of a mirrored point pair mapped to a distance from
+/// the `axis` plane; `None` for a frame that scale makes unusable, and always in the stub build.
+pub fn mirror_seam_limit(matrix: &Matrix, axis: usize, tolerance: f64) -> Option<f64> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => me::mirror_seam_limit(matrix, axis, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("mesh_edit::mirror_seam_limit", None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,6 +128,13 @@ mod tests {
         assert_eq!(reverses_winding(&MIRROR_X, 1e-18), me::reverses_winding(&MIRROR_X, 1e-18));
         assert_eq!(reverses_winding(&[[0.0; 4]; 4], 1e-18), None);
         assert_eq!(placed_point(&MIRROR_X, p, 2.0), me::placed_point(&MIRROR_X, p, 2.0));
+        let (a, b) = ([0.0005, 2.0, 3.0], [-1.0, 4.0, 5.0]);
+        assert_eq!(snap_to_plane(a, 0, 0.001), Some(me::snap_to_plane(a, 0, 0.001)));
+        assert_eq!(crossing(a, b, 0), me::crossing(a, b, 0));
+        assert_eq!(crossing(a, b, 3), None);
+        assert_eq!(mirror(b, 0, 0.001), Some(me::mirror(b, 0, 0.001)));
+        assert_eq!(plane_snap_limit(&MIRROR_X, 0, 0.001), me::plane_snap_limit(&MIRROR_X, 0, 0.001));
+        assert_eq!(mirror_seam_limit(&MIRROR_X, 0, 0.001), me::mirror_seam_limit(&MIRROR_X, 0, 0.001));
     }
 
     /// The stub build has no kernel to ask, so every call answers nothing.
@@ -79,5 +145,10 @@ mod tests {
         assert_eq!(deform(p, p, p, 1.0), None);
         assert_eq!(reverses_winding(&MIRROR_X, 1e-18), None);
         assert_eq!(placed_point(&MIRROR_X, p, 1.0), None);
+        assert_eq!(snap_to_plane([0.0; 3], 0, 1.0), None);
+        assert_eq!(crossing([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 0), None);
+        assert_eq!(mirror([1.0, 0.0, 0.0], 0, 0.0), None);
+        assert_eq!(plane_snap_limit(&MIRROR_X, 0, 0.001), None);
+        assert_eq!(mirror_seam_limit(&MIRROR_X, 0, 0.001), None);
     }
 }
