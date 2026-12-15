@@ -3730,6 +3730,32 @@ mod user_group_tests {
     use super::*;
 
     #[test]
+    fn replayed_namespace_cannot_reuse_a_numbered_folder_id() {
+        use crate::ids::ObjectId;
+        let mut doc = Document::new("folders");
+        doc.browser_groups.push(crate::BrowserGroup {
+            id: ObjectId::numbered(41),
+            name: "Parts".into(),
+            component: 0,
+            folder: "Bodies".into(),
+            parent: None,
+            items: vec![],
+        });
+        doc.timeline_groups.push(crate::TimelineGroup {
+            id: ObjectId::numbered(42),
+            name: "Cuts".into(),
+            parent: None,
+            features: vec![],
+            joints: vec![],
+        });
+        for id in [41, 42] {
+            assert!(doc.create_parameter_group_with_id("servo", None, true, Some(id)).is_err());
+        }
+        assert!(doc.user_parameter_groups.groups().is_empty());
+        assert_eq!(doc.create_parameter_group("servo", None, true).unwrap().id, 43);
+    }
+
+    #[test]
     fn nested_groups_are_bounded_and_renames_follow_identity() {
         let mut doc = Document::new("paths");
         let servo = doc.create_parameter_group("servo", None, true).unwrap();
