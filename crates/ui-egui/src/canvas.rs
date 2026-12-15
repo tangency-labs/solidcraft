@@ -61,6 +61,9 @@ fn offset_handle_normal(model: &std::sync::Arc<solidcraft_engine::doc::ModelStat
 /// Where the dialog's geometry is: a base point and, for values that can be dragged, the
 /// direction a growing value points.
 pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
+    if crate::dialogs::one_axis_angle_plane(&app.session, d).is_some() {
+        return crate::dialogs::angle_axis(app, d).map(|(origin, _)| (origin, None));
+    }
     let item = anchor_item(app, d);
     // A section's distance arrow ends where its rings sit (the point it turns about), whatever
     // was picked: it starts that far back, on the plane at no distance.
@@ -371,9 +374,63 @@ pub(crate) fn reference_height(app: &SolveApp, d: &Dialog, end: ObjectEnd, plane
         ObjectEnd::To => "To Object",
     };
     match crate::dialogs::object_place(&app.session, &d.inputs, label)? {
-        crate::dialogs::ObjectPlace::Point(p) => Some(end.height(&crate::open_meshing::session_world(&app.session), plane, centre, p)),
+        crate::dialogs::ObjectPlace::Point(p) => Some(object_height(&crate::open_meshing::session_world(&app.session), end, plane, centre, p)),
         crate::dialogs::ObjectPlace::Plane(to) => solidcraft_engine::doc::kernel::level_on_plane(plane, centre, &to).ok(),
     }
+}
+
+/// What [`object_height`] was asked: the model, the end, and the bits of the plane and points.
+type HeightAsked = (std::sync::Weak<solidcraft_engine::doc::ModelState>, ObjectEnd, [u64; 15]);
+
+thread_local! {
+    /// The last answers of [`object_height`], the last asked first: an extrude's window asks for
+    /// its From end and its To end in turn. The models are held weakly, so one gone since is not
+    /// kept alive by them.
+    static OBJECT_HEIGHTS: std::cell::RefCell<Vec<(HeightAsked, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static HEIGHTS_FOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`ObjectEnd::height`] in `st`, kept for the frames that ask the same again: it fires the
+/// kernel's exact rays at every face of the picked body, seconds of work where those are complex
+/// blends (#30787).
+pub(crate) fn object_height(
+    st: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    end: ObjectEnd,
+    plane: &cad_values::Plane,
+    centre: Vec3,
+    p: Vec3,
+) -> f64 {
+    /// The two ends of an extrude, each before and after what was last changed.
+    const KEPT: usize = 4;
+    let [o, x, y, c, p3] = [plane.origin, plane.x, plane.y, centre, p].map(|v| [v.x, v.y, v.z].map(f64::to_bits));
+    let mut bits = [0; 15];
+    bits.iter_mut().zip([o, x, y, c, p3].iter().flatten()).for_each(|(to, from)| *to = *from);
+    let known = OBJECT_HEIGHTS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let same = |(model, e, b): &HeightAsked| *e == end && *b == bits && model.upgrade().is_some_and(|m| std::sync::Arc::ptr_eq(&m, st));
+        let at = kept.iter().position(|(asked, _)| same(asked))?;
+        kept.get_mut(..=at)?.rotate_right(1);
+        kept.first().map(|(_, height)| *height)
+    });
+    if let Some(height) = known {
+        return height;
+    }
+    #[cfg(test)]
+    HEIGHTS_FOUND.with(|n| n.set(n.get() + 1));
+    let height = end.height(st, plane, centre, p);
+    OBJECT_HEIGHTS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        kept.insert(0, ((std::sync::Arc::downgrade(st), end, bits), height));
+        kept.truncate(KEPT);
+    });
+    height
+}
+
+/// How many heights [`object_height`] had to work out on this thread.
+#[cfg(test)]
+pub(crate) fn heights_found() -> usize {
+    HEIGHTS_FOUND.with(std::cell::Cell::get)
 }
 
 /// The two faces at an edge, near `p`: for each, the normal and centroid of its triangle nearest
@@ -1046,6 +1103,16 @@ fn sketch_move_len(app: &SolveApp, text: &str) -> f64 {
     crate::length_input::eval(&app.session.doc, text, ValueKind::Length).ok().filter(|v| v.is_finite()).unwrap_or(0.0)
 }
 
+/// Whether `handle` can translate along triad `axis` (0 = X, 1 = Y, 2 = Z).
+pub(crate) fn handle_moves_axis(handle: crate::gizmo::Handle, axis: usize) -> bool {
+    match handle {
+        crate::gizmo::Handle::Axis(a) => a == axis,
+        crate::gizmo::Handle::Plane(normal) => normal != axis,
+        crate::gizmo::Handle::Ball => true,
+        crate::gizmo::Handle::Ring(_) => false,
+    }
+}
+
 /// A triad drag on Move/Copy Sketch Entities, added to the values it had when the drag began.
 fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: crate::gizmo::Drag) {
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, .. }) = &d.kind else { return };
@@ -1053,15 +1120,35 @@ fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: 
         let len = |v: &String| sketch_move_len(app, v);
         let deg = crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok().filter(|v| v.is_finite()).unwrap_or(0.0).to_degrees();
         d.extra.insert("drag0".into(), serde_json::json!([len(x), len(y), len(z), deg]));
+        d.extra.insert("drag0_fields".into(), serde_json::json!([x, y, z]));
     }
     let v0: [f64; 4] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let fmt_drag = |mm: f64| {
+        if crate::tool_modifiers::manipulator_free() {
+            format_len(&app.session.doc, mm)
+        } else {
+            format_len_triad_drag(&app.session.doc, mm, snap_step(app.cam.half_height()), app.preferences.length_decimals)
+        }
+    };
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, three_d, .. }) = &mut d.kind else { return };
     match g.change {
         crate::gizmo::Change::Translate(v) => {
-            *x = format_len(&app.session.doc, v0[0] + v.dot(t.frame[0]));
-            *y = format_len(&app.session.doc, v0[1] + v.dot(t.frame[1]));
+            let apply_axis = |i: usize, slot: &mut String, delta: f64| {
+                if !handle_moves_axis(g.handle, i) || delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                } else {
+                    *slot = fmt_drag(v0[i] + delta);
+                }
+            };
+            apply_axis(0, x, v.dot(t.frame[0]));
+            apply_axis(1, y, v.dot(t.frame[1]));
             if *three_d {
-                *z = format_len(&app.session.doc, v0[2] + v.dot(t.frame[2]));
+                apply_axis(2, z, v.dot(t.frame[2]));
             }
         }
         crate::gizmo::Change::Rotate { angle: a, .. } => {
@@ -1070,7 +1157,9 @@ fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: 
         }
     }
     if g.done {
-        d.extra.remove("drag0");
+        for key in ["drag0", "drag0_fields"] {
+            d.extra.remove(key);
+        }
     }
 }
 
@@ -1103,6 +1192,22 @@ pub(crate) fn along(proj: &Proj, pos: Pos2, base: Vec3, dir: Vec3) -> Option<f64
 /// Snapped drag write: Length decimals, but enough places for `step` (#9035).
 pub(crate) fn format_len_drag(doc: &solidcraft_engine::doc::Document, v: f64, step: f64, decimals: u8) -> String {
     crate::length_input::model_drag(doc, v, step, decimals)
+}
+
+/// [`format_len_drag`] with redundant trailing decimal zeros dropped ("20 mm" instead of
+/// "20.00 mm", while rounding fractional values like "-192.76 mm" to `Length decimals`), matching
+/// Move triad distance fields (#32468).
+pub(crate) fn format_len_triad_drag(doc: &solidcraft_engine::doc::Document, v: f64, step: f64, decimals: u8) -> String {
+    let formatted = format_len_drag(doc, v, step, decimals);
+    let Some((number, unit)) = formatted.split_once(' ') else {
+        return formatted;
+    };
+    if !number.contains('.') {
+        return formatted;
+    }
+    let trimmed = number.trim_end_matches('0').trim_end_matches('.');
+    let clean = if trimmed == "-0" || trimmed.is_empty() { "0" } else { trimmed };
+    format!("{clean} {unit}")
 }
 
 pub(crate) fn format_len(doc: &solidcraft_engine::doc::Document, v: f64) -> String {
@@ -3998,10 +4103,17 @@ struct AngleTurn {
 /// A face as the base is captured by the engine in the authoring frame, so the square the
 /// preview draws is not one the handle can stand on: the angle box types the angle instead.
 /// With Plane empty, a sketch line alone places the plane (#17274): it turns from the plane
-/// through the line square to the line's sketch ([`one_line_turn`]).
+/// through the line square to the line's sketch ([`one_line_turn`]). An axis alone uses the
+/// engine's inferred base, aligned onto the axis.
 fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
     let Kind::AnglePlane { angle, direction_only, through_axis } = &d.kind else { return None };
-    let (base, (axis_origin, axis_dir)) = if crate::dialogs::one_line_angle_plane(&app.session, d) {
+    let (base, (axis_origin, axis_dir)) = if let Some(xy) = crate::dialogs::one_axis_angle_plane(&app.session, d) {
+        if *direction_only {
+            return None;
+        }
+        let axis = crate::dialogs::angle_axis(app, d)?;
+        (solidcraft_engine::doc::angle_axis_plane(xy, axis.0, axis.1).ok()?, axis)
+    } else if crate::dialogs::one_line_angle_plane(&app.session, d) {
         // Use axis direction only needs a plane to project the axis onto: the command refuses it.
         if *direction_only {
             return None;

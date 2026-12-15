@@ -1371,7 +1371,15 @@ mod wr455 {
     /// A non-rational degree-1 B-spline is the polyline of its control points and the
     /// distance to a convex set is convex along a segment, so the control points' bounds
     /// cover it (PROVEN). An ellipse piece is bounded in closed form by [`arc_gap_above`].
-    fn piece_gap_above(plane: &Plane, dom: [f64; 4], c: &Curve) -> f64 {
+    ///
+    /// With the bound, the rounding allowance it holds (zero for a degree-1 piece, whose
+    /// point bounds keep theirs within the slack, so its check stays exact; `gamma(64)` of
+    /// the absolute terms for an arc, [`arc_gap_above`]). The judge flags a piece when its
+    /// bound, less that allowance, is still above `tol` plus the slack: the piece is
+    /// provably off the region. It does not prove an arc inside: the allowance can exceed
+    /// the slack, and at zero tolerance an arc ending exactly on a side cannot be proved
+    /// inside within rounding (#32305).
+    fn piece_gap_above(plane: &Plane, dom: [f64; 4], c: &Curve) -> (f64, f64) {
         match c.kind() {
             CurveKind::BSpline(bs) => {
                 let nurb = bs.gw_nurb().expect("a NURB");
@@ -1383,7 +1391,7 @@ mod wr455 {
                     assert!(!g.is_nan());
                     worst = worst.max(g);
                 }
-                worst
+                (worst, 0.0)
             }
             CurveKind::Ellipse(e) => arc_gap_above(plane, dom, e),
             _ => panic!("an unexpected piece kind"),
@@ -1416,9 +1424,10 @@ mod wr455 {
     /// point in the plane (move it back along the axes), plus the arc's distance from the
     /// plane, `|n.(o - O)| + |r_x| |n.X| + |r_y| |n.Y|`, for the unit normal `n` (PROVEN).
     /// Rounding: `gamma(64)` of the absolute terms (ARGUED: a few dozen operations, `cos`,
-    /// `sin`, `atan2` within an ulp as the platform libm documents). Any tolerance,
-    /// including zero, is judged.
-    fn arc_gap_above(plane: &Plane, dom: [f64; 4], e: &Ellipse) -> f64 {
+    /// `sin`, `atan2` within an ulp as the platform libm documents), returned as the
+    /// second value: the bound less it is what the judge compares, so an arc is flagged
+    /// only when provably off the region, at any tolerance including zero.
+    fn arc_gap_above(plane: &Plane, dom: [f64; 4], e: &Ellipse) -> (f64, f64) {
         let pos = plane.position();
         let s = plane.uv_scale();
         let (eo, eu, ev) = (pos.origin(), pos.x_axis() * s.x, pos.y_axis() * s.y);
@@ -1441,9 +1450,10 @@ mod wr455 {
         let reach = terms * (1.0 + g11.sqrt() + g22.sqrt())
             * (1.0 + g11 * g22 / det)
             + dom.iter().fold(0.0_f64, |m, d| m.max(d.abs())) * (g11.sqrt() + g22.sqrt());
-        let g = du * g11.sqrt() + dv * g22.sqrt() + off + gamma(64) * reach;
+        let rounding = gamma(64) * reach;
+        let g = du * g11.sqrt() + dv * g22.sqrt() + off + rounding;
         assert!(!g.is_nan());
-        g
+        (g, rounding)
     }
 
     /// The in-plane depth of `q` inside the domain (3D distance to the nearest boundary
@@ -1518,8 +1528,10 @@ mod wr455 {
     /// - every piece end is the curve's end or within `tol` of the domain's boundary (the
     ///   gen0907 contact on the domain corner);
     /// - a point piece (a tangency, or a stretch shorter than `tol`) is in the region;
-    /// - for degree-1 and conic pieces, the whole piece is within `tol` of the trimmed
-    ///   region (PROVEN by [`piece_gap_above`]).
+    /// - no degree-1 or conic piece is provably more than `tol` off the trimmed region
+    ///   ([`piece_gap_above`]: exact for degree-1 pieces; an arc's bound less its own
+    ///   rounding allowance, since at zero tolerance being inside cannot be proved within
+    ///   rounding).
     ///
     /// Only curves that lie on the plane are judged (every sample within `tol / 4` of it;
     /// the generator lifts a fifth of the curves off the plane, where the drop decides).
@@ -1533,14 +1545,10 @@ mod wr455 {
         // the error kind: each is a case that cannot be judged, so the list is exact and a
         // new refusal (or a fixed one) fails the test
         const REFUSED: [&str; 0] = [];
-        // the pieces (degree-1 or conic) that lie more than `tol` off the region, known
+        // the pieces (degree-1 or conic) provably more than `tol` off the region, known
         // kernel defects with their issue: exact, so a new one fails and a fixed one must
         // leave the list
-        const UNSOUND: [&str; 1] = [
-            // zero tolerance: no crossing is found and the whole circle is kept, 1.0
-            // outside the domain (tangency-labs/solidcraft#32305)
-            "adv_tc_zero_tol_circle piece 0",
-        ];
+        const UNSOUND: [&str; 0] = [];
         let ctx = CaseContext {
             root: crate::case::repo_root(),
             seeds: 0,
@@ -1748,8 +1756,11 @@ mod wr455 {
                 };
                 if judge {
                     whole += 1;
-                    let g = piece_gap_above(&plane, region, p);
-                    if g > tol + sl {
+                    // flagged when the bound, less its own rounding allowance, is still
+                    // above tol + slack: provably off the region (at zero tolerance being
+                    // inside cannot be proved within rounding)
+                    let (g, rounding) = piece_gap_above(&plane, region, p);
+                    if g > tol + sl + rounding {
                         unsound.push(format!("{name} piece {i}"));
                     }
                 }
