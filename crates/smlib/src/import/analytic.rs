@@ -138,7 +138,7 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
         .or_else(|| fit.filter(aligned))?;
     let x = (arc.point(arc_range[0])? - center).normalized()?;
     let y = z.cross(x);
-    let on_circle = |q: Vec3| (q.dot(x).det_hypot(q.dot(y)) - radius).abs() <= tol && q.dot(z).abs() <= tol;
+    let on_circle = |q: Vec3| solidcore_ops::curve_fit::point_on_circle(arr(q), [arr(x), arr(y), arr(z)], radius, tol);
     if !quadratic && !on_circle(arc.point(arc_range[0])? - center) {
         return None;
     }
