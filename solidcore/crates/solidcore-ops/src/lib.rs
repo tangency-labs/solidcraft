@@ -114,6 +114,7 @@ pub mod mid_sheet;
 pub mod morph;
 pub mod network;
 pub mod offset;
+pub mod offset_wall;
 pub mod order;
 pub mod ordered_solve;
 pub mod outline;
