@@ -223,7 +223,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "radius: expr (required except with type: two_distance); ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
-            "type?: constant|curvature (alias g2: curvature-continuous section between planar faces, with the same area as the circular one, along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
+            "type?: constant|curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, with the same section area as a circular round between planes. The radius sets the equivalent circular setback. Exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
             "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
             "radius2?; ",
             "start?: [x,y,z]; ",
@@ -1316,6 +1316,27 @@ pub(super) fn add_feature_local(s: &mut Session, p: &Value, kind: FeatureKind) -
     add_feature_in(s, p, kind, false)
 }
 
+/// The body names a command is given, as `body.rename` keeps a name: without the spaces around it
+/// (a blank one is no name, so the body takes its default one), at most 128 characters and no
+/// control character (a line break, a tab). A name with spaces around it showed in the browser as
+/// the one without them, so a second body could look the same, and a name typed without them found
+/// no body.
+pub(super) fn checked_body_names(names: &mut [String]) -> std::result::Result<(), String> {
+    for n in names.iter_mut() {
+        let trimmed = n.trim();
+        if trimmed.chars().count() > super::browser::MAX_BODY_NAME || super::browser::body_name_has_control(trimmed) {
+            return Err(format!(
+                "body name {trimmed:?} must be at most {} characters, without control characters (a line break, a tab)",
+                super::browser::MAX_BODY_NAME
+            ));
+        }
+        if trimmed.len() != n.len() {
+            *n = trimmed.to_string();
+        }
+    }
+    Ok(())
+}
+
 /// `add_feature`; `world` is false when `kind` is already in the active component's frame.
 pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, world: bool) -> Result<Value> {
     let name = str_(p, "name");
@@ -1324,14 +1345,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // `body_names` takes one name as well as a list, so both forms are checked.
     // A value of the wrong type is refused where the names are read below, after the other
     // parameters, so which error comes first does not change.
-    let given = string_list(UNKNOWN_COMMAND, p, "body_names").unwrap_or_default();
-    let mut given_names = str_(p, "body_name").into_iter().chain(given.iter().map(String::as_str));
-    if let Some(n) = given_names.find(|n| n.chars().count() > super::browser::MAX_BODY_NAME || super::browser::body_name_has_control(n)) {
-        return Err(EngineError::Other(format!(
-            "body name {n:?} must be at most {} characters, without control characters (a line break, a tab)",
-            super::browser::MAX_BODY_NAME
-        )));
-    }
+    let mut given = string_list(UNKNOWN_COMMAND, p, "body_names").unwrap_or_default();
+    given.extend(str_(p, "body_name").map(str::to_string));
+    checked_body_names(&mut given).map_err(EngineError::Other)?;
     // What a join makes of pieces that share no face (`Touching`): separate unless asked.
     let touching = match p.get("touching") {
         None | Some(Value::Null) => Touching::Separate,
@@ -1513,6 +1529,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if let Some(b) = str_(p, "body_name") {
         names.insert(0, b.to_string());
     }
+    // As `body.rename` keeps a name: a later feature that names the body gives what the browser shows.
+    checked_body_names(&mut names).map_err(EngineError::Other)?;
     // With the history rolled back, a name a feature after the marker gives its body is numbered
     // as a second body of that name is (`B (2)`): rolled forward, the new body would otherwise take
     // the name and the later features that name it, and the later body would be renamed.
@@ -4151,7 +4169,11 @@ fn separate_placements(
         let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
         let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
         let copy_occurrence = made["occurrence"].as_u64();
-        s.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([occurrence]));
+        // A pattern copying the part from this placement loses the part, as when the placement is
+        // deleted: left naming a placement that is gone, it would copy the first one instead.
+        let placement = std::collections::BTreeSet::from([occurrence]);
+        s.doc_mut().remove_pattern_seeds(&placement)?;
+        s.doc_mut().remove_occurrences(&placement);
         s.refresh();
         frames = combine_frames(s);
         placements = None;
@@ -5012,8 +5034,9 @@ fn placed_occurrences(s: &Session, reply: &mut Value) {
 
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
 /// Named components keep a managed Pattern so count changes rebuild placements (#12116), and so
-/// do picked placements that are each their component's first, root-level one (#29369). Other
-/// picked placements are placed once beside themselves, and the reply says so.
+/// do picked root-level placements, each of a different component (#29369): the Pattern copies
+/// each component from the placement picked. Other picked placements are placed once beside
+/// themselves, and the reply says so.
 fn finish_pattern(
     s: &mut Session,
     p: &Value,
@@ -5096,6 +5119,7 @@ fn finish_pattern(
             placements,
             components: Vec::new(),
             occurrences: Vec::new(),
+            seeds: Vec::new(),
             join,
             blend_copies_together,
         };
@@ -5127,16 +5151,17 @@ fn finish_pattern(
         return Ok(reply);
     }
     let cmd = "pattern (components)";
-    // Placements picked for a new pattern that are each the first, root-level placement of their
+    // Placements picked for a new pattern that are each a root-level placement of a different
     // component are a pattern of those components, as the Pattern dialog sends them (#22942): a
-    // timeline feature that keeps its name and places its copies from their seed, so they follow
-    // it when a joint moves it (#29369). A body or feature pattern redefined into one does too
-    // (#22942); an edited pattern of components keeps what it is given. So does a
-    // pattern made with a component placed moved or turned active: its feature goes into that
-    // component's frame, while the placements it copies are at the root.
+    // timeline feature that keeps its name and places its copies from the placements picked (its
+    // `seeds` name those that are not their component's first), so they follow them when a joint
+    // moves them (#29369). A body or feature pattern redefined into one does too (#22942); an
+    // edited pattern of components keeps what it is given. So does a pattern made with a component
+    // placed moved or turned active: its feature goes into that component's frame, while the
+    // placements it copies are at the root.
     let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
     let edits_components = s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
-    let firsts = if comps.is_empty() && !edits_components && at_root() { first_root_placements(&s.doc, &paths) } else { None };
+    let picked = if comps.is_empty() && !edits_components && at_root() { root_placements(&s.doc, &paths) } else { None };
     if comps.is_empty() {
         // A placement a linked subassembly keeps is that design's to place, picked by its path too.
         if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
@@ -5144,8 +5169,8 @@ fn finish_pattern(
         }
         shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
     }
-    if !comps.is_empty() || firsts.is_some() {
-        let mut components = firsts.unwrap_or_default();
+    if !comps.is_empty() || picked.is_some() {
+        let (mut components, seeds) = picked.unwrap_or_default();
         for c in &comps {
             // resolve_component (main): ambiguous names error; keep managed Pattern path (#12116).
             let id = s
@@ -5176,6 +5201,7 @@ fn finish_pattern(
                 placements: Vec::new(),
                 components,
                 occurrences: Vec::new(),
+                seeds,
                 join: false,
                 blend_copies_together,
             },
@@ -5210,25 +5236,39 @@ fn finish_pattern(
 }
 
 /// Why a pattern of picked placements made free copies instead of a pattern feature.
-const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of each component's first, root-level \
-     placement, made with no component placed moved or turned active, is kept as a timeline feature, so no feature is made, \
-     `name` is not used, and the copies do not follow the placements they copy when those move";
+const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of root-level placements, each of a \
+     different component and none a copy another pattern places, made with no component placed moved or turned active, is \
+     kept as a timeline feature, so no feature is made, `name` is not used, and the copies do not follow the placements they \
+     copy when those move";
 
-/// The components of `paths` when each is the first, root-level placement of its component and no
-/// component is picked twice: a pattern of those components places the same copies, from the
-/// same seeds (`reconcile_component_patterns` places a component's copies from its first
-/// placement). `None` otherwise, or when there are none.
-fn first_root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<Vec<u64>> {
-    let mut components = Vec::new();
+/// The components of `paths` when each is a root-level placement of its component, no component
+/// is picked twice and none is a copy a pattern places, with the picked placements that are not
+/// their component's first (a Pattern's `seeds`): a pattern of those components, copying each
+/// from the placement picked (`reconcile_component_patterns`), places the same copies. `None`
+/// otherwise, or when there are none.
+fn root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<(Vec<u64>, Vec<u64>)> {
+    let copies: std::collections::HashSet<u64> = doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let (mut components, mut seeds) = (Vec::new(), Vec::new());
     for path in paths {
         let [id] = path.as_slice() else { return None };
         let o = doc.occurrences.iter().find(|o| o.id == *id)?;
-        if o.parent != 0 || doc.occurrence_of(o.component).map(|first| first.id) != Some(*id) || components.contains(&o.component) {
+        if o.parent != 0 || copies.contains(id) || components.contains(&o.component) {
             return None;
+        }
+        if doc.occurrence_of(o.component).map(|first| first.id) != Some(*id) {
+            seeds.push(*id);
         }
         components.push(o.component);
     }
-    (!components.is_empty()).then_some(components)
+    (!components.is_empty()).then_some((components, seeds))
 }
 
 /// The placements a pattern places again (`occurrences`: occurrence paths from the root, each a
@@ -5568,6 +5608,7 @@ impl Session {
             placements,
             components: Vec::new(),
             occurrences: Vec::new(),
+            seeds: Vec::new(),
             join: false,
             blend_copies_together: false,
             body_name_template: None,
@@ -8128,8 +8169,8 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
 
 pub(super) fn face_points(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Vec3>> {
     let a = p.get("faces").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`faces` must be a list of points or face names"))?;
-    if a.is_empty() || a.len() > 1000 {
-        return Err(bad(cmd, "select 1…1000 faces"));
+    if a.is_empty() || a.len() > crate::schema::MAX_FACE_PICKS {
+        return Err(bad(cmd, crate::schema::face_count_message(a.len())));
     }
     a.iter().map(|v| super::face::face_ref(s, v, str_(p, "body"), cmd)).collect()
 }
