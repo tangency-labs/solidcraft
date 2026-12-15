@@ -1885,7 +1885,7 @@ fn a_line_of_a_face_that_is_whole_again_is_only_the_one_that_was_alone_and_still
 
 #[test]
 fn one_piece_is_followed_only_when_every_saved_line_is_proven_on_it() {
-    use crate::section_lines::piece_keeps_every_line;
+    use crate::section_lines::{Kept, kept_lines};
     use cad_values::Vec2;
     use solidcraft_sketch::SectionLine;
 
@@ -1898,14 +1898,68 @@ fn one_piece_is_followed_only_when_every_saved_line_is_proven_on_it() {
         alone: true,
         toward: Vec2::new(0.0, 1.0),
     };
-    let lines = [saved("l1", -1.0), saved("l2", 1.0)];
+    let (first, second) = (saved("l1", -1.0), saved("l2", 1.0));
+    let lines = [&first, &second];
     let line = |outer: &str, x: f64| ([Some("low".to_string()), Some(outer.to_string())], Vec2::new(x, 0.0));
-    let whole = [line("high", -1.0), line("high", 1.0)];
-    assert!(piece_keeps_every_line(&lines, &["l1", "l2"], &whole));
-    // As many lines on each side, but they stop at another face.
-    assert!(!piece_keeps_every_line(&lines, &["l1", "l2"], &[line("groove", -1.0), line("groove", 1.0)]));
-    // A saved curve the link no longer holds.
-    assert!(!piece_keeps_every_line(&lines, &["l1"], &whole));
+    let whole = [line("high", 1.0), line("high", -1.0)];
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &whole, false), Kept::Proven(vec![1, 0]));
+    // Stopped at another face, with nothing of the section left anywhere else: the sides say which.
+    let stopped = [line("groove", -1.0), line("groove", 1.0)];
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &stopped, false), Kept::Proven(vec![0, 1]));
+    // The same with a line of the section on another piece: part of a saved line may be there.
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &stopped, true), Kept::Short);
+    // A side with no line, and a saved curve the link no longer holds.
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &[line("high", 1.0), line("groove", 1.0)], false), Kept::Short);
+    assert_eq!(kept_lines(&lines, &["l1"], &whole, false), Kept::Short);
+    // Two lines on one side are not told apart by it.
+    let cut = [line("groove", -1.0), line("groove", 1.0), line("groove", 1.0)];
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &cut, false), Kept::AsBefore);
+}
+
+#[test]
+fn two_long_pieces_that_meet_are_joined_past_a_short_one_crossing_elsewhere() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let part = |face: u32, y: f64, from: f64, to: f64, edges: [usize; 2]| Line {
+        ends: [Vec2::new(from, y), Vec2::new(to, y)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [vec![edges[0]], vec![edges[1]]],
+        on: vec![face],
+        on_cylinder: false,
+    };
+    let pair = |edge| (edge == 11).then_some([1, 2]).or(Some([1, 5]));
+    let lines = vec![part(1, 0.0, 1.0, 129.0, [10, 11]), part(2, 0.0, 129.0 + 1e-9, 257.0, [11, 13])];
+    let joined = join_lines(lines, &[1, 2], pair).unwrap();
+    assert_eq!(joined.len(), 1);
+}
+
+#[test]
+fn a_very_short_piece_between_two_long_ones_is_joined_in_either_order() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let d = 1.0 / 16_384.0;
+    let part = |face: u32, from: f64, to: f64, edges: [usize; 2]| Line {
+        ends: [Vec2::new(from, 0.0), Vec2::new(to, 0.0)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [vec![edges[0]], vec![edges[1]]],
+        on: vec![face],
+        on_cylinder: false,
+    };
+    let pair = |edge| match edge {
+        11 => Some([1, 2]),
+        10 => Some([1, 5]),
+        13 => Some([1, 6]),
+        _ => None,
+    };
+    let lines = [part(1, 1.0, 129.0, [10, 11]), part(2, 129.0, 129.0 + d, [11, 11]), part(1, 129.0 + d, 257.0 + d, [11, 13])];
+    for order in [[0, 1, 2], [1, 0, 2]] {
+        let joined = join_lines(order.into_iter().map(|i| lines[i].clone()).collect(), &[1, 2], pair)
+            .unwrap_or_else(|| panic!("unique endpoint-connected chain refused in order {order:?}"));
+        assert_eq!(joined.len(), 1, "{order:?}");
+        assert_eq!(joined[0].ends, [Vec2::new(1.0, 0.0), Vec2::new(257.0 + d, 0.0)]);
+    }
 }
 
 /// One closed shared edge can cross the same generator twice, bounding an

@@ -117,8 +117,9 @@ fn same_point(p: Vec2, q: Vec2, size: f64) -> bool {
 }
 
 /// Joins two lines that meet at a point of an edge between two of `faces`, the pieces of one face,
-/// into one. `pair` gives an edge's two faces. `None` when more than one line could go on from an
-/// end.
+/// into one. `pair` gives an edge's two faces. `None` when no line goes on from such an end, or
+/// more than one could: a very short piece can lie between two ends that are both within reach, so
+/// the nearest is taken when it is far nearer than the next.
 pub(crate) fn join_lines(mut lines: Vec<Line>, faces: &[u32], pair: impl Fn(usize) -> Option<[u32; 2]>) -> Option<Vec<Line>> {
     let between_pieces = |edges: &[usize]| match edges {
         [edge] => pair(*edge).filter(|[a, b]| a != b && faces.contains(a) && faces.contains(b)).map(|_| *edge),
@@ -129,14 +130,21 @@ pub(crate) fn join_lines(mut lines: Vec<Line>, faces: &[u32], pair: impl Fn(usiz
         let Some((first, edge)) = next else { return Some(lines) };
         let line = lines.get(first)?;
         // One closed edge can be crossed more than once, so the point is compared too.
-        let mut goes_on = lines.iter().enumerate().filter(|(i, other)| {
-            let size = line.ends[0].dist(line.ends[1]).min(other.ends[0].dist(other.ends[1]));
-            *i != first && other.edges[0] == [edge] && same_point(other.ends[0], line.ends[1], size) && same_side(other.side, line.side)
-        });
-        let (second, _) = goes_on.next()?;
-        if goes_on.next().is_some() {
-            return None;
-        }
+        let mut could: Vec<(usize, f64)> = lines
+            .iter()
+            .enumerate()
+            .filter(|(i, other)| {
+                let size = line.ends[0].dist(line.ends[1]).min(other.ends[0].dist(other.ends[1]));
+                *i != first && other.edges[0] == [edge] && same_point(other.ends[0], line.ends[1], size) && same_side(other.side, line.side)
+            })
+            .map(|(i, other)| (i, other.ends[0].dist(line.ends[1])))
+            .collect();
+        could.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let second = match could[..] {
+            [(only, _)] => only,
+            [(nearest, near), (_, next), ..] if next > 0.0 && near <= 1e-6 * next => nearest,
+            _ => return None,
+        };
         let second_line = lines.get(second)?.clone();
         let joined = lines.get_mut(first)?;
         joined.ends[1] = second_line.ends[1];
@@ -289,22 +297,69 @@ pub(crate) fn in_pieces(st: &ModelState, name: &str, body: &str) -> bool {
     names.faces.iter().filter(|found| whole(found).as_ref() == Some(&wanted)).count() >= 2
 }
 
-/// Whether `today`, the lines of one piece of a face, are all the lines a link saved: every curve
-/// it saved is still among `held`, and each is proven one line of the piece by the neighbour at
-/// each end and its side. As many lines as were saved are not enough.
-pub(crate) fn piece_keeps_every_line(saved: &[SectionLine], held: &[&str], today: &[([Neighbour; 2], Vec2)]) -> bool {
-    saved.iter().all(|line| held.contains(&line.curve.as_str())) && match_lines(&saved.iter().collect::<Vec<_>>(), today).is_some()
+/// How a link may follow one piece of a face that is in pieces now.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Kept {
+    /// Every saved line is proven one line of the piece: for each, in the order saved, which.
+    Proven(Vec<usize>),
+    /// Nothing of the saved lines is on another piece: the link is read from this one as from any
+    /// face.
+    AsBefore,
+    /// Following the piece would leave out a saved line, or part of one.
+    Short,
 }
 
-/// Whether the face `name` of `body` is in pieces now and its piece `face` does not have every line
-/// the link saved: following that piece alone would leave a line out.
-pub(crate) fn drops_a_line(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, name: &str, body: &str, face: usize) -> bool {
-    if l.kind != LinkKind::Intersect || l.placement.is_some() || l.section_lines.is_empty() || !in_pieces(st, name, body) {
-        return false;
+/// Which lines of one piece of a face, `today`, are the lines a link saved, `held` being the curves
+/// the link still has and `elsewhere` whether another piece has a line of the section too. A saved
+/// line is proven by the neighbour at each end and its side; with no line of the section on any
+/// other piece, also by being the only one saved and the only one here on its side.
+pub(crate) fn kept_lines(saved: &[&SectionLine], held: &[&str], today: &[([Neighbour; 2], Vec2)], elsewhere: bool) -> Kept {
+    if !saved.iter().all(|line| held.contains(&line.curve.as_str())) {
+        return Kept::Short;
     }
-    let Some(target) = st.body(body) else { return false };
-    let Some(lines) = u32::try_from(face).ok().and_then(|face| face_lines(target, plane, &[face])) else { return true };
-    let Some(held) = held_lines(sk, &l.id) else { return true };
+    let one_each = saved.len() == held.len();
+    if one_each && let Some(taken) = match_lines(saved, today) {
+        return Kept::Proven(taken);
+    }
+    let saved_on = |side: Vec2| saved.iter().filter(|line| same_side(line.side, side)).count();
+    let today_on = |side: Vec2| today.iter().filter(|(_, found)| same_side(*found, side)).count();
+    if elsewhere || today.len() < held.len() || saved.iter().any(|line| today_on(line.side) < saved_on(line.side)) {
+        return Kept::Short;
+    }
+    if one_each && today.len() == saved.len() && saved.iter().all(|line| saved_on(line.side) == 1 && today_on(line.side) == 1) {
+        let taken = saved.iter().filter_map(|line| today.iter().position(|(_, side)| same_side(*side, line.side))).collect();
+        return Kept::Proven(taken);
+    }
+    Kept::AsBefore
+}
+
+/// What a link does with the piece its face's name led to.
+pub(crate) enum OnePiece {
+    /// Read the link from the piece as from any face.
+    AsBefore,
+    /// Move the link's lines to these, in the order of its curves and each drawn the way its curve
+    /// is.
+    Proven(Vec<LinkGeom>),
+    /// Refuse: a saved line, or part of one, would be left out.
+    Short,
+}
+
+/// Whether the face `name` of `body` is in pieces now and its piece `face` has every line the link
+/// saved, and which of the piece's lines each one is.
+pub(crate) fn on_one_piece(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, name: &str, body: &str, face: usize) -> OnePiece {
+    if l.kind != LinkKind::Intersect || l.placement.is_some() || l.section_lines.is_empty() || !in_pieces(st, name, body) {
+        return OnePiece::AsBefore;
+    }
+    piece_lines(st, plane, sk, l, name, body, face).unwrap_or(OnePiece::Short)
+}
+
+/// [`on_one_piece`] of a face in pieces; `None` when the piece or its siblings cannot be read.
+fn piece_lines(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, name: &str, body: &str, face: usize) -> Option<OnePiece> {
+    let target = st.body(body)?;
+    let wanted = whole(name)?;
+    let face = u32::try_from(face).ok()?;
+    let lines = face_lines(target, plane, &[face])?;
+    let held = held_lines(sk, &l.id)?;
     let names = crate::naming::names(target);
     let topology = target.body.topology();
     let today: Vec<([Neighbour; 2], Vec2)> = lines
@@ -315,8 +370,24 @@ pub(crate) fn drops_a_line(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link
             (between, line.side)
         })
         .collect();
-    let held: Vec<&str> = held.iter().map(|(curve, _, _)| curve.as_str()).collect();
-    !piece_keeps_every_line(&l.section_lines, &held, &today)
+    let elsewhere = (0u32..)
+        .zip(names.faces.iter())
+        .filter(|(piece, found)| *piece != face && whole(found).as_ref() == Some(&wanted))
+        .any(|(piece, _)| face_lines(target, plane, &[piece]).is_none_or(|lines| !lines.is_empty()));
+    let saved: Vec<&SectionLine> = l.section_lines.iter().collect();
+    let curves: Vec<&str> = held.iter().map(|(curve, _, _)| curve.as_str()).collect();
+    Some(match kept_lines(&saved, &curves, &today, elsewhere) {
+        Kept::Short => OnePiece::Short,
+        Kept::AsBefore => OnePiece::AsBefore,
+        Kept::Proven(taken) => OnePiece::Proven(
+            held.iter()
+                .map(|(curve, a, b)| {
+                    let (line, &index) = saved.iter().zip(&taken).find(|(line, _)| line.curve == *curve)?;
+                    Some(drawn_as(lines.get(index)?, line.side, *a, *b))
+                })
+                .collect::<Option<_>>()?,
+        ),
+    })
 }
 
 /// The lines of the link `l` on the pieces its face `name` of `body` is in now, in the order of the

@@ -3414,10 +3414,22 @@ pub(crate) fn refresh_sketch_links_with(
                     warn.push(format!("projected face `{name}` has a new name; it was found again at its saved point, with the same edges"));
                     Some(hit)
                 });
+                // Never a piece that would leave out a line the link saved.
+                let found = found.map(|(index, p)| {
+                    let kept = match relative {
+                        Some(_) => crate::section_lines::OnePiece::AsBefore,
+                        None => crate::section_lines::on_one_piece(st, plane, sk, l, name, body, index),
+                    };
+                    (index, p, kept)
+                });
                 match found {
-                    // Never a piece that would leave out a line the link saved.
-                    Some((index, p)) if relative.is_some() || !crate::section_lines::drops_a_line(st, plane, sk, l, name, body, index) => {
-                        one_of_pieces = l.kind == LinkKind::Intersect && l.section_lines.is_empty() && crate::section_lines::in_pieces(st, name, body);
+                    Some((_, p, crate::section_lines::OnePiece::Proven(geom))) => {
+                        *at = p;
+                        on_pieces = Some(geom);
+                    }
+                    Some((index, p, crate::section_lines::OnePiece::AsBefore)) => {
+                        one_of_pieces =
+                            l.kind == LinkKind::Intersect && l.section_lines.is_empty() && crate::section_lines::in_pieces(st, name, body);
                         *at = p;
                         named_face = Some((body.clone(), index, p));
                     }

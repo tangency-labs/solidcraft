@@ -8450,3 +8450,175 @@ fn a_section_line_the_user_deleted_does_not_refuse_anything_at_the_next_split() 
     assert!(sketch.links.is_empty(), "{:?}", sketch.links);
     assert!(sketch.curves.iter().any(|c| c.id == lines[1].0), "{:?}", sketch.curves);
 }
+
+/// The sketch `cut` as one from a file that named faces the plain way: the name of a face that
+/// is in pieces since means the piece the saved point lies on. `change` alters its saved curves.
+fn plain_named(s: &Session, cut: u64, change: impl Fn(&mut solidcraft_sketch::Sketch)) -> Session {
+    let mut doc = (*s.doc).clone();
+    for feature in &mut doc.features {
+        if feature.id == cut {
+            feature.plain_face_names = true;
+            if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+                change(sketch);
+            }
+        }
+    }
+    Session::new(doc)
+}
+
+/// A cylinder whose face two slots part into a narrow strip and the rest, which has both lines of
+/// the section through `YZ`; with `notched`, the upper end of the line at `y > 0` is cut away too.
+/// The section is linked before those cuts, with a line of the sketch's own tied to the end of
+/// each section line. Returns the ends of the section lines and of those lines, as linked.
+fn slotted_cylinder(notched: bool) -> (Session, u64, Vec<String>, Vec<(String, [cad_values::Vec2; 2])>) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slots"}));
+    run(&mut s, "sketch.line", json!({"points": [[7, 3], [11, 3], [11, 4], [7, 4]], "closed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[7, -4], [11, -4], [11, -3], [7, -3]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slots", "distance": "30 mm", "operation": "cut", "name": "SlotCut"}));
+    let mut cuts = vec!["SlotCut".to_string()];
+    if notched {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "NotchProfile"}));
+        run(&mut s, "sketch.line", json!({"points": [[-1, 8], [1, 8], [1, 12], [-1, 12]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "NotchProfile", "operation": "cut", "start_offset": 20, "distance": 10, "name": "Notch"}));
+        cuts.push("Notch".to_string());
+    }
+    for name in cuts.iter().rev() {
+        run(&mut s, "timeline.suppress", json!({"feature": name, "suppressed": true}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Cut"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"face": [0, 10, 5]}]}));
+    let cut = s.doc.features.last().unwrap().id;
+    let before = section_line_ends(&s, cut);
+    assert_eq!(before.len(), 2);
+    for (i, (id, ends)) in before.iter().enumerate() {
+        let p = ends[0];
+        run(&mut s, "sketch.line", json!({"points": [[p.x * 2.0, p.y], [p.x * 3.0, p.y]], "connect": false}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": format!("l{}.start", i + 3), "b": format!("{id}.start")}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(saved_sketch(&s, cut).links[0].section_lines.len(), 2);
+    (s, cut, cuts, before)
+}
+
+/// Every line of sketch `cut` by id, its ends.
+fn all_line_ends(s: &Session, cut: u64) -> std::collections::BTreeMap<String, [cad_values::Vec2; 2]> {
+    let state = s.model.state();
+    let sketch = &state.sketch(cut).unwrap().sketch;
+    sketch
+        .curves
+        .iter()
+        .filter_map(|curve| match curve.kind {
+            solidcraft_sketch::CurveKind::Line { a, b } => Some((curve.id.clone(), [sketch.points.get(a)?.pos, sketch.points.get(b)?.pos])),
+            _ => None,
+        })
+        .collect()
+}
+
+fn turn_on(s: &mut Session, features: &[String]) {
+    for name in features {
+        run(s, "timeline.suppress", json!({"feature": name, "suppressed": false}));
+    }
+}
+
+#[test]
+fn the_piece_that_has_both_section_lines_keeps_their_ids_ends_and_ties() {
+    for reversed in [false, true] {
+        let (s, cut, cuts, _) = slotted_cylinder(false);
+        let before = all_line_ends(&s, cut);
+        let mut s = plain_named(&s, cut, |sketch| {
+            if reversed {
+                sketch.curves.swap(0, 1);
+            }
+        });
+        turn_on(&mut s, &cuts);
+        assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
+        let after = all_line_ends(&s, cut);
+        assert_eq!(after.len(), 4);
+        for (id, ends) in &before {
+            assert!(ends.iter().zip(&after[id]).all(|(a, b)| a.dist(*b) < 1e-6), "{reversed} {id}: {ends:?} {:?}", after[id]);
+        }
+    }
+}
+
+#[test]
+fn a_line_shortened_on_the_piece_that_has_all_of_it_is_followed() {
+    let (s, cut, cuts, linked) = slotted_cylinder(true);
+    let mut s = plain_named(&s, cut, |_| {});
+    turn_on(&mut s, &cuts);
+    assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
+    let after = all_line_ends(&s, cut);
+    for (id, ends) in &linked {
+        let length = if ends[0].x > 0.0 { 20.0 } else { 30.0 };
+        let [a, b] = after[id];
+        assert!((a.dist(b) - length).abs() < 1e-6, "{id}: {a:?} {b:?}");
+        assert!(a.x * ends[0].x > 0.0, "{id} changed sides: {a:?}");
+    }
+    // The tied lines still start where their section lines do.
+    for (i, (id, _)) in linked.iter().enumerate() {
+        assert!(after[&format!("l{}", i + 3)][0].dist(after[id][0]) < 1e-6, "{after:?}");
+    }
+}
+
+#[test]
+fn half_lines_are_not_taken_while_the_rest_of_them_is_on_another_piece() {
+    // A ring groove parts the face into a lower piece, which the saved point lies on, and an upper
+    // one: each has a line on each side, so as many lines as were saved, but only half of each.
+    let (s, cut, _, _) = slotted_cylinder(false);
+    let mut s = plain_named(&s, cut, |_| {});
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 8}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 12}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Ring", "profiles": [{"point": [9, 0]}], "operation": "cut", "start_offset": 20, "distance": 5, "name": "Groove"}),
+    );
+    // Before the sketch in the timeline, so that it sees the groove.
+    let mut doc = (*s.doc).clone();
+    let groove: Vec<_> = doc.features.split_off(doc.features.len() - 2);
+    let at = doc.features.iter().position(|feature| feature.id == cut).unwrap();
+    doc.features.splice(at..at, groove);
+    let s = Session::new(doc);
+    assert!(refused(&s, cut), "{:?} {:?}", s.model.result(cut), section_line_ends(&s, cut));
+}
+
+/// The design of `s` with the sketches that draw the slotted cylinder moved along `y`.
+fn moved_cylinder(s: &Session, by: f64) -> Session {
+    let mut doc = (*s.doc).clone();
+    for feature in &mut doc.features {
+        if ["S1", "Slots", "NotchProfile"].contains(&feature.name.as_str())
+            && let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+        {
+            for point in &mut sketch.points {
+                point.pos.y += by;
+            }
+        }
+    }
+    Session::new(doc)
+}
+
+#[test]
+fn a_line_that_moved_to_where_the_other_was_keeps_its_own_curve() {
+    for notched in [false, true] {
+        let (s, cut, cuts, linked) = slotted_cylinder(notched);
+        // By twice the radius: the line at y < 0 now lies where the line at y > 0 was.
+        let mut s = moved_cylinder(&plain_named(&s, cut, |_| {}), 20.0);
+        turn_on(&mut s, &cuts);
+        assert!(!refused(&s, cut), "{notched} {:?}", s.model.result(cut));
+        let after = all_line_ends(&s, cut);
+        for (i, (id, ends)) in linked.iter().enumerate() {
+            let [a, b] = after[id];
+            let length = if notched && ends[0].x > 0.0 { 20.0 } else { 30.0 };
+            assert!((a.x - ends[0].x - 20.0).abs() < 1e-6 && (a.dist(b) - length).abs() < 1e-6, "{notched} {id}: {ends:?} {:?}", after[id]);
+            assert!(after[&format!("l{}", i + 3)][0].dist(a) < 1e-6, "{notched} {after:?}");
+        }
+    }
+}
