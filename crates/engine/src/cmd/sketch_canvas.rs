@@ -169,7 +169,7 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
     // It belongs to the active component (its plane is in that frame) and moves with it.
     let component = s.active_component;
     let doc = s.doc_mut();
-    let id = doc.allocate_id()?;
+    let id = doc.new_object_id()?;
     let base = if decal { "Decal" } else { "Canvas" };
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| {
         let names: std::collections::BTreeSet<_> = doc.canvases.iter().map(|c| c.name.as_str()).collect();
@@ -681,6 +681,7 @@ mod tests {
     use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::json;
+    use solidcraft_doc::ids::ObjectId;
     use solidcraft_geom::PlaneGeom as _;
 
     use crate::Session;
@@ -1187,7 +1188,7 @@ mod tests {
         // Delete of both deletes the unlocked one and names the locked one.
         let r = s.execute("selection.delete", &json!({"canvases": [id, other]})).unwrap();
         assert_eq!(r["skipped"], json!(["Blueprint is locked; unlock it first"]));
-        assert_eq!(s.doc.canvases.iter().map(|c| c.id).collect::<Vec<_>>(), [id]);
+        assert_eq!(s.doc.canvases.iter().map(|c| c.id).collect::<Vec<_>>(), [ObjectId::numbered(id)]);
         assert!(s.execute("selection.delete", &json!({"canvases": [id]})).is_err());
         // Unlocking in the same call lets the move through.
         s.execute("canvas.edit", &json!({"canvas": id, "locked": false, "width": 80})).unwrap();
@@ -1388,7 +1389,7 @@ mod tests {
     /// A canvas's world corners as the viewport and URDF export take them.
     fn world_corners(s: &Session, id: u64) -> [cad_values::Vec3; 4] {
         let (vals, _) = s.doc.param_values();
-        let c = s.doc.canvases.iter().find(|c| c.id == id).unwrap();
+        let c = s.doc.canvases.iter().find(|c| c.id == ObjectId::numbered(id)).unwrap();
         s.doc.canvas_corners(&vals, c, &s.model.state()).unwrap()
     }
 
@@ -1444,7 +1445,7 @@ mod tests {
         .unwrap();
         assert!(near(world_corners(&s, id)[3], [0.0, 30.0, 0.0]), "{:?}", world_corners(&s, id));
         s.execute("canvas.edit", &json!({"canvas": id, "anchor": null, "center": [1, 1]})).unwrap();
-        let c = s.doc.canvases.iter().find(|c| c.id == id).unwrap();
+        let c = s.doc.canvases.iter().find(|c| c.id == ObjectId::numbered(id)).unwrap();
         assert!(c.anchor.is_none() && c.center == Vec2::new(1.0, 1.0));
     }
 
@@ -1460,7 +1461,7 @@ mod tests {
             let id = r["canvas"].as_u64().unwrap();
             let before = world_corners(&s, id);
             let framed = s.execute("canvas.frame_sketch", &json!({"canvas": id})).unwrap();
-            let c = s.doc.canvases.iter().find(|c| c.id == id).unwrap();
+            let c = s.doc.canvases.iter().find(|c| c.id == ObjectId::numbered(id)).unwrap();
             let anchor = c.anchor.clone().unwrap();
             assert_eq!(Some(anchor.sketch), framed["sketch"].as_u64());
             assert_eq!(anchor.top_left.as_deref(), framed["top_left"].as_str());

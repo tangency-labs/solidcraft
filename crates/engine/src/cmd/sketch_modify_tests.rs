@@ -10746,6 +10746,90 @@ fn a_saved_text_parameter_line_break_drawn_as_a_question_mark_says_it_came_out_d
     assert!((volume(&opened) - saved).abs() < 1e-6, "kept as saved");
 }
 
+/// Break kept one piece under the old curve's id, and a loft connector named that id with a
+/// fraction of it: the connector slid along the section, and the loft twisted to another shape.
+#[test]
+fn a_loft_connector_stays_at_its_point_when_its_curve_is_broken() {
+    let lofted = |cmd: &str| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+        let corners = [[-10, -10], [10, -10], [10, 10], [-10, 10]];
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true, "ids": ["s1", "s2", "s3", "s4"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Circle"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = if cmd == "surface.loft" {
+            json!([{"sketch": "Square", "curves": ["s1", "s2", "s3", "s4"]}, {"sketch": "Circle", "curves": ["c"]}])
+        } else {
+            json!([{"sketch": "Square"}, {"sketch": "Circle"}])
+        };
+        run(&mut s, cmd, json!({"sections": sections, "connectors": [[{"curve": "s1", "at": 0.5}, {"curve": "c", "at": 0.875}]]}));
+        s
+    };
+    // The connector's point on section `section`: its curve, its fraction and where that is.
+    let connector = |s: &Session, sketch_name: &str, section: usize| {
+        let point = s
+            .doc
+            .features
+            .iter()
+            .find_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Loft { connectors, .. } | solidcraft_doc::FeatureKind::SurfaceLoft { connectors, .. } => {
+                    connectors.first().and_then(|c| c.points.get(section)).cloned()
+                }
+                _ => None,
+            })
+            .unwrap();
+        let feature = s.doc.features.iter().find(|f| f.name == sketch_name).unwrap().id;
+        let sk = s.doc.sketch(feature).unwrap();
+        let ci = sk.curve_index(&point.curve).unwrap();
+        let pieces = sk.exact_segs(ci).unwrap_or_else(|| sk.segs(ci));
+        (point.curve.clone(), point.at, solidcraft_kernel::profile_curve_point(&pieces, point.at).unwrap())
+    };
+    let builds = |s: &Session, what: &str| {
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty() && !s.model.state().bodies.is_empty(), "{what}: {errors:?}");
+    };
+    for cmd in ["solid.loft", "surface.loft"] {
+        // The kept piece holds the point, then the new piece does.
+        for (cut, kept, at) in [(6, true, 0.625), (-6, false, 0.375)] {
+            let mut s = lofted(cmd);
+            run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+            let made = ids(&run(&mut s, "sketch.break", json!({"curve": "s1", "points": [[cut, -10]]}))["curves"]);
+            run(&mut s, "sketch.finish", json!({}));
+            let (curve, fraction, p) = connector(&s, "Square", 0);
+            assert_eq!(&curve, &made[usize::from(!kept)], "{cmd} {cut}");
+            assert!(close(fraction, at) && p.dist(Vec2::new(0.0, -10.0)) < 1e-6, "{cmd} {cut}: {fraction} at {p:?}");
+            builds(&s, &format!("{cmd} break at {cut}"));
+        }
+        // A circle broken in two.
+        let mut s = lofted(cmd);
+        let (.., before) = connector(&s, "Circle", 1);
+        run(&mut s, "sketch.edit", json!({"sketch": "Circle"}));
+        run(&mut s, "sketch.break", json!({"curve": "c", "points": [[10, 0], [-10, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let (.., after) = connector(&s, "Circle", 1);
+        assert!(before.dist(after) < 1e-6, "{cmd}: {before:?} became {after:?}");
+        builds(&s, &format!("{cmd} broken circle"));
+        // A Trim of one end shortens the curve: the point has another fraction of it.
+        let mut s = lofted(cmd);
+        run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+        run(&mut s, "sketch.line", json!({"points": [[6, -12], [6, -8]]}));
+        run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [8, -10]}));
+        let (curve, fraction, p) = connector(&s, "Square", 0);
+        assert!(curve == "s1" && close(fraction, 0.625) && p.dist(Vec2::new(0.0, -10.0)) < 1e-6, "{cmd} end trim: {fraction} at {p:?}");
+        // A middle Trim leaves the point on the far piece.
+        let mut s = lofted(cmd);
+        run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+        for x in [-6, -3] {
+            run(&mut s, "sketch.line", json!({"points": [[x, -12], [x, -8]]}));
+        }
+        run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [-4.5, -10]}));
+        let (curve, _, p) = connector(&s, "Square", 0);
+        assert!(curve != "s1" && p.dist(Vec2::new(0.0, -10.0)) < 1e-6, "{cmd} trim: {curve} at {p:?}");
+    }
+}
+
 /// A Split Body tool that is one spline: a break replaces the curve with two new ones, and the
 /// split still cuts along both.
 #[test]
