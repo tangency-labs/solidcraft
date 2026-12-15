@@ -178,6 +178,80 @@ fn a_mirror_of_a_mirror_carries_by_the_bodies_its_sources_cut() {
     assert_eq!(hole_centres(&mut s), vec![[-20.0, 20.0], [20.0, 20.0], [80.0, 20.0]]);
 }
 
+/// #32379 review: a Mirror that makes a body and also cuts the plate (x = -150..150) is carried
+/// only where both moved alike. The inner Mirror over YZ copies a box at x = 195..205 (to x = -205..-195) and the
+/// hole at x = 20 in the plate (to x = -20). Only the box copy is then moved +10. Mirrored over
+/// x = 50, the hole's copy is at x = 120, since the plate stayed. Before, the copier took its new
+/// body's Move alone, and the hole's copy landed at x = 110.
+#[test]
+fn a_mirror_that_makes_a_body_and_cuts_another_follows_only_a_shared_move() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-150, 0, 0], "length": 300, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [195, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let block = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10, "participants": ["Plate"]}));
+    let hole = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    let before: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    run(&mut s, "solid.mirror", json!({"features": [block, hole], "plane": "YZ"}));
+    let inner = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| !before.contains(n)).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": [copy], "translate": [10, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": [inner], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}));
+    assert_eq!(hole_centres(&mut s), vec![[-20.0, 20.0], [20.0, 20.0], [120.0, 20.0]]);
+}
+
+/// #32379 review: a copier's sources that name no bodies take the copier's participants into its
+/// carry scope beside those of sources that name theirs. The inner Mirror (participant A) copies
+/// a hole that names nothing (it cuts A) and a hole that names B. Only B is moved +10. Mirrored
+/// over x = 30, A's copy is at x = 80, as A stayed. Before, the hole naming B set the scope alone,
+/// so B's Move carried A's copy to x = 70.
+#[test]
+fn a_mirror_of_holes_on_two_bodies_follows_only_a_move_of_both() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-100, 0, 0], "length": 200, "width": 40, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [-100, 100, 0], "length": 200, "width": 40, "height": 10, "body_name": "B"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+    let on_a = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.hole", json!({"position": [20, 120, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10, "participants": ["B"]}));
+    let on_b = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.mirror", json!({"features": [on_a, on_b], "plane": "YZ", "participants": ["A"]}));
+    let inner = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["B"], "translate": [10, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": [inner], "plane": {"origin": [30, 0, 0], "normal": [1, 0, 0]}}));
+    let on_a: Vec<[f64; 2]> = hole_centres(&mut s).into_iter().filter(|c| c[1] == 20.0).collect();
+    assert_eq!(on_a, vec![[-20.0, 20.0], [20.0, 20.0], [80.0, 20.0]]);
+}
+
+/// #32379 review: a Pattern spaced to a reference measures from the centre of where a rotating
+/// Move took the seed's holes, not from the turned box around them. Holes at (0, 0), (10, 0) and
+/// (0, 10) on a plate turned 45 degrees about Z lie at y = 0, 7.071 and 7.071: their centre is at
+/// y = 3.536, and two copies toward the edge at y = 30 put the second 26.464 along Y. Before, the
+/// turned box took in the empty corner (10, 10) at y = 14.142, its centre was at y = 7.071, and
+/// the spacing was 22.929.
+#[test]
+fn a_reference_spaced_pattern_after_a_turn_measures_from_the_turned_holes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-100, -100, 0], "length": 200, "width": 200, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [300, 20, 0], "length": 10, "width": 10, "height": 10, "body_name": "Stop"}));
+    run(&mut s, "sketch.create", json!({"name": "Spots", "plane": "XY", "offset": 10}));
+    for p in [[0, 0], [10, 0], [0, 10]] {
+        run(&mut s, "sketch.point", json!({"point": p}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Spots", "points": ["p1", "p2", "p3"], "diameter": 3, "depth": 10, "participants": ["Plate"]}));
+    let hole = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [0, 0, 1], "angle": "45 deg"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": [hole], "dir1": [0, 1, 0], "count1": 2, "reference1": {"edge": [305, 30, 10]}, "offset1": 0}),
+    );
+    let ys: Vec<f64> = hole_centres(&mut s).iter().filter(|c| c[0].abs() < 1e-6).map(|c| c[1]).collect();
+    let step = 30.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    assert_eq!(ys.len(), 2, "{ys:?}");
+    assert!((ys[1] - ys[0] - step).abs() < 1e-5, "{ys:?}: the copy must lie {step} along Y");
+}
+
 /// The hole centres `inspect.holes` reports, sorted by x then y, rounded to 1e-6.
 fn hole_centres(s: &mut Session) -> Vec<[f64; 2]> {
     let report = run(s, "inspect.holes", json!({}));

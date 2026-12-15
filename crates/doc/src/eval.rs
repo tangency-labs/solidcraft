@@ -18187,6 +18187,30 @@ fn single_hole_position(
 
 /// A hole's (#37), a cylinder's (#6380) or a cone's (#24230) reference edges; none for any other
 /// feature.
+/// [`hole_spots_raw`] on the model now, with the spots of a hole placed from reference edges
+/// taken back to where the hole was drawn, before the Moves after it (`moves_since`): its edges
+/// are found where those Moves took them, while the copies apply the carry themselves, so the
+/// spots would be moved twice (#32379 review). A hole placed by coordinates is as drawn already.
+fn hole_spots_before_moves<'a>(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &'a Feature,
+    own: u64,
+    copier: Option<usize>,
+) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
+    let (mut spots, mut dir) = hole_spots_raw(doc, vals, st, f, None)?;
+    if !hole_references(f).is_empty()
+        && let Some(back) = moves_since(doc, st, f, own, copier).and_then(|c| crate::mat_inverse(&c))
+    {
+        for spot in &mut spots {
+            spot.at = crate::apply_point(&back, spot.at);
+        }
+        dir = crate::apply_vector(&back, dir);
+    }
+    Ok((spots, dir))
+}
+
 fn hole_references(f: &Feature) -> &[crate::HoleReference] {
     match &f.kind {
         FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => references,
@@ -24009,7 +24033,7 @@ pub fn pattern_marker_info_within(
         if matches!(src.kind, FeatureKind::Hole { .. }) {
             let keys = pattern_members::hole_keys(st, src);
             budget(copies.len().checked_mul(keys.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
-            let (spots, dir) = hole_spots_raw(doc, &vals, st, src, None)?;
+            let (spots, dir) = hole_spots_before_moves(doc, &vals, st, src, component, copier)?;
             let side = pattern_hole_side(st, src);
             for copy in &copies {
                 let d = pattern_hole_direction(st, src, &copy.transform, &spots, dir, side)?;
@@ -24097,12 +24121,17 @@ fn pattern_seed_center(
             }
             // Where the Moves after it carried it, as its copies are (#32379 review): a seed
             // drawn at X = 20 and moved by -50 is measured from X = -30.
+            let carry = moves_since(doc, st, src, component, copier);
             let mut seed = solidcraft_geom::Aabb3::EMPTY;
             if matches!(src.kind, FeatureKind::Hole { .. }) {
-                let (spots, _) = hole_spots_raw(doc, vals, st, src, None)?;
+                // each spot where the Moves took it: the image of their box under a rotation
+                // would take in corners no hole is at (#32379 review)
+                let (spots, _) = hole_spots_before_moves(doc, vals, st, src, component, copier)?;
                 for spot in spots {
-                    seed.add(spot.at);
+                    seed.add(carry.as_ref().map_or(spot.at, |c| crate::apply_point(c, spot.at)));
                 }
+                bounds = bounds.union(&seed);
+                continue;
             } else if matches!(src.kind, FeatureKind::Rib { .. }) {
                 // A rib is built against the bodies its sketch's frame shows, as its copies are.
                 let shown = targets_as_shown(st, src, &["*".to_string()])?;
@@ -24128,7 +24157,7 @@ fn pattern_seed_center(
             }
             // only the Moves before the Pattern that copies it (`copier`): a later Move or body
             // transfer is none of its timeline (#32379 review)
-            let seed = match moves_since(doc, st, src, component, copier) {
+            let seed = match carry {
                 Some(carry) => seed.image_bounds(|p| crate::apply_point(&carry, p)),
                 None => seed,
             };
@@ -27497,9 +27526,23 @@ fn copied_scope(doc: &Document, st: &ModelState, src: &Feature, depth: usize) ->
         _ => return Vec::new(),
     };
     let mut out: Vec<String> = Vec::new();
-    for g in ids.iter().filter_map(|id| doc.feature(id.0)) {
+    for g in ids.iter().filter_map(|id| doc.feature(id.0)).filter(|g| !g.suppressed) {
         let inner = if depth < 8 { copied_scope(doc, st, g, depth + 1) } else { Vec::new() };
-        let names = if inner.is_empty() { copy_targets(st, src, g).1 } else { inner };
+        let names = if inner.is_empty() {
+            let (op, targets, scope) = copy_targets(st, src, g);
+            if op == Operation::NewBody {
+                continue;
+            }
+            if targets.is_empty() {
+                // the copier's participants, as replay takes them; none is every body ("*")
+                let all = effective_participants(st, &scope).into_owned();
+                if all.is_empty() { vec!["*".to_string()] } else { all }
+            } else {
+                targets
+            }
+        } else {
+            inner
+        };
         for n in names {
             if !out.contains(&n) {
                 out.push(n);
@@ -27552,7 +27595,11 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
     // them, not on its own participants (#32379 review).
     let copied = copied_scope(doc, st, src, 0);
     let scope = if !made.is_empty() {
-        made
+        // and the bodies its copies cut: one Move of the new bodies alone leaves those cuts
+        // where they are (#32379 review)
+        let mut all = made;
+        all.extend(copied.iter().filter(|n| *n != "*").cloned());
+        all
     } else if !named.is_empty() {
         named
     } else if !copied.is_empty() {
