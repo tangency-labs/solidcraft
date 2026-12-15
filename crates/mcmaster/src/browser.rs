@@ -52,6 +52,9 @@ impl Options {
 #[derive(Default)]
 struct State {
     page: Option<String>,
+    /// The page before `page`: a download's own request passes the navigation handler too, so
+    /// when it starts, `page` is the download and this is the page it was clicked on.
+    previous: Option<String>,
     title: Option<String>,
     /// A download's file name and page, by its address, from its start to its end.
     downloads: HashMap<String, (String, Option<String>, Option<String>)>,
@@ -105,7 +108,8 @@ fn builder<'a>(context: &'a mut WebContext, options: &Options, state: Rc<RefCell
         .with_navigation_handler(move |url| {
             let ok = may_load(&url) || local.as_deref().is_some_and(|o| url.starts_with(o));
             if ok {
-                navigated.borrow_mut().page = Some(url);
+                let mut s = navigated.borrow_mut();
+                s.previous = s.page.replace(url);
             }
             ok
         })
@@ -131,7 +135,8 @@ fn builder<'a>(context: &'a mut WebContext, options: &Options, state: Rc<RefCell
                 *path = target;
             }
             let mut s = started.borrow_mut();
-            let (page, title) = (s.page.clone(), s.title.clone());
+            let page = if s.page.as_deref() == Some(url.as_str()) { s.previous.clone() } else { s.page.clone() };
+            let title = s.title.clone();
             s.downloads.insert(url, (name, page, title));
             true
         })
