@@ -101,7 +101,7 @@ fn move_wall() -> (Brep, Vec<FaceId>, solidcore::Result<()>) {
 /// At that old edge both surface gradients are radial, so the three-equation
 /// reach certificate's Newton seed has a singular Jacobian. Subdividing the edge
 /// cannot remove this rotationally symmetric degeneracy: no meeting bound is
-/// certified. This is not a proof that the surfaces never meet. ReachUncertified
+/// certified. This is not a proof that the surfaces never meet. `ReachUncertified`
 /// is the correct first refusal, before lifting/dropping can diagnose a loose edge.
 #[test]
 fn wr_530_moved_boss_wall_beside_its_round_is_refused_as_reach_uncertified() {
