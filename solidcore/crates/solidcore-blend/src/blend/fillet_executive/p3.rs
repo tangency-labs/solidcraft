@@ -5075,7 +5075,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     self.note_fit_radius(size, Some(fit.edge), FitKind::Radius);
                     // Keep the exact geometric bound separately: validating the estimated
                     // size may refuse it without invalidating the ball's support limit.
-                    if worst.works > 0.0 && worst.works < BIG_DOUBLE {
+                    if worst.check == BallCheck::NotEnclosed
+                        && worst.works > 0.0
+                        && worst.works < BIG_DOUBLE
+                    {
                         self.fit_open_limit = worst.works;
                     }
                 }

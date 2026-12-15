@@ -4654,7 +4654,7 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
     let chain = tangent_chain(&body, &[Vec3::new(-0.85, -15.48, 19.32)]).unwrap();
     assert_eq!(chain.len(), 14, "the foot: six sides, six corner rounds and the bar's seam twice");
     // solidcore's estimate is the narrow round's own 2 mm, which is itself refused there: the
-    // refusal says where and why and names no size, rather than one that does not build.
+    // refusal keeps that geometric upper bound, with a caveat rather than a claim it builds.
     for r in [8.0, 5.0] {
         let start = std::time::Instant::now();
         let estimated = solidcore_ops::with_estimated_sizes(|| fillet(&body, &chain, r));
@@ -4665,7 +4665,8 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
         assert!(matches!(estimated, Err(KernelError::TooLarge(_))), "{r}");
         let Err(KernelError::TooLarge(why)) = refused else { panic!("{r}: refused as too large") };
         assert!(why.contains("the rolling ball does not fit a face it rolls on"), "{r}: {why}");
-        assert_eq!(named_fit(&why), None, "{r}: {why}");
+        assert_eq!(named_fit(&why), Some(2.0), "{r}: {why}");
+        assert!(why.contains("a smaller size may still fail at corners"), "{r}: {why}");
     }
     assert!(matches!(fillet(&body, &chain, 2.0), Err(KernelError::TooLarge(_))), "2 mm itself is refused");
 }
