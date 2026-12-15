@@ -584,6 +584,29 @@ fn to_polyline_within(p: [f64; 3], line: &[[f64; 3]]) -> Option<f64> {
     (!at_an_end).then_some(at)
 }
 
+/// Every point of `far` whose nearest point of the polyline `old` is within it lies `d` from
+/// it, or short of it by at most 2 % (the chord against the path across the surface: see
+/// [`a_lofted_sheet_is_extended_the_distance_all_along_its_edge`]); all but four of them are
+/// measured (the few past the old edge's ends). `label` names the case.
+fn far_is_the_distance(far: &[[f64; 3]], old: &[[f64; 3]], d: f64, label: &str) {
+    let measured: Vec<(f64, [f64; 3])> = far
+        .iter()
+        .filter_map(|&p| to_polyline_within(p, old).map(|at| (at, p)))
+        .collect();
+    assert!(
+        measured.len() + 4 >= far.len(),
+        "{label}: {} of {}",
+        measured.len(),
+        far.len()
+    );
+    for (at, p) in measured {
+        assert!(
+            at <= d * (1.0 + 1e-6) && at >= 0.98 * d,
+            "{label}: {at} at {p:?}"
+        );
+    }
+}
+
 /// The issue's loft (#32916), its edge at y = 120 extended 10 and 20 in every continuation:
 /// every point of the new edge lies the distance from the old edge across the surface. Measured
 /// here independently, straight: the chord to the old edge is no longer than the path across
@@ -608,24 +631,7 @@ fn a_lofted_sheet_is_extended_the_distance_all_along_its_edge() {
                     .unwrap_or_else(|e| panic!("{d} {how:?}: {e:?}"));
             assert_eq!(note, None, "{d} {how:?}");
             assert_eq!(out.counts().unwrap()[0], 1, "{d} {how:?}");
-            let far = far_of(&out);
-            let measured: Vec<(f64, [f64; 3])> = far
-                .iter()
-                .filter_map(|&p| to_polyline_within(p, &old).map(|at| (at, p)))
-                .collect();
-            // all but the few points past the old edge's ends
-            assert!(
-                measured.len() + 4 >= far.len(),
-                "{d} {how:?}: {} of {}",
-                measured.len(),
-                far.len()
-            );
-            for (at, p) in measured {
-                assert!(
-                    at <= d * (1.0 + 1e-6) && at >= 0.98 * d,
-                    "{d} {how:?}: {at} at {p:?}"
-                );
-            }
+            far_is_the_distance(&far_of(&out), &old, d, &format!("{d} {how:?}"));
             // extend_sheet asks all along
             let plain = extend_sheet(&sheet, &order, edge, d, how).unwrap();
             assert_eq!(plain.to_record().unwrap().0, out.to_record().unwrap().0);
@@ -645,6 +651,99 @@ fn a_lofted_sheet_is_extended_the_distance_all_along_its_edge() {
     // at the middle 20, but 18.6 at the flat row (the issue measured up to 41.75 on its own
     // sections)
     assert!(at.iter().any(|&a| a < 19.5), "{at:?}");
+}
+
+/// The cubic section at `y` with the simple interior knots `knots` (twice differentiable there,
+/// its third derivative jumping) and heights `z` at x = 0, 15, 35, 65, 85, 100 (its net).
+fn knotted_wavy(y: f64, knots: [f64; 2], z: [f64; 6]) -> Curve {
+    let x = [0.0, 15.0, 35.0, 65.0, 85.0, 100.0];
+    Curve::Nurbs {
+        degree: 3,
+        points: (0..6).map(|i| [x[i], y, z[i], 1.0]).collect(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, knots[0], knots[1], 1.0, 1.0, 1.0, 1.0],
+    }
+}
+
+/// The issue's sheet as the issue made it (#32916): lofted through fit-point sections, cubic
+/// splines with simple interior knots, each section's a little apart from the others' (the
+/// issue's own merge to 0.2985, 0.2989, 0.2993, 0.6058, 0.6100, 0.6150). Skinned cubic: one
+/// B-spline face, 100 by 120, with C2 knot lines across its edge at y = 120, and its order.
+fn knotted_loft() -> (Body, Order) {
+    let body = loft(
+        &[
+            vec![knotted_wavy(0.0, [0.3, 0.6], [0.0; 6])],
+            vec![knotted_wavy(
+                40.0,
+                [0.2985, 0.6058],
+                [0.0, 4.0, 8.0, -4.0, 1.0, 2.4],
+            )],
+            vec![knotted_wavy(
+                80.0,
+                [0.2989, 0.61],
+                [0.0, -3.0, -6.0, 3.0, 1.0, -1.8],
+            )],
+            vec![knotted_wavy(
+                120.0,
+                [0.2993, 0.615],
+                [0.0, 5.0, 10.0, -5.0, 0.0, 3.0],
+            )],
+        ],
+        3,
+        false,
+    )
+    .unwrap();
+    assert_eq!(body.counts().unwrap()[0], 1);
+    let (_, order) = body.to_record().unwrap();
+    (body, order)
+}
+
+/// The record edge of `body` whose ends both pass `at`.
+fn edge_where(body: &Body, at: impl Fn([f64; 3]) -> bool) -> usize {
+    let (r, _) = body.to_record().unwrap();
+    (0..r.edges.len())
+        .find(|&i| {
+            r.edges[i]
+                .vertices
+                .iter()
+                .all(|&v| at(r.vertices[v as usize].point))
+        })
+        .expect("an edge there")
+}
+
+/// [`knotted_loft`]'s edge at y = 120 extended 10 and 20 Natural (#32916): built all along, no
+/// note, every point of the new edge the distance from the old one (measured as for
+/// [`a_lofted_sheet_is_extended_the_distance_all_along_its_edge`]). The edge's offset across
+/// the surface was fitted in one piece between the edge's knots where it is at most once
+/// differentiable, and an interpolating cubic converges too slowly across a jump in the third
+/// derivative (on the issue's sheet still 1.1e-5 off at 1025 stations, against a tenth of the
+/// tolerance): the edge was extended at its middle only, with a note. Split at every knot it is
+/// built. Tangent and Curvature are built too; where their geodesics across the continuation's
+/// seam with the surface do not converge they keep the middle extension, said in the note (a
+/// stated limit of #32916, not this test's).
+#[test]
+fn a_fit_point_loft_is_extended_the_distance_across_its_knot_lines() {
+    let (sheet, order) = knotted_loft();
+    let edge = edge_where(&sheet, |p| (p[1] - 120.0).abs() < 1e-9);
+    let old = along_edge(&sheet, edge, 4000);
+    let far_of = |out: &Body| along_edges_where(out, |p| p[1] > 121.0, 40);
+    for d in [10.0, 20.0] {
+        for how in HOWS {
+            let (out, note) =
+                extend_sheet_measured(&sheet, &order, edge, d, how, Measure::AllAlong)
+                    .unwrap_or_else(|e| panic!("{d} {how:?}: {e:?}"));
+            assert_eq!(out.counts().unwrap()[0], 1, "{d} {how:?}");
+            match (how, note) {
+                (_, None) => far_is_the_distance(&far_of(&out), &old, d, &format!("{d} {how:?}")),
+                (Continuation::Tangent | Continuation::Curvature, Some(n)) => {
+                    assert!(
+                        matches!(n, ExtendNote::MiddleOnly { .. }),
+                        "{d} {how:?}: {n:?}"
+                    );
+                }
+                (_, note) => panic!("{d} {how:?}: {note:?}"),
+            }
+        }
+    }
 }
 
 /// A cone as a loft (#32916): the quarter circles of radius 10 at z = 0 and 5 at z = 10 about
