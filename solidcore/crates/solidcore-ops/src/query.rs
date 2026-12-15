@@ -176,6 +176,12 @@ impl<'a> Query<'a> {
         self.inner.face_normal(f, uv).map(record_vec3)
     }
 
+    /// Exact point on face `f`'s parameter surface at `uv`.
+    #[must_use]
+    pub fn face_point(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
+        self.inner.face_point(f, uv).map(record_vec3)
+    }
+
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or
     /// within `accept` mm of one of them.
     #[must_use]
@@ -244,6 +250,36 @@ impl<'a> Query<'a> {
                 .collect(),
             untested,
         )
+    }
+
+    /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
+    /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it
+    /// ([`k::Query::closest_in_ball_known`]).
+    #[must_use]
+    pub fn closest_in_ball_known(
+        &self,
+        center: Vec3,
+        radius: f64,
+        accept: f64,
+    ) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        let (best, untested) = self
+            .inner
+            .closest_in_ball_known(vec3(center), radius, accept);
+        (best.map(|(d, f, q)| (d, f, record_vec3(q))), untested)
+    }
+
+    /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
+    /// more than `min_angle_rad` radians ([`k::Query::sharp_convex_edges`]).
+    #[must_use]
+    pub fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])> {
+        self.inner.sharp_convex_edges(min_angle_rad, accept)
+    }
+
+    /// Whether `p` lies within `margin` mm of any edge span in `edges`
+    /// ([`k::Query::point_near_edges`]).
+    #[must_use]
+    pub fn point_near_edges(&self, edges: &[(usize, [f64; 2])], p: Vec3, margin: f64) -> bool {
+        self.inner.point_near_edges(edges, vec3(p), margin)
     }
 
     /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and the

@@ -205,6 +205,8 @@ pub(crate) struct Layout {
     pub(crate) section: Option<String>,
     /// The heading folds the fields under it, down to the next heading.
     pub(crate) collapsible: bool,
+    /// Whether a collapsible section starts folded when the dialog opens.
+    pub(crate) section_folded: bool,
     /// The choice field whose current value is this field's unit.
     pub(crate) unit_from: Option<String>,
     /// The field's own unit, drawn while that choice has nothing chosen.
@@ -214,11 +216,13 @@ pub(crate) struct Layout {
 }
 impl Layout {
     fn read(property: &Value, collapsible: bool) -> Self {
-        use craft_plugin::layout::{HELP, SECTION, UNIT_FROM, help_url};
+        use craft_plugin::layout::{HELP, SECTION, SECTION_OPEN, UNIT_FROM, help_url};
         let text = |key: &str| property.get(key).and_then(Value::as_str).map(str::trim).map(str::to_owned);
         let section = text(SECTION);
+        let collapsible = collapsible && section.as_ref().is_some_and(|s| !s.is_empty());
         Self {
-            collapsible: collapsible && section.as_ref().is_some_and(|s| !s.is_empty()),
+            collapsible,
+            section_folded: collapsible && property.get(SECTION_OPEN).and_then(Value::as_bool) == Some(false),
             section,
             // A property name, matched exactly as the manifest check matched it.
             unit_from: property.get(UNIT_FROM).and_then(Value::as_str).map(str::to_owned),
@@ -387,6 +391,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
         "x-solidcraft-defaults",
         "x-solidcraft-grant",
         craft_plugin::layout::SECTION,
+        craft_plugin::layout::SECTION_OPEN,
         craft_plugin::layout::UNIT_FROM,
         craft_plugin::layout::HELP,
     ];
@@ -549,6 +554,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
         "x-solidcraft-visible-when",
         "x-solidcraft-enabled-when",
         craft_plugin::layout::SECTION,
+        craft_plugin::layout::SECTION_OPEN,
         craft_plugin::layout::HELP,
     ];
     if p.keys().any(|k| !KEYWORDS.contains(&k.as_str())) {
@@ -3296,23 +3302,40 @@ fn docked_card<'a>(
     let grow_key = window_id.with("label_grow");
     let label_grow = ctx.data(|d| d.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - t.form_card_width).max(0.0));
     // The card also widens so its dropdowns show their longest choice in full, up to twice a
-    // card (#30979). The dropdowns say each frame how much they lack (or have to spare) at the
-    // width they were drawn; that is added to the growth given then, so the card settles a
-    // frame later and narrows again when the long choices go.
-    let choice_key = window_id.with("choice_grow");
-    let given = ctx.data(|d| d.get_temp::<f32>(choice_key)).unwrap_or(0.0);
+    // card (#30979). The dropdowns say each pass how much they lack (or have to spare) at the
+    // width they were drawn; that is added to all the growth the card had then, so the card
+    // settles a frame later and narrows again when the long choices go. All of it, not the
+    // choices' part alone: a wider card has a wider basis for its label column and asks for less
+    // label growth, and the choices' part then makes up the difference (#32575).
+    let grown_key = window_id.with(CARD_GROWN);
+    let grown = ctx.data(|d| d.get_temp::<f32>(grown_key)).unwrap_or(0.0);
     let shortfall = ctx.data_mut(|d| d.remove_temp::<f32>(ui_kit::Panel::choice_shortfall_key(grow_key)));
     let room = (vp.width() - t.space_24 - t.form_card_width - label_grow).max(0.0);
-    let choice_grow = shortfall.map_or(0.0, |lacking| (given + lacking).clamp(0.0, t.form_card_width.min(room)));
-    if (choice_grow - given).abs() > 0.5 {
-        ctx.request_repaint();
-    }
-    ctx.data_mut(|d| d.insert_temp(choice_key, choice_grow));
+    let choice_grow = shortfall.map_or(0.0, |lacking| (grown + lacking - label_grow).clamp(0.0, t.form_card_width.min(room)));
     let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let width = (t.form_card_width + label_grow + choice_grow).min(max_width);
+    ctx.data_mut(|d| d.insert_temp(grown_key, width - t.form_card_width));
     let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
-        .width((t.form_card_width + label_grow + choice_grow).min(max_width))
+        .width(width)
         .grow_label(grow_key);
     Some((panel, drag_key, moved, docked))
+}
+
+/// Where a docked card keeps how much wider than a plain card it was last drawn.
+const CARD_GROWN: &str = "card_grown";
+
+/// After a docked card is drawn: ask for another frame while its width still changes from frame
+/// to frame. Only the pass that is shown counts: one that egui draws again can have another width.
+fn settle_docked_card(ctx: &egui::Context, window_id: egui::Id) {
+    if ctx.will_discard() {
+        return;
+    }
+    let shown_key = window_id.with("card_grown_shown");
+    let (grown, shown) = ctx.data(|d| (d.get_temp::<f32>(window_id.with(CARD_GROWN)).unwrap_or(0.0), d.get_temp::<f32>(shown_key)));
+    if shown.is_none_or(|shown| (grown - shown).abs() > 0.5) {
+        ctx.data_mut(|d| d.insert_temp(shown_key, grown));
+        ctx.request_repaint();
+    }
 }
 
 /// Draw one dialog. Returns whether it stays open, whether Run was pressed, and a selection field
@@ -3439,6 +3462,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
                     ui_kit::ComputeStatus { text: None, busy: false, applying: running }
                 });
             });
+            settle_docked_card(ctx, window_id);
             // Under the name a built-in tool's docked card goes by.
             if let Some(card) = card {
                 crate::scenario::publish_rect("dialog:outer", card.response.rect);
@@ -3634,12 +3658,13 @@ fn body(
                         if field.visible && title.is_empty() {
                             render(ui, [ToolField::content(&format!("plugin_dialog:{}", field.key), Content::Divider)]);
                         } else if field.visible && field.layout.collapsible {
-                            let mut open = true;
+                            let default_open = !field.layout.section_folded;
+                            let mut open = default_open;
                             render(
                                 ui,
                                 [ToolField::content(
                                     &format!("section:{}", field.key),
-                                    Content::Disclosure { label: title, default_open: true, expanded: &mut open },
+                                    Content::Disclosure { label: title, default_open, expanded: &mut open },
                                 )],
                             );
                             folded = !open;
