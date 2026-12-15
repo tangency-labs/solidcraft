@@ -249,13 +249,15 @@ impl<K> Default for Outgoing<K> {
     }
 }
 
-/// A request that ended without an answer, by its deadline: the caller sends `core.cancel` for it
-/// and treats it as failed with `failure`.
+/// A request that ended without an answer, by its deadline or its cancel's grace: the caller
+/// treats it as failed with `failure`, and sends `core.cancel` for it unless it did already.
 #[derive(Debug)]
 pub struct Expired<K> {
     pub req: u64,
     pub kind: K,
     pub failure: Failure,
+    /// This side had sent `core.cancel` for it already.
+    pub cancelled: bool,
 }
 
 /// The answer to an open request: what it was, whether this side had cancelled it, and whether it
@@ -329,9 +331,9 @@ impl<K> Outgoing<K> {
                     (_, Some((at, after))) if now >= at => Failure::timeout(&open.method, after),
                     _ => return None,
                 };
-                open.cancelled = true;
+                let cancelled = std::mem::replace(&mut open.cancelled, true);
                 open.settled = true;
-                Some(Expired { req: *req, kind: open.kind.clone(), failure })
+                Some(Expired { req: *req, kind: open.kind.clone(), failure, cancelled })
             })
             .collect();
         expired.sort_by_key(|expired| expired.req);
@@ -418,6 +420,7 @@ mod tests {
         let expired = outgoing.expired(Instant::now());
         assert_eq!(expired.len(), 1);
         assert_eq!((expired[0].req, expired[0].kind, expired[0].failure.class), (2, 'b', Class::Timeout));
+        assert!(!expired[0].cancelled, "its cancel is still to send");
         assert!(outgoing.expired(Instant::now()).is_empty(), "a request expires once");
         // Its late answer still comes, and is taken as for nobody.
         assert_eq!(outgoing.answered(2), Some(Answered { kind: 'b', cancelled: true, settled: true }));
@@ -433,6 +436,7 @@ mod tests {
         let expired = outgoing.expired(Instant::now());
         assert_eq!(expired.len(), 1);
         assert_eq!((expired[0].req, expired[0].failure.class, expired[0].failure.code.as_str()), (req, Class::Cancelled, CANCELLED));
+        assert!(expired[0].cancelled, "its cancel went already");
         assert!(outgoing.expired(Instant::now()).is_empty(), "settled once");
         assert_eq!(outgoing.answered(req), Some(Answered { kind: (), cancelled: true, settled: true }));
     }

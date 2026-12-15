@@ -674,11 +674,9 @@ pub struct Waits {
     pub token: Duration,
 }
 
-pub use crate::LONG_WAIT;
-
 impl Default for Waits {
     fn default() -> Self {
-        Waits { short: Duration::from_secs(60), long: LONG_WAIT, token: TOKEN_WAIT }
+        Waits { short: Duration::from_secs(60), long: crate::LONG_WAIT, token: TOKEN_WAIT }
     }
 }
 
@@ -702,7 +700,7 @@ fn format_cancel_outcome(id: Value, method: String, what: &str, outcome: Cancel,
             format!("stopped: {what} was computing on a copy of the {document}, which is unchanged; its worker may still write the file")
         }
         Cancel::Already => format!("{what} was already cancelled or stopped; nothing of it was applied"),
-        Cancel::Asked => format!("asked to stop: {what} runs in a docked app; its reply says whether it stopped"),
+        Cancel::Asked => format!("asked to stop: {what} is done by another program; its reply says whether it stopped"),
         Cancel::Running => {
             return json!({"ok": false, "cancellable": false, "error": format!(
                 "cannot be cancelled: {what} already runs in the app (on its window thread, or as a file it opens) and will \
@@ -745,12 +743,11 @@ fn cancel(pending: &mut Option<Pending>, late: Option<Value>, id: Option<&Value>
     if let Some(reply) = late {
         return pending.take().map_or(Value::Null, |p| finished(p, reply));
     }
-    let outcome = p.job.cancel();
-    if outcome == Cancel::Running
-        && let Some(reply) = pending.as_ref().and_then(|p| p.reply.try_recv().ok())
-    {
+    // Answered already: it finished, whatever cancelling it now would say.
+    if let Ok(reply) = p.reply.try_recv() {
         return pending.take().map_or(Value::Null, |p| finished(p, reply));
     }
+    let outcome = p.job.cancel();
     // Asked, the other program still answers: its reply stays pending.
     if !matches!(outcome, Cancel::Running | Cancel::Asked) {
         let _ = pending.take();
@@ -841,7 +838,7 @@ impl Running {
             Cancel::Removed => ("removed", "cancelled: it was still waiting its turn and will not run; nothing was applied"),
             Cancel::Stopped { .. } => ("stopped", "stopped: it was computing off the window thread; nothing was applied"),
             Cancel::Already => ("already", "it was already cancelled or stopped; nothing of it was applied"),
-            Cancel::Asked => ("asked", "asked to stop: it runs in a docked app; its connection gets the reply, which says whether it stopped"),
+            Cancel::Asked => ("asked", "asked to stop: it is done by another program; its connection gets the reply, which says whether it stopped"),
             Cancel::Running => {
                 return json!({"ok": false, "cancellable": false, "error": format!(
                     "cannot be cancelled: request {id} of connection {connection} is running on the app's window thread; it finishes and its connection gets the reply"
@@ -2728,6 +2725,23 @@ mod tests {
         lines_a.read_line(&mut line).unwrap();
         let reply_a: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply_a["id"], 11, "{reply_a}");
+    }
+
+    /// Cancelling a delegated request whose reply came already answers with that reply and asks
+    /// nobody to stop.
+    #[test]
+    fn a_delegated_request_that_answered_is_finished_not_asked() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = Arc::new(Ticket::default());
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::clone(&asked);
+        job.delegated(move || stop.store(true, std::sync::atomic::Ordering::Release));
+        let mut pending = Some(Pending { id: json!(7), method: "engine.execute".into(), what: "a run".into(), reply: rx, job });
+        tx.send(json!({"ok": true, "result": 1})).unwrap();
+        let reply = cancel(&mut pending, None, None, "design");
+        assert_eq!((reply["result"]["done"].clone(), reply["result"]["reply"]["result"].clone()), (json!(true), json!(1)), "{reply}");
+        assert!(pending.is_none());
+        assert!(!asked.load(std::sync::atomic::Ordering::Acquire));
     }
 
     /// #32652: a refusal at [`MAX_CONNECTIONS`] names the connected clients (PID, client name,

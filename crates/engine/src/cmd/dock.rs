@@ -27,9 +27,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("close").noundo().doc_only().contract(&CLOSE_CONTRACT).output(output_schema_for::<DockReply>)
         .params("{} → running: false; the window asks the app to close (it keeps its unsaved changes for recovery) and shows the 3D view again"),
     CommandSpec::new("app.dock.run", "Run in FieldCraft", crate::checked!("app.dock.run", run))
+        .delegated()
         .icon("display").noundo().doc_only().contract(&RUN_CONTRACT).output(output_schema_for::<DockReply>)
-        .params("command: a command of FieldCraft's catalogue (app.dock.commands: mesh.tet.generate, solve.run, …); params?: its parameters → command, params, result: FieldCraft's reply; runs inside the FieldCraft open in this window, as its own buttons and scripts run it, so one control channel drives both apps; a long command answers when its job ends; refused when none is open, and for a command FieldCraft does not have or cannot run now"),
+        .params("command: a command of FieldCraft's catalogue (app.dock.commands: mesh.tet.generate, solve.run, …); params?: its parameters; timeout_ms?: how long FieldCraft has to answer (default and most: the control channel's ceiling for a long request) → command, params, result: FieldCraft's reply; runs inside the FieldCraft open in this window, as its own buttons and scripts run it, so one control channel drives both apps; a long command answers when its job ends; refused when none is open, and for a command FieldCraft does not have or cannot run now"),
     CommandSpec::new("app.dock.commands", "FieldCraft's commands", crate::checked!("app.dock.commands", list))
+        .delegated()
         .icon("display").noundo().doc_only().contract(&COMMANDS_CONTRACT).output(output_schema_for::<DockReply>)
         .params("{} → commands: FieldCraft's catalogue (name, title, description, params and result as JSON Schema, effect, long, enabled with its reason); what app.dock.run runs; refused when none is open"),
 ];
@@ -46,6 +48,9 @@ fn run(_s: &mut Session, p: &Value) -> Result<Value> {
     let request: DockRunParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if request.command.is_empty() || request.command.len() > MAX_COMMAND {
         return Err(bad(cmd, format!("command must be 1 to {MAX_COMMAND} bytes")));
+    }
+    if request.timeout_ms == Some(0) {
+        return Err(bad(cmd, "timeout_ms must be at least 1"));
     }
     let reply = DockReply {
         command: Some(request.command),

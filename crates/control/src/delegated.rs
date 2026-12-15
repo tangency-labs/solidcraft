@@ -1,7 +1,5 @@
-//! Control requests the window hands to another program that answers them later (a docked app):
-//! the window goes on meanwhile, the program's progress shows in `control.pending` and in the
-//! window, and `control.cancel` or the window's Stop asks the program to stop. Each is answered
-//! once, by [`Delegations::answer`].
+//! Control requests another program answers later: their progress shows in `control.pending`, a
+//! cancel asks the program to stop, and each is answered once ([`Delegations::answer`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -54,9 +52,8 @@ pub struct Delegations {
 }
 
 impl Delegations {
-    /// Hand `req` to another program, which answers it later. `wake` runs on the connection's
-    /// thread when `control.cancel` asks it to stop, so the window takes the stop on its next frame
-    /// ([`Self::take_stop`]). Returns its key.
+    /// Hand `req` to another program; `wake` runs, on the connection's thread, when a cancel asks
+    /// it to stop ([`Self::take_stop`]). Returns its key.
     pub fn hand(&mut self, req: &ControlRequest, what: impl Into<String>, wake: impl Fn() + Send + Sync + 'static) -> u64 {
         let stop = Arc::new(AtomicU8::new(GOING));
         let asked = Arc::clone(&stop);

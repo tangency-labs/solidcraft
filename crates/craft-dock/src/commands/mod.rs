@@ -18,7 +18,7 @@ use crate::protocol::codes;
 use crate::session::{Empty, messages};
 
 pub mod context;
-pub use context::{RunRequest, answer, progress, publish, take_cancels, take_runs};
+pub use context::{RunRequest, admit as admit_run, answer, progress, publish, take_cancels, take_runs};
 
 /// Feature `commands`, version 2: the catalogue and runs both ways. (Version 1, the prototype's,
 /// was `commands.run` alone, host to guest.)
@@ -93,15 +93,14 @@ impl Catalogue {
         self.revision = self.revision.wrapping_add(1);
         Some(self.revision)
     }
+}
 
-    /// Whether `name` may run now: the failure when it is not in the catalogue
-    /// (`commands.unknown`) or not enabled (`commands.disabled`, with `enabled`'s reason).
-    pub fn check(&self, name: &str) -> Result<(), Failure> {
-        match self.find(name) {
-            None => Err(unknown(name)),
-            Some(CommandSpec { enabled: Enabled { ok: false, reason }, .. }) => Err(disabled(name, reason.as_deref().unwrap_or("it is disabled"))),
-            Some(_) => Ok(()),
-        }
+/// Whether command `name` may run, `enabled` being its state: the refusal
+/// (`commands.disabled`, with `enabled`'s reason) when it may not.
+pub fn admit(name: &str, enabled: &Enabled) -> Result<(), Failure> {
+    match enabled {
+        Enabled { ok: false, reason } => Err(disabled(name, reason.as_deref().unwrap_or("it is disabled"))),
+        Enabled { ok: true, .. } => Ok(()),
     }
 }
 
@@ -121,6 +120,10 @@ pub struct Run {
     pub params: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// Host to guest: the folders the caller's files are kept to, as `mcp.call`'s `roots`; the
+    /// guest refuses any other path. Without them the caller is not confined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roots: Option<Vec<String>>,
 }
 
 /// `commands.changed`'s params.
@@ -164,8 +167,9 @@ pub fn failed(reason: impl Into<String>) -> Failure {
 pub enum Taken {
     /// Answer it now with this.
     Answer(Result<Value, Failure>),
-    /// Run this command of the side's catalogue, which it has and can run now; answer when it ends.
-    Run { name: String, params: Value, origin: Option<Origin> },
+    /// Run this command of the side's catalogue once the app admits it as enabled now
+    /// ([`admit`]); answer when it ends.
+    Run(Run),
 }
 
 /// One side's state of the feature: its catalogue, the other side's runs of its commands still
@@ -184,16 +188,17 @@ impl Side {
     }
 
     /// The other side's request `req`: a list is answered from the catalogue; a run of a command
-    /// the catalogue lacks or has disabled is refused, and one it can run is to run, and is open
-    /// until [`Side::answered`].
+    /// the catalogue lacks is refused, and one it has is to run, and is open until
+    /// [`Side::answered`]. Whether it is enabled is the app's to say when it runs it ([`admit`]):
+    /// an earlier run may have changed it since the catalogue was published.
     pub fn take(&mut self, req: u64, request: Request) -> Taken {
         match request {
             Request::List(Empty {}) => Taken::Answer(serde_json::to_value(&self.catalogue).map_err(unwritable)),
-            Request::Run(Run { name, params, origin }) => match self.catalogue.check(&name) {
-                Err(failure) => Taken::Answer(Err(failure)),
-                Ok(()) => {
+            Request::Run(run) => match self.catalogue.find(&run.name) {
+                None => Taken::Answer(Err(unknown(&run.name))),
+                Some(_) => {
                     self.runs.insert(req);
-                    Taken::Run { name, params, origin }
+                    Taken::Run(run)
                 }
             },
         }
@@ -251,32 +256,32 @@ mod tests {
         }
     }
 
-    /// A catalogue's revision moves only when it changes; a command it lacks or has disabled is
-    /// refused with the reason.
+    /// A catalogue's revision moves only when it changes; a disabled command is refused with its
+    /// reason.
     #[test]
     fn the_catalogue_revises_on_change_and_checks_runs() {
         let mut catalogue = Catalogue::default();
         assert_eq!(catalogue.publish(vec![spec("a", Enabled::YES)]), Some(1));
         assert_eq!(catalogue.publish(vec![spec("a", Enabled::YES)]), None);
         assert_eq!(catalogue.publish(vec![spec("a", Enabled::no("no model"))]), Some(2));
-        assert_eq!(catalogue.check("b").map_err(|f| f.code), Err(codes::UNKNOWN_COMMAND.to_owned()));
-        let disabled = catalogue.check("a").expect_err("disabled");
+        let disabled = admit("a", &catalogue.find("a").expect("a").enabled).expect_err("disabled");
         assert_eq!((disabled.class, disabled.code.as_str()), (Class::Unavailable, codes::COMMAND_DISABLED));
         assert!(disabled.message.contains("no model"));
     }
 
-    /// A side answers a list from its catalogue, refuses a run it cannot do, and holds one it can
-    /// as a run until answered; progress is kept only for an open run.
+    /// A side answers a list from its catalogue, refuses a run of a command it lacks, and holds one
+    /// it has as a run until answered, disabled in the catalogue or not (the app admits it when it
+    /// runs); progress is kept only for an open run.
     #[test]
     fn a_side_lists_refuses_and_holds_runs() {
         let mut side = Side::default();
-        assert_eq!(side.publish(vec![spec("a", Enabled::YES)]), Some(Note::Changed(Changed { revision: 1 })));
+        assert_eq!(side.publish(vec![spec("a", Enabled::no("no model"))]), Some(Note::Changed(Changed { revision: 1 })));
         assert!(matches!(side.take(1, Request::List(Empty {})), Taken::Answer(Ok(_))));
-        let refused = side.take(2, Request::Run(Run { name: "b".into(), params: Value::Null, origin: None }));
+        let refused = side.take(2, Request::Run(Run { name: "b".into(), params: Value::Null, origin: None, roots: None }));
         assert!(matches!(refused, Taken::Answer(Err(Failure { class: Class::Unavailable, .. }))));
         assert!(!side.runs(2));
-        let run = side.take(3, Request::Run(Run { name: "a".into(), params: Value::Null, origin: Some(Origin::Agent) }));
-        assert_eq!(run, Taken::Run { name: "a".into(), params: Value::Null, origin: Some(Origin::Agent) });
+        let asked = Run { name: "a".into(), params: Value::Null, origin: Some(Origin::Agent), roots: Some(vec!["/work".into()]) };
+        assert_eq!(side.take(3, Request::Run(asked.clone())), Taken::Run(asked));
         assert!(side.runs(3));
         side.progress(Progress { req: 3, done: 1.0, total: None, message: None });
         side.progress(Progress { req: 9, done: 1.0, total: None, message: None });

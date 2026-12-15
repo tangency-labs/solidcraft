@@ -226,7 +226,8 @@ Failure { "class": Class, "code": String, "message": String, "remedy"?: String }
   `design.unreadable`), `message` is for a person, in the language the host set, and `remedy`
   says what the user can do, when there is something.
 - The protocol's own codes are `core.unknown_method`, `core.bad_params`, `core.timeout`,
-  `core.cancelled`, `core.not_agreed`, and the session's (`session.*`, [Session](#session)).
+  `core.cancelled`, `core.not_agreed`, `core.unwritable` (a `Defect`: the side's own answer did not
+  serialize), and the session's (`session.*`, [Session](#session)).
 
 ### JSON-RPC and MCP
 
@@ -822,7 +823,7 @@ version 1, the prototype's, was `commands.run` alone, host to guest.
 ```
 either  request  commands.list     {}                                   → { commands: [CommandSpec], revision: u32 }
 either  note     commands.changed  { revision: u32 }
-either  request  commands.run      { name: String, params: Json, origin?: Origin }  → Json
+either  request  commands.run      { name: String, params: Json, origin?: Origin, roots?: [String] }  → Json
 ```
 
 One control layer for both apps. Each side publishes its catalogue of commands and runs commands
@@ -843,7 +844,10 @@ what only the host can (select a body, show a parameter), without a second conne
   when it needs to.
 - A run of a command the side does not have fails `Unavailable` with `commands.unknown`; of one it
   has but cannot run now, `Unavailable` with `commands.disabled` and `enabled`'s reason; of one that
-  ran and failed, `Refused` with `commands.failed`.
+  ran and failed, `Refused` with `commands.failed`. Whether a command can run is judged when it
+  runs, not by the catalogue last published: a run may enable the next one.
+- `roots`, host to guest, are the folders the caller's files are kept to, by the rule of
+  `mcp.call`'s `roots` ([Agents](#agents)); the guest refuses any other path with `Refused`.
 - `commands.run` runs one command of the side it is sent to, by its name, with its parameters,
   exactly as that side's own control channel, scripts and buttons run it. The answer is the
   command's reply, or its `Failure`. It runs in the next pass of the app, also while the guest's
@@ -853,15 +857,17 @@ what only the host can (select a body, show a parameter), without a second conne
 - `origin` is `Ui`, `Script` or `Agent`, for logs and undo labels only; a command never behaves
   differently by origin.
 - **What a guest may run on the host.** The host lists to the guest only the commands it lets a
-  guest run, and refuses others with `Unavailable`. SolidCraft lists the commands it marks as
-  reading only (`Read`) and those it marks as changing only what the user sees of the design (the
-  camera, the selection: `shows_only`), never one that switches the design shown (another tab, an
-  edit in place) or changes a window or a setting. It checks each run again when it runs it: a
-  command the session no longer allows is `commands.disabled`. A guest's `Design` change to the
+  guest run, and refuses others with `Unavailable`. SolidCraft lists, by each command's
+  own definition, those that only read (`Read`) and those that change only what the user sees of
+  the design (the camera, the selection: `shows_only`) and leave no undo step; never one that
+  switches the design shown (`switches_design`: another tab, an edit in place). A command the
+  session does not allow when it runs is `commands.disabled`. A guest's `Design` change to the
   host's design runs as one undo step labelled with the guest's name.
-- The host exposes the guest's commands as its own (SolidCraft: `app.dock.run { command, params }`,
-  and the catalogue under `app.dock.commands`), so a script can mix both apps' commands in order.
-  Its window does not wait for the guest: such a control request is delegated to the guest
+- The host exposes the guest's commands as its own (SolidCraft: `app.dock.run { command, params,
+  timeout_ms? }`, and the catalogue under `app.dock.commands`), so a script mixes both apps'
+  commands in order by sending them as separate requests; a batch cannot hold them, since the guest
+  answers on a later frame. The caller's folder scope goes to the guest as `roots`, and its
+  `param_check` applies. Its window does not wait for the guest: such a control request is delegated to the guest
   (control-protocol.md, Cancelling a request) and answered when the guest answers; the guest's
   `core.progress` shows in `control.pending` and the host's operations (`ui.operations`), and the
   control channel's `control.cancel` of it is the guest's `core.cancel`.

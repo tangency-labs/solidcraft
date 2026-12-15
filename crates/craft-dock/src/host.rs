@@ -412,7 +412,7 @@ impl Host {
     fn guest_command(&mut self, events: &mut Vec<HostEvent>, req: u64, request: commands::Request) {
         let answer = match self.commands.take(req, request) {
             Taken::Answer(answer) => answer,
-            Taken::Run { name, params, origin } => return events.push(HostEvent::RunRequested { req, name, params, origin }),
+            Taken::Run(run) => return events.push(HostEvent::RunRequested { req, name: run.name, params: run.params, origin: run.origin }),
         };
         if let Err(e) = self.peer.answer(req, answer) {
             let ended = self.peer.end(&format!("the guest stopped listening ({e})"));
@@ -764,15 +764,14 @@ impl Host {
         self.peer.request(Asked::Save, &HostRequest::Save(Empty {}), None)
     }
 
-    /// Run the guest's command `command` with `params`, as its own control channel would. Returns
-    /// the request's id, which its [`HostEvent::Ran`] answer carries; past `timeout` it fails with
-    /// `Timeout` and the guest is told to stop. Refused when the guest is not connected or the
-    /// session did not agree [`COMMANDS`].
-    pub fn run(&mut self, command: &str, params: Value, origin: Option<Origin>, timeout: Option<Duration>) -> Result<u64> {
+    /// Run the guest's command `run.name`, as its own control channel would. Returns the request's
+    /// id, which its [`HostEvent::Ran`] answer carries; past `timeout` it fails with `Timeout` and
+    /// the guest is told to stop. Refused when the guest is not connected or the session did not
+    /// agree [`COMMANDS`].
+    pub fn run(&mut self, run: commands::Run, timeout: Option<Duration>) -> Result<u64> {
         if self.is_connected() && !self.speaks(COMMANDS) {
             return Err(Error("this version of the guest cannot run commands from the host".into()));
         }
-        let run = commands::Run { name: command.to_owned(), params, origin };
         self.peer.request(Asked::Run, &commands::Request::Run(run), timeout)
     }
 
@@ -786,13 +785,8 @@ impl Host {
     }
 
     /// Stop the guest's work on request `req` (`core.cancel`): it still answers, with its result or
-    /// as cancelled.
-    pub fn cancel(&mut self, req: u64) -> Result<bool> {
-        self.peer.cancel(req)
-    }
-
-    /// [`Host::cancel`], giving the guest `grace` to stop: past it the request is answered as
-    /// cancelled, and the guest's late answer goes to nobody.
+    /// as cancelled, within `grace`; past it the request is answered as cancelled, and the guest's
+    /// late answer goes to nobody.
     pub fn cancel_within(&mut self, req: u64, grace: Duration) -> Result<bool> {
         self.peer.cancel_within(req, grace)
     }
