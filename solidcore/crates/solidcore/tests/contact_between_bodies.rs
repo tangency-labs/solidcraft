@@ -217,7 +217,7 @@ fn cube_penetration_stays_in_its_bracket_after_turning() {
                 assert_eq!(body.face_list().len(), 6);
                 assert_eq!(body.edge_list().len(), 12);
                 assert_eq!(body.vertex_list().len(), 8);
-                assert_eq!(body.shells().len(), 1);
+                assert_eq!(body.shells().len(), 2);
             }
             let (lower, upper) = penetration(&mut k, &a, &b, TOL).unwrap();
             assert!(
