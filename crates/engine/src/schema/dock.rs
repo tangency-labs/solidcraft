@@ -64,6 +64,13 @@ pub struct DockCommandsParams {}
 #[schemars(deny_unknown_fields)]
 pub struct DockCloseParams {}
 
+/// `app.dock.undock` and `app.dock.dock`: move the app open inside this window into a window of
+/// its own, or back.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct DockMoveParams {}
+
 /// What the `app.dock.*` commands return. The engine echoes the request it checked; the window
 /// fills in what it did. The design is not changed and nothing is added to undo.
 #[derive(Debug, Default, Serialize, JsonSchema)]
@@ -77,6 +84,9 @@ pub struct DockReply {
     /// From the window: whether the app now runs inside it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running: Option<bool>,
+    /// Whether the app is in a window of its own (`app.dock.undock`, `app.dock.dock`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undocked: Option<bool>,
     /// From the window: the program it started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,

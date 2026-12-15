@@ -873,8 +873,9 @@ impl BarRig {
             mark: &|_, _| {},
             name: self.name,
             leading: None,
-            home: BarButton { id: "home", icon: "home", tip: "Home", enabled: true, narrow: false, wide_only: false },
+            home: Some(BarButton { id: "home", icon: "home", tip: "Home", enabled: true, narrow: false, wide_only: false }),
             file: "File",
+            file_enabled: true,
             file_open: false,
             actions: vec![button("save", true, false), button("undo", false, true)],
             quick: 2,
@@ -985,8 +986,9 @@ fn app_bar_old_show_golden() {
                 mark: &|_, _| {},
                 name: if has(6) { "A Considerably Longer Application" } else { "App" },
                 leading: None,
-                home: button("home", true, false),
+                home: Some(button("home", true, false)),
                 file: "File",
+                file_enabled: true,
                 file_open: false,
                 actions: vec![button("save", true, false), button("undo", false, true), button("redo", true, true)],
                 quick: if has(5) { 5 } else { 0 },
@@ -2843,8 +2845,9 @@ fn app_bar_projected_pills_return_clicks_and_hide_clicks() {
         mark: &|_, _| {},
         name: "App",
         leading: Some(vec2(24.0, 24.0)),
-        home: button("home", true, false),
+        home: Some(button("home", true, false)),
         file: "File",
+        file_enabled: true,
         file_open: false,
         actions: vec![button("save", true, false)],
         quick: 5,
@@ -2911,6 +2914,7 @@ fn measured_bar() -> crate::app_bar_layout::application::Measurements {
         name: 50.0,
         file: 40.0,
         leading: Some(24.0),
+        home: true,
         actions: vec![false, true, true],
         quick: 5,
         report: 60.0,
@@ -3633,4 +3637,57 @@ fn layout_menu_retains_window_details_and_unavailable_link_mode() {
     rig.frame(Vec::new());
     assert!(solidcraft_ui_registry::rect_of("layout.link.off").is_some(), "disabled choices remain inspectable");
     assert!(rig.press(rig.at("layout.link.off"), egui::PointerButton::Primary).is_empty(), "inspection cannot change a disabled mode");
+}
+
+/// A bar without Home lays out no Home, and its File menu still opens.
+#[test]
+fn a_bar_without_home_keeps_its_file_menu() {
+    let ctx = crate::test_support::context();
+    let bar = AppBar {
+        items: None,
+        quick_ids: &[],
+        mark: &|_, _| {},
+        name: "App",
+        leading: None,
+        home: None,
+        file: "File",
+        file_enabled: true,
+        file_open: false,
+        actions: vec![button("save", true, false)],
+        quick: 0,
+        help: button("help", true, false),
+        settings: button("settings", true, false),
+        report: Report { label: "Report a bug", tip: "Report", icon_only: false },
+        pills: Vec::new(),
+        search: false,
+        search_shortcut: None,
+        assistant: false,
+        version: None,
+        handles: HANDLES,
+    };
+    let time = std::cell::Cell::new(0.0);
+    let frame = |events| {
+        solidcraft_ui_registry::clear_handles();
+        time.set(time.get() + 1.0 / 60.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 400.0))),
+            time: Some(time.get()),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        crate::test_support::raw_frame(&ctx, input, |ui| {
+            let r = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, HEIGHT));
+            actions = show(ui, &bar, r, r).actions;
+        });
+        actions
+    };
+    frame(Vec::new());
+    assert!(solidcraft_ui_registry::handle_at("t:home").is_none(), "no Home on the bar");
+    let at = solidcraft_ui_registry::handle_at("t:file").expect("File on the bar");
+    frame(vec![egui::Event::PointerMoved(at)]);
+    frame(vec![press(at, true)]);
+    let actions = frame(vec![press(at, false)]);
+    assert!(actions.iter().any(|action| matches!(action, BarAction::File { .. })), "{actions:?}");
 }

@@ -844,9 +844,11 @@ pub struct AppBar<'a> {
     pub name: &'a str,
     /// Optional space for an app-owned control before Home.
     pub leading: Option<egui::Vec2>,
-    pub home: BarButton<'a>,
-    /// The File button's label; it is enabled with `home`, and drawn held while its menu is open.
+    /// Home, or none: the bar leaves it out (and its File menu stays).
+    pub home: Option<BarButton<'a>>,
+    /// The File button's label; drawn held while its menu is open.
     pub file: &'a str,
+    pub file_enabled: bool,
     pub file_open: bool,
     /// The file actions after File.
     pub actions: Vec<BarButton<'a>>,
@@ -1067,6 +1069,7 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         name: ui.painter().layout_no_wrap(data.name.to_string(), crate::type_face::semibold(t.font_heading), t.app_bar_text).size().x,
         file: ui.painter().layout_no_wrap(data.file.to_string(), FontId::proportional(t.font_button), t.app_bar_text).size().x + 16.0,
         leading: data.leading.map(|size| size.x),
+        home: data.home.is_some(),
         actions: data.actions.iter().map(|b| b.wide_only).collect(),
         quick: data.quick,
         report: label_width,
@@ -1117,31 +1120,26 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
     let leading = geometry.leading.map(|span| rect(span, ITEM_HEIGHT));
     // Home.
     let home = rect(geometry.home, ITEM_HEIGHT);
-    let idle = data.home.enabled;
-    if visible("home") {
+    if let Some(button) = data.home
+        && visible("home")
+    {
+        let idle = button.enabled;
         let home_response = ui.interact(home, ui.scope_id().with("appbar_home"), Sense::click_and_drag());
-        home_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, idle, data.home.tip));
+        home_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, idle, button.tip));
         for name in h.home {
             solidcraft_ui_registry::publish_handle(name, home.center());
         }
         for name in h.home_rect {
             solidcraft_ui_registry::publish_rect(name, home);
         }
-        paint_item(
-            ui,
-            home,
-            Control::Icon { icon: data.home.icon, size: 18.0, enabled: idle },
-            &home_response,
-            item_opacity(ui.ctx(), "home"),
-            "home",
-        );
-        if home_response.backing_on_hover_text(data.home.tip).clicked() && idle {
+        paint_item(ui, home, Control::Icon { icon: button.icon, size: 18.0, enabled: idle }, &home_response, item_opacity(ui.ctx(), "home"), "home");
+        if home_response.backing_on_hover_text(button.tip).clicked() && idle {
             actions.push(BarAction::Home);
         }
     }
     // The File menu's text button.
     let file = rect(geometry.file, ITEM_HEIGHT);
-    let clicked = visible("file") && text_button(ui, file, (data.file, data.file), data.file_open, idle, "file").1;
+    let clicked = visible("file") && text_button(ui, file, (data.file, data.file), data.file_open, data.file_enabled, "file").1;
     for name in h.file {
         solidcraft_ui_registry::publish_handle(name, file.center());
     }
@@ -3807,8 +3805,8 @@ fn overflow_items(data: &AppBar, ids: &[String], anchor: f32) -> Vec<OverflowIte
             let mut button = None;
             match id.as_str() {
                 "home" => {
-                    button = Some(data.home);
-                    row.label = data.home.tip.to_string();
+                    button = data.home;
+                    row.label = data.home.map(|home| home.tip.to_string()).unwrap_or_default();
                     row.action = BarAction::Home;
                 }
                 "settings" => {

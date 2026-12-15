@@ -366,6 +366,9 @@ guest  note     undock.closed  {}
   held until the move is done, or the guest refuses `undock.out` with the reason.
 - The session's id is the host's answer to `session.hello`'s request id, joined to the app's id
   (`"fieldcraft-1"`); the host keeps it for as long as the session lives.
+- **Known limits (desktop).** While the user drags or resizes the undocked window, macOS and
+  Windows hold the guest in their own move loop: the host's messages wait until the drag ends, and
+  a save or a command asked meanwhile is answered then.
 
 ## Features
 
@@ -1148,6 +1151,12 @@ one leaves out on purpose:
 - **Results on the host's view on the web.** A transparent `iframe` has no depth test. Doing it
   would need the guest to send its layer as an image the host draws with its own depth
   (`OffscreenCanvas` transfer), or the host to draw it from data, which rule 4 excludes.
+- **SolidCraft as an undockable guest.** FieldCraft undocks from SolidCraft; SolidCraft docked in
+  another app does not offer `undock` yet.
+- **Undocking on macOS, Windows and GNOME.** Tested on Linux (Wayland and X11). Not yet run: macOS
+  (the guest's window is one more window of the host's app, with no Dock icon of its own, and may
+  open behind the host), Windows, and GNOME's Wayland (no server-side decorations: the guest's
+  window may have no title bar).
 - **A docked guest's catalogue before it runs.** An agent could find `fieldcraft_` tools before
   FieldCraft starts if the host kept a copy of the catalogue from the last session; version 2 lists
   them only while the guest runs.
@@ -1236,12 +1245,12 @@ if shown {
 A session as the code speaks it (`guest` and `host` say who sends it). A test reads every line as
 the method or note it names, a response as the result of the request it answers, and writes it
 again unchanged (`crates/craft-dock/src/protocol.rs`, `the_examples_in_the_document_are_messages`).
-The agents' and undocking messages join it when they are built.
+The agents' messages join it when they are built.
 
 <!-- wire-examples -->
 ```
-guest {"req":1,"method":"session.hello","params":{"protocol":2,"app":{"id":"fieldcraft","name":"FieldCraft","version":"0.10.1"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1},"tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
-host  {"res":1,"result":{"app":{"id":"solidcraft","name":"SolidCraft","version":"0.64.0"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1},"display":{"size":{"width":3200,"height":1840},"scale":2.0,"dark":true,"shown":true,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"}}}}
+guest {"req":1,"method":"session.hello","params":{"protocol":2,"app":{"id":"fieldcraft","name":"FieldCraft","version":"0.10.1"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1,"undock":1},"tool_sets":[{"id":"mesh","name":"Mesh","description":"Mesh the geometry"},{"id":"model","name":"Model","description":"Materials, loads, steps"},{"id":"results","name":"Results","description":"Solve and see the results"}],"parts":[{"role":"Ribbon","name":"The tools of the workspace shown: its tabs and buttons"},{"role":"Layer3d","name":"The results, drawn over the host's view of the design"}]}}
+host  {"res":1,"result":{"app":{"id":"solidcraft","name":"SolidCraft","version":"0.64.0"},"features":{"core":2,"frames":1,"tool_sets":1,"clipboard":1,"surfaces":1,"popups":1,"layer3d":1,"document":2,"design":2,"commands":2,"view":1,"look":1,"undock":1},"display":{"size":{"width":3200,"height":1840},"scale":2.0,"dark":true,"shown":true,"adapter":{"backend":"Vulkan","vendor":4318,"device":8708,"name":"the host's GPU"}}}}
 host  {"note":"tool_sets.set","params":{"enabled":["mesh","model","results"]}}
 host  {"note":"part.placed","params":{"role":"Ribbon","serial":1,"size":{"width":2780,"height":176},"scale":2.0,"room":{"x":-52.0,"y":-30.0,"width":1600.0,"height":1000.0}}}
 host  {"note":"surface.resize","params":{"serial":1,"size":{"width":3200,"height":1840},"scale":2.0,"clear":{"x":0.0,"y":96.0,"width":1600.0,"height":824.0}}}
@@ -1269,10 +1278,20 @@ host  {"note":"surface.shown","params":{"shown":false}}
 host  {"note":"layer3d.camera","params":{"serial":1,"view":[1.0,0.0,0.0,0.0,0.0,0.0,-1.0,0.0,0.0,1.0,0.0,0.0,-60.0,-5.0,-154.25,1.0],"projection":[2.25,0.0,0.0,0.0,0.0,4.0,0.0,0.0,0.0,0.0,-1.0,-1.0,0.0,0.0,-0.125,0.0],"reversed_z":false,"clear":{"x":8.0,"y":104.0,"width":1584.0,"height":808.0}}}
 host  {"req":4,"method":"look.set","params":{"look":{"dark":true,"colors":{"accent":["#3d7eeaff"],"panel":["#1e1f22ff"]}}}}
 guest {"res":4,"error":{"class":"Refused","code":"look.refused","message":"the colour `panel` does not read"}}
-host  {"req":5,"method":"document.save","params":{}}
-guest {"res":5,"result":{"Saved":{"path":"/home/me/bracket.fieldcraft"}}}
-host  {"req":6,"method":"session.close","params":{}}
+host  {"req":5,"method":"undock.out","params":{"rect":{"x":0.0,"y":48.0,"width":1600.0,"height":872.0}}}
+guest {"res":5,"result":{}}
+guest {"note":"undock.wanted","params":{"docked":true}}
+host  {"req":6,"method":"undock.in","params":{}}
 guest {"res":6,"result":{}}
+host  {"req":7,"method":"undock.out","params":{}}
+guest {"res":7,"result":{}}
+guest {"note":"undock.closed","params":{}}
+host  {"req":8,"method":"undock.in","params":{}}
+guest {"res":8,"result":{}}
+host  {"req":9,"method":"document.save","params":{}}
+guest {"res":9,"result":{"Saved":{"path":"/home/me/bracket.fieldcraft"}}}
+host  {"req":10,"method":"session.close","params":{}}
+guest {"res":10,"result":{}}
 ```
 
 ## Version 1, the prototype

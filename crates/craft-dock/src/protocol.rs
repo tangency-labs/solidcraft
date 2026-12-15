@@ -55,7 +55,8 @@ pub const LOOK: (&str, u32) = ("look", 1);
 pub const CLIPBOARD: (&str, u32) = ("clipboard", 1);
 
 /// Every feature this crate speaks, at the version it speaks: what a host lists.
-pub const ALL: &[(&str, u32)] = &[CORE, FRAMES, TOOL_SETS, CLIPBOARD, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK];
+pub const ALL: &[(&str, u32)] =
+    &[CORE, FRAMES, TOOL_SETS, CLIPBOARD, DOCUMENT, SURFACES, POPUPS, LAYER3D, COMMANDS, DESIGN, VIEW, LOOK, crate::undock::UNDOCK];
 
 /// What a desktop host requires of a guest: it shows it through shared textures only.
 pub const DESKTOP_PRESENTATION: &[(&str, u32)] = &[FRAMES];
@@ -76,6 +77,8 @@ pub mod codes {
     pub const LOOK_REFUSED: &str = "look.refused";
     /// `look.set`: a newer look arrived before the guest took this one; the newer one is taken.
     pub const LOOK_REPLACED: &str = "look.replaced";
+    /// `undock.out`: the guest cannot open a window of its own here.
+    pub const UNDOCK_REFUSED: &str = "undock.refused";
 }
 
 /// What a part of the guest's interface is, which says where a host puts it.
@@ -570,6 +573,7 @@ compose! {
     pub enum AnyHostRequest {
         Base(HostRequest),
         Commands(crate::commands::Request),
+        Undock(crate::undock::HostRequest),
     }
 }
 
@@ -593,11 +597,12 @@ compose! {
     pub enum AnyGuestNote {
         Base(GuestNote),
         Commands(crate::commands::Note),
+        Undock(crate::undock::GuestNote),
     }
 }
 
 /// How the wire writes what the crate keeps in plain arrays.
-mod wire {
+pub(crate) mod wire {
     /// A column-major 4 × 4 matrix as its 16 numbers, column by column.
     pub mod matrix {
         use serde::{Deserialize, Deserializer, Serialize, Serializer};

@@ -11,6 +11,8 @@
 mod logger;
 #[path = "common/partner.rs"]
 mod partner;
+#[path = "common/undock.rs"]
+mod undock;
 
 use craft_dock::ToolSet;
 use craft_dock::app::{AppEnv, DockableApp};
@@ -20,6 +22,8 @@ struct MockCad {
     spin: bool,
     part_name: String,
     extrudes: u32,
+    /// Whether it was undocked when it last logged its state.
+    logged: Option<bool>,
 }
 
 fn tool_set(id: &str, name: &str, description: &str) -> ToolSet {
@@ -47,6 +51,9 @@ impl DockableApp for MockCad {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, env: &mut AppEnv) {
+        undock::log_on_move(ui, env, &mut self.logged, || {
+            format!("part {:?}, {} extrudes, tool sets {:?}", self.part_name, self.extrudes, env.enabled_tool_sets)
+        });
         // The title is window chrome: a docked app leaves it to its host.
         if !env.docked {
             ui.heading("MockCAD");
@@ -87,6 +94,7 @@ impl DockableApp for MockCad {
                     }
                 }
             });
+            undock::controls(ui);
         });
 
         ui.horizontal(|ui| {
@@ -134,7 +142,7 @@ impl DockableApp for MockCad {
 
 fn main() {
     logger::install();
-    let app = MockCad { turns: 0.0, spin: true, part_name: "Bracket".into(), extrudes: 0 };
+    let app = MockCad { turns: 0.0, spin: true, part_name: "Bracket".into(), extrudes: 0, logged: None };
     // `--open` opens the partner at once; `--partner PATH` opens another app instead of MockCAE.
     let partner = partner::from_args("MockCAE", "mock-cae");
     if let Err(e) = craft_dock::app::run(app, partner) {

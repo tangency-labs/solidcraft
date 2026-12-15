@@ -1070,20 +1070,23 @@ pub(crate) fn host_save(app: &mut SolveApp, req: &ControlRequest) -> bool {
     true
 }
 
-/// Why command `id` runs only as a control request of its own, when it does: another program
-/// answers it on a later frame (`delegated`), so neither a batch nor the window's own run of a
-/// command can wait for it.
+/// Why command `id` runs only as a control request of its own, when it does
+/// ([`solidcraft_engine::Delegated::Only`]): neither a batch nor the window's own run of a command
+/// can wait for the other program's answer.
 pub(crate) fn delegated_alone(id: &str) -> Option<String> {
-    let spec = solidcraft_engine::find_command(id).filter(|spec| spec.delegated)?;
+    let spec = solidcraft_engine::find_command(id).filter(|spec| spec.delegated == solidcraft_engine::Delegated::Only)?;
     Some(format!("{} runs in the app docked in this window; send it on its own (engine.execute)", spec.id))
 }
 
-/// The docking command (`app.dock.run`, `app.dock.commands`) `req` runs, if it runs one.
+/// The command `req` runs when another program answers it (`delegated`).
 fn docked_command(req: &ControlRequest) -> Option<&'static str> {
     if !matches!(req.method.as_str(), "engine.execute" | "command") {
         return None;
     }
-    command(&req.params).and_then(solidcraft_engine::find_command).filter(|spec| spec.delegated).map(|spec| spec.id)
+    command(&req.params)
+        .and_then(solidcraft_engine::find_command)
+        .filter(|spec| spec.delegated != solidcraft_engine::Delegated::No)
+        .map(|spec| spec.id)
 }
 
 /// `req`, a docking command for the app inside: delegated to it

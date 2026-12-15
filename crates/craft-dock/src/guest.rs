@@ -6,7 +6,7 @@
 //! it is ready. The session ([`Peer`]) numbers, answers, cancels and gates the messages.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -23,6 +23,7 @@ use crate::session::{self, AppInfo, CORE, Empty, Features, Hello, Inbound, NoteS
 use crate::surface::{self, POOL_SIZE, SharedTexture};
 use crate::transport::desktop::{self, Fd, Sender};
 use crate::transport::{MessageReceiver, Received};
+use crate::undock;
 use crate::{Error, Result};
 
 /// What the host asked for since the last call to [`Guest::wait`].
@@ -83,6 +84,22 @@ pub enum GuestEvent {
     Cancel(u64),
     /// The same for a run of the app's commands, which the app stops when it has it already.
     CancelRun(u64),
+    /// The host moves the guest into a window of its own at `rect` (screen points), request `req`
+    /// (feature `undock`); answer with [`Guest::undock_answer`] once the window shows.
+    UndockOut {
+        req: u64,
+        rect: Option<[f32; 4]>,
+    },
+    /// The host takes the guest back into its surfaces, request `req`; answer with
+    /// [`Guest::undock_answer`] once the first frame for them is ready.
+    UndockIn {
+        req: u64,
+    },
+}
+
+/// The device a guest asks for when its app needs nothing beyond wgpu's defaults.
+pub fn default_device(_: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+    wgpu::DeviceDescriptor { label: Some("craft-dock guest"), ..Default::default() }
 }
 
 /// What device to ask the GPU for, given the adapter: the same function eframe's
@@ -170,6 +187,9 @@ enum Asked {
     Hello,
 }
 
+/// Wakes whatever the runner waits on besides the channel.
+type Waker = Box<dyn Fn() + Send + Sync>;
+
 pub struct Guest {
     peer: Peer<Shared, Asked>,
     /// What goes to the host in the order the GPU finishes it: frames once drawn, and the removal of
@@ -178,6 +198,8 @@ pub struct Guest {
     /// How long the last announced frame took on the GPU, from its submission (microseconds).
     gpu_time_us: Arc<AtomicU64>,
     rx: mpsc::Receiver<Received<Envelope, Fd>>,
+    /// Called by the channel's reader after each message it queues ([`Guest::wake_with`]).
+    wake: Arc<OnceLock<Waker>>,
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
@@ -189,6 +211,8 @@ pub struct Guest {
     /// The last texture id given.
     last_texture: u32,
     pub dark_mode: bool,
+    /// Who the host is, from its answer to `session.hello`.
+    pub host: AppInfo,
     /// The serial of the host's newest camera (feature `layer3d`).
     camera: u32,
     /// The serial of the last host view taken (feature `view`).
@@ -210,7 +234,7 @@ pub struct Guest {
 impl Guest {
     /// Connect to the host that started this process and complete the handshake.
     pub fn connect(app: &AppInfo, tool_sets: Vec<ToolSet>) -> Result<Guest> {
-        Self::connect_with_device(app, tool_sets, &|_| wgpu::DeviceDescriptor { label: Some("craft-dock guest"), ..Default::default() })
+        Self::connect_with_device(app, tool_sets, &default_device)
     }
 
     /// [`Guest::connect`], opening the device `device` describes: an app whose drawing needs GPU
@@ -236,11 +260,16 @@ impl Guest {
     ) -> Result<Guest> {
         let (tx, receiver) = desktop::connect_to_host()?;
         let (forward, rx) = mpsc::channel();
+        let wake: Arc<OnceLock<Waker>> = Arc::new(OnceLock::new());
+        let waker = wake.clone();
         receiver.listen(move |received: Received<Envelope, Fd>| {
             if let Received::Closed(reason) | Received::Malformed(reason) = &received {
                 log::info!("host channel closed: {reason}");
             }
             let _ = forward.send(received);
+            if let Some(wake) = waker.get() {
+                wake();
+            }
         })?;
 
         let features: Features =
@@ -248,7 +277,7 @@ impl Guest {
         let parts = session::speaks(&features, SURFACES).then_some(parts);
         let fields = fields_of(&HelloFields { tool_sets: Some(tool_sets), parts })?;
         let hello = Hello { protocol: session::PROTOCOL, app: app.clone(), features, fields };
-        let (peer, Welcome { fields, .. }) = Peer::hello(Arc::new(Mutex::new(tx)), Asked::Hello, &hello, || rx.recv().ok())?;
+        let (peer, Welcome { app: host, fields, .. }) = Peer::hello(Arc::new(Mutex::new(tx)), Asked::Hello, &hello, || rx.recv().ok())?;
         let WelcomeFields { display } = read_fields(&fields).map_err(|e| Error(format!("the host's answer to session.hello: {e}")))?;
         let wanted = display.adapter.ok_or_else(|| Error("the host named no GPU to draw on".into()))?;
 
@@ -263,6 +292,7 @@ impl Guest {
             gpu_waiter,
             gpu_time_us,
             rx,
+            wake,
             instance,
             adapter,
             device,
@@ -271,6 +301,7 @@ impl Guest {
             parts: Vec::new(),
             last_texture: 0,
             dark_mode: display.dark,
+            host,
             camera: 0,
             view: 0,
             panel_shown: display.shown,
@@ -283,6 +314,12 @@ impl Guest {
         };
         guest.new_pool(Surface::Panel, false)?;
         Ok(guest)
+    }
+
+    /// Have every message from the host call `wake` once it is queued for [`Guest::wait`], for a
+    /// runner that waits on something else as well (its own window's event loop). Set once.
+    pub fn wake_with(&self, wake: impl Fn() + Send + Sync + 'static) -> Result<()> {
+        self.wake.set(Box::new(wake)).map_err(|_| Error("the guest already has a waker".into()))
     }
 
     /// Whether the session agreed `feature` at its version or a later one.
@@ -377,6 +414,10 @@ impl Guest {
                 }
                 Taken::Run(run) => events.push(GuestEvent::Run { req, command: run.name, params: run.params, origin: run.origin, roots: run.roots }),
             },
+            Inbound::Request { req, request: AnyHostRequest::Undock(undock::HostRequest::Out(undock::Out { rect })) } => {
+                events.push(GuestEvent::UndockOut { req, rect });
+            }
+            Inbound::Request { req, request: AnyHostRequest::Undock(undock::HostRequest::In(Empty {})) } => events.push(GuestEvent::UndockIn { req }),
             Inbound::Request { req, request: AnyHostRequest::Base(request) } => events.push(match request {
                 HostRequest::Save(Empty {}) => GuestEvent::Save { req },
                 HostRequest::DesignOpen(DesignOpen { path, name, bodies }) => {
@@ -762,6 +803,24 @@ impl Guest {
     /// view taken, so a host that sent a newer one since drops it.
     pub fn view_changed(&mut self, view: crate::protocol::ViewState) -> Result<()> {
         self.peer.note(&GuestNote::ViewChanged(ViewSet { serial: self.view, view }), Vec::new()).map(|_| ())
+    }
+
+    /// The user asks for the guest to be `docked` in the host, or to have a window of its own
+    /// (feature `undock`); the host decides.
+    pub fn undock_wanted(&mut self, docked: bool) -> Result<()> {
+        self.peer.note(&undock::GuestNote::Wanted(undock::Wanted { docked }), Vec::new()).map(|_| ())
+    }
+
+    /// The user closed the guest's own window (feature `undock`): it goes back into the host, which
+    /// sends `undock.in`.
+    pub fn undock_closed(&mut self) -> Result<()> {
+        self.peer.note(&undock::GuestNote::Closed(Empty {}), Vec::new()).map(|_| ())
+    }
+
+    /// Answer the host's [`GuestEvent::UndockOut`] or [`GuestEvent::UndockIn`] request `req`: `Ok`
+    /// once the move is done, or why the guest could not move.
+    pub fn undock_answer(&mut self, req: u64, result: std::result::Result<(), Failure>) -> Result<()> {
+        self.answer(req, result.map(|()| serde_json::json!({})))
     }
 
     /// Tell the host whether the app has work its file does not hold (feature `document`).

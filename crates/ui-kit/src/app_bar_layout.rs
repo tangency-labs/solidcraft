@@ -336,6 +336,8 @@ pub mod application {
         pub name: f32,
         pub file: f32,
         pub leading: Option<f32>,
+        /// Whether the bar has Home.
+        pub home: bool,
         /// Whether each action yields before the primary actions, in source order.
         pub actions: Vec<bool>,
         pub quick: usize,
@@ -428,7 +430,9 @@ pub mod application {
         if m.leading.is_some() {
             slots.push(Item::new("leading", Zone::Start, &[ICON_WIDTH], 85));
         }
-        slots.push(Item::new("home", Zone::Start, &[ICON_WIDTH], 85));
+        if m.home {
+            slots.push(Item::new("home", Zone::Start, &[ICON_WIDTH], 85));
+        }
         slots.push(Item::new("file", Zone::Start, &[clean(m.file).max(ICON_WIDTH)], 255).never_overflow());
         for (i, wide) in m.actions.iter().take(action_count).enumerate() {
             slots.push(Item::new(&format!("action:{i}"), Zone::Start, &[ICON_WIDTH], if *wide { 80 } else { 90 }));
@@ -635,6 +639,7 @@ pub mod default_bar {
             name: 72.0,
             file: 40.0,
             leading: None,
+            home: true,
             actions: vec![false, true, true],
             quick: 0,
             report: 80.0,
