@@ -1639,6 +1639,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
     let edge = |p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel(s, p.0);
     // Stored values the dialog shows no box for, sent back unchanged on OK.
     let mut kept = Map::new();
+    // A stored point is in the feature's component; the command takes it where it is shown.
+    let shown = |p: &solidcraft_engine::doc::Position| pt(solidcraft_engine::doc::apply_point(frame, p.0));
     let (k, fill): (Surf, Vec<Vec<Sel>>) = match kind {
         FeatureKind::SurfaceMidsurface { .. } => {
             // The thinnest wall has no box: the options keep it, for Find Pairs and for OK.
@@ -1714,7 +1716,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             let kept_align = if aligned.len() == 2 { &None } else { align };
             for (key, points) in [("align", kept_align), ("seam", seam)] {
                 if let Some([p, q]) = points {
-                    extra.insert(key.into(), json!([pt(p.0), pt(q.0)]));
+                    extra.insert(key.into(), json!([shown(p), shown(q)]));
                 }
             }
             let mut ins = inputs(&k);
@@ -1876,11 +1878,15 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 }
             }
             if lost {
-                extra.insert("continuity".into(), serde_json::to_value(continuity).unwrap_or(Value::Null));
+                let mut moved = continuity.clone();
+                for e in &mut moved.edges {
+                    e.edge.0 = solidcraft_engine::doc::apply_point(frame, e.edge.0);
+                }
+                extra.insert("continuity".into(), serde_json::to_value(moved).unwrap_or(Value::Null));
                 own.clear();
             }
             if through.len() != points.len() {
-                extra.insert("points".into(), json!(points.iter().map(|p| pt(p.0)).collect::<Vec<_>>()));
+                extra.insert("points".into(), json!(points.iter().map(&shown).collect::<Vec<_>>()));
             }
             let k = Surf::Patch { continuity: continuity.all, edges: own };
             let mut ins = inputs(&k);
@@ -1915,8 +1921,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 inp.items = items;
             }
             let mut extra = Map::new();
+            // Stored in the feature's component, as a kept point is; the command takes it as shown.
             if let Some(d) = direction {
-                extra.insert("direction".into(), pt(d.0));
+                extra.insert("direction".into(), pt(solidcraft_engine::doc::apply_vector(frame, d.0)));
             }
             return Some((Kind::Surface(k), ins, extra));
         }
@@ -1962,7 +1969,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             let mut extra = Map::new();
             if let solidcraft_engine::doc::MorphProjection::Direction { dir } = projection {
                 extra.insert("projection".into(), json!("direction"));
-                extra.insert("direction".into(), json!(dir));
+                extra.insert("direction".into(), pt(solidcraft_engine::doc::apply_vector(frame, dir.0)));
             }
             return Some((Kind::Surface(k), ins, extra));
         }
@@ -2016,7 +2023,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 }
                 _ if to_pick.is_some() => {}
                 Some(ExtendTo::Face(t)) => {
-                    extra.insert("up_to".into(), json!({"body": t.body, "point": pt(t.point.0)}));
+                    extra.insert("up_to".into(), json!({"body": t.body, "point": shown(&t.point)}));
                 }
                 Some(ExtendTo::Plane(PlaneRef::Origin { name })) => {
                     extra.insert("up_to".into(), json!(name));

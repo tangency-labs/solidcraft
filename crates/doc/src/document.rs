@@ -1726,6 +1726,12 @@ pub enum FeatureKind {
         /// one id per matrix. Kept across count changes so survivors keep their identity (#12116).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         occurrences: Vec<u64>,
+        /// The placements this pattern of components copies from, for the components it does not
+        /// copy from their first placement: at most one occurrence id per component, a root-level
+        /// placement picked by its path. A component none of them places is copied from its first
+        /// placement, as every component was before; so is every component of an older design.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seeds: Vec<u64>,
         /// Join the bodies it copies from and their copies where they touch or overlap (#21625):
         /// a part made of one patterned sector is one body, whatever the count. Copies that touch
         /// nothing stay bodies of their own. Off: every copy is a body of its own, as before.
@@ -4460,8 +4466,8 @@ pub enum FilletStyle {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
     },
-    /// G2 blend of planar faces along a straight edge. `radius` sets the
-    /// equivalent circular setback, not a constant curvature radius.
+    /// A G2 blend matches the curvature of both adjacent faces.
+    /// `radius` sets the equivalent circular setback.
     Curvature,
     /// `radius` at the end of each edge nearest `start`, `radius2` at the other; `mid` radii at
     /// positions between (0 to 1 from the start end); straight between them, or `smooth`.
@@ -5578,7 +5584,8 @@ impl FeatureKind {
         )
     }
 
-    /// Profile sketch id for a constructor feature that captures `Feature::profile_frame`.
+    /// Profile sketch id (a Pipe's path sketch) for a constructor feature that captures
+    /// `Feature::profile_frame`.
     pub fn constructor_profile_sketch(&self) -> Option<u64> {
         match self {
             FeatureKind::Extrude { sketch, .. }
@@ -5586,6 +5593,8 @@ impl FeatureKind {
             | FeatureKind::SurfaceExtrude { sketch, .. }
             | FeatureKind::SurfaceRevolve { sketch, .. }
             | FeatureKind::Sweep { sketch, .. } => Some(sketch.0),
+            // A pipe has no profile sketch: its path sketch places it.
+            FeatureKind::Pipe { path_sketch, path_body: None, .. } => Some(path_sketch.0),
             _ => None,
         }
     }

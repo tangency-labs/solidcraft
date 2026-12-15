@@ -591,6 +591,14 @@ pub struct ViewportState {
     /// The model point the 3D mouse turns the view around: chosen when the cap leaves rest and
     /// kept until it comes back (`navigation::device`, `space_mouse::navigate_frame`).
     pub device_pivot: Option<Vec3>,
+    /// The 3D mouse's cap has turned the view since it left rest: a lost view centre is put right only
+    /// as a turn begins, never during one (`navigation::device`, #32316). It belongs to the cap, not to
+    /// a document, so switching documents doesn't park it: the rest that clears it ends the turn in
+    /// every document.
+    pub device_turning: bool,
+    /// The axis view was grabbed and its drag has not turned the view yet: the first step puts a lost
+    /// view centre right (`navigation::axis_orbit_begins`, #32316).
+    pub axis_orbit_begins: bool,
     /// The last selection and the middle of its box, kept for Orbit around the selection's Keep
     /// the orbit center option: the view turns about it after the selection is cleared, until
     /// something else is selected (`navigation::remember_selection_pivot`).
@@ -1471,7 +1479,6 @@ fn base_scene_key_with_names(
     app.preview.rolled_back.hash(&mut h);
     frame_ghosting(app).hash(&mut h);
     crate::occurrence_drag::ghosted(app).hash(&mut h);
-    app.preferences.cosmetic_threads.hash(&mut h);
     app.preferences.section_hatch.hash(&mut h);
     solidcraft_theme::is_dark().hash(&mut h);
     solidcraft_theme::vision().hash(&mut h);
@@ -4355,8 +4362,8 @@ fn body_scene(
         if let Some(slot) = triangle_edge {
             set_palette_color(&mut arena, &mut sc.palette, slot, at_display(triangle_col, display));
         }
-        if app.preferences.cosmetic_threads
-            && thread_budget.available()
+        // Cosmetic thread markings are always shown (no setting since 2026-12-14).
+        if thread_budget.available()
             && shaded
             && !faded
             && thread_budget.has_thread(&b.name, &st.threads)
@@ -14045,6 +14052,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             nearest.is_some_and(|(t, slack)| depth > t + slack)
         };
         if accept & PROFILES != 0 && accept & (EDGES | FACES) == 0 {
+            let whole_texts = !crate::sketch_text::one_letter() && app.dialog.as_ref().is_none_or(|d| d.picks_whole());
             for sid in visible_sketches(app) {
                 let Some(ss) = st.sketch(sid) else { continue };
                 for (pi, p) in ss.profiles.iter().enumerate() {
@@ -14065,6 +14073,11 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                             .unwrap_or_default()
                     };
                     let takes = if bx.crossing { parts.iter().any(|part| bx.takes(&to2(part))) } else { bx.takes(&to2(&boundary)) };
+                    // A text's counters (the inside of an O) stay out of a marquee, as a click
+                    // on a letter leaves them (#4753, #32588), unless Shift picks single letters.
+                    if takes && whole_texts && crate::sketch_text::is_counter(&app.session, sid, pi) {
+                        continue;
+                    }
                     if takes && (regions_through || profile_shows(proj, ss, p, &bx, &boundary, &hidden)) {
                         out.push(Sel::Profile { sketch: sid, index: pi });
                     }
@@ -15576,12 +15589,17 @@ fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cub
             app.viewport.orbit_pivot_at = None;
             app.viewport.orbit_mark = None;
         }
+        app.viewport.axis_orbit_begins = orbit.grabbed && !custom_cube;
     }
     if let Some(crate::view_compass::OrbitStep { dx, dy, snap }) = orbit.step {
         app.cancel_view_animation();
         if custom_cube {
             crate::navigation::orbit_custom_gizmo(app, rect, dx, dy, snap);
         } else {
+            // After the animation stops, which would otherwise put a lost target back on a later frame.
+            if std::mem::take(&mut app.viewport.axis_orbit_begins) {
+                crate::navigation::axis_orbit_begins(app, rect);
+            }
             // The widget has no model point under the cursor, but an explicit origin pivot still applies.
             let around_origin = app.preferences.orbit_around == crate::prefs::OrbitAround::Origin;
             orbit_drag(app, rect, dx, dy, None, snap, around_origin);
@@ -15789,6 +15807,26 @@ mod tests {
         assert!(far > 10200.0, "the far plane lies beyond the route: {far}");
         assert!(scene_radius(&h.app) < 500.0, "the pick radius stays at the bodies' scale: {}", scene_radius(&h.app));
         assert!(min_zoom_distance(&h.app) < 1.0, "the zoom floor stays at the bodies' scale: {}", min_zoom_distance(&h.app));
+    }
+
+    #[test]
+    fn a_marquee_over_a_text_leaves_the_letters_counters_out() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let sketch = h.app.session.active_sketch.expect("the sketch");
+        h.app.run("sketch.text", json!({"text":"O","at":[0,0],"height":10})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[3,5,0],"distance":60}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let screen = |x, y| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+        let profiles = &crate::open_meshing::session_world(&h.app.session).sketch(sketch).expect("sketch").profiles.len();
+        assert_eq!(*profiles, 2, "the ring of the O and its counter");
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-10.0, 20.0), screen(20.0, -10.0)), false, true);
+        let taken: Vec<usize> =
+            h.app.session.selection.iter().filter_map(|s| if let Sel::Profile { index, .. } = s { Some(*index) } else { None }).collect();
+        assert_eq!(taken.len(), 1, "only the letter, not its counter: {:?}", h.app.session.selection);
+        assert!(!crate::sketch_text::is_counter(&h.app.session, sketch, taken[0]));
     }
 
     #[test]
@@ -26086,16 +26124,10 @@ mod tests {
                 .filter(|line| line.get(28..32) == Some(0.85f32.to_le_bytes().as_slice()))
                 .count()
         };
-        assert_eq!(count(build_scene(&app)), 0, "markings are off by default");
-        let off_key = scene_key(&app);
-        app.preferences.cosmetic_threads = true;
-        assert_ne!(scene_key(&app), off_key, "toggling invalidates the scene without a camera move");
-        assert!(count(build_scene(&app)) > 20);
+        // Test change: the markings have no setting any more (owner, 2026-12-14): a fresh app
+        // draws them, so the default-off and toggle checks are replaced by "shown with no setting".
+        assert!(count(build_scene(&app)) > 20, "markings show with no setting");
         assert!(crate::control::view_scene(&app, Default::default()).unwrap().lines.iter().any(|l| l.width == 0.85));
-        app.preferences.cosmetic_threads = false;
-        assert_eq!(count(build_scene(&app)), 0);
-        assert!(!crate::control::view_scene(&app, Default::default()).unwrap().lines.iter().any(|l| l.width == 0.85));
-        app.preferences.cosmetic_threads = true;
         app.session.selection = vec![Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(3., 0., 5.) }];
         let selection = app.session.selection.clone();
         assert!(count(build_scene(&app)) > 20);
@@ -26115,7 +26147,10 @@ mod tests {
     }
 
     #[test]
-    fn cosmetic_threads_preference_controls_internal_and_external_markings_without_editing_the_design() {
+    fn cosmetic_threads_mark_internal_and_external_threads_with_no_setting_and_without_editing_the_design() {
+        // Test change: was `cosmetic_threads_preference_controls_…`, which turned the removed
+        // setting on and off. The markings are always drawn now (owner, 2026-12-14); a script still
+        // sending the old key is told it is ignored and turns nothing off.
         for internal in [false, true] {
             let mut s = solidcraft_engine_app::session();
             let face = if internal {
@@ -26141,14 +26176,11 @@ mod tests {
                     .count()
             };
             let key = scene_key(&app);
-            assert_eq!(count(&app), 0);
-            crate::prefs::set(&mut app, &json!({"cosmetic_threads":true})).unwrap();
-            assert_ne!(scene_key(&app), key);
             assert!(count(&app) > 20, "internal={internal}");
             assert!(crate::control::view_scene(&app, Default::default()).unwrap().lines.iter().any(|l| l.width == 0.85));
             crate::prefs::set(&mut app, &json!({"cosmetic_threads":false})).unwrap();
-            assert_eq!(scene_key(&app), key);
-            assert_eq!(count(&app), 0);
+            assert_eq!(scene_key(&app), key, "the removed key changes nothing");
+            assert!(count(&app) > 20, "internal={internal}: the removed key turns nothing off");
             assert_eq!(app.session.doc.to_json(), design);
             assert_eq!(app.cam, camera);
         }
@@ -26166,7 +26198,6 @@ mod tests {
         s.execute("component.activate", &json!({"component":0})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         let started = std::time::Instant::now();
-        app.preferences.cosmetic_threads = true;
         let scene = build_scene(&app).merged();
         let strokes = scene
             .lines
@@ -28490,6 +28521,46 @@ mod grid_plane_tests {
         assert!(origin_axes(&app).is_empty() && !origin_point_shown(&app), "#31093: hidden origin axes and point stay hidden");
         app.dialog = None;
         assert!(app.session.active_sketch.is_some(), "closing Measure leaves the user in the sketch");
+    }
+
+    /// #32218: opening the Joint tool while the Origin is hidden must not force the Origin
+    /// (planes, axes or point) visible, across both snap and alignment inputs as well as As-built
+    /// Joint; when the Origin is shown it remains visible as before.
+    #[test]
+    fn joint_tool_keeps_hidden_origin_hidden() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("solid.box", json!({"length":40,"width":40,"height":40})).unwrap();
+        app.set_origin_shown(false);
+
+        app.start("joint.create");
+        assert!(app.dialog.is_some(), "Joint dialog opens");
+        for input in 0..4 {
+            app.dialog.as_mut().unwrap().active = input;
+            assert!(app.picking_plane() && app.picking_axis(), "input {input} still accepts planes and axes from the browser");
+            assert!(!app.origin_visible(), "#32218: hidden origin stays hidden on Joint input {input}");
+            assert!(origin_planes(&app).is_empty(), "hidden origin planes stay hidden on Joint input {input}");
+            assert!(origin_axes(&app).is_empty(), "hidden origin axes stay hidden on Joint input {input}");
+            assert!(!origin_point_shown(&app), "hidden origin point stays hidden on Joint input {input}");
+        }
+
+        // When Origin is shown, Joint respects it and leaves planes, axes and point visible.
+        app.set_origin_shown(true);
+        assert!(app.origin_visible(), "shown origin stays visible in Joint");
+        assert_eq!(origin_planes(&app).len(), 3);
+        assert_eq!(origin_axes(&app).len(), 3);
+        assert!(origin_point_shown(&app));
+
+        // As-built Joint's Position (SNAPS) input also leaves a hidden Origin hidden.
+        app.set_origin_shown(false);
+        app.dialog = None;
+        app.start("joint.as_built");
+        app.dialog.as_mut().unwrap().active = 1;
+        assert!(!app.origin_visible() && origin_planes(&app).is_empty() && origin_axes(&app).is_empty() && !origin_point_shown(&app));
+
+        // Plane/axis dialogs like Mirror and Create Sketch still reveal a hidden Origin as before.
+        app.dialog = None;
+        app.start("sketch.create");
+        assert_eq!(origin_planes(&app).len(), 3, "Create Sketch still reveals origin planes");
     }
 
     /// A view from the top, orthographic, 800 × 600, its middle at `target`, `distance` away.

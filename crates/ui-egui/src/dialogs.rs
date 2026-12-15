@@ -2894,6 +2894,17 @@ impl Dialog {
         {
             return Some(Sel::Plane { name: name.clone(), feature: *feature });
         }
+        // Finished sketches do not draw their origin. Do not let that invisible
+        // hit steal a loft section pick from the face or profile behind it.
+        // Explicit sketch points (including circle centres) remain apex picks.
+        if self.active == 0
+            && matches!(self.kind, Kind::Loft { .. })
+            && let Hit::SketchPoint { sketch, id, .. } = h
+            && id == "origin"
+            && s.active_sketch != Some(*sketch)
+        {
+            return None;
+        }
         let inp = self.active_input()?;
         if self.takes_components() {
             return match h {
@@ -4354,7 +4365,8 @@ mod face_snap_tests {
             let st = h.app.session.world_state().unwrap();
             let b = st.body(name).unwrap();
             b.body
-                .record()
+                .try_record()
+                .unwrap()
                 .faces
                 .iter()
                 .map(|f| match f.surface {
@@ -8775,26 +8787,33 @@ pub(crate) fn length_default(s: &Session, number: &str) -> String {
 
 /// The distance a new Extrude dialog opens with (`extrude_start`): 10 mm, shown in the design's
 /// unit snapped to a round number of it (#7407), unless the preference asks for the last new
-/// extrude's distance or a typed one. A value that isn't a usable length (none remembered yet, a
+/// extrude's distance or a typed one. A custom value may be zero so the dialog starts ready to
+/// drag or type from zero (#32393); a value that isn't a usable length (none remembered yet, a
 /// custom entry that doesn't read) gives the 10 mm.
 pub(crate) fn extrude_start_distance(app: &SolveApp) -> String {
     use crate::prefs::ExtrudeStart;
     let p = &app.preferences;
-    let wanted = match p.extrude_start {
+    let chosen = match p.extrude_start {
         ExtrudeStart::Fixed => None,
-        ExtrudeStart::LastUsed => Some(p.extrude_last_distance.trim()),
-        ExtrudeStart::Custom => Some(p.extrude_custom_distance.trim()),
+        ExtrudeStart::LastUsed => Some(p.extrude_last_distance.trim()).filter(|text| usable_extrude_distance(app, text).is_some()),
+        ExtrudeStart::Custom => Some(p.extrude_custom_distance.trim()).filter(|text| usable_custom_extrude_distance(app, text).is_some()),
     };
-    match wanted {
-        Some(text) if usable_extrude_distance(app, text).is_some() => text.to_string(),
-        _ => crate::length_input::default(&app.session.doc, "10"),
+    match chosen {
+        Some(text) => text.to_string(),
+        None => crate::length_input::default(&app.session.doc, "10"),
     }
 }
 
-/// `text` as a length in mm, when it is one an extrude can start at (finite, not zero).
-fn usable_extrude_distance(app: &SolveApp, text: &str) -> Option<f64> {
+/// `text` as a length in mm, when it is a finite length a Custom extrude start can open at
+/// (zero allowed, so users can drag or type from zero while confirm still refuses zero thickness).
+fn usable_custom_extrude_distance(app: &SolveApp, text: &str) -> Option<f64> {
     let v = app.session.doc.eval(text, ValueKind::Length).ok()?;
-    (v.is_finite() && v.abs() > 1e-9).then_some(v)
+    v.is_finite().then_some(v)
+}
+
+/// `text` as a length in mm, when it is one a remembered extrude can start at (finite, not zero).
+fn usable_extrude_distance(app: &SolveApp, text: &str) -> Option<f64> {
+    usable_custom_extrude_distance(app, text).filter(|v| v.abs() > 1e-9)
 }
 
 /// The distance a new (not edited) extrude was applied with, in mm, for `extrude_start`
@@ -11870,9 +11889,10 @@ fn edits_components(d: &Dialog, s: &Session) -> bool {
 ///
 /// Placements picked for a new pattern that are each the first, root-level placement of their
 /// component make a pattern of components: a timeline feature that follows its count and spacing
-/// and can be previewed and edited (#22942). Any other picked placement is placed again once
-/// (`occurrences`), as the engine keeps no feature for those (a pattern being redefined is then
-/// refused). An edited pattern of components always sends its components (#21044).
+/// and can be previewed and edited (#22942). Any other picked placements are sent as they are
+/// (`occurrences`): the engine makes a pattern of root-level placements of different components
+/// that copies each from the one picked, and places any others once (a pattern being redefined
+/// into them is then refused). An edited pattern of components always sends its components (#21044).
 pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
     let placements = objects.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
     if placements && !editing && !placements_are_first_of_their_components(s, objects) {
@@ -14306,7 +14326,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Pattern { features, pattern, bodies: copied, placements, components, join, body_name_template, body_name_start, .. } => {
+        FeatureKind::Pattern {
+            features, pattern, bodies: copied, placements, components, seeds, join, body_name_template, body_name_start, ..
+        } => {
             let ids: Vec<u64> = features.iter().map(|f| f.0).collect();
             let bodies: Vec<Sel> = if copied.is_empty() {
                 st.bodies.iter().filter(|b| ids.contains(&b.feature)).map(|b| Sel::Body { name: b.name.clone() }).collect()
@@ -14320,8 +14342,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 };
                 copied.iter().enumerate().map(|(k, name)| Sel::Body { name: world(k, name) }).collect()
             };
+            // Each component as the placement the pattern copies it from.
             let component_sels: Vec<Sel> =
-                components.iter().filter_map(|id| s.doc.occurrence_of(*id).map(|o| Sel::Occurrence { path: vec![o.id] })).collect();
+                components.iter().filter_map(|id| s.doc.pattern_seed(*id, seeds).map(|o| Sel::Occurrence { path: vec![o.id] })).collect();
             let mut d = match pattern {
                 PatternKind::Rectangular {
                     dir1,

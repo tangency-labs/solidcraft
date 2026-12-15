@@ -89,7 +89,7 @@ use solidcraft_smlib::trim::Continuation;
 
 use crate::body::Body;
 use crate::history::{Change, FaceOrigin, FaceProv};
-use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
+use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_operand_ordered};
 use crate::surface_trim::TrimKeep;
 use crate::surfaces::Parts;
 use crate::{KernelError, Result, SplitTool, record};
@@ -104,64 +104,17 @@ const REACH: f64 = 50.0;
 /// Samples along an edge that find the edge nearest a pick.
 const PICK_SAMPLES: usize = 32;
 
-/// How a surface continues past its edge.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ExtendMode {
-    /// The surface itself, continued.
-    #[default]
-    Natural,
-    /// Continued flat, tangent to the surface across the edge (G1): straight along the
-    /// surface's tangent there, never bending.
-    Tangent,
-    /// Continued keeping the surface's curvature across the edge (G2).
-    Curvature,
-    /// A strip built from the picked edges themselves, ruled by straight lines leaving each edge
-    /// at [`ExtendOptions::angle`] to the surface (0: tangent to it, square to the edge), so a
-    /// trimmed edge extends too.
-    Law,
-}
+pub use solidcraft_kernel_api::op_values::ExtendMode;
 
 /// The largest law-extension angle (radians, either way) short of a right angle: at 90° the
 /// strip would stand along the surface's normal, no longer an extension of it
 /// ([`solidcore_ops::ruled_strip::ANGLE_LIMIT`]).
 pub const LAW_ANGLE_LIMIT: f64 = solidcore_ops::ruled_strip::ANGLE_LIMIT;
 
-/// How far an extension goes.
-#[derive(Clone, Copy, Debug)]
-pub enum ExtendLimit<'a> {
-    /// This far from the edge, measured across the surface.
-    Distance(f64),
-    /// To where it meets a plane, or the surface of a face (extended).
-    UpTo(&'a SplitTool<'a>),
-    /// To where it first runs into a whole body (natural or law): its faces as they are where they
-    /// stop all of the extension; where the body is smaller than the extension, the surfaces of
-    /// the faces it meets first, extended (as up to one face). An extension that meets no face of
-    /// the body from in front, or runs on past those surfaces too, is refused.
-    UpToBody(&'a Body),
-    /// Back to the surface's own bounds (natural only), undoing a trim: a free-form surface's
-    /// parameter box, an analytic surface's the box of the face's own span.
-    Bounds,
-    /// Two faces at each other: two edges picked, the end edge of each of two faces at a corner
-    /// they share; each face continued past its edge until it reaches the other's surface, both
-    /// cut where they meet and sewn there (natural, tangent or curvature; not law, which builds
-    /// a new strip). See [`each_other`].
-    EachOther,
-}
-
-/// What [`extend_surface`] does.
-#[derive(Clone, Copy, Debug)]
-pub struct ExtendOptions<'a> {
-    pub mode: ExtendMode,
-    pub limit: ExtendLimit<'a>,
-    /// Lengthen the edges next to an extended edge to meet the extension. On a face that is its
-    /// surface's whole box those edges are parameter lines, which the extension continues.
-    pub neighbours: bool,
-    /// The law extension's angle to the surface at the edge (radians, between −90° and 90°
-    /// exclusive): 0 continues the surface tangent to it; positive turns the strip toward the
-    /// side the face's normal points to, negative away. The other modes ignore it.
-    pub angle: f64,
-}
-
+/// How far an extension goes, over solidcore's body.
+pub type ExtendLimit<'a> = solidcraft_kernel_api::op_values::ExtendLimit<'a, Body>;
+/// What [`extend_surface`] does, over solidcore's body.
+pub type ExtendOptions<'a> = solidcraft_kernel_api::op_values::ExtendOptions<'a, Body>;
 /// The boundary edges of `body` picked by points on them, extended as `opts` says. The result is
 /// a surface body whose history is over `[body]`: an extended face is the face it was (bounded
 /// differently) and its edges the edges they continue.
@@ -1206,7 +1159,7 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result
         ExtendMode::Law => return Err(failed("extend", "a law extension is built from its edges, not by SMLib's continuation")),
     };
     let reach = body.size() * 0.05 + 1e-6;
-    let (sb, ob) = smlib_body_ordered(body)?;
+    let (sb, ob) = smlib_operand_ordered(body)?;
     let mut sheet = sb.tagged(0).map_err(|e| failed("tag", e))?;
     for p in at {
         sheet = sheet.extend_sheet([p.x, p.y, p.z], reach, distance, how).map_err(|e| match e {
@@ -3608,7 +3561,9 @@ mod tests {
         let corner: f64 = 15.0 + 36.0 / 13.0 + 5.0 / 12.0 * s0;
         assert!((corner - 18.25).abs() < 1e-12);
         let grown = base + 3.0 * length - 4.5 * (5.0f64 / 12.0).det_atan() - (15.0 * s0 + 1.2 * s0 * s0) + s0 * (corner + 15.0 + 36.0 / 13.0) / 2.0;
-        for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+        // Natural and curvature grow the trim along the bending surface; tangent runs off flat,
+        // as the 0° strip below.
+        for mode in [ExtendMode::Natural, ExtendMode::Curvature] {
             let out = extend_surface(&off, &at, &with(mode, ExtendLimit::Distance(3.0), true)).unwrap();
             assert_eq!(out.face_count(), 1, "{mode:?}");
             assert!(rel(area(&out), grown) < 1e-3, "{mode:?}: {} vs {grown}", area(&out)); // (measured on meshes)
@@ -3645,6 +3600,10 @@ mod tests {
         assert!((want - (15.0 + 36.0 / 13.0)).abs() < 1e-9, "{want}");
         assert!((top - want).abs() < 1e-3, "{top} vs {want}");
         assert_eq!(out.face_count(), 2);
+        let flat = extend_surface(&off, &at, &with(ExtendMode::Tangent, ExtendLimit::Distance(3.0), true)).unwrap();
+        assert_eq!(flat.face_count(), 2);
+        assert!(rel(area(&flat), area(&out)) < 1e-6, "{} vs {}", area(&flat), area(&out));
+        assert!((measure(&flat).unwrap().bbox.max.z - top).abs() < 1e-6);
     }
 
     /// Up to a target: at 0° up to the plane x = 17, the strip cut there: 170, to x = 17; at 30°
@@ -3855,10 +3814,13 @@ mod tests {
     fn law_extensions_refused() {
         let s = square();
         let at = [Vec3::new(10.0, 5.0, 0.0)];
-        for deg in [90.0, -90.0, 120.0, f64::NAN, f64::INFINITY] {
+        for deg in [120.0, -91.0, f64::NAN, f64::INFINITY] {
             assert!(extend_surface(&s, &at, &law(deg, ExtendLimit::Distance(5.0))).is_err(), "{deg}");
         }
-        assert!(extend_surface(&s, &at, &law(89.0, ExtendLimit::Distance(5.0))).is_ok());
+        // A right angle either way is the perpendicular strip.
+        for deg in [89.0, 90.0, -90.0] {
+            assert!(extend_surface(&s, &at, &law(deg, ExtendLimit::Distance(5.0))).is_ok(), "{deg}");
+        }
         let c = cylinder_strip(FRAC_PI_2);
         let top = [Vec3::new(10.0 * FRAC_PI_4.det_cos(), 10.0 * FRAC_PI_4.det_sin(), 20.0)];
         let e = extend_surface(&c, &top, &law(-60.0, ExtendLimit::Distance(15.0))).unwrap_err();

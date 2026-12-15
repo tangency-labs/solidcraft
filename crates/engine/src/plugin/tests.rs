@@ -4581,6 +4581,43 @@ mod native {
         assert_eq!(s.execute("plugin.tools", &json!({})).unwrap()["tools"], json!([]));
     }
 
+    #[test]
+    fn a_named_refusal_distinguishes_an_approved_folder_outside_the_session_from_a_missing_grant() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+
+        let f = Fixture::new("call $box");
+        std::fs::write(f.0.join("sample/plugin.wasm"), file_component(true)).unwrap();
+        let mut m = manifest();
+        m["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"write":true}]});
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let parent = f.0.join("projects");
+        let folder = parent.join("private-output");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut installer = Session::default();
+        installer.plugin_state.stored = Some(Default::default());
+        f.install(&mut installer, json!({"folders":[{"name":"project","path":folder,"read":true,"write":true}]}));
+
+        // A later agent session has to read the approval from the store.
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = installer.plugin_state.plugins_dir.clone();
+        s.plugin_state.stored = Some(Default::default());
+        let call = |s: &mut Session, scope| {
+            scoped(Some(scope), || {
+                let approval = s.execute("plugin.tools", &json!({"name":"sample.make"})).unwrap()["tools"][0]["approval"].clone();
+                s.execute("sample.make", &json!({"approval":approval}))
+            })
+        };
+        let target = folder.join("secret.txt");
+        let denied = call(&mut s, PathScope::default()).unwrap_err().to_string();
+        assert!(!target.exists());
+        assert!(denied.contains("this session"), "{denied}");
+        assert!(!denied.contains("private-output") && !denied.contains(tools::APPROVE), "{denied}");
+        assert!(structured_tool_error(&denied).is_none(), "{denied}");
+
+        call(&mut s, PathScope::new([parent])).unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), b"changed");
+    }
+
     /// Called by name, a refusal says which grant the plugin lacks and how to approve it, or
     /// which host import a read entry was refused; nothing waits for a dialog.
     #[test]
@@ -6504,7 +6541,7 @@ mod install_zip {
             assert!(installed.contains(&expected), "{installed}");
             assert!(!installed.contains("too large"), "{installed}");
             let checked = s.execute("plugin.check", &json!({"path": path})).unwrap();
-            assert!(checked.to_string().contains(&expected), "{checked}");
+            assert_eq!(checked["problems"][0]["problem"], expected, "{checked}");
         }
         assert!(!root.join("plugins").exists(), "nothing was installed");
         // A package with a plugin.json is told its size against the limit.
@@ -7266,6 +7303,32 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         m["runtime"]["permissions"] = json!({"command_groups":["app","file"],"files":[{"name":"project","read":true,"write":true}]});
         m["runtime"]["entries"] = json!([{"name":"make","slots":[{"kind":"menu","name":"File"},{"kind":"ribbon","name":"Model"}]}]);
         put(root, "requested.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"inert bytes")]))
+    }
+
+    #[test]
+    fn a_scoped_caller_can_check_installed_grants_without_access_to_the_package() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+
+        let (mut s, root) = session("scoped-grants");
+        let path = requested_package(&root);
+        let approve = json!({"folders":[{"name":"project","path":root.join("zips"),"read":true,"write":true}]});
+        s.execute("plugin.install", &json!({"path":path,"approve":approve})).unwrap();
+        let package = root.join("plugins/sample");
+        let status = |s: &mut Session| {
+            scoped(Some(PathScope::default()), || {
+                let listed = s.execute("plugin.grants", &json!({})).unwrap();
+                assert!(read_package(&package.to_string_lossy()).is_err(), "the caller still cannot read the package");
+                listed["grants"][0]["status"].clone()
+            })
+        };
+        assert_eq!(status(&mut s), "current");
+        std::fs::write(package.join("plugin.wasm"), b"changed bytes").unwrap();
+        assert_eq!(status(&mut s), "changed");
+        std::fs::remove_file(package.join("plugin.json")).unwrap();
+        assert_eq!(status(&mut s), "unreadable");
+        std::fs::remove_dir_all(&package).unwrap();
+        assert_eq!(status(&mut s), "not_installed");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
