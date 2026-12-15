@@ -777,14 +777,8 @@ const GOST_PIN_LENGTHS: [f64; 43] = [
 /// tables (Lederer, DIV) agree on these six sizes; 2.5 and 8 are each in one table only and are
 /// left out. k is larger than the 90° cone needs, (dk − d) / 2, so the head is the cone and a short
 /// cylindrical rim at the top. The cross recess is not modelled.
-const WOOD_SCREW: &[(&str, f64, f64, f64)] = &[
-    ("3", 3.0, 5.6, 1.65),
-    ("3.5", 3.5, 6.5, 1.93),
-    ("4", 4.0, 7.5, 2.2),
-    ("4.5", 4.5, 8.3, 2.35),
-    ("5", 5.0, 9.2, 2.5),
-    ("6", 6.0, 11.0, 3.0),
-];
+const WOOD_SCREW: &[(&str, f64, f64, f64)] =
+    &[("3", 3.0, 5.6, 1.65), ("3.5", 3.5, 6.5, 1.93), ("4", 4.0, 7.5, 2.2), ("4.5", 4.5, 8.3, 2.35), ("5", 5.0, 9.2, 2.5), ("6", 6.0, 11.0, 3.0)];
 
 /// DIN 7997 lengths (mm), head included.
 const WOOD_SCREW_LENGTHS: [f64; 15] = [10.0, 12.0, 16.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0];
@@ -1012,6 +1006,8 @@ fn metric_listed(size: &str) -> Option<String> {
 fn canonical_size(family: &str, size: &str) -> String {
     let listed = match family {
         "hex_cap_screw_inch" | "hex_nut_inch" => unified(size).and_then(|_| kernel_threads::find(size.trim()).ok()).map(|t| t.designation),
+        // A size written as a plain number is the row it matches: `4.0` and `d4` are `4`.
+        "wood_screw" => numbered(WOOD_SCREW, size, |r| r.1).map(|r| r.0.to_string()),
         _ => metric_listed(size),
     };
     listed.unwrap_or_else(|| size.trim().to_string())
@@ -5027,6 +5023,14 @@ mod tests {
         let mut d = Session::default();
         run(&mut d, "parts.insert", json!({"family": "wood_screw", "size": "3.5"}));
         assert!(d.doc.components.iter().any(|c| c.name == "Wood Screw 3.5x10"), "{:?}", d.doc.components.iter().map(|c| &c.name).collect::<Vec<_>>());
+        // Every spelling of a size is the table's: one part number, and a resize to another
+        // spelling of the same size keeps the length.
+        let mut w = Session::default();
+        run(&mut w, "parts.insert", json!({"family": "wood_screw", "size": "4.0", "length": 30}));
+        assert_eq!(part_number(&w, "Wood Screw").as_deref(), Some("DIN 7997 4x30"));
+        let comp = w.doc.parts.keys().copied().next().unwrap();
+        run(&mut w, "parts.resize", json!({"component": comp, "size": "d4"}));
+        assert_eq!((w.doc.parts[&comp].size.as_str(), w.doc.parts[&comp].length), ("4", Some(30.0)));
         // A length no longer than the head, and a size the tables do not agree on, are refused.
         let mut bad = Session::default();
         assert!(bad.execute("parts.insert", &json!({"family": "wood_screw", "size": "6", "length": 3})).is_err());

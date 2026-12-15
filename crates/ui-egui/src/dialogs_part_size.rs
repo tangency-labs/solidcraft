@@ -168,11 +168,14 @@ impl Resize {
     fn lengths(&self) -> Option<Vec<f64>> {
         // A future library family may give each size its own lengths.
         let row = &self.family.sizes.get(self.size)?.1;
-        let mut lengths: Vec<f64> = match row.get("lengths").and_then(Value::as_array) {
+        let own = row.get("lengths").and_then(Value::as_array);
+        let mut lengths: Vec<f64> = match own {
             Some(values) => values.iter().filter_map(|v| v.as_f64().or_else(|| v.get("length").and_then(Value::as_f64))).collect(),
             None => self.family.lengths.clone()?,
         };
-        if let Some(current) = self.length {
+        // A size with its own lengths takes only those: a length carried over from another size
+        // (an M6 tee nut's 13.3 for an M8) is not one of them, and the list falls back to its first.
+        if let Some(current) = self.length.filter(|_| own.is_none() || self.size == self.original_size) {
             lengths.push(current);
         }
         lengths.retain(|l| l.is_finite() && *l > 0.0 && *l <= 2000.0);
@@ -605,6 +608,24 @@ mod tests {
         }
     }
 
+    /// A tee nut's heights are its size's own: an M6's 13.3 is not offered for an M8, whose
+    /// list falls back to its first height, which the engine takes.
+    #[test]
+    fn part_size_drops_a_height_the_new_tee_nut_size_does_not_have() {
+        let (mut app, id) = part("tee_nut", "M6", Some(13.3));
+        let mut k = Resize::new(&app, id).unwrap();
+        assert!(k.lengths().unwrap().contains(&13.3));
+        k.size = k.family.sizes.iter().position(|(s, _)| s == "M8").unwrap();
+        assert_eq!(k.lengths().unwrap(), [12.75, 16.75]);
+        k.length = k.lengths().unwrap().first().copied();
+        let commands = commands(&app, &k).unwrap();
+        assert_eq!((commands[0].1["size"].as_str(), commands[0].1["length"].as_f64()), (Some("M8"), Some(12.75)));
+        for (id, params) in commands {
+            app.run(&id, params).unwrap();
+        }
+        assert_eq!(app.session.doc.parts[&id].length, Some(12.75));
+    }
+
     #[test]
     fn part_size_unchanged_ok_keeps_added_features_and_has_no_undo_step() {
         let (mut app, id) = part("hex_bolt", "M6", Some(20.0));
@@ -637,7 +658,9 @@ mod tests {
             apply(&mut app);
             assert_eq!(app.session.doc, before);
             assert_eq!(app.session.undo.len(), undo);
-            assert_eq!(app.session.doc.parts[&id].size, size.trim());
+            // A wood screw saves the table's spelling; the others keep the one asked for.
+            let saved = if family == "wood_screw" { canonical } else { size.trim() };
+            assert_eq!(app.session.doc.parts[&id].size, saved);
         }
     }
 
