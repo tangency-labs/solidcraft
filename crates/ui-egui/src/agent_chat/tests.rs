@@ -11692,15 +11692,16 @@ fn assistant_follow_opened_tabs_off_keeps_active_tab_on_document_activate_and_ta
 }
 
 /// `document.activate` that leaves the design behind (Follow tabs opened by the Assistant off) says
-/// so: a plain ok made the next `component.insert_design`'s refusal look like a contradiction.
+/// so: a plain ok made a later foreground-only command's refusal look like a contradiction.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind() {
     let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-follow-off-activate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let part = dir.join("part.solidcraft");
-    save_box_design(&part, 10.0);
+    let mesh = dir.join("plate.stl");
+    std::fs::write(&mesh, "solid p\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 20 0 0\nvertex 0 20 0\nendloop\nendfacet\nendsolid p\n")
+        .unwrap();
 
     let (mut app, script, ctx) = app_with_script();
     let (tx, rx) = channel();
@@ -11716,7 +11717,7 @@ fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind(
     crate::documents::open_tab(&mut app, second).unwrap();
     crate::documents::switch(&mut app, 0);
 
-    send(&mut app, &ctx, "insert a part into the other design".into());
+    send(&mut app, &ctx, "insert a mesh into the other design".into());
     let activated = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
     assert_eq!(activated["ok"], true, "{activated}");
     assert_eq!(app.session.document_id, doc_a, "the design shown stays shown");
@@ -11725,33 +11726,24 @@ fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind(
     let note = activated["result"]["note"].as_str().unwrap_or_default();
     assert!(
         note.contains("Follow tabs opened by the Assistant")
-            && note.contains("component.insert_design")
+            && !note.contains("component.insert_design")
+            && note.contains("inserting a file")
             && note.contains("turn that setting on and then send document.activate again"),
         "{activated}"
     );
 
-    // What the note announces: the insert needs the design on screen.
-    let inserted = chat_tool(
-        &mut app,
-        &tx,
-        &ctx,
-        "engine.execute",
-        json!({"command": "component.insert_design", "params": {"path": part}, "allow_paths": [&dir]}),
-    );
+    // What the note announces: inserting a mesh file still needs the design on screen.
+    let inserted =
+        chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.insert_mesh", "params": {"path": mesh}, "allow_paths": [&dir]}));
     assert_eq!(inserted["ok"], false, "{inserted}");
     assert!(inserted["error"].as_str().is_some_and(|e| e.contains("requires the design tab to be active")), "{inserted}");
     assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 1, "nothing was inserted");
 
-    // Turning the setting on alone leaves the turn on the background tab: the insert is still
+    // Turning the setting on alone leaves the turn on the background tab: the file insert is still
     // refused until `document.activate` is sent again.
     app.preferences.agent_follow_opened_tabs = true;
-    let still_refused = chat_tool(
-        &mut app,
-        &tx,
-        &ctx,
-        "engine.execute",
-        json!({"command": "component.insert_design", "params": {"path": part}, "allow_paths": [&dir]}),
-    );
+    let still_refused =
+        chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.insert_mesh", "params": {"path": mesh}, "allow_paths": [&dir]}));
     assert_eq!(still_refused["ok"], false, "{still_refused}");
     assert!(still_refused["error"].as_str().is_some_and(|e| e.contains("requires the design tab to be active")), "{still_refused}");
 
@@ -11760,6 +11752,141 @@ fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind(
     assert_eq!(shown["ok"], true, "{shown}");
     assert_eq!(app.session.document_id, doc_b);
     assert!(shown["result"].get("background").is_none() && shown["result"].get("note").is_none(), "{shown}");
+
+    let inserted =
+        chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.insert_mesh", "params": {"path": mesh}, "allow_paths": [&dir]}));
+    assert_eq!(inserted["ok"], true, "{inserted}");
+    assert!(app.session.doc.features.len() > 1, "the mesh was inserted into the now-active design");
+
+    ended(&script, "");
+    frame(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With Follow tabs opened by the Assistant off, `component.insert_design` (standalone, including
+/// off-thread ahead evaluation, and inside `engine.batch`) runs directly on the Assistant's
+/// background tab, keeping links, dirty state, and turn undo coalescing strictly inside that tab
+/// while leaving the shown tab untouched.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_insert_design_runs_on_activated_background_tab() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-follow-off-insert-bg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part = dir.join("part.solidcraft");
+    save_box_design(&part, 10.0);
+
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.preferences.agent_off_thread = true;
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+    let cam_a = app.cam;
+    let undo_a = app.session.undo.len();
+
+    let mut second = solidcraft_engine::Session::default();
+    second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = second.document_id.clone();
+    let undo_b_before = second.undo.len();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+
+    send(&mut app, &ctx, "insert a part into the background assembly".into());
+    let activated = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(activated["result"]["background"], true, "{activated}");
+    let note = activated["result"]["note"].as_str().unwrap_or_default();
+    assert!(!note.contains("component.insert_design"), "background note should no longer refuse component.insert_design: {activated}");
+
+    let inserted = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.insert_design", "params": {"path": part, "translate": [25, 0, 0]}, "allow_paths": [&dir]}),
+    );
+    assert_eq!(inserted["ok"], true, "{inserted}");
+    assert!(inserted["result"]["component"].as_u64().is_some(), "{inserted}");
+
+    // Also succeeds inside `engine.batch` on the same background tab.
+    let batched = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.batch",
+        json!({
+            "commands": [{"command": "component.insert_design", "params": {"path": part, "translate": [60, 0, 0]}}],
+            "allow_paths": [&dir]
+        }),
+    );
+    assert_eq!(batched["ok"], true, "{batched}");
+    assert_eq!(batched["result"]["completed"], 1, "{batched}");
+
+    // Shown Tab 0 stays active and completely untouched.
+    assert_eq!(app.docs.active, 0);
+    assert_eq!(app.session.document_id, doc_a);
+    assert_eq!(app.session.doc.features.len(), 1);
+    assert!(app.session.doc.links.is_empty());
+    assert_eq!(app.session.undo.len(), undo_a);
+    assert_eq!(app.cam, cam_a);
+
+    // Background Tab 1 holds the inserted links and dirty state.
+    {
+        let bg = &app.docs.slot(1).unwrap().session;
+        assert_eq!(bg.document_id, doc_b);
+        assert!(!bg.doc.links.is_empty(), "linked component recorded in background tab");
+        assert!(bg.doc.features.len() >= 3, "both inserts landed in background tab");
+        assert!(bg.is_dirty(), "background tab marked dirty");
+    }
+
+    ended(&script, "");
+    frame(&mut app);
+    assert_eq!(app.session.undo.len(), undo_a, "foreground tab undo remains untouched after turn end");
+    assert_eq!(app.docs.slot(1).unwrap().session.undo.len(), undo_b_before + 1, "turn inserts coalesce into one undo entry on the background tab");
+
+    // Undoing once on the background tab reverts the entire Assistant turn back to its pre-turn state.
+    crate::documents::switch(&mut app, 1);
+    assert_eq!(app.session.document_id, doc_b);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.features.len(), 1, "single undo reverts both background inserts");
+    assert!(app.session.doc.links.is_empty(), "single undo removes the inserted links");
+    assert_eq!(app.session.undo.len(), undo_b_before, "undo stack returns to pre-turn depth");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With Follow tabs off, creating a new unsaved assembly tab (`file.new {new_tab: true}`, no file
+/// path yet) and inserting a saved part into it via `component.insert_design` succeeds in the
+/// background without switching tabs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_insert_design_runs_on_new_unsaved_background_tab() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-follow-off-new-insert-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part = dir.join("part.solidcraft");
+    save_box_design(&part, 10.0);
+
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+    let cam_a = app.cam;
+
+    send(&mut app, &ctx, "create a new assembly tab and insert a part".into());
+    let created = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {"new_tab": true}}));
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+    assert_eq!(app.session.document_id, doc_a);
+    assert!(app.docs.slot(1).unwrap().session.path.is_none());
 
     let inserted = chat_tool(
         &mut app,
@@ -11770,11 +11897,170 @@ fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind(
     );
     assert_eq!(inserted["ok"], true, "{inserted}");
     assert!(inserted["result"]["component"].as_u64().is_some(), "{inserted}");
-    assert!(app.session.doc.features.len() > 1, "the part was inserted into the now-active design");
+
+    assert_eq!(app.docs.active, 0);
+    assert_eq!(app.session.document_id, doc_a);
+    assert_eq!(app.session.doc.features.len(), 1);
+    assert!(app.session.doc.links.is_empty());
+    assert_eq!(app.cam, cam_a);
+
+    let bg = &app.docs.slot(1).unwrap().session;
+    assert!(bg.path.is_none(), "unsaved background tab still has no saved path");
+    assert_eq!(bg.doc.links.len(), 1, "absolute link recorded in unsaved background tab");
+    assert!(bg.is_dirty());
 
     ended(&script, "");
     frame(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Targeting a background tab via an explicit `document:` selector executes `component.insert_design`
+/// directly on that background tab without switching focus away from the shown tab.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_insert_design_with_explicit_document_selector_runs_on_background_tab() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-explicit-doc-insert-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part = dir.join("part.solidcraft");
+    save_box_design(&part, 10.0);
+
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+
+    let mut second = solidcraft_engine::Session::default();
+    second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = second.document_id.clone();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+
+    send(&mut app, &ctx, "insert a part into the targeted background document".into());
+    let inserted = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.insert_design", "params": {"path": part}, "document": doc_b, "allow_paths": [&dir]}),
+    );
+    assert_eq!(inserted["ok"], true, "{inserted}");
+    assert!(inserted["result"]["component"].as_u64().is_some(), "{inserted}");
+
+    assert_eq!(app.docs.active, 0);
+    assert_eq!(app.session.document_id, doc_a);
+    assert_eq!(app.session.doc.features.len(), 1);
+    assert!(app.session.doc.links.is_empty());
+
+    let bg = &app.docs.slot(1).unwrap().session;
+    assert_eq!(bg.document_id, doc_b);
+    assert_eq!(bg.doc.links.len(), 1);
+    assert!(bg.doc.features.len() > 1);
+    assert!(bg.is_dirty());
+
+    ended(&script, "");
+    frame(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With Follow tabs off and an Assistant turn working in a background tab, `file.import` (both
+/// plain and with an explicit `document:` selector) routes through the window's background-open
+/// file loader rather than failing in `execute_background` with `requires the design tab to be active`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_file_import_routes_to_background_open_instead_of_refusal() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-follow-off-file-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("sample.unknownfmt");
+    std::fs::write(&sample, "placeholder").unwrap();
+
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.agent_chat.running_kind = Some(agents::Kind::Acp);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+
+    let mut second = solidcraft_engine::Session::default();
+    second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = second.document_id.clone();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+
+    send(&mut app, &ctx, "import a file while working on the background tab".into());
+    let activated = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(app.session.document_id, doc_a);
+
+    for params in [
+        json!({"command": "file.import", "params": {"path": sample}, "allow_paths": [&dir]}),
+        json!({"command": "file.import", "params": {"path": sample}, "document": doc_b, "allow_paths": [&dir]}),
+    ] {
+        let imported = chat_tool(&mut app, &tx, &ctx, "engine.execute", params.clone());
+        let err = imported["error"].as_str().unwrap_or_default();
+        assert!(!err.contains("requires the design tab to be active"), "file.import must not hit background_only_refusal ({params}): {imported}");
+        assert!(
+            err.contains("no installed, enabled importer plugin reads this file"),
+            "expected file_load/engine importer reply ({params}): {imported}"
+        );
+        assert_eq!(app.docs.active, 0);
+        assert_eq!(app.session.document_id, doc_a);
+    }
+
+    ended(&script, "");
+    frame(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Rebinding an Assistant turn to a background tab (`document.activate` with Follow tabs off)
+/// preserves the background tab's `turn.start` / `turn.start_undo` boundary in `with_tool_request`,
+/// so multiple edits during the turn coalesce into one undo step that reverts the whole turn.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_background_turn_undo_coalesces_and_reverts_in_one_step() {
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+
+    let mut second = solidcraft_engine::Session::default();
+    second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = second.document_id.clone();
+    let undo_b_before = second.undo.len();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+
+    send(&mut app, &ctx, "add two boxes on the background tab".into());
+    let activated = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(app.session.document_id, doc_a);
+
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(110.0))["ok"], true);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(170.0))["ok"], true);
+    assert_eq!(app.session.doc.features.len(), 1);
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 3);
+
+    ended(&script, "");
+    frame(&mut app);
+    assert_eq!(app.docs.slot(1).unwrap().session.undo.len(), undo_b_before + 1, "both background edits coalesce into one turn undo entry");
+
+    crate::documents::switch(&mut app, 1);
+    assert_eq!(app.session.document_id, doc_b);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.features.len(), 1, "one undo restores the background design to its pre-turn state");
+    assert_eq!(app.session.undo.len(), undo_b_before);
 }
 
 /// An Assistant turn working in a tab behind the shown one asks `document.list`: it names the
@@ -11971,7 +12257,12 @@ fn assistant_follow_opened_tabs_off_open_reply_says_the_design_opened_behind() {
             assert_eq!((app.docs.active, &app.session.document_id), (0, &origin_doc), "the shown design stays shown (shared={shared})");
             assert_eq!(resp["result"]["background"], true, "the reply must say the design opened behind (shared={shared}): {resp}");
             let note = resp["result"]["note"].as_str().unwrap_or_default();
-            assert!(note.contains("Follow tabs opened by the Assistant") && note.contains("component.insert_design"), "{resp}");
+            assert!(
+                note.contains("Follow tabs opened by the Assistant")
+                    && !note.contains("component.insert_design")
+                    && note.contains("inserting a file"),
+                "{resp}"
+            );
             // What the note says: the turn goes on with the opened design, behind.
             assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(130.0))["ok"], true);
             assert_eq!(app.session.doc.features.len(), 1, "the shown design is untouched (shared={shared})");
