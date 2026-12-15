@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use solidcraft_doc::config::Column;
+use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{Document, Feature, FeatureKind, Param, expr};
 
 use super::CommandSpec;
@@ -394,6 +395,22 @@ fn export_script(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// A stored rule length that is a bare number is millimetres, but `sheet.manage_rules` and
+/// `plastic.manage_rules` read a bare length in the design's unit. Writing the `mm` in keeps a
+/// rule's size through a replay in an inch design, as the rule dialogs do (`length_input::stored`).
+/// Unitless fields, angles and expressions stay as stored.
+fn millimetre_lengths(p: &mut Value, fields: impl IntoIterator<Item = (&'static str, Kind)>) {
+    let Some(o) = p.as_object_mut() else { return };
+    for (name, kind) in fields {
+        if kind == Kind::Length
+            && let Some(Value::String(text)) = o.get_mut(name)
+            && expr::is_bare_number(text)
+        {
+            *text = format!("{} mm", text.trim());
+        }
+    }
+}
+
 fn step(command: &str, params: Value) -> Value {
     serde_json::to_value(ScriptStep { command: command.to_string(), params }).unwrap_or_default()
 }
@@ -458,6 +475,7 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
     }
     for rule in &doc.sheet.rules {
         let mut p = serde_json::to_value(rule).map_err(|e| EngineError::Other(e.to_string()))?;
+        millimetre_lengths(&mut p, rule.fields().map(|(name, _, kind)| (name, kind)));
         if doc.sheet.active.as_deref() == Some(rule.name.as_str())
             && let Some(o) = p.as_object_mut()
         {
@@ -469,7 +487,9 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         out.push(step("sheet.manage_rules", json!({"name": active, "active": true})));
     }
     for rule in &doc.plastic.rules {
-        out.push(step("plastic.manage_rules", serde_json::to_value(rule).map_err(|e| EngineError::Other(e.to_string()))?));
+        let mut p = serde_json::to_value(rule).map_err(|e| EngineError::Other(e.to_string()))?;
+        millimetre_lengths(&mut p, rule.fields().map(|(name, _, kind)| (name, kind)));
+        out.push(step("plastic.manage_rules", p));
     }
     if let Some(active) = &doc.plastic.active {
         out.push(step("plastic.manage_rules", json!({"name": active, "active": true})));

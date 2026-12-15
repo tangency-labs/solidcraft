@@ -205,6 +205,14 @@ impl<T> Beside<T> {
         self.answer
     }
 
+    /// The answer changed by `f`, its counts kept with it.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Beside<U> {
+        Beside {
+            answer: f(self.answer),
+            counted: self.counted,
+        }
+    }
+
     /// The answer, its counts dropped: for an item whose caller does the work it counted
     /// again itself, and which keeps the answers it may take with their own counts
     /// ([`count_apart`]).
