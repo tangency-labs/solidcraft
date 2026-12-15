@@ -425,6 +425,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::SurfaceMatch { .. } => "continuity",
         FeatureKind::SurfaceFair { .. } => "surface_fair",
         FeatureKind::SurfaceMoveControlPoints { .. } => "spline_cv",
+        FeatureKind::SurfaceRebuild { .. } => "surface_fair",
         FeatureKind::SurfaceMorph { .. } => "surface_morph",
         FeatureKind::Revolve { .. } => "revolve",
         FeatureKind::Fillet { .. } => "fillet",
@@ -497,6 +498,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Coil { .. } => "coil",
         FeatureKind::SheetPerforate { .. } => "perforate",
         FeatureKind::CellGrid { .. } => "perforate",
+        FeatureKind::LivingHinge { .. } => "living_hinge",
         FeatureKind::ShaftSpline { .. } => "shaft_spline",
         FeatureKind::SheetBead { .. } => "rib",
         // Borrowed until tab_slot.svg is drawn (A7).
@@ -769,7 +771,12 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if let Some(sketch) = TimelineKind::of(&feature.kind).profile_sketch() {
         let item = Item::action("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch.0 }));
         v.push(rule.one(naming_profile_sketch(app, item, Some(sketch.0))));
-        v.push(rule.one(Item::action("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch.0 }))));
+    }
+    // Edit Dimensions shows the profile sketch's dimensions and the feature's own values (#6642).
+    let sketch = TimelineKind::of(&feature.kind).profile_sketch();
+    if sketch.is_some() || !crate::feature_dims::inputs(app, id).is_empty() {
+        let item = Item::action("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch.map(|s| s.0), "feature": id }));
+        v.push(rule.one(item));
     }
     // Its own message, not a literal: no catalog held the literal, so the item stayed English
     // in every language (#8301).
@@ -1271,6 +1278,8 @@ fn select_one(app: &mut SolveApp, id: u64) {
     app.tree.picked_timeline_groups.clear();
     app.tree.timeline_anchor = Some(anchor_key(id));
     let _ = app.run("select.set", json!({"items": [{"type": "feature", "id": id}]}));
+    // Its dimensions on the model, as a click on one of its faces shows them (#6642).
+    crate::feature_dims::clicked(app, Some(&solidcraft_engine::Sel::Feature { id }), None);
 }
 
 /// Ctrl+click on a feature: add it to the selection, or take it out.
@@ -2404,6 +2413,10 @@ mod tests {
                 "surface.move_control_points",
                 json!({"type":"surface_move_control_points", "body":"A", "face":[0,0,0], "net":{"u":4,"v":2}, "degree":{"u":3,"v":1},
                     "knots":{"u":[0,0,0,0,1,1,1,1], "v":[0,0,1,1]}, "points":{"kind":"rows", "rows":[1]}, "offset":["0","0","5"]}),
+            ),
+            (
+                "surface.rebuild",
+                json!({"type":"surface_rebuild", "body":"A", "faces":[[0,0,0]], "degree":{"u":3,"v":3}, "spans":{"u":4,"v":4}, "tolerance":"0.01"}),
             ),
             ("solid.rib", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2"})),
             ("solid.web", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2", "web":true})),
