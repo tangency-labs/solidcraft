@@ -630,7 +630,7 @@ fn refine_turned(
                             axis: a,
                             radius,
                         },
-                        level: c.z,
+                        level: c.z + radius * reach,
                         low: c.z - radius * reach,
                     });
                 } else {
@@ -1189,6 +1189,30 @@ mod tests {
             s.touches.iter().any(|t| matches!(t, Touch::Face { .. })),
             "{s:?}"
         );
+    }
+
+    /// The equator of the torus of radii 10 and 2 and a point 0.8e-6 under it, along a direction
+    /// leaning so that the equator rises 0.4e-6 at its highest: the point is 1.2e-6 under that,
+    /// more than the tolerance, so only the equator, level within 0.8e-6, is left.
+    #[test]
+    fn a_ring_is_as_high_as_its_highest_point() {
+        let mut k = kernel();
+        let mut b = create_torus(&mut k, p(0.0, 0.0, 0.0), 10.0, 2.0).unwrap();
+        let face = b.face_list()[0];
+        let ring = Touch::Ring {
+            face,
+            centre: p(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 12.0,
+        };
+        let point = Touch::FacePoint {
+            face,
+            point: p(0.0, 12.0, -0.8e-6),
+        };
+        let lean = Vec3::new(0.4e-6 / 12.0, 0.0, 1.0);
+        let s = refine(&mut k, &mut b, &[ring, point], lean, TOL).unwrap();
+        assert!((s.level - 0.4e-6).abs() <= 1e-12, "{s:?}");
+        assert!(matches!(*s.touches, [Touch::Ring { .. }]), "{s:?}");
     }
 
     /// A torus about z with ring radius 10 and tube radius 2. Along x its top is the one point

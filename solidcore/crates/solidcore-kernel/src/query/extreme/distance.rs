@@ -55,7 +55,10 @@
 //! nearest points inside it are found as one, the one its solve answers (#20438). A solved
 //! edge's are all found, solving what is left of the edge again (`edge_closest`), where the
 //! distance rises by more than the tolerance between them: two that it does not are one place,
-//! as all between them is as near. A rise within a 256th of the edge can be stepped over.
+//! as all between them is as near. That it does not rise is proved on the edge's spline
+//! (`Course`); an edge that is no spline is refused where only samples say so. A searched face's
+//! tops are the ones its tight box takes: on a surface without control points the solve behind
+//! them may miss a higher place, as the box would.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -144,14 +147,20 @@ impl Measured {
     }
 
     /// Whether the line through `at` along the unit `axis` is one the distance turns about:
-    /// through the point, or the line itself, [`one_place`] within `tol`.
-    fn about(&self, at: Point3, axis: Vec3, tol: f64) -> bool {
+    /// through the point, or the line itself, [`one_place`] within `tol`, for a circle of
+    /// `radius` about it. A circle leaning by the sine `s` from square to the line measured
+    /// from has distances from `radius` down to `radius * sqrt(1 - s^2)`, no less than
+    /// `radius * (1 - s^2)`.
+    fn about(&self, at: Point3, axis: Vec3, radius: f64, tol: f64) -> bool {
         match self.axis {
             None => {
                 let v = self.at - at;
                 one_place((v - axis * v.dot(axis)).length(), tol)
             }
-            Some(a) => a.cross(axis).length() <= PARALLEL && one_place(self.distance(at), tol),
+            Some(a) => {
+                let lean = a.cross(axis).length();
+                lean <= PARALLEL && radius * lean * lean <= tol && one_place(self.distance(at), tol)
+            }
         }
     }
 
@@ -351,7 +360,7 @@ fn edge_farthest(
     let Some((m, n, radius)) = circle_of(k, curve)? else {
         return Ok(None);
     };
-    if c.about(m, n, tol) {
+    if c.about(m, n, radius, tol) {
         let on = curve.evaluate_point(k, edge.interval.min())?;
         return Ok(Some(vec![(Touch::Edge { edge: e }, c.distance(on))]));
     }
@@ -479,7 +488,7 @@ fn face_farthest(
                         }
                     }
                 }
-                Some(_) if !c.about(o, a, tol) => return Ok(None),
+                Some(_) if !c.about(o, a, ring + tube, tol) => return Ok(None),
                 Some(_) => {
                     let radius = ring + tube;
                     if ring_meets_face(k, b, f, o, a, radius, zone)? {
@@ -943,6 +952,19 @@ pub fn nearest(
         let point = b.vertex(v)?.point;
         found.push((Touch::Vertex { vertex: v, point }, c.distance(point)));
     }
+    // A straight edge that ties whole is given the greatest of its distances, so it is kept only
+    // where all of it is nearest: the least is measured beside it.
+    let mut lowest = f64::INFINITY;
+    for &e in &edges {
+        let edge = b.edge(e)?;
+        if let Some(curve) = edge.curve.as_ref() {
+            if matches!(curve.kind(), CurveKind::Line(_)) {
+                let start = curve.evaluate_point(&*k, edge.interval.min())?;
+                let end = curve.evaluate_point(&*k, edge.interval.max())?;
+                lowest = lowest.min(c.over_segment(start, end).0);
+            }
+        }
+    }
     // A line through the body is nearest where it passes through, all of it.
     if let Some(a) = c.axis {
         let mut through = found.clone();
@@ -975,7 +997,7 @@ pub fn nearest(
             }
         }
         // (the distance measured, not 0: a line may pass within the tolerance and touch nothing)
-        let best = least(through.iter().map(|(_, d)| *d));
+        let best = least(through.iter().map(|(_, d)| *d)).min(lowest);
         if best <= tol {
             // A face it misses may come as near as what it passes within the tolerance of.
             for f in missed {
@@ -988,7 +1010,7 @@ pub fn nearest(
                     through.push(face_closest(k, b, f, &x, &c)?);
                 }
             }
-            let best = least(through.iter().map(|(_, d)| *d));
+            let best = least(through.iter().map(|(_, d)| *d)).min(lowest);
             return Ok(settled(through, best, tol, |d| d <= best + tol));
         }
     }
@@ -1008,7 +1030,7 @@ pub fn nearest(
             solved.push((Part::Face(f), x));
         }
     }
-    let mut best = least(found.iter().map(|(_, d)| *d));
+    let mut best = least(found.iter().map(|(_, d)| *d)).min(lowest);
     for (part, x) in solved {
         if c.box_least(&x) > best + tol {
             continue;
@@ -1117,10 +1139,10 @@ fn edge_nearest(
         }
         return Ok(Some(Vec::new()));
     }
-    let Some((m, n, _)) = circle_of(k, curve)? else {
+    let Some((m, n, radius)) = circle_of(k, curve)? else {
         return Ok(None);
     };
-    if c.about(m, n, tol) {
+    if c.about(m, n, radius, tol) {
         let on = curve.evaluate_point(k, edge.interval.min())?;
         return Ok(Some(vec![(Touch::Edge { edge: e }, c.distance(on))]));
     }
@@ -1222,7 +1244,7 @@ fn face_nearest(
                     out.push(point(apex.point));
                 }
                 if c.axis.is_some() {
-                    if !c.about(o, a, tol) {
+                    if !c.about(o, a, 0.0, tol) {
                         return Ok(None);
                     }
                 } else {
@@ -1326,7 +1348,7 @@ fn face_nearest(
                         }
                     }
                 }
-                Some(_) if !c.about(o, a, tol) => return Ok(None),
+                Some(_) if !c.about(o, a, ring + tube, tol) => return Ok(None),
                 Some(_) => {
                     let radius = ring - tube;
                     if ring_meets_face(k, b, f, o, a, radius, zone)? {
@@ -1440,6 +1462,7 @@ fn edge_closest(
         };
         found.ok_or_else(unsettled)
     };
+    let course = Course::of(k, curve, &edge.interval, c)?;
     let mut best = f64::INFINITY;
     let mut found: Vec<(Touch, f64)> = Vec::new();
     let mut left = vec![edge.interval];
@@ -1457,9 +1480,8 @@ fn edge_closest(
             continue;
         }
         best = best.min(d);
-        let clear = |d: f64| d > best + tol;
-        let before = rises(t, over.min(), distance, clear)?;
-        let after = rises(t, over.max(), distance, clear)?;
+        let before = course.rises(t, over.min(), best + tol, distance)?;
+        let after = course.rises(t, over.max(), best + tol, distance)?;
         if found.is_empty() && before.is_none() && after.is_none() {
             let ends = [over.min(), (over.min() + over.max()) * 0.5, over.max()];
             for at in ends {
@@ -1475,26 +1497,243 @@ fn edge_closest(
     Ok(found)
 }
 
+/// A piece of an edge's curve over a stretch of its parameter: the homogeneous Bezier points of
+/// its offset from the centre, square to the line for a line, and its weight.
+struct Piece {
+    over: Extent1d,
+    controls: Vec<(Vec3, f64)>,
+}
+
+impl Piece {
+    /// The piece below and above its middle (de Casteljau).
+    fn halves(&self) -> (Self, Self) {
+        let middle = (self.over.min() + self.over.max()) * 0.5;
+        let mut row = self.controls.clone();
+        let (mut low, mut high) = (Vec::new(), Vec::new());
+        while let (Some(first), Some(last)) = (row.first(), row.last()) {
+            low.push(*first);
+            high.push(*last);
+            row = row
+                .iter()
+                .zip(row.iter().skip(1))
+                .map(|((p, w), (q, v))| ((*p + *q) * 0.5, (w + v) * 0.5))
+                .collect();
+        }
+        high.reverse();
+        let part = |lo, hi, controls| Self {
+            over: Extent1d::from_min_max(lo, hi),
+            controls,
+        };
+        (
+            part(self.over.min(), middle, low),
+            part(middle, self.over.max(), high),
+        )
+    }
+
+    /// Whether no point of the piece is farther than `most`, proved: with offset `P(t) / w(t)`,
+    /// `|P|^2 - most^2 w^2` is a polynomial whose Bernstein coefficients bound it, and none is
+    /// above 0. `slack` bounds the rounding of each control's coordinates.
+    fn within(&self, most: f64, slack: f64) -> bool {
+        let n = self.controls.len().saturating_sub(1);
+        let binomial =
+            |n: usize, i: usize| (0..i).fold(1.0, |b, j| b * (n - j) as f64 / (j + 1) as f64);
+        (0..=2 * n).all(|m| {
+            // The product's coefficient m: the sum over i + j = m of C(n,i) C(n,j) / C(2n,m)
+            // times the factors' coefficients, its weights summing to 1.
+            let (mut sum, mut rounding) = (0.0, 0.0_f64);
+            for i in m.saturating_sub(n)..=m.min(n) {
+                let (Some((p, w)), Some((q, v))) = (self.controls.get(i), self.controls.get(m - i))
+                else {
+                    return false;
+                };
+                let share = binomial(n, i) * binomial(n, m - i) / binomial(2 * n, m);
+                let (pq, wv) = (p.length() * q.length(), most * most * w * v);
+                sum += share * (p.dot(*q) - wv);
+                rounding = rounding.max(
+                    slack * (p.length() + q.length() + slack) + 64.0 * f64::EPSILON * (pq + wv),
+                );
+            }
+            sum + rounding <= 0.0
+        })
+    }
+}
+
+/// How an edge's distance from a centre is told to stay within a bound over a stretch of it.
+enum Course {
+    /// By its exact pieces, in order, and the bound of their coordinates' rounding.
+    Pieces(Vec<Piece>, f64),
+    /// Not at all: a curve that is no spline, whose rises are only sampled.
+    Sampled,
+}
+
+impl Course {
+    /// `curve`'s over `interval`, from `c`.
+    fn of(k: &Kernel, curve: &Curve, interval: &Extent1d, c: &Measured) -> Result<Self> {
+        let Some(spline) = curve.bspline_part(k)? else {
+            return Ok(Self::Sampled);
+        };
+        let Some(nurb) = spline.gw_nurb() else {
+            return Ok(Self::Sampled);
+        };
+        let mut size = 0.0_f64;
+        let controls: Vec<[f64; 4]> = nurb
+            .cpts()
+            .iter()
+            .map(|p| {
+                let w = if p.w == crate::nurbs::math::NOW {
+                    1.0
+                } else {
+                    p.w
+                };
+                let at = Vec3::new(p.x, p.y, p.z);
+                size = size.max(at.length() + w.abs() * c.at.length());
+                let offset = at - c.at * w;
+                let offset = c.axis.map_or(offset, |a| offset - a * offset.dot(a));
+                [offset.x, offset.y, offset.z, w]
+            })
+            .collect();
+        let (degree, knots) = (nurb.degree(), nurb.knots());
+        // (a weight that is not positive has no such bound)
+        let Ok(spans) = crate::curve::spline_projection::bezier_spans(degree, knots, &controls)
+        else {
+            return Ok(Self::Sampled);
+        };
+        let slack = 64.0 * f64::EPSILON * size * (degree + 1) as f64;
+        let mut breaks: Vec<f64> = knots
+            .get(degree..=controls.len())
+            .unwrap_or_default()
+            .to_vec();
+        breaks.dedup();
+        let mut pieces = Vec::new();
+        for (span, ends) in spans.iter().zip(breaks.windows(2)) {
+            let [lo, hi] = *ends else { continue };
+            if hi <= interval.min() || lo >= interval.max() {
+                continue;
+            }
+            let controls: Vec<(Vec3, f64)> = span
+                .iter()
+                .map(|[x, y, z, w]| (Vec3::new(*x, *y, *z), *w))
+                .collect();
+            // The pieces stand for the curve only at its own parameters.
+            for (t, end) in [(lo, controls.first()), (hi, controls.last())] {
+                let Some((p, w)) = end else {
+                    return Ok(Self::Sampled);
+                };
+                let off = (*p * (1.0 / w) - c.offset(curve.evaluate_point(k, t)?)).length();
+                if off.is_nan() || off > 1e-9 * (1.0 + size) {
+                    return Ok(Self::Sampled);
+                }
+            }
+            pieces.push(Piece {
+                over: Extent1d::from_min_max(lo, hi),
+                controls,
+            });
+        }
+        let covered = pieces
+            .first()
+            .is_some_and(|p| p.over.min() <= interval.min())
+            && pieces
+                .last()
+                .is_some_and(|p| p.over.max() >= interval.max());
+        Ok(if covered {
+            Self::Pieces(pieces, slack)
+        } else {
+            Self::Sampled
+        })
+    }
+
+    /// The first parameter from `from` toward `to` where `distance` is above `most`, to a
+    /// millionth of the way; `None` where none is before `to`, proved for a course of pieces.
+    /// A course only sampled that finds none over a stretch, or one whose pieces settle
+    /// nothing within [`MOST_PIECES`], is left unsettled.
+    fn rises(
+        &self,
+        from: f64,
+        to: f64,
+        most: f64,
+        distance: impl Fn(f64) -> Result<f64>,
+    ) -> Result<Option<f64>> {
+        let unsettled = || SolidError::query(OP, QueryFailure::ExtremeUnsettled);
+        let way = (to - from).abs();
+        if way <= 0.0 {
+            return Ok(None);
+        }
+        let Self::Pieces(pieces, slack) = self else {
+            let sampled = sampled_rise(from, to, distance, |d| d > most)?;
+            return sampled.map_or_else(|| Err(unsettled()), |s| Ok(Some(s)));
+        };
+        let ahead = to > from;
+        // How far along the way a parameter is, and back.
+        let along = |t: f64| if ahead { t - from } else { from - t };
+        // The pieces still to settle, the nearest to `from` last.
+        let mut left: Vec<Piece> = Vec::new();
+        let mut take = |p: &Piece| {
+            left.push(Piece {
+                over: p.over,
+                controls: p.controls.clone(),
+            });
+        };
+        if ahead {
+            pieces.iter().rev().for_each(&mut take);
+        } else {
+            pieces.iter().for_each(&mut take);
+        }
+        let mut tried = 0usize;
+        while let Some(piece) = left.pop() {
+            let (lo, hi) = (piece.over.min(), piece.over.max());
+            let (near, far) = if ahead { (lo, hi) } else { (hi, lo) };
+            if along(far) <= 0.0 || along(near) >= way || piece.within(most, *slack) {
+                continue;
+            }
+            tried += 1;
+            if tried > MOST_PIECES {
+                return Err(unsettled());
+            }
+            if hi - lo > way * NARROW {
+                let (low, high) = piece.halves();
+                let (first, then) = if ahead { (low, high) } else { (high, low) };
+                left.push(then);
+                left.push(first);
+                continue;
+            }
+            for t in [near, (near + far) * 0.5, far] {
+                if along(t) > 0.0 && along(t) < way && distance(t)? > most {
+                    return Ok(Some(t));
+                }
+            }
+            // It may only touch the bound: within a thousandth of it, it has not risen.
+            if !piece.within(most * 1.001, *slack) {
+                return Err(unsettled());
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The narrowest piece a rise is looked for in, as a share of the way.
+const NARROW: f64 = 1e-6;
+
+/// The most pieces one rise is looked for in.
+const MOST_PIECES: usize = 20_000;
+
 /// The first parameter from `from` toward `to` where `distance` is `clear`, to a millionth of
 /// the way: steps that double, up to a 256th of the way, until one is, then halved back to it.
-/// `None` where none is before `to`: a rise and fall narrower than that can be stepped over.
-fn rises(
+/// `None` where none of the steps before `to` is, which proves nothing between them.
+fn sampled_rise(
     from: f64,
     to: f64,
     distance: impl Fn(f64) -> Result<f64>,
     clear: impl Fn(f64) -> bool,
 ) -> Result<Option<f64>> {
-    /// The first step, as a share of the way.
-    const STEP: f64 = 1e-6;
     /// The longest step, as a share of the way.
     const MOST_STEP: f64 = 1.0 / 256.0;
     let way = to - from;
-    let (mut near, mut share) = (0.0, STEP);
+    let (mut near, mut share) = (0.0, NARROW);
     loop {
         let at = share.min(1.0);
         if clear(distance(from + way * at)?) {
             let mut far = at;
-            while far - near > STEP {
+            while far - near > NARROW {
                 let middle = (near + far) * 0.5;
                 if clear(distance(from + way * middle)?) {
                     far = middle;
@@ -1519,6 +1758,7 @@ mod tests {
     use super::*;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::kernel::UpstreamFixes;
+    use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
     use crate::primitive::api_curves::{create_circle, create_line_segment};
     use crate::primitive::api_primitives::{
         create_box, create_cylinder, create_partial_cylinder, create_sphere, create_torus,
@@ -2172,6 +2412,20 @@ mod tests {
         assert_eq!(points(&s.touches).len(), 2, "{s:?}");
     }
 
+    /// The bottom edge of a 10 mm cube along x, and a line through its middle that leaves it by
+    /// 5 * 1.5e-7 = 0.75e-6 at its ends: all of the edge ties, and the least distance is 0, where
+    /// they meet, not the 0.75e-6 of the ends.
+    #[test]
+    fn a_whole_edge_does_not_raise_the_least_distance() {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, p(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let scope = only(vec![edge_at(&k, &b, p(5.0, 0.0, 0.0))]);
+        let line = axis(p(5.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 1.5e-7));
+        let s = nearest(&mut k, &mut b, &scope, line, TOL).unwrap();
+        assert!(s.level <= 1e-12, "{s:?}");
+        assert!(s.touches.iter().any(Touch::is_continuum), "{s:?}");
+    }
+
     /// The sphere of radius 5 about the origin: the line along x half the tolerance past its side
     /// point (0, 5, 0) meets nothing, so that point is nearest, at half the tolerance.
     #[test]
@@ -2188,14 +2442,73 @@ mod tests {
         assert!(near(points(&s.touches)[0], p(0.0, 5.0, 0.0)), "{s:?}");
     }
 
-    /// The distance 1 everywhere but a hump of height 1 between 0.60 and 0.63 of the way: the
-    /// steps from 0 find where it starts, though doubled steps would go from 0.52 to the end.
+    /// A clamped quadratic spline along x at height 1, its 1200 control points 1 mm apart, the
+    /// one at 700 lifted to `bump`.
+    fn bumped(bump: f64) -> Curve {
+        let points: Vec<Point3> = (0..1200)
+            .map(|i| p(f64::from(i), 0.0, if i == 700 { bump } else { 1.0 }))
+            .collect();
+        let knots: Vec<f64> = (0..=1198).map(f64::from).collect();
+        let mut multiplicities = vec![1; knots.len()];
+        multiplicities[0] = 3;
+        multiplicities[1198] = 3;
+        Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &multiplicities,
+                knots: &knots,
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// A rise over 3 of the edge's 1198 spans, narrower than any sampling step, is found where
+    /// it starts, and a level edge is proved level. The bump's control point 700 moves the spline over the knots 698 to 701.
     #[test]
-    fn a_rise_between_long_steps_is_found() {
-        let hump = |t: f64| Ok(if (0.60..0.63).contains(&t) { 2.0 } else { 1.0 });
-        let at = rises(0.0, 1.0, hump, |d| d > 1.5).unwrap().unwrap();
-        assert!((at - 0.60).abs() <= 2e-6, "{at}");
-        assert_eq!(rises(0.0, 0.5, hump, |d| d > 1.5).unwrap(), None);
+    fn a_narrow_rise_is_found_and_a_level_edge_is_proved() {
+        let k = kernel();
+        let c = Measured::new(axis(p(0.0, 0.0, 0.0), X)).unwrap();
+        for (bump, rise) in [(1.0, false), (1.5, true)] {
+            let curve = bumped(bump);
+            let all = curve.natural_interval();
+            let course = Course::of(&k, &curve, &all, &c).unwrap();
+            assert!(matches!(course, Course::Pieces(..)));
+            let distance = |t: f64| Ok(c.distance(curve.evaluate_point(&k, t)?));
+            let up = course.rises(0.0, all.max(), 1.0 + TOL, distance).unwrap();
+            let down = course.rises(all.max(), 0.0, 1.0 + TOL, distance).unwrap();
+            assert_eq!((up.is_some(), down.is_some()), (rise, rise));
+            if let (Some(up), Some(down)) = (up, down) {
+                // Just past each end of the bump: it starts as a square.
+                assert!((698.0..698.01).contains(&up), "{up}");
+                assert!((700.99..701.0).contains(&down), "{down}");
+            }
+        }
+    }
+
+    /// A circle of radius 1e8 leaning 9e-7 from square to a line through its centre has distances
+    /// that range over 1e8 * 8.1e-13 / 2 = 40e-6: not one within 1e-6. One of radius 12 is.
+    #[test]
+    fn a_large_leaning_circle_does_not_turn_about_the_line() {
+        let c = Measured::new(axis(p(0.0, 0.0, 0.0), Vec3::new(9e-7, 0.0, 1.0))).unwrap();
+        assert!(!c.about(p(0.0, 0.0, 0.0), Z, 1e8, TOL));
+        assert!(c.about(p(0.0, 0.0, 0.0), Z, 12.0, TOL));
+    }
+
+    /// A course with nothing but samples proves nothing: no rise found is no answer.
+    #[test]
+    fn a_stretch_only_sampled_is_left_unsettled() {
+        let e = Course::Sampled
+            .rises(0.0, 1.0, 2.0, |_| Ok(1.0))
+            .unwrap_err();
+        assert!(format!("{e:?}").contains("ExtremeUnsettled"), "{e:?}");
+        let at = Course::Sampled.rises(0.0, 1.0, 2.0, |t| Ok(if t > 0.6 { 3.0 } else { 1.0 }));
+        assert!((at.unwrap().unwrap() - 0.6).abs() <= 2e-6);
     }
 
     /// The torus of radii 10 and 2 about z, from a line through its centre leaning 9e-7 from z:
