@@ -65,6 +65,11 @@ struct DrivenPiece {
 #[derive(Clone, Debug)]
 pub(crate) struct DrivenOffset {
     pieces: Vec<DrivenPiece>,
+    /// The distance the block holds, when the offset's own dimension drives it: a driving
+    /// dimension on an output makes the outputs unknowns of the solve (#32863), and the distance
+    /// must stay at its dimension's value so that dimension moves the sources. `None` when the
+    /// offset's own dimension is driven: the distance is then a freedom other constraints take.
+    pin: Option<f64>,
 }
 
 type At<'a> = &'a dyn Fn(usize) -> Vec2;
@@ -105,6 +110,9 @@ impl DrivenOffset {
                 let end = p(piece.end);
                 out.extend([piece.normal(end, true, p, round), piece.signed(end, p, round) - d]);
             }
+        }
+        if let Some(target) = self.pin {
+            out.push(d - target);
         }
     }
 }
@@ -155,25 +163,17 @@ impl DrivenPiece {
 }
 
 impl Sketch {
-    /// Each analytic offset whose dimension is driven, with its index in `offsets`.
+    /// Each analytic offset whose curves are unknowns of the solve, with its index in `offsets`.
     pub(crate) fn driven_offsets(&self) -> Vec<(usize, DrivenOffset)> {
-        let driven: Vec<&str> = self
-            .constraints
-            .iter()
-            .filter_map(|c| match &c.kind {
-                ConstraintKind::OffsetDistance { output, .. } if c.driven => Some(output.as_str()),
-                _ => None,
-            })
-            .collect();
-        if driven.is_empty() {
-            return Vec::new();
+        let mut out = Vec::new();
+        for index in 0..self.offsets.len() {
+            if self.offset_outputs_free(index)
+                && let Some(block) = self.offset_block(index)
+            {
+                out.push((index, block));
+            }
         }
-        self.offsets
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| driven.iter().any(|id| o.owns_output(id)))
-            .filter_map(|(i, _)| Some((i, self.driven_offset(i)?)))
-            .collect()
+        out
     }
 
     /// Whether offset `index` has a driven dimension.
@@ -203,7 +203,7 @@ impl Sketch {
             pieces.push(DrivenPiece { along, source, output, forward: *forward, from, to, start, end, join: Join::Open, open_end: true });
         }
         if pieces.len() != n || pieces.iter().any(|p| p.along == Along::Circle) {
-            return Some(DrivenOffset { pieces });
+            return Some(DrivenOffset { pieces, pin: None });
         }
         for i in 0..n {
             let Some(h) = (if i > 0 { Some(i - 1) } else { offset.closed.then(|| n - 1) }) else { continue };
@@ -219,7 +219,45 @@ impl Sketch {
                 slot.open_end = false;
             }
         }
-        Some(DrivenOffset { pieces })
+        Some(DrivenOffset { pieces, pin: None })
+    }
+
+    /// The solve's block for offset `index`: `None` unless each source and its output is a line,
+    /// an arc, or a lone circle round the same centre. When the offset's own distance dimension
+    /// drives, the block pins the distance, so a driving dimension on an output moves the
+    /// sources; a driven one leaves the distance a freedom other constraints take.
+    pub(crate) fn offset_block(&self, index: usize) -> Option<DrivenOffset> {
+        let offset = self.offsets.get(index)?;
+        let mut block = self.driven_offset(index)?;
+        block.pin = (!self.offset_is_driven(index)).then_some(offset.distance);
+        Some(block)
+    }
+
+    /// Whether offset `index`'s curves are unknowns of the solve rather than held derived
+    /// geometry (#32863): its own distance dimension is driven, or a driving dimension measures
+    /// one of its outputs — that dimension then moves the sources through the offset, with the
+    /// offset's own driving distance pinning the distance. A lone circle's block has no rows to
+    /// pin, and a convex outline's or a spline's offset has no block, so those keep their
+    /// outputs held.
+    pub(crate) fn offset_outputs_free(&self, index: usize) -> bool {
+        if self.offset_is_driven(index) {
+            return true;
+        }
+        let Some(offset) = self.offsets.get(index) else { return false };
+        let Some(block) = self.driven_offset(index) else { return false };
+        if block.pieces.len() == 1 && block.pieces[0].along == Along::Circle {
+            return false;
+        }
+        let curve_at = crate::pattern::first_index(self.curves.iter().map(|c| c.id.as_str()));
+        let curves: std::collections::HashSet<usize> = offset.outputs.iter().filter_map(|id| curve_at.get(id.as_str()).copied()).collect();
+        let points: std::collections::HashSet<usize> =
+            curves.iter().flat_map(|i| self.curves.get(*i).into_iter().flat_map(|c| c.kind.point_ids())).collect();
+        self.constraints.iter().any(|c| {
+            !c.driven && c.kind.is_dimension() && {
+                let (pts, cs) = c.kind.indices();
+                (!pts.is_empty() || !cs.is_empty()) && pts.iter().all(|p| points.contains(p)) && cs.iter().all(|l| curves.contains(l))
+            }
+        })
     }
 
     /// The signed distance of the association that owns an output (including retired roles).
@@ -283,7 +321,7 @@ impl Sketch {
     /// offset (#28023).
     pub fn offset_pinned_point_curve(&self, point: usize) -> Option<&str> {
         for (index, offset) in self.offsets.iter().enumerate() {
-            if self.offset_is_driven(index) {
+            if self.offset_outputs_free(index) {
                 continue;
             }
             for id in &offset.outputs {
@@ -358,7 +396,7 @@ impl Sketch {
             }
         };
         for (index, offset) in self.offsets.iter().enumerate() {
-            if self.offset_is_driven(index) {
+            if self.offset_outputs_free(index) {
                 continue;
             }
             for id in &offset.outputs {
@@ -601,7 +639,9 @@ impl Sketch {
         let mut curve_at: Option<std::collections::HashMap<String, usize>> = None;
         for index in 0..self.offsets.len() {
             // A driven offset's points are unknowns of the solve, which keeps them one offset.
-            let pinned = !self.offset_is_driven(index);
+            // So are a driving dimension on an output's (#32863): the dimension moves the
+            // sources through the offset, and the offset's own distance pins the distance.
+            let pinned = !self.offset_outputs_free(index);
             if pinned && self.refresh_convex_offset(index)? {
                 curve_at = None;
                 continue;
