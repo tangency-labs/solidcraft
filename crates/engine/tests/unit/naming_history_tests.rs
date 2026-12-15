@@ -2772,6 +2772,133 @@ fn an_extrude_that_does_not_start_on_its_face_or_makes_a_new_body_pushes_no_face
     }
 }
 
+/// #32693: a round on a pocket's four upright corner edges, picked at their middles. The plate
+/// made 2 mm thicker lifts the pocket, so each pick then lies at the lower end of its edge, where
+/// the pocket's floor edges meet it; the boss made 2 mm shorter after that puts the body's box
+/// back where it was when the picks were made. With the box unchanged the picks were taken as
+/// they stood, and two of the four rounds went to floor edges, with no warning. The named edges
+/// are rounded, as in a part built at those sizes from the start:
+/// 120 · 80 · 10 + π · 15² · 13 − 4 · (20 · 30 − (4 − π) · 3²) = 93744 + 2889π mm³.
+#[test]
+fn a_round_stays_on_its_named_edges_when_two_edits_leave_the_bodys_box_as_it_was() {
+    let build = |t: f64, h: f64, pick_z: f64| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "T", "expression": format!("{t} mm")}));
+        run(&mut s, "parameters.add", json!({"name": "H", "expression": format!("{h} mm")}));
+        run(&mut s, "solid.box", json!({"corner": [-60, -40, 0], "length": 120, "width": 80, "height": "T", "body_name": "Mount", "name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 15, "height": "H", "base": [0, 0, "T"], "axis": "Z", "operation": "join", "name": "Boss"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-50, -15, "T - 4 mm"], "length": 20, "width": 30, "height": 4, "operation": "cut", "name": "Pocket"}),
+        );
+        let edges: Vec<[f64; 3]> = [(-50.0, -15.0), (-50.0, 15.0), (-30.0, -15.0), (-30.0, 15.0)].iter().map(|(x, y)| [*x, *y, pick_z]).collect();
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 3, "name": "PocketCorners"}));
+        s
+    };
+    let volume = |s: &Session| {
+        let state = s.world_state().unwrap();
+        solidcraft_kernel::measure(&state.body("Mount").unwrap().body).unwrap().volume
+    };
+    let want = 93744.0 + 2889.0 * std::f64::consts::PI;
+    let fresh = build(10.0, 13.0, 8.0);
+    assert!((volume(&fresh) - want).abs() < 1e-6 * want, "built at these sizes: {}", volume(&fresh));
+    for order in [["T", "H"], ["H", "T"]] {
+        let mut s = build(8.0, 15.0, 6.0);
+        for name in order {
+            change(&mut s, name, if name == "T" { "10 mm" } else { "13 mm" });
+        }
+        assert_eq!(error(&s, "PocketCorners"), None, "{order:?}");
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "{order:?}: {got}, want {want}");
+        // No round on a floor edge: the floor still meets each wall along a sharp edge.
+        let rounds: Vec<String> = names(&s, "Mount").into_iter().map(|(name, _)| name).filter(|name| name.contains("blend(")).collect();
+        assert_eq!(rounds.len(), 4, "{order:?}: {rounds:?}");
+        assert!(rounds.iter().all(|name| !name.contains("bottom")), "{order:?}: {rounds:?}");
+    }
+}
+
+/// `pocket-corner-rounds-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI: the part of
+/// the test above after T 8 → 10 and H 15 → 13, when two of the pocket's four rounds had gone to
+/// floor edges (#32693): 102871.55 mm³. Opened now, the rebuild says the part came out
+/// differently and keeps it as saved; Undo shows it rebuilt, the four corner edges rounded.
+#[test]
+fn a_pocket_round_saved_on_floor_edges_by_0_64_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pocket-corner-rounds-0.64.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let volume = |s: &Session| {
+        let state = s.world_state().unwrap();
+        solidcraft_kernel::measure(&state.body("Mount").unwrap().body).unwrap().volume
+    };
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    let saved = volume(&opened);
+    assert!(near(saved, 102_871.552_339_868), "shown as 0.64.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Mount came out differently"), "{said}");
+    let kept = volume(&opened);
+    assert!(near(kept, 102_871.552_339_868), "kept as saved: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&opened);
+    assert!(near(rebuilt, 93744.0 + 2889.0 * std::f64::consts::PI), "{rebuilt}");
+    let rounds: Vec<String> = names(&opened, "Mount").into_iter().map(|(name, _)| name).filter(|name| name.contains("blend(")).collect();
+    assert!(rounds.len() == 4 && rounds.iter().all(|name| !name.contains("bottom")), "{rounds:?}");
+}
+
+/// #32693, a dogbone: its edges are found as a round's are, so reliefs on the pocket's four
+/// upright corners stay there after T 8 → 10 and H 15 → 13 in either order, the part that built
+/// at those sizes from the start. Two of the four went to floor edges before.
+/// `pocket-corner-dogbones-0.64.0.sc` is that part saved by the SolidCraft 0.64.0 release CLI
+/// after the two edits (102572.47 mm³): a dogbone runs no blend, so its own fingerprint salt
+/// rebuilds it on open; it says the part came out differently, and Undo shows it rebuilt.
+#[test]
+fn dogbones_stay_on_their_named_edges_when_two_edits_leave_the_bodys_box_as_it_was() {
+    let build = |t: f64, h: f64, pick_z: f64| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "T", "expression": format!("{t} mm")}));
+        run(&mut s, "parameters.add", json!({"name": "H", "expression": format!("{h} mm")}));
+        run(&mut s, "solid.box", json!({"corner": [-60, -40, 0], "length": 120, "width": 80, "height": "T", "body_name": "Mount", "name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 15, "height": "H", "base": [0, 0, "T"], "axis": "Z", "operation": "join", "name": "Boss"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-50, -15, "T - 4 mm"], "length": 20, "width": 30, "height": 4, "operation": "cut", "name": "Pocket"}),
+        );
+        let edges: Vec<[f64; 3]> = [(-50.0, -15.0), (-50.0, 15.0), (-30.0, -15.0), (-30.0, 15.0)].iter().map(|(x, y)| [*x, *y, pick_z]).collect();
+        run(&mut s, "solid.dogbone", json!({"edges": edges, "diameter": 6, "name": "Reliefs"}));
+        s
+    };
+    let volume = |s: &Session| {
+        let state = s.world_state().unwrap();
+        solidcraft_kernel::measure(&state.body("Mount").unwrap().body).unwrap().volume
+    };
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    let want = volume(&build(10.0, 13.0, 8.0));
+    // four reliefs down the pocket's 4 mm depth take less than the plain pocket's part
+    let plain = 120.0 * 80.0 * 10.0 + std::f64::consts::PI * 225.0 * 13.0 - 2400.0;
+    assert!(want < plain && want > plain - 4.0 * 4.0 * std::f64::consts::PI * 9.0, "{want}");
+    for order in [["T", "H"], ["H", "T"]] {
+        let mut s = build(8.0, 15.0, 6.0);
+        for name in order {
+            change(&mut s, name, if name == "T" { "10 mm" } else { "13 mm" });
+        }
+        assert_eq!(error(&s, "Reliefs"), None, "{order:?}");
+        assert!(near(volume(&s), want), "{order:?}: {} against {want}", volume(&s));
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pocket-corner-dogbones-0.64.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&opened);
+    assert!(near(saved, 102_572.466_223_204), "shown as 0.64.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Mount came out differently"), "{said}");
+    assert!(near(volume(&opened), saved), "kept as saved: {}", volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(near(volume(&opened), want), "rebuilt: {} against {want}", volume(&opened));
+}
+
 /// One piece of a split face pushed: the name its sketch found it by finds the other piece too,
 /// so no one face of the body before is the pushed one, and the other piece still has the face's
 /// name afterwards. The face the push left answers only to its own name, as on main: by the
