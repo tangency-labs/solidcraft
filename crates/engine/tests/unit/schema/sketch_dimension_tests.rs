@@ -13,6 +13,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "driven",
             "entities",
+            "far",
             "half_axes",
             "if_redundant",
             "name",
@@ -375,7 +376,8 @@ fn a_misspelt_key_is_reported_in_warn() {
     let mut s = editing(ParamCheck::Warn);
     let r = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "valeu": 12}));
     let warnings = r["param_warnings"].as_array().cloned().unwrap_or_default();
-    assert_eq!(warnings, [json!("unknown key `valeu`")], "{r}");
+    // `valeu` is `value` with two neighbours swapped: one edit, so the check names it.
+    assert_eq!(warnings, [json!("unknown key `valeu`; did you mean `value`?")], "{r}");
     let schema = output_schema_for::<DimensionResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &r), "{r}");
     let mut s = editing(ParamCheck::Strict);

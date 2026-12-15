@@ -2,12 +2,12 @@
  "sources": [],
  "what": "a cube's bottom face aligned onto a plate's top face (normals already opposite: a pure move)",
  "source": "analytic",
- "method": "the faces' normals are -Z and +Z: no turn; the picked point (105,5,0) goes to (20,20,10): the cube moves by (-85,15,10) to x 15..25, y 15..25, z 10..20. COM z = (16000*5 + 1000*15)/17000",
+ "method": "the faces' normals are -Z and +Z: no turn; a face target is its plane (#21331), so the cube moves only along +Z until its bottom (z 0) is on z = 10: by (0,0,10) to x 100..110, y 0..10, z 10..20, keeping its place across the face. COM x = (16000*20 + 1000*105)/17000, y = (16000*20 + 1000*5)/17000, z = (16000*5 + 1000*15)/17000",
  "body_count": 2,
  "volume_mm3": 17000.0,
  "center_of_mass": [
-  20,
-  20,
+  25,
+  19.11764705882353,
   5.588235294117647
  ],
  "bbox": {
@@ -17,7 +17,7 @@
    0
   ],
   "max": [
-   40,
+   110,
    40,
    20
   ]

@@ -1,4 +1,7 @@
 //! Native HDRI exposure/rotation probe using an existing SolidCraft HDR source.
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 use solidcraft_geom::{Aabb3, Mesh, MeshGeom};
 use solidcraft_gpu::wavefront;
 use solidcraft_kernel_api::Vec3;
@@ -95,7 +98,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(base, opaque, "background composition altered the lighting/master");
     capture("double-exposure", env(0., 2.)?, true)?;
     if !beauty {
-        let sky = SkyGradient { zenith: [0.35; 3], horizon: [0.35; 3], ground: [0.35; 3], ..Default::default() };
+        let sky = SkyGradient { zenith: [0.35; 3], horizon: [0.35; 3], ground: [0.35; 3] };
         capture("constant-sky", EnvironmentSource::sky(sky, 0., 1.)?, true)?;
     }
     Ok(())

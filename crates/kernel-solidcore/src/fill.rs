@@ -14,8 +14,9 @@
 //! order asked: the neighbour as a height over its tangent plane to that order
 //! (`solidcraft_geom::linkage`).
 
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::{ExactSurface, Starts};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
 use solidcraft_geom::bspline::{HPoint, SplineError};
@@ -25,10 +26,12 @@ use solidcraft_geom::fill_matched::{MatchedFill, MatchedSpec};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
+
 use crate::bridge::Continuity;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::{KernelError, Result};
+pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
 mod rechart;
 
@@ -134,59 +137,6 @@ fn spline_error(e: SplineError) -> KernelError {
         SplineError::Unsupported(m) => KernelError::Invalid(format!("not supported yet: {m}")),
         other => KernelError::Invalid(format!("cannot fill the loop: {other}")),
     }
-}
-
-/// What a patch on a loop of edges must do besides filling it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PatchSpec {
-    /// How every edge's neighbour is met (G0 … G4).
-    pub continuity: Continuity,
-    /// Edges met otherwise: a point on the edge and its continuity.
-    pub edges: Vec<(Vec3, Continuity)>,
-    /// Points the patch passes through.
-    pub points: Vec<Vec3>,
-    /// How full the patch's middle is, `crown` times the loop's size (−0.9…3): the bump of
-    /// [`patch_edges_crowned`], laid along the general fill's own normal there (to the side its
-    /// G1/G2 neighbours' normals face) on control points clear of the loop, so the loop and the
-    /// conditions across it do not move. A general fill needs a G1 or G2 edge to crown.
-    pub crown: f64,
-}
-
-impl Default for PatchSpec {
-    fn default() -> PatchSpec {
-        PatchSpec { continuity: Continuity::G0, edges: Vec::new(), points: Vec::new(), crown: 0.0 }
-    }
-}
-
-impl PatchSpec {
-    /// Whether this is the plain patch of [`patch_edges_crowned`]: G0 everywhere, no points.
-    pub fn is_plain(&self) -> bool {
-        self.continuity == Continuity::G0 && self.edges.iter().all(|(_, g)| *g == Continuity::G0) && self.points.is_empty()
-    }
-}
-
-/// What a general fill achieved (all zero for a planar or height-field patch, which meet their
-/// edges within [`face_tolerance`] and ask nothing else).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PatchReport {
-    /// Whether the general fill made the face.
-    pub general: bool,
-    /// The farthest loop station from the surface.
-    pub gap: f64,
-    /// The largest angle (degrees) between the patch's normal and a G1/G2 neighbour's, away from
-    /// corners where the neighbours themselves disagree, and anywhere.
-    pub normal_deviation_deg: f64,
-    pub normal_deviation_all_deg: f64,
-    /// The largest angle (degrees) by which the patch's normal misses a neighbour's beyond the
-    /// loop edge's own lean out of that neighbour's tangent plane (what the tolerance holds).
-    pub normal_excess_deg: f64,
-    /// `jumps[k]`, k = 2 … 4: the largest jump across the edges asked for order k or more, clear
-    /// of the loop's corners, of the k-th derivative of the linkage curves' height above the
-    /// neighbour (1/mmᵏ⁻¹): the normal curvature (k = 2), its rate of change
-    /// (3) and that rate's (4) (`solidcraft_geom::fill_iso::Achieved::jumps`).
-    pub jumps: [f64; solidcraft_geom::linkage::MAX_CONTINUITY + 1],
-    /// The farthest point from the surface.
-    pub point_gap: f64,
 }
 
 /// [`crate::patch_edges`] meeting the faces beside the loop with the continuity `spec` asks for
@@ -320,6 +270,7 @@ fn general_fill(
         IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
     let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec).map_err(spline_error)?;
     let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
+    refuse_flat_corners(&made)?;
     let a = fill.achieved;
     let report = PatchReport {
         general: true,
@@ -331,6 +282,36 @@ fn general_fill(
         point_gap: a.point_deviation,
     };
     Ok((made, report))
+}
+
+/// Refuses a general fill with a flat corner: a corner of one of its patches where the surface's
+/// u and v directions are parallel, which the kernel's check refuses (`SmSurface::Test #1 Bad
+/// Surf FlatCorner`) and Stitch runs that check (#27709). Each corner of the loop is a corner of
+/// a patch, and where two edges meet tangent to each other there and the loop turns back (a
+/// cusp), the patch's two sides leave that corner along one line: no four-sided patch on them
+/// has a corner the check accepts. The fill's other corners (the middles of a side and the
+/// centre of a loop of five or more, the ring of a loop with fewer than three corners) are asked
+/// too, so the message gives the cusp as the usual cause, not the only one. Whether a corner is
+/// flat is the kernel's own test of the built faces
+/// ([`solidcraft_smlib::Brep::face_flat_corners`], as Surface Boundary asks it); the refusal names
+/// the first such corner. (A planar loop is its plane, and a height field's u and v directions
+/// project onto its plane's two axes, so neither path has a flat corner and neither is asked.)
+fn refuse_flat_corners(made: &Body) -> Result<()> {
+    let smlib = made.smlib()?;
+    for face in 0..made.face_count() {
+        let flat = smlib.face_flat_corners(face).map_err(|e| crate::smlib_error("patch: SMLib flat corners", e))?;
+        if let Some(&[x, y, z]) = flat.first() {
+            // to the thousandth, with no "-0.000"
+            let mm = |v: f64| (v * 1000.0).round() / 1000.0 + 0.0;
+            return Err(KernelError::Invalid(format!(
+                "patch: the patch's two directions run parallel at its corner at ({:.3}, {:.3}, {:.3}), which the kernel's check (and so Stitch) refuses. A patch gets such a corner where two edges of the loop meet tangent to each other and the loop turns back there: fill a loop whose edges meet at an angle at every corner",
+                mm(x),
+                mm(y),
+                mm(z)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// How far (degrees) the loop may turn at a vertex for it not to be a corner of the loop.
@@ -364,7 +345,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
         let prev = (k + n - 1) % n;
         let (Some(a), Some(b)) = (sides.get(prev), sides.get(k)) else { continue };
         let (Some(arrive), Some(leave)) = (a.direction(1.0), b.direction(0.0)) else { continue };
-        *slot = arrive.dot(leave) < CORNER_TURN_DEG.to_radians().cos();
+        *slot = arrive.dot(leave) < CORNER_TURN_DEG.to_radians().det_cos();
     }
     let mut stations = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Station>, String> {
         let (Some(side), Some(face)) = (sides.get_mut(k), beside.get(k)) else { return Err("no such edge".into()) };
@@ -531,9 +512,12 @@ fn iso_edge(record: &b::Brep, piece: &Piece) -> Result<IsoEdge> {
 
 /// The face beside a G1 … G4 edge, read at points of the edge: its record surface, which side of
 /// it is outward, whether its boundary runs the edge the loop's way, and how much of it is read
-/// (`order`: its tangent plane for G1, and its jet to that order above).
+/// (`order`: its tangent plane for G1, and its jet to that order above). `starts` keeps the
+/// surface's projection search grid, a function of the surface alone, so the stations read along
+/// the edge project from one grid instead of building it at each.
 struct Beside {
     surface: ExactSurface,
+    starts: Starts,
     side: f64,
     along: bool,
     edge: usize,
@@ -569,6 +553,7 @@ impl Beside {
         let runs_forward = used_forward == outward;
         Ok(Beside {
             surface,
+            starts: Starts::default(),
             side: if outward { 1.0 } else { -1.0 },
             along: runs_forward == forward,
             edge: e,
@@ -591,8 +576,10 @@ impl Beside {
         let curve = ExactCurve::read(edge.parameters()).map_err(|e| KernelError::Invalid(e.to_string()))?;
         let Some((p, d)) = curve.derivs(tau) else { return Ok(None) };
         let Some(tangent) = (d * if self.forward { 1.0 } else { -1.0 }).normalized() else { return Ok(None) };
-        let uv =
-            self.surface.project(p, None, self.reach).ok_or_else(|| KernelError::Invalid("a picked edge is not on the face beside it".into()))?;
+        let uv = self
+            .surface
+            .project_with(&self.starts, p, None, self.reach)
+            .ok_or_else(|| KernelError::Invalid("a picked edge is not on the face beside it".into()))?;
         let (_, su, sv) =
             self.surface.derivs(uv[0], uv[1]).ok_or_else(|| KernelError::Failed("patch: the face beside an edge has no derivatives".into()))?;
         let normal =
@@ -1182,6 +1169,7 @@ pub(crate) fn face_tolerance(body: &Body) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use solidcore_ops::eval_curve::ExactCurve;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::brep::{self as b};
@@ -1347,7 +1335,7 @@ mod tests {
         }
         let q = s.point([u, v])?;
         *start = Some((u, v));
-        ((q.x - x).hypot(q.y - y) < 1e-9).then_some(q.z)
+        ((q.x - x).det_hypot(q.y - y) < 1e-9).then_some(q.z)
     }
 
     /// The volume the cut prism gains with the fill for its top: the fill's height above the
@@ -1546,7 +1534,7 @@ mod tests {
         let ax = Vec3::new(1.0, 2.0, 3.0).normalized().unwrap();
         let turn = |p: Vec3| {
             // Rodrigues' rotation by 0.7 about `ax`, then the shift.
-            let (c, s) = (0.7f64.cos(), 0.7f64.sin());
+            let (c, s) = (0.7f64.det_cos(), 0.7f64.det_sin());
             p * c + ax.cross(p) * s + ax * (ax.dot(p) * (1.0 - c)) + Vec3::new(130.0, -70.0, 40.0)
         };
         let moved_rim: Vec<Vec3> = rim.iter().map(|p| turn(*p)).collect();
@@ -1567,7 +1555,7 @@ mod tests {
         let open = copy_faces(&solid, &[&[Vec3::ZERO][..], &sides].concat()).unwrap();
         let rim: Vec<Vec3> = [-0.98, 2.18]
             .map(|a: f64| {
-                let (x, y) = (10.0 * a.cos(), 10.0 * a.sin());
+                let (x, y) = (10.0 * a.det_cos(), 10.0 * a.det_sin());
                 Vec3::new(x, y, cut_height(x))
             })
             .to_vec();
@@ -1724,7 +1712,7 @@ mod tests {
             let rim: Vec<Vec3> = (0..12)
                 .map(|k| {
                     let a = k as f64 * std::f64::consts::TAU / 12.0 + 0.2;
-                    let (x, y) = (10.0 * a.cos(), 10.0 * a.sin());
+                    let (x, y) = (10.0 * a.det_cos(), 10.0 * a.det_sin());
                     Vec3::new(x, y, height(x, y))
                 })
                 .collect();
@@ -1738,6 +1726,45 @@ mod tests {
             eprintln!("rim cut at {tilt:?}: {edges} intersection curves, planar face, volume {got} against {want}");
             assert!((got - want).abs() < want * 1e-6, "{got} vs {want}");
         }
+    }
+
+    /// The face beside an edge projects every station from one kept search grid: the conditions
+    /// it reads are those of a grid built afresh for each station, bit for bit (the grid is the
+    /// surface's alone). The faces are splines (two cups' rims patched, each lid kept as a sheet
+    /// on its own), so their projections do search the grid; the two lids are read in turn, so a
+    /// grid shared between faces would project one lid's stations from the other's.
+    #[test]
+    fn stations_read_from_a_kept_grid_are_those_of_a_fresh_one() {
+        let size_of = |b: &Body| b.size().max(solidcraft_geom::LINEAR_TOL);
+        let mut lids = Vec::new();
+        for (corners, inside) in [(regular(5, 0.3), Vec2::ZERO), (regular(7, 1.1), Vec2::new(1.0, -2.0))] {
+            let (_, open, rim) = cup(&corners, inside);
+            let lid = patch_edges(&open, &rim).unwrap();
+            assert!(matches!(first_surface(&lid), b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }), "{:?}", first_surface(&lid));
+            let r = record(&lid);
+            let mut kept = Vec::new();
+            for e in 0..r.edges.len() {
+                assert_eq!(r.edges[e].uses.len(), 1, "the lid on its own: one face beside each edge");
+                for forward in [true, false] {
+                    kept.push((e, forward, super::Beside::new(&r, e, forward, super::Continuity::G2, size_of(&lid)).unwrap()));
+                }
+            }
+            lids.push((r, size_of(&lid), kept));
+        }
+        let mut read = 0;
+        for k in 0..=16 {
+            for (r, size, kept) in &lids {
+                for (e, forward, beside) in kept {
+                    let [a, z] = r.edges[*e].interval;
+                    let t = a + (z - a) * k as f64 / 16.0;
+                    let fresh = super::Beside::new(r, *e, *forward, super::Continuity::G2, *size).unwrap();
+                    let (got, want) = (beside.across(r, t).unwrap(), fresh.across(r, t).unwrap());
+                    assert_eq!(format!("{got:?}"), format!("{want:?}"), "edge {e} forward {forward} at {t}");
+                    read += usize::from(got.is_some_and(|x| x.jet.is_some()));
+                }
+            }
+        }
+        assert!(read >= (5 + 7) * 2 * 15, "only {read} stations read a jet");
     }
 
     #[test]
@@ -1797,7 +1824,7 @@ mod tests {
             let ends = |k: &[f64]| [k[0], k[k.len() - 1]];
             let ([bu0, bu1], [bv0, bv1]) = (ends(u_knots), ends(v_knots));
             let (uc, vc) = ((bu0 + bu1) / 2.0, (bv0 + bv1) / 2.0);
-            let size = (bu1 - bu0).hypot(bv1 - bv0);
+            let size = (bu1 - bu0).det_hypot(bv1 - bv0);
             let bump = a.point([uc, vc]).unwrap().dist(b.point([uc, vc]).unwrap());
             let want = (crown * size).abs();
             eprintln!("crown {crown}: the middle moved {bump:.6}, wanted {want:.6}");
@@ -1856,6 +1883,78 @@ mod tests {
         let far = [Vec3::new(5.0, 1.0, 5.0), moved[1], moved[2], moved[3]];
         let e = super::patch_edges_across(&[&first, &second], &far, &spec).unwrap_err();
         assert!(e.to_string().contains("no edge at [5, 1, 5]"), "{e}");
+    }
+
+    /// Walls hanging 10 below a closed loop of `n` cubic arcs: the region between `n` circles of
+    /// radius 10 whose centres are a regular `n`-gon and which each touch the next, bounded by the
+    /// arc of each circle that faces the middle. The loop's corners are the cusps where two
+    /// circles touch, at 10·cot(π/n) from the middle on the angles 2πk/n ((±10, 0) and (0, ±10) for
+    /// four): there two arcs meet tangent to each other and the loop turns back. Each arc is the
+    /// cubic Bézier of its circular arc (sweep φ = π − 2π/n, handles 4/3·tan(φ/4)·10 long along its
+    /// end tangents), so the two handles at a cusp are one point. Every control point is lifted to
+    /// the saddle `z = lift·(x² − y²)`, so two arcs meeting at a cusp still share their tangent
+    /// there. Returns the walls, a point on each arc and the cusps.
+    fn cusp_loop(n: usize, lift: f64) -> (Body, Vec<Vec3>, Vec<Vec3>) {
+        use std::f64::consts::PI;
+        let r = 10.0;
+        let step = 2.0 * PI / n as f64;
+        let sweep = PI - step;
+        let handle = 4.0 / 3.0 * (sweep / 4.0).det_tan() * r;
+        let lifted = |p: Vec2| [p.x, p.y, lift * (p.x * p.x - p.y * p.y)];
+        let tangent = |a: f64| Vec2::new(-a.det_sin(), a.det_cos());
+        // Circle j touches the next at the cusps on the angles j·step and (j + 1)·step; its arc
+        // runs from the second to the first, so the loop takes the circles from the last down.
+        let arcs: Vec<(Vec3, b::Curve)> = (0..n)
+            .rev()
+            .map(|j| {
+                let middle = (j as f64 + 0.5) * step;
+                let centre = Vec2::from_angle(middle) * (r / (PI / n as f64).det_sin());
+                let (from, to) = (middle + PI - sweep / 2.0, middle + PI + sweep / 2.0);
+                let (p0, p3) = (centre + Vec2::from_angle(from) * r, centre + Vec2::from_angle(to) * r);
+                let points = [p0, p0 + tangent(from) * handle, p3 - tangent(to) * handle, p3].map(lifted).to_vec();
+                (v3(lifted(p0)), b::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points })
+            })
+            .collect();
+        let corners: Vec<Vec3> = arcs.iter().map(|a| a.0).collect();
+        let top: Vec<b::Curve> = arcs.into_iter().map(|a| a.1).collect();
+        let rim = top.iter().map(|c| ExactCurve::read(c).unwrap().point(0.5).unwrap()).collect();
+        (walls(&corners, &top, Vec3::new(0.0, 0.0, -10.0)), rim, corners)
+    }
+
+    /// The point a patch refusal names: the three numbers in the brackets after "corner at".
+    fn corner_named(m: &str) -> Vec3 {
+        let at = m.split("corner at (").nth(1).and_then(|rest| rest.split(')').next()).expect("a corner named");
+        let xyz: Vec<f64> = at.split(", ").map(|x| x.parse().unwrap()).collect();
+        Vec3::new(xyz[0], xyz[1], xyz[2])
+    }
+
+    /// A loop whose edges meet tangent to each other and turn back (cusps) and that lies in no
+    /// plane (#27709): every four-sided patch on it has its u and v directions parallel at those
+    /// corners, which the kernel's check refuses (`SmSurface::Test #1 Bad Surf FlatCorner`), so
+    /// the patch failed only at the next Stitch. It is refused when it is built, naming a cusp (to
+    /// the thousandth in each coordinate), both as a plain patch and through a point, for four
+    /// cusps (one patch) and five (five patches about a centre). The same loops in the plane
+    /// z = 0 are still that plane, one face on the loop's own edges, which stitches to the walls.
+    #[test]
+    fn a_loop_out_of_plane_whose_edges_meet_tangent_is_refused_at_a_corner() {
+        let through_middle = super::PatchSpec { points: vec![Vec3::ZERO], ..super::PatchSpec::default() };
+        for n in [4, 5] {
+            let (walls, rim, cusps) = cusp_loop(n, 0.02);
+            for (name, made) in [("plain", patch_edges(&walls, &rim)), ("through a point", super::patch_edges_with(&walls, &rim, &through_middle))] {
+                let e = made.unwrap_err();
+                let m = e.to_string();
+                assert!(matches!(e, crate::KernelError::Invalid(_)), "{n} cusps, {name}: {e:?}");
+                assert!(m.contains("run parallel at its corner at") && m.contains("meet tangent to each other"), "{n} cusps, {name}: {m}");
+                let named = corner_named(&m);
+                assert!(cusps.iter().any(|c| c.dist(named) <= 1e-3), "{n} cusps, {name}: the corner named is a cusp: {m}");
+            }
+            let (walls, rim, _) = cusp_loop(n, 0.0);
+            let lid = patch_edges(&walls, &rim).unwrap();
+            assert!(matches!(first_surface(&lid), b::Surface::Plane { .. }), "{n} cusps: the loop's plane");
+            assert_eq!((lid.face_count(), lid.edge_count()), (1, n), "{n} cusps: one face on the loop's edges");
+            assert!(own_edges(&lid, &walls), "{n} cusps: the walls' own edges");
+            assert!(stitch(&[&walls, &lid], 0.0).is_ok(), "{n} cusps: the plane stitches to the walls");
+        }
     }
 }
 

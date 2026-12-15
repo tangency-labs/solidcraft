@@ -20,7 +20,7 @@ fn volume(s: &mut Session) -> f64 {
 
 #[test]
 fn a_gear_is_solid_between_its_root_and_tip_circles() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
     assert!((r["pitch_diameter"].as_f64().unwrap_or(0.0) - 40.0).abs() < 1e-9);
     let v = volume(&mut s);
@@ -32,7 +32,7 @@ fn a_gear_is_solid_between_its_root_and_tip_circles() {
 
 #[test]
 fn hostile_gear_parameters_are_refused_and_leave_the_design_alone() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for p in [
         json!({"module": 0, "teeth": 20}),
         json!({"module": -2, "teeth": 20}),
@@ -52,7 +52,7 @@ fn hostile_gear_parameters_are_refused_and_leave_the_design_alone() {
 #[test]
 fn a_gear_with_many_teeth_builds_with_the_right_size() {
     // Four edges a tooth keep the extrude cheap (#6796): a 120-tooth gear is still solid at its pitch circle.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "gear.insert", json!({"module": 1, "teeth": 120, "face_width": 5}));
     let v = volume(&mut s);
     assert!((v / 5.0 - PI * 60.0 * 60.0).abs() < 0.03 * PI * 3600.0, "{v}");
@@ -64,7 +64,7 @@ fn tip_diameter(r: &Value) -> f64 {
 
 #[test]
 fn editing_a_gear_rebuilds_its_teeth_in_place() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let g = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
     let comp = g["component"].clone();
     let before = volume(&mut s);
@@ -85,7 +85,7 @@ fn editing_a_gear_rebuilds_its_teeth_in_place() {
 
 #[test]
 fn editing_a_gear_to_the_values_it_has_changes_nothing() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let g = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10, "helix_angle": 15, "bore_diameter": 6}));
     let comp = g["component"].as_u64().unwrap_or(0);
     let (undo, features, revision) = (s.undo.len(), s.doc.features.len(), s.revision);
@@ -109,7 +109,7 @@ fn editing_a_gear_to_the_values_it_has_changes_nothing() {
 
 #[test]
 fn the_form_diameters_are_the_ones_the_command_reports() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (internal, shift) in [(false, 0.3), (true, 0.0)] {
         let r = run(&mut s, "gear.insert", json!({"module": 2.5, "teeth": 24, "pressure_angle": 22, "profile_shift": shift, "internal": internal}));
         let d = crate::cmd::gear_diameters(2.5, 24, 22.0, shift, 0.25, internal).expect("diameters");
@@ -122,10 +122,10 @@ fn the_form_diameters_are_the_ones_the_command_reports() {
 
 #[test]
 fn a_gear_keeps_its_values_through_save_and_reopen() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let g = run(&mut s, "gear.insert", json!({"module": 1.5, "teeth": 24, "pressure_angle": 25, "face_width": 8, "backlash": 0.05}));
     let comp = g["component"].as_u64().unwrap_or(0);
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json().to_string()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json().to_string()).unwrap());
     assert_eq!(reopened.doc.gears.get(&comp), s.doc.gears.get(&comp));
     // The reopened design edits the same gear.
     let e = run(&mut reopened, "gear.edit", json!({"component": comp, "face_width": 12}));
@@ -136,7 +136,7 @@ fn a_gear_keeps_its_values_through_save_and_reopen() {
 
 #[test]
 fn a_bad_gear_edit_is_refused_and_leaves_the_gear_alone() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let g = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20}));
     let comp = g["component"].clone();
     let before = volume(&mut s);
@@ -153,7 +153,7 @@ fn a_bad_gear_edit_is_refused_and_leaves_the_gear_alone() {
 
 #[test]
 fn deleting_a_gear_forgets_its_values() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let g = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20}));
     run(&mut s, "component.delete", json!({"component": g["component"]}));
     assert!(s.doc.gears.is_empty());
@@ -161,7 +161,7 @@ fn deleting_a_gear_forgets_its_values() {
 
 #[test]
 fn an_internal_gear_is_a_ring_with_its_teeth_inside() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 40, "face_width": 8, "internal": true}));
     assert_eq!(r["name"], "Internal Gear M2 Z40");
     // Tips of the ring's teeth are inside the pitch circle, the roots outside it.
@@ -174,7 +174,7 @@ fn an_internal_gear_is_a_ring_with_its_teeth_inside() {
 
 #[test]
 fn an_external_gear_takes_an_axle_hole_and_edit_can_turn_it_into_a_ring() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
     let solid = volume(&mut s);
     run(&mut s, "gear.edit", json!({"component": "Spur Gear M2 Z20", "bore_diameter": 10}));
@@ -194,7 +194,7 @@ fn an_external_gear_takes_an_axle_hole_and_edit_can_turn_it_into_a_ring() {
 
 #[test]
 fn turning_a_shifted_gear_into_a_ring_drops_the_shift_and_a_fraction_of_flank_points_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "profile_shift": 0.3}));
     run(&mut s, "gear.edit", json!({"component": "Spur Gear M2 Z20", "internal": true, "teeth": 40}));
     assert!(s.doc.gears.values().all(|g| g.internal && g.profile_shift == 0.0));
@@ -207,7 +207,7 @@ fn turning_a_shifted_gear_into_a_ring_drops_the_shift_and_a_fraction_of_flank_po
 
 #[test]
 fn edit_gear_refuses_when_the_component_holds_features_that_are_not_the_gears() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let g = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
     run(&mut s, "component.activate", json!({"component": g["component"]}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -220,7 +220,7 @@ fn edit_gear_refuses_when_the_component_holds_features_that_are_not_the_gears() 
 
 #[test]
 fn edit_gear_refuses_a_swapped_feature_though_the_count_still_matches() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let g = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
     let comp = g["component"].as_u64().unwrap_or(0);
     // Take the gear's last feature out and put a user's sketch in its place: same count.
@@ -236,7 +236,7 @@ fn edit_gear_refuses_a_swapped_feature_though_the_count_still_matches() {
 
 #[test]
 fn turning_a_double_helical_gear_into_a_ring_drops_the_flag_but_an_explicit_true_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "helix_angle": 20, "double_helical": true}));
     run(&mut s, "gear.edit", json!({"component": "Spur Gear M2 Z20", "internal": true, "teeth": 40}));
     assert!(s.doc.gears.values().all(|g| g.internal && !g.double_helical));
@@ -247,7 +247,7 @@ fn turning_a_double_helical_gear_into_a_ring_drops_the_flag_but_an_explicit_true
 
 #[test]
 fn an_internal_or_bored_gear_keeps_its_values_through_save_and_reopen() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "gear.insert", json!({"module": 2, "teeth": 30, "internal": true, "rim_thickness": 5}));
     run(&mut s, "gear.insert", json!({"module": 1, "teeth": 24, "bore_diameter": 6}));
     let saved = s.doc.gears.clone();
@@ -260,7 +260,7 @@ fn an_internal_or_bored_gear_keeps_its_values_through_save_and_reopen() {
 
 #[test]
 fn hostile_internal_and_bore_values_are_refused_and_leave_the_design_alone() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for p in [
         json!({"module": 2, "teeth": 40, "internal": true, "profile_shift": 0.5}),
         json!({"module": 2, "teeth": 40, "internal": true, "bore_diameter": 5}),
@@ -283,7 +283,7 @@ fn bodies(s: &mut Session) -> Vec<Value> {
 
 #[test]
 fn a_helical_gear_has_the_volume_of_its_straight_twin_and_the_same_height() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10, "name": "Straight"}));
     let straight = volume(&mut s);
     run(&mut s, "gear.edit", json!({"component": "Straight", "helix_angle": 20}));
@@ -299,7 +299,7 @@ fn a_helical_gear_has_the_volume_of_its_straight_twin_and_the_same_height() {
 
 #[test]
 fn a_double_helical_gear_is_one_body_of_two_mirrored_halves() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10, "name": "Straight"}));
     let straight = volume(&mut s);
     run(&mut s, "gear.edit", json!({"component": "Straight", "helix_angle": 25, "double_helical": true}));
@@ -310,16 +310,82 @@ fn a_double_helical_gear_is_one_body_of_two_mirrored_halves() {
     assert!(b[0]["bbox"]["min"][2].as_f64().unwrap_or(1.0).abs() < 1e-6);
 }
 
+/// The volume and z extent of the body named `name`.
+fn body_volume_and_height(s: &mut Session, name: &str) -> (f64, f64, f64) {
+    let b = bodies(s).into_iter().find(|b| b["name"] == name).unwrap_or_default();
+    let z = |end: &str| b["bbox"][end][2].as_f64().unwrap_or(f64::NAN);
+    (b["volume_mm3"].as_f64().unwrap_or(0.0), z("min"), z("max"))
+}
+
+/// Each body's volume and z extent, in the design's order.
+fn volumes_and_heights(s: &mut Session) -> Vec<(f64, f64, f64)> {
+    let z = |b: &Value, end: &str| b["bbox"][end][2].as_f64().unwrap_or(f64::NAN);
+    bodies(s).iter().map(|b| (b["volume_mm3"].as_f64().unwrap_or(0.0), z(b, "min"), z(b, "max"))).collect()
+}
+
+#[test]
+fn a_double_helical_gear_mirrors_its_own_half_not_a_body_already_in_the_design() {
+    // The mirror once named the first body in the design: here the box, mirrored onto itself,
+    // leaving the gear one half high.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "center": [100, 0, 5], "body_name": "Box"}));
+    let (box_volume, _, _) = body_volume_and_height(&mut s, "Box");
+    let mut twin = crate::session();
+    run(&mut twin, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
+    let straight = volume(&mut twin);
+    run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10, "helix_angle": 25, "double_helical": true}));
+    let b = bodies(&mut s);
+    assert_eq!(b.len(), 2, "{b:?}");
+    let (v, _, top) = body_volume_and_height(&mut s, "Box");
+    assert!((v - box_volume).abs() < 1e-9 * box_volume && (top - 10.0).abs() < 1e-9, "{v} {top}");
+    let gear = b.iter().find(|x| x["name"] != "Box").and_then(|x| x["name"].as_str()).unwrap_or_default().to_string();
+    let (v, low, top) = body_volume_and_height(&mut s, &gear);
+    // Both halves: the straight twin's volume over the whole face width.
+    assert!((v - straight).abs() < 0.005 * straight, "{v} vs {straight}");
+    assert!(low.abs() < 1e-6 && (top - 10.0).abs() < 1e-6, "{low}..{top}");
+}
+
+#[test]
+fn editing_a_double_helical_gear_mirrors_the_new_half_not_the_old_gear() {
+    // An edit first builds the saved gear in a throwaway copy of the design, which still holds the
+    // old gear, to learn its feature kinds. A mirror naming the first body in the design united the
+    // old whole gear with its own mirror image there, and left the copy's new gear one half high.
+    let mut twin = crate::session();
+    run(&mut twin, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
+    let straight = volume(&mut twin);
+    let mut s = crate::session();
+    let gear = json!({"module": 2, "teeth": 20, "face_width": 10, "helix_angle": 20, "double_helical": true, "name": "G"});
+    run(&mut s, "gear.insert", gear.clone());
+    // What the edit's probe builds: the same gear again beside the whole old one. Each is both
+    // halves, the straight twin's volume over the whole face width.
+    let mut probe = s.scratch();
+    run(&mut probe, "gear.insert", gear);
+    let both = volumes_and_heights(&mut probe);
+    assert_eq!(both.len(), 2, "{both:?}");
+    for (v, low, top) in both {
+        assert!((v - straight).abs() < 0.005 * straight && low.abs() < 1e-6 && (top - 10.0).abs() < 1e-6, "{v} {low}..{top} vs {straight}");
+    }
+    // And the edit itself: 22 teeth, both halves, the old teeth gone.
+    let mut twin = crate::session();
+    run(&mut twin, "gear.insert", json!({"module": 2, "teeth": 22, "face_width": 10}));
+    let straight = volume(&mut twin);
+    run(&mut s, "gear.edit", json!({"component": "G", "teeth": 22}));
+    let edited = volumes_and_heights(&mut s);
+    assert_eq!(edited.len(), 1, "{edited:?}");
+    let (v, low, top) = edited[0];
+    assert!((v - straight).abs() < 0.005 * straight && low.abs() < 1e-6 && (top - 10.0).abs() < 1e-6, "{v} {low}..{top} vs {straight}");
+}
+
 #[test]
 fn an_internal_gear_can_be_helical_and_an_axle_hole_can_sit_off_centre() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let flat = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 40, "face_width": 8, "internal": true, "name": "Ring"}));
     assert!(flat["component"].is_u64());
     let ring = volume(&mut s);
     run(&mut s, "gear.edit", json!({"component": "Ring", "helix_angle": 15}));
     assert!((volume(&mut s) - ring).abs() < 0.01 * ring, "{ring}");
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
     let solid = volume(&mut s);
     run(&mut s, "gear.edit", json!({"component": "Spur Gear M2 Z20", "bore_diameter": 6, "bore_offset": 6}));
@@ -331,7 +397,7 @@ fn an_internal_gear_can_be_helical_and_an_axle_hole_can_sit_off_centre() {
 
 #[test]
 fn helical_and_offset_values_are_kept_through_save_and_refused_when_hostile() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "helix_angle": -15, "double_helical": true, "bore_diameter": 5, "bore_offset": 2}));
     let saved = s.doc.gears.clone();
     let text = serde_json::to_string(&saved).unwrap_or_default();
@@ -339,7 +405,7 @@ fn helical_and_offset_values_are_kept_through_save_and_refused_when_hostile() {
     assert_eq!(back, saved);
     assert!(saved.values().any(|g| g.helix_angle == -15.0 && g.double_helical && g.bore_offset == 2.0));
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     for p in [
         json!({"module": 2, "teeth": 20, "helix_angle": 60}),
         json!({"module": 2, "teeth": 20, "helix_angle": "x"}),
@@ -361,7 +427,7 @@ fn root_diameter(r: &Value) -> f64 {
 
 #[test]
 fn clearance_sets_how_deep_the_roots_lie_and_defaults_to_the_standard() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let std = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
     let deep = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10, "clearance": 0.4}));
     // Root radius is pitch radius minus module times (1 + clearance): 20 - 2.5 and 20 - 2.8.
@@ -382,7 +448,7 @@ fn clearance_sets_how_deep_the_roots_lie_and_defaults_to_the_standard() {
 
 #[test]
 fn the_backlash_direction_thins_or_thickens_the_teeth() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let v = |s: &mut Session, extra: Value| {
         let mut p = json!({"module": 2, "teeth": 24, "face_width": 10});
         if let (Some(p), Some(e)) = (p.as_object_mut(), extra.as_object()) {
@@ -405,7 +471,7 @@ fn the_backlash_direction_thins_or_thickens_the_teeth() {
 
 #[test]
 fn hostile_clearance_and_direction_values_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let ok = json!({"module": 2, "teeth": 20, "face_width": 10});
     for extra in [
         json!({"clearance": -0.1}),
@@ -422,4 +488,92 @@ fn hostile_clearance_and_direction_values_are_refused() {
         assert!(s.execute("gear.insert", &p).is_err(), "{extra}");
     }
     assert!(s.doc.gears.is_empty(), "a refused gear leaves nothing behind");
+}
+
+/// `gear.edit` builds the teeth again under new feature ids. Joints on the gear's faces (its bore,
+/// its end) and a gear link's radius picked on the bore follow to the new faces, instead of every
+/// one of them reporting that its face no longer exists.
+#[test]
+fn joints_on_a_gear_stay_on_it_when_its_values_change() {
+    let mut s = crate::session();
+    let g = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10, "bore_diameter": 8}));
+    let w = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 40, "face_width": 10, "name": "Wheel"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": w["occurrence"], "translate": [60, 0, 0]}));
+    let base = run(&mut s, "component.create", json!({"name": "Base", "grounded": true}))["occurrence"].clone();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // At the height of the gears' top faces, so the joints leave them where they are.
+    let on_base = |x: f64| json!({"occurrence": base, "point": [x, 0, 10], "z": [0, 0, 1]});
+    let pin = |s: &mut Session, name: &str, a: Value, b: Value| {
+        run(s, "joint.create", json!({"type": "revolute", "name": name, "a": a, "b": b, "flip": true}));
+    };
+    pin(&mut s, "Bore", on_base(0.0), json!({"occurrence": g["occurrence"], "circle": [4, 0, 10]}));
+    pin(&mut s, "End", on_base(60.0), json!({"occurrence": w["occurrence"], "face": [70, 0, 10]}));
+    run(&mut s, "joint.gear", json!({"a": "Bore", "b": "End", "ra": {"occurrence": g["occurrence"], "circle": [4, 0, 10]}, "rb": 16}));
+    let ratio = |s: &mut Session| run(s, "joint.list", json!({}))["links"][0]["ratio"].as_f64().unwrap_or(f64::NAN);
+    assert!((ratio(&mut s) + 0.25).abs() < 1e-9);
+
+    // A wider bore and more teeth: the ratio follows the bore's radius, 5 / 16.
+    run(&mut s, "gear.edit", json!({"component": g["component"], "teeth": 24, "bore_diameter": 10}));
+    run(&mut s, "gear.edit", json!({"component": w["component"], "face_width": 12}));
+    let list = run(&mut s, "joint.list", json!({}));
+    assert_eq!(list["errors"], json!([]), "{list}");
+    assert!(list["links"][0]["error"].is_null(), "{list}");
+    assert!((ratio(&mut s) + 0.3125).abs() < 1e-9, "{list}");
+    let r = run(&mut s, "joint.drive", json!({"joint": "Bore", "value": 90}));
+    assert_eq!((r["moved"].clone(), r["errors"].clone()), (json!(true), json!([])), "{r}");
+    // Saved and opened again, the joints are still on their faces.
+    let mut back = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json().to_string()).unwrap());
+    let list = run(&mut back, "joint.list", json!({}));
+    assert_eq!(list["errors"], json!([]), "{list}");
+    // One undo of the last edit and the drive, and the faces are the old ones again.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "joint.list", json!({}))["errors"], json!([]));
+}
+
+/// The sides of the teeth are numbered in the order they are drawn: with another number of teeth
+/// a name would be another tooth's, so a joint on one is reported as lost instead of moving there.
+#[test]
+fn a_joint_on_a_tooth_flank_is_reported_lost_when_the_tooth_count_changes() {
+    let mut s = crate::session();
+    let g = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
+    // The tip land of the tooth on +x: a flat face at the tip radius, 22 mm.
+    let r = run(&mut s, "joint.origin", json!({"name": "Tip", "occurrence": g["occurrence"], "face": [21.999, 0, 5]}));
+    assert!(r.is_object(), "{r}");
+    let face = |s: &Session| s.doc.assembly.origins.first().map(|o| format!("{:?}", o.origin.snap)).unwrap_or_default();
+    let before = face(&s);
+    assert!(before.contains(":side"), "{before}");
+    run(&mut s, "gear.edit", json!({"component": g["component"], "teeth": 30}));
+    assert_eq!(face(&s), before, "left on the face that is gone");
+    // With the same teeth a flank's name stays its own.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "gear.edit", json!({"component": g["component"], "face_width": 12}));
+    assert_ne!(face(&s), before);
+}
+
+/// A point of the tooth outline is numbered along it: with more flank points the same id is
+/// another point, so an origin on it is left to be reported as lost.
+#[test]
+fn an_origin_on_a_tooth_outline_point_is_not_moved_to_another_outline() {
+    let mut s = crate::session();
+    let g = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
+    let comp = g["component"].as_u64().unwrap();
+    let (sketch, point) = s
+        .doc
+        .features
+        .iter()
+        .filter(|f| f.component == comp)
+        .find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } => sketch.points.last().map(|p| (f.id, p.id.clone())),
+            _ => None,
+        })
+        .unwrap();
+    run(&mut s, "joint.origin", json!({"name": "On", "occurrence": g["occurrence"], "sketch": sketch, "point": point}));
+    let snap = |s: &Session| s.doc.assembly.origins.first().map(|o| format!("{:?}", o.origin.snap)).unwrap_or_default();
+    let before = snap(&s);
+    run(&mut s, "gear.edit", json!({"component": g["component"], "flank_points": 16}));
+    assert_eq!(snap(&s), before, "left on the outline that is gone");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "gear.edit", json!({"component": g["component"], "face_width": 12}));
+    assert_ne!(snap(&s), before);
 }

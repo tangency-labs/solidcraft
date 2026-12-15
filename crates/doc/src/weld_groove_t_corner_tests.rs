@@ -7,6 +7,7 @@
 //! refused.
 
 use super::*;
+use cad_geom::det::DetMath;
 
 /// The pick of `faces` on `plate`, its outer face the one facing `outer`.
 fn picked<'a>(plate: &'a Body, faces: &'a [usize], outer: [f64; 3]) -> GroovePick<'a> {
@@ -65,7 +66,7 @@ fn t_joint(lift: f64) -> (Body, Body, Vec<usize>) {
 #[test]
 fn a_beveled_t_joint_is_filled_flush_with_the_stem_along_the_stem_only() {
     let (through, stem, bevel) = t_joint(0.0);
-    let before: Vec<_> = [&through, &stem].iter().map(|b| b.record().clone()).collect();
+    let before: Vec<_> = [&through, &stem].iter().map(|b| b.try_record().unwrap().clone()).collect();
     let top = facing(&through, UP);
     let (t, s) = (picked(&through, &top, UP), picked(&stem, &bevel, [-1.0, 0.0, 0.0]));
     // the groove from the stem's toe (0, 6) flush with its side down to the plate at (0, 0), and
@@ -78,7 +79,7 @@ fn a_beveled_t_joint_is_filled_flush_with_the_stem_along_the_stem_only() {
         assert!(lo[2].abs() < 1e-6 && (hi[2] - 120.0).abs() < 1e-6, "{lo:?} {hi:?}");
     }
     // the parts are only read
-    let after: Vec<_> = [&through, &stem].iter().map(|b| b.record().clone()).collect();
+    let after: Vec<_> = [&through, &stem].iter().map(|b| b.try_record().unwrap().clone()).collect();
     assert_eq!(after, before);
 }
 
@@ -138,7 +139,7 @@ fn legs(stem: f64, through: f64) -> TFillet {
 #[test]
 fn a_fillet_over_a_t_joints_groove_is_one_weld_with_legs_past_the_groove_or_short_of_it() {
     let (through, stem, bevel) = t_joint(0.0);
-    let before: Vec<_> = [&through, &stem].iter().map(|b| b.record().clone()).collect();
+    let before: Vec<_> = [&through, &stem].iter().map(|b| b.try_record().unwrap().clone()).collect();
     let top = facing(&through, UP);
     let [t, s] = t_picks(&through, &stem, &top, &bevel);
     // the groove's 18 under the fillet's z1 z2 / 2, legs from C at the origin: up the stem's side
@@ -157,7 +158,7 @@ fn a_fillet_over_a_t_joints_groove_is_one_weld_with_legs_past_the_groove_or_shor
         }
     }
     // the parts are only read
-    let after: Vec<_> = [&through, &stem].iter().map(|b| b.record().clone()).collect();
+    let after: Vec<_> = [&through, &stem].iter().map(|b| b.try_record().unwrap().clone()).collect();
     assert_eq!(after, before);
 }
 
@@ -169,7 +170,7 @@ fn a_convex_fillet_over_a_t_joints_groove_adds_its_crest() {
     // the crest 1 high over the chord 8√2 between the toes: a circular segment of radius r
     let (c, h) = (128.0_f64.sqrt(), 1.0);
     let r = (c * c / 4.0 + h * h) / (2.0 * h);
-    let crest = r * r * (1.0 - h / r).acos() - (r - h) * (h * (2.0 * r - h)).sqrt();
+    let crest = r * r * (1.0 - h / r).det_acos() - (r - h) * (h * (2.0 * r - h)).sqrt();
     let convex = FillOptions { face: Contour::Convex { height: h }, ..flat() };
     for picks in [[&s, &t], [&t, &s]] {
         let volume = groove_fillet_weld(picks, &convex, legs(8.0, 8.0)).unwrap().body.volume_at(1e-9).unwrap();
@@ -302,13 +303,13 @@ fn a_stem_bevel_drifting_past_the_tolerance_is_refused_with_or_without_a_fillet(
     let from = Plane { origin: Vec3::new(0.0, 0.0, -40.0), ..Plane::XY };
     let through = swept_by(&from, &[(-40.0, -8.0), (40.0, -8.0), (40.0, 0.0), (-40.0, 0.0)], 200.0);
     let block = plate(&[(0.0, 0.0), (10.0, 0.0), (10.0, 60.0), (0.0, 60.0)]);
-    let a = -(1.0_f64 / 30.0).atan();
-    let (c, s) = (a.cos(), a.sin());
+    let a = -(1.0_f64 / 30.0).det_atan();
+    let (c, s) = (a.det_cos(), a.det_sin());
     let tilted = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(c, 0.0, -s), y: Vec3::new(0.0, 1.0, 0.0) };
     let wedge = Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(13.0, -5.0), Vec2::new(-5.0, 13.0)]);
     let wedge = extrude_planar_regions(&tilted, &[Region2 { outer: wedge, holes: Vec::new() }], -10.0, 140.0).unwrap();
     let stem = boolean(&block, &wedge, BoolOp::Cut).unwrap().unwrap();
-    let bevel: Vec<usize> = (0..stem.record().faces.len())
+    let bevel: Vec<usize> = (0..stem.try_record().unwrap().faces.len())
         .filter(|&f| stem.face_plane_normal(f).unwrap().is_some_and(|n| n.value[0] < -0.5 && n.value[1] < -0.5))
         .collect();
     assert_eq!(bevel.len(), 1, "{bevel:?}");
