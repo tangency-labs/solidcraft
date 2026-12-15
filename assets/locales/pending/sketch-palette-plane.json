@@ -1,34 +1,34 @@
 {
   "ar": {
-    "sketch_panel.change_plane_confirm": "هل تريد إنهاء تحرير هذا الرسم لاختيار مستوى آخر؟ يمكنك معاينة المستوى الجديد قبل تطبيقه.",
+    "sketch_panel.change_plane_confirm": "هل تريد إنهاء الرسم لاختيار مستوى آخر؟",
     "sketch_panel.change_plane_tip": "{plane} · انقر لاختيار مستوى آخر للرسم"
   },
   "de": {
-    "sketch_panel.change_plane_confirm": "Skizzenbearbeitung beenden und eine andere Ebene wählen? Vor dem Anwenden können Sie die neue Ebene in der Vorschau prüfen.",
+    "sketch_panel.change_plane_confirm": "Skizze beenden und andere Ebene wählen?",
     "sketch_panel.change_plane_tip": "{plane} · Klicken, um eine andere Skizzenebene zu wählen"
   },
   "en": {
-    "sketch_panel.change_plane_confirm": "Finish editing this sketch to choose another plane? You can preview the new plane before applying it.",
+    "sketch_panel.change_plane_confirm": "Finish sketch to choose another plane?",
     "sketch_panel.change_plane_tip": "{plane} · Click to choose another sketch plane"
   },
   "he": {
-    "sketch_panel.change_plane_confirm": "לסיים את עריכת הסקיצה כדי לבחור מישור אחר? אפשר לצפות בתצוגה מקדימה של המישור החדש לפני החלתו.",
+    "sketch_panel.change_plane_confirm": "לסיים את הסקיצה כדי לבחור מישור אחר?",
     "sketch_panel.change_plane_tip": "{plane} · יש ללחוץ כדי לבחור מישור אחר לסקיצה"
   },
   "ja": {
-    "sketch_panel.change_plane_confirm": "スケッチの編集を終了して別の平面を選択しますか？適用する前に新しい平面をプレビューできます。",
+    "sketch_panel.change_plane_confirm": "スケッチを終了して別の平面を選択しますか？",
     "sketch_panel.change_plane_tip": "{plane} · クリックして別のスケッチ平面を選択"
   },
   "ko": {
-    "sketch_panel.change_plane_confirm": "스케치 편집을 마치고 다른 평면을 선택하시겠습니까? 적용하기 전에 새 평면을 미리 볼 수 있습니다.",
+    "sketch_panel.change_plane_confirm": "스케치를 마치고 다른 평면을 선택하시겠습니까?",
     "sketch_panel.change_plane_tip": "{plane} · 다른 스케치 평면을 선택하려면 클릭하세요"
   },
   "vi": {
-    "sketch_panel.change_plane_confirm": "Kết thúc chỉnh sửa phác thảo để chọn mặt phẳng khác? Bạn có thể xem trước mặt phẳng mới trước khi áp dụng.",
+    "sketch_panel.change_plane_confirm": "Kết thúc phác thảo để chọn mặt phẳng khác?",
     "sketch_panel.change_plane_tip": "{plane} · Nhấp để chọn mặt phẳng phác thảo khác"
   },
   "zh": {
-    "sketch_panel.change_plane_confirm": "要结束编辑此草图并选择其他平面吗？可以在应用前预览新平面。",
+    "sketch_panel.change_plane_confirm": "要结束草图并选择其他平面吗？",
     "sketch_panel.change_plane_tip": "{plane} · 点击选择其他草图平面"
   }
 }
