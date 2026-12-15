@@ -2203,6 +2203,7 @@ pub fn is_inner_shell_of(
     let mut smp_pv: Vec<Vec3> = Vec::new();
     let mut ii = 0;
     while ii < cnt && !found_solution {
+        k.check_cancelled(OP_ISO)?;
         // sPV[0,2,4,...] = point to start ray for each SmpPoint,
         // sPV[1,3,5,...] = direction to run ray for each SmpPoint
         if is_fu_shell {
