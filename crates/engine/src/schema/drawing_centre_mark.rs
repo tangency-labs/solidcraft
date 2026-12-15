@@ -145,7 +145,7 @@ pub struct StyleParams {
     #[serde(default)]
     pub break_mm: Option<f64>,
     /// What of a dimension breaks a centre mark or line: `text_and_lines` (the default) or `text`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "breaks_schema")]
     pub breaks: Option<CentreBreaks>,
     /// Whether every other annotation that carries text breaks a centre mark or line too, as a
