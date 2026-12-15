@@ -1738,9 +1738,11 @@ fn foot_on(line: ([f64; 2], [f64; 2]), m: [f64; 2]) -> [f64; 2] {
 /// edge's is `R_e`, so its ends are `C_e |r_i| / R_e` apart for the edge's chord `C_e`.
 /// The rail whose ends come within the resolution (two of the solver's approximation
 /// tolerances, `2 tol`: its two end vertices would be one) without closing to a point
-/// cannot be represented: it is reported with the size that builds. The spine point is
-/// where the faces' offsets by the ball meet in that half-plane, and the rail point its
-/// foot on the face, in closed form; each moves linearly with the ball's radius `t`, so
+/// cannot be represented: it is reported with the size that builds, unless the part's own
+/// tolerance makes its ends one vertex and the round puts it on the axis (below). The spine
+/// point is where the faces' offsets by the ball meet in that half-plane, and the rail
+/// point its foot on the face, in closed form; each moves linearly with the ball's
+/// radius `t`, so
 /// `r_i(t) = R_e + t (r_i - R_e) / d` for the solver's radius `d`, and the rail closes
 /// to a point at `t0 = -R_e / g` (`g` that slope) and leaves the resolution at
 /// `r_i(t) = 2 tol R_e / C_e`. A rail at a point to rounding (`|r_i| <= EFF_ZERO (1 +
