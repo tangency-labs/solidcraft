@@ -3105,6 +3105,8 @@ fn associative_trace_follows_parametric_study_and_warns_when_broken() {
 /// What a kept trace reads is gathered along the joints from its part, a pass for each link of a
 /// chain: whether a joint's end is grounded is looked up, not searched for through the design on
 /// every pass. A trace at the end of a chain of 3,000 hinges took 19 s for each refresh.
+/// The time is the thread's CPU time: beside 80 busy processes the gathering's wall-clock time
+/// passed the bound in 3 runs of 3, with the work unchanged.
 #[test]
 fn a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_second() {
     let mut s = Session::default();
@@ -3159,7 +3161,7 @@ fn a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_seco
         samples: None,
         seeds: Vec::new(),
     };
-    let started = std::time::Instant::now();
+    let started = solidcraft_testkit::CpuClock::start();
     let (occurrences, joints) = super::associative::graph(&s, &trace);
     let took = started.elapsed();
     // Every lid, the base the first hinge holds it to, and every hinge.
@@ -3988,6 +3990,91 @@ fn route_check_judges_each_pose_on_its_own_spans() {
     assert_eq!(samples[1]["span"], 1, "{checked}");
     assert!((samples[1]["deficit_mm"].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6, "{checked}");
     assert!(checked["rounded"].get("length").is_none(), "{checked}");
+}
+
+/// `routed_mm` is the cable along the path the route lays, bends included, beside the anchor
+/// polyline `lengths_mm`: two 10 mm legs rounded at R5 lay 10 + 5π/2 of cable where the
+/// polyline is 20, and a pose whose arcs do not fit lays none.
+#[test]
+fn route_check_gives_the_routed_length_of_a_rounded_route() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [0, 0, 0]},
+                {"occurrence": "A", "point": [10, 0, 0], "round": true},
+                {"occurrence": "A", "point": [10, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let expected = 10.0 + 5.0 * std::f64::consts::PI / 2.0;
+    let routed = checked["routed_mm"].as_array().expect("routed_mm at every sample");
+    assert_eq!(routed.len(), 2, "{checked}");
+    for length in routed {
+        assert!((length.as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-9, "{checked}");
+    }
+    assert_eq!(checked["lengths_mm"], json!([20.0, 20.0]));
+
+    // The pose whose outgoing leg is too short for its arc has no routed length.
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({
+            "anchors": [
+                {"occurrence": "A", "point": [-10.6, -10.8, 0]},
+                {"occurrence": "A", "point": [-10.6, -0.8, 0], "round": true},
+                {"occurrence": "B", "point": [0, 10, 0]}
+            ],
+            "radius": 5,
+            "joint": "Turn", "from": 0, "to": 90, "samples": 2
+        }),
+    );
+    let fits = checked["rounded"]["samples"][0]["length_mm"].as_f64().expect("the first pose fits");
+    assert_eq!(checked["routed_mm"], json!([fits, null]), "{checked}");
+}
+
+/// A route with lengths lays the cable its shape solves: `routed_mm` is that cable's length at
+/// each pose it solves, not the anchors' chord, and `null` where the cable is too short.
+#[test]
+fn route_check_gives_the_routed_length_of_a_cable_of_set_length() {
+    let mut s = lid();
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 120}));
+    let open = json!([
+        {"occurrence": "Lid", "point": [0.0, 30.0 * (-0.5) - 6.0 * 0.75f64.sqrt(), 30.0 * 0.75f64.sqrt() + 6.0 * (-0.5)]},
+        {"occurrence": "Base", "point": [10, -25, -6]}
+    ]);
+    let made = run(&mut s, "route.create", json!({"anchors": open, "lengths": [45.0]}));
+    let checked = run(&mut s, "route.check", json!({"route": made["route"], "joint": "Hinge", "from": 120, "to": 0, "samples": 13}));
+    let samples = checked["shape"]["samples"].as_array().unwrap();
+    let routed = checked["routed_mm"].as_array().expect("routed_mm at every sample");
+    assert_eq!(routed.len(), samples.len(), "{checked}");
+    assert!(checked["lengths_mm"][0].as_f64().is_some_and(|chord| chord < 40.0), "{checked}");
+    for (sample, length) in samples.iter().zip(routed) {
+        if sample["result"] == "solved" {
+            assert!((length.as_f64().unwrap_or(f64::NAN) - 45.0).abs() < 1e-6, "{checked}");
+        } else {
+            assert!(length.is_null(), "{checked}");
+        }
+    }
+    assert!(samples.iter().any(|k| k["result"] == "too_short"), "{checked}");
+}
+
+/// Without lengths or rounded corners the route's path is its polyline: `routed_mm` is
+/// `lengths_mm`, sample by sample.
+#[test]
+fn route_check_gives_the_polyline_as_the_routed_length_of_a_plain_route() {
+    let mut s = arm();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}], "joint": "Turn", "from": 0, "to": 360, "samples": 5}),
+    );
+    assert_eq!(checked["routed_mm"], checked["lengths_mm"], "{checked}");
+    assert_eq!(checked["routed_mm"].as_array().map(Vec::len), Some(5), "{checked}");
 }
 
 /// `round` on an end of the route, or on a corner with no radius to round at, is refused
@@ -5982,4 +6069,99 @@ fn a_cable_body_builds_at_a_pose_between_poses_that_build() {
         let made = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap().volume;
         assert!((made - volume).abs() < 1e-3 * volume, "{angle}°: volume {made} against {volume}");
     }
+}
+
+/// #30145 review: `model_threads` exports a scratch copy of the design, and a scratch copy drops
+/// the frame a previewed study shows for an ordinary joint (`Session::drag_preview`); the copy is
+/// given that frame's moves, so the file with `model_threads` is the plain export's, with the lid
+/// turned. Once a step is applied at rest the file differs, so the turned lid is really in it.
+#[test]
+fn an_export_with_model_threads_writes_a_previewed_joints_placement() {
+    let mut s = hinged_plates(0.0);
+    run(&mut s, "motion.study", json!({"name": "Turn", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 90]]}]}));
+    let r = run(&mut s, "motion.play", json!({"study": "Turn", "step": 10, "preview": true}));
+    assert_eq!(r["moved"], true, "{r}");
+    assert!(!s.drag_moves().is_empty(), "the preview shows its turn as a frame of moves");
+    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-motion-threads-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The triangles: the 80-byte header of an STL differs between any two exports.
+    let stl = |s: &mut Session, file: &str, threads: bool| {
+        let path = dir.join(file);
+        let mut p = json!({"path": path.to_string_lossy()});
+        if threads && let Some(m) = p.as_object_mut() {
+            m.insert("model_threads".into(), json!("all"));
+        }
+        let reply = run(s, "file.export", p);
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{file}: {e}"));
+        (bytes.get(80..).unwrap_or_default().to_vec(), reply)
+    };
+    let (plain, _) = stl(&mut s, "plain.stl", false);
+    let (threaded, reply) = stl(&mut s, "threaded.stl", true);
+    assert_eq!(reply["modelled_threads"], json!(0), "{reply}");
+    assert!(plain == threaded, "the file with model_threads shows the previewed turn");
+    run(&mut s, "motion.play", json!({"study": "Turn", "step": 0}));
+    let (rest, _) = stl(&mut s, "rest.stl", true);
+    assert!(rest != threaded, "the preview's turn changes the file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Showing an exploded view and leaving it keeps the moves not captured yet: they are the
+/// user's work, not the view's. A view that would move such a part is refused.
+#[test]
+fn explode_show_keeps_moves_not_captured() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (b, c) = (occ(&s, "B"), occ(&s, "C"));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.create", json!({"name": "Lift C", "moves": [{"occurrence": "C", "translate": [0, 0, 20]}]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [0, 7, 0], "capture": false}));
+    let moved = s.pending_moves[&c];
+    for _ in 0..2 {
+        // A view of another part is shown beside the move, and leaving it leaves the move.
+        run(&mut s, "explode.show", json!({"view": "Apart"}));
+        assert_eq!(s.pending_moves.get(&c), Some(&moved));
+        assert!(s.pending_moves.contains_key(&b) && s.moved_uncaptured());
+        run(&mut s, "explode.show", json!({"view": "none"}));
+        assert_eq!(s.pending_moves.iter().collect::<Vec<_>>(), vec![(&c, &moved)]);
+    }
+    let e = s.execute("explode.show", &json!({"view": "Lift C"})).unwrap_err().to_string();
+    assert!(e.contains("C:1 moved and not captured yet"), "{e}");
+    assert_eq!(s.pending_moves.get(&c), Some(&moved));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "explode.show", json!({"view": "Lift C"}));
+    run(&mut s, "explode.show", json!({}));
+    assert!(s.pending_moves.is_empty() && !s.moved_uncaptured());
+}
+
+/// What a view put there is told by the view, not by its numbers: a move by the same
+/// translation a saved view gives is still the user's. Undo keeps telling the two apart.
+#[test]
+fn explode_show_keeps_a_move_equal_to_a_saved_views() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let c = occ(&s, "C");
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.create", json!({"name": "Lift C", "moves": [{"occurrence": "C", "translate": [0, 0, 20]}]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [0, 0, 20], "capture": false}));
+    let moved = s.pending_moves.clone();
+    run(&mut s, "explode.show", json!({"view": "none"}));
+    assert_eq!(s.pending_moves, moved);
+    let e = s.execute("explode.show", &json!({"view": "Lift C"})).unwrap_err().to_string();
+    assert!(e.contains("C:1 moved and not captured yet"), "{e}");
+    assert_eq!(s.pending_moves, moved);
+    // Undo to a shown view with the move beside it: hiding the view leaves the move alone.
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    let both = s.pending_moves.clone();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [90, 0, 0]}));
+    run(&mut s, "explode.show", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.pending_moves, both);
+    let save = s.execute("file.save_as", &json!({"path": std::env::temp_dir().join("sc-explode-own.sc").to_string_lossy()})).unwrap_err().to_string();
+    assert!(save.contains("C:1 moved") && !save.contains("B:1"), "{save}");
+    run(&mut s, "explode.show", json!({}));
+    assert_eq!(s.pending_moves, moved);
 }

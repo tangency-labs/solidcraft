@@ -108,6 +108,12 @@ pub struct View {
     /// Its own presentation breaks, never inherited by a view projected from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaks: Option<ViewBreaks>,
+    /// What the person named it (#24734): one line of at most [`MAX_VIEW_NAME_BYTES`], shown
+    /// wherever the app names the view, in place of the name it would get. Empty: none. A label it
+    /// shows prints it as its name line, unless the label has a name line of its own
+    /// ([`ViewLabel::name`]); a view with no label prints it nowhere.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
 }
 
 /// Parallel breaks owned by one view. Coordinates are absolute model millimetres on its
@@ -168,6 +174,9 @@ pub struct AutoMarks {
     pub exclude: Vec<ModelEdge>,
 }
 
+/// The most bytes a view's name has, as a sheet's name has.
+pub const MAX_VIEW_NAME_BYTES: usize = super::MAX_NAME_BYTES;
+
 /// The most letters a view's letter has: `ZZZ` is the last one given.
 pub const MAX_LETTERS: usize = 3;
 /// What a new label prints before its letter: English capitals, as a new parts list's headings are,
@@ -190,7 +199,7 @@ pub struct ViewLabel {
     pub words: String,
     /// What it prints before its scale, [`SCALE_WORDS`] when made.
     pub scale_words: String,
-    /// A name, on a line of its own under its letter's; empty: none.
+    /// A name, on a line of its own under its letter's; empty: its view's name ([`View::name`]), if any.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
@@ -584,7 +593,7 @@ pub struct Cut {
 pub struct ResolvedView {
     pub source: u64,
     pub basis: Plane,
-    /// A section view's cut: none for any other view.
+    /// A section view's cut, which a detail of it keeps too: none for any other view.
     pub cut: Option<Cut>,
     pub scale: Setting<Scale>,
     pub visual_style: Setting<VisualStyle>,
@@ -930,6 +939,8 @@ impl Drawing {
         view.settings.pose.as_ref().map_or(Ok(()), check_pose)?;
         view.settings.overlays.as_deref().map_or(Ok(()), check_overlays)?;
         self.check_view_breaks(view)?;
+        let name = view.name.len() <= MAX_VIEW_NAME_BYTES && !view.name.chars().any(char::is_control) && view.name.trim() == view.name;
+        require(name, || format!("its name is one line of at most {MAX_VIEW_NAME_BYTES} bytes, with no space at either end"))?;
         if let Some(label) = &view.label {
             let letter = (1..=MAX_LETTERS).contains(&label.letter.len()) && label.letter.bytes().all(|b| b.is_ascii_uppercase());
             require(letter, || "its letter is one to three capital letters A to Z".into())?;
@@ -961,8 +972,7 @@ impl Drawing {
             }
             ViewKind::Section { parent, .. } => {
                 self.chain_of(view.id)?;
-                self.can_project_from(*parent)?;
-                self.drawn_on_unturned(*parent)?;
+                self.can_section(*parent)?;
                 require(matches!(view.place, ViewPlace::At(_)), || "a section view is placed at a point: it has no side to line up on".into())
             }
             ViewKind::Pictorial { parent, axonometry, .. } => {
@@ -1074,11 +1084,16 @@ impl Drawing {
     }
 
     /// Whether a detail view can be made of view `parent`: one a view can be made from
-    /// ([`Self::can_project_from`]), but not a section view yet, whose cut a detail doesn't keep.
+    /// ([`Self::can_project_from`]). A detail of a section view keeps its cut ([`Self::resolve_view`]).
     pub fn can_detail(&self, parent: u64) -> Result<()> {
+        self.can_project_from(parent)
+    }
+
+    /// Whether a section view can be made of view `parent`: one a view can be made from
+    /// ([`Self::can_project_from`]), but not a turned view yet, on whose paper its line is drawn.
+    pub fn can_section(&self, parent: u64) -> Result<()> {
         self.can_project_from(parent)?;
-        let section = matches!(self.view(parent).map(|view| &view.kind), Some(ViewKind::Section { .. }));
-        require(!section, || "not supported yet: a detail of a section view".into())
+        self.drawn_on_unturned(parent)
     }
 
     /// Whether a section, auxiliary, looking or detail view can be made from view `parent`: its cutting line,
@@ -1102,7 +1117,7 @@ impl Drawing {
     /// View `id` as it draws: its base view's source, its basis turned down its chain of parents
     /// ([`Beside::basis`] and [`auxiliary_basis`], in the drawing's projection; [`CuttingLine::basis`]
     /// at a section view), and each setting from the nearest view of the chain that sets it, then the
-    /// default. A section view also gives its cut. One rule for every reader of a view.
+    /// default. A section view, and a detail of one, also gives its cut. One rule for every reader of a view.
     pub fn resolve_view(&self, id: u64) -> Result<ResolvedView> {
         let chain = self.chain_of(id)?;
         let (source, mut basis, flat) = match chain.last().map(|end| &end.kind) {
@@ -1113,6 +1128,12 @@ impl Drawing {
         };
         let mut cut = None;
         let mut detail = None;
+        // A detail draws a region of its parent as the parent draws it, so a detail of a section view
+        // keeps the section's cut (#30348).
+        let detailed = match chain.first().map(|view| &view.kind) {
+            Some(ViewKind::Detail { parent, .. }) => Some(*parent),
+            _ => None,
+        };
         for view in chain.iter().rev() {
             match &view.kind {
                 ViewKind::Base { .. } | ViewKind::Flat { .. } => {}
@@ -1125,8 +1146,8 @@ impl Drawing {
                 ViewKind::Section { line, .. } => {
                     let parent = basis;
                     basis = line.basis(&parent)?;
-                    // Only the view itself is cut: a view projected from a section view isn't.
-                    cut = (view.id == id).then(|| Cut { line: line.clone(), parent });
+                    // Only the view itself and a detail of it are cut: a view projected from a section view isn't.
+                    cut = (view.id == id || detailed == Some(view.id)).then(|| Cut { line: line.clone(), parent });
                 }
                 ViewKind::Auxiliary { toward: [x, y], .. } => basis = auxiliary_basis(&basis, Vec2::new(*x, *y), self.projection)?,
                 ViewKind::Looking { look, .. } => basis = looking_basis(&basis, *look)?,
@@ -1272,7 +1293,7 @@ impl Drawing {
     }
 
     /// What view `id`'s label reads, a line for each part shown: its words and letter (`VIEW B`) and
-    /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name, then its scale
+    /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name (else the view's), then its scale
     /// when that isn't its sheet's ([`Drawing::sheet_scale`]), written as the sheet's scale field writes
     /// it (`SCALE 2:1`). A section is named by its cutting line, so its letter reads twice about a
     /// dash (`B-B`, #26386): the words a made label carries are not its name and print as none, and
@@ -1290,7 +1311,8 @@ impl Drawing {
                 (Some(letter), Some(turn)) => Some(format!("{letter} {turn}")),
                 (letter, turn) => letter.or(turn),
             },
-            Some(label.name.clone()).filter(|name| !name.is_empty()),
+            // The label's own name line, else the view's name (#24734).
+            [&label.name, &view.name].into_iter().find(|name| !name.is_empty()).cloned(),
             scale.filter(|_| label.show_scale).map(|scale| after(&label.scale_words, scale.to_string())),
         ]
         .into_iter()

@@ -263,6 +263,7 @@
   "prefs.zoom_toward_cursor": "Zoom, toward the cursor",
   "sketch.symmetry_lines_mirrored": "The ends of the two lines cannot mirror, so the lines are mirrored and their ends stay free to slide along them",
   "sketch.tangent_handles_needed": "To bend the two-point spline `{spline}`, select it and drag a tangent handle or run `sketch.spline.handles`. Then apply Tangent again.",
+  "timeline.redefine_missing_transfer_body": "Editing `{feature}` would remove body `{body}`, which body transfer `{transfer}` needs. Suppress or delete the transfer first, or keep the body when you edit.",
   "ui.axes": "Axes",
   "ui.colour_vision": "Color vision",
   "ui.colour_vision_bends": "Bends",
