@@ -1526,17 +1526,30 @@ const MAX_NETWORK_CURVES: usize = solidcraft_kernel::MAX_NETWORK_CURVES;
 /// (the first and third one way, the second and fourth the other); three collapse the side
 /// opposite the first curve to the corner where the other two meet.
 fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
-    let mut chains: Vec<Vec<Seg2>> = Vec::with_capacity(curves.len());
+    // Each side with the curve that names it.
+    let mut sides: Vec<(&String, Vec<Seg2>)> = Vec::with_capacity(curves.len());
     for id in curves {
         let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("sketch curve `{id}`")))?;
         let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
         if segs.is_empty() {
             return Err(DocError::Invalid(format!("curve `{id}` has no geometry to build on")));
         }
-        chains.push(segs);
+        sides.push((id, segs));
+    }
+    // More than four: a side a Break cut into pieces is one side still.
+    while sides.len() > 4 {
+        let found = sides.windows(2).position(|w| match w {
+            [(_, a), (_, b)] => a.last().zip(b.first()).is_some_and(|(a, b)| carries_on(a, b)),
+            _ => false,
+        });
+        let Some(i) = found else { break };
+        let (_, next) = sides.remove(i + 1);
+        if let Some((_, segs)) = sides.get_mut(i) {
+            segs.extend(next);
+        }
     }
     let side = |k: usize| -> Result<kernel::BoundaryCurve<'static>> {
-        let (Some(id), Some(segs)) = (curves.get(k), chains.get(k)) else { return Err(DocError::Invalid("a boundary curve is missing".into())) };
+        let Some((id, segs)) = sides.get(k) else { return Err(DocError::Invalid("a boundary curve is missing".into())) };
         Ok(kernel::BoundaryCurve {
             label: format!("curve `{id}`"),
             source: kernel::CurveSource::Sketch { plane: ss.plane, segs: segs.clone() },
@@ -1544,12 +1557,12 @@ fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
             strength: 1.0,
         })
     };
-    match curves.len() {
+    match sides.len() {
         4 => Ok(kernel::boundary_surface(&[side(0)?, side(2)?], &[side(1)?, side(3)?])?),
         3 => {
             // The corner the second and third curves share, whichever way each was drawn.
             let ends = |k: usize| -> Option<[Vec2; 2]> {
-                let c = chains.get(k)?;
+                let (_, c) = sides.get(k)?;
                 Some([c.first()?.start(), c.last()?.end()])
             };
             let (Some(b), Some(c)) = (ends(1), ends(2)) else { return Err(DocError::Invalid("a boundary curve is missing".into())) };
@@ -1570,6 +1583,16 @@ fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
             Ok(kernel::boundary_surface(&[side(0)?, apex], &[side(1)?, side(2)?])?)
         }
         _ => Err(DocError::Invalid("a loop patch takes three or four curves".into())),
+    }
+}
+
+/// `b` carries on from the end of `a` along the same line or the same circle.
+fn carries_on(a: &Seg2, b: &Seg2) -> bool {
+    match (a, b) {
+        (Seg2::Arc { center: c, radius: r, sweep: s, .. }, Seg2::Arc { center: d, radius: q, sweep: t, .. }) => {
+            c.dist(*d) <= 1e-9 && (r - q).abs() <= 1e-9 && s * t > 0.0 && chain_ends_meet(a.end(), b.start())
+        }
+        _ => cad_geom::numbered::continues_straight(a, b),
     }
 }
 
