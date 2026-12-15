@@ -4692,7 +4692,12 @@ fn move_placements(s: &mut Session, p: &Value, plan: crate::frames::PlacementMov
     if !plan.bodies.is_empty() {
         let mut rest = p.clone();
         rest["bodies"] = json!(plan.bodies);
-        out["bodies"] = move_body_feature(s, &rest)?;
+        out["bodies"] = if let Some(moves) = crate::frames::split_move(s, &rest)? {
+            move_split(s, &moves)?
+        } else {
+            let local = crate::frames::to_local(s, "solid.move", &rest)?.unwrap_or(rest);
+            move_body_feature(s, &local)?
+        };
     }
     Ok(out)
 }

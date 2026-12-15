@@ -2531,10 +2531,20 @@ pub(crate) fn placements_moved_for_bodies(s: &Session, names: &[&str]) -> Option
         return None;
     }
     let listed_names: std::collections::HashSet<&str> = listed.iter().map(|f| f.0.as_str()).collect();
+    let all_under_listed = |prefix: &[u64]| frames.iter().filter(|f| f.3.starts_with(prefix)).all(|f| listed_names.contains(f.0.as_str()));
     let mut paths: Vec<Vec<u64>> = Vec::new();
     let mut bodies = Vec::new();
-    for (world, _, _, path, _) in listed {
+    for (world, src, comp, path, _) in &listed {
         if path.is_empty() {
+            bodies.push(world.clone());
+            continue;
+        }
+        let is_repeated = listed.iter().any(|b| b.1 == *src && b.2 == *comp && b.3 != *path);
+        // Do not route a non-repeated body through its placement when that placement also holds
+        // unselected bodies (e.g. a holding assembly's own body listed alongside only a subset of
+        // its repeated children): moving that ancestor placement would prune the children and move
+        // unselected parts too (#33161).
+        if !is_repeated && !all_under_listed(path) {
             bodies.push(world.clone());
             continue;
         }
@@ -2542,10 +2552,7 @@ pub(crate) fn placements_moved_for_bodies(s: &Session, names: &[&str]) -> Option
         // every body placed under that ancestor was listed: otherwise lifting would silently
         // move unselected bodies of the holding assembly or linked subassembly (#33161).
         let mut k = path.len();
-        while k > 1
-            && path.get(k - 1).is_some_and(|o| s.held_by_rigid_group(*o).is_some())
-            && frames.iter().filter(|f| f.3.starts_with(&path[..k - 1])).all(|f| listed_names.contains(f.0.as_str()))
-        {
+        while k > 1 && path.get(k - 1).is_some_and(|o| s.held_by_rigid_group(*o).is_some()) && all_under_listed(&path[..k - 1]) {
             k -= 1;
         }
         let target = path[..k].to_vec();

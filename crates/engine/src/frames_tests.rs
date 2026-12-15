@@ -3043,6 +3043,41 @@ fn moving_a_subset_of_repeated_placements_in_a_linked_subassembly_refuses_withou
     assert!(near(world_bbox(&parent, &frame_name).0, frame_before.0), "linked subassembly must not move");
 }
 
+/// #33161: selecting the holding assembly's own body (`Frame`) together with only two of three
+/// repeated children must NOT route `Frame` as `[Asm:1]` and prune/move the unselected third child.
+#[test]
+fn moving_parent_body_and_subset_of_repeated_children_does_not_move_unselected_child() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Asm"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Enclosure", "parent": "Asm"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "BoxBody"}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": "Enclosure:1", "translate": [50, 0, 0]}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": "Enclosure:1", "translate": [100, 0, 0]}));
+    run(&mut s, "joint.rigid_group", json!({"occurrences": ["Asm:1", "Enclosure:1", "Enclosure:2", "Enclosure:3"]}));
+
+    let box_names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).filter(|n| n.starts_with("BoxBody")).collect();
+    assert_eq!(box_names.len(), 3, "{box_names:?}");
+    let frame_before = world_bbox(&s, "Frame");
+    let unselected = &box_names[2];
+    let unselected_before = world_bbox(&s, unselected);
+
+    // Rigid group holds all three boxes: selecting Frame + 2 boxes refuses without moving box 3.
+    let partial = vec!["Frame".to_string(), box_names[0].clone(), box_names[1].clone()];
+    let err = s
+        .execute("solid.move", &json!({"bodies": partial, "translate": [0, 0, 80]}))
+        .expect_err("Frame + 2 of 3 rigid-group children must refuse instead of moving unselected child");
+    assert!(err.to_string().contains("rigid group"), "expected rigid group refusal, got: {err}");
+    assert!(near(world_bbox(&s, "Frame").0, frame_before.0), "Frame must stay put on refusal");
+    assert!(near(world_bbox(&s, unselected).0, unselected_before.0), "unselected 3rd box must stay put");
+
+    // Unlock the rigid group: now Frame + 2 boxes move while the unselected 3rd box stays put.
+    run(&mut s, "component.unlock", json!({"component": "Asm"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Frame", box_names[0].clone(), box_names[1].clone()], "translate": [0, 0, 80]}));
+    assert!(near(world_bbox(&s, "Frame").0, frame_before.0 + Vec3::new(0.0, 0.0, 80.0)), "Frame moved");
+    assert!(near(world_bbox(&s, unselected).0, unselected_before.0), "unselected 3rd box still untouched");
+}
+
 /// Surface Trim on a part moved and turned, with the part, the root or another component active,
 /// the moves captured or not: the points to keep and a cutting plane are read where the part is
 /// shown. A 20 x 10 floor (XY, x -10…10) and a 10 x 20 wall (YZ, z -10…10) cut by each other keep
