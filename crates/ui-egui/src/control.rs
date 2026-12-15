@@ -5730,7 +5730,13 @@ pub(crate) mod tests {
         assert!(same(&mut app, "the Section Analysis dialog's preview") != plain);
         app.dialog = None;
         // A Thickness analysis is drawn on the window's thread, which shows only what is measured.
-        app.session.analysis = Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 1.0, max: None });
+        app.session.analysis = Some(solidcraft_engine::SurfaceAnalysis::Thickness {
+            min: 1.0,
+            max: None,
+            method: solidcraft_engine::ThicknessMethod::Ray,
+            focus: false,
+            edge_margin: 0.0,
+        });
         assert!(ui_render_beside(&mut app, &req).is_none());
     }
 
