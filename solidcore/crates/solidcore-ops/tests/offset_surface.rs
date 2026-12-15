@@ -847,14 +847,31 @@ fn issue_32412_offset_face_ball_pocket_and_cavity_breakthrough() {
                         failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
                     }
                     // Follow-up slot cut along the side wall (y in [13.9, 14.1]) must succeed
-                    // on the broken-through pocket R3.8 d=-0.4.
+                    // on the broken-through pocket R3.8 d=-0.4 and remove the exact trimmed slice.
                     if label == "pocket R3.8 d=-0.4" {
+                        let b_slot_ref = make_box([-22.5, -14.0, 0.0], [45.0, 27.9, 22.0]).unwrap();
+                        let s_slot_ref = make_sphere([9.0, 10.0, 20.0], r_final).unwrap();
+                        let want_cut = boolean(b_slot_ref, s_slot_ref, BooleanOp::Subtract)
+                            .unwrap()
+                            .unwrap()
+                            .volume(1e-7)
+                            .unwrap();
                         let slot = make_box([-25.0, 13.9, -1.0], [50.0, 0.2, 24.0]).unwrap();
                         match boolean(body, slot, BooleanOp::Subtract) {
                             Ok(Some(cut)) => {
                                 let cut = rt(&cut);
                                 let cut_report = cut.check(CheckLevel::All).unwrap();
-                                if !cut_report.is_valid() {
+                                if cut_report.is_valid() {
+                                    let cut_vol = cut.volume(1e-7).unwrap();
+                                    if !cut_vol.is_finite()
+                                        || (cut_vol - want_cut).abs() > 1e-4
+                                        || cut_vol >= got - 50.0
+                                    {
+                                        failures.push(format!(
+                                            "{label} slot cut vol={cut_vol:.6} vs want={want_cut:.6} (before={got:.6})"
+                                        ));
+                                    }
+                                } else {
                                     failures.push(format!(
                                         "{label} slot cut invalid: {}",
                                         cut_report.text

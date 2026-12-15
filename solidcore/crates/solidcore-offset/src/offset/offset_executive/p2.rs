@@ -2903,16 +2903,11 @@ impl OffsetExecutive {
             let (material, has_winding) = if !select
                 && self.operation() == OffsetOperation::LocalOperation
             {
-                let winding = if breakthrough {
-                    let kept =
-                        super::breakthrough::material_regions_by_winding(&result, notifications)?;
+                if breakthrough {
+                    let winding =
+                        super::breakthrough::material_regions_by_winding(&result, notifications);
                     super::breakthrough::clear_void_side_orientations(&result, notifications)?;
-                    kept
-                } else {
-                    None
-                };
-                if let Some(kept) = winding {
-                    (kept, true)
+                    (winding?, true)
                 } else {
                     let alt = crate::topology::brep::p5::alternating_void_flags(&result)?
                         .filter(|flags| flags.values().filter(|&&v| v).count() > 1)
@@ -2939,18 +2934,23 @@ impl OffsetExecutive {
             // MakeManifold exists in p5, but its remaining metadata/topology
             // adapters must still propagate Unported even though native ignores
             // ordinary errors. Do not turn that partial path into empty success.
-            if has_winding && material.is_empty() {
-                // Every region ended with winding <= 0 (no surviving material): let
-                // `make_manifold` return its typed `NoRegionsToKeepGiven` refusal.
+            let manifold_ok = if has_winding {
+                // On the breakthrough winding path, propagate every `make_manifold` error
+                // (empty material selection as `NoRegionsToKeepGiven`, or any extraction
+                // failure on a nonempty selection) so region labelling runs only after
+                // extraction succeeds.
                 crate::topology::brep::p5::make_manifold(kernel, &mut result, keep, false)?;
-            } else if crate::error::ignored(crate::topology::brep::p5::make_manifold(
-                kernel,
-                &mut result,
-                keep,
-                false,
-            ))?
-            .is_some()
-            {
+                true
+            } else {
+                crate::error::ignored(crate::topology::brep::p5::make_manifold(
+                    kernel,
+                    &mut result,
+                    keep,
+                    false,
+                ))?
+                .is_some()
+            };
+            if manifold_ok {
                 if bp1::regions(&result, None)?.len() > 1 {
                     let previous = result.editing_enabled();
                     result.set_editing_enabled(false);

@@ -11,7 +11,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::{ignored, EntityRef, Result};
+use crate::error::offset::OffsetFailure;
+use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, Behavior};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::vector2d::Point2;
@@ -32,6 +33,9 @@ use crate::topology::{Brep, FaceId, RegionId};
 
 use super::p1::OffsetExecutive;
 use super::p2::OffsetNotifications;
+
+const OP_DETECT: &str = "offset::offset_executive::breakthrough::detect_breakthrough";
+const OP_WINDING: &str = "offset::offset_executive::breakthrough::material_regions_by_winding";
 
 /// Whether any moved face in `exec.offset_brep()` transversally crosses the interior of a
 /// non-edge-adjacent face of the offset.
@@ -100,6 +104,7 @@ fn detect_breakthrough(
     let all_built = bp1::faces(built, None)?;
     let mut bboxes: BTreeMap<FaceId, Extent3d> = BTreeMap::new();
     for &f in &all_built {
+        kernel.check_cancelled(OP_DETECT)?;
         if let Some(bx) = ignored(face_bounding_box(kernel, built, f, false))? {
             bboxes.insert(f, bx);
         }
@@ -107,9 +112,11 @@ fn detect_breakthrough(
 
     let tol = original.tolerance().max(built.tolerance());
     for &m in &moved_offset {
+        kernel.check_cancelled(OP_DETECT)?;
         let Some(bm) = bboxes.get(&m) else { continue };
         let orig_ms = orig_of.get(&m).map_or(&[][..], Vec::as_slice);
         for &u in &all_built {
+            kernel.check_cancelled(OP_DETECT)?;
             if u == m || (moved_offset.contains(&u) && u < m) {
                 continue;
             }
@@ -319,69 +326,82 @@ pub(super) fn clear_void_side_orientations(
 
 /// Computes the exact integer winding number `W(R)` of every region of `result` from
 /// `infinite_region` (`W = 0`) using each face's carried [`ids::OFFSET_VOID_ORIENT`] tag, and
-/// returns the regions with `W(R) > 0` (material). Returns `Ok(None)` if any face lacks
-/// its tag, bounds one region on both sides, or gives conflicting winding numbers.
+/// returns the regions with `W(R) > 0` (material).
+///
+/// # Errors
+/// Returns [`OffsetFailure::BreakthroughWindingUnresolved`] naming the offending face if any
+/// face lacks its tag, bounds one region on both sides, or gives conflicting winding numbers.
 pub(super) fn material_regions_by_winding(
     result: &Brep,
     notifications: &OffsetNotifications<'_>,
-) -> Result<Option<Vec<RegionId>>> {
-    let Some(infinite) = result.infinite_region() else {
-        return Ok(None);
+) -> Result<Vec<RegionId>> {
+    material_regions_by_winding_in(
+        result,
+        notifications.attributes,
+        notifications.result_key_of,
+    )
+}
+
+fn material_regions_by_winding_in(
+    result: &Brep,
+    attributes: &crate::geom::attribute::AttributeStore,
+    result_key_of: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
+) -> Result<Vec<RegionId>> {
+    let unresolved = |face: Option<FaceId>| {
+        SolidError::offset(
+            OP_WINDING,
+            OffsetFailure::BreakthroughWindingUnresolved { face },
+        )
     };
-    let mut edges: BTreeMap<RegionId, Vec<(RegionId, i32)>> = BTreeMap::new();
+    let infinite = result.infinite_region().ok_or_else(|| unresolved(None))?;
+    let mut edges: BTreeMap<RegionId, Vec<(RegionId, i32, FaceId)>> = BTreeMap::new();
     for f in bp1::faces(result, None)? {
-        let key = (notifications.result_key_of)(EntityRef::Face(f)).key;
-        let Some(handle) = notifications
-            .attributes
+        let key = result_key_of(EntityRef::Face(f)).key;
+        let handle = attributes
             .find_attribute(key, ids::OFFSET_VOID_ORIENT)
-        else {
-            return Ok(None);
-        };
-        let Some(val) = notifications
-            .attributes
+            .ok_or_else(|| unresolved(Some(f)))?;
+        let val = attributes
             .get(handle)
             .and_then(Attribute::long_value)
-        else {
-            return Ok(None);
-        };
+            .ok_or_else(|| unresolved(Some(f)))?;
         let void_orient = if val > 0 {
             OrientType::Same
         } else {
             OrientType::Opposite
         };
         let (Some(fu_a), Some(fu_b)) = face_p2::faceuses(result, f)? else {
-            return Ok(None);
+            return Err(unresolved(Some(f)));
         };
         let (Some(sh_a), Some(sh_b)) = (result.faceuse(fu_a)?.shell, result.faceuse(fu_b)?.shell)
         else {
-            return Ok(None);
+            return Err(unresolved(Some(f)));
         };
         let (Some(r_a), Some(r_b)) = (result.shell(sh_a)?.region, result.shell(sh_b)?.region)
         else {
-            return Ok(None);
+            return Err(unresolved(Some(f)));
         };
         if r_a == r_b {
-            return Ok(None);
+            return Err(unresolved(Some(f)));
         }
         let a_void = result.faceuse(fu_a)?.orientation == void_orient;
         let b_void = result.faceuse(fu_b)?.orientation == void_orient;
         let (r_void, r_mat) = match (a_void, b_void) {
             (true, false) => (r_a, r_b),
             (false, true) => (r_b, r_a),
-            _ => return Ok(None),
+            _ => return Err(unresolved(Some(f))),
         };
-        edges.entry(r_void).or_default().push((r_mat, 1));
-        edges.entry(r_mat).or_default().push((r_void, -1));
+        edges.entry(r_void).or_default().push((r_mat, 1, f));
+        edges.entry(r_mat).or_default().push((r_void, -1, f));
     }
 
     let mut winding: BTreeMap<RegionId, i32> = BTreeMap::from([(infinite, 0)]);
     let mut stack = vec![infinite];
     while let Some(r) = stack.pop() {
         let Some(&w) = winding.get(&r) else { continue };
-        for &(next, delta) in edges.get(&r).map_or(&[][..], Vec::as_slice) {
+        for &(next, delta, face) in edges.get(&r).map_or(&[][..], Vec::as_slice) {
             let want = w + delta;
             match winding.get(&next) {
-                Some(&seen) if seen != want => return Ok(None),
+                Some(&seen) if seen != want => return Err(unresolved(Some(face))),
                 Some(_) => {}
                 None => {
                     winding.insert(next, want);
@@ -391,10 +411,101 @@ pub(super) fn material_regions_by_winding(
         }
     }
 
+    if winding.len() != bp1::regions(result, None)?.len() {
+        return Err(unresolved(None));
+    }
+
     let kept: Vec<RegionId> = winding
         .into_iter()
         .filter(|&(_, w)| w > 0)
         .map(|(r, _)| r)
         .collect();
-    Ok(Some(kept))
+    Ok(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::attribute::{AttributeStore, ObjectKey};
+    use crate::geom::object::ObjectRef;
+    use crate::math::Point3;
+    use crate::primitive::api_primitives::create_box;
+
+    fn test_key(entity: EntityRef) -> ObjectRef {
+        let key = match entity {
+            EntityRef::Face(f) => u64::from(f.index()) + 1,
+            _ => 0,
+        };
+        ObjectRef {
+            type_code: 0,
+            key: ObjectKey(key),
+        }
+    }
+
+    #[test]
+    fn winding_refuses_untagged_face_with_typed_error() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let faces = bp1::faces(&b, None).unwrap();
+        let infinite = b.infinite_region().unwrap();
+
+        // Tag all faces except the last one.
+        let mut attrs = AttributeStore::default();
+        for &f in &faces[..faces.len() - 1] {
+            let (Some(fu_a), Some(fu_b)) = face_p2::faceuses(&b, f).unwrap() else {
+                panic!("box face must have two faceuses");
+            };
+            let sh_a = b.faceuse(fu_a).unwrap().shell.unwrap();
+            let r_a = b.shell(sh_a).unwrap().region.unwrap();
+            let void_fu = if r_a == infinite { fu_a } else { fu_b };
+            let orient = b.faceuse(void_fu).unwrap().orientation;
+            let val = if orient == OrientType::Same { 1 } else { -1 };
+            let h = attrs
+                .insert(Attribute::long(
+                    ids::OFFSET_VOID_ORIENT,
+                    val,
+                    Behavior::Copy,
+                ))
+                .unwrap();
+            attrs
+                .add_attribute(test_key(EntityRef::Face(f)).key, h)
+                .unwrap();
+        }
+        let untagged = *faces.last().unwrap();
+        let err = material_regions_by_winding_in(&b, &attrs, &test_key).unwrap_err();
+        assert_eq!(
+            err.offset_failure(),
+            Some(&OffsetFailure::BreakthroughWindingUnresolved {
+                face: Some(untagged),
+            }),
+            "untagged face must refuse with BreakthroughWindingUnresolved naming the face, got {err:?}"
+        );
+
+        // Once the last face is also tagged, winding resolves the unique finite region.
+        let (Some(fu_a), Some(fu_b)) = face_p2::faceuses(&b, untagged).unwrap() else {
+            panic!("box face must have two faceuses");
+        };
+        let sh_a = b.faceuse(fu_a).unwrap().shell.unwrap();
+        let r_a = b.shell(sh_a).unwrap().region.unwrap();
+        let void_fu = if r_a == infinite { fu_a } else { fu_b };
+        let orient = b.faceuse(void_fu).unwrap().orientation;
+        let val = if orient == OrientType::Same { 1 } else { -1 };
+        let h = attrs
+            .insert(Attribute::long(
+                ids::OFFSET_VOID_ORIENT,
+                val,
+                Behavior::Copy,
+            ))
+            .unwrap();
+        attrs
+            .add_attribute(test_key(EntityRef::Face(untagged)).key, h)
+            .unwrap();
+        let kept = material_regions_by_winding_in(&b, &attrs, &test_key).unwrap();
+        let finite: Vec<RegionId> = bp1::regions(&b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&r| r != infinite)
+            .collect();
+        assert_eq!(kept, finite);
+    }
 }
