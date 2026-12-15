@@ -329,6 +329,16 @@ impl KnotLines {
         self.u.is_empty() && self.v.is_empty()
     }
 
+    /// Parameter zero for `direction` (`EFF_ZERO_PARAM` times the surface's knot range).
+    #[must_use]
+    pub fn zero(&self, direction: SurfParamType) -> f64 {
+        if direction == SurfParamType::U {
+            self.zero[0]
+        } else {
+            self.zero[1]
+        }
+    }
+
     /// Any `u = knot` and `v = knot` lines within parameter zero of `uv`.
     #[must_use]
     pub fn within_zero(&self, uv: Point2) -> [Option<KnotLine>; 2] {
@@ -345,17 +355,21 @@ impl KnotLines {
         ]
     }
 
-    /// All lines with `a` and `b` strictly on opposite sides, sorted by ascending fraction
-    /// along the straight step from `a` to `b`.
+    /// All lines with `a` strictly outside parameter zero on one side and `b` strictly on the
+    /// other side, sorted by ascending fraction along the straight step from `a` to `b`.
+    ///
+    /// A point `a` already within parameter zero of a knot line is on that line, not approaching
+    /// it from the other side, so departing steps from a knot line are not clipped back onto it.
     #[must_use]
     pub fn crossed_sorted(&self, a: Point2, b: Point2) -> Vec<(f64, KnotLine)> {
         let mut out = Vec::new();
-        for (direction, knots, from, to) in [
-            (SurfParamType::U, &self.u, a.x, b.x),
-            (SurfParamType::V, &self.v, a.y, b.y),
+        for (direction, knots, from, to, zero) in [
+            (SurfParamType::U, &self.u, a.x, b.x, self.zero[0]),
+            (SurfParamType::V, &self.v, a.y, b.y, self.zero[1]),
         ] {
             for &knot in knots {
-                let separates = (from < knot && knot < to) || (to < knot && knot < from);
+                let separates =
+                    (from < knot - zero && knot < to) || (to < knot && knot < from - zero);
                 if !separates {
                     continue;
                 }

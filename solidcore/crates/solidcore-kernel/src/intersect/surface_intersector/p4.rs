@@ -1634,7 +1634,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             if done {
                 break;
             }
-            if turn_corner_at_crossing(v, k, tsp, next)? {
+            if turn_corner_at_crossing(v, k, next)? {
                 step_size = 0.0;
                 after_corner = true;
             } else {
@@ -1793,7 +1793,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 approach_certified(v, k, tsp, next, uv_tol)?;
             }
             v.intersector_mut().add_point_to_curve(next)?;
-            if turn_corner_at_crossing(v, k, tsp, next)? {
+            if !done && turn_corner_at_crossing(v, k, next)? {
                 step_size = 0.0;
                 after_corner = true;
             } else {
@@ -1880,17 +1880,16 @@ fn turn_corner_at_stall<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     Ok(true)
 }
 
-/// When a trace step from `prev` ended on a `C0` knot line of either surface across which a
+/// When the latest trace span ended on a `C0` knot line of either surface across which a
 /// first derivative jumps ([`SurfaceIntersector::corner_at_crossing`]), pushes the departing
 /// side's corner point at the same curve parameter so the next span starts with that side's
 /// tangents.
 fn turn_corner_at_crossing<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     v: &mut V,
     k: &Kernel,
-    prev: TsectId,
     at: TsectId,
 ) -> Result<bool> {
-    let Some(corner) = v.intersector_mut().corner_at_crossing(k, prev, at)? else {
+    let Some(corner) = v.intersector_mut().corner_at_crossing(k, at)? else {
         return Ok(false);
     };
     let id = v.intersector_mut().alloc_point(corner);
