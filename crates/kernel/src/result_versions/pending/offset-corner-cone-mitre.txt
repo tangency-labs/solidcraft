@@ -1,1 +1,0 @@
-offset: a shell of a tray whose bottom chamfer reaches its corner radius, or whose wall takes the hollow's corner cone past its small rim, builds with the flat chamfers mitred below the cone's apex (#31521)
