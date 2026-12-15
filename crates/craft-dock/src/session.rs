@@ -574,15 +574,18 @@ impl<S: MessageSender, K> Peer<S, K> {
         None
     }
 
-    /// When [`Peer::beat`] next has something to do; `None` on the desktop binding or once the
-    /// session is over.
+    /// When the clock next has something for the session: a beat on the web binding
+    /// ([`Peer::beat`]), or a request's deadline ([`Peer::expire`]); `None` once the session is
+    /// over or while nothing waits on the clock.
     pub fn next_beat(&self) -> Option<Instant> {
-        let web = self.web.as_ref().filter(|_| self.is_running())?;
-        let renewal = match &web.token {
-            SessionToken::Host(Some((tokens, _))) => Some(tokens.next()),
-            _ => None,
-        };
-        Some(renewal.map_or(web.liveness.next(), |at| at.min(web.liveness.next())))
+        if !self.is_running() {
+            return None;
+        }
+        let web = self.web.as_ref().map(|web| match &web.token {
+            SessionToken::Host(Some((tokens, _))) => tokens.next().min(web.liveness.next()),
+            _ => web.liveness.next(),
+        });
+        [web, self.outgoing.next_deadline()].into_iter().flatten().min()
     }
 
     /// Send a request the session tracks itself.

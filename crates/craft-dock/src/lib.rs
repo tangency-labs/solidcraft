@@ -44,7 +44,7 @@ pub mod envelope;
 pub mod guest;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 pub mod iframe;
 pub mod input;
 #[cfg(not(target_arch = "wasm32"))]
