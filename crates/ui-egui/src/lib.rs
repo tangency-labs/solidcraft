@@ -5988,7 +5988,8 @@ impl SolveApp {
             }
             // The Endplate Connector sketch's keys, while the pointer is over it.
             end_plate_canvas::claim_keys(self, ctx);
-            if !self.embedded {
+            // A key that goes to the app docked inside is not SolidCraft's too.
+            if !self.embedded && !dock_workspace::guest_has_keyboard(self) {
                 toolbar::shortcuts(self, ctx);
             }
         } else if !fresh_input {

@@ -2858,6 +2858,8 @@ pub fn run() -> eframe::Result {
             view: false,
             // As a guest SolidCraft keeps its own look until it takes a host's (feature `look`).
             look: false,
+            // Nor does it follow a host's keys yet (feature `keys`).
+            keys: false,
         };
         craft_dock::eframe_guest::run(
             &solidcraft_ui_egui::dock_workspace::app_info(),
