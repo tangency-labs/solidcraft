@@ -8916,6 +8916,48 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
 }
 
+/// Preview STEP splitting uses the input-reader scope and cannot write, even when the host
+/// has ambient write authority. The only directory entry must remain the exported STEP.
+#[test]
+fn preview_refuses_step_split_to_files_in_read_only_folder() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-preview-split-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("source.step");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
+    source.execute("file.export_step", &json!({"path":path})).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let shown = root.canonicalize().unwrap().display().to_string();
+    for ambient_write in [false, true] {
+        let mut host = panel_host();
+        host.session = source.scratch();
+        host.session.plugin_state.preview = true;
+        host.groups.insert("file".into());
+        host.file_read_folders.push(root.clone());
+        if ambient_write {
+            host.file_folders.push(root.clone());
+        }
+        host.session.plugin_state.file_grants = vec![FileGrant { name: "input".into(), folder: root.clone(), read: true, write: false }];
+        host.begin_transaction().unwrap();
+        for options in [
+            json!({"path":"grant:input/source.step","split_to_files":true}),
+            json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input"}),
+            json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input/parts","overwrite":true}),
+        ] {
+            let refused = host.run_command("file.insert_step", &options);
+            assert!(
+                matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains(&format!("needs write access to {shown}"))),
+                "{options}: {refused:?}"
+            );
+            let left: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(left, vec![std::ffi::OsString::from("source.step")], "preview writes no files or folders");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        host.rollback_transaction().unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Preview imports edit only the scratch design and retain the approved read boundary.
 #[test]
 fn preview_imports_catalogue_parts_without_file_write_authority() {

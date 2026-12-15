@@ -1329,7 +1329,9 @@ impl PluginHost for SolidCraftHost {
                 // An input reader reaches folders granted for reading only, but never writes in
                 // them, whatever its parameters ask (a STEP insert's `split_to_files`): every file
                 // write, new folder and removal there is refused by the scope itself.
-                let read_only: Vec<PathBuf> = folders.iter().filter(|f| !self.file_folders.contains(f)).cloned().collect();
+                // Preview never retains write authority, including authority held by the caller.
+                let read_only: Vec<PathBuf> =
+                    folders.iter().filter(|f| self.session.plugin_state.preview || !self.file_folders.contains(f)).cloned().collect();
                 let own = solidcraft_io::vfs::PathScope::new(folders.iter().cloned()).without_hidden().with_read_only(read_only);
                 let scope = match solidcraft_io::vfs::current_scope() {
                     Some(caller) => own.intersect(&caller),
