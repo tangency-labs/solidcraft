@@ -6214,10 +6214,10 @@ fn missing_pick(error: &str) -> bool {
 }
 
 /// A refusal that is guidance, not a failure of the design, so the dialog offers nothing to
-/// report (#10181): the command is not available here, the pick is in the sketch already, or
-/// Frame Member took back a pick that would make it fail.
+/// report (#10181): the command is not available here, the pick is in the sketch already,
+/// Frame Member took back a pick that would make it fail, or an extremum needs a direction more.
 fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
-    already_linked(error) || command_disabled(app, d, error) || crate::dialogs_frame::refused_pick(error)
+    already_linked(error) || command_disabled(app, d, error) || crate::dialogs_frame::refused_pick(error) || crate::dialogs_extremum::tied(error)
 }
 
 /// Project's or Intersect's refusal of a pick the sketch already holds ("already intersected into

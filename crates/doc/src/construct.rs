@@ -2017,7 +2017,9 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
         }
         PointDef::Extremum { of, measure, then } => {
             let reached = extremum(ctx, of, measure, then)?;
-            reached.extreme.point().ok_or_else(|| bad(tie_words(&reached.extreme, then.len())))
+            // The directions as the form numbers them: a linear extremum's own is the first.
+            let own = usize::from(matches!(measure, Extremum::Along { .. }) && !then.is_empty());
+            reached.extreme.point().ok_or_else(|| bad(tie_words(&reached.extreme, own + then.len())))
         }
     }
 }
@@ -2149,6 +2151,9 @@ fn direction(ctx: &Ctx, g: &GeoRef, sense: Option<Vec3>) -> Result<Vec3> {
     Ok(d)
 }
 
+/// How a tie's refusal starts ([`tie_words`]): more directions are needed, nothing failed.
+pub const NOT_ONE_POINT: &str = "the extremum is not one point";
+
 /// What a tie that is left says: what ties, after which direction, and the way out. A whole
 /// face holds its edges and corners, and a whole edge its ends, so the largest kind that ties
 /// is named: the faces, else the edges and circles, else the points.
@@ -2180,7 +2185,7 @@ pub fn tie_words(e: &kernel::Extreme, directions: usize) -> String {
         0 => String::new(),
         n => format!(" after direction {n}"),
     };
-    format!("the extremum is not one point: {what} {verb}{after}; add a direction")
+    format!("{NOT_ONE_POINT}: {what} {verb}{after}; add a direction")
 }
 
 /// The exact curves of a picked sketch curve or model edge, each over its interval; none for a

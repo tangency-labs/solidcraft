@@ -588,7 +588,7 @@ fn a_linear_extremum_is_one_point_after_enough_directions() {
     let edge =
         s.execute("construct.extremum.linear", &json!({"of": [{"body": "Box"}], "direction": {"axis": "Z"}, "then": [{"dir": {"axis": "X"}}]}));
     let edge = edge.unwrap_err().to_string();
-    assert!(edge.contains("a whole edge ties after direction 1"), "{edge}");
+    assert!(edge.contains("a whole edge ties after direction 2"), "{edge}");
     assert_eq!(s.doc.features.len(), features);
     // Its top face alone gives the same corner; the cylinder's top rim alone, along X, its
     // point at x = 65.

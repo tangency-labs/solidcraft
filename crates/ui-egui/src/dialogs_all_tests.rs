@@ -6268,3 +6268,66 @@ fn loft_cylinder_top_and_offset_circle_keep_sections_not_hidden_origin() {
     apex.pick(&h.app.session, Sel::Profile { sketch, index: 0 });
     assert_eq!(apply_commands(&h.app, &apex).unwrap()[0].1["sections"][0], json!({"sketch":sketch,"point":"origin"}));
 }
+
+/// The Extremum form marks what ties while its directions leave more than one point, as guidance
+/// with nothing to report and OK held back; enough directions leave one point, OK builds it, and
+/// its edit form changes the method with the picks kept (#32752).
+#[test]
+fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
+    fn pick(h: &mut Harness, input: usize, sel: Sel) {
+        h.app.dialog.as_mut().expect("the Extremum form").inputs[input].items = vec![sel];
+        h.settle();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.preview.busy {
+            assert!(std::time::Instant::now() < deadline, "the preview never finished");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            h.frame();
+        }
+        h.frames(4);
+    }
+    let tie = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Extremum(e)) => e.tie.as_ref().and_then(|(_, t)| t.as_ref()).map(|t| (t.points.len(), t.lines.len())),
+        other => panic!("not the Extremum form: {other:?}"),
+    };
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+    let world = h.app.session.world_state().unwrap();
+    let faces = world.body("Box").unwrap().body.faces(0.01).unwrap();
+    // The flat face whose outward normal is `n`, picked at `point` on it.
+    let face = |n: Vec3, point: Vec3| {
+        let f = faces.iter().find(|f| f.plane_normal.is_some_and(|m| (m - n).length() < 1e-6)).unwrap();
+        Sel::Face { body: "Box".into(), index: f.index, point }
+    };
+    h.app.start("construct.extremum");
+    h.frames(4);
+    pick(&mut h, 0, Sel::Body { name: "Box".into() });
+    pick(&mut h, 1, face(Vec3::new(0.0, 0.0, 1.0), Vec3::new(20.0, 15.0, 20.0)));
+    // The top face ties: its four corners and its outline.
+    let why = h.app.preview.error.clone().unwrap_or_default();
+    assert!(why.contains("a whole face ties"), "{why}");
+    let (points, lines) = tie(&h).expect("the tie is shown");
+    assert!(points == 4 && lines >= 1, "{points} points, {lines} lines");
+    assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(0.0), "OK waits for one point");
+    assert!(crate::scenario::handle_at("dialog:create_issue").is_none(), "a tie is nothing to report");
+    // The direction of the second row leaves the edge at x = 40, numbered as the form numbers it.
+    pick(&mut h, 2, face(Vec3::new(1.0, 0.0, 0.0), Vec3::new(40.0, 15.0, 10.0)));
+    let why = h.app.preview.error.clone().unwrap_or_default();
+    assert!(why.contains("a whole edge ties after direction 2"), "{why}");
+    pick(&mut h, 3, face(Vec3::new(0.0, 1.0, 0.0), Vec3::new(20.0, 30.0, 10.0)));
+    assert_eq!(h.app.preview.error, None);
+    assert_eq!(tie(&h), None, "one point is no tie");
+    assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(1.0));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.preview.error);
+    let made = h.app.session.doc.features.last().unwrap();
+    assert_eq!(made.name, "Extremum1");
+    let id = made.id;
+    // Its edit form comes back filled in, and another method keeps the body and the directions.
+    h.app.edit_feature(id);
+    h.frames(4);
+    let d = h.app.dialog.as_mut().expect("the edit form");
+    assert_eq!(d.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 1, 1, 1]);
+    crate::dialogs_extremum::set_method(d, 2);
+    assert_eq!(d.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 0, 1, 1, 1], "the centre is left to pick");
+}

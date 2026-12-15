@@ -40,7 +40,7 @@ pub struct Extremum {
     pub then_min: [bool; 3],
     /// The tie the form's parameters leave, and the parameters it was found for: worked out
     /// again only when they change.
-    tie: Option<(Value, Option<solidcraft_engine::cmd::ExtremumTie>)>,
+    pub(crate) tie: Option<(Value, Option<solidcraft_engine::cmd::ExtremumTie>)>,
 }
 
 impl Extremum {
@@ -333,4 +333,10 @@ pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
             painter.circle_stroke(at, 6.0, egui::Stroke::new(1.5, t.warning));
         }
     }
+}
+
+/// Whether `error` says that several places tie: one more direction is wanted, and nothing failed,
+/// so the form shows it as a hint with nothing to report.
+pub(crate) fn tied(error: &str) -> bool {
+    error.contains(solidcraft_engine::doc::construct::NOT_ONE_POINT)
 }
