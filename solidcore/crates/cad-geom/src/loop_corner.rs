@@ -87,23 +87,43 @@ pub fn moved_corner(
             })
         }
         (Carrier::Circle(c0, r0), Carrier::Circle(c1, r1)) => {
-            let l = c0.dist(c1);
-            // (also a NaN distance)
-            if l.is_nan() || l <= 1e-12 {
-                return None;
-            }
-            let u = (c1 - c0) * (1.0 / l);
-            let x = (l * l + r0 * r0 - r1 * r1) / (2.0 * l);
-            let h2 = r0 * r0 - x * x;
             // circles touching may land apart by rounding (`reach`)
-            (x.abs() <= r0 + reach(c0, r0) + reach(c1, r1)).then(|| {
-                let half = if h2 > 0.0 { h2.sqrt() } else { 0.0 };
-                let (m, n) = (c0 + u * x, Vec2::new(-u.y, u.x) * half);
-                nearest(m + n, m - n)
-            })
+            circles_cross(c0, r0, c1, r1, reach(c0, r0) + reach(c1, r1), corner)
         }
         (Carrier::Line(..), Carrier::Line(..)) => None,
     }
+}
+
+/// Where the circles about `c0` (radius `r0`) and `c1` (radius `r1`) cross, nearest `near`;
+/// circles that miss each other by up to `slack` touch (at the point between them). `None` for
+/// concentric circles, circles farther apart, or a non-finite answer.
+///
+/// Worked out from the smaller circle's centre, with `l^2 - r^2` of the larger one taken as
+/// `(l - r)(l + r)`: the plain `(l^2 + r0^2 - r1^2) / 2l` loses the small circle to cancellation
+/// when the other is far larger (radii 1e6 and 0.002 gave a point 0.001 off the small circle).
+#[must_use]
+pub fn circles_cross(c0: Vec2, r0: f64, c1: Vec2, r1: f64, slack: f64, near: Vec2) -> Option<Vec2> {
+    let (cs, rs, cl, rl) = if r0.abs() <= r1.abs() {
+        (c0, r0, c1, r1)
+    } else {
+        (c1, r1, c0, r0)
+    };
+    let l = cs.dist(cl);
+    // (also a NaN distance)
+    if l.is_nan() || l <= 1e-12 {
+        return None;
+    }
+    let u = (cl - cs) * (1.0 / l);
+    let x = ((l - rl) * (l + rl) + rs * rs) / (2.0 * l);
+    if x.is_nan() || x.abs() > rs.abs() + slack {
+        return None;
+    }
+    let h2 = rs * rs - x * x;
+    let half = if h2 > 0.0 { h2.sqrt() } else { 0.0 };
+    let (m, n) = (cs + u * x, Vec2::new(-u.y, u.x) * half);
+    let (p, q) = (m + n, m - n);
+    let pick = if p.dist(near) <= q.dist(near) { p } else { q };
+    (pick.x.is_finite() && pick.y.is_finite()).then_some(pick)
 }
 
 /// `arc` cut to run from `a` to `b` on its circle, turning the same way; `None` for a segment that
@@ -113,8 +133,8 @@ pub fn arc_between(arc: &Seg2, a: Vec2, b: Vec2) -> Option<Seg2> {
     let Seg2::Arc {
         center,
         radius,
+        start,
         sweep,
-        ..
     } = *arc
     else {
         return None;
@@ -126,18 +146,69 @@ pub fn arc_between(arc: &Seg2, a: Vec2, b: Vec2) -> Option<Seg2> {
     if sweep < 0.0 {
         sw -= turn;
     }
-    (sw.abs() > 1e-9 && sw.abs() < turn && (sw.abs() - sweep.abs()).abs() < std::f64::consts::PI)
-        .then_some(Seg2::Arc {
-            center,
-            radius,
-            start: s0,
-            sweep: sw,
-        })
+    // A cut that turned the arc round runs over the other side of the circle: its middle is
+    // opposite the arc's. A long arc cut much shorter keeps its middle on the arc's side, so the
+    // change in sweep alone is no test (an arc of TAU - 0.4 cut to 1.25 is right).
+    let middle_turn = (s0 + sw / 2.0) - (start + sweep / 2.0);
+    (sw.abs() > 1e-9 && sw.abs() < turn && middle_turn.det_cos() > 0.0).then_some(Seg2::Arc {
+        center,
+        radius,
+        start: s0,
+        sweep: sw,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A circle of radius 1e6 about (-1e6, 0) and one of radius 0.002 about (0, -0.001) cross
+    /// 0.001 from the small one's centre (#32786 review): the point lies on both circles, within
+    /// their rounding. The plain formula lost `l^2 - r^2` of the large one and gave a point
+    /// 0.001 off the small circle.
+    #[test]
+    fn circles_of_very_different_radii_cross_on_both() {
+        let (c0, r0) = (Vec2::new(-1e6, 0.0), 1e6);
+        let (c1, r1) = (Vec2::new(0.0, -0.001), 0.002);
+        let p = circles_cross(c0, r0, c1, r1, 0.0, Vec2::new(0.0, 0.0)).unwrap();
+        assert!(
+            (p.dist(c1) - r1).abs() < 1e-12,
+            "{} off the small circle",
+            p.dist(c1) - r1
+        );
+        assert!(
+            (p.dist(c0) - r0).abs() < 1e-9,
+            "{} off the large circle",
+            p.dist(c0) - r0
+        );
+        assert_eq!(
+            circles_cross(c1, r1, c0, r0, 0.0, Vec2::new(0.0, 0.0)),
+            Some(p)
+        );
+    }
+
+    /// An arc of TAU - 0.4 (radius 0.11, from 0.2) cut between its circle's crossings with its
+    /// moved chord, (-0.0893, +-0.0642), keeps the short arc of 1.246 on the same side (#32786
+    /// review): its sweep shrank by more than PI, which the old test refused. The same points
+    /// the other way round give the arc over the other side, which is still refused.
+    #[test]
+    fn a_long_arc_cut_much_shorter_is_kept_and_one_turned_round_is_not() {
+        let arc = Seg2::Arc {
+            center: Vec2::new(0.0, 0.0),
+            radius: 0.11,
+            start: 0.2,
+            sweep: std::f64::consts::TAU - 0.4,
+        };
+        let (a, b) = (
+            Vec2::new(-0.089_334_22, 0.064_182_53),
+            Vec2::new(-0.089_334_22, -0.064_182_53),
+        );
+        let Some(Seg2::Arc { sweep, .. }) = arc_between(&arc, a, b) else {
+            panic!("the shortened arc must be kept");
+        };
+        assert!((sweep - 1.246_008_24).abs() < 1e-6, "{sweep}");
+        assert!(arc_between(&arc, b, a).is_none());
+    }
 
     /// A half disc of radius 11 on the x axis, its arc moved in by 1 (radius 10) and its diameter
     /// moved up by 1 (y = 1): the corners go to where the circle crosses the line, x = ±sqrt(99),

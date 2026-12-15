@@ -3,7 +3,7 @@
 //! ([`planar_face_record`]).
 
 use cad_geom::det::DetMath;
-use cad_geom::loop_corner::{arc_between, moved_corner};
+use cad_geom::loop_corner::{arc_between, circles_cross, moved_corner};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -668,7 +668,7 @@ fn arc_corners(lp: &Loop2, moved: Vec<Seg2>) -> Result<Vec<Seg2>> {
         if tin.cross(tout).abs() < 1e-6 && tin.dot(tout) > 0.0 {
             continue;
         }
-        let x = circles_cross(c1, r1, c2, r2, this.start()).ok_or_else(|| {
+        let x = circles_cross(c1, r1, c2, r2, 1e-9, this.start()).ok_or_else(|| {
             KernelError::Failed("not supported yet: a taper this steep for arcs meeting at a corner (their moved circles part)".into())
         })?;
         if let Some(a) = ang.get_mut(k) {
@@ -695,22 +695,6 @@ fn arc_corners(lp: &Loop2, moved: Vec<Seg2>) -> Result<Vec<Seg2>> {
             _ => Err(bad()),
         })
         .collect()
-}
-
-/// Where the circles (`c1`, `r1`) and (`c2`, `r2`) cross, the crossing nearest `near`; `None`
-/// when they don't (apart, one inside the other, or concentric).
-fn circles_cross(c1: Vec2, r1: f64, c2: Vec2, r2: f64, near: Vec2) -> Option<Vec2> {
-    let d = c1.dist(c2);
-    if d < 1e-12 || d > r1 + r2 + 1e-9 || d < (r1 - r2).abs() - 1e-9 {
-        return None;
-    }
-    let u = (c2 - c1) * (1.0 / d);
-    let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
-    let h = (r1 * r1 - a * a).max(0.0).sqrt();
-    let base = c1 + u * a;
-    let (p, q) = (base + u.perp() * h, base - u.perp() * h);
-    let x = if p.dist(near) <= q.dist(near) { p } else { q };
-    x.is_finite().then_some(x)
 }
 
 /// Where the line through `p` along `tin` and the one through `q` along `tout` meet once each
