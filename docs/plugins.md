@@ -403,8 +403,8 @@ Plugins declare placement in their manifests and supply no widget, menu or ribbo
 |---|---|
 | `menu` named `File` or `Help` | The existing File or Help menu; each item includes the plugin's name |
 | Any other `menu` name | No host menu item; the entry remains in the Plugins menu |
-| `ribbon` named for an existing Design ribbon tab | A group named for the plugin in that tab |
-| Any other `ribbon` name | One Plugins ribbon tab, with a group per plugin |
+| `ribbon` named for a Design ribbon tab other than Model | A group named for the plugin in that tab |
+| `ribbon` named Model, or any other name | No button besides the entry's own in the Model tab's Plugins group, which [`model_group`](#button-and-menu-labels) can turn off |
 
 The Design tab names are Model, Surface, Assemble, Insert, Inspect, Manage, View, Sketch,
 Sheet Metal and Weldments. Existing tab visibility and workspace rules still apply.
@@ -545,11 +545,16 @@ Each group has:
   SVG subset and theme palette as [entry icons](#icons-and-pictures). A missing or
   invalid SVG falls back to the generic plugin icon; an unsafe or malformed path is refused.
 - `entries`: 1 to 32 names from this plugin's `runtime.entries`, in menu order. Use the local
-  entry name (`spur`), without the plugin id.
+  entry name (`spur`), without the plugin id. A `"-"` between two names draws a separator line
+  between their rows, as in `["spur", "bevel", "-", "worm"]`. It is drawn in the group's ribbon
+  menu and in its Plugins submenu, and it does not count towards the 32. When an entry beside a
+  separator is left out of a menu, the line is left out too, so a menu never starts or ends with
+  one or shows two together.
 
 At most 32 groups are accepted. Unknown entry names, empty groups, duplicate labels, repeated
-entry names within a group and entries included in more than one group are refused with an
-`invalid_manifest` error naming the field and the problem. Unknown fields in a group are also
+entry names within a group, entries included in more than one group and a separator that is
+first, last or next to another are refused with an `invalid_manifest` error naming the field and
+the problem. Unknown fields in a group are also
 refused. Group icons are optional and do not need a new capability.
 
 Clicking a File, Help or ribbon item opens the same input-schema dialog as the Plugins menu (or,
@@ -791,7 +796,7 @@ themselves; to show words instead, list the options as `oneOf`, each `{"const": 
 
 ### Headings, folding sections, units and help links
 
-A long dialog can be grouped and explained with four annotations. They change only how the dialog
+A long dialog can be grouped and explained with five annotations. They change only how the dialog
 is drawn: input checks, tool schemas and the values the plugin receives stay the same.
 
 ```json
@@ -800,7 +805,8 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
     "units": {"type": "string", "enum": ["mm", "in"], "default": "mm", "x-solidcraft-section": "Carcass"},
     "width": {"type": "number", "title": "Width", "default": 600, "x-solidcraft-unit-from": "units",
               "x-solidcraft-help": "https://example.com/woodwork/width"},
-    "drawers": {"type": "integer", "title": "Drawers", "default": 2, "x-solidcraft-section": "Drawers"}
+    "drawers": {"type": "integer", "title": "Drawers", "default": 2, "x-solidcraft-section": "Drawers",
+                "x-solidcraft-section-open": false}
   }}
 ```
 
@@ -808,9 +814,12 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
   The heading belongs to its field, so it hides when a condition hides that field. Headings follow
   the dialog's field order, so use them with `"x-solidcraft-field-order": "declared"`.
 - `"x-solidcraft-sections": "collapsible"` on the root lets each heading fold away the fields under
-  it, down to the next heading or divider. Sections start open each time the dialog
-  opens. Folded fields keep their values and are still sent. A folded field with an error is
-  still drawn.
+  it, down to the next heading or divider. Sections start open each time the dialog opens unless
+  their heading field sets `"x-solidcraft-section-open": false`. Folded fields keep their values and
+  are still sent. A folded field with an error is still drawn.
+- `x-solidcraft-section-open` on a field with a non-empty `x-solidcraft-section` when
+  `"x-solidcraft-sections": "collapsible"` is set controls whether that section starts open (`true`,
+  the default) or folded (`false`) each time the dialog opens.
 - `x-solidcraft-unit-from` on a number field names a string choice in the same schema. The
   choice's current value (for example `mm` or `in`) is drawn after the number instead of `unit`.
 - A number field whose `unit` is `"mm"` (without `x-solidcraft-unit-from`) is a length, drawn as
@@ -821,8 +830,10 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
   until the link is clicked.
 
 The manifest is refused when a heading is not text or is longer than 80 characters, when
-`x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-unit-from` is not on a
-number field naming another field that is a string choice, or when a help link is not an https URL with a domain name.
+`x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-section-open` is not a
+boolean or is not on a non-empty `x-solidcraft-section` field of a collapsible schema, when
+`x-solidcraft-unit-from` is not on a number field naming another field that is a string choice, or
+when a help link is not an https URL with a domain name.
 
 ### Command button label
 

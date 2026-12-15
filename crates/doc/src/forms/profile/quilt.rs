@@ -1,7 +1,7 @@
 //! Derived guide routing on the native quilt, preserving original rim provenance.
 use super::*;
 use kernel::history::{BodyHistory, EdgeOrigin, History};
-use solidcraft_geom::tess::{from_kernel, from_kernel3, to_kernel, uv};
+use solidcraft_geom::tess::uv;
 use solidcraft_kernel::api::record::brep;
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::curves::pcurve_eval;
@@ -349,7 +349,7 @@ impl Atlas<'_> {
             return Err(unsupported("transition vertex has ambiguous chart coordinates"));
         }
         let surface = self.surfaces.get(face).ok_or_else(|| unsupported("missing transition vertex chart"))?;
-        let node = Node { face, uv, point: from_kernel(surface.surface.eval(uv[0], uv[1]).0), anchor: Some(station) };
+        let node = Node { face, uv, point: surface.surface.eval(uv[0], uv[1]).0, anchor: Some(station) };
         if node.point.dist(point) > self.rounding(node)? {
             return Err(unsupported("transition vertex pcurve disagrees with its canonical position"));
         }
@@ -427,7 +427,7 @@ impl Atlas<'_> {
         }
         let uv = pcurve_eval(&use_.pcurve, parameter).ok_or_else(|| unsupported("anchored pcurve failed"))?;
         let surface = self.surfaces.get(face).ok_or_else(|| unsupported("missing anchored chart"))?;
-        let on = from_kernel(surface.surface.eval(uv[0], uv[1]).0);
+        let on = surface.surface.eval(uv[0], uv[1]).0;
         let mut node = Node { face, uv, point: on, anchor: Some(anchor) };
         if !point.is_finite() || point.dist(on) > self.rounding(node)? {
             return Err(unsupported("fixed logical control disagrees with its original native rim station"));
@@ -539,9 +539,9 @@ impl Atlas<'_> {
         let geometry = self.surfaces.get(face).ok_or_else(|| unsupported("missing native chart"))?;
         let domain = self.domains.get(face).ok_or_else(|| unsupported("missing native chart domain"))?;
         let starts = self.starts.get(face).ok_or_else(|| unsupported("missing native projection starts"))?;
-        let parameters = uv::project_with(&geometry.surface, domain, starts, to_kernel(point), hint, f64::INFINITY)
-            .ok_or_else(|| unsupported("chart projection failed"))?;
-        let point = from_kernel(geometry.surface.eval(parameters[0], parameters[1]).0);
+        let parameters =
+            uv::project_with(&geometry.surface, domain, starts, point, hint, f64::INFINITY).ok_or_else(|| unsupported("chart projection failed"))?;
+        let point = geometry.surface.eval(parameters[0], parameters[1]).0;
         if !point.is_finite() {
             return Err(unsupported("chart projection was nonfinite"));
         }
@@ -550,7 +550,7 @@ impl Atlas<'_> {
     fn rounding(&self, node: Node) -> Result<f64> {
         let geometry = self.surfaces.get(node.face).ok_or_else(|| unsupported("missing chart"))?;
         let domain = self.domains.get(node.face).ok_or_else(|| unsupported("missing domain"))?;
-        let (_, du, dv) = geometry.surface.derivs(node.uv[0], node.uv[1]).map(from_kernel3).ok_or_else(|| unsupported("chart derivatives failed"))?;
+        let (_, du, dv) = geometry.surface.derivs(node.uv[0], node.uv[1]).ok_or_else(|| unsupported("chart derivatives failed"))?;
         let scale = [0, 1].map(|d| domain.range[d].map_or(node.uv[d].abs(), |(a, b)| a.abs().max(b.abs()).max(b - a)));
         let rounding = 1024.0 * f64::EPSILON * (node.point.len() + du.len() * scale[0] + dv.len() * scale[1]);
         if !rounding.is_finite() || !du.is_finite() || !dv.is_finite() {
@@ -654,7 +654,7 @@ impl Atlas<'_> {
         for (face, use_) in [(a.face, left_use), (b.face, right_use)] {
             let parameters = pcurve_eval(&use_.pcurve, parameter).ok_or_else(|| unsupported("transition pcurve failed"))?;
             let geometry = self.surfaces.get(face).ok_or_else(|| unsupported("missing transition chart"))?;
-            let candidate = Node { face, uv: parameters, point: from_kernel(geometry.surface.eval(parameters[0], parameters[1]).0), anchor: None };
+            let candidate = Node { face, uv: parameters, point: geometry.surface.eval(parameters[0], parameters[1]).0, anchor: None };
             if candidate.point.dist(point) > self.rounding(candidate)? {
                 return Err(unsupported("exact transition pcurves disagree on the canonical edge station"));
             }

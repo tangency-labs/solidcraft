@@ -916,10 +916,79 @@ pub fn is_literal(s: &str) -> bool {
 
 /// Is the expression a bare number without a unit, like `20`, `-1.5` or `2,5`? A leading `=` only marks
 /// a formula (#4681), so `=20` is the same bare number.
+/// Whether `e` reads a bare number as a length (`w - 0.15`, not `0.5 * Thickness`): its value
+/// changes with the unit such numbers are read in. One that doesn't evaluate (an empty one) reads none.
+pub fn reads_bare_length(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> bool {
+    if is_literal(e) {
+        return false;
+    }
+    let at = |len: f64| eval_with_defaults(e, lookup, Defaults { len, ..Defaults::default() }).map(|v| v.v);
+    matches!((at(1.0), at(2.0)), (Ok(a), Ok(b)) if a != b)
+}
+
 pub fn is_bare_number(s: &str) -> bool {
     // One number token, as the lexer reads it, so a decimal comma (`2,5`) and a mixed number
     // (`2 1/8`) count like `2.5` and `2.125`.
     is_literal(s) && lex(s).is_ok_and(|toks| matches!(toks.as_slice(), [Tok::Num(_)] | [Tok::Op('-' | '+'), Tok::Num(_)]))
+}
+
+/// The millimetres a bare length is in each unit a design can be in (`document.units`).
+const DESIGN_UNIT_SCALES: [f64; 5] = [1.0, 10.0, 1000.0, INCH_MM, FOOT_MM];
+
+/// `s` with `unit` written after each bare number that is added to or taken from something
+/// (`w + 1` as `w + 1 mm`), so that it keeps the length it has when a design's units read a bare
+/// number as another unit. A number that scales (`2 * w`, `w * -2`) is left alone. `None` when
+/// a bare number would stay that neither scales nor got the unit (`max(w, 1)`), and unless the
+/// result reads the same in every unit a design can be in, as `s` does with a bare number read
+/// as `scale` millimetres.
+pub fn with_unit_on_added_numbers(s: &str, unit: &str, scale: f64, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<String> {
+    let spans = lex_spans(s).ok()?;
+    let token = |k: usize| spans.get(k).map(|x| &x.0);
+    let additive = |t: Option<&Tok>| matches!(t, Some(Tok::Op('+' | '-')));
+    let scaling = |t: Option<&Tok>| matches!(t, Some(Tok::Op('*' | '/' | '^')));
+    let edge = |t: Option<&Tok>, close: bool| match t {
+        None => true,
+        Some(Tok::Op('+' | '-')) => true,
+        Some(Tok::Op(c)) => *c == if close { ')' } else { '(' },
+        _ => false,
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0;
+    for (i, (t, _, end)) in spans.iter().enumerate() {
+        // A number with its unit (`1 mm`) keeps it.
+        if !matches!(t, Tok::Num(_)) || matches!(token(i + 1), Some(Tok::Id(id)) if unit_info(id).is_some()) {
+            continue;
+        }
+        // The token before the number, past a sign of its own (`w * -2`).
+        let mut k = i.checked_sub(1);
+        while let Some(j) = k
+            && additive(token(j))
+            && j.checked_sub(1).is_some_and(|b| scaling(token(b)))
+        {
+            k = j.checked_sub(1);
+        }
+        let prev = k.and_then(token);
+        let next = token(i + 1);
+        if (additive(prev) || additive(next)) && edge(prev, false) && edge(next, true) {
+            out.push_str(s.get(last..*end)?);
+            out.push(' ');
+            out.push_str(unit);
+            last = *end;
+        } else if !(scaling(prev) || scaling(next)) {
+            return None;
+        }
+    }
+    if last == 0 {
+        return None;
+    }
+    out.push_str(s.get(last..)?);
+    let read = |e: &str, len: f64| {
+        let d = Defaults { len, ..Defaults::default() };
+        eval_with_defaults(e, lookup, d).and_then(|v| v.to_kind_in(Kind::Length, d)).ok()
+    };
+    let was = read(s, scale)?;
+    let same = |x: f64| x.is_finite() && (x - was).abs() <= 1e-9 * was.abs().max(1.0);
+    DESIGN_UNIT_SCALES.iter().all(|len| read(&out, *len).is_some_and(same)).then_some(out)
 }
 
 /// Is `s` shaped like a parameter name: a letter or `_`, then letters, digits and `_`? The shape
@@ -1552,6 +1621,8 @@ pub struct ParamDef {
 /// name. Circular references are reported with their path (`a → b → a`). `doc_len` is the
 /// document's length unit in mm (bare numbers of unit-less-unit parameters next to lengths).
 pub fn eval_params(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    #[cfg(test)]
+    crate::param_lookup_tests::count_definitions(params.len());
     // Each command evaluates the design's parameters (every named feature input is one) several
     // times over, mostly unchanged: the last few results are kept (per thread) for the same
     // definitions, compared in full.
@@ -1672,12 +1743,16 @@ fn quoted_error(e: &str) -> std::borrow::Cow<'_, str> {
 /// Most parameters that one parameter's error quotes (`` `a` has an error: `b` has an error: … ``).
 const MAX_QUOTED: usize = 8;
 
-fn eval_params_uncached_with(
+/// Evaluate `params` in dependency order, starting from the values `done` and the errors
+/// `errors` of names they may read, without the kept results of [`eval_params`].
+pub(crate) fn eval_params_uncached_with(
     params: &[ParamDef],
     mut done: BTreeMap<String, Value>,
     mut errors: BTreeMap<String, String>,
     doc_len: f64,
 ) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    #[cfg(test)]
+    crate::param_lookup_tests::count_definitions(params.len());
     let index: BTreeMap<&str, &ParamDef> = params.iter().map(|p| (p.name.as_str(), p)).collect();
     /// A parameter being worked out: the parameters its expression reads that are still to be
     /// read, the one being read, and the values of the ones read.
