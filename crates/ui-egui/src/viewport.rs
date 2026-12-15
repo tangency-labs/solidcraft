@@ -13281,26 +13281,25 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && crate::sketch_view::active_sketch(app).is_none()
         && !held
     {
-        let mut dim_took = false;
-        // Alt held as a feature value's arrowhead is pressed drags it free of the dimension
-        // step (#6642), not a selection box.
+        // Ctrl/Cmd held as a feature value's arrowhead is pressed drags it free of the dimension
+        // step (#6642), not a selection box: the key that drags geometry without snapping.
+        // Assemble keeps Alt to turn a part.
         if resp.drag_started_by(egui::PointerButton::Primary)
-            && mods.alt
-            && !(mods.shift || mods.command || mods.ctrl)
+            && (mods.command || mods.ctrl)
+            && !(mods.shift || mods.alt)
             && !crate::dim_view::dragging()
             && let Some(a) = ui.input(|i| i.pointer.press_origin())
             && rect.contains(a)
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
         {
-            dim_took = crate::feature_dims::drag_start(app, &proj, a);
+            let _ = crate::feature_dims::drag_start(app, &proj, a);
         }
         // In Assemble mode Alt + left drag on a free part turns it (Shift too: about the grabbed
         // face's axis); a part that can't turn says why, as a plain drag does. Either way a drag
         // that starts on a part draws no selection box. With Drag set to Nothing no part turns:
         // the drag is a selection box, as from empty space.
         if resp.drag_started_by(egui::PointerButton::Primary)
-            && !dim_took
             && app.session.assembling()
             && crate::drag_scope::moves_parts(app)
             && let Some(about_face) = crate::occurrence_rotate::keys(mods)
@@ -13347,7 +13346,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && resp.dragged_by(egui::PointerButton::Primary)
             && let Some(p) = drag_at
         {
-            crate::feature_dims::drag_to(&proj, p, mods.alt);
+            crate::feature_dims::drag_to(&proj, p, mods.command || mods.ctrl);
         }
         if (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary))
             && let Some(p) = drag_at
@@ -13425,7 +13424,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             })
         });
         if let Some(p) = released.filter(|p| p.is_finite()) {
-            crate::feature_dims::drag_to(&proj, p, ui.input(|i| i.modifiers.alt));
+            crate::feature_dims::drag_to(&proj, p, ui.input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
         crate::feature_dims::drag_end(app);
     }

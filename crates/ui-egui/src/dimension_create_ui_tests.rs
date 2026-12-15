@@ -3080,6 +3080,47 @@ fn a_double_click_on_a_feature_value_opens_no_window_and_a_command_ends_its_drag
     assert_eq!(plate_height(&h), height, "the release after the command started changes nothing");
 }
 
+/// Ctrl/Cmd held on a feature value's arrowhead drags it free of the dimension step; Alt does
+/// not take the arrowhead, as Assemble turns a part with Alt.
+#[test]
+fn ctrl_drags_a_feature_value_free_of_the_step_and_alt_leaves_it() {
+    let (mut h, distance) = plate_values_shown();
+    h.app.preferences.dimension_step_mm = 5.0;
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).unwrap();
+    let button = |pos: egui::Pos2, pressed: bool, modifiers: egui::Modifiers| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers,
+    };
+    let alt = egui::Modifiers::ALT;
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(grip)], alt);
+    h.frame_with_modifiers(vec![button(grip, true, alt)], alt);
+    for k in 1..=4 {
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(grip - egui::vec2(0.0, 9.0 * k as f32))], alt);
+    }
+    assert!(!crate::feature_dims::dragging(), "Alt leaves the arrowhead");
+    h.frame_with_modifiers(vec![button(grip - egui::vec2(0.0, 36.0), false, alt)], alt);
+    h.frame_with_modifiers(vec![], egui::Modifiers::default());
+    h.settle();
+
+    let height = plate_height(&h);
+    let ctrl = egui::Modifiers::COMMAND;
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(grip)], ctrl);
+    h.frame_with_modifiers(vec![button(grip, true, ctrl)], ctrl);
+    let end = grip - egui::vec2(0.0, 37.0);
+    for k in 1..=4 {
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(grip - egui::vec2(0.0, 9.25 * k as f32))], ctrl);
+    }
+    assert!(crate::feature_dims::dragging(), "Ctrl/Cmd takes the arrowhead");
+    h.frame_with_modifiers(vec![button(end, false, ctrl)], ctrl);
+    h.frame_with_modifiers(vec![], egui::Modifiers::default());
+    h.settle();
+    let free = plate_height(&h);
+    assert!(free > height, "the drag up raised the plate: {height} to {free}");
+    assert!((free / 5.0 - (free / 5.0).round()).abs() > 1e-3, "free of the 5 mm step: {free}");
+}
+
 /// An edge picked shows the dimensions of the feature that cut it: a hole's rim, between the
 /// plate's top and the hole's wall, shows the hole's values, not the plate's.
 #[test]

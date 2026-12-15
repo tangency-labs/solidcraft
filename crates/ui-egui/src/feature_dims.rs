@@ -6,7 +6,7 @@
 //! `crate::dim_view`); the arrow at the line's end is a handle. Its maths (where the line stands,
 //! the handle, the grips) is `cad_geom::dimension`'s: this module only draws. Dragging
 //! the arrow changes the distance in steps of the dimension step (Preferences › Sketch), or
-//! freely with Alt; letting go changes the feature's input, one undo step. The feature's other
+//! freely with Ctrl/Cmd; letting go changes the feature's input, one undo step. The feature's other
 //! values (a fillet's radius, a chamfer's distance, a taper angle) are listed by the feature's
 //! face or edge. A click on a value or an arrowhead opens a box that takes a number, a unit, an
 //! expression or a parameter name: Enter changes the value through `parameters.change`, one undo
@@ -88,7 +88,7 @@ struct Drag {
     press: f64,
     step: f64,
     live: f64,
-    /// The last move was free of the step (Alt), so the value keeps its full precision.
+    /// The last move was free of the step (Ctrl/Cmd), so the value keeps its full precision.
     free: bool,
 }
 
@@ -417,7 +417,7 @@ pub(crate) fn dragging() -> bool {
     DRAG.with(|d| d.borrow().is_some())
 }
 
-/// Follow the pointer along the dimension line (shown at once; kept when the drag ends). Alt
+/// Follow the pointer along the dimension line (shown at once; kept when the drag ends). Ctrl/Cmd
 /// drags free of the dimension step.
 pub(crate) fn drag_to(proj: &Proj, pos: Pos2, free: bool) {
     DRAG.with(|d| {
@@ -438,7 +438,7 @@ pub(crate) fn drag_to(proj: &Proj, pos: Pos2, free: bool) {
 pub(crate) fn drag_end(app: &mut SolveApp) {
     let Some(d) = DRAG.with(|d| d.borrow_mut().take()) else { return };
     if d.live != d.start {
-        // A snapped value is written to the step's decimals; a free (Alt) one in full, so letting
+        // A snapped value is written to the step's decimals; a free (Ctrl/Cmd) one in full, so letting
         // go never moves the model from where the drag showed it.
         let text = if d.free {
             crate::length_input::model(&app.session.doc, d.live)
