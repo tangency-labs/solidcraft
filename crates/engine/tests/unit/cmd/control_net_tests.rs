@@ -455,6 +455,8 @@ fn moves_the_net_cannot_take_are_refused() {
         error(&mut s, "surface.move_control_points", p);
     }
     base["body"] = Value::Null;
+    // A point can locate a face without a body, but an index is local to one body.
+    base["face"] = json!({"index": 0});
     error(&mut s, "surface.move_control_points", base);
     assert_eq!(s.doc.features.len(), features, "a refused move adds nothing");
 }
