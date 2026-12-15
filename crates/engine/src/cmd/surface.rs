@@ -189,20 +189,18 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "too many edges"));
         }
         let body = str_(p, "body").map(str::to_string);
-        add_feature(
-            s,
-            p,
-            FeatureKind::Patch {
-                sketch: None,
-                profiles: ProfileSel::All,
-                profiles_3d: Vec::new(),
-                body: body.map(BodyName),
-                edges: edges.into_iter().map(Position).collect(),
-                crown,
-                continuity: continuity.clone(),
-                points,
-            },
-        )?
+        let kind = FeatureKind::Patch {
+            sketch: None,
+            profiles: ProfileSel::All,
+            profiles_3d: Vec::new(),
+            body: body.map(BodyName),
+            edges: edges.into_iter().map(Position).collect(),
+            crown,
+            continuity: continuity.clone(),
+            points,
+            shown_pick: false,
+        };
+        add_feature(s, p, pick_frame(s, kind))?
     } else {
         if !continuity.is_g0() || !points.is_empty() {
             return Err(bad(cmd, "`continuity` and `points` are for a patch on a loop of edges"));
@@ -223,6 +221,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             crown,
             continuity: PatchContinuity::default(),
             points,
+            shown_pick: false,
         };
         add_feature(s, p, kind)?
     };
@@ -449,8 +448,9 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
         holes: holes.map(|h| h.into_iter().map(Position).collect()),
         outer,
         in_place: bool_(p, "in_place").unwrap_or(false),
+        shown_pick: false,
     };
-    add_feature(s, p, kind)
+    add_feature(s, p, pick_frame(s, kind))
 }
 
 /// The profiles and curves a surface builder takes: `curves`, and `profiles` (all of them when
@@ -633,6 +633,45 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
     Ok(FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave, sampled_ends })
 }
 
+/// Sets `shown_pick` on an Offset Surface, Ruled, Untrim or Patch by edges being made: true when
+/// its source is placed apart from the component the feature is made in (without a body named,
+/// any body). An edit that keeps the body and picks keeps what the feature had, so one saved with
+/// picks where the sheet is modelled stays so.
+fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
+    use FeatureKind::{Patch, SurfaceOffset, SurfaceRuled, SurfaceUntrim};
+    let old = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind);
+    let kept = match (old, &kind) {
+        (Some(SurfaceOffset { body: a, faces: x, shown_pick, .. }), SurfaceOffset { body: b, faces: y, .. }) if a == b && x == y => Some(*shown_pick),
+        (Some(SurfaceRuled { body: a, edges: x, shown_pick, .. }), SurfaceRuled { body: b, edges: y, .. }) if a == b && x == y => Some(*shown_pick),
+        (Some(SurfaceUntrim { face: a, shown_pick, .. }), SurfaceUntrim { face: b, .. }) if a == b => Some(*shown_pick),
+        (Some(Patch { body: a, edges: x, shown_pick, .. }), Patch { body: b, edges: y, .. }) if a == b && x == y => Some(*shown_pick),
+        _ => None,
+    };
+    let shown = kept.unwrap_or_else(|| {
+        let body: Option<&str> = match &kind {
+            SurfaceOffset { body, .. } | Patch { body, .. } => body.as_ref().map(|b| &**b),
+            SurfaceRuled { body, .. } => Some(body),
+            SurfaceUntrim { face, .. } => Some(&face.body),
+            _ => None,
+        };
+        let Some(inverse) = solidcraft_doc::mat_inverse(&s.placed_document().component_transform(s.active_component)) else {
+            return false;
+        };
+        let frames = s.body_frames();
+        let apart = |m: &solidcraft_doc::Mat| !solidcraft_doc::is_identity(&solidcraft_doc::mat_mul(&inverse, m));
+        match body {
+            Some(body) => frames.iter().find(|(_, own, _)| own == body).is_some_and(|(_, _, m)| apart(m)),
+            None => frames.iter().any(|(_, _, m)| apart(m)),
+        }
+    });
+    if let SurfaceOffset { shown_pick, .. } | SurfaceRuled { shown_pick, .. } | SurfaceUntrim { shown_pick, .. } | Patch { shown_pick, .. } =
+        &mut kind
+    {
+        *shown_pick = shown;
+    }
+    kind
+}
+
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.offset";
     let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
@@ -652,8 +691,9 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         chain: bool_(p, "chain").unwrap_or(false),
         tolerance,
         stays_surface: stays_surface(p, cmd)?,
+        shown_pick: false,
     };
-    add_feature(s, p, kind)
+    add_feature(s, p, pick_frame(s, kind))
 }
 
 /// An optional length or expression under `key`: `None` when absent or null; a value given that
@@ -1087,8 +1127,9 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
         face: face.map(FacePick),
         far,
         stays_surface: stays_surface(p, cmd)?,
+        shown_pick: false,
     };
-    add_feature(s, p, kind)
+    add_feature(s, p, pick_frame(s, kind))
 }
 
 fn bodies_param(s: &Session, p: &Value, cmd: &str) -> Result<Vec<String>> {
@@ -5651,7 +5692,8 @@ mod tests {
             sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [10.0, 10.0]);
             run(&mut s, "component.activate", json!({"component": "root"}));
             run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
-            let made = run(&mut s, cmd, params)["created_bodies"][0].as_str().unwrap().to_string();
+            let reply = run(&mut s, cmd, params.clone());
+            let made = reply["created_bodies"][0].as_str().unwrap().to_string();
             let check = |s: &Session, what: &str| {
                 let st = s.world_state().unwrap();
                 let bb = st.body(&made).unwrap().mesh().bounds();
@@ -5660,24 +5702,52 @@ mod tests {
             };
             check(&s, "made");
             check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "reopened");
+            run(&mut s, "timeline.redefine", json!({"feature": reply["feature"], "command": cmd, "params": params}));
+            check(&s, "edited");
         }
     }
 
     /// An offset made in the root before the sheet's part was moved has its pick where the sheet
-    /// is modelled: it builds there as it did.
+    /// is modelled. It stays there when the part moves less than the sheet's size, so that the pick
+    /// lies on the shown sheet too, after a reopen and after an edit that keeps the pick.
     #[test]
     fn an_offset_made_before_its_sheet_was_moved_stays_where_it_was_picked() {
         let mut s = Session::default();
         run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
         sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [10.0, 10.0]);
         run(&mut s, "component.activate", json!({"component": "root"}));
-        let made = run(&mut s, "surface.offset", json!({"body": "Sheet", "faces": [[5, 5, 0]], "distance": 3}));
+        let params = json!({"body": "Sheet", "faces": [[5, 5, 0]], "distance": 3});
+        let made = run(&mut s, "surface.offset", params.clone());
+        let feature = made["feature"].clone();
         let made = made["created_bodies"][0].as_str().unwrap().to_string();
-        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
-        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-        for s in [&s, &cold] {
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [3, 0, 0]}));
+        let check = |s: &Session| {
             let bb = bbox(s, &made);
             assert!(bb.min.x.abs() < 1e-9 && (bb.max.x - 10.0).abs() < 1e-9, "{bb:?}");
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.offset", "params": params}));
+        check(&s);
+        assert!(!s.doc.to_json().contains("\"shown_pick\""));
+    }
+
+    /// Untrim of a solid's face copies it even with `in_place`: the copy is made again when the
+    /// solid's part moves.
+    #[test]
+    fn an_untrimmed_copy_of_a_solids_face_follows_its_part() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 5, "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+        let face = json!({"face": {"body": "Block", "point": [105, 5, 5]}, "outer": true, "in_place": true});
+        let made = run(&mut s, "surface.untrim", face)["created_bodies"][0].as_str().unwrap().to_string();
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [3, 0, 0]}));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for (s, how) in [(&s, "cached"), (&cold, "fresh")] {
+            let bb = bbox(s, &made);
+            assert!((bb.min.x - 103.0).abs() < 1e-6 && (bb.max.x - 113.0).abs() < 1e-6, "{how}: {bb:?}");
         }
     }
 

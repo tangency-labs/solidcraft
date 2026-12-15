@@ -119,7 +119,7 @@ pub(super) fn eval_refined_weld(
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
-        FeatureKind::Patch { sketch, profiles, profiles_3d, body, edges, crown, continuity, points } => {
+        FeatureKind::Patch { sketch, profiles, profiles_3d, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();
             if let Some(sk) = sketch {
                 let ss = super::require_sketch(doc, st, sk.0, "sketch")?;
@@ -146,7 +146,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     points: crate::plain(points),
                     crown: *crown,
                 };
-                made.push(from_shown(doc, st, f, |st| {
+                made.push(from_shown(doc, st, f, *shown_pick, |st| {
                     let i = body_at(st, body, &crate::plain(edges))?;
                     let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
                     // The loop's picks may also lie on the other surfaces (#23659): the kernel
@@ -1154,13 +1154,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface } => {
+        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick } => {
             let d = val(vals, distance, Kind::Length)?;
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
                 None => 0.01,
             };
-            let made = from_shown(doc, st, f, |st| {
+            let made = from_shown(doc, st, f, *shown_pick, |st| {
                 let i = body_at(st, body, &crate::plain(faces))?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
                 let picks = if *chain { smooth_chain(mb, &crate::plain(faces)) } else { crate::plain(faces) };
@@ -1244,7 +1244,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, far, stays_surface } => {
+        FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, far, stays_surface, shown_pick } => {
             let d = val(vals, distance, Kind::Length)?;
             let mode = match mode {
                 RuledMode::Normal => kernel::RuledMode::Normal,
@@ -1263,7 +1263,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             let r = kernel::Ruled { distance: d, mode, flip: *flip, corners, face: face.map(Vec3::from) };
             let handles: Vec<Option<Vec<Vec3>>> = far.iter().map(|h| h.as_ref().map(|pts| crate::plain(pts))).collect();
-            let made = from_shown(doc, st, f, |st| {
+            let made = from_shown(doc, st, f, *shown_pick, |st| {
                 let mb = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
                 Ok(Traced::step(kernel::ruled_surface_with(&mb.body, &crate::plain(edges), &r, &handles)?, &[&mb.traced()]))
             })?;
@@ -1272,7 +1272,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, in_place } => {
+        FeatureKind::SurfaceUntrim { face, holes, outer, in_place, shown_pick } => {
             let i = st.bodies.iter().position(|b| b.name == face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let hole_points = holes.as_ref().map(|points| crate::plain(points));
@@ -1291,7 +1291,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let made = if replace {
                 build(&mb)?
             } else {
-                from_shown(doc, st, f, |st| build(st.body(&face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?))?
+                from_shown(doc, st, f, *shown_pick, |st| {
+                    build(st.body(&face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?)
+                })?
             };
             if replace {
                 if let Some(slot) = st.bodies.get_mut(i) {
@@ -2051,16 +2053,11 @@ fn mutual_trim(
     Ok(())
 }
 
-/// Builds a new sheet from bodies read where they are shown from `f`'s component, where the new
-/// sheet is kept: its picks are in that frame, as a blend's are (#31349). A design saved with
-/// picks where a moved part is modelled finds none there, and builds from the part's own frame as
-/// before.
-fn from_shown<T>(doc: &Document, st: &ModelState, f: &Feature, build: impl Fn(&ModelState) -> Result<T>) -> Result<T> {
-    let shown = crate::eval::state_in_frame(doc, st, f.component)?;
-    match build(&shown) {
-        Err(e) if matches!(shown, std::borrow::Cow::Owned(_)) => build(st).or(Err(e)),
-        made => made,
-    }
+/// Builds a new sheet from the model its picks were made in: with `shown_pick`, the bodies where
+/// they are shown from `f`'s component, where the new sheet is kept, as a blend's are (#31349);
+/// else each where it is modelled.
+fn from_shown<T>(doc: &Document, st: &ModelState, f: &Feature, shown_pick: bool, build: impl FnOnce(&ModelState) -> Result<T>) -> Result<T> {
+    if shown_pick { build(&*crate::eval::state_in_frame(doc, st, f.component)?) } else { build(st) }
 }
 
 /// How `body` is placed to be shown from the frame `first` is kept in: its component's placement

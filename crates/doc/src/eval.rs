@@ -4077,15 +4077,6 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // component where it is modelled rather than where it is shown (#31349): they rebuild once.
         "blend-rims-shown-31349".hash(&mut h);
     }
-    if matches!(
-        f.kind,
-        FeatureKind::SurfaceOffset { .. } | FeatureKind::SurfaceRuled { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::Patch { .. }
-    ) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
-    {
-        // These read a sheet of another, moved component where it is shown, not only where it is
-        // modelled: saved ones rebuild once.
-        "new-sheet-source-shown".hash(&mut h);
-    }
     if matches!(f.kind, FeatureKind::Stitch { form_seam: None, .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
         // Saved stitches in a design with placed bodies, which sewed a body of another, moved
         // component where it is modelled rather than where it is shown, rebuild once.
@@ -8895,10 +8886,10 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             }
         }
         // These find their picks on the source where it is shown from this feature's component.
-        FeatureKind::SurfaceOffset { body, .. } => reads.placed_body(st, body.as_ref().map_or("", |b| b)),
-        FeatureKind::SurfaceRuled { body, .. } => reads.placed_body(st, body),
-        FeatureKind::SurfaceUntrim { face, in_place: false, .. } => reads.placed_body(st, &face.body),
-        FeatureKind::Patch { body, edges, .. } if !edges.is_empty() => {
+        FeatureKind::SurfaceOffset { body, shown_pick: true, .. } => reads.placed_body(st, body.as_ref().map_or("", |b| b)),
+        FeatureKind::SurfaceRuled { body, shown_pick: true, .. } => reads.placed_body(st, body),
+        FeatureKind::SurfaceUntrim { face, shown_pick: true, .. } => reads.placed_body(st, &face.body),
+        FeatureKind::Patch { body, shown_pick: true, .. } => {
             reads.placed_body(st, body.as_ref().map_or("", |b| b));
             // The loop may also lie on other surfaces.
             for other in st.into_iter().flat_map(|st| &st.bodies).filter(|b| b.body.is_surface()) {
