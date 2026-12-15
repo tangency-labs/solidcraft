@@ -3835,7 +3835,10 @@ fn a_plane_through_a_cap_vertex_across_the_cap_sections_the_cylinder() {
         .map(|v| v.point)
         .find(|p| p[2].abs() < 1e-9)
         .unwrap();
-    assert!((det::hypot(seam[0], seam[1]) - 5.0).abs() < 1e-9, "{seam:?}");
+    assert!(
+        (det::hypot(seam[0], seam[1]) - 5.0).abs() < 1e-9,
+        "{seam:?}"
+    );
     // towards the axis from the seam, and that direction turned 60 degrees about the axis
     let inward = Vec3::new(-seam[0] / 5.0, -seam[1] / 5.0, 0.0);
     let (sin, cos) = (det::sin(FRAC_PI_3), det::cos(FRAC_PI_3));
