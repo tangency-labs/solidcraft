@@ -201,13 +201,8 @@ fn handles(app: &SolveApp, proj: &Proj) -> Option<(u64, Vec<Handle>)> {
         };
         dragged == Some(axis) || expr.is_some() || own
     };
-    let mut out = Vec::new();
-    for (axis, base, dir, value, expr) in
-        [(Axis::X, face, ex, ox, &j.exprs.offset_x), (Axis::Y, face + ex * ox, ey, oy, &j.exprs.offset_y), (Axis::Z, centre, ez, oz, &j.exprs.offset)]
-    {
-        if !set(axis, value, expr) {
-            continue;
-        }
+    let offset_handle = |axis: Axis, base: Vec3, dir: Vec3, value: f64| -> Option<Handle> {
+        let step = per_mm(base, dir)?;
         let start = proj.to_screen(base)?;
         let end = proj.to_screen(base + dir * value)?;
         // A handle never sits closer to the start than STUB_PX, so a zero offset still has one.
@@ -215,7 +210,7 @@ fn handles(app: &SolveApp, proj: &Proj) -> Option<(u64, Vec<Handle>)> {
         let (mut handle_at, mut stub) = if apart(start, end) >= STUB_PX {
             (end, None)
         } else {
-            let p = proj.to_screen(base + dir * (sign * f64::from(STUB_PX / per_mm(base, dir)?)))?;
+            let p = proj.to_screen(base + dir * (sign * f64::from(STUB_PX / step)))?;
             (p, Some([end, p]))
         };
         // Nor on the joint's symbol, which sits where the offsets X and Y end: it stands off
@@ -226,15 +221,32 @@ fn handles(app: &SolveApp, proj: &Proj) -> Option<(u64, Vec<Handle>)> {
             handle_at = glyph + toward * CLEAR_PX;
             stub = Some([end, handle_at]);
         }
-        let (u, w) = (dir, dir);
         let label = label_by(start, handle_at);
-        out.push(Handle { axis, base, u, w, n: dir, value, line: vec![start, end], stub, at: handle_at, toward, label });
+        Some(Handle { axis, base, u: dir, w: dir, n: dir, value, line: vec![start, end], stub, at: handle_at, toward, label })
+    };
+    let mut out = Vec::new();
+    for (axis, base, dir, value, expr) in
+        [(Axis::X, face, ex, ox, &j.exprs.offset_x), (Axis::Y, face + ex * ox, ey, oy, &j.exprs.offset_y), (Axis::Z, centre, ez, oz, &j.exprs.offset)]
+    {
+        if !set(axis, value, expr) {
+            continue;
+        }
+        // An offset whose axis points along the view can't be drawn or dragged here: it alone
+        // gets no handle, the others keep theirs.
+        if let Some(h) = offset_handle(axis, base, dir, value) {
+            out.push(h);
+        }
     }
     // The angle: an arc on the face about the axis, from the frame's x toward its y.
     if !set(Axis::Angle, angle, &j.exprs.angle) {
         return Some((id, out));
     }
-    let r = f64::from(ARC_PX / per_mm(centre, ex)?.max(per_mm(centre, ey)?));
+    // Its radius from whichever of the frame's x and y shows on screen; seen edge-on (both
+    // along the view) the arc can't be drawn, and the offsets keep their handles.
+    let Some(spans) = [per_mm(centre, ex), per_mm(centre, ey)].into_iter().flatten().reduce(f32::max) else {
+        return Some((id, out));
+    };
+    let r = f64::from(ARC_PX / spans);
     let arc_at = |a: f64| centre + (ex * a.det_cos() + ey * a.det_sin()) * r;
     let steps = ((angle.abs() / (PI / 32.0)).ceil() as usize).clamp(1, 64);
     let mut line = Vec::with_capacity(steps + 2);
@@ -619,6 +631,25 @@ mod tests {
         h.step(&json!({"key": "Enter"})).unwrap();
         h.frames(2);
         assert!((joint_of(&h, joint).angle.to_degrees() - 45.0).abs() < 1e-9, "a bare number is degrees: {}", joint_of(&h, joint).angle.to_degrees());
+    }
+
+    /// In a standard view a value whose axis points along the view gets no handle, and the
+    /// others keep theirs: from the Top the angle's arc shows but not Offset Z, from the Front
+    /// Offset Z shows and drags.
+    #[test]
+    fn a_standard_view_drops_only_the_handle_it_looks_along() {
+        let (mut h, joint) = picked_hinge();
+        h.call("ui.view", json!({"view": "top"}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("joint_offset_angle").is_some(), "the angle's arc lies in the Top view");
+        assert!(crate::scenario::handle_at("joint_offset_offset").is_none(), "Offset Z points along the Top view");
+
+        h.call("ui.view", json!({"view": "front"}));
+        h.frames(3);
+        assert!(crate::scenario::handle_at("joint_offset_offset").is_some(), "Offset Z lies in the Front view");
+        drag(&mut h, "joint_offset_offset", 0.0, -60.0);
+        let dragged = joint_of(&h, joint).offset;
+        assert!(dragged > 5.5, "dragging the handle up lifts the block further: {dragged}");
     }
 
     #[test]
