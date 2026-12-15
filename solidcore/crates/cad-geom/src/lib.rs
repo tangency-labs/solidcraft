@@ -37,6 +37,7 @@ pub mod path;
 pub mod planar;
 pub mod plane_geom;
 pub mod plate_samples;
+pub mod polyline;
 pub mod profile;
 pub mod ray_frame;
 pub mod retained_triangle;

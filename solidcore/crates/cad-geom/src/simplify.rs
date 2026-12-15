@@ -23,7 +23,7 @@ use crate::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
 use nearest::{Aabb3, Bvh, closest_on_triangle};
 
-mod nearest;
+pub(crate) mod nearest;
 
 /// An empty `Vec` with room for `n` items, or `None` where that much cannot be reserved (where
 /// `Vec::with_capacity` would panic).

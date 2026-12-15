@@ -141,81 +141,24 @@ fn tri_edges(t: [u32; 3]) -> [(u32, u32); 3] {
     [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]
 }
 
-/// Which points of an open polyline stay, and the farthest a dropped one is from the line that
-/// replaces it. Douglas-Peucker; the ends stay.
-fn dp_open(pts: &[P3], tol: f64) -> (Vec<bool>, f64) {
-    let n = pts.len();
-    let mut keep = vec![false; n];
-    let mut deviation = 0.0_f64;
-    if n == 0 {
-        return (keep, deviation);
-    }
-    if let Some(k) = keep.first_mut() {
-        *k = true;
-    }
-    if let Some(k) = keep.last_mut() {
-        *k = true;
-    }
-    let mut stack = vec![(0usize, n - 1)];
-    while let Some((a, b)) = stack.pop() {
-        if b < a + 2 {
-            continue;
-        }
-        let (Some(&pa), Some(&pb)) = (pts.get(a), pts.get(b)) else {
-            continue;
-        };
-        let mut far = (0.0_f64, a);
-        for i in a + 1..b {
-            let Some(&p) = pts.get(i) else { continue };
-            let d = point_segment(p, pa, pb);
-            if d > far.0 {
-                far = (d, i);
-            }
-        }
-        if far.0 > tol {
-            if let Some(k) = keep.get_mut(far.1) {
-                *k = true;
-            }
-            stack.push((a, far.1));
-            stack.push((far.1, b));
-        } else {
-            deviation = deviation.max(far.0);
+fn chain_indices(pts: &[P3], tol: f64, closed: bool) -> (Vec<bool>, f64) {
+    let mut points: Vec<Vec3> = pts.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+    if closed {
+        if let Some(p) = points.first().copied() {
+            points.push(p);
         }
     }
-    (keep, deviation)
+    let (indices, error) = crate::polyline::simplify_indices(&points, tol);
+    let mut keep = vec![false; pts.len()];
+    for i in indices {
+        if let Some(k) = keep.get_mut(i) {
+            *k = true;
+        }
+    }
+    (keep, error)
 }
 
-/// [`dp_open`] for a closed ring (its first point not repeated): the first point and the one
-/// farthest from it stay.
-fn dp_ring(pts: &[P3], tol: f64) -> (Vec<bool>, f64) {
-    let n = pts.len();
-    let Some(&first) = pts.first() else {
-        return (Vec::new(), 0.0);
-    };
-    let far = pts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (norm(sub(*p, first)), i))
-        .fold(
-            (0.0_f64, 0usize),
-            |best, c| if c.0 > best.0 { c } else { best },
-        )
-        .1;
-    let Some(head) = pts.get(..=far) else {
-        return (vec![true; n], 0.0);
-    };
-    let mut tail: Vec<P3> = pts.get(far..).unwrap_or_default().to_vec();
-    tail.push(first);
-    let (a, da) = dp_open(head, tol);
-    let (b, db) = dp_open(&tail, tol);
-    let mut keep = a;
-    // The tail starts at `far` (already decided by the head) and ends back at the first point.
-    keep.extend(b.into_iter().skip(1).take(n.saturating_sub(far + 1)));
-    keep.truncate(n);
-    (keep, da.max(db))
-}
-
-/// A ring's first point stays through [`dp_ring`] only because it starts the ring. When it lies
+/// A ring's first point stays through the shared simplifier only because it starts the ring. When it lies
 /// within `tolerance` of the line between the kept points either side of it, and so do the points
 /// between those, it goes too. Returns how far the points it released are from that line.
 fn release_start(pts: &[P3], keep: &mut [bool], tolerance: f64) -> f64 {
@@ -280,10 +223,26 @@ pub fn thin_mesh_to_fit(
         if thin.triangles.len() > max_triangles {
             continue;
         }
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut triangles = Vec::new();
+        for t in &thin.triangles {
+            let a = *thin.positions.get(t[0] as usize)?;
+            let b = *thin.positions.get(t[1] as usize)?;
+            let c = *thin.positions.get(t[2] as usize)?;
+            let n = unit(cross(
+                [b.x - a.x, b.y - a.y, b.z - a.z],
+                [c.x - a.x, c.y - a.y, c.z - a.z],
+            ))?;
+            let i = u32::try_from(positions.len()).ok()?;
+            triangles.push([i, i.checked_add(1)?, i.checked_add(2)?]);
+            positions.extend([a, b, c]);
+            normals.extend([Vec3::new(n[0], n[1], n[2]); 3]);
+        }
         let candidate = cad_mesh::Mesh {
-            normals: vec![Vec3::Z; thin.positions.len()],
-            positions: thin.positions,
-            triangles: thin.triangles,
+            normals,
+            positions,
+            triangles,
             tri_face: thin.tri_face,
             edges: mesh
                 .edges
@@ -307,27 +266,7 @@ pub fn thin_mesh_to_fit(
 /// closed one (first point equal to last) keeps its first point and the one farthest from it.
 #[must_use]
 pub fn simplify_polyline(points: &[Vec3], tolerance: f64) -> Vec<Vec3> {
-    let raw: Vec<P3> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
-    if raw.len() < 3 || !tolerance.is_finite() || raw.iter().flatten().any(|c| !c.is_finite()) {
-        return points.to_vec();
-    }
-    let (Some(&first), Some(&last)) = (raw.first(), raw.last()) else {
-        return points.to_vec();
-    };
-    let closed = raw.len() > 3 && norm(sub(first, last)) == 0.0;
-    let (keep, _) = if closed {
-        let ring = raw.get(..raw.len() - 1).unwrap_or_default();
-        let (mut keep, d) = dp_ring(ring, tolerance);
-        keep.push(true);
-        (keep, d)
-    } else {
-        dp_open(&raw, tolerance)
-    };
-    points
-        .iter()
-        .zip(keep)
-        .filter_map(|(p, k)| k.then_some(*p))
-        .collect()
+    crate::polyline::simplify(points, tolerance, 0.0)
 }
 
 /// The area of a ring (positive counter-clockwise).
@@ -591,6 +530,10 @@ impl FaceChains {
             tris.push([a, b, c]);
             faces.entry(*f).or_default().push([a, b, c]);
         }
+        if mesh.tri_face.iter().copied().collect::<BTreeSet<_>>() != faces.keys().copied().collect()
+        {
+            return None;
+        }
         if !closed_and_wound(&tris) {
             return None;
         }
@@ -713,9 +656,9 @@ impl FaceChains {
                 .map(|v| self.points.get(*v as usize).copied())
                 .collect::<Option<_>>()?;
             let (mut keep, mut dev) = if c.closed {
-                dp_ring(&pts, tol)
+                chain_indices(&pts, tol, true)
             } else {
-                dp_open(&pts, tol)
+                chain_indices(&pts, tol, false)
             };
             if c.closed && !c.pinned {
                 dev = dev.max(release_start(&pts, &mut keep, tol));
@@ -1066,7 +1009,7 @@ impl FaceChains {
             }
         }
         let points = self.points.as_slice();
-        match loops {
+        let out = match loops {
             [lp] => {
                 let n = lp.len();
                 let shade = |i: usize| lp.get(i % n).and_then(|v| row.get(v).copied());
@@ -1113,7 +1056,43 @@ impl FaceChains {
                 zip_strip(points, &top, &bottom)
             }
             _ => None,
+        }?;
+        let targets: Vec<[Vec3; 3]> = out
+            .iter()
+            .map(|t| {
+                [t[0], t[1], t[2]].map(|i| {
+                    self.points
+                        .get(i as usize)
+                        .map(|p| Vec3::new(p[0], p[1], p[2]))
+                })
+            })
+            .map(|t| Some([t[0]?, t[1]?, t[2]?]))
+            .collect::<Option<_>>()?;
+        for t in old {
+            let p = |i| self.point(i).map(|p| Vec3::new(p[0], p[1], p[2]));
+            let mut stack = vec![([p(t[0])?, p(t[1])?, p(t[2])?], 0)];
+            while let Some((tri, depth)) = stack.pop() {
+                // Distance to a convex triangle is convex: one target must cover
+                // all three vertices to certify the entire source triangle.
+                if targets.iter().any(|q| {
+                    tri.iter().all(|p| {
+                        let c = crate::simplify::nearest::closest_on_triangle(*p, q[0], q[1], q[2]);
+                        norm([p.x - c.x, p.y - c.y, p.z - c.z]) <= tol
+                    })
+                }) {
+                    continue;
+                }
+                if depth == 12 {
+                    return None;
+                }
+                let [a, b, c] = tri;
+                let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
+                stack.extend(
+                    [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]].map(|t| (t, depth + 1)),
+                );
+            }
         }
+        Some(out)
     }
 
     /// An extruded closed rim may have interior lattice and refinement nodes. Certify
@@ -1306,6 +1285,111 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilt_mesh_normals_follow_the_faces() {
+        let mesh = cad_mesh::Mesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z],
+            triangles: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+            tri_face: vec![0, 1, 2, 3],
+            ..Default::default()
+        };
+        let thin =
+            thin_mesh_to_fit(&mesh, 4, &[0.], &|_| Some(true), &|_| None, &|_| true).unwrap();
+        // The tetrahedron's first three faces point along -Z, -Y, and -X.
+        for (face, normal) in [(0, -Vec3::Z), (1, -Vec3::Y), (2, -Vec3::X)] {
+            for (tri, id) in thin.triangles.iter().zip(&thin.tri_face) {
+                if *id == face {
+                    for i in tri {
+                        assert_eq!(thin.normals[*i as usize], normal);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_row_wall_certifies_twist_and_planar_stations() {
+        for twisted in [false, true] {
+            // Bottom square has midpoints; the top square is sheared in XY.
+            let bottom = [
+                [0., 0., 0.],
+                [0.5, 0., 0.],
+                [1., 0., 0.],
+                [1., 0.5, 0.],
+                [1., 1., 0.],
+                [0.5, 1., 0.],
+                [0., 1., 0.],
+                [0., 0.5, 0.],
+            ];
+            let mut points = bottom.to_vec();
+            for i in [0, 2, 4, 6] {
+                let [x, y, _] = bottom[i];
+                points.push(if twisted {
+                    [x + y / 4., y + x / 4., 1.]
+                } else {
+                    [x, y, 1.]
+                });
+            }
+            let mut old = Vec::new();
+            for i in 0..4_u32 {
+                let a = 2 * i;
+                let m = a + 1;
+                let b = (a + 2) % 8;
+                let t = 8 + i;
+                let u = 8 + (i + 1) % 4;
+                old.extend([[a, m, u], [m, b, u], [a, u, t]]);
+            }
+            let boundary = BTreeMap::from([(
+                0,
+                (0..8)
+                    .map(|i| (i, (i + 1) % 8))
+                    .chain((8..12).map(|i| (i, 8 + (i - 8 + 3) % 4)))
+                    .collect(),
+            )]);
+            let chains = FaceChains {
+                size: 2.,
+                centre: [0.; 3],
+                points,
+                tris: old.clone(),
+                faces: BTreeMap::from([(0, old.clone())]),
+                boundary,
+                chains: Vec::new(),
+                by_face: BTreeMap::new(),
+            };
+            let result =
+                chains.rebuild_wall(0, &old, &[vec![0, 2, 4, 6], vec![8, 11, 10, 9]], 0.001);
+            if twisted {
+                assert!(result.is_none());
+            } else {
+                assert_eq!(result.unwrap().len(), 8);
+            }
+        }
+    }
+
+    #[test]
+    fn welding_refuses_to_erase_a_tiny_closed_piece() {
+        // Two tetrahedra: the first spans one unit; the second's four
+        // corners share a weld cell but have distinct face IDs.
+        let mut positions = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        positions.extend([
+            Vec3::new(2., 0., 0.),
+            Vec3::new(2. + 1e-10, 0., 0.),
+            Vec3::new(2., 1e-10, 0.),
+            Vec3::new(2., 0., 1e-10),
+        ]);
+        let tetra = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        let mut triangles = tetra.to_vec();
+        triangles.extend(tetra.map(|t| t.map(|i| i + 4)));
+        assert!(
+            FaceChains::new(&FaceMesh {
+                positions: &positions,
+                triangles: &triangles,
+                tri_face: &[0, 1, 2, 3, 4, 5, 6, 7]
+            })
+            .is_none()
+        );
+    }
 
     #[test]
     fn a_cylindrical_wall_with_interior_nodes_is_rebuilt_and_keeps_volume() {
