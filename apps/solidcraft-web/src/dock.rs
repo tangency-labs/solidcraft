@@ -6,9 +6,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use craft_dock::commands::{self, Run, Taken};
-use craft_dock::envelope::Expired;
+use craft_dock::envelope::{Expired, Failure};
+use craft_dock::handoff::Sent;
 use craft_dock::iframe::{GuestFrame, PageRect};
-use craft_dock::protocol::{AnyGuestNote, AnyGuestRequest, COMMANDS, Display, IFRAME, Size, WelcomeFields, fields_of};
+use craft_dock::protocol::{
+    AnyGuestNote, AnyGuestRequest, Bindings, COMMANDS, DOCUMENT, Display, GuestNote, HostRequest, IFRAME, KEYS, KeyPressed, LOOK, Look, SaveOutcome,
+    Size, WelcomeFields, fields_of,
+};
 use craft_dock::session::web::Token;
 use craft_dock::session::web::bootstrap::{Halves, HostBootstrap, random_token};
 use craft_dock::session::web::page::{Event, PageSession};
@@ -26,13 +30,16 @@ const FIELDCRAFT_URL: &str = match option_env!("SOLIDCRAFT_WEB_FIELDCRAFT_URL") 
 /// The `iframe`'s name for assistive technology.
 const TITLE: &str = "FieldCraft";
 
-/// What this host speaks on the web: the session, the `iframe` presentation, and running the
-/// guest's commands.
-const FEATURES: &[(&str, u32)] = &[CORE, IFRAME, COMMANDS];
+/// What this host speaks on the web: the session, the `iframe` presentation, running the guest's
+/// commands, SolidCraft's look and keys for it, and its saves with SolidCraft's.
+const FEATURES: &[(&str, u32)] = &[CORE, IFRAME, COMMANDS, LOOK, KEYS, DOCUMENT];
 
 /// How many times one `iframe` is docked: once, and once again after its page loaded again
 /// (docs/docking-protocol.md, "Session › Web token").
 const DOCKINGS: usize = 2;
+
+/// Why the session of a page that loaded again ended.
+const PAGE_LOADED_AGAIN: &str = "its page loaded again";
 
 /// What the host asks the guest.
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +47,9 @@ enum Asked {
     Close,
     Run,
     List,
+    Look,
+    Keys,
+    Save,
 }
 
 type Session = PageSession<AnyGuestRequest, AnyGuestNote, Asked>;
@@ -91,6 +101,9 @@ struct Docked {
     frame: GuestFrame,
     _bootstrap: HostBootstrap,
     session: Rc<RefCell<Option<Session>>>,
+    /// The look and keys this session was given (features `look`, `keys`); a page loaded again
+    /// starts a session that is given them again.
+    sent: Rc<RefCell<Sent>>,
     /// `session.close` was sent: the `iframe` goes at the answer, the session's end or the grace.
     closing: bool,
 }
@@ -123,7 +136,7 @@ fn hosted(halves: Halves, token: Token, shared: Rc<Shared>) -> Option<Session> {
                 Err(e) => log::warn!("dock: the welcome was not sent: {e}"),
             }
         }
-        Event::Inbound(Inbound::Response { kind: Asked::Close, .. }) | Event::Expired(Expired { kind: Asked::Close, .. }) => shared.say(Said::Closed),
+        Event::Inbound(Inbound::Response { kind: Asked::Close, .. }) => shared.say(Said::Closed),
         Event::Inbound(Inbound::Response { req, kind: Asked::Run, outcome, .. }) => shared.hear(WebHeard::Ran { req, result: outcome }),
         Event::Inbound(Inbound::Response { req, kind: Asked::List, outcome, .. }) => match outcome.map(serde_json::from_value) {
             Ok(Ok(catalogue)) => shared.hear(WebHeard::Catalogue { req, result: Ok(catalogue) }),
@@ -136,8 +149,22 @@ fn hosted(halves: Halves, token: Token, shared: Rc<Shared>) -> Option<Session> {
                 shared.say(Said::Ended(reason));
             }
         },
-        Event::Expired(Expired { req, kind: Asked::Run, failure, .. }) => shared.hear(WebHeard::Ran { req, result: Err(failure) }),
-        Event::Expired(Expired { req, kind: Asked::List, failure, .. }) => shared.hear(WebHeard::Catalogue { req, result: Err(failure) }),
+        Event::Inbound(Inbound::Response { kind: Asked::Look, outcome: Err(failure), .. }) => {
+            log::warn!("dock: {TITLE} kept its own look: {failure}")
+        }
+        Event::Inbound(Inbound::Response { kind: Asked::Keys, outcome, .. }) => match outcome {
+            Ok(taken) => log::info!("dock: {TITLE} follows SolidCraft's keys: {taken}"),
+            Err(failure) => log::warn!("dock: {TITLE} kept its own keys: {failure}"),
+        },
+        Event::Inbound(Inbound::Response { kind: Asked::Look, outcome: Ok(_), .. }) => {}
+        Event::Inbound(Inbound::Note(AnyGuestNote::Base(GuestNote::KeyPressed(KeyPressed { action })), _)) => {
+            shared.hear(WebHeard::KeyPressed(action))
+        }
+        Event::Inbound(Inbound::Response { req, kind: Asked::Save, outcome, .. }) => {
+            let outcome = outcome.and_then(|value| serde_json::from_value::<SaveOutcome>(value).map_err(Failure::unwritable));
+            shared.hear(WebHeard::Saved { req, outcome });
+        }
+        Event::Expired(Expired { req, kind, failure, .. }) => shared.unanswered(req, kind, failure),
         Event::Inbound(Inbound::Progress(progress)) => {
             log::info!("dock: {TITLE}'s work on request {}: {} of {:?}", progress.req, progress.done, progress.total);
             shared.hear(WebHeard::Progress(progress));
@@ -152,8 +179,9 @@ fn hosted(halves: Halves, token: Token, shared: Rc<Shared>) -> Option<Session> {
                 log::warn!("dock: {TITLE}'s request {req} was not answered: {e}");
             }
         }
-        Event::Inbound(Inbound::Ended { reason, .. }) => {
+        Event::Inbound(Inbound::Ended { reason, unanswered }) => {
             log::info!("dock: {TITLE}'s session ended: {reason}");
+            shared.ended(&reason, unanswered);
             shared.say(Said::Ended(reason));
         }
         // The web presentation's own messages come with its feature.
@@ -171,6 +199,24 @@ impl Shared {
     fn hear(&self, heard: WebHeard) {
         self.heard.borrow_mut().push(heard);
         self.ctx.request_repaint();
+    }
+
+    /// Request `req`, asked as `kind`, will not be answered: its asker hears `failure`.
+    fn unanswered(&self, req: u64, kind: Asked, failure: Failure) {
+        match kind {
+            Asked::Close => self.say(Said::Closed),
+            Asked::Run => self.hear(WebHeard::Ran { req, result: Err(failure) }),
+            Asked::List => self.hear(WebHeard::Catalogue { req, result: Err(failure) }),
+            Asked::Save => self.hear(WebHeard::Saved { req, outcome: Err(failure) }),
+            Asked::Look | Asked::Keys => log::warn!("dock: {TITLE} did not answer {kind:?}: {failure}"),
+        }
+    }
+
+    /// The session ended for `reason` with these requests open.
+    fn ended(&self, reason: &str, unanswered: Vec<(u64, Asked)>) {
+        for (req, kind) in unanswered {
+            self.unanswered(req, kind, session::ended(reason));
+        }
     }
 }
 
@@ -220,6 +266,28 @@ impl Dock {
 }
 
 impl solidcraft_ui_egui::dock_workspace::WebDock for Dock {
+    fn save(&self) -> Result<u64, String> {
+        self.ask(|peer| {
+            if !peer.speaks(DOCUMENT) {
+                return Err(craft_dock::Error(format!("{TITLE} does not save with SolidCraft (feature `document`)")));
+            }
+            peer.request(Asked::Save, &HostRequest::Save(session::Empty {}), None)
+        })
+    }
+
+    fn share(&self, look: &Look, bindings: &Bindings) {
+        let docked = self.docked.borrow();
+        let Some(docked) = docked.as_ref() else { return };
+        let session = docked.session.borrow();
+        let Some(session) = session.as_ref() else { return };
+        let mut sent = docked.sent.borrow_mut();
+        // Each goes once the guest's hello agreed its feature; the next frame tries again.
+        session.with_peer(|peer| {
+            sent.give_look(peer, Asked::Look, look);
+            sent.give_keys(peer, Asked::Keys, bindings);
+        });
+    }
+
     fn open(&self) -> Result<(), String> {
         self.settle();
         if self.docked.borrow().is_some() {
@@ -231,16 +299,25 @@ impl solidcraft_ui_egui::dock_workspace::WebDock for Dock {
         let frame = GuestFrame::open(&body, FIELDCRAFT_URL, TITLE).map_err(|e| e.to_string())?;
         let session = Rc::new(RefCell::new(None));
         let held = Rc::clone(&session);
+        let sent = Rc::new(RefCell::new(Sent::default()));
+        let given = Rc::clone(&sent);
         let shared = Rc::clone(&self.shared);
         let guest_window = frame.window().map_err(|e| e.to_string())?;
         let bootstrap = HostBootstrap::listen(guest_window, frame.origin().clone(), DOCKINGS, move |halves, token| {
             shared.dockings.set(shared.dockings.get() + 1);
             log::info!("dock: {TITLE}'s page holds the docking's port (docking {} of {DOCKINGS})", shared.dockings.get());
-            // A page loaded again replaces the session of the one before.
+            // A page loaded again replaces the session of the one before: that one ends, its open
+            // requests failed, and the new one is given the look and keys afresh.
+            let before: Option<Session> = held.borrow_mut().take();
+            let ended = before.and_then(|before| before.with_peer(|peer| peer.end(PAGE_LOADED_AGAIN)));
+            if let Some(Inbound::<AnyGuestRequest, AnyGuestNote, Asked, std::convert::Infallible>::Ended { reason, unanswered }) = ended {
+                shared.ended(&reason, unanswered);
+            }
+            *given.borrow_mut() = Sent::default();
             *held.borrow_mut() = hosted(halves, token, Rc::clone(&shared));
         })
         .map_err(|e| e.to_string())?;
-        *self.docked.borrow_mut() = Some(Docked { frame, _bootstrap: bootstrap, session, closing: false });
+        *self.docked.borrow_mut() = Some(Docked { frame, _bootstrap: bootstrap, session, sent, closing: false });
         Ok(())
     }
 

@@ -50,25 +50,38 @@ pub fn app_info() -> craft_dock::AppInfo {
 /// SolidCraft's look as it draws it now: its palette (its theme, the user's accent, the colour
 /// vision mode), whether it is dark, and its icon colours. Compared each frame; the look is built
 /// from it only when it changed ([`look_of`]).
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) type LookNow = (solidcraft_theme::Tokens, bool, Option<crate::icon_svg::Palette>);
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn look_now() -> LookNow {
     (solidcraft_theme::Tokens::get(), solidcraft_theme::is_dark(), crate::icon_svg::theme_palette_state().map(|(_, palette)| palette))
 }
 
 /// The look an app docked in SolidCraft takes as its own (feature `look`): every table a theme
 /// file sets, written from what SolidCraft draws with.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn look_of((tokens, dark, icons): LookNow) -> craft_dock::protocol::Look {
     let crate::theme_files::LookTables { colors, radii, borders, icon_palette } = crate::theme_files::look_tables(&tokens, icons);
     craft_dock::protocol::Look { dark, colors, radii, borders, icon_palette }
 }
 
+/// Run `action`, which a key pressed in the app inside asked for (`keys.pressed`), as if its key
+/// were pressed in this window: the key goes into a later frame's input, where SolidCraft keeps it.
+/// Only the actions whose commands SolidCraft owns.
+pub(crate) fn press_as_own(app: &mut SolveApp, action: &str) {
+    let Some(shortcut) = crate::keymap::owned_key(app, action) else {
+        log::warn!("dock: {LABEL} asked for {action}, which is not SolidCraft's to run");
+        return;
+    };
+    let (key, modifiers) = (shortcut.logical_key, shortcut.modifiers);
+    app.synthetic.extend([
+        egui::Event::ModifiersChanged(modifiers),
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
+        egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+    ]);
+}
+
 /// SolidCraft's keys for each action both apps have (feature `keys`): the user's own, else the
 /// keyboard profile's, else the defaults.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn bindings_of(app: &SolveApp) -> craft_dock::protocol::Bindings {
     crate::keymap::action_keys(app)
         .map(|(action, keys)| {
@@ -116,6 +129,12 @@ pub trait WebDock {
     fn cancel_within(&self, req: u64, grace: std::time::Duration) -> Result<(), String>;
     /// What the other app answered, and how far its work is, since the last call.
     fn take_heard(&self) -> Vec<WebHeard>;
+    /// SolidCraft's look and keys for the other app (features `look`, `keys`). Cheap to call every
+    /// frame: each goes to it once its session runs and again only when it changed.
+    fn share(&self, look: &craft_dock::protocol::Look, bindings: &craft_dock::protocol::Bindings);
+    /// The user saved: ask the other app to save its work too (feature `document`); returns the
+    /// request, whose answer [`WebDock::take_heard`] brings.
+    fn save(&self) -> Result<u64, String>;
 }
 
 /// What the other app said about a request of [`WebDock`].
@@ -127,6 +146,10 @@ pub enum WebHeard {
     Catalogue { req: u64, result: Result<craft_dock::commands::Catalogue, craft_dock::envelope::Failure> },
     /// How far its work on a request is.
     Progress(craft_dock::envelope::Progress),
+    /// A key of this action, whose command SolidCraft owns, was pressed in it (`keys.pressed`).
+    KeyPressed(String),
+    /// How its save for request `req` went (feature `document`).
+    Saved { req: u64, outcome: Result<craft_dock::protocol::SaveOutcome, craft_dock::envelope::Failure> },
 }
 
 /// Where the other app's page is.
@@ -226,7 +249,18 @@ pub(crate) fn save_too(app: &mut SolveApp) {
     #[cfg(not(target_arch = "wasm32"))]
     desktop::save_too(app);
     #[cfg(target_arch = "wasm32")]
-    let _ = app;
+    web::save_too(app);
+}
+
+/// What the app inside said about the save SolidCraft asked of it (feature `document`), for the
+/// status line: the text and whether it is an error.
+fn saved_said(outcome: Result<craft_dock::protocol::SaveOutcome, craft_dock::envelope::Failure>) -> (String, bool) {
+    use craft_dock::protocol::SaveOutcome;
+    match outcome {
+        Ok(SaveOutcome::Saved { path }) => (tr!("ui.dock_saved", app = LABEL, path = &path).to_string(), false),
+        Ok(SaveOutcome::Cancelled) => (tr!("ui.dock_save_cancelled", app = LABEL).to_string(), true),
+        Err(failure) => (tr!("ui.dock_save_failed", app = LABEL, reason = &failure.to_string()).to_string(), true),
+    }
 }
 
 /// The window's GPU device, which the other app's textures are opened on.
@@ -487,7 +521,7 @@ mod desktop {
 
     use craft_dock::host::{Host, HostConfig, HostEvent};
     use craft_dock::locate::Known;
-    use craft_dock::protocol::{Grid, GridPlane, Role, SaveOutcome, UpAxis, ViewState, VisualStyle};
+    use craft_dock::protocol::{Grid, GridPlane, Role, UpAxis, ViewState, VisualStyle};
     use craft_dock::ui::GuestPanel;
     use serde_json::{Value, json};
     use solidcraft_engine::schema::dock::DockApp;
@@ -977,17 +1011,7 @@ mod desktop {
     fn press_for_guest(app: &mut SolveApp) {
         let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
         for action in std::mem::take(&mut hosted.pressed) {
-            let Some(shortcut) = crate::keymap::owned_key(app, &action) else {
-                log::warn!("dock: {} asked for {action}, which is not SolidCraft's to run", super::LABEL);
-                continue;
-            };
-            let (key, modifiers) = (shortcut.logical_key, shortcut.modifiers);
-            app.synthetic.extend([
-                egui::Event::ModifiersChanged(modifiers),
-                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
-                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
-                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
-            ]);
+            super::press_as_own(app, &action);
         }
     }
 
@@ -1119,11 +1143,7 @@ mod desktop {
                 HostEvent::KeyPressed(action) => hosted.pressed.push(action),
                 HostEvent::Saved { outcome, .. } => {
                     log::info!("dock: {label} answered a save: {outcome:?}");
-                    said.push(match outcome {
-                        Ok(SaveOutcome::Saved { path }) => (tr!("ui.dock_saved", app = label, path = &path).to_string(), false),
-                        Ok(SaveOutcome::Cancelled) => (tr!("ui.dock_save_cancelled", app = label).to_string(), true),
-                        Err(failure) => (tr!("ui.dock_save_failed", app = label, reason = &failure.to_string()).to_string(), true),
-                    });
+                    said.push(super::saved_said(outcome));
                 }
                 HostEvent::Design { result: Err(failure), .. } => {
                     log::warn!("dock: {label} could not open the design: {failure}");
@@ -1493,16 +1513,31 @@ mod web {
         /// The overlays and the modal flag last given to the page, so it is clipped only on a
         /// change.
         covered: (Vec<[f32; 4]>, bool),
+        /// SolidCraft's look as last made for the page (feature `look`), and what it was made from.
+        look: Option<(super::LookNow, craft_dock::protocol::Look)>,
     }
 
-    /// Every frame: what the app's session said (it ended, it closed), the answers and progress
-    /// of the control requests delegated to the app, and their cancels.
+    /// Every frame: what the app's session said (it ended, it closed), SolidCraft's look and keys
+    /// for it, the answers and progress of the control requests delegated to the app, their
+    /// cancels, and the keys of SolidCraft's actions pressed in it.
     pub(super) fn frame(app: &mut SolveApp, ctx: &egui::Context) {
         app.dock_workspace.web.ctx = Some(ctx.clone());
         let Some(dock) = app.services.web_dock.as_deref() else { return };
         dock.update();
+        if dock.state() == WebDockState::Open {
+            let now = super::look_now();
+            let web = &mut app.dock_workspace.web;
+            if web.look.as_ref().is_none_or(|(made_from, _)| *made_from != now) {
+                web.look = Some((now, super::look_of(now)));
+            }
+            if let Some((_, look)) = &app.dock_workspace.web.look {
+                dock.share(look, &super::bindings_of(app));
+            }
+        }
         let label = super::LABEL;
         let web = &mut app.dock_workspace.web;
+        let mut pressed = Vec::new();
+        let mut said = Vec::new();
         for heard in dock.take_heard() {
             match heard {
                 WebHeard::Ran { req, result } => {
@@ -1521,11 +1556,36 @@ mod web {
                         log::info!("dock: {label}'s progress on request {}, which nobody waits for", progress.req);
                     }
                 }
+                WebHeard::KeyPressed(action) => pressed.push(action),
+                WebHeard::Saved { req, outcome } => {
+                    log::info!("dock: {label} answered save request {req}: {outcome:?}");
+                    said.push(super::saved_said(outcome));
+                }
             }
         }
         super::delegate::cancel_stopped(&mut app.delegated, &mut web.asking, &mut Page(dock), label, ctx);
         if dock.state() != WebDockState::Open {
             super::delegate::unanswered(&mut app.delegated, &mut web.asking, label, "is not open");
+        }
+        for action in pressed {
+            super::press_as_own(app, &action);
+        }
+        for (text, error) in said {
+            app.set_localized_status(text, error);
+        }
+    }
+
+    /// The user's Save asks the app's page to save its work too, once its session agreed
+    /// `document`.
+    pub(super) fn save_too(app: &mut SolveApp) {
+        let Some(dock) = app.services.web_dock.as_deref() else { return };
+        if dock.state() != WebDockState::Open {
+            return;
+        }
+        if let Err(e) = dock.save() {
+            log::warn!("dock: {} was not asked to save: {e}", super::LABEL);
+            let text = tr!(app, "ui.dock_save_failed", app = super::LABEL, reason = &e).to_string();
+            app.set_localized_status(text, true);
         }
     }
 

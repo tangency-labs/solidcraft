@@ -12,6 +12,8 @@ The document's own changes, newest first; each commit is on SolidCraft's `dock` 
 
 | Date | Commit | Change |
 |---|---|---|
+| 2026-12-15 | | Web: `document` agreed in the page sessions: the host's Save saves the guest's work, and a save pressed in the guest comes to the host |
+| 2026-12-15 | | Web: `look` and `keys` agreed in the page sessions too, handed to the app through the desktop's handoff; `keys.pressed` from the `iframe` |
 | 2026-12-15 | | Web: the host clips the `iframe` around its own overlays and takes its pointer under a modal; a reloaded guest page is docked again once, then shown as left; `session.close` on the web; the token is the gate where `frame-ancestors` cannot be sent; the clipboard always allowed |
 | 2026-12-14 | | Web, as measured: the guest asks for its bootstrap (`Ready`), the host answers once; the `iframe`'s clipboard is allowed at its creation; `frame-ancestors` needs a header GitHub Pages cannot send; an `iframe` over a canvas-drawn host takes only the part its controls leave free |
 | 2026-12-14 | | `keys`: the host's keyboard shortcuts for the actions both apps have, which the guest follows while docked, and a key of an action the host owns pressed in the guest goes to the host (`keys.pressed`); the host keeps its own keys while the guest has the keyboard; `look` carries every table a theme file sets (radii, borders, icon palette besides the colours) |
@@ -666,7 +668,13 @@ composites it and gives it its input.
 - The browser sends the pointer, the keyboard and the input method to the `iframe` directly: there
   are no `input.*` notes on the web, and the cursor the guest sets shows as it would on its own.
   The host does not see the guest's input and keeps no shortcut from it, except what the browser
-  keeps (its own shortcuts).
+  keeps (its own shortcuts). With `keys`, a key of an action whose command the host owns comes to
+  the host from the guest as `keys.pressed` ([Keys](#keys)).
+- The session, the look, the keys and the document are the desktop's: the page sessions hand
+  `look.set`, `keys.set` and `document.save` to the app through the same handoff as the desktop's
+  guest (`craft_dock::handoff`). The guest saves to its own storage, as its File › Save does in the
+  browser. With `document` the host owns Save there too, so a save pressed in the guest's `iframe`
+  comes to the host as `keys.pressed`, and the host's Save saves both.
 - The host's controls that float over the panel are elements of the host's page above the
   `iframe` (`z-index`), and `clear` tells the guest to keep its overlays out from under them. A
   host that draws its whole interface in one canvas (SolidCraft, egui) has no element to put

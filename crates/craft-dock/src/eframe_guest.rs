@@ -124,9 +124,6 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
     }
     let mut frame = eframe::Frame::_new_kittest();
     frame.wgpu_render_state = Some(render_state);
-    // The last `document.modified` sent: it is sent when that changes.
-    let mut modified = false;
-
     let result = pace(&mut guest, &mut offscreen, |guest, offscreen, target, step| {
         let close = step.closing;
         crate::document::give(&offscreen.ctx, step.saves);
@@ -149,15 +146,7 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
         if crate::mcp::take_changed(&offscreen.ctx) {
             guest.mcp_tools_changed()?;
         }
-        for (req, outcome) in crate::document::answers(&offscreen.ctx) {
-            guest.saved(req, outcome)?;
-        }
-        if let Some(now) = crate::document::modified(&offscreen.ctx)
-            && now != modified
-        {
-            modified = now;
-            guest.modified(now)?;
-        }
+        guest.hand_out(&offscreen.ctx)?;
         // The catalogue first: a run that comes after this pass is checked against it.
         if let Some(catalogue) = crate::commands::context::published(&offscreen.ctx) {
             guest.publish_catalogue(catalogue)?;
@@ -175,12 +164,6 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
         }
         if let Some(view) = crate::view::reported(&offscreen.ctx) {
             guest.view_changed(view)?;
-        }
-        for (req, outcome) in crate::handoff::answers(&offscreen.ctx) {
-            guest.answer_app(req, outcome)?;
-        }
-        for action in crate::keys::pressed(&offscreen.ctx) {
-            guest.key_pressed(action)?;
         }
         if let Some(text) = output.copied {
             guest.copied(text)?;

@@ -39,7 +39,6 @@ pub mod app;
 pub mod commands;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod design;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod document;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod eframe_guest;
