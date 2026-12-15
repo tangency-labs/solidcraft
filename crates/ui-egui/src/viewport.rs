@@ -6265,7 +6265,10 @@ pub(crate) fn plan_before_mesh(app: &SolveApp, b: &solidcraft_engine::doc::Model
 }
 
 fn body_bounds_mesh_ready(b: &solidcraft_engine::doc::ModelBody, q: solidcraft_engine::doc::display_quality::DisplayQuality) -> bool {
-    b.mesh_in_place_made() || (q != solidcraft_engine::doc::display_quality::DisplayQuality::Normal && b.plan_mesh_in_place_made(q))
+    b.mesh_in_place_made()
+        || (q != solidcraft_engine::doc::display_quality::DisplayQuality::Normal
+            && b.plan_mesh_in_place_made(q)
+            && b.plan_mesh_in_place_at(q).is_some())
 }
 
 fn mesh_bounds_moved(mesh: &solidcraft_engine::geom::Mesh, m: &solidcraft_engine::doc::Mat) -> solidcraft_engine::geom::Aabb3 {
@@ -6335,7 +6338,9 @@ pub(crate) fn body_bounds(
                     if q != DisplayQuality::Normal || framing || !app.body_drawn(&b.name) {
                         let outline = b.outline_bounds();
                         if !outline.is_empty() {
-                            cold.push(i);
+                            if !body_bounds_mesh_ready(b, q) {
+                                cold.push(i);
+                            }
                             return (b.name.clone(), outline);
                         }
                         if q != DisplayQuality::Normal

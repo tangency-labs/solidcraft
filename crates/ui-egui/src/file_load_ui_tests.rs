@@ -3411,6 +3411,8 @@ fn returning_to_a_tab_with_cold_bodies_resumes_open_meshing_without_resetting_ca
 
     // Returning to the first tab must resume background meshing for its cold body without reframing.
     crate::documents::switch(&mut app, 0);
+    let (_, w) = solidcraft_engine::kernel::profile::capture(|| crate::viewport::model_bounds(&app));
+    assert_eq!(w.tessellate_ms, 0.0, "model_bounds after tab switch must not tessellate cold bodies on the window thread");
     assert!(crate::open_meshing::active(&app), "returning to a tab with cold bodies resumes open_meshing");
     let shown = crate::open_meshing::shown_world(&app);
     assert_eq!(shown.bodies.len(), 1, "only already-ready bodies are shown before background meshing finishes");
@@ -3469,6 +3471,8 @@ fn update_links_starts_open_meshing_for_cold_bodies_without_resetting_camera() {
     }
 
     assert!(crate::open_meshing::active(&app), "Update Links with cold bodies starts open_meshing");
+    let (_, w) = solidcraft_engine::kernel::profile::capture(|| crate::viewport::model_bounds(&app));
+    assert_eq!(w.tessellate_ms, 0.0, "model_bounds after Update Links must not tessellate cold bodies on the window thread");
     assert!(
         crate::open_meshing::shown_world(&app).bodies.iter().all(|b| b.reference_ready()),
         "cold rebuilt bodies are not handed synchronously to the viewport"
@@ -3488,4 +3492,58 @@ fn update_links_starts_open_meshing_for_cold_bodies_without_resetting_camera() {
     assert_eq!(crate::open_meshing::shown_world(&app).bodies.len(), world.bodies.len());
     assert_eq!(app.cam, saved_cam, "finishing Update Links meshing keeps the camera");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Synthetic before/after benchmark: switching back to a tab with 30 curved bodies at Fine quality
+/// (one body warm, 29 still cold after a second tab interrupted open meshing) and running
+/// `model_bounds` + `build_scene` on the UI thread (#33128).
+#[test]
+#[ignore]
+fn tab_switch_cold_assembly_bench() {
+    use solidcraft_engine::doc::display_quality::DisplayQuality;
+    let ctx = crate::fonts::test_context();
+    let mut s1 = solidcraft_engine_app::session();
+    for k in 0..30 {
+        let x = f64::from(k % 6) * 40.0;
+        let y = f64::from(k / 6) * 40.0;
+        let op = if k == 0 { "join" } else { "new" };
+        s1.execute("solid.cylinder", &json!({"base": [x, y, 0], "radius": 12, "height": 30, "operation": op})).unwrap();
+    }
+    let world1 = crate::open_meshing::session_world(&s1);
+    assert_eq!(world1.bodies.len(), 30);
+    // Warm only body 0 at Fine quality, leaving the other 29 cold as after an interrupted open.
+    crate::open_meshing::warm(&world1.bodies[0], true, true, &std::collections::HashSet::new(), DisplayQuality::Fine);
+
+    let mut app = SolveApp::new(s1, Default::default());
+    let previous = solidcraft_engine::doc::display_quality::current();
+    app.preferences.display_quality = "fine".into();
+    crate::prefs::apply(&mut app, &ctx);
+    solidcraft_engine::doc::display_quality::set_current(previous);
+    app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: None,
+        samples: 1,
+        tess: true,
+        oit: false,
+        edges: false,
+    });
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+
+    let mut s2 = solidcraft_engine_app::session();
+    s2.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    crate::documents::open_tab(&mut app, s2).unwrap();
+    crate::open_meshing::without_threads(|| {
+        crate::open_meshing::start(&mut app, None);
+        crate::open_meshing::refresh(&mut app, 1e6);
+        crate::open_meshing::tick(&mut app, &ctx);
+    });
+
+    let t0 = std::time::Instant::now();
+    let (_, work) = solidcraft_engine::kernel::profile::capture(|| {
+        crate::documents::switch(&mut app, 0);
+        let _ = crate::viewport::model_bounds(&app);
+        let _ = crate::viewport::build_scene(&app);
+    });
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("TABSWITCH_BENCH wall_ms={wall_ms:.2} tessellate_ms={:.2} bodies={}", work.tessellate_ms, world1.bodies.len());
 }

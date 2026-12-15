@@ -949,6 +949,7 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     crate::open_meshing::resume_if_cold(app);
     if fit && !app.docs.restore_views {
         app.fit_view();
+        crate::open_meshing::frame_on_finish(app);
     }
     let a = app.docs.active;
     if let Some(s) = app.docs.slots.get_mut(a) {

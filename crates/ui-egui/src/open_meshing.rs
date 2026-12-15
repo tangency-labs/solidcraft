@@ -81,7 +81,11 @@ impl Caps {
 /// Whether `b` already has the display geometry the viewport draws at quality `q`.
 fn body_ready(b: &ModelBody, q: solidcraft_engine::doc::display_quality::DisplayQuality) -> bool {
     use solidcraft_engine::doc::display_quality::DisplayQuality;
-    b.mesh_in_place_made() && (q == DisplayQuality::Normal || b.plan_mesh_in_place_made(q))
+    if q == DisplayQuality::Normal {
+        b.mesh_in_place_made()
+    } else {
+        b.plan_mesh_in_place_made(q) && (b.plan_mesh_in_place_at(q).is_some() || b.mesh_in_place_made())
+    }
 }
 
 impl Meshing {
@@ -223,23 +227,31 @@ pub(crate) fn start(app: &mut SolveApp, remember: Option<String>) {
 /// Resume background meshing for the active session's world when it still has cold bodies (such as
 /// returning to a tab whose initial meshing was interrupted or accepting a link reload), keeping
 /// already-ready bodies visible and leaving the camera untouched.
-pub(crate) fn resume_if_cold(app: &mut SolveApp) -> bool {
+pub(crate) fn resume_if_cold(app: &mut SolveApp) {
     if app.open_meshing_next || crate::file_load::browser_preview(app) {
-        return false;
+        return;
     }
     let world = session_world(&app.session);
     let caps = Caps::of(app);
     if app.open_meshing.as_ref().is_some_and(|m| Arc::ptr_eq(&world, &m.world) && m.caps == caps) {
-        return false;
+        return;
     }
     if world.bodies.is_empty() || world.bodies.iter().all(|b| body_ready(b, caps.quality)) {
         if app.open_meshing.as_ref().is_some_and(|m| !Arc::ptr_eq(&world, &m.world)) {
             app.open_meshing = None;
         }
-        return false;
+        return;
     }
     app.open_meshing = Some(Meshing::start_inner(world, caps, false, true));
-    true
+}
+
+/// Record that `app.cam` was framed from outlines while meshing is active (for example, a tab
+/// opened in the background and shown for the first time), so finishing background meshing refits
+/// to the meshes unless the camera moves in between.
+pub(crate) fn frame_on_finish(app: &mut SolveApp) {
+    if let Some(m) = app.open_meshing.as_mut().filter(|m| !m.complete) {
+        m.framed = Some(app.cam);
+    }
 }
 
 /// Take the camera as the one the open framed, after a fit the app itself resolved (the view is
