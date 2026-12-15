@@ -360,7 +360,7 @@ fn top_turned(
             continue;
         };
         let uv_domain = face.uv_domain;
-        for inside in inside_tops(k, &surface, &uv_domain, UP)? {
+        for inside in inside_tops(k, &surface, &uv_domain, UP, tol)? {
             match inside {
                 Inside::Point(p) if finite3(p) && at_top(p.z) => {
                     if face_parameters_at_point(k, b, f, p, zone)?.is_some() {
@@ -602,7 +602,7 @@ fn refine_turned(
                 for edge in face_edges(b, face)? {
                     offer_edge(k, b, edge, &mut seen_edges, &mut offers)?;
                 }
-                offer_inside(k, b, face, &mut offers)?;
+                offer_inside(k, b, face, tol, &mut offers)?;
                 let x = crate::query::face::p3::calculate_tight_bounding_box(k, &*b, face)?;
                 offers.push(Offer {
                     touch: Touch::Face { face },
@@ -621,7 +621,8 @@ fn refine_turned(
                 let z = Vec3::new(0.0, 0.0, 1.0);
                 let across = z - a * z.dot(a);
                 let reach = across.length();
-                if reach <= EFF_ZERO_SQRT {
+                // Its heights range over twice `radius * reach`, however small the turn.
+                if radius * reach * 2.0 <= tol {
                     offers.push(Offer {
                         touch: Touch::Ring {
                             face,
@@ -630,7 +631,7 @@ fn refine_turned(
                             radius,
                         },
                         level: c.z,
-                        low: c.z,
+                        low: c.z - radius * reach,
                     });
                 } else {
                     let point = c + across * (radius / reach);
@@ -712,14 +713,20 @@ fn offer_edge(
 /// What a whole face offers [`refine`] inside it, in the turned frame: the places inside its
 /// surface that may be its top ([`inside_tops`]) and lie in the face. A curved face's top
 /// can be inside it, as a sphere's is.
-fn offer_inside(k: &Kernel, b: &mut Brep, face: FaceId, offers: &mut Vec<Offer>) -> Result<()> {
+fn offer_inside(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    tol: f64,
+    offers: &mut Vec<Offer>,
+) -> Result<()> {
     let f = b.face(face)?;
     let zone = f.tolerance.max(EFF_ZERO_SQRT);
     let uv_domain = f.uv_domain;
     let Some(surface) = f.surface.clone() else {
         return Ok(());
     };
-    for inside in inside_tops(k, &surface, &uv_domain, UP)? {
+    for inside in inside_tops(k, &surface, &uv_domain, UP, tol)? {
         match inside {
             Inside::Point(point) if finite3(point) => {
                 if face_parameters_at_point(k, b, face, point, zone)?.is_some() {
@@ -929,6 +936,7 @@ fn inside_tops(
     surface: &Surface,
     uv_domain: &Extent2d,
     up: Vec3,
+    tol: f64,
 ) -> Result<Vec<Inside>> {
     match surface.kind() {
         SurfaceKind::Plane(_) => Ok(Vec::new()),
@@ -948,8 +956,9 @@ fn inside_tops(
             let axis = t.base.position.z_axis();
             let across = up - axis * up.dot(axis);
             let reach = across.length();
-            if reach <= EFF_ZERO_SQRT {
-                // The axis runs along `up`: the top is the ring at the tube's top.
+            if t.major_radius * reach * 2.0 <= tol {
+                // The axis runs along `up`, so near that the ring at the tube's top is level
+                // within `tol`: the top is the ring.
                 Ok(vec![Inside::Ring {
                     centre: centre + up * t.minor_radius,
                     radius: t.major_radius,

@@ -29,7 +29,8 @@
 //! over a cell of directions (an arc, or a spherical triangle) whose corners are `d_i`, it is
 //! at most `max h(d_i) / m`, `m` the least length of a point of the flat segment or triangle
 //! the corners span: a bound that closes on the corners' greatest with the square of the
-//! cell's size. Cells are halved until none can beat the greatest reach found by more than
+//! cell's size. A face's top may leave out a rise of [`EFF_ZERO_SQRT`], so its bound adds that
+//! to the corners' greatest, and a tolerance no greater is refused. Cells are halved until none can beat the greatest reach found by more than
 //! the tolerance. A part is searched only where the corners of its tight box, where the
 //! convex distance over the box is greatest, are farther than the greatest distance found
 //! less the tolerance.
@@ -52,7 +53,9 @@
 //! Known limits: two farthest points of one searched part that its directions do not tell
 //! apart (closer than the search's last cells) are followed to one of them; a solved face's
 //! nearest points inside it are found as one, the one its solve answers (#20438). A solved
-//! edge's are all found, solving what is left of the edge again (`edge_closest`).
+//! edge's are all found, solving what is left of the edge again (`edge_closest`), where the
+//! distance rises by more than the tolerance between them: two that it does not are one place,
+//! as all between them is as near. A rise within a 256th of the edge can be stepped over.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -228,8 +231,8 @@ fn circle_of(k: &Kernel, curve: &Curve) -> Result<Option<(Point3, Vec3, f64)>> {
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for a centre or a line's direction that is not finite, a
-/// line's direction of no length, or a tolerance that is not finite or finer than
-/// [`EFF_ZERO_SQRT`];
+/// line's direction of no length, or a tolerance that is not finite, finer than
+/// [`EFF_ZERO_SQRT`], or no greater than it where a face is searched;
 /// [`QueryFailure::ExtremeUnsettled`] where a part's search does not end, or finds a reach
 /// no point found explains; those of the tight boxes, the curve and surface solves and the
 /// face classification.
@@ -476,16 +479,14 @@ fn face_farthest(
                         }
                     }
                 }
-                Some(line) => {
-                    if !c.about(o, a, tol) {
-                        return Ok(None);
-                    }
+                Some(_) if !c.about(o, a, tol) => return Ok(None),
+                Some(_) => {
                     let radius = ring + tube;
                     if ring_meets_face(k, b, f, o, a, radius, zone)? {
                         let touch = Touch::Ring {
                             face: f,
                             centre: o,
-                            axis: line,
+                            axis: a,
                             radius,
                         };
                         out.push((touch, radius));
@@ -503,6 +504,17 @@ fn face_farthest(
 enum Part {
     Edge(EdgeId),
     Face(FaceId),
+}
+
+impl Part {
+    /// How far above its top as found ([`part_top`]) the part may still reach: a face's search
+    /// sets aside a cell that rises no more than [`EFF_ZERO_SQRT`] above the greatest found.
+    const fn left_out(self) -> f64 {
+        match self {
+            Part::Edge(_) => 0.0,
+            Part::Face(_) => EFF_ZERO_SQRT,
+        }
+    }
 }
 
 /// Edge `e`'s top along the unit `d` and a point there, from its candidates
@@ -573,7 +585,7 @@ fn part_top_point(
                 return Ok(None);
             };
             let mut top: Option<(f64, Point3)> = None;
-            for inside in inside_tops(k, &surface, &uv_domain, d)? {
+            for inside in inside_tops(k, &surface, &uv_domain, d, tol)? {
                 let Inside::Point(p) = inside else { continue };
                 let h = p.dot(d);
                 if h >= boundary - tol
@@ -663,11 +675,12 @@ impl Sky<'_> {
         })
     }
 
-    /// A cell over `corners` with its bound: the greatest reach at its corners, divided by
-    /// the least length of a point of the flat segment or triangle they span where that
-    /// reach is positive (module notes).
+    /// A cell over `corners` with its bound: the greatest reach at its corners, with what the
+    /// part's tops may leave out ([`Part::left_out`]), divided by the least length of a point
+    /// of the flat segment or triangle they span where that reach is positive (module notes).
     fn cell(&self, corners: Vec<usize>) -> Result<Cell> {
-        let most = greatest(corners.iter().filter_map(|&i| self.reach.get(i).copied()));
+        let most = greatest(corners.iter().filter_map(|&i| self.reach.get(i).copied()))
+            + self.part.left_out();
         let bound = if most <= 0.0 {
             most
         } else {
@@ -753,7 +766,8 @@ fn nearest_on_triangle(p: Vec3, q: Vec3, r: Vec3) -> Vec3 {
 
 /// Searches `part` over the directions (module notes): the points where it is farthest from
 /// `c`, each with its distance, and its greatest reach, which is its greatest distance to
-/// `tol`.
+/// `tol`. A tolerance no greater than what the part's tops may leave out ([`Part::left_out`])
+/// is refused: no cell's bound could come within it.
 fn search(
     k: &Kernel,
     b: &mut Brep,
@@ -761,6 +775,12 @@ fn search(
     c: &Measured,
     tol: f64,
 ) -> Result<(Vec<(Touch, f64)>, f64)> {
+    if tol <= part.left_out() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the tolerance is finer than a face's farthest point is found to",
+        ));
+    }
     let mut sky = Sky {
         part,
         c,
@@ -926,6 +946,7 @@ pub fn nearest(
     // A line through the body is nearest where it passes through, all of it.
     if let Some(a) = c.axis {
         let mut through = found.clone();
+        let mut missed: Vec<FaceId> = Vec::new();
         // Every edge it meets too, not only where a face asked about holds the place.
         for &e in &edges {
             if let Some(t) = edge_along(&*k, b, e, &c, tol)? {
@@ -933,22 +954,42 @@ pub fn nearest(
             } else if let Some(touches) = edge_nearest(&*k, b, e, &c, tol)? {
                 through.extend(touches);
             } else if let Some(x) = crate::query::edge::calculate_tight_bounding_box(&*k, b, e)? {
-                if c.box_least(&x) <= tol {
+                // (twice: an edge a tolerance farther than the nearest place ties with it)
+                if c.box_least(&x) <= tol * 2.0 {
                     through.extend(edge_closest(&*k, b, e, &x, &c, tol)?);
                 }
             }
         }
         for &f in &faces {
-            if b.face(f)?.surface.is_none() {
+            let Some(surface) = b.face(f)?.surface.clone() else {
                 continue;
+            };
+            let hits = crate::query::face_line_hits(&*k, b, f, c.at, a)?;
+            if hits.is_empty() {
+                missed.push(f);
             }
-            for hit in crate::query::face_line_hits(&*k, b, f, c.at, a)? {
-                let point = hit.point;
+            for hit in hits {
+                // The face's own point: a line within its tolerance of it meets it too.
+                let point = surface.evaluate_point(&*k, hit.uv)?;
                 through.push((Touch::FacePoint { face: f, point }, c.distance(point)));
             }
         }
-        if through.iter().any(|(_, d)| *d <= tol) {
-            return Ok(settled(through, 0.0, tol, |d| d <= tol));
+        // (the distance measured, not 0: a line may pass within the tolerance and touch nothing)
+        let best = least(through.iter().map(|(_, d)| *d));
+        if best <= tol {
+            // A face it misses may come as near as what it passes within the tolerance of.
+            for f in missed {
+                if let Some(touches) = face_nearest(&*k, b, f, &c, tol)? {
+                    through.extend(touches);
+                    continue;
+                }
+                let x = crate::query::face::p3::calculate_tight_bounding_box(&*k, &*b, f)?;
+                if c.box_least(&x) <= best + tol {
+                    through.push(face_closest(k, b, f, &x, &c)?);
+                }
+            }
+            let best = least(through.iter().map(|(_, d)| *d));
+            return Ok(settled(through, best, tol, |d| d <= best + tol));
         }
     }
     let mut solved: Vec<(Part, Extent3d)> = Vec::new();
@@ -1285,16 +1326,14 @@ fn face_nearest(
                         }
                     }
                 }
-                Some(line) => {
-                    if !c.about(o, a, tol) {
-                        return Ok(None);
-                    }
+                Some(_) if !c.about(o, a, tol) => return Ok(None),
+                Some(_) => {
                     let radius = ring - tube;
                     if ring_meets_face(k, b, f, o, a, radius, zone)? {
                         let touch = Touch::Ring {
                             face: f,
                             centre: o,
-                            axis: line,
+                            axis: a,
                             radius,
                         };
                         out.push((touch, radius));
@@ -1437,8 +1476,8 @@ fn edge_closest(
 }
 
 /// The first parameter from `from` toward `to` where `distance` is `clear`, to a millionth of
-/// the way: steps that double until one is, then halved back to it. `None` where none is
-/// before `to`.
+/// the way: steps that double, up to a 256th of the way, until one is, then halved back to it.
+/// `None` where none is before `to`: a rise and fall narrower than that can be stepped over.
 fn rises(
     from: f64,
     to: f64,
@@ -1447,6 +1486,8 @@ fn rises(
 ) -> Result<Option<f64>> {
     /// The first step, as a share of the way.
     const STEP: f64 = 1e-6;
+    /// The longest step, as a share of the way.
+    const MOST_STEP: f64 = 1.0 / 256.0;
     let way = to - from;
     let (mut near, mut share) = (0.0, STEP);
     loop {
@@ -1467,7 +1508,7 @@ fn rises(
             return Ok(None);
         }
         near = at;
-        share *= 2.0;
+        share += share.min(MOST_STEP);
     }
 }
 
@@ -1485,6 +1526,9 @@ mod tests {
     use crate::primitive::api_trim_ops::create_planar_faces;
 
     const TOL: f64 = 1e-6;
+    /// The tolerance a searched face is asked within: its tops may leave out 1e-6, so its
+    /// farthest point is not proved to [`TOL`].
+    const SEARCHED: f64 = 2e-6;
     const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
     const Y: Vec3 = Vec3::new(0.0, 1.0, 0.0);
     const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
@@ -1508,6 +1552,16 @@ mod tests {
     fn far(k: &mut Kernel, make: impl Fn(&mut Kernel) -> Result<Brep>, centre: Centre) -> Support {
         let mut b = make(k).unwrap();
         farthest(k, &mut b, &Scope::default(), centre, TOL).unwrap()
+    }
+
+    /// [`far`] of a body with a face to search.
+    fn far_searched(
+        k: &mut Kernel,
+        make: impl Fn(&mut Kernel) -> Result<Brep>,
+        centre: Centre,
+    ) -> Support {
+        let mut b = make(k).unwrap();
+        farthest(k, &mut b, &Scope::default(), centre, SEARCHED).unwrap()
     }
 
     /// [`extreme`] from `centre`'s farthest, then along `then`.
@@ -1682,7 +1736,7 @@ mod tests {
         assert!(near(points(&s.touches)[0], p(-12.0, 0.0, 0.0)), "{s:?}");
 
         let across = axis(p(0.0, 0.0, 0.0), X);
-        let s = far(&mut k, body, across);
+        let s = far_searched(&mut k, body, across);
         assert!((s.level - 12.0).abs() <= 1e-6, "{s:?}");
         let pts = points(&s.touches);
         assert!(
@@ -1690,11 +1744,20 @@ mod tests {
                 && pts.iter().any(|q| near(*q, p(0.0, -12.0, 0.0))),
             "{s:?}"
         );
-        let e = far_then(&mut k, body, across, &[Y]);
+        let mut b = body(&mut k).unwrap();
+        let e = extreme(
+            &mut k,
+            &mut b,
+            &Scope::default(),
+            Measure::Farthest(across),
+            &[Y],
+            SEARCHED,
+        )
+        .unwrap();
         assert!(e.is_one_point(), "{e:?}");
         assert!(near(points(&e.touches)[0], p(0.0, 12.0, 0.0)), "{e:?}");
 
-        let s = far(&mut k, body, axis(p(0.0, 1.0, 0.0), X));
+        let s = far_searched(&mut k, body, axis(p(0.0, 1.0, 0.0), X));
         assert!((s.level - 13.0).abs() <= 1e-6, "{s:?}");
         assert!(s.is_one_point(), "{s:?}");
         assert!(near(points(&s.touches)[0], p(0.0, -12.0, 0.0)), "{s:?}");
@@ -2044,6 +2107,130 @@ mod tests {
         assert!(
             points(&e.touches).iter().all(|q| q.x.abs() <= 1e-9),
             "{e:?}"
+        );
+    }
+
+    /// A face's top may leave out a rise of 1e-6, an edge's none. Over the arc from x to y,
+    /// 7 found at x and 3 at y, the flat segment's nearest point is (1/2, 1/2), 1/sqrt 2 from
+    /// the origin: an edge reaches no more than 7 sqrt 2 between them, a face 7.000001 sqrt 2.
+    #[test]
+    fn a_searched_face_is_bounded_with_what_its_tops_leave_out() {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, p(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+        let (e, f) = (b.edge_list()[0], b.face_list()[0]);
+        let c = Measured::new(axis(p(0.0, 0.0, 0.0), Z)).unwrap();
+        for (part, most) in [(Part::Edge(e), 7.0), (Part::Face(f), 7.000_001)] {
+            let sky = Sky {
+                part,
+                c: &c,
+                dirs: vec![X, Y],
+                reach: vec![7.0, 3.0],
+                mids: BTreeMap::new(),
+            };
+            let bound = sky.cell(vec![0, 1]).unwrap().bound;
+            assert!((bound - most * 2f64.sqrt()).abs() <= 1e-12, "{bound}");
+        }
+        // So a face's farthest point is refused within 1e-6, and an edge's is not.
+        let err = search(&k, &mut b, Part::Face(f), &c, EFF_ZERO_SQRT).unwrap_err();
+        assert!(matches!(err, SolidError::InvalidInput { .. }), "{err:?}");
+        assert!(search(&k, &mut b, Part::Edge(e), &c, EFF_ZERO_SQRT).is_ok());
+    }
+
+    /// The bottom edge of a 10 mm cube along x, from a line along x half the tolerance below
+    /// it, and from one that crosses under its middle as far below: the line touches nothing,
+    /// and the distance is half the tolerance, not 0.
+    #[test]
+    fn a_line_within_the_tolerance_of_an_edge_keeps_its_distance() {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, p(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let scope = only(vec![edge_at(&k, &b, p(5.0, 0.0, 0.0))]);
+        let half = TOL * 0.5;
+        let s = nearest(&mut k, &mut b, &scope, axis(p(0.0, 0.0, -half), X), TOL).unwrap();
+        assert!((s.level - half).abs() <= 1e-12, "{s:?}");
+        assert!(s.touches.iter().any(Touch::is_continuum), "{s:?}");
+        let s = nearest(&mut k, &mut b, &scope, axis(p(5.0, 0.0, -half), Y), TOL).unwrap();
+        assert!((s.level - half).abs() <= 1e-12, "{s:?}");
+        assert!(s.is_one_point(), "{s:?}");
+        assert!(near(points(&s.touches)[0], p(5.0, 0.0, 0.0)), "{s:?}");
+    }
+
+    /// Two bottom edges of a 10 mm cube, along x at y = 0 and at y = 10, and a line that passes
+    /// 0.75e-6 under the middle of the first and, rising 0.75e-6 over the 10 mm between them,
+    /// 1.5e-6 from the second: the second is within 1e-6 of the first's distance, so both tie,
+    /// at the first's.
+    #[test]
+    fn a_line_that_passes_near_two_edges_ties_at_both() {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, p(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let scope = only(vec![
+            edge_at(&k, &b, p(5.0, 0.0, 0.0)),
+            edge_at(&k, &b, p(5.0, 10.0, 0.0)),
+        ]);
+        let line = axis(p(5.0, 0.0, 0.75e-6), Vec3::new(0.0, 1.0, 0.075e-6));
+        let s = nearest(&mut k, &mut b, &scope, line, TOL).unwrap();
+        assert!((s.level - 0.75e-6).abs() <= 1e-11, "{s:?}");
+        assert_eq!(points(&s.touches).len(), 2, "{s:?}");
+    }
+
+    /// The sphere of radius 5 about the origin: the line along x half the tolerance past its side
+    /// point (0, 5, 0) meets nothing, so that point is nearest, at half the tolerance.
+    #[test]
+    fn a_line_just_past_a_sphere_is_nearest_beside_it() {
+        let mut k = kernel();
+        let half = TOL * 0.5;
+        let s = close(
+            &mut k,
+            |k| create_sphere(k, p(0.0, 0.0, 0.0), 5.0),
+            axis(p(0.0, 5.0 + half, 0.0), X),
+        );
+        assert!((s.level - half).abs() <= 1e-9, "{s:?}");
+        assert!(s.is_one_point(), "{s:?}");
+        assert!(near(points(&s.touches)[0], p(0.0, 5.0, 0.0)), "{s:?}");
+    }
+
+    /// The distance 1 everywhere but a hump of height 1 between 0.60 and 0.63 of the way: the
+    /// steps from 0 find where it starts, though doubled steps would go from 0.52 to the end.
+    #[test]
+    fn a_rise_between_long_steps_is_found() {
+        let hump = |t: f64| Ok(if (0.60..0.63).contains(&t) { 2.0 } else { 1.0 });
+        let at = rises(0.0, 1.0, hump, |d| d > 1.5).unwrap().unwrap();
+        assert!((at - 0.60).abs() <= 2e-6, "{at}");
+        assert_eq!(rises(0.0, 0.5, hump, |d| d > 1.5).unwrap(), None);
+    }
+
+    /// The torus of radii 10 and 2 about z, from a line through its centre leaning 9e-7 from z:
+    /// its outer equator is farthest, named in the torus's own plane. Along the line's own
+    /// direction the equator's heights range over 2 * 12 * 9e-7 = 21.6e-6, more than the
+    /// tolerance: only its point toward +x is highest, at height 12 * 9e-7.
+    #[test]
+    fn a_ring_is_named_in_its_own_plane_and_kept_only_where_it_is_level() {
+        let mut k = kernel();
+        let body = |k: &mut Kernel| create_torus(k, p(0.0, 0.0, 0.0), 10.0, 2.0);
+        let lean = Vec3::new(9e-7, 0.0, 1.0);
+        let centre = axis(p(0.0, 0.0, 0.0), lean);
+        for (s, radius) in [
+            (far(&mut k, body, centre), 12.0),
+            (close(&mut k, body, centre), 8.0),
+        ] {
+            let ring = s.touches.iter().find_map(|t| match t {
+                Touch::Ring {
+                    axis, radius: r, ..
+                } => Some((*axis, *r)),
+                _ => None,
+            });
+            let (way, r) = ring.expect("a ring");
+            assert!(way.cross(Z).length() <= 1e-12, "{way:?}");
+            assert!((r - radius).abs() <= 1e-9, "{r}");
+        }
+        let e = far_then(&mut k, body, centre, &[lean]);
+        assert!(!e.touches.iter().any(Touch::is_continuum), "{e:?}");
+        for q in points(&e.touches) {
+            assert!(q.dot(lean) >= 12.0 * 9e-7 - TOL - 1e-12, "{q:?}");
+        }
+        let straight = far_then(&mut k, body, axis(p(0.0, 0.0, 0.0), Z), &[Z]);
+        assert!(
+            straight.touches.iter().any(Touch::is_continuum),
+            "{straight:?}"
         );
     }
 
