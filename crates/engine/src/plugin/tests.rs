@@ -1080,6 +1080,70 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A STEP insert reads from a folder granted for reading only, but its `split_to_files` writes
+/// `.sc` files: they go only to a folder granted for writing. Into the read-only folder (the
+/// STEP's own, by default, or named in `split_folder`) the run is refused, naming the folder that
+/// needs write access, and nothing is written there.
+#[test]
+fn read_only_grant_refuses_step_split_to_files() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-split-read-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (outbox, input) = (root.join("outbox"), root.join("input"));
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::create_dir_all(&input).unwrap();
+    let source_path = input.join("source.step");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
+    source.execute("file.export_step", &json!({"path":source_path})).unwrap();
+    let source_bytes = std::fs::read(&source_path).unwrap();
+    let mut host = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: vec![outbox.clone()],
+        file_read_folders: vec![outbox.clone(), input.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.session.plugin_state.file_grants = vec![
+        FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true },
+        FileGrant { name: "input".into(), folder: input.clone(), read: true, write: false },
+    ];
+    let input_shown = input.canonicalize().unwrap().display().to_string();
+    host.begin_transaction().unwrap();
+    for split in [
+        json!({"path":"grant:input/source.step","split_to_files":true}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input"}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input/parts"}),
+        json!({"path":"grant:input/source.step","split_to_files":true,"overwrite":true}),
+    ] {
+        let refused = host.run_command("file.insert_step", &split);
+        assert!(
+            matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains(&format!("needs write access to {input_shown}"))),
+            "{split}: {refused:?}"
+        );
+    }
+    let mut left: Vec<_> = std::fs::read_dir(&input).unwrap().map(|e| e.unwrap().file_name()).collect();
+    left.sort();
+    assert_eq!(left, vec![std::ffi::OsString::from("source.step")], "nothing was written in the read-only folder");
+    assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes, "the STEP is unchanged");
+    // With a folder granted for writing the split works as before.
+    let split = host.run_command("file.insert_step", &json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:outbox"}));
+    assert!(split.is_ok(), "a write grant still splits: {split:?}");
+    assert!(outbox.join("source.sc").is_file(), "{:?}", std::fs::read_dir(&outbox).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>());
+    // A plain insert from the read-only folder still works.
+    assert!(host.run_command("file.insert_step", &json!({"path":"grant:input/source.step"})).is_ok());
+    host.rollback_transaction().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A granted `file` command names a file by its grant's name; the reply names the real file.
 /// A read-only grant serves only input readers; a name the command may not use is refused first.
 #[test]
