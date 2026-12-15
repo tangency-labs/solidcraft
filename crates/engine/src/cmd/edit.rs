@@ -777,9 +777,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if !deleted_bodies.is_empty() {
         let surviving: std::collections::BTreeSet<String> =
             s.doc.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(s.doc.body_components.keys().cloned()).collect();
-        let d = s.doc_mut();
-        d.appearances.bodies.retain(|name, _| !deleted_bodies.contains(name) || surviving.contains(name));
-        d.appearances.faces.retain(|face| !deleted_bodies.contains(&face.body) || surviving.contains(&face.body));
+        s.doc_mut().forget_bodies(&deleted_bodies.difference(&surviving).cloned().collect());
     }
     for jid in cleanup_capture_position_bases(s.doc_mut(), &removed_capture_joints) {
         s.pending_joint_bases.remove(&jid);
@@ -5460,7 +5458,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         left_out: r.get("left_out").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
         param_warnings: Vec::new(),
     };
-    reply(cmd, out)
+    let mut result = reply(cmd, out)?;
+    // Behind the marker the constructor's warning is already in the reply.
+    if !rolled_back && spec.id == "solid.extrude" {
+        super::features::append_extrude_advice(s, &params, &mut result);
+    }
+    Ok(result)
 }
 
 /// An Endplate Connector keeps its type through a redefine: its variant, its mark unless one is

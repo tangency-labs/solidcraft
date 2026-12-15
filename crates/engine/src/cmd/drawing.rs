@@ -603,6 +603,7 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
             "title_block_cells": cells,
             "title_block_overrides": sheet.title_block_overrides,
             "dpi": sheet.dpi,
+            "scale": sheet.scale,
             "line_group": sheet.line_group,
             "documents": sheet.documents.map(|c| json!({"source": ids::encode(c.source), "component": c.component})),
             "excluded": sheet.excluded,

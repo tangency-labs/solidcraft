@@ -3912,6 +3912,34 @@ fn centerline_is_left_out_of_profiles() {
     let _ = l;
 }
 
+// A radius-10, height-20 cylinder sector: V = π r² h × 150/360.
+#[test]
+fn revolve_centerline_boundary_closes_only_for_its_axis() {
+    for line_type in ["sketch.centerline", "sketch.construction"] {
+        for qualified in [false, true] {
+            let mut s = new_sketch();
+            let sketch_id = s.active_sketch.unwrap();
+            let outline = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20], [0, 20]], "closed": true}));
+            let axis = ids(&outline["curves"])[3].clone();
+            run(&mut s, line_type, json!({"curves": [axis], "value": true}));
+            assert!(profiles(&s).is_empty());
+            run(&mut s, "sketch.finish", json!({}));
+            let error = s.execute("solid.extrude", &json!({"sketch": sketch_id, "distance": 5})).unwrap_err().to_string();
+            assert!(error.contains("no closed profiles"), "{error}");
+            // A coincident origin axis must not promote an unselected construction line.
+            assert!(s.execute("solid.revolve", &json!({"sketch": sketch_id, "axis": "y", "angle": "150 deg"})).is_err());
+            let axis_param = if qualified { json!({"sketch": sketch_id, "curve": axis}) } else { json!(axis) };
+            run(&mut s, "solid.revolve", json!({"sketch": sketch_id, "axis": axis_param, "angle": "150 deg"}));
+            let expected = std::f64::consts::PI * 10.0 * 10.0 * 20.0 * 150.0 / 360.0;
+            let measured = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            assert!((measured - expected).abs() < expected * 1e-6, "{line_type}: {measured} != {expected}");
+            assert!(s.model.state().sketch(sketch_id).unwrap().profiles.is_empty());
+            let error = s.execute("solid.extrude", &json!({"sketch": sketch_id, "distance": 5})).unwrap_err().to_string();
+            assert!(error.contains("no closed profiles"), "{error}");
+        }
+    }
+}
+
 #[test]
 fn free_form_profiles_extrude_exactly() {
     let pi = std::f64::consts::PI;
@@ -10320,6 +10348,26 @@ fn bench_offset_leaves_out_corner_tests() {
     }
 }
 
+/// Refs #3281: rounding a corner of the enlarged offset must trim the corner,
+/// rather than adding an untrimmed circle at it.
+#[test]
+fn enlarged_square_offset_corner_fillets_to_a_closed_profile() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.center", json!({"center":[0,0],"corner":[12.5,12.5]}));
+    run(&mut s, "sketch.offset", json!({"curves":["l1","l2","l3","l4"],"distance":-2}));
+    let rounded = run(&mut s, "sketch.fillet", json!({"a":"l7","b":"l8","radius":2}));
+    assert_eq!(ids(&rounded["curves"]), vec!["a1"]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":5}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(measured["bodies"][0]["closed"], true);
+    // The inner 25 mm square is a hole. One outer r=2 corner loses a square
+    // minus its quarter-disc; a stray full circle cannot produce this area.
+    let expected = (cad_geom::det::powi(29.0_f64, 2) - cad_geom::det::powi(25.0_f64, 2) - (4.0 - std::f64::consts::PI)) * 5.0;
+    assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6, "{measured}");
+}
+
 /// #9015: a sketch command reads a bare number beside a parameter as the rebuild does. In an
 /// inch design with `w` at 0.2 in, `1 - w` is 0.8 in (20.32 mm), not 1 mm less 5.08 mm.
 #[test]
@@ -10387,6 +10435,173 @@ fn sketch_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
     );
 }
 
+/// Break kept one piece under the old curve's id, and a feature that listed the curve silently
+/// used only that piece: a sweep, pipe, sheet or thin wall along a broken line came out half as
+/// long, with no error. Every piece is now listed, and undo, redo and reopening agree.
+#[test]
+fn features_along_a_curve_follow_every_piece_of_a_break_or_trim() {
+    let features = [
+        ("sweep", "solid.sweep", json!({"sketch": "Ring", "path_sketch": "Path", "path": ["a"], "body_name": "B"})),
+        ("pipe", "solid.pipe", json!({"path_sketch": "Path", "path": ["a"], "diameter": 2, "operation": "new", "body_name": "B"})),
+        ("surface extrude", "surface.extrude", json!({"sketch": "Path", "curves": ["a"], "distance": 10, "body_name": "B"})),
+        (
+            "thin extrude",
+            "solid.extrude",
+            json!({"sketch": "Path", "thin": true, "curves": ["a"], "thickness": 2, "distance": 10, "operation": "new", "body_name": "B"}),
+        ),
+    ];
+    // Break keeps the whole line. A trim of its middle leaves two thirds of it in two pieces.
+    let cuts = [
+        ("break", "sketch.break", json!({"curve": "a", "at": [15, 0]}), 1.0),
+        ("trim", "sketch.trim", json!({"curve": "a", "at": [15, 0]}), 2.0 / 3.0),
+    ];
+    // Every body the feature made: the pieces of a trimmed wall are two.
+    let size = |s: &Session| -> f64 {
+        s.model
+            .state()
+            .bodies
+            .iter()
+            .map(|b| {
+                let m = solidcraft_kernel::measure(&b.body).unwrap();
+                if m.volume.abs() > 1.0 { m.volume } else { m.area }
+            })
+            .sum()
+    };
+    for (name, feature, params) in &features {
+        for (how, command, args, share) in &cuts {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"]}));
+            for (x, id) in [(10, "m"), (20, "n")] {
+                run(&mut s, "sketch.line", json!({"points": [[x, -5], [x, 5]], "ids": [id], "construction": true}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Ring"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, feature, params.clone());
+            let whole = size(&s);
+            run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+            let before = s.doc.to_json();
+            run(&mut s, command, args.clone());
+            let after = s.doc.to_json();
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc.to_json(), before, "{name} {how}: one undo");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(s.doc.to_json(), after, "{name} {how}: redo");
+            run(&mut s, "sketch.finish", json!({}));
+            // A thin wall's two pieces have a gap after the trim; a sweep's path does not build across one.
+            if *how == "break" || *name == "surface extrude" || *name == "thin extrude" {
+                let now = size(&s);
+                assert!((now - whole * share).abs() < 0.01 * whole, "{name} {how}: {now} of {whole}");
+                let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                reopened.refresh();
+                assert!((size(&reopened) - now).abs() < 1e-6, "{name} {how}: reopened");
+            } else {
+                // The path now has a gap: the feature says so, instead of using one side of it.
+                let report = run(&mut s, "document.inspect", json!({"measure": false}));
+                let failed = report["timeline"].as_array().unwrap().iter().any(|f| !f["error"].is_null());
+                assert!(failed, "{name} {how}: {report}");
+            }
+        }
+    }
+}
+
+/// The same beyond one straight line: a line drawn against the path's direction, a spline, a
+/// circle that a break replaces with two arcs, and a trim drawn across the curve.
+#[test]
+fn features_follow_pieces_of_reversed_free_form_closed_and_path_trimmed_curves() {
+    let cases = [
+        (
+            "a line drawn against the path",
+            "sketch.line",
+            json!({"points": [[20, 0], [0, 0]], "ids": ["a"]}),
+            "solid.pipe",
+            "sketch.break",
+            json!({"curve": "a", "points": [[15, 0]]}),
+            1.0,
+        ),
+        (
+            "a spline",
+            "sketch.spline.fit_point",
+            json!({"points": [[0, 0], [10, 4], [20, 0]], "ids": ["a"]}),
+            "surface.extrude",
+            "sketch.break",
+            json!({"curve": "a", "points": [[10, 4]]}),
+            1.0,
+        ),
+        (
+            "a circle",
+            "sketch.circle.center",
+            json!({"center": [0, 0], "radius": 10, "id": "a"}),
+            "surface.extrude",
+            "sketch.break",
+            json!({"curve": "a", "points": [[10, 0], [-10, 0]]}),
+            1.0,
+        ),
+        (
+            "a trim drawn across it",
+            "sketch.line",
+            json!({"points": [[0, 0], [30, 0]], "ids": ["a"]}),
+            "surface.extrude",
+            "sketch.trim.path",
+            json!({"points": [[15, -2], [15, 2]]}),
+            2.0 / 3.0,
+        ),
+        // The second crossing takes away a piece the first one made.
+        (
+            "a trim stroke that crosses it twice",
+            "sketch.line",
+            json!({"points": [[0, 0], [30, 0]], "ids": ["a"]}),
+            "surface.extrude",
+            "sketch.trim.path",
+            json!({"points": [[15, -6], [15, 6], [25, 6], [25, -6]]}),
+            1.0 / 3.0,
+        ),
+    ];
+    for (name, draw, curve, feature, command, mut args, share) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        // A spline names its own curve.
+        let made = run(&mut s, draw, curve);
+        let a = made["curves"][0].as_str().or_else(|| made["id"].as_str()).unwrap_or("a").to_string();
+        if args.get("curve").is_some() {
+            args["curve"] = a.clone().into();
+        }
+        if command == "sketch.trim.path" {
+            for (x, id) in [(10, "m"), (20, "n")] {
+                run(&mut s, "sketch.line", json!({"points": [[x, -5], [x, 5]], "ids": [id], "construction": true}));
+            }
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let params = if feature == "solid.pipe" {
+            json!({"path_sketch": "Path", "path": [a], "diameter": 2, "operation": "new", "body_name": "B"})
+        } else {
+            json!({"sketch": "Path", "curves": [a], "distance": 10, "body_name": "B"})
+        };
+        run(&mut s, feature, params);
+        let size = |s: &Session| -> f64 {
+            s.model
+                .state()
+                .bodies
+                .iter()
+                .map(|b| {
+                    let m = solidcraft_kernel::measure(&b.body).unwrap();
+                    if m.volume.abs() > 1.0 { m.volume } else { m.area }
+                })
+                .sum()
+        };
+        let whole = size(&s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+        run(&mut s, command, args);
+        run(&mut s, "sketch.finish", json!({}));
+        let report = run(&mut s, "document.inspect", json!({"measure": false}));
+        assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{name}: {report}");
+        let now = size(&s);
+        assert!((now - whole * share).abs() < 0.01 * whole, "{name}: {now} of {whole}");
+    }
+}
+
 /// Every way a line break is written starts a new line, and the characters that print nothing and that the font has no
 /// glyph for are left out: none of them is set as the `?` of a missing glyph, as a text typed with `\n` and without
 /// them is not.
@@ -10440,6 +10655,90 @@ fn a_saved_text_parameter_line_break_drawn_as_a_question_mark_says_it_came_out_d
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently"), "{said}");
     assert!((volume(&opened) - saved).abs() < 1e-6, "kept as saved");
+}
+
+/// A Split Body tool that is one spline: a break replaces the curve with two new ones, and the
+/// split still cuts along both.
+#[test]
+fn a_split_body_follows_both_pieces_of_a_broken_spline() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[15, -5], [12, 10], [15, 25]]}))["curves"][0].clone();
+    let sketch = s.active_sketch.unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_body", json!({"body": "B", "sketch": sketch, "line": spline}));
+    let volumes = |s: &Session| -> Vec<f64> {
+        let mut v: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    let whole = volumes(&s);
+    assert_eq!(whole.len(), 2);
+    run(&mut s, "sketch.edit", json!({"sketch": "Cut"}));
+    run(&mut s, "sketch.break", json!({"curve": spline, "points": [[12, 10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let report = run(&mut s, "document.inspect", json!({"measure": false}));
+    assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{report}");
+    let now = volumes(&s);
+    assert!(now.len() == 2 && whole.iter().zip(&now).all(|(a, b)| (a - b).abs() < 1.0), "{whole:?} {now:?}");
+}
+
+/// A patch of four sides keeps all of a side that a Break cut in two, and of a side of arcs.
+#[test]
+fn a_boundary_patch_keeps_a_broken_side_whole() {
+    let area = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum() };
+    for (name, curve, at) in [("a straight side", "a", [15.0, 0.0]), ("an arc side", "c", [15.0, 25.0])] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Loop"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20]], "ids": ["a", "b"]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [30, 20], "end": [0, 20], "through": [15, 25], "id": "c"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 0]], "ids": ["d"]}));
+        let sketch = s.active_sketch.unwrap();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.boundary", json!({"sketch": sketch, "curves": ["a", "b", "c", "d"], "body_name": "B"}));
+        let whole = area(&s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Loop"}));
+        run(&mut s, "sketch.break", json!({"curve": curve, "points": [at]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let report = run(&mut s, "document.inspect", json!({"measure": false}));
+        assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{name}: {report}");
+        let now = area(&s);
+        assert!((now - whole).abs() < 1e-3 * whole, "{name}: {now} of {whole}");
+    }
+}
+
+/// A pipe along a drawn 3D line keeps both halves of a Break, and both ends of a middle Trim.
+#[test]
+fn a_pipe_along_a_3d_line_follows_its_break_and_trim() {
+    for (how, command, pieces) in [("break", "sketch.break", 2), ("trim", "sketch.trim", 2)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let wire = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [30, 0, 0]]}))["curves"][0].clone();
+        for (x, id) in [(10, "m"), (20, "n")] {
+            run(&mut s, "sketch.line", json!({"points": [[x, -5], [x, 5]], "ids": [id], "construction": true}));
+        }
+        let sketch = s.active_sketch.unwrap();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.pipe", json!({"path_sketch": sketch, "path": [wire], "diameter": 2, "operation": "new", "body_name": "B"}));
+        let volume = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+        let whole = volume(&s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+        let args = if command == "sketch.break" { json!({"curve": wire, "points": [[15, 0]]}) } else { json!({"curve": wire, "at": [15, 0]}) };
+        run(&mut s, command, args);
+        run(&mut s, "sketch.finish", json!({}));
+        let kind = &s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Pipe { .. })).unwrap().kind;
+        let solidcraft_doc::FeatureKind::Pipe { path, .. } = kind else { panic!("{kind:?}") };
+        assert_eq!(path.len(), pieces, "{how}");
+        if how == "break" {
+            let now = volume(&s);
+            assert!((now - whole).abs() < 0.01 * whole, "{now} of {whole}");
+        }
+    }
 }
 
 /// Refs #5977: rounding an offset square must leave a closed, extrudable profile.
