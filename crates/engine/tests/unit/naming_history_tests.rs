@@ -2598,7 +2598,7 @@ fn numbered_cross_bore_projection_survives_edit_and_reopen() {
             let body = state.body("Bar").unwrap();
             let names = solidcraft_doc::naming::edge_names(body);
             let mut edges = (0..body.body.topology().edge_count())
-                .filter(|&edge| solidcraft_kernel::edge_distance(&body.body, edge, pick).unwrap().is_some_and(|d| d < 1e-8));
+                .filter(|&edge| solidcraft_kernel::edge_distance(&body.body, edge, pick).unwrap().is_some_and(|d| d <= body.body.tolerance()));
             let edge = edges.next().unwrap();
             assert!(edges.next().is_none());
             names[edge].clone()

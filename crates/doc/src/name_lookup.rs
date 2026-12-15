@@ -704,7 +704,8 @@ pub(crate) fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: V
     }
     // Each saved face must now be one whole face. Two whole faces can meet along
     // several edges (a clipped cylinder has two vertical rims), so an edge ordinal
-    // is not evidence. Require exactly one exact curve through the saved point.
+    // is not evidence. Require exactly one edge through the saved point, to the body's own
+    // tolerance: where two curved faces meet, the edge's curve is only that close to both.
     let [left, right] = whole.as_slice() else { return None };
     let [left] = faces_with_stem(b, left)[..] else { return None };
     let [right] = faces_with_stem(b, right)[..] else { return None };
@@ -716,11 +717,12 @@ pub(crate) fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: V
     {
         return None;
     }
+    let reach = b.body.tolerance().max(1e-8);
     let topology = b.body.topology();
     let mut candidates = (0..topology.edge_count()).filter(|&edge| {
         let Some([a, z]) = topology.edge_face_pair(edge) else { return false };
         ((a as usize == left && z as usize == right) || (a as usize == right && z as usize == left))
-            && solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|distance| distance.is_finite() && distance <= 1e-8)
+            && solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|distance| distance.is_finite() && distance <= reach)
     });
     let edge = candidates.next().filter(|_| candidates.next().is_none())?;
     Some(EdgeHit { edge, point: near, verified: false, on_point: true })
