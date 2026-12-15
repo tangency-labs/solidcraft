@@ -319,6 +319,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.zoom_mode"
             | "view.spin"
             | "view.visual_style"
+            | "view.wireframe"
             | "view.grid"
             | "view.ground_shadow"
             | "view.navigation_bar"

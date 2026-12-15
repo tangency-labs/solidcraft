@@ -2039,6 +2039,7 @@ pub struct Snapshot {
     shadow: bool,
     perspective: bool,
     style: u8,
+    last_shaded_style: u8,
     pick_mode: solidcraft_engine::PickMode,
     agent: crate::agent_cursor::Settings,
     autosave: f64,
@@ -2069,6 +2070,7 @@ impl Snapshot {
             shadow: app.ui.ground_shadow,
             perspective: app.ui.perspective,
             style: app.ui.visual_style,
+            last_shaded_style: app.ui.last_shaded_style,
             pick_mode: app.ui.pick_mode,
             agent: app.ui.agent_cursor,
             autosave: app.autosave_minutes,
@@ -2129,6 +2131,7 @@ impl Snapshot {
         app.ui.ground_shadow = self.shadow;
         app.ui.perspective = self.perspective;
         app.ui.visual_style = self.style;
+        app.ui.last_shaded_style = self.last_shaded_style;
         app.ui.pick_mode = self.pick_mode;
         app.ui.agent_cursor = self.agent;
         app.autosave_minutes = self.autosave;
@@ -2162,6 +2165,7 @@ impl Snapshot {
             shadow,
             perspective,
             style,
+            last_shaded_style,
             pick_mode,
             agent,
             autosave,
@@ -2196,6 +2200,7 @@ impl Snapshot {
             && *shadow == app.ui.ground_shadow
             && *perspective == app.ui.perspective
             && *style == app.ui.visual_style
+            && *last_shaded_style == app.ui.last_shaded_style
             && *pick_mode == app.ui.pick_mode
             && *agent == app.ui.agent_cursor
             && *autosave == app.autosave_minutes
