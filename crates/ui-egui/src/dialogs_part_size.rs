@@ -138,6 +138,11 @@ impl Resize {
                 .ok()
                 .is_some_and(|d| row.get("d").and_then(Value::as_f64) == Some(d)),
             "bearing" => s == part.size.trim(),
+            // Sizes that are plain numbers, read as the engine reads them: `4.0` is the row `4`.
+            "wood_screw" => {
+                let number = |x: &str| x.trim().trim_start_matches(['d', 'D', 'Ø']).trim().parse::<f64>().ok();
+                number(&part.size).is_some_and(|v| number(s) == Some(v))
+            }
             _ => s.eq_ignore_ascii_case(&part.size),
         })?;
         let modeled = part.thread.as_deref() == Some("modeled");
@@ -588,6 +593,8 @@ mod tests {
             ("hex_nut_inch", "1/2-13 UNC", None),
             ("washer_sae", "1/2", None),
             ("washer_uss", "1/2", None),
+            ("wood_screw", "4", Some(30.0)),
+            ("tee_nut", "M6", Some(13.3)),
         ] {
             let (app, id) = part(family, size, length);
             let k = Resize::new(&app, id).unwrap();
@@ -618,6 +625,7 @@ mod tests {
             ("dowel_pin", "Ø6", "6", Some(20.0)),
             ("dowel_pin", "6.0", "6", Some(20.0)),
             ("bearing", " 608 ", "608", None),
+            ("wood_screw", "4.0", "4", Some(30.0)),
         ] {
             let (mut app, id) = part(family, size, length);
             let before = app.session.doc.clone();
