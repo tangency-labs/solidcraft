@@ -27,6 +27,8 @@ mod install;
 mod keep;
 #[cfg(target_arch = "wasm32")]
 mod linked;
+#[cfg(target_arch = "wasm32")]
+mod mesh_loader;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mouse_buttons;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -112,16 +114,6 @@ impl Launch {
         }
         url.to_string()
     }
-}
-
-/// A design just opened from a link is a clean copy under the link's name: its saved state is
-/// the loaded state, so the tab shows no unsaved mark and the autosave (kept only while the
-/// design is dirty) records nothing until the first edit (#17519).
-#[cfg(any(target_arch = "wasm32", test))]
-fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
-    session.path = None;
-    session.doc_mut().name = name;
-    session.mark_saved();
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -518,6 +510,7 @@ mod web {
         app: SolveApp,
         launch: crate::Launch,
         linked: crate::linked::Download,
+        meshes: crate::mesh_loader::Loader,
         full_url: Option<String>,
         api: Api,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
@@ -1588,6 +1581,7 @@ mod web {
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             self.linked.tick(&mut self.app, ui.ctx());
+            self.meshes.tick(&mut self.app, ui.ctx(), self.launch.persists());
             self.restored();
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
             if self.launch.embed {
@@ -1871,6 +1865,7 @@ mod web {
                             app,
                             launch,
                             linked,
+                            meshes: Default::default(),
                             full_url,
                             api,
                             form_check_worker,
@@ -1993,16 +1988,6 @@ mod tests {
         let viewer = Launch::parse("?embed=viewer&open=https://example.org/a.sc");
         assert!(viewer.embed && !viewer.editor, "any other value is the viewer embed, as before");
         assert!(!Launch::parse("?other=editor").editor);
-    }
-
-    #[test]
-    fn a_design_opened_from_a_link_is_clean_until_edited() {
-        let mut session = solidcraft_engine::Session::default();
-        adopt_linked_design(&mut session, "arm".into());
-        assert_eq!(session.doc.name, "arm");
-        assert!(!session.is_dirty(), "a linked design is not unsaved work, so nothing is autosaved for it");
-        session.doc_mut().name = "arm 2".into();
-        assert!(session.is_dirty(), "an edit makes it unsaved");
     }
 
     #[test]
