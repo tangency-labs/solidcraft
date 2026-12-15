@@ -2075,7 +2075,7 @@ impl EnergyMap {
         let (bu, bv) = (bases.at(net.p)?, bases.at(net.q)?);
         let count = net.pts.len();
         if count != (net.p + 1) * (net.q + 1) {
-            return Err(past_table().into());
+            return Err(past_table());
         }
         let weights: Vec<f64> = net.pts.iter().map(|h| h[3]).collect();
         let mut coef = Vec::with_capacity(GX.len() * GX.len() * count);
@@ -2125,7 +2125,7 @@ impl EnergyMap {
     fn change(&self, from: &Net, to: &Net, out: &mut [f64]) -> Result<Option<()>> {
         let count = self.weights.len();
         if from.pts.len() != count || to.pts.len() != count {
-            return Err(past_table().into());
+            return Err(past_table());
         }
         let mut moved: Vec<(usize, [f64; 3])> = Vec::new();
         for (i, (a, b)) in from.pts.iter().zip(&to.pts).enumerate() {
@@ -2146,7 +2146,7 @@ impl EnergyMap {
     fn apply(&self, moved: &[(usize, [f64; 3])], out: &mut [f64]) -> Result<()> {
         let count = self.weights.len();
         if out.len() != GX.len() * GX.len() * 9 {
-            return Err(past_table().into());
+            return Err(past_table());
         }
         for g in 0..GX.len() * GX.len() {
             let rows = out.get_mut(9 * g..9 * g + 9).ok_or_else(past_table)?;
