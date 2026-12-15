@@ -648,6 +648,10 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "f64")]
     pub rotation: Option<f64>,
+    /// Resolve a current flat bend or its longest straight outer edge once, saving only rotation.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "FlatAlignment")]
+    pub align: Option<FlatAlignment>,
     /// A base view's direction.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "ViewParam")]
@@ -1275,6 +1279,39 @@ pub struct FlatParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TurnParam")]
     pub turn: Option<TurnParam>,
+    /// Resolve a current flat bend or its longest straight outer edge once; cannot be combined with turn.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FlatAlignment")]
+    pub align: Option<FlatAlignment>,
+}
+
+/// A flat view's resolve-once alignment. No flat reference is saved.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FlatAlignment {
+    Edge(FlatEdgeAlignment),
+    Bend(FlatBendAlignment),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FlatEdgeAlignment {
+    LongestEdge,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlatBendAlignment {
+    /// A current bend number from sheet.flat_pattern, numbered from 1, not a persistent reference.
+    pub bend: usize,
+    pub to: FlatAlignmentAxis,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FlatAlignmentAxis {
+    Horizontal,
+    Vertical,
 }
 
 /// How far a flat pattern view is turned on its sheet, counter-clockwise.
