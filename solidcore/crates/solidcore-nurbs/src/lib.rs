@@ -51,6 +51,7 @@ pub mod plan;
 pub mod rim_coincidence;
 pub mod spline_space;
 pub mod tensor;
+pub mod tspline;
 
 /// The highest spline degree the evaluator takes.
 pub const MAX_SPLINE_DEGREE: usize = 16;
