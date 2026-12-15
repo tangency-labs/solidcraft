@@ -422,6 +422,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::SurfaceUntrim { .. } => "surface_untrim",
         FeatureKind::SurfaceBlend { .. } => "surface_blend",
         FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => "surface_boundary",
+        FeatureKind::SurfaceTspline { .. } => "surface_tspline",
         FeatureKind::SurfaceMatch { .. } => "continuity",
         FeatureKind::SurfaceFair { .. } => "surface_fair",
         FeatureKind::SurfaceRebuild { .. } => "surface_fair",

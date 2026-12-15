@@ -68,6 +68,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "parameters":{"kind":"face","dimensions":[10,10,10],"segments":[1,1,1]}},"tolerance":"form.tolerance","targets":["B"]}),
         ),
         (
+            "surface_tspline",
+            json!({"type":"surface_tspline","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]}}),
+        ),
+        (
             "dogbone",
             json!({"type": "dogbone", "edges": [o], "faces": [o], "diameter": "dogbone.diameter", "style": "minimal", "gap": "dogbone.gap",
                 "max_angle": "dogbone.max_angle", "along": [0, 0, 1]}),

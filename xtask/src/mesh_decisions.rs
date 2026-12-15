@@ -42,6 +42,7 @@ pub const SKIPPED_MODULES: &[(&str, &str)] = &[
     ("crates/doc/src/point_cloud.rs", "no mesh: the triangles of a point cloud's own complex"),
     ("crates/doc/src/point_cloud_complex.rs", "no mesh: the triangles of a point cloud's own complex"),
     ("crates/doc/src/point_cloud_distribution.rs", "no mesh: the triangles of a point cloud's own complex"),
+    ("crates/doc/src/tspline_surface.rs", "no mesh: `.mesh()` there is a T-spline's T-mesh, its exact control grid"),
     ("crates/engine/src/thumbnail.rs", "a design's thumbnail picture"),
     ("crates/engine/src/cmd/mesh.rs", "mesh bodies: repair, decimate and inspect imported meshes"),
     ("crates/engine/src/cmd/render", "rendered pictures"),

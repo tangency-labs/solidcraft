@@ -21,6 +21,7 @@ surface_untrim = { master = "untrim", accent = "surface" }
 surface_offset = { master = "offset_surface", accent = "surface" }
 surface_ruled = { master = "ruled", accent = "surface" }
 surface_boundary = { master = "boundary", accent = "surface" }
+surface_tspline = { master = "tspline", accent = "surface" }
 surface_blend = { master = "blend_surface", accent = "surface" }
 surface_reverse_normal = { master = "reverse_normal", accent = "surface" }
 surface_offset_curve = { master = "face_offset_curve", accent = "surface" }

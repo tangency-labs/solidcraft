@@ -425,6 +425,7 @@ surface_stitch	false
 surface_sweep	false
 surface_thicken	false
 surface_trim	false
+surface_tspline	false
 surface_unstitch	false
 surface_untrim	false
 svg	false

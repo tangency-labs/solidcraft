@@ -107,6 +107,13 @@ pub fn boundary_join(target: &Body, made: &Body) -> Result<Body> {
     solidcraft_kernel_solidcore::boundary_join(target, made)
 }
 
+/// [`solidcraft_kernel_solidcore::tspline_sheet`], marking the Loft operation's family used (a
+/// T-spline Surface is a sheet through control points, as a boundary patch is one through curves).
+pub fn tspline_sheet(ts: &solidcore_nurbs::tspline::TSpline) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::tspline_sheet(ts)
+}
+
 /// [`solidcraft_kernel_solidcore::boundary_patch`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn boundary_patch(boundaries: &[Boundary], crown: f64, samples: usize) -> Result<Body> {

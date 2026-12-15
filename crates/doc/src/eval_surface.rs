@@ -595,6 +595,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             push_sheet(st, f, numbered(body));
             Ok(())
         }
+        FeatureKind::SurfaceTspline { definition } => {
+            // The saved T-spline is checked as it is read (the file is untrusted), then built
+            // exactly as one face: its grid lines carried across give one tensor B-spline.
+            let ts = definition.sheet_spline()?;
+            push_sheet(st, f, numbered(kernel::tspline_sheet(&ts)?));
+            Ok(())
+        }
         FeatureKind::SurfaceNetwork { u, v, operation } => {
             if !matches!(operation, crate::Operation::NewBody | crate::Operation::Join) {
                 return Err(DocError::Invalid("a boundary surface is a new body or joins the body of its edges".into()));

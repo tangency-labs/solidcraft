@@ -762,6 +762,11 @@ surface.midsurface_analyze        read-only analysis, no geometry made: crates/e
 surface.morph                     tested in the engine: crates/engine/src/cmd/surface_morph.rs (and solidcore deform:: unit tests in solidcore/crates/solidcore-deform/src/deform/brep.rs)
 surface.offset_curve              a linked 3D sketch curve: crates/engine/tests/unit/cmd/surface_offset_curve_tests.rs (closed-form offsets) and the kernel's crates/kernel-solidcore/src/offset_curve_tests.rs
 surface.rebuild                   tested in the engine: crates/engine/src/cmd/net_edits_tests.rs (closed-form counts, bounds, volumes and areas) and solidcore-ops surface_cvs rebuild tests
+surface.tspline                   tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the cage and its sheet in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
+surface.tspline.merge             tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the merge in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
+surface.tspline.move_points       tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the edge shares in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
+surface.tspline.net               read-only query of the cage the app draws to edit a T-spline Surface: crates/engine/src/cmd/surface_tspline_tests.rs; builds no body
+surface.tspline.split             tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the split in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
 tab.layout.apply                   manages an application view layout; no geometry, tested in the engine and UI
 tab.layout.list                    manages an application view layout; no geometry, tested in the engine and UI
 tab.layout.remove                  manages an application view layout; no geometry, tested in the engine and UI
