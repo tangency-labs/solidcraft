@@ -140,12 +140,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
 }
 
 pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
-    let mut symbol = settings(state, true)?.symbol()?;
-    // a groove between plates carries its gap and angles as the plates are cut
-    if let Some(marks) = state.read_marks.filter(|_| state.weld_type == WeldType::Butt && state.groove_read) {
-        symbol.mark_groove(Some(marks.gap), marks.angles);
-    }
-    Ok(symbol)
+    settings(state, true)?.symbol()
 }
 /// Manufacturing side. A weld on both sides is kept as the arrow side with `both_sides`.
 fn on_other_side(state: &WeldPanelState) -> bool {

@@ -46,8 +46,8 @@ use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, Row, Ro
 use crate::weld_fillet_apart::fillet_weld_between;
 use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
 use crate::weld_float::{
-    FloatPath, FloatSection, edge_section, exact_path, float_layer, float_region, float_tacks, float_weld_ended, groove_sections, path_length,
-    station, sub_path,
+    FloatPath, FloatSection, edge_section, exact_path, float_layer, float_region, float_tacks, float_weld_ended, groove_sections, path_course,
+    path_length, station, sub_path, up_at,
 };
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld_on_backing, groove_weld_to_part_end};
@@ -149,6 +149,12 @@ pub enum WeldNotice {
     /// Weld panel's drag arrows stand on it (6a), so it has no text of its own.
     PathRun {
         ends: [[f64; 3]; 2],
+    },
+    /// The path of a floating weld that turns (arcs, corners), as points along it with how far
+    /// along each is (mm): the Weld panel's From/To arrows slide on it, so it has no text of its
+    /// own. A straight path tells its [`WeldNotice::PathRun`] instead.
+    PathCourse {
+        points: Vec<(f64, [f64; 3])>,
     },
     /// The lengths of an intermittent row in space, with the run they are laid along from the end
     /// they are measured from (6d): the Weld panel shows, picks and drags them, so it has no
@@ -583,10 +589,10 @@ pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld>
     let shapes = if s.weld_type == "butt" { [End::Square; 2] } else { end_shapes(s) };
     let mut bodies = Vec::new();
     for (k, path) in paths.iter().enumerate() {
-        let lengths = float_lengths(s, path, k == 0, shapes, &mut notices)?;
-        for (j, (part, ends)) in lengths.iter().enumerate() {
+        let lengths = float_lengths(s, path, up, k == 0, shapes, &mut notices)?;
+        for (j, (part, up, ends)) in lengths.iter().enumerate() {
             for (i, section) in sections.iter().enumerate() {
-                let built = float_weld_ended(part, up, section, &options, *ends)?;
+                let built = float_weld_ended(part, *up, section, &options, *ends)?;
                 bodies.extend(built.welds);
                 // a groove prepared from both faces, and each length, turn the same corners: told once
                 if i == 0 && j == 0 {
@@ -598,32 +604,37 @@ pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld>
     Ok(BuiltWeld { bodies, notices })
 }
 
-/// The lengths of `path` a floating weld is built along (T79), each with its end shapes: the whole
-/// of it, or its From/To and intermittent lengths ([`row_of`]) from the path's start, as a weld's on
-/// parts are. `tell`: for the weld's first path, what the Weld panel shows of them.
+/// The lengths of `path` a floating weld is built along (T79), each with the section's up where it
+/// starts (`up` at the path's start) and its end shapes: the whole of it, or its From/To and
+/// intermittent lengths ([`row_of`]) from the path's start, as a weld's on parts are. `tell`: for the
+/// weld's first path, what the Weld panel shows of them.
 // shortcut: a weld round several contours lays the same row along each, and the panel shows and
 // edits the first one's; number them on when someone edits a later one's lengths
 fn float_lengths(
     s: &WeldSettings,
     path: &[PathSeg],
+    up: [f64; 3],
     tell: bool,
     shapes: [End; 2],
     notices: &mut Vec<WeldNotice>,
-) -> Result<Vec<(Vec<PathSeg>, [End; 2])>> {
+) -> Result<Vec<(Vec<PathSeg>, [f64; 3], [End; 2])>> {
     let exact = exact_path(path)?;
     let length = path_length(&exact)?;
     if tell {
         notices.push(WeldNotice::PathLength { length });
     }
-    let Some(row) = row_of(s, 0.0, false) else { return Ok(vec![(path.to_vec(), shapes)]) };
+    let Some(row) = row_of(s, 0.0, false) else { return Ok(vec![(path.to_vec(), up, shapes)]) };
     let mut told = Vec::new();
     let laid = crate::weld_fillet::row_spans(&row, length, 1, &mut told)?;
     let mm = |span: [f64; 2]| span.map(|f| f * length);
     if tell {
         let run = span_ends(&exact, [0.0, length])?;
-        // the panel's From/To arrows stand on a straight run only
-        if s.extent.is_some() && matches!(exact[..], [PathSeg::Line { .. }]) {
-            notices.push(WeldNotice::PathRun { ends: run });
+        // what the panel's From/To arrows stand on
+        if s.extent.is_some() {
+            notices.push(match exact[..] {
+                [PathSeg::Line { .. }] => WeldNotice::PathRun { ends: run },
+                _ => WeldNotice::PathCourse { points: path_course(&exact)? },
+            });
         }
         if s.spans.is_some() {
             let placed = |l: &crate::weld_fillet::Laid| -> Result<crate::weld_fillet::PlacedSection> {
@@ -637,7 +648,11 @@ fn float_lengths(
         }
     }
     let shaped = |own: [Option<End>; 2]| [0, 1].map(|k| own[k].filter(|_| s.weld_type != "butt").unwrap_or(shapes[k]));
-    laid.iter().filter(|l| !l.skip).map(|l| Ok((sub_path(&exact, mm(l.span))?, shaped(l.ends)))).collect()
+    let part = |l: &crate::weld_fillet::Laid| -> Result<(Vec<PathSeg>, [f64; 3], [End; 2])> {
+        let along = mm(l.span);
+        Ok((sub_path(&exact, along)?, up_at(&exact, up, along[0], true)?, shaped(l.ends)))
+    };
+    laid.iter().filter(|l| !l.skip).map(part).collect()
 }
 
 /// The points of `path` (lines and arcs) where `span`, in mm along it, starts and ends.
@@ -4918,69 +4933,13 @@ fn level_span(read: &PlateRead, faces: &[usize], up: Up) -> f64 {
 /// where curved). `None`
 /// where no groove is read.
 pub fn groove_shape_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]) -> Option<&'static str> {
-    groove_read(parts, picks).map(|read| read.shape)
+    groove_read(parts, picks).map(|(shape, _)| shape)
 }
 
-/// A groove's root gap and included angles as its two plates are cut, for its symbol (ISO
-/// 2553:2019 6.2, 6.3).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GrooveMarks {
-    /// How near the plates come to each other, in millimetres.
-    pub gap: f64,
-    /// The angle it opens by to the arrow side and to the other side, in degrees; none where it
-    /// does not open that way, or a plate opens with no straight flank.
-    pub angles: [Option<f64>; 2],
-}
-
-/// The groove of a joint as read from its two plates.
-struct GrooveRead {
-    /// [`groove_shape_for`]'s shape.
-    shape: &'static str,
-    /// The part (its place in `parts`) prepared alone, then the other, where the joint is between
-    /// two flat plates, not a T joint, and only one of them is cut (a bevel, J, HY, K or JJ): the
-    /// member a broken arrow line points at (ISO 2553:2019 4.6.3).
-    alone: Option<[usize; 2]>,
-    marks: Option<GrooveMarks>,
-}
-
-/// How far the plate `body` opens, in degrees from square, by the straight flank that reaches
-/// highest of the groove faces `faces` (a plane; round an axis a cone). `Some(0)` for a plate with
-/// none of them; `None` where they are all round.
-fn flank_of(read: &PlateRead, body: &Body, faces: &[usize], up: Up) -> Option<f64> {
-    if faces.is_empty() {
-        return Some(0.0);
-    }
-    let lean = |f: usize| -> Option<f64> {
-        let (n, p) = match read.flat.iter().find(|(g, ..)| *g == f) {
-            Some(&(_, n, p)) => (n, p),
-            None if matches!(face_surface(body, f), Some(FaceSurface::Cone { .. })) => {
-                let at = read.gap.iter().find(|(g, _)| *g == f)?.1.first()?.0;
-                let (p, n) = on_face(body, f, at, TOUCH)?;
-                (n, p)
-            }
-            None => return None,
-        };
-        Some(up.facing(n, p).abs().min(1.0).asin().to_degrees())
-    };
-    let straight = faces.iter().filter_map(|&f| Some((level_span(read, &[f], up), lean(f)?)));
-    straight.max_by(|x, y| x.0.total_cmp(&y.0)).map(|(_, lean)| lean)
-}
-
-/// [`GrooveMarks`] of the plates `reads`.
-fn groove_marks(reads: &[(PlateRead, &Body)], up: Up) -> Option<GrooveMarks> {
-    let gap = reads.iter().flat_map(|(r, _)| &r.gap).flat_map(|(_, pts)| pts).map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
-    let levels: Vec<[Vec<usize>; 3]> = reads.iter().map(|(r, _)| plate_levels(r, up)).collect();
-    let opens = |k: usize| -> Option<f64> {
-        if levels.iter().all(|l| l[k].is_empty()) {
-            return None;
-        }
-        reads.iter().zip(&levels).map(|((r, body), l)| flank_of(r, body, &l[k], up)).sum()
-    };
-    gap.is_finite().then(|| GrooveMarks { gap, angles: [opens(0), opens(2)] })
-}
-
-/// [`groove_shape_for`], with what else its plates show.
-fn groove_read(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]) -> Option<GrooveRead> {
+/// [`groove_shape_for`]'s shape, and the part (its place in `parts`) prepared alone, then the other, where the
+/// joint is between two flat plates, not a T joint, and only one of them is cut (a bevel, J, HY,
+/// K or JJ): the member a broken arrow line points at (ISO 2553:2019 4.6.3).
+fn groove_read(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])]) -> Option<(&'static str, Option<[usize; 2]>)> {
     let part_of = |name: &str| parts.iter().position(|(n, _)| *n == name);
     let first = picks.first()?;
     let a = part_of(first.0)?;
@@ -5043,26 +5002,20 @@ fn groove_read(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])])
     } else {
         "bevel"
     };
-    Some(GrooveRead { shape, alone, marks: groove_marks(&reads, up) })
-}
-
-/// [`groove_of`]'s shape alone.
-#[cfg(test)]
-pub(crate) fn groove_shape_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'static str> {
-    groove_of(settings, parts).map(|(shape, _)| shape)
+    Some((shape, alone))
 }
 
 /// [`groove_shape_for`] for a butt weld's settings: the shape of the groove its picks name, as
-/// the two plates are cut, with its root gap and angles. `None` for another weld type, or picks
-/// that name no pair of plates (a floating weld's, which has none).
-pub fn groove_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(&'static str, Option<GrooveMarks>)> {
-    let _span = solidcraft_profile::span("weld", "groove_of");
+/// the two plates are cut. `None` for another weld type, or picks that name no pair of plates
+/// (a floating weld's, which has none).
+pub fn groove_shape_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'static str> {
+    let _span = solidcraft_profile::span("weld", "groove_shape_of");
     if settings.weld_type != "butt" || settings.path.is_some() {
         return None;
     }
     let groove = picked(settings, "groove", parts).ok()?;
     let picks: Vec<(&str, usize, bool, [f64; 3])> = groove.iter().filter_map(|p| Some((parts.get(p.part)?.0, p.index, p.edge, p.at?))).collect();
-    groove_read(parts, &picks).map(|read| (read.shape, read.marks))
+    groove_shape_for(parts, &picks)
 }
 
 /// The part (its place in `parts`) a butt weld's broken arrow line points at, then the other: the
@@ -5074,7 +5027,7 @@ pub fn prepared_part_of(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Opt
     }
     let groove = picked(settings, "groove", parts).ok()?;
     let picks: Vec<(&str, usize, bool, [f64; 3])> = groove.iter().filter_map(|p| Some((parts.get(p.part)?.0, p.index, p.edge, p.at?))).collect();
-    groove_read(parts, &picks)?.alone
+    groove_read(parts, &picks)?.1
 }
 
 /// The arrow side and the other side of one plate's groove, `up` the arrow side's direction:

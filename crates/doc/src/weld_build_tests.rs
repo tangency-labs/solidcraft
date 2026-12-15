@@ -2335,20 +2335,6 @@ fn every_groove_shape_is_read_and_built_as_one_bead() {
         if read != Some(shape) {
             wrong.push(format!("{name}: read as {read:?}\n{}\n{}", plate_as_read("left", &left, &right), plate_as_read("right", &right, &left)));
         }
-        // the gap and the whole angle its symbol writes: plates 2 apart, flanks at 30 degrees (to
-        // the drawn corners' hundredth) or 45; an X and a K open as far both ways
-        let marks = super::groove_of(&s, &parts).and_then(|(_, marks)| marks);
-        let opens = match shape {
-            "v" | "y" | "x" => Some(60.0),
-            "bevel" | "k" => Some(45.0),
-            "hy" => Some(30.0),
-            _ => None,
-        };
-        let near = |got: Option<f64>, want: Option<f64>| got.zip(want).map_or(got.is_none() && want.is_none(), |(a, b)| (a - b).abs() < 0.1);
-        let far = opens.filter(|_| matches!(shape, "x" | "k"));
-        if !marks.is_some_and(|m| (m.gap - 2.0).abs() < 1e-6 && (opens.is_none() || near(m.angles[0], opens) && near(m.angles[1], far))) {
-            wrong.push(format!("{name}: marked {marks:?}, not a gap of 2 and {opens:?}, {far:?} degrees"));
-        }
         match build_weld(&s, &parts) {
             Err(e) => wrong.push(format!("{name}: refused: {e}")),
             Ok(built) => match built.bodies.as_slice() {

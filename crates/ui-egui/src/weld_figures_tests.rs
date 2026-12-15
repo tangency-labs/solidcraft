@@ -67,6 +67,10 @@ fn check(panel: &WeldPanelState) -> Vec<(i32, i32)> {
     let figure = figure_of(panel.weld_type);
     let state = from_panel(panel);
     let mut shown: Vec<String> = state.shown.iter().map(|letter| (*letter).to_owned()).collect();
+    // a floating groove's width and gap have their boxes under its own sizes, not in the list
+    if panel.floating && panel.weld_type == WeldType::Butt {
+        shown.extend(["W".to_owned(), "b".to_owned()]);
+    }
     shown.sort();
     let mut drawn_corners = Vec::new();
     for tokens in [Tokens::light(), Tokens::dark()] {

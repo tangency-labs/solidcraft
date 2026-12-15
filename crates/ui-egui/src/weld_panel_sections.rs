@@ -101,9 +101,7 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
                 let read = format!("{} (read from the plates)", symbol_form::GROOVE_NAMES.get(state.groove).copied().unwrap_or("V"));
                 render(sink, [Field::value("builds_as", "Builds as", &read)]);
             }
-            WeldType::Butt => {
-                render(sink, [Field::choice("builds_as", "Builds as", &mut state.groove, &symbol_form::GROOVE_NAMES)]);
-            }
+            WeldType::Butt => symbol_form::groove_choice(sink, "builds_as", "Builds as", &mut state.groove),
             // (a layer on a sketch is one smooth layer: rows are laid on parts only)
             WeldType::Surfacing if state.floating => state.surfacing_rows = false,
             WeldType::Surfacing => {
