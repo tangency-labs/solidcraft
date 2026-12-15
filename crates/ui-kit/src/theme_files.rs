@@ -1393,18 +1393,27 @@ pub fn resolve_base(theme: &ThemeFile) -> Tokens {
     t
 }
 
-/// A complete theme file of a palette and its icon palette: every key, so it is a starting point for a new theme.
-pub fn export(name: &str, base: Base, t: &Tokens, icons: Option<Palette>) -> Value {
+/// Every border role a theme file may set ([`parse_borders`]).
+const BORDER_ROLES: [&str; 7] = ["primary", "secondary", "tertiary", "container", "control", "primary_inset", "bevel"];
+
+/// A resolved look as tables a theme file has: every colour, radius, border role and icon colour
+/// of a palette, by the names a theme file gives them. A host gives it to an app docked in it
+/// ([`look_tables`]); the app takes it as its own ([`look_of_tables`]), so both draw one look.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LookTables {
+    /// Each colour as `#rrggbb` or `#rrggbbaa`, one per colour the token holds.
+    pub colors: BTreeMap<String, Vec<String>>,
+    pub radii: BTreeMap<String, u8>,
+    pub borders: BTreeMap<String, Value>,
+    pub icon_palette: BTreeMap<String, Value>,
+}
+
+/// Every table a theme file sets, written from the palette `t` and its icon colours `icons`.
+pub fn look_tables(t: &Tokens, icons: Option<Palette>) -> LookTables {
     let mut t = *t;
-    let mut colors = serde_json::Map::new();
-    for k in keys() {
-        if let Some(s) = slot(&mut t, k) {
-            let v = if let [c] = s { json!(format_color(*c)) } else { json!(s.iter().map(|c| format_color(*c)).collect::<Vec<_>>()) };
-            colors.insert(k.to_string(), v);
-        }
-    }
-    let radii: BTreeMap<_, _> = RADIUS_KEYS.into_iter().filter_map(|key| radius_slot(&mut t, key).map(|value| (key, *value))).collect();
-    let mut borders = serde_json::Map::new();
+    let colors = keys().into_iter().filter_map(|k| slot(&mut t, k).map(|s| (k.to_string(), s.iter().map(|c| format_color(*c)).collect()))).collect();
+    let radii = RADIUS_KEYS.into_iter().filter_map(|key| radius_slot(&mut t, key).map(|value| (key.to_string(), *value))).collect();
+    let mut borders = BTreeMap::new();
     for (key, stroke) in [
         ("primary", t.borders.primary),
         ("secondary", t.borders.secondary),
@@ -1413,7 +1422,7 @@ pub fn export(name: &str, base: Base, t: &Tokens, icons: Option<Palette>) -> Val
         ("control", t.borders.control),
     ] {
         if let Some(stroke) = stroke {
-            borders.insert(key.into(), json!({"width": stroke.width, "color": format_color(stroke.color)}));
+            borders.insert(key.to_string(), json!({"width": stroke.width, "color": format_color(stroke.color)}));
         }
     }
     if t.borders.secondary_dotted
@@ -1425,14 +1434,51 @@ pub fn export(name: &str, base: Base, t: &Tokens, icons: Option<Palette>) -> Val
         borders.insert("primary_inset".into(), json!({"width": inset.stroke.width, "color": format_color(inset.stroke.color), "gap": inset.gap}));
     }
     if let Some(bevel) = t.borders.bevel {
-        let shadow = format_color(bevel.shadow);
         borders.insert(
             "bevel".into(),
-            json!({"width": bevel.width, "highlight": format_color(bevel.highlight),
-            "light": format_color(bevel.light), "shadow": shadow, "dark_shadow": format_color(bevel.dark_shadow)}),
+            json!({"width": bevel.width, "highlight": format_color(bevel.highlight), "light": format_color(bevel.light),
+                "shadow": format_color(bevel.shadow), "dark_shadow": format_color(bevel.dark_shadow)}),
         );
     }
-    let icon_palette = export_icon_palette(icons);
+    LookTables { colors, radii, borders, icon_palette: export_icon_palette(icons) }
+}
+
+/// The palette and icon colours of a resolved look: the built-in dark or light palette (`dark`)
+/// with every value of `tables` this kit has a name for. A name it does not have is left out, as
+/// another build of the kit may have more; a value that does not read refuses the whole look,
+/// naming it.
+pub fn look_of_tables(dark: bool, tables: &LookTables) -> Result<(Tokens, Option<Palette>), String> {
+    let mut t = if dark { Tokens::dark() } else { Tokens::light() };
+    for (key, colors) in &tables.colors {
+        let Some(slot) = slot(&mut t, key) else { continue };
+        let read: Option<Vec<Color32>> = colors.iter().map(|c| parse_color(c)).collect();
+        match read {
+            Some(read) if read.len() == slot.len() => slot.copy_from_slice(&read),
+            _ => return Err(format!("`{key}` must be {} colour(s) such as \"#282828\", not {colors:?}", slot.len())),
+        }
+    }
+    for (key, value) in &tables.radii {
+        let Some(slot) = radius_slot(&mut t, key) else { continue };
+        if *value > MAX_RADIUS {
+            return Err(format!("`radii.{key}` must be an integer from 0 to {MAX_RADIUS}"));
+        }
+        *slot = *value;
+    }
+    let borders: BTreeMap<String, Value> =
+        tables.borders.iter().filter(|(k, _)| BORDER_ROLES.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    t.borders = parse_borders(&borders)?;
+    let data = crate::icons::installed().data();
+    let known = |name: &str| name == "solid" || data.accent_names.contains(&name) || (name != "gap" && data.role_names.contains(&name));
+    let icons: BTreeMap<String, Value> = tables.icon_palette.iter().filter(|(k, _)| known(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    Ok((t, parse_icon_palette(&icons)?))
+}
+
+/// A complete theme file of a palette and its icon palette: every key, so it is a starting point for a new theme.
+pub fn export(name: &str, base: Base, t: &Tokens, icons: Option<Palette>) -> Value {
+    let LookTables { colors, radii, borders, icon_palette } = look_tables(t, icons);
+    // A token of one colour is written as that colour, not a list of one.
+    let colors: serde_json::Map<String, Value> =
+        colors.into_iter().map(|(k, v)| (k, if let [c] = v.as_slice() { json!(c) } else { json!(v) })).collect();
     json!({"format": FORMAT, "name": name, "base": base, "colors": colors, "radii": radii, "borders": borders, "icon_palette": icon_palette})
 }
 
@@ -1767,6 +1813,64 @@ pub mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    /// Every value a theme file sets reaches a docked app: a look written as tables and read back
+    /// is the palette and icon colours it was written from, for the built-in bases and a theme that
+    /// sets radii, every border role and icon colours.
+    #[test]
+    fn a_look_read_back_from_its_tables_is_the_palette_it_was_written_from() {
+        let custom = from_value(&json!({"format":FORMAT,"name":"Workshop","base":"light",
+            "colors":{"panel":"#f4efe6","accent":"#c0562f","text":"#2b2520","card_fill":"#ffffff80","logo":["#111111","#222222","#333333"]},
+            "radii":{"radius_sm":0,"radius_md":3,"radius_lg":5,"radius_xl":7,"control_radius":2,"sketch_mode_radius":9},
+            "borders":{"primary":{"width":1.5,"color":"#8a7f70"},"secondary":{"width":1,"color":"#a09484","pattern":"dotted"},
+                "tertiary":{"width":0.5,"color":"#c8bcaa"},"container":{"width":1,"color":"#7a6f60"},"control":{"width":1,"color":"#6a5f50"},
+                "primary_inset":{"width":1,"color":"#5a4f40","gap":2},
+                "bevel":{"width":1,"highlight":"#ffffff","light":"#eeeeee","shadow":"#888888","dark_shadow":"#444444"}},
+            "icon_palette":{"solid":["#c0562f","#a8461f","#e08a63"]}}))
+        .unwrap();
+        let empty = BTreeMap::new();
+        let looks = [(Tokens::dark(), None, true), (Tokens::light(), None, false), (resolve(&custom), resolve_icon_palette(&custom, &empty), false)];
+        for (tokens, icons, dark) in looks {
+            let tables = look_tables(&tokens, icons);
+            assert_eq!(look_of_tables(dark, &tables), Ok((tokens, icons)));
+        }
+        let tables = look_tables(&resolve(&custom), None);
+        assert_eq!(tables.radii.get("radius_md"), Some(&3));
+        assert_eq!(tables.borders.len(), BORDER_ROLES.len(), "{:?}", tables.borders.keys());
+    }
+
+    /// A name this kit does not have is left out of a look; a value it has that does not read
+    /// refuses the look, naming it.
+    #[test]
+    fn a_look_leaves_out_unknown_names_and_refuses_values_that_do_not_read() {
+        let mut tables = look_tables(&Tokens::dark(), None);
+        tables.colors.insert("a_newer_token".into(), vec!["#123456".into()]);
+        tables.radii.insert("a_newer_radius".into(), 4);
+        tables.borders.insert("a_newer_role".into(), json!({"width": 1, "color": "#123456"}));
+        tables.icon_palette.insert("a_newer_ramp".into(), json!("#123456"));
+        assert_eq!(look_of_tables(true, &tables), Ok((Tokens::dark(), None)));
+        for broken in [
+            {
+                let mut t = tables.clone();
+                t.colors.insert("panel".into(), vec!["blue".into()]);
+                (t, "panel")
+            },
+            {
+                let mut t = tables.clone();
+                t.radii.insert("radius_md".into(), 200);
+                (t, "radii.radius_md")
+            },
+            {
+                let mut t = tables.clone();
+                t.borders.insert("control".into(), json!({"color": "#123456"}));
+                (t, "borders.control")
+            },
+        ] {
+            let (t, name) = broken;
+            let refused = look_of_tables(true, &t).expect_err(name);
+            assert!(refused.contains(name), "{refused}");
+        }
+    }
 
     #[test]
     fn card_fill_defaults_and_theme_file_colours() {

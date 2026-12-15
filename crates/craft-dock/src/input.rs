@@ -3,9 +3,35 @@
 //! travels, so the two apps need not be built on the same egui.
 //!
 //! Keys travel as the W3C UI Events `KeyboardEvent.code` (the physical key) and
-//! `KeyboardEvent.key` (the logical key) values; egui's [`egui::Key::from_name`] reads both.
+//! `KeyboardEvent.key` (the logical key) values; egui's [`egui::Key::from_name`] reads both. A
+//! keyboard shortcut (feature `keys`) travels as a [`Chord`]: its logical key and the platform's
+//! command key rather than Control or Command.
 
-use crate::protocol::{Button, Clipboard, HostNote, KeyInput, Modifiers, PointerEvent, PointerInput, ScrollUnit, Surface, TextInput};
+use crate::protocol::{Button, Chord, Clipboard, HostNote, KeyInput, Modifiers, PointerEvent, PointerInput, ScrollUnit, Surface, TextInput};
+
+/// An egui shortcut as the wire's chord: the command key as `command`, and Control as `ctrl` only
+/// where it is not the command key (macOS, held with or without Command).
+pub fn chord_of(shortcut: egui::KeyboardShortcut) -> Chord {
+    let m = shortcut.modifiers;
+    Chord {
+        key: key_of(shortcut.logical_key, false),
+        command: m.command || m.mac_cmd,
+        ctrl: m.ctrl && (m.mac_cmd || !m.command),
+        alt: m.alt,
+        shift: m.shift,
+    }
+}
+
+/// The wire's chord as an egui shortcut on this platform; `None` for a key egui does not know.
+/// Match it with [`egui::Modifiers::matches_exact`], so that a chord without Shift or Alt is not
+/// also taken with them.
+pub fn shortcut_of(chord: &Chord) -> Option<egui::KeyboardShortcut> {
+    let key = egui::Key::from_name(&chord.key)?;
+    // Control besides the command key is the Mac's: egui matches it with `mac_cmd`.
+    let mac_cmd = chord.command && chord.ctrl;
+    let modifiers = egui::Modifiers { alt: chord.alt, ctrl: chord.ctrl, shift: chord.shift, mac_cmd, command: chord.command };
+    Some(egui::KeyboardShortcut::new(modifiers, key))
+}
 
 /// Modifiers as the wire has them: `meta` is the Command key on macOS (egui's `mac_cmd`).
 pub fn modifiers_to_wire(modifiers: egui::Modifiers) -> Modifiers {
@@ -243,6 +269,33 @@ mod tests {
         }
         assert_eq!((code_of(egui::Key::A), key_of(egui::Key::A, false), key_of(egui::Key::A, true)), ("KeyA".into(), "a".into(), "A".into()));
         assert_eq!((code_of(egui::Key::Num1), key_of(egui::Key::Num1, false)), ("Digit1".into(), "1".into()));
+    }
+
+    /// A shortcut goes over as its chord and comes back as itself: the command key alone, with
+    /// Shift, Alt, the Mac's Control besides Command, and a key with no modifier.
+    #[test]
+    fn shortcuts_come_back_from_their_chords() {
+        let cmd_ctrl = egui::Modifiers { ctrl: true, mac_cmd: true, command: true, ..egui::Modifiers::NONE };
+        for (modifiers, key, chord) in [
+            (egui::Modifiers::COMMAND, egui::Key::Z, Chord { key: "z".into(), command: true, ..Chord::default() }),
+            (
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+                Chord { key: "z".into(), command: true, shift: true, ..Chord::default() },
+            ),
+            (egui::Modifiers::ALT, egui::Key::U, Chord { key: "u".into(), alt: true, ..Chord::default() }),
+            (cmd_ctrl, egui::Key::F, Chord { key: "f".into(), command: true, ctrl: true, ..Chord::default() }),
+            (egui::Modifiers::NONE, egui::Key::Delete, Chord { key: "Delete".into(), ..Chord::default() }),
+            (egui::Modifiers::NONE, egui::Key::S, Chord { key: "s".into(), ..Chord::default() }),
+        ] {
+            let shortcut = egui::KeyboardShortcut::new(modifiers, key);
+            assert_eq!(chord_of(shortcut), chord, "{shortcut:?}");
+            assert_eq!(shortcut_of(&chord), Some(shortcut), "{chord:?}");
+        }
+        // Control as the command key elsewhere (egui sets both) is the command key alone.
+        let ctrl = egui::KeyboardShortcut::new(egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }, egui::Key::Y);
+        assert_eq!(chord_of(ctrl), Chord { key: "y".into(), command: true, ..Chord::default() });
+        assert_eq!(shortcut_of(&Chord { key: "NoSuchKey".into(), ..Chord::default() }), None);
     }
 
     /// A press, a scroll and a copy go over and come back as the egui events they were, the copy

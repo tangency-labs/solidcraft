@@ -20,7 +20,10 @@
 //! - [`surface`]: shared GPU textures (Vulkan on Linux, Direct3D 12 on Windows, Metal on macOS).
 //! - [`locate`]: finding another Craft app's program on this computer.
 //! - [`guest`] / [`host`]: the two roles, independent of any UI toolkit beyond `egui::Event`.
-//! - [`input`]: the host's egui input as the protocol's pointer and key notes, and back.
+//! - [`input`]: the host's egui input as the protocol's pointer and key notes, and back; egui's
+//!   shortcuts as the protocol's chords.
+//! - [`handoff`]: the host's requests an app takes through its egui context ([`look`], [`keys`]),
+//!   handed over the same way whatever runs the session.
 //! - [`eframe_guest`]: a real `eframe::App` run as a guest, with its window's MSAA and depth.
 //! - [`ui`]: egui glue: draw an egui interface offscreen (guest), show a guest in a panel (host).
 //! - `window`: the guest's own window while its host has undocked it ([`undock`]).
@@ -34,8 +37,10 @@ pub mod document;
 pub mod eframe_guest;
 pub mod envelope;
 pub mod guest;
+pub mod handoff;
 pub mod host;
 pub mod input;
+pub mod keys;
 pub mod locate;
 pub mod look;
 pub mod protocol;

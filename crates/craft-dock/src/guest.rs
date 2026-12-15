@@ -16,8 +16,8 @@ use crate::envelope::{Envelope, Failure, Progress};
 use crate::input::Translator;
 use crate::protocol::{
     AdapterId, AnyHostNote, AnyHostRequest, CLIPBOARD, Clipboard, DesignChange, DesignOpen, FRAMES, Format, FrameNext, FrameReady, GuestNote,
-    HelloFields, HostNote, HostRequest, LookSet, Modified, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, SURFACES, SaveOutcome,
-    Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, codes, fields_of, read_fields,
+    HelloFields, HostNote, HostRequest, KeysSet, LookSet, Modified, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, SURFACES,
+    SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, fields_of, read_fields,
 };
 use crate::session::{self, AppInfo, CORE, Empty, Features, Hello, Inbound, NoteSender, Peer, Reason, Welcome};
 use crate::surface::{self, POOL_SIZE, SharedTexture};
@@ -74,10 +74,12 @@ pub enum GuestEvent {
     Shown(bool),
     /// The host's view (feature `view`): the app's viewport shows it.
     View(crate::protocol::ViewState),
-    /// The host's look, request `req`: the app takes it as its own (feature `look`).
-    Look {
+    /// A request the app takes through its egui context, request `req`: the host's look (feature
+    /// `look`) or keys (feature `keys`). Handed over with [`crate::handoff::give`]; the app's answer
+    /// goes back with [`Guest::answer_app`].
+    ToApp {
         req: u64,
-        look: crate::protocol::Look,
+        request: crate::handoff::ToApp,
     },
     /// The host no longer wants the answer to request `req`: one not handed to the app yet is
     /// answered [`Guest::cancelled`].
@@ -426,7 +428,8 @@ impl Guest {
                 HostRequest::DesignChange(DesignChange { path, bodies }) => {
                     GuestEvent::Design(crate::design::DesignRequest::Changed { req, path, bodies })
                 }
-                HostRequest::LookSet(LookSet { look }) => GuestEvent::Look { req, look },
+                HostRequest::LookSet(LookSet { look }) => GuestEvent::ToApp { req, request: crate::handoff::ToApp::Look(look) },
+                HostRequest::KeysSet(KeysSet { bindings }) => GuestEvent::ToApp { req, request: crate::handoff::ToApp::Keys(bindings) },
             }),
             Inbound::Note(AnyHostNote::Base(note), _) => self.take_note(events, note),
             // The guest runs none of the host's commands: a change of the host's catalogue is not
@@ -760,9 +763,10 @@ impl Guest {
         self.answer(req, result.map(|()| serde_json::json!({})))
     }
 
-    /// Tell the host whether the app took its look, request `req`, or why not.
-    pub fn look_taken(&mut self, req: u64, result: std::result::Result<(), Failure>) -> Result<()> {
-        self.answer(req, result.map(|()| serde_json::json!({})))
+    /// Answer a request the app took through its context ([`GuestEvent::ToApp`]), as
+    /// [`crate::handoff`] gives the answer.
+    pub fn answer_app(&mut self, req: u64, outcome: std::result::Result<Value, Failure>) -> Result<()> {
+        self.answer(req, outcome)
     }
 
     /// The app's catalogue as it is now: the host is told when it changed (`commands.changed`).
@@ -787,11 +791,6 @@ impl Guest {
             }
         }
         Ok(())
-    }
-
-    /// Answer look request `req`, which a newer look replaced before the app took it.
-    pub fn look_replaced(&mut self, req: u64) -> Result<()> {
-        self.answer(req, Err(Failure::refused(codes::LOOK_REPLACED, "a newer look replaced it before it was taken")))
     }
 
     /// Answer request `req` as cancelled: the host withdrew it before the app took it.
