@@ -4,6 +4,7 @@
 //! replaces the riser constraint. All topology is made by the existing sweep and
 //! face-copy/stitch machinery. Unsupported sections remain with the executive.
 
+use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::eval::Frame;
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -337,7 +338,7 @@ pub fn apply(
     k.check_cancelled(OP)?;
     let ends = |e| -> Result<Option<[crate::math::Point3; 2]>> {
         if !matches!(
-            b.edge(e)?.curve.as_ref().map(|c| c.kind()),
+            b.edge(e)?.curve.as_ref().map(Curve::kind),
             Some(crate::curve::curve::CurveKind::Line(_))
         ) {
             return Ok(None);
