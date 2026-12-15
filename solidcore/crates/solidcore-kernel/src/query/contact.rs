@@ -50,10 +50,11 @@ use crate::math::{Point3, Vec3};
 use crate::query::api_queries::{
     edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
 };
-use crate::query::brep::BrepClassifier;
-use crate::query::distance_bound::{pieces_about, Piece};
+use crate::query::brep::{BrepClassifier, BrepQuery};
+use crate::query::distance_bound::{pieces_about, plane_distance_lower_bound, Piece};
 use crate::query::planar_disjoint::planar_interiors_disjoint;
 use crate::surface::implicit::AnalyticSupport;
+use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::face::p2::faceuses;
@@ -430,7 +431,15 @@ fn nearest_edge_point(k: &Kernel, b: &Brep, f: FaceId, x: Point3) -> Result<Opti
 /// The distance of two points rounded up: `|p - q|` within `gamma_5` of the terms' size.
 fn distance_up(p: Point3, q: Point3) -> f64 {
     let size = p.x.abs() + p.y.abs() + p.z.abs() + q.x.abs() + q.y.abs() + q.z.abs();
-    p.distance(q) * (1.0 + gamma(5)) + gamma(5) * size
+    let distance = p.distance(q);
+    // Squaring distances below this threshold can underflow before rounding.
+    let distance = if distance < f64::MIN_POSITIVE.sqrt() {
+        let d = p - q;
+        cad_geom::interval::norm3_upper([d.x, d.y, d.z])
+    } else {
+        distance
+    };
+    distance * (1.0 + gamma(5)) + gamma(5) * size
 }
 
 /// The closest point of `fp`'s surface to `x`, kept when its face classifies it decisively
@@ -782,6 +791,327 @@ pub fn boundary_distance(k: &Kernel, a: &mut Brep, b: &mut Brep, width: f64) -> 
     })
 }
 
+/// Whether the depth bracket decides the answer at the caller's tolerance.
+fn penetration_decided(lower: f64, upper: f64, tol: f64) -> bool {
+    upper <= tol || (lower > tol && upper <= lower + tol * 0.125)
+}
+
+/// Bracket the greatest clearance to the other body's boundary reached by a point of
+/// either boundary inside the other body. Zero means no penetration. A point on a
+/// trimmed face proves a lower bound. The upper bound covers its whole surface piece:
+/// signed distance is 1-Lipschitz, and the Bézier hull encloses every point of the piece.
+///
+/// The bracket is refined until it is entirely below the contact tolerance, or above it
+/// and at most one eighth of the tolerance wide. Returns the bracket even when the work
+/// limit is reached before either of these conclusions.
+///
+/// # Errors
+///
+/// Invalid tolerance, an operand that is not a closed manifold solid, cancellation or failure to prepare the faces.
+pub fn penetration(k: &Kernel, a: &mut Brep, b: &mut Brep, tol: f64) -> Result<(f64, f64)> {
+    const OP: &str = "query::contact::penetration";
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the tolerance is finite and positive",
+        ));
+    }
+    k.check_cancelled(OP)?;
+    if !is_manifold_solid(a)? || !is_manifold_solid(b)? {
+        return Err(SolidError::invalid_input(
+            OP,
+            "penetration requires closed manifold solids",
+        ));
+    }
+    let _exact = NetScope::exact(k);
+    let origin = common_origin(k, a, b)?;
+    let pa = Prepared::new(k, a, origin)?;
+    let pb = Prepared::new(k, b, origin)?;
+    let normals = planar_face_normals(a, b)?;
+    // Both bodies enclose each penetrating point. Along a common normal,
+    // the thinner overlap of their supporting slabs limits either directed depth.
+    for &normal in &normals {
+        k.check_cancelled(OP)?;
+        let (Some((a0, a1)), Some((b0, b1))) = (
+            prepared_extent_along(k, &pa, normal)?,
+            prepared_extent_along(k, &pb, normal)?,
+        ) else {
+            continue;
+        };
+        let overlap = cad_geom::interval::round_up((a1 - b0).min(b1 - a0)).max(0.0);
+        if overlap <= tol {
+            return Ok((0.0, overlap));
+        }
+    }
+    let a_depth = directed_penetration(k, a, &pa, b, &pb, &normals, tol, 0.0)?;
+    let b_depth = directed_penetration(k, b, &pb, a, &pa, &normals, tol, a_depth.0)?;
+    Ok((b_depth.0, a_depth.1.max(b_depth.1)))
+}
+
+struct DepthPiece {
+    face: usize,
+    piece: Piece,
+    upper: f64,
+}
+
+impl PartialEq for DepthPiece {
+    fn eq(&self, other: &Self) -> bool {
+        self.upper.total_cmp(&other.upper) == Ordering::Equal
+    }
+}
+impl Eq for DepthPiece {}
+impl PartialOrd for DepthPiece {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for DepthPiece {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.upper.total_cmp(&other.upper)
+    }
+}
+
+/// Upper bound from the slab containing the whole target along each normal. A ball
+/// inside the target must fit between both planes of every slab. On planar parts these
+/// planes can settle a whole face at once, even for a flush or tilted placement.
+fn slab_depth(face: &FacePieces, piece: &Piece, slabs: &[(Vec3, f64, f64)]) -> Result<f64> {
+    let mut upper = f64::INFINITY;
+    for &(n, lo, hi) in slabs {
+        let (p0, p1) = piece.extent_along([n.x, n.y, n.z])?;
+        // Include normalization of the axis and the differences of the projected bounds.
+        let round = gamma(12) * (lo.abs() + hi.abs() + p0.abs() + p1.abs() + face.slack);
+        upper = upper.min((hi - p0).min(p1 - lo).min((hi - lo) * 0.5) + face.slack + round);
+    }
+    Ok(upper.max(0.0))
+}
+
+/// Clearance to a cylinder enclosing the target. For a parallel cylindrical
+/// source face, its radius minus the axis offset bounds its distance from the
+/// enclosing axis. This holds over the whole face, including a coaxial side
+/// whose clearance is constant over a region.
+/// Lower bound against the trimmed face. Subdivide only while a piece could
+/// defeat the requested bound, and discard it only where the trim proves it
+/// lies off the face. The nearest remaining piece bounds even an unfinished search.
+fn point_trim_lower(
+    k: &Kernel,
+    body: &mut Brep,
+    face: &FacePieces,
+    point: Point3,
+    want: f64,
+    tested: &mut usize,
+) -> Result<f64> {
+    k.check_cancelled("query::contact::penetration")?;
+    if let SurfaceKind::Plane(plane) = face.surface.kind() {
+        if let Some(lower) = plane_distance_lower_bound(plane, point) {
+            if lower >= want {
+                return Ok(lower);
+            }
+        }
+    }
+    let domain = &body.face(face.face)?.uv_domain;
+    let (pieces, slack) = pieces_about(k, &face.surface, Some(domain), point)?;
+    let mut heap = BinaryHeap::from(pieces);
+    // A requested lower bound can be unreachable, for example when the closest
+    // point of the supporting surface is on a trim. Keep the current certified
+    // bound and let the enclosing face search reduce its reach instead.
+    const MAX_POINT_PIECES: usize = 64;
+    let mut local = 0;
+    while let Some(piece) = heap.pop() {
+        let lower = (piece.lower - slack).max(0.0);
+        k.check_cancelled("query::contact::penetration")?;
+        if lower >= want || local >= MAX_POINT_PIECES || *tested >= MAX_PAIRS {
+            return Ok(lower);
+        }
+        local += 1;
+        *tested += 1;
+        if piece_on_face(k, body, face, &piece)? != Some(false) {
+            heap.extend(piece.quarters()?);
+        }
+    }
+    Ok(f64::INFINITY)
+}
+
+/// Signed distance bracket at a point. Only certified face-distance lower bounds
+/// can prove the size of an interior ball. A closest-point candidate on the target
+/// supplies an upper bound even if another point on the boundary is nearer.
+#[allow(clippy::too_many_arguments)]
+fn signed_depth_at(
+    k: &Kernel,
+    target: &mut Brep,
+    prepared: &Prepared,
+    query: &BrepQuery<'_>,
+    point: Point3,
+    class_tol: f64,
+    want: f64,
+    width: f64,
+    tol: f64,
+    tested: &mut usize,
+) -> Result<(f64, f64)> {
+    let class = query.point_3d_classify(k, target, point, class_tol, true)?;
+    let interior = match (class.point_class(), class.object()) {
+        (PointClassType::Region, Some(EntityRef::Region(r))) => region_material(target, r)?,
+        (PointClassType::Face | PointClassType::Edge | PointClassType::Vertex, _) => {
+            let distance = class.deviation().abs() + class_tol;
+            return Ok((-distance, distance));
+        }
+        _ => return Ok((f64::NEG_INFINITY, f64::INFINITY)),
+    };
+    let mut upper = f64::INFINITY;
+    for face in &prepared.faces {
+        k.check_cancelled("query::contact::penetration")?;
+        let near = match closest_on(k, target, face, point)? {
+            Some((p, _)) => Some(p),
+            None => nearest_edge_point(k, target, face.face, point)?,
+        };
+        if let Some(near) = near {
+            upper = upper.min(distance_up(point, near));
+        }
+    }
+    let near_depth = (upper - width).max(0.0);
+    let target_depth = if interior {
+        if upper > tol {
+            near_depth.max(cad_geom::interval::round_up(tol))
+        } else {
+            return Ok((0.0, upper));
+        }
+    } else {
+        want.min(near_depth)
+    };
+    let mut lower = f64::INFINITY;
+    for face in &prepared.faces {
+        lower = lower.min(point_trim_lower(
+            k,
+            target,
+            face,
+            point,
+            lower.min(target_depth),
+            tested,
+        )?);
+    }
+    Ok(if interior {
+        (lower.min(upper), upper)
+    } else {
+        (f64::NEG_INFINITY, -lower)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn directed_penetration(
+    k: &Kernel,
+    source: &mut Brep,
+    from: &Prepared,
+    target: &mut Brep,
+    to: &Prepared,
+    normals: &[Vec3],
+    tol: f64,
+    mut best: f64,
+) -> Result<(f64, f64)> {
+    let class_tol = brep_zone_tol_3d(k, target, SmallTopoType::NormalSize);
+    let query = BrepQuery::of_brep(target);
+    let width = tol * 0.125;
+    let pruned = |best: f64| if best > tol { best + width } else { tol };
+    let mut slabs = Vec::new();
+    for &normal in normals {
+        k.check_cancelled("query::contact::penetration")?;
+        if let Some((lo, hi)) = prepared_extent_along(k, to, normal)? {
+            slabs.push((normal, lo, hi));
+        }
+    }
+    let mut heap = BinaryHeap::new();
+    for (face, fp) in from.faces.iter().enumerate() {
+        for piece in &fp.pieces {
+            k.check_cancelled("query::contact::penetration")?;
+            let upper = slab_depth(fp, piece, &slabs)?;
+            heap.push(DepthPiece {
+                face,
+                piece: piece.clone(),
+                upper,
+            });
+        }
+    }
+    let mut tested = 0;
+    // A deepest point can be a corner. Face midpoints only approach that
+    // corner, and a tiny overlap can be missed before the bound converges.
+    if heap
+        .peek()
+        .is_some_and(|piece| !penetration_decided(best, piece.upper, tol))
+    {
+        for &vertex in source.vertex_list() {
+            if tested >= MAX_PAIRS {
+                break;
+            }
+            let vertex = source.vertex(vertex)?;
+            let slack = vertex.tolerance.max(0.0);
+            let (lower, _) = signed_depth_at(
+                k,
+                target,
+                to,
+                &query,
+                vertex.point,
+                class_tol,
+                0.0,
+                width * 0.5,
+                tol + slack,
+                &mut tested,
+            )?;
+            best = best.max(cad_geom::interval::round_down(lower - slack));
+        }
+    }
+    while let Some(DepthPiece { face, piece, upper }) = heap.pop() {
+        k.check_cancelled("query::contact::penetration")?;
+        if penetration_decided(best, upper, tol) || tested >= MAX_PAIRS {
+            return Ok((best, upper.max(pruned(best))));
+        }
+        tested += 1;
+        let Some(fp) = from.faces.get(face) else {
+            return Err(SolidError::invalid_input(OP, "a missing penetration face"));
+        };
+        let on_trim = piece_on_face(k, source, fp, &piece)?;
+        if on_trim == Some(false) {
+            continue;
+        }
+        let (_, [u, v]) = piece.centre();
+        let point = fp.surface.evaluate_point(k, Point2::new(u, v))?;
+        let (lo, hi) = piece.widened_box()?;
+        let p = point - from.origin;
+        let radius = cad_geom::interval::norm3_upper([
+            (lo[0] - p.x).abs().max((hi[0] - p.x).abs()),
+            (lo[1] - p.y).abs().max((hi[1] - p.y).abs()),
+            (lo[2] - p.z).abs().max((hi[2] - p.z).abs()),
+        ]);
+        let reach = radius * (1.0 + gamma(8))
+            + fp.slack
+            + gamma(8) * (p.length() + (from.origin - Point3::new(0.0, 0.0, 0.0)).length());
+        let (lower, centre_upper) = signed_depth_at(
+            k,
+            target,
+            to,
+            &query,
+            point,
+            class_tol,
+            radius + tol,
+            width * 0.5,
+            tol,
+            &mut tested,
+        )?;
+        if on_trim == Some(true) {
+            best = best.max(lower);
+        }
+        let upper = upper.min(centre_upper + reach);
+        if !penetration_decided(best, upper, tol) {
+            for child in piece.quarters()? {
+                let upper = upper.min(slab_depth(fp, &child, &slabs)?);
+                heap.push(DepthPiece {
+                    face,
+                    piece: child,
+                    upper,
+                });
+            }
+        }
+    }
+    Ok((best, pruned(best)))
+}
+
 /// Certified non-boolean test for whether two closed manifold solids share no interior
 /// volume (pure contact or disjoint, never penetrating).
 ///
@@ -925,11 +1255,12 @@ fn planar_face_normals(a: &Brep, b: &Brep) -> Result<Vec<Vec3>> {
 }
 
 /// Certified range `[lo, hi]` of `(x - origin) · n` over all pieces of `prepared`.
-fn prepared_extent_along(prepared: &Prepared, n: Vec3) -> Result<Option<(f64, f64)>> {
+fn prepared_extent_along(k: &Kernel, prepared: &Prepared, n: Vec3) -> Result<Option<(f64, f64)>> {
     let u = [n.x, n.y, n.z];
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for fp in &prepared.faces {
         for piece in &fp.pieces {
+            k.check_cancelled("query::contact::prepared_extent_along")?;
             let (p0, p1) = piece.extent_along(u)?;
             lo = lo.min(p0 - fp.slack);
             hi = hi.max(p1 + fp.slack);
@@ -954,9 +1285,10 @@ fn separating_plane_certifies_disjoint(
     let normals = planar_face_normals(a, b)?;
     for n in normals {
         k.check_cancelled(OP)?;
-        let (Some((a0, a1)), Some((b0, b1))) =
-            (prepared_extent_along(pa, n)?, prepared_extent_along(pb, n)?)
-        else {
+        let (Some((a0, a1)), Some((b0, b1))) = (
+            prepared_extent_along(k, pa, n)?,
+            prepared_extent_along(k, pb, n)?,
+        ) else {
             continue;
         };
         // Both orientations (+n and -n): depth of overlap between [a0, a1] and [b0, b1]

@@ -11,7 +11,7 @@ use solidcore::geom::certified::Verdict;
 use solidcore::kernel::Kernel;
 use solidcore::math::det;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
-use solidcore::query::contact::{boundary_distance, meets};
+use solidcore::query::contact::{boundary_distance, meets, penetration};
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::{Brep, Point3};
 
@@ -198,4 +198,36 @@ fn a_peg_through_a_hole_it_clears_does_not_meet_the_plate() {
     let mut peg = create_cylinder(&mut k, Point3::new(2.0, 2.0, -2.0), 0.75, 5.0).unwrap();
     verdict_is(&k, &mut plate, &mut peg, 0.1, Verdict::No);
     holds(&k, &mut plate, &mut peg, 0.25);
+}
+
+#[test]
+fn cube_penetration_stays_in_its_bracket_after_turning() {
+    const TOL: f64 = 0.001;
+    for angle in [0.0, std::f64::consts::FRAC_PI_4] {
+        let mut k = k();
+        for (x, exact) in [(12.0, 0.0), (10.0, 0.0), (8.0, 2.0)] {
+            let mut a = cube(&mut k, [0.0; 3], 10.0);
+            let mut b = cube(&mut k, [x, 0.0, 0.0], 10.0);
+            for body in [&mut a, &mut b] {
+                turned_about_x(&mut k, body, angle, [10.0, 20.0, 30.0]);
+                assert_eq!(body.face_list().len(), 6);
+                assert_eq!(body.edge_list().len(), 12);
+                assert_eq!(body.vertex_list().len(), 8);
+                assert_eq!(body.shells().len(), 1);
+            }
+            let (lower, upper) = penetration(&k, &mut a, &mut b, TOL).unwrap();
+            assert!(
+                lower <= exact && exact <= upper,
+                "{angle} rad, {x} mm: [{lower}, {upper}]"
+            );
+            if exact == 0.0 {
+                assert!(upper <= TOL, "{angle} rad, {x} mm: [{lower}, {upper}]");
+            } else {
+                assert!(
+                    upper <= lower + TOL / 8.0,
+                    "{angle} rad, {x} mm: [{lower}, {upper}]"
+                );
+            }
+        }
+    }
 }
