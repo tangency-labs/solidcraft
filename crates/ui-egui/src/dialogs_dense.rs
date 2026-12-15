@@ -30,6 +30,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::InsertDrawing(p) => Some(if p.command.ends_with("dxf") { "sketch.insert_dxf" } else { "sketch.insert_svg" }),
         Kind::InsertAirfoil(_) => Some("sketch.insert_airfoil"),
         Kind::Gear(g) => Some(crate::dialogs_gear::command_id(g)),
+        Kind::Extremum(e) => Some(e.command()),
         Kind::ShaftSpline(_) => Some(crate::dialogs_shaft_spline::COMMAND),
         Kind::InsertDesign(_) => Some("component.insert_design"),
         Kind::Sketch => Some("sketch.create"),
@@ -848,6 +849,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     } else if matches!(d.kind, Kind::PatternRect { .. }) {
         // Each direction's pick shows in its own group, with its quantity and spacing (#9634).
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
+    } else if matches!(d.kind, Kind::Extremum(_)) {
+        // What is searched, the Type, the measure and its end, then the Then rows (#32752).
+        crate::dialogs_extremum::body_rows(d, host, &app.session);
     } else if matches!(d.kind, Kind::Align { .. }) {
         enter |= align_rows(app, d, host);
     } else if matches!(d.kind, Kind::Move { .. }) {

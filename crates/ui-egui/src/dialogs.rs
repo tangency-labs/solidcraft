@@ -705,6 +705,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             InsertAirfoil(crate::dialogs_insert_airfoil::Airfoil),
             /// Insert Gear and Edit Gear (`dialogs_gear`).
             Gear(crate::dialogs_gear::Gear),
+            /// Extremum, by its method (`dialogs_extremum`, #32752).
+            Extremum(crate::dialogs_extremum::Extremum),
             /// Shaft Spline: a splined shaft, its hub or both (`dialogs_shaft_spline`).
             ShaftSpline(Box<crate::dialogs_shaft_spline::Spline>),
             /// Insert Design: how the picked design comes in (`dialogs_insert_design`).
@@ -1922,6 +1924,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_parts::start(app, id))
                     .or_else(|| crate::dialogs_part_size::start(app, id))
                     .or_else(|| crate::dialogs_gear::start(app, id))
+                    .or_else(|| crate::dialogs_extremum::start(app, id))
                     .or_else(|| crate::dialogs_pulley::start(app, id))
                     .or_else(|| crate::dialogs_generator::start(app, id))
                     .or_else(|| crate::model_notes::start(app, id))
@@ -2386,6 +2389,8 @@ impl Dialog {
             | Kind::TabSlot(_) => return true,
             Kind::Part(_) | Kind::PartSize(_) | Kind::InsertDrawing(_) | Kind::InsertAirfoil(_) => return true,
             Kind::Pulley(_) => return true,
+            // A tie is the preview's error: OK waits for a direction that settles it.
+            Kind::Extremum(_) => return true,
             // Web previews run synchronously; a modelled thread can take seconds.
             Kind::Thread { .. } => return !cfg!(target_arch = "wasm32") && self.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false),
             // A spline of many teeth takes seconds too: its preview is for the desktop, where it is worked out
@@ -4734,6 +4739,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::title(p),
         Kind::InsertAirfoil(_) => crate::dialogs_insert_airfoil::title(),
         Kind::Gear(g) => crate::dialogs_gear::title(g),
+        Kind::Extremum(_) => "cmd.construct.extremum",
         Kind::ShaftSpline(_) => crate::dialogs_shaft_spline::title(),
         Kind::InsertDesign(_) => crate::dialogs_insert_design::title(),
         Kind::Plastic(k) => k.title(),
@@ -11697,6 +11703,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::InsertDrawing(p) => return crate::dialogs_insert_drawing::commands(p),
         Kind::InsertAirfoil(a) => return crate::dialogs_insert_airfoil::commands(a),
         Kind::Gear(g) => return crate::dialogs_gear::commands(g),
+        Kind::Extremum(_) => return crate::dialogs_extremum::commands(app, d),
         Kind::ShaftSpline(k) => return crate::dialogs_shaft_spline::commands_with(app, k, &d.inputs),
         Kind::Plastic(k) => return crate::dialogs_plastic::commands(app, k, &d.inputs, &d.extra),
         Kind::Frame(k) => return crate::dialogs_frame::commands(app, k, &d.inputs, &d.extra),
@@ -13091,7 +13098,7 @@ pub(crate) fn axis_reference_pick(s: &Session, axis: &AxisRef, profile_sketch: O
 
 /// A saved construction reference shown as the pick it stands for. Edit Feature keeps the
 /// reference itself until a new pick replaces it, so a fixed point or the origin has a pick too.
-fn saved_pick(s: &Session, reference: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
+pub(crate) fn saved_pick(s: &Session, reference: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
     use solidcraft_engine::doc::construct::GeoRef;
     Some(match reference {
         GeoRef::World { axis } => Sel::Axis { name: axis.clone(), feature: None },
@@ -14723,6 +14730,14 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 d.extra.insert(key.into(), saved);
             }
             d
+        }
+        // An extremum comes back as its own form, its references kept as saved (#32752).
+        FeatureKind::ConstructionPoint { def: solidcraft_engine::doc::construct::PointDef::Extremum { .. } } => {
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            let FeatureKind::ConstructionPoint { def } = &world else { return None };
+            let _world = WorldRefill::start();
+            crate::dialogs_extremum::for_edit(s, def)?
         }
         // The other points are made of picks too, and come back as the axes do. A point at the
         // average of points keeps its whole saved list until its picks change.

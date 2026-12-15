@@ -457,6 +457,11 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
             PointDef::EdgeAndPlane { .. } => "point_edge_plane",
             PointDef::AlongPath { .. } => "point_along_path",
             PointDef::Average { .. } => "c_midpoint",
+            PointDef::Extremum { measure, .. } => match measure {
+                solidcraft_engine::doc::construct::Extremum::Along { .. } => "extremum_linear",
+                solidcraft_engine::doc::construct::Extremum::FromAxis { .. } => "extremum_cylindrical",
+                solidcraft_engine::doc::construct::Extremum::FromPoint { .. } => "extremum_spherical",
+            },
         },
         FeatureKind::Hole { hardware: Some(_), .. } => "press_in_hardware",
         FeatureKind::Hole { .. } => "hole",
@@ -2365,6 +2370,17 @@ mod tests {
             ("average", PointDef::Average { points: vec![point(), point()] }),
         ] {
             cases.push((format!("construct.point.{id}"), FeatureKind::ConstructionPoint { def }));
+        }
+        {
+            use solidcraft_engine::doc::construct::{End, Extremum};
+            for (id, measure) in [
+                ("linear", Extremum::Along { dir: point(), end: End::Max, sense: None }),
+                ("cylindrical", Extremum::FromAxis { axis: point(), end: End::Max }),
+                ("spherical", Extremum::FromPoint { centre: point(), end: End::Min }),
+            ] {
+                let def = PointDef::Extremum { of: vec![point()], measure, then: Vec::new() };
+                cases.push((format!("construct.extremum.{id}"), FeatureKind::ConstructionPoint { def }));
+            }
         }
         for (id, plane) in [
             ("midplane", PlaneRef::Midplane { a: reference(), b: reference(), old_frame: false }),

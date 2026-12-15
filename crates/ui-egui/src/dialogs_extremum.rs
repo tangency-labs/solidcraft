@@ -1,0 +1,336 @@
+//! Extremum (SOLID ▸ CONSTRUCT, #32752): a construction point where a body, or some of its faces
+//! and edges, is highest along a direction (Linear), or farthest from or nearest to an axis
+//! (Cylindrical) or a point (Spherical). The Type row changes the method, keeping the picks; the
+//! picks never choose it, since a line serves as a direction and as an axis alike. Where several
+//! points tie, the Then rows narrow them, each in turn; the next one shows once the one before
+//! it is filled. A tie that is left is the preview's error, so OK waits for a direction.
+
+use serde_json::{Map, Value, json};
+use solidcraft_engine::Sel;
+
+use crate::SolveApp;
+use crate::dialogs::tool_body::{PickLayout, ToolBody, picks_range, render};
+use crate::dialogs::{Dialog, Kind};
+use crate::selection::{
+    AXES, Accept, BODIES, CONSTRUCTION_POINTS, CURVES, EDGES, FACES, PLANAR_FACES, PLANES, POINTS, SNAP_POINTS, SelInput, VERTICES,
+};
+use crate::tool_form::Field;
+
+/// The tool, and its methods in the Type row's order.
+pub const TOOL: &str = "construct.extremum";
+pub const METHODS: [&str; 3] = ["construct.extremum.linear", "construct.extremum.cylindrical", "construct.extremum.spherical"];
+
+/// What an extremum searches.
+const OF: Accept = BODIES | FACES | EDGES;
+/// A direction: a plane's or a flat face's normal, or a line.
+const DIRECTION: Accept = PLANES | PLANAR_FACES | EDGES | AXES | CURVES;
+/// An axis: a line, or a round edge's or face's own.
+const AXIS: Accept = EDGES | AXES | FACES | CURVES;
+/// A point.
+const POINT: Accept = VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS;
+
+/// The form's own state: the method, and which end of each measure it takes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Extremum {
+    /// The method, an index into [`METHODS`].
+    pub method: usize,
+    /// The first measure takes its least: the bottom along the direction, the nearest.
+    pub min: bool,
+    /// Each Then row takes the least along its direction.
+    pub then_min: [bool; 3],
+    /// The tie the form's parameters leave, and the parameters it was found for: worked out
+    /// again only when they change.
+    tie: Option<(Value, Option<solidcraft_engine::cmd::ExtremumTie>)>,
+}
+
+impl Extremum {
+    fn new(method: usize) -> Self {
+        Self { method, min: false, then_min: [false; 3], tie: None }
+    }
+
+    /// The command the form runs.
+    pub fn command(&self) -> &'static str {
+        METHODS.get(self.method).copied().unwrap_or(METHODS[0])
+    }
+
+    /// The measure's parameter: `direction`, `axis` or `centre`.
+    fn measure_key(&self) -> &'static str {
+        match self.method {
+            1 => "axis",
+            2 => "centre",
+            _ => "direction",
+        }
+    }
+
+    /// How many Then rows the method takes: a linear extremum's own direction is the first of
+    /// three.
+    fn most_then(&self) -> usize {
+        if self.method == 0 { 2 } else { 3 }
+    }
+}
+
+/// The key a Then row's saved reference is kept under in an edit.
+fn then_key(row: usize) -> String {
+    format!("then.{row}")
+}
+
+/// The key the pick a saved reference was shown as is kept under.
+fn shown_key(key: &str) -> String {
+    format!("{key}:shown")
+}
+
+/// The form's inputs for `e`: what is searched, the measure's reference, then the Then rows.
+fn inputs(e: &Extremum) -> Vec<SelInput> {
+    let measure = match e.method {
+        1 => SelInput::new("Axis", AXIS, false),
+        2 => SelInput::new("Center", POINT, false),
+        _ => SelInput::new("Direction", DIRECTION, false),
+    };
+    let mut out = vec![SelInput::new("Of", OF, true), measure];
+    // A linear extremum's own direction is its first.
+    let labels = if e.method == 0 { ["Direction 2", "Direction 3", ""] } else { ["Direction 1", "Direction 2", "Direction 3"] };
+    out.extend(labels.iter().take(e.most_then()).map(|label| SelInput::new(label, DIRECTION, false)));
+    out
+}
+
+/// The tool, or one of its methods, opens on that method: Linear for the tool.
+pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
+    let method = if id == TOOL { 0 } else { METHODS.iter().position(|m| *m == id)? };
+    let e = Extremum::new(method);
+    let inputs = inputs(&e);
+    Some((Kind::Extremum(e), inputs))
+}
+
+/// Change the method, keeping what is searched and the directions picked: a linear extremum's
+/// direction is a distance's first Then row and back; an axis or a centre goes.
+pub fn set_method(d: &mut Dialog, method: usize) {
+    let Kind::Extremum(e) = &mut d.kind else { return };
+    if e.method == method || method >= METHODS.len() {
+        return;
+    }
+    let was_linear = e.method == 0;
+    e.method = method;
+    let e = e.clone();
+    let was = std::mem::replace(&mut d.inputs, inputs(&e));
+    let items = |i: usize| was.get(i).map(|input| input.items.clone()).unwrap_or_default();
+    // Every direction picked, in order: a linear extremum's own first.
+    let mut directions: Vec<Vec<Sel>> = Vec::new();
+    if was_linear {
+        directions.push(items(1));
+    }
+    directions.extend((2..was.len()).map(items));
+    let measure = if method == 0 {
+        if directions.is_empty() { Vec::new() } else { directions.remove(0) }
+    } else if was_linear {
+        Vec::new()
+    } else {
+        let accept = d.inputs.get(1).map_or(0, |i| i.accept);
+        items(1).into_iter().filter(|s| fits(accept, s)).collect()
+    };
+    if let Some(input) = d.inputs.get_mut(1) {
+        input.items = measure;
+    }
+    for (input, picked) in d.inputs.iter_mut().skip(2).zip(directions) {
+        input.items = picked;
+    }
+    if let Some(input) = d.inputs.first_mut() {
+        input.items = items(0);
+    }
+    // An edit's saved references were the old rows': the picks stand for themselves now.
+    d.extra.retain(|k, _| k == "of" || k == &shown_key("of"));
+    d.active = 0;
+}
+
+/// Whether `accept` takes `sel`.
+fn fits(accept: Accept, sel: &Sel) -> bool {
+    crate::dialogs::fits(accept, sel)
+}
+
+/// The form: what is searched, the Type, the measure and its end, then the directions that
+/// narrow a tie, each with its end; the next Then row shows once the one before is filled.
+pub fn body_rows(d: &mut Dialog, host: &mut impl ToolBody, s: &solidcraft_engine::Session) {
+    let Kind::Extremum(e) = &d.kind else { return };
+    let mut method = e.method;
+    picks_range(host, d, s, 0..1, PickLayout::Inline);
+    let labels: Vec<&str> =
+        METHODS.iter().map(|id| solidcraft_engine::find_command(id).map_or(*id, |c| solidcraft_ui_text::tr_command(c.id, c.label))).collect();
+    render(host, [Field::choice("extremum_method", "Type", &mut method, &labels)]);
+    if let Kind::Extremum(e) = &d.kind
+        && method != e.method
+    {
+        set_method(d, method);
+    }
+    picks_range(host, d, s, 1..2, PickLayout::Inline);
+    let Kind::Extremum(e) = &mut d.kind else { return };
+    let tr = solidcraft_ui_text::tr;
+    let (max, min) = if e.method == 0 { (tr("Highest"), tr("Lowest")) } else { (tr!("ui.extremum.farthest"), tr("Nearest")) };
+    let mut end = usize::from(e.min);
+    render(host, [Field::choice("extremum_end", "End", &mut end, &[max, min])]);
+    e.min = end == 1;
+    let most = e.most_then();
+    for row in 0..most {
+        let input = 2 + row;
+        // A Then row shows once the one before it holds a pick, and stays while it holds one.
+        let before = if row == 0 { 1 } else { input - 1 };
+        let shown = d.inputs.get(before).is_some_and(|i| !i.items.is_empty()) || d.inputs.get(input).is_some_and(|i| !i.items.is_empty());
+        if !shown {
+            break;
+        }
+        picks_range(host, d, s, input..input + 1, PickLayout::Inline);
+        let Kind::Extremum(e) = &mut d.kind else { return };
+        if let Some(flag) = e.then_min.get_mut(row) {
+            let mut end = usize::from(*flag);
+            render(host, [Field::choice(then_end_id(row), "End", &mut end, &[tr("Highest"), tr("Lowest")])]);
+            *flag = end == 1;
+        }
+    }
+}
+
+/// The id of a Then row's End choice.
+fn then_end_id(row: usize) -> &'static str {
+    match row {
+        0 => "extremum_then_end_1",
+        1 => "extremum_then_end_2",
+        _ => "extremum_then_end_3",
+    }
+}
+
+/// A row's reference: the saved one while the row still shows the pick it was saved with (or
+/// is empty and the saved one could not be shown), else the pick's own.
+fn reference(app: &SolveApp, extra: &Map<String, Value>, key: &str, sel: Option<&Sel>) -> Result<Option<Value>, String> {
+    let saved = extra.get(key);
+    let shown = extra.get(&shown_key(key)).and_then(|v| serde_json::from_value::<Sel>(v.clone()).ok());
+    match (sel, saved) {
+        (Some(sel), Some(saved)) if shown.as_ref() == Some(sel) => Ok(Some(saved.clone())),
+        (Some(sel), _) => crate::dialogs::construct_ref(app, sel).map(Some),
+        (None, Some(saved)) if shown.is_none() => Ok(Some(saved.clone())),
+        (None, _) => Ok(None),
+    }
+}
+
+/// What is searched, as the commands take it: a body by name, a face or an edge.
+fn part(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
+    match sel {
+        Sel::Body { name } => Ok(json!({"body": name})),
+        other => crate::dialogs::construct_ref(app, other),
+    }
+}
+
+/// The command the form runs, and its parameters.
+pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+    let Kind::Extremum(e) = &d.kind else { return Ok(Vec::new()) };
+    let picked = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+    if picked.is_empty() && !d.extra.contains_key("of") {
+        return Err(tr!("ui.extremum.pick_of").to_string());
+    }
+    // An edited list keeps its saved parts while its picks are those it was shown with.
+    let shown: Vec<Sel> = d.extra.get(&shown_key("of")).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let of = match d.extra.get("of") {
+        Some(saved) if picked == shown.as_slice() => saved.clone(),
+        _ => Value::Array(picked.iter().map(|sel| part(app, sel)).collect::<Result<Vec<_>, _>>()?),
+    };
+    let key = e.measure_key();
+    let measure = reference(app, &d.extra, key, d.inputs.get(1).and_then(|i| i.items.first()))?.ok_or_else(|| {
+        match e.method {
+            1 => tr!("ui.extremum.pick_axis"),
+            2 => tr!("ui.extremum.pick_centre"),
+            _ => tr!("ui.extremum.pick_direction"),
+        }
+        .to_string()
+    })?;
+    let mut p = Map::new();
+    p.insert("of".into(), of);
+    p.insert(key.into(), measure);
+    if e.min {
+        p.insert("end".into(), json!("min"));
+    }
+    let mut then = Vec::new();
+    for row in 0..e.most_then() {
+        let Some(dir) = reference(app, &d.extra, &then_key(row), d.inputs.get(2 + row).and_then(|i| i.items.first()))? else { continue };
+        let end = if e.then_min.get(row).copied().unwrap_or(false) { "min" } else { "max" };
+        then.push(json!({"dir": dir, "end": end}));
+    }
+    if !then.is_empty() {
+        p.insert("then".into(), Value::Array(then));
+    }
+    Ok(vec![(e.command().to_string(), Value::Object(p))])
+}
+
+/// An extremum point's Edit Feature form: its method, ends and picks as saved, each saved
+/// reference kept while its row shows the pick it was shown with.
+pub fn for_edit(s: &solidcraft_engine::Session, def: &solidcraft_engine::doc::construct::PointDef) -> Option<Dialog> {
+    use solidcraft_engine::doc::construct::{End, Extremum as Measure, GeoRef, PointDef};
+    let PointDef::Extremum { of, measure, then } = def else { return None };
+    let (method, reference, end) = match measure {
+        Measure::Along { dir, end, .. } => (0, dir, end),
+        Measure::FromAxis { axis, end } => (1, axis, end),
+        Measure::FromPoint { centre, end } => (2, centre, end),
+    };
+    let mut e = Extremum::new(method);
+    e.min = *end == End::Min;
+    for (flag, t) in e.then_min.iter_mut().zip(then) {
+        *flag = t.end == End::Min;
+    }
+    let mut d = Dialog::new(Kind::Extremum(e.clone()), inputs(&e));
+    let shown = |g: &GeoRef| match g {
+        GeoRef::Body { body } => Some(Sel::Body { name: body.0.clone() }),
+        other => crate::dialogs::saved_pick(s, other),
+    };
+    let keep = |d: &mut Dialog, key: &str, input: usize, g: &GeoRef| {
+        let Ok(saved) = serde_json::to_value(g) else { return };
+        if let Some(sel) = shown(g) {
+            if let Ok(v) = serde_json::to_value(&sel) {
+                d.extra.insert(shown_key(key), v);
+            }
+            if let Some(i) = d.inputs.get_mut(input) {
+                i.items = vec![sel];
+            }
+        }
+        d.extra.insert(key.to_string(), saved);
+    };
+    keep(&mut d, e.measure_key(), 1, reference);
+    for (row, t) in then.iter().enumerate().take(e.most_then()) {
+        keep(&mut d, &then_key(row), 2 + row, &t.dir);
+    }
+    // What is searched: every part shown, the saved list kept while they all are.
+    let parts: Vec<Sel> = of.iter().filter_map(shown).collect();
+    if parts.len() == of.len()
+        && let (Ok(saved), Ok(v)) = (serde_json::to_value(of), serde_json::to_value(&parts))
+    {
+        d.extra.insert("of".into(), saved);
+        d.extra.insert(shown_key("of"), v);
+    }
+    if let Some(input) = d.inputs.first_mut() {
+        input.items = parts;
+    }
+    Some(d)
+}
+
+/// The places that tie, over the model: each point a ring, each edge, face outline or circle a
+/// line, so the next direction can be chosen to tell them apart.
+pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj, d: &mut Dialog) {
+    let Ok(cmds) = commands(app, d) else { return };
+    let Some((cmd, params)) = cmds.into_iter().next() else { return };
+    let Kind::Extremum(e) = &mut d.kind else { return };
+    if e.tie.as_ref().is_none_or(|(p, _)| *p != params) {
+        let tie = solidcraft_engine::cmd::extremum_tie(&app.session, &cmd, &params);
+        e.tie = Some((params, tie));
+    }
+    let Some((_, Some(tie))) = &e.tie else { return };
+    let t = solidcraft_theme::Tokens::get();
+    let line = egui::Stroke::new(2.5, t.warning);
+    for poly in &tie.lines {
+        let screen: Vec<egui::Pos2> = poly.iter().filter_map(|p| proj.to_screen(*p)).collect();
+        for pair in screen.windows(2) {
+            if let [a, b] = pair {
+                painter.line_segment([*a, *b], line);
+            }
+        }
+    }
+    for p in &tie.points {
+        if let Some(at) = proj.to_screen(*p) {
+            painter.circle_filled(at, 4.0, t.warning);
+            painter.circle_stroke(at, 6.0, egui::Stroke::new(1.5, t.warning));
+        }
+    }
+}

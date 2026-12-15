@@ -692,6 +692,11 @@ fn collect_geo_prereqs(geo: &GeoRef, prereqs: &mut BTreeSet<u64>, name_to_id: &H
         GeoRef::Plane { plane } => {
             collect_plane_prereqs(plane, prereqs, name_to_id, body_producers);
         }
+        GeoRef::Body { body } => {
+            if let Some(&producer) = body_producers.get(body.0.as_str()) {
+                prereqs.insert(producer);
+            }
+        }
         _ => {}
     }
 }
@@ -731,6 +736,11 @@ fn collect_point_prereqs(def: &PointDef, prereqs: &mut BTreeSet<u64>, name_to_id
         PointDef::Average { points } => {
             for point in points {
                 collect_geo_prereqs(point, prereqs, name_to_id, body_producers);
+            }
+        }
+        PointDef::Extremum { .. } => {
+            for geo in def.refs() {
+                collect_geo_prereqs(geo, prereqs, name_to_id, body_producers);
             }
         }
     }

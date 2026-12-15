@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Extremum</title>
+  <path d="M10 46A22 22 0 0 1 54 46A22 12.7 0 0 1 10 46Z" fill="#e2e8ef"/>
+  <path d="M39.7 25.32A22 22 0 0 1 54 46A22 12.7 0 0 1 39.7 57.94A13.64 22 0 0 0 39.7 25.32Z" fill="#b8c3cf"/>
+  <path d="M10 46A22 22 0 0 1 54 46A22 12.7 0 0 1 10 46Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M6 28.04L10.43 28.04M13.93 28.04L18.36 28.04M21.86 28.04L26.29 28.04M29.79 28.04L34.21 28.04M37.71 28.04L42.14 28.04M45.64 28.04L50.07 28.04M53.57 28.04L58 28.04" fill="none" stroke="#6f879c" stroke-width="2.0" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="32" cy="28.04" r="6.2" fill="#ffffff"/>
+  <circle cx="32" cy="28.04" r="4.5" fill="#236ead"/>
+</svg>

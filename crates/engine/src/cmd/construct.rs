@@ -714,6 +714,59 @@ pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
     }))
 }
 
+/// Where an extremum command's point ties, as world geometry a form can show: the points that
+/// tie, and the edges, the outlines of the faces and the circles that tie, each as a polyline.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExtremumTie {
+    pub points: Vec<Vec3>,
+    pub lines: Vec<Vec<Vec3>>,
+}
+
+/// The tie an extremum command's parameters leave ([`ExtremumTie`]); `None` where they settle one
+/// point, or do not make an extremum the model can answer.
+pub fn extremum_tie(s: &Session, cmd: &str, p: &Value) -> Option<ExtremumTie> {
+    let st = pick_names(s).ok()?;
+    let def = picked_point_in(s, cmd, p, &st).ok()??;
+    let vals = s.doc.evaluation_values();
+    let reached = solidcraft_doc::construct::extremum_reach(&s.doc, &vals, &st, &def).ok()?;
+    if reached.extreme.point().is_some() {
+        return None;
+    }
+    let body = &reached.body.body;
+    let size = body.size();
+    let tol = if size.is_finite() { (size * 1e-3).max(1e-3) } else { 1e-3 };
+    let edges = body.edge_polylines(tol).unwrap_or_default();
+    let mut tie = ExtremumTie::default();
+    for t in &reached.extreme.touches {
+        use solidcraft_kernel::ExtremeTouch as T;
+        match t {
+            T::Vertex { point, .. } | T::EdgePoint { point, .. } | T::FacePoint { point, .. } => tie.points.push(*point),
+            T::Edge { edge } => tie.lines.extend(edges.get(*edge).cloned()),
+            T::Face { face } => {
+                tie.lines.extend(solidcraft_kernel::face_edge_indices(body, *face).into_iter().filter_map(|e| edges.get(e).cloned()));
+            }
+            T::Ring { centre, axis, radius, .. } => tie.lines.push(ring(*centre, *axis, *radius)),
+        }
+    }
+    Some(tie)
+}
+
+/// A circle about `centre` square to `axis`, as a closed polyline.
+fn ring(centre: Vec3, axis: Vec3, radius: f64) -> Vec<Vec3> {
+    use cad_geom::det::DetMath;
+    use solidcraft_geom::Vec3Geom as _;
+    let Some(a) = axis.normalized() else { return Vec::new() };
+    let across = if a.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let Some(u) = a.cross(across).normalized() else { return Vec::new() };
+    let v = a.cross(u);
+    (0..=64)
+        .map(|i| {
+            let t = std::f64::consts::TAU * f64::from(i) / 64.0;
+            centre + (u * t.det_cos() + v * t.det_sin()) * radius
+        })
+        .collect()
+}
+
 /// A point made of picks as its command and saved references, each under the parameter of the
 /// command that takes it ([`picked_point`] backwards). A point at the average of points gives
 /// each of its points under `points`, in order: that parameter is a list. `None`: a point along
