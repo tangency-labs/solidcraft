@@ -222,6 +222,9 @@ pub use joints::drive_preview;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use motion::drives_solved;
 pub use parameters::parameter_completions;
 pub use parts::part_length_label;
 pub use shaft_spline::SplineArc;
@@ -301,6 +304,7 @@ mod measure_shape;
 mod mesh;
 mod metadata;
 pub mod mode;
+mod model_select;
 mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
@@ -336,7 +340,7 @@ pub(crate) use component::matrix::tolerance as matrix_tolerance;
 pub(crate) use component::matrix::with_exprs as matrix_with_exprs;
 pub(crate) use component::move_vector;
 pub(crate) use measure_sel::measure_items;
-pub(crate) use measure_sel::shape_of;
+pub(crate) use measure_sel::{face_surface_of, shape_of};
 pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::step_params;
@@ -979,6 +983,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(print_face::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
+    v.extend(model_select::COMMANDS.iter());
     v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());
     v.extend(compare_picture::COMMANDS.iter());
