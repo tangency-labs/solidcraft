@@ -3600,6 +3600,10 @@ pub enum FeatureKind {
         /// Points a patch on edges passes through.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         points: Vec<Position>,
+        /// The picks are where the source sheet, in another, moved component, is shown
+        /// from this feature's component. Features saved before pick it where it is modelled.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown_pick: bool,
     },
     /// Surface bodies sewn along shared edges into the first one (a solid when they close).
     Stitch {
@@ -3683,6 +3687,10 @@ pub enum FeatureKind {
         outer: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_place: bool,
+        /// The picks are where the source sheet, in another, moved component, is shown
+        /// from this feature's component. Features saved before pick it where it is modelled.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown_pick: bool,
     },
     /// A surface body turned about an axis from open curve chains and the boundaries of
     /// profiles: walls only, no caps; a full turn that closes them is a closed surface body
@@ -3828,6 +3836,10 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// The picks are where the source sheet, in another, moved component, is shown
+        /// from this feature's component. Features saved before pick it where it is modelled.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown_pick: bool,
     },
     /// The mid-surfaces of `body`'s thin walls: for each pair of faces that face each other
     /// across material (`faces`, two points a pair, in order: the pairs chosen when the feature
@@ -3896,6 +3908,10 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// The picks are where the source sheet, in another, moved component, is shown
+        /// from this feature's component. Features saved before pick it where it is modelled.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shown_pick: bool,
     },
     /// A surface body's boundary edges through `edges` extended outward: by `distance`, or up
     /// to `up_to`; the surface continued (`mode` natural) or a run-off face along each edge
