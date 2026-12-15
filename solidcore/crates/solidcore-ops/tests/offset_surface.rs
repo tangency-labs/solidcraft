@@ -584,6 +584,130 @@ fn issue_32347_shell_chamfered_cylinder_far_from_origin() {
     );
 }
 
+/// SolidCraft #32528: moving the flat face of a cut sphere (by +1 or -1) must succeed with
+/// the exact closed-form cut-sphere volume regardless of which axis direction the flat face
+/// points along (`±X`, `±Y`, `±Z`) and whether less or more than a hemisphere remains.
+#[test]
+fn issue_32528_offset_flat_face_of_cut_ball_every_orientation() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{offset_faces, pick, BooleanOp, CheckLevel};
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    let r = 10.0_f64;
+    let exact_vol = |h: f64| -> f64 { PI * (2.0 * r * r * r / 3.0 + r * r * h - h * h * h / 3.0) };
+
+    // Each axis `(label, axis_idx, sign)`: the flat face lies at `coord = sign * h`,
+    // facing outward along `sign * e_axis`, so the cut box removes the half-space beyond it.
+    let axes: &[(&str, usize, f64)] = &[
+        ("+X", 0, 1.0),
+        ("-X", 0, -1.0),
+        ("+Y", 1, 1.0),
+        ("-Y", 1, -1.0),
+        ("+Z", 2, 1.0),
+        ("-Z", 2, -1.0),
+    ];
+
+    let mut failures = Vec::new();
+    for &(label, axis, sign) in axes {
+        for &h in &[-3.0_f64, 0.0, 3.0, 5.0] {
+            for &d in &[1.0_f64, -1.0] {
+                let mut corner = [-20.0_f64; 3];
+                corner[axis] = if sign > 0.0 { h } else { -h - 40.0 };
+                let ball = make_sphere([0.0, 0.0, 0.0], r).unwrap();
+                let cutter = make_box(corner, [40.0, 40.0, 40.0]).unwrap();
+                let body = boolean(ball, cutter, BooleanOp::Subtract).unwrap().unwrap();
+                let body = rt(&body);
+                let [faces_before, _, _] = body.counts().unwrap();
+
+                let mut pick_pt = [0.0_f64; 3];
+                pick_pt[axis] = sign * h;
+                let flat = pick::faces(&body, &[pick_pt], 1e-2).unwrap().unwrap();
+                let order = body.own_order();
+                let h_new = h + d;
+                let want = exact_vol(h_new);
+                match offset_faces(&body, &order, &flat, d) {
+                    Ok(()) => {
+                        let body = rt(&body);
+                        let report = body.check(CheckLevel::All).unwrap();
+                        let [faces, _, _] = body.counts().unwrap();
+                        let got = body.volume(1e-7).unwrap();
+                        if !report.is_valid() {
+                            failures.push(format!("{label} h={h} d={d}: invalid: {}", report.text));
+                        } else if faces != faces_before {
+                            failures.push(format!(
+                                "{label} h={h} d={d}: faces={faces} vs before={faces_before}"
+                            ));
+                        } else if !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                            failures.push(format!(
+                                "{label} h={h} d={d}: vol={got:.6} vs want={want:.6}"
+                            ));
+                        }
+                    }
+                    Err(e) => failures.push(format!("{label} h={h} d={d}: failed: {e:?}")),
+                }
+            }
+        }
+    }
+
+    // Off-origin ball cut on +Y (one of the failing orientations) with smaller radius.
+    {
+        let r2 = 7.5_f64;
+        let h2 = 2.5_f64;
+        let d2 = 1.0_f64;
+        let ball = make_sphere([17.0, -23.0, 9.0], r2).unwrap();
+        let cutter = make_box([0.0, -23.0 + h2, -10.0], [40.0, 40.0, 40.0]).unwrap();
+        let body = boolean(ball, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let flat = pick::faces(&body, &[[17.0, -23.0 + h2, 9.0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        let h_new = h2 + d2;
+        let want = PI * (2.0 * r2 * r2 * r2 / 3.0 + r2 * r2 * h_new - h_new * h_new * h_new / 3.0);
+        match offset_faces(&body, &order, &flat, d2) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                let got = body.volume(1e-7).unwrap();
+                if !report.is_valid() || !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                    failures.push(format!(
+                        "off-origin +Y: valid={} vol={got:.6} vs want={want:.6}",
+                        report.is_valid()
+                    ));
+                }
+            }
+            Err(e) => failures.push(format!("off-origin +Y failed: {e:?}")),
+        }
+    }
+
+    // Refusal controls: moving the flat face completely past the sphere's bounds must refuse.
+    for &(label, h, d) in &[
+        ("+Y past top", 5.0_f64, 6.0_f64),
+        ("+Y past bottom", -3.0_f64, -8.0_f64),
+    ] {
+        let ball = make_sphere([0.0, 0.0, 0.0], r).unwrap();
+        let cutter = make_box([-20.0, h, -20.0], [40.0, 40.0, 40.0]).unwrap();
+        let body = boolean(ball, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let flat = pick::faces(&body, &[[0.0, h, 0.0]], 1e-2).unwrap().unwrap();
+        let order = body.own_order();
+        if offset_faces(&body, &order, &flat, d).is_ok() {
+            failures.push(format!("{label}: expected refusal, got Ok"));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32528 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// SolidCraft #32413: moving a top face down beside a bore's round torus groove whose top
 /// circle touches the top face must trim the moved top face at the groove's outer
 /// intersection circle (`R + sqrt(r^2 - (r - d)^2)`), not the inner circle inside the bore.

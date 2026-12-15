@@ -391,9 +391,10 @@ fn save_command(step: &Value) -> Option<&'static str> {
     matches!(id, "file.save" | "file.save_as").then_some(id)
 }
 
-/// A batch step's parameters: missing or null is no parameters.
-fn step_params(step: &Value) -> Value {
-    step.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}))
+/// A batch step's parameters: missing or null is no parameters; text or a list is refused.
+fn step_params(step: &Value) -> Result<Value, String> {
+    let p = solidcraft_engine::step_params(step).map_err(|e| e.to_string())?;
+    Ok(if p.is_null() { json!({}) } else { p })
 }
 
 /// Most steps in one `engine.batch` (as in the MCP `batch` tool).
@@ -498,7 +499,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
         let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
-            let result = command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| execute(app, id, step_params(step)));
+            let result = command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| execute(app, id, step_params(step)?));
             match result {
                 Ok(result) => results.push(result),
                 Err(error) => return ok(solidcraft_engine::panels::commands::sequential_failure(i, command(step), error, results)),
@@ -600,7 +601,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
             after_deferred = deferring;
             app.session.set_defer_edit_refreshes(deferring);
             let (r, took) = timing::time(profile, || match command(step) {
-                Some(id) => execute(app, id, step_params(step)),
+                Some(id) => step_params(step).and_then(|p| execute(app, id, p)),
                 None => Err("missing `command`".to_string()),
             });
             app.session.set_defer_edit_refreshes(false);
@@ -705,7 +706,7 @@ fn script(app: &mut SolveApp, p: &Value) -> Outcome {
                 err(format!("script step {}: missing `command`", i + 1))
             };
         };
-        match execute(app, id, step_params(step)) {
+        match step_params(step).and_then(|p| execute(app, id, p)) {
             Ok(result) => results.push(result),
             Err(error) if panels => {
                 let mut reply = json!({"ok": false, "error": error, "step": i + 1});
@@ -2803,6 +2804,8 @@ fn execute_background(
         None => session.execute(id, &params).map_err(|e| e.to_string()),
     };
     *big_operation |= crate::now_ms() - t0 >= crate::recovery_ui::BIG_OPERATION_MS;
+    // A line of the log, as the shown design's commands have.
+    crate::issue_report::ticket::log_command(id, &result, " on a background tab");
 
     let language = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
     match &result {
@@ -2943,7 +2946,7 @@ fn batch_background(
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
             let (r, took) = timing::time(profile, || match command(step) {
-                Some(id) => execute_background(session, cam, big_operation, sketch_last_views, bg, id, step_params(step)),
+                Some(id) => step_params(step).and_then(|p| execute_background(session, cam, big_operation, sketch_last_views, bg, id, p)),
                 None => Err("missing `command`".to_string()),
             });
             let ahead = bg.read_answers.as_ref().and_then(|answers| answers.took_ahead());
@@ -3011,7 +3014,7 @@ fn script_background(
         let Some(id) = command(step) else {
             return err(format!("script step {}: missing `command`", i + 1));
         };
-        match execute_background(session, cam, big_operation, sketch_last_views, bg, id, step_params(step)) {
+        match step_params(step).and_then(|p| execute_background(session, cam, big_operation, sketch_last_views, bg, id, p)) {
             Ok(result) => results.push(result),
             Err(error) => return err(format!("step {} ({id}): {error}", i + 1)),
         }
@@ -5845,6 +5848,16 @@ pub(crate) mod tests {
         assert!(h.app.ui.show_grid, "nothing after the failing step ran");
         let v = h.call("engine.script", json!([{"params": {}}]));
         assert_eq!(v["error"], "script step 1: missing `command`", "{v}");
+        // Parameters given as text are refused at their step, by a script and by a batch.
+        let text = "{\"name\": \"Lid\"}";
+        let steps = json!([{"command": "component.create", "params": text}]);
+        let v = h.call("engine.script", json!({"commands": steps}));
+        assert_eq!(v["error"], "step 1 (component.create): `params` must be an object", "{v}");
+        let v = h.call("engine.batch", json!({"commands": steps}));
+        assert_eq!(v["result"]["failed"]["error"], "`params` must be an object", "{v}");
+        let v = h.call("engine.execute", json!({"command": "component.create", "params": text}));
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("`params` must be an object")), "{v}");
+        assert!(h.app.session.doc.components.is_empty(), "nothing was created");
     }
 
     /// A panel command among a script's steps no longer changes how the other steps run.
