@@ -396,4 +396,49 @@ mod tests {
         visible_delta.clear();
         capture_delta.clear();
     }
+
+    /// A device that refuses a part of egui's renderer is an error the app can fall back from, not
+    /// wgpu's panic (#26819: Direct3D 12 on an Intel Arc refused the pipeline 3 ms after the start).
+    /// Three samples per pixel is a count no device has, so any adapter refuses the same pipeline.
+    #[test]
+    fn a_device_that_refuses_the_interfaces_pipeline_is_an_error_and_not_a_crash() {
+        use crate::painter::{OpenError, open_render_state};
+        use crate::{egui_wgpu, wgpu};
+        use std::sync::Arc;
+
+        let pick_first: egui_wgpu::NativeAdapterSelectorMethod =
+            Arc::new(|adapters, _| adapters.first().cloned().ok_or_else(|| "no graphics adapter".to_owned()));
+        // With Graphics on Automatic wgpu picks the adapter; a chosen one goes through a selector.
+        for selector in [None, Some(pick_first)] {
+            let route = if selector.is_some() { "chosen" } else { "automatic" };
+            let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+            setup.native_adapter_selector = selector;
+            setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+                required_limits: wgpu::Limits { max_texture_dimension_2d: 2048, ..wgpu::Limits::downlevel_webgl2_defaults() }
+                    .using_alignment(adapter.limits()),
+                ..Default::default()
+            });
+            let config = egui_wgpu::WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() };
+            let instance = pollster::block_on(config.wgpu_setup.new_instance());
+            let open = |msaa_samples| {
+                let options = egui_wgpu::RendererOptions { msaa_samples, ..Default::default() };
+                pollster::block_on(open_render_state(&config, &instance, None, options))
+            };
+            let made = match open(1) {
+                Ok(made) => made,
+                Err(OpenError::Wgpu(error)) if std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none() => {
+                    eprintln!("{route}: no graphics device: skipped ({error})");
+                    continue;
+                }
+                Err(error) => panic!("{route}: a renderer every device can make: {error}"),
+            };
+            eprintln!("{route}: {:?}", made.adapter.get_info());
+            assert_eq!(made.device.limits().max_texture_dimension_2d, 2048, "{route}: the device the configuration asks for");
+            match open(3) {
+                Err(OpenError::Renderer(error)) => assert!(error.to_string().contains("egui_pipeline"), "{route}: {error}"),
+                Err(error) => panic!("{route}: another error: {error}"),
+                Ok(_) => panic!("{route}: three samples per pixel were accepted"),
+            }
+        }
+    }
 }

@@ -2352,7 +2352,7 @@ fn nest_cull_margin(point: Point3, brep_zone_tol: f64) -> f64 {
 }
 
 /// Fires a nesting ray from the exact unshifted `point` along `ray`. If `ray_fire` reports
-/// [`TopologyFailure::RayHitsAtStart`], retries once from the same unshifted `point` along
+/// [`TopologyFailure::HitAtRayStart`], retries once from the same unshifted `point` along
 /// `-ray` so the start point never steps past a face excluded by the start-hit guard; if
 /// `-ray` also hits at the start, returns the error.
 fn fire_nest_ray(
@@ -2367,7 +2367,12 @@ fn fire_nest_ray(
     let attempt = fire(ray, make_state());
     match attempt.status {
         Ok(()) => Ok(attempt.state.region),
-        Err(ref e) if e.topology_failure() == Some(&TopologyFailure::RayHitsAtStart) => {
+        Err(ref e)
+            if matches!(
+                e.topology_failure(),
+                Some(TopologyFailure::HitAtRayStart { .. })
+            ) =>
+        {
             let retry = fire(-ray, make_state());
             retry.status?;
             Ok(retry.state.region)
@@ -3168,7 +3173,13 @@ mod tests {
             retry_dirs.push(dir);
             if retry_dirs.len() == 1 {
                 ShellRayAttempt {
-                    status: Err(SolidError::topology(OP, TopologyFailure::RayHitsAtStart)),
+                    status: Err(SolidError::topology(
+                        OP,
+                        TopologyFailure::HitAtRayStart {
+                            distance: 0.0,
+                            tolerance: zone_tol,
+                        },
+                    )),
                     state,
                 }
             } else {
@@ -3185,13 +3196,22 @@ mod tests {
 
         // Both directions hit at start: refuses instead of stepping through the face.
         let err = fire_nest_ray(ray, zone_tol, |_dir, state| ShellRayAttempt {
-            status: Err(SolidError::topology(OP, TopologyFailure::RayHitsAtStart)),
+            status: Err(SolidError::topology(
+                OP,
+                TopologyFailure::HitAtRayStart {
+                    distance: -zone_tol,
+                    tolerance: zone_tol,
+                },
+            )),
             state,
         })
         .unwrap_err();
         assert_eq!(
             err.topology_failure(),
-            Some(&TopologyFailure::RayHitsAtStart)
+            Some(&TopologyFailure::HitAtRayStart {
+                distance: -zone_tol,
+                tolerance: zone_tol,
+            })
         );
     }
 }
