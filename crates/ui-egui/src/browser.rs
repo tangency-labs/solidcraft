@@ -2650,12 +2650,24 @@ fn occurrence_rows_inner(
     count_placement_row(|work| work.rows += 1);
     let (appearance, colour_bar, cut) =
         placement_paint(app, path, placement.component, &mut placement.hover_bodies, on_screen, rows.searching().is_some());
+    // A catalogue part adds its configuration after the placement name. Keep the instance
+    // number visible even when the Browser is too narrow for the name itself (#32770).
+    let keep_name_end = app.session.doc.parts.get(&placement.component).and_then(|part| {
+        let name = placement.name.as_str();
+        let (base, number) = name.rsplit_once(':')?;
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let start = base.rfind(part.size.trim()).unwrap_or(base.len());
+        Some((name, name.get(start..)?))
+    });
     let row = Row {
         depth,
         fold: folds.then_some(open),
         eye: Some(own_visible),
         icon: "component",
         label: &placement.label,
+        keep_name_end,
         swatch: appearance.swatch,
         colour_bar,
         secondary: &appearance.name,

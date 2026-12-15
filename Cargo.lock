@@ -6972,6 +6972,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-failure",
+ "solidcore-nurbs",
  "solidcore-record",
  "solidcore-weld-values",
  "thiserror 2.0.21",

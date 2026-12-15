@@ -777,9 +777,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if !deleted_bodies.is_empty() {
         let surviving: std::collections::BTreeSet<String> =
             s.doc.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(s.doc.body_components.keys().cloned()).collect();
-        let d = s.doc_mut();
-        d.appearances.bodies.retain(|name, _| !deleted_bodies.contains(name) || surviving.contains(name));
-        d.appearances.faces.retain(|face| !deleted_bodies.contains(&face.body) || surviving.contains(&face.body));
+        s.doc_mut().forget_bodies(&deleted_bodies.difference(&surviving).cloned().collect());
     }
     for jid in cleanup_capture_position_bases(s.doc_mut(), &removed_capture_joints) {
         s.pending_joint_bases.remove(&jid);
@@ -2023,6 +2021,50 @@ fn hole_position_expressions(mut set: Value, kind: &FeatureKind) -> Value {
     set
 }
 
+/// A box placed by its centre stores that point in `corner` with `centred: true`. `solid.box`
+/// calls it `center`, so `timeline.edit` accepts `center` (or `centre`) directly, and refuses an
+/// ambiguous `corner` edit on a centred box unless `centred: false` is passed alongside (#32654).
+fn box_center_field(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<Value> {
+    let FeatureKind::Box { centred: stored_centred, .. } = *kind else {
+        return Ok(set);
+    };
+    let Some(o) = set.as_object_mut() else {
+        return Ok(set);
+    };
+    if o.contains_key("center") && o.contains_key("centre") {
+        return Err(bad(cmd, "BoxFeature: give `center` or `centre`, not both"));
+    }
+    let center = o.remove("center").or_else(|| o.remove("centre"));
+    let has_corner = o.contains_key("corner");
+    let explicit_centred = match o.get("centred") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(cmd, "BoxFeature: `centred` must be true or false")),
+    };
+    if let Some(center) = center {
+        if has_corner {
+            return Err(bad(cmd, "BoxFeature: give either `center` or `corner`, not both"));
+        }
+        if explicit_centred == Some(false) {
+            return Err(bad(cmd, "BoxFeature: `center` cannot be used with `centred: false`; pass `corner` instead"));
+        }
+        let center = match center {
+            Value::Object(map) if map.len() == 3 && map.contains_key("x") && map.contains_key("y") && map.contains_key("z") => {
+                json!([map["x"], map["y"], map["z"]])
+            }
+            other => other,
+        };
+        o.insert("corner".into(), center);
+        o.insert("centred".into(), json!(true));
+    } else if has_corner && explicit_centred.unwrap_or(stored_centred) {
+        return Err(bad(
+            cmd,
+            "BoxFeature is centred (`centred: true`), so its anchor is its centre rather than a corner: pass `center` to move the centre, or pass `corner` with `centred: false` to switch to a corner-anchored box",
+        ));
+    }
+    Ok(set)
+}
+
 /// An edit (`timeline.edit` or `timeline.redefine`) keeps what a feature was made from: a Rotate
 /// step changes its angle, never which member it turns, and an Import keeps the STEP body it
 /// selected.
@@ -2090,6 +2132,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let (set, clear_direction) = take_cleared_hole_direction(set, &f.kind, cmd)?;
     refuse_hole_clearance_edit(&set, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
+    let set = box_center_field(set, &f.kind, cmd)?;
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
     // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
     let align = matches!(f.kind, FeatureKind::Align { .. });
@@ -2671,13 +2714,8 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
             let point = if face {
                 solidcraft_doc::naming::face_spot(b, index).map(|spot| spot.point)
             } else {
-                let mesh = b.mesh();
-                mesh.edges.get(index).and_then(|edge| match edge.as_slice() {
-                    [a, b] => Some(a.lerp(*b, 0.5)),
-                    // Use a sample on the curve, not the midpoint of a chord inside it.
-                    points if points.len() > 2 => points.get(points.len() / 2).copied(),
-                    _ => None,
-                })
+                // The middle of the edge's exact curve (a mesh body's edge: of its polyline).
+                b.body.edges(edge_chord(b)).ok().and_then(|edges| edges.into_iter().find(|e| e.index == index)).map(|e| e.mid)
             };
             (index, point.filter(|p| p.is_finite()).ok_or_else(missing)?)
         }
@@ -2685,8 +2723,9 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
             let index = if face {
                 solidcraft_doc::appearance::face_index_at(b, point)
             } else {
-                let mesh = b.mesh();
-                mesh.edges
+                // Each edge drawn within its chord of the exact curve (a mesh body's: its polyline).
+                let edges = b.body.edge_polylines(edge_chord(b)).map_err(|e| bad("select.set", e.to_string()))?;
+                edges
                     .iter()
                     .enumerate()
                     .filter_map(|(index, edge)| {
@@ -2702,6 +2741,12 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
         _ => return Err(bad("select.set", "a face or edge needs an index or a finite point")),
     };
     Ok(if face { Sel::Face { body, index, point } } else { Sel::Edge { body, index, point } })
+}
+
+/// The chord an edge pick reads a body's edges at: two thousandths of its size, at least 1 µm, as
+/// Fillet's edge picks read them.
+fn edge_chord(b: &solidcraft_doc::ModelBody) -> f64 {
+    (b.body.size() * 2e-3).max(1e-3)
 }
 
 /// The most items a selection lists: `select.set` refuses more, and Select All lists the shown
@@ -5413,7 +5458,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         left_out: r.get("left_out").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
         param_warnings: Vec::new(),
     };
-    reply(cmd, out)
+    let mut result = reply(cmd, out)?;
+    // Behind the marker the constructor's warning is already in the reply.
+    if !rolled_back && spec.id == "solid.extrude" {
+        super::features::append_extrude_advice(s, &params, &mut result);
+    }
+    Ok(result)
 }
 
 /// An Endplate Connector keeps its type through a redefine: its variant, its mark unless one is
