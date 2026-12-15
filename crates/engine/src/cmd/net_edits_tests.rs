@@ -414,3 +414,123 @@ fn a_hidden_body_in_another_frame_does_not_move_a_pick() {
         assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 11, "v": 2}), "{hidden} hidden: {r}");
     }
 }
+
+// ---- surface.from_net ------------------------------------------------------------------------
+
+fn from_net_refused(s: &mut Session, p: Value) -> String {
+    match s.execute("surface.from_net", &p) {
+        Ok(r) => panic!("surface.from_net {p} was not refused: {r}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The 10 × 10 square in z = 0 as a bilinear net.
+fn square_net() -> Value {
+    json!({"degree": {"u": 1, "v": 1}, "control_points": [[[0, 0, 0], [0, 10, 0]], [[10, 0, 0], [10, 10, 0]]]})
+}
+
+/// F1: a bilinear net makes a sheet of one face, four edges and four corners: the square's 100
+/// mm², its points and clamped knots as given, one undo step.
+#[test]
+fn a_bilinear_net_makes_a_square_sheet() {
+    let mut s = Session::default();
+    let r = run(&mut s, "surface.from_net", json!({"net": square_net(), "body_name": "Square"}));
+    assert_eq!(r["body"], json!("Square"), "{r}");
+    assert_eq!(r["created_bodies"], json!(["Square"]), "{r}");
+    assert_eq!(r["surface"], json!("spline"), "{r}");
+    assert_eq!(r["degree"], json!({"u": 1, "v": 1}), "{r}");
+    assert_eq!(r["count"], json!({"u": 2, "v": 2}), "{r}");
+    assert_eq!(r["knots"], json!({"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]}), "{r}");
+    assert_eq!(r["clamped_input"], json!({"u": false, "v": false}), "{r}");
+    assert_eq!(r["closed"], json!({"u": false, "v": false}), "{r}");
+    assert_eq!(r["poles"], json!([]), "{r}");
+    assert_eq!(r["creases"], json!([]), "{r}");
+    assert_eq!((r["faces"].as_u64(), r["edges"].as_u64(), r["vertices"].as_u64()), (Some(1), Some(4), Some(4)), "{r}");
+    assert!((r["area_mm2"].as_f64().unwrap() - 100.0).abs() <= 1e-9, "{r}");
+    assert!((area(&s, "Square") - 100.0).abs() <= 1e-9);
+    assert_eq!(face_count(&s, "Square"), 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.world_state().unwrap().body("Square").is_none());
+}
+
+/// F2: the rational quarter cylinder of radius 10 and length 10 (weights 1, √½, 1): a quarter of
+/// the cylinder's side, 2π·10·10 / 4 = 50π mm².
+#[test]
+fn a_rational_quarter_cylinder_has_its_exact_area() {
+    let mut s = Session::default();
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let net = json!({
+        "degree": {"u": 2, "v": 1},
+        "control_points": [[[10, 0, 0], [10, 0, 10]], [[10, 10, 0], [10, 10, 10]], [[0, 10, 0], [0, 10, 10]]],
+        "weights": [[1.0, 1.0], [w, w], [1.0, 1.0]]
+    });
+    let r = run(&mut s, "surface.from_net", json!({"net": net}));
+    assert_eq!(r["surface"], json!("rational_spline"), "{r}");
+    assert_eq!(r["count"], json!({"u": 3, "v": 2}), "{r}");
+    let want = 50.0 * std::f64::consts::PI;
+    assert!((r["area_mm2"].as_f64().unwrap() - want).abs() <= 1e-6, "{r}");
+}
+
+/// F3: a face's net read out by `model.control_net` and given back whole makes a sheet on the
+/// same surface: the lens wall's 7 × 2 net, its knots, closed round u.
+#[test]
+fn a_control_net_reply_given_back_makes_the_same_surface() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let net = run(&mut s, "model.control_net", json!({"body": "Lens", "face": LENS_WALL}));
+    let r = run(&mut s, "surface.from_net", json!({"net": net.clone(), "body_name": "Copy"}));
+    assert_eq!(r["count"], net["count"], "{r}");
+    assert_eq!(r["degree"], net["degree"], "{r}");
+    assert_eq!(r["knots"], net["knots"], "{r}");
+    assert_eq!(r["closed"]["u"], json!(true), "{r}");
+    let again = run(&mut s, "model.control_net", json!({"body": "Copy", "face": LENS_WALL}));
+    assert_eq!(again["control_points"], net["control_points"], "{again}");
+}
+
+/// F4: a net whose description disagrees with it, a field no net has, a ragged grid and a net
+/// collapsed to a point are each refused with their code, and no feature is made.
+#[test]
+fn a_net_that_does_not_hold_together_is_refused_with_its_code() {
+    let mut s = Session::default();
+    let mut counted = square_net();
+    counted["count"] = json!({"u": 3, "v": 2});
+    assert!(from_net_refused(&mut s, json!({"net": counted})).contains("knots_disagree"));
+    let mut both = square_net();
+    both["knots"] = json!({"u": [0, 0, 1, 1], "v": [0, 0, 1, 1]});
+    both["distinct_knots"] = json!({"u": [{"value": 0, "multiplicity": 2}, {"value": 2, "multiplicity": 2}], "v": [{"value": 0, "multiplicity": 2}, {"value": 1, "multiplicity": 2}]});
+    assert!(from_net_refused(&mut s, json!({"net": both})).contains("knots_disagree"));
+    let mut weighted = square_net();
+    weighted["surface"] = json!("rational_spline");
+    assert!(from_net_refused(&mut s, json!({"net": weighted})).contains("knots_disagree"));
+    let mut extra = square_net();
+    extra["colour"] = json!("red");
+    assert!(from_net_refused(&mut s, json!({"net": extra})).contains("colour"));
+    let ragged = json!({"degree": {"u": 1, "v": 1}, "control_points": [[[0, 0, 0], [0, 10, 0]], [[10, 0, 0]]]});
+    assert!(from_net_refused(&mut s, json!({"net": ragged})).contains("ragged"));
+    let point = json!({"degree": {"u": 1, "v": 1}, "control_points": [[[1, 1, 1], [1, 1, 1]], [[1, 1, 1], [1, 1, 1]]]});
+    assert!(from_net_refused(&mut s, json!({"net": point})).contains("degenerate"));
+    assert!(s.doc.features.is_empty());
+}
+
+/// F5: what the net says of the face it came from is read and left: a trimmed face's net and one
+/// that faced the other way each make the sheet with a warning.
+#[test]
+fn a_trimmed_face_net_makes_its_whole_surface_with_a_warning() {
+    let mut s = Session::default();
+    let mut net = square_net();
+    net["trimmed"] = json!(true);
+    net["same_sense"] = json!(false);
+    let r = run(&mut s, "surface.from_net", json!({"net": net}));
+    let warnings = r["param_warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("trimmed")), "{r}");
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("reverse_normal")), "{r}");
+}
+
+/// F6: a net with more points than a client may draw is refused before any is read.
+#[test]
+fn a_net_past_the_point_limit_is_refused() {
+    let mut s = Session::default();
+    let row = vec![json!([0, 0, 0]); 300];
+    let net = json!({"degree": {"u": 1, "v": 1}, "control_points": vec![Value::Array(row); 300]});
+    assert!(from_net_refused(&mut s, json!({"net": net})).contains("too_many_points"));
+}

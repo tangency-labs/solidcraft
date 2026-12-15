@@ -4017,6 +4017,14 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
         continuity: NetContinuity,
     },
+    /// A sheet body of one face on the B-spline surface `net` gives, over the surface's whole
+    /// natural box (`surface.from_net`): the net as it was given, in the feature's component's
+    /// frame. A polynomial net's knots and points are the face's exactly; a rational one's are
+    /// the products `x·w`; unclamped knots are clamped exactly first. The net is data, not
+    /// expressions: it does not follow the design's parameters.
+    SurfaceFromNet {
+        net: SharedNet,
+    },
     /// Morph a solid or sheet body (or selected `faces` of it) by mapping a base reference surface
     /// (`base`, optional `base_face` pick) onto a target reference surface (`control`, optional
     /// `control_face` pick) (`surface.morph`).
@@ -4399,6 +4407,32 @@ pub struct NetCounts {
     pub u: u32,
     pub v: u32,
 }
+
+/// A B-spline surface given as data, as Surface from Net saves it: `control_points[i][j]` the
+/// point (mm) of u index `i` and v index `j`, the degrees along u and v, the full knot vectors
+/// (`None`: clamped uniform, made by the kernel at each evaluation) and each point's weight for a
+/// rational surface. Saved as given, so the evaluation is a function of exactly what the user
+/// gave.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetData {
+    pub degree: NetCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knots: Option<NetKnots>,
+    pub control_points: Vec<Vec<Vec3>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<Vec<Vec<f64>>>,
+}
+
+/// A net's full knot vectors along u and v.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetKnots {
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+}
+
+/// A net shared by every copy of the design (undo states, previews): a net of 65 536 points is
+/// held once, as an Import's STEP text is.
+pub type SharedNet = std::sync::Arc<NetData>;
 
 /// What a face next to a rebuilt one keeps with it across their shared edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -5727,6 +5761,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
             FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
+            FeatureKind::SurfaceFromNet { .. } => "NetSurfaceFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
             FeatureKind::Thicken { .. } => "ThickenFeature",
@@ -5846,6 +5881,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
             FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
+            FeatureKind::SurfaceFromNet { .. } => "surface_from_net",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
             FeatureKind::SurfaceFillet { .. } => "surface_fillet",
@@ -5952,6 +5988,7 @@ impl FeatureKind {
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
             "RebuildFeature" => "surface_rebuild",
+            "NetSurfaceFeature" => "surface_from_net",
             "MorphFeature" => "surface_morph",
             "StitchFeature" => "stitch",
             "ThickenFeature" => "thicken",
@@ -6078,6 +6115,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
             FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
+            FeatureKind::SurfaceFromNet { .. } => DefaultFeatureKind::NetSurface,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
             FeatureKind::Thicken { .. } => DefaultFeatureKind::Thicken,
@@ -6234,6 +6272,7 @@ define_default_feature_kinds!(
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
+    NetSurface => ("NetSurface", "feature_name.NetSurface", Some("cmd.surface_from_net")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
     Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),

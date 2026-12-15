@@ -162,6 +162,9 @@ impl Walk for crate::document::PickedPlacement {}
 impl Walk for crate::document::ExtendMode {}
 impl Walk for crate::document::NetCounts {}
 impl Walk for crate::document::NetContinuity {}
+// A given net is data, not expressions, references or picks; a frame change maps its points
+// (`FeatureKind::transform_geometry`).
+impl Walk for crate::document::SharedNet {}
 impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}

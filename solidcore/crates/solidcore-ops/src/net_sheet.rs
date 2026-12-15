@@ -1,0 +1,461 @@
+//! A sheet of one face on a given B-spline surface ([`sheet_from_surface`], solidcraft#13619) or
+//! control net ([`sheet_from_net`], `surface.from_net`, solidcraft#32924), over the surface's
+//! whole natural box: its sides are its edges, a side collapsed to a point (a pole) has none, and
+//! a closed direction has one seam edge used twice (the kernel's `face_on`).
+//!
+//! A net becomes the record's spline by the one conversion STEP import makes
+//! (`solidcore_nurbs::net::tensor_net`: its checks, the products `x·w`, exact clamping), so a
+//! polynomial net's points and knots are the face's bit for bit. The sheet must pass the body
+//! check, kinks allowed (`solidcore::topology::brep::validity_allowing_kinks`, the rule a
+//! control-net edit's result meets): a net with a crease is a legitimate surface, and every
+//! other finding is a typed refusal ([`NetSheetRefusal`]).
+//!
+//! Ops sequences the calls and compares: the kernel builds and checks, and the arithmetic is
+//! `solidcore-nurbs`' and the kernel's.
+
+use solidcore::geom::assert_array::labels::{DEGENERATE_FACES, INTERNAL_POLES};
+use solidcore::geom::tol::{scaled_zero, USE_DEFAULT};
+use solidcore::kernel::Kernel;
+use solidcore::math::EFF_ZERO_DEG;
+use solidcore::nurbs::b_spline_surface::BSplineSurface;
+use solidcore::nurbs::knots::clamped_uniform;
+use solidcore::surface::side::BoxSide;
+use solidcore::surface::surface::p1::DEGENERATE_TOL_3D;
+use solidcore::surface::surface::Surface as KernelSurface;
+use solidcore::topology::brep::p3::new_brep;
+use solidcore::topology::brep::sheet::{face_on, loop_sides};
+use solidcore::topology::brep::{Finding, KinkedValidity};
+use solidcore::topology::{Brep, EdgeId};
+use solidcore_nurbs::net::{knot_spacing, tensor_net, NetFault, SpacingFault};
+use solidcore_record::brep::{Brep as Record, Surface};
+
+use crate::body::{finish, Body, Expect};
+use crate::session::run;
+use crate::surface_cvs::{kernel_surface, RecordNet};
+use crate::sweep::coord_ok;
+use crate::Error;
+
+/// The most control points a given net has in all: the most a face's net is read back with
+/// (`model.control_net`), so every sheet made reads back.
+pub const MAX_NET_POINTS: usize = 1 << 16;
+
+/// The most control points a given net has along one direction: the kernel's spline ray-pick
+/// bound (`solidcore_nurbs::clamped::MAX_CONTROLS`), so every face made can be picked.
+pub const MAX_LINE_POINTS: usize = solidcore_nurbs::clamped::MAX_CONTROLS;
+
+/// A side of a face's parameter box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Side {
+    /// `u = u_min`.
+    UMin,
+    /// `u = u_max`.
+    UMax,
+    /// `v = v_min`.
+    VMin,
+    /// `v = v_max`.
+    VMax,
+}
+
+impl Side {
+    /// The side's stable code, for a reply a client reads.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Side::UMin => "u_min",
+            Side::UMax => "u_max",
+            Side::VMin => "v_min",
+            Side::VMax => "v_max",
+        }
+    }
+
+    fn of(side: BoxSide) -> Self {
+        match side {
+            BoxSide::UMin => Side::UMin,
+            BoxSide::UMax => Side::UMax,
+            BoxSide::VMin => Side::VMin,
+            BoxSide::VMax => Side::VMax,
+        }
+    }
+}
+
+/// An interior knot of the face's surface repeated `degree` times or more along `direction`
+/// (0: u, 1: v): the surface may be only position-continuous across it there (a crease).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crease {
+    pub direction: usize,
+    pub value: f64,
+    pub multiplicity: usize,
+}
+
+/// What a sheet made on a surface is, read back from what was built.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetFacts {
+    /// Whether the face closes on itself along u and along v: a seam edge whose two uses run
+    /// along opposite sides of its box.
+    pub closed: [bool; 2],
+    /// The sides of its box collapsed to a point (poles): no edge runs along them.
+    pub poles: Vec<Side>,
+    /// Its interior knots repeated `degree` times or more ([`Crease`]).
+    pub creases: Vec<Crease>,
+    /// How many of the body check's findings are kinks (allowed).
+    pub kink_findings: usize,
+    /// Its edges and vertices.
+    pub edges: usize,
+    pub vertices: usize,
+}
+
+/// What a sheet made on a given net is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetSheet {
+    /// Whether its surface is rational (weights were given).
+    pub rational: bool,
+    /// Its degrees, control-point counts and knots along u and v, as the face has them (after
+    /// clamping).
+    pub degree: [usize; 2],
+    pub count: [usize; 2],
+    pub knots: [Vec<f64>; 2],
+    /// Whether the knots given (or made: clamped uniform) along u and v were clamped to the
+    /// domain's ends, so the face's net there is the clamped net of the same surface.
+    pub clamped_input: [bool; 2],
+    /// What the sheet is ([`SheetFacts`]).
+    pub facts: SheetFacts,
+}
+
+/// Why a sheet is not made on a given surface or net. Nothing is made when one is refused.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NetSheetRefusal {
+    /// More control points than [`MAX_NET_POINTS`] in all, or [`MAX_LINE_POINTS`] along a
+    /// direction.
+    TooManyPoints { count: [usize; 2], total: usize },
+    /// Along `direction` (0: u, 1: v), fewer than 2 or `degree + 1` control points.
+    Count {
+        direction: usize,
+        count: usize,
+        degree: usize,
+    },
+    /// A control-point coordinate not finite or past `crate::sweep::MAX_COORD`.
+    Point,
+    /// The net is not a record spline: its own reason (`solidcore_nurbs::net::NetFault`).
+    Net(NetFault),
+    /// The (clamped) knots cannot bound one face: knots the kernel reads as one, or an interior
+    /// knot that splits the surface (`direction` 0: u, 1: v).
+    Spacing { direction: usize, why: SpacingFault },
+    /// The surface is not a B-spline surface of the record.
+    NotSpline,
+    /// The surface spans no area: its net is one point or lies on one curve.
+    Degenerate,
+    /// The surface's net collapses to a point or a line inside its box (an internal pole).
+    InternalPole,
+    /// The body check fails the sheet with these findings, none of them a kink.
+    Invalid(Vec<Finding>),
+    /// The kernel failed.
+    Failed(Error),
+}
+
+impl NetSheetRefusal {
+    /// The refusal's stable code, for a reply a client reads.
+    pub fn code(&self) -> &'static str {
+        match self {
+            NetSheetRefusal::TooManyPoints { .. } => "too_many_points",
+            NetSheetRefusal::Count { .. } => "count",
+            NetSheetRefusal::Point => "point",
+            NetSheetRefusal::Net(fault) => match fault {
+                NetFault::Degree(_) => "degree",
+                NetFault::Count(_) => "count",
+                NetFault::KnotCount { .. } => "knot_count",
+                NetFault::Knots | NetFault::Clamp { .. } => "knots",
+                NetFault::EmptyDomain => "empty_domain",
+                NetFault::Point => "point",
+                NetFault::Weight | NetFault::NotFinite => "weight",
+                NetFault::Ragged | NetFault::WeightLayout { .. } => "ragged",
+            },
+            NetSheetRefusal::Spacing {
+                why: SpacingFault::TooClose { .. },
+                ..
+            } => "knots_too_close",
+            NetSheetRefusal::Spacing {
+                why: SpacingFault::Split { .. },
+                ..
+            } => "split_knot",
+            NetSheetRefusal::NotSpline => "not_spline",
+            NetSheetRefusal::Degenerate => "degenerate",
+            NetSheetRefusal::InternalPole => "internal_pole",
+            NetSheetRefusal::Invalid(_) => "invalid_sheet",
+            NetSheetRefusal::Failed(_) => "failed",
+        }
+    }
+}
+
+impl std::fmt::Display for NetSheetRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let way = |d: &usize| if *d == 0 { "u" } else { "v" };
+        match self {
+            NetSheetRefusal::TooManyPoints { count: [u, v], total } => write!(
+                f,
+                "a net of {u} × {v} control points ({total} in all): at most {MAX_NET_POINTS} in all and {MAX_LINE_POINTS} along u or v"
+            ),
+            NetSheetRefusal::Count { direction, count, degree } => write!(
+                f,
+                "{count} control points along {} for degree {degree}: at least 2 and degree + 1 are needed",
+                way(direction)
+            ),
+            NetSheetRefusal::Point => write!(
+                f,
+                "a control point coordinate that is not a finite number within {} mm",
+                crate::sweep::MAX_COORD
+            ),
+            NetSheetRefusal::Net(fault) => write!(f, "{fault}"),
+            NetSheetRefusal::Spacing { direction, why } => write!(f, "along {}: {why}", way(direction)),
+            NetSheetRefusal::NotSpline => write!(f, "not a B-spline surface"),
+            NetSheetRefusal::Degenerate => {
+                write!(f, "the surface spans no area: its control points lie on one point or one curve")
+            }
+            NetSheetRefusal::InternalPole => write!(
+                f,
+                "the control net collapses to a point inside the surface (an internal pole)"
+            ),
+            NetSheetRefusal::Invalid(findings) => {
+                let names: Vec<&str> = findings.iter().map(|x| x.name).collect();
+                write!(f, "the sheet fails the body check: {}", names.join(", "))
+            }
+            NetSheetRefusal::Failed(e) => write!(f, "the kernel failed: {e}"),
+        }
+    }
+}
+
+/// What the kernel built: the sheet and its loop's sides, or a surface of no area.
+enum Built {
+    Degenerate,
+    Sheet {
+        brep: Brep,
+        sides: Vec<(Option<EdgeId>, Option<BoxSide>)>,
+    },
+}
+
+/// A sheet of one face on the record's B-spline surface `surface` (polynomial or rational), over
+/// its whole natural box, its knots as they are (a surface on unclamped knots is clamped first
+/// by the caller, as [`sheet_from_net`] does: the kernel reads a domain's ends clamped). The face
+/// faces the surface's natural normal, ∂S/∂u × ∂S/∂v. With the record, what the sheet is,
+/// read back from what was built.
+///
+/// # Errors
+/// [`NetSheetRefusal::NotSpline`] for another surface; [`NetSheetRefusal::Degenerate`],
+/// [`NetSheetRefusal::InternalPole`] and [`NetSheetRefusal::Invalid`] for a sheet the body check
+/// fails other than by kinks; [`NetSheetRefusal::Failed`] when the kernel fails.
+pub fn sheet_from_surface(surface: &Surface) -> Result<(Record, SheetFacts), NetSheetRefusal> {
+    let (u, v, net) = match surface {
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => (u_knots, v_knots, RecordNet::Plain(points)),
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => (u_knots, v_knots, RecordNet::Rational(homogeneous)),
+        _ => return Err(NetSheetRefusal::NotSpline),
+    };
+    let nurb = kernel_surface(u, v, net).map_err(NetSheetRefusal::Failed)?;
+    let degree = [nurb.p(), nurb.q()];
+    let built = run("net_sheet::sheet_from_surface", |k: &mut Kernel| {
+        let s = KernelSurface::from(BSplineSurface::from_gw_nurb(&nurb));
+        if s.is_degenerate_point(k, DEGENERATE_TOL_3D, None)?
+            || s.is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)?
+        {
+            return Ok(Ok(Built::Degenerate));
+        }
+        let bx = s.natural_uv_domain_with_nurb(k)?;
+        let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
+        let f = face_on(k, &mut b, s, &bx)?;
+        b.refresh_cached_topology();
+        let sides = loop_sides(k, &mut b, f)?;
+        Ok(finish(k, b, Expect::FACES)?.map(|brep| Built::Sheet { brep, sides }))
+    })
+    .map_err(NetSheetRefusal::Failed)?
+    .map_err(NetSheetRefusal::Failed)?;
+    let Built::Sheet { brep, sides } = built else {
+        return Err(NetSheetRefusal::Degenerate);
+    };
+    let body = Body::new(brep);
+    let kinks = match body
+        .validity_allowing_kinks()
+        .map_err(NetSheetRefusal::Failed)?
+    {
+        KinkedValidity::Valid(kinks) => kinks.len(),
+        KinkedValidity::PointersInvalid => return Err(NetSheetRefusal::Invalid(Vec::new())),
+        KinkedValidity::Invalid(findings) => return Err(refusal_of(findings)),
+    };
+    let (record, _) = body.to_record().map_err(NetSheetRefusal::Failed)?;
+    let facts = SheetFacts {
+        closed: closed(&sides),
+        poles: poles(&sides),
+        creases: creases(&[u, v], degree),
+        kink_findings: kinks,
+        edges: record.edges.len(),
+        vertices: record.vertices.len(),
+    };
+    Ok((record, facts))
+}
+
+/// The body check's findings as the refusal they name: a face of no area, an internal pole, or
+/// any other finding by its names.
+fn refusal_of(findings: Vec<Finding>) -> NetSheetRefusal {
+    if findings.iter().any(|f| DEGENERATE_FACES.contains(&f.code)) {
+        return NetSheetRefusal::Degenerate;
+    }
+    if findings.iter().any(|f| INTERNAL_POLES.contains(&f.code)) {
+        return NetSheetRefusal::InternalPole;
+    }
+    NetSheetRefusal::Invalid(findings)
+}
+
+/// Whether some edge runs along both sides of the box across u (`UMin` and `UMax`), and across
+/// v: a closed direction's seam.
+fn closed(sides: &[(Option<EdgeId>, Option<BoxSide>)]) -> [bool; 2] {
+    let seam = |a: BoxSide, b: BoxSide| {
+        sides.iter().any(|(e, s)| {
+            e.is_some() && *s == Some(a) && sides.iter().any(|(f, t)| f == e && *t == Some(b))
+        })
+    };
+    [
+        seam(BoxSide::UMin, BoxSide::UMax),
+        seam(BoxSide::VMin, BoxSide::VMax),
+    ]
+}
+
+/// The sides of the box no edge runs along.
+fn poles(sides: &[(Option<EdgeId>, Option<BoxSide>)]) -> Vec<Side> {
+    [BoxSide::UMin, BoxSide::UMax, BoxSide::VMin, BoxSide::VMax]
+        .into_iter()
+        .filter(|side| !sides.iter().any(|(_, s)| *s == Some(*side)))
+        .map(Side::of)
+        .collect()
+}
+
+/// The interior knots repeated `degree` times or more, along u then v.
+fn creases(knots: &[&Vec<f64>; 2], degree: [usize; 2]) -> Vec<Crease> {
+    let mut out = Vec::new();
+    for (direction, (knots, degree)) in knots.iter().zip(degree).enumerate() {
+        let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+            continue;
+        };
+        let mut i = 0;
+        while let Some(&value) = knots.get(i) {
+            let multiplicity = knots.iter().skip(i).take_while(|k| **k == value).count();
+            if value != first && value != last && multiplicity >= degree {
+                out.push(Crease {
+                    direction,
+                    value,
+                    multiplicity,
+                });
+            }
+            i += multiplicity.max(1);
+        }
+    }
+    out
+}
+
+/// A sheet of one face on the B-spline surface a control net gives: `points[i][j]` the point of
+/// u index `i` and v index `j`, of `degree` `[u, v]` on full knot vectors `knots` (each count +
+/// degree + 1 long; `None`: clamped uniform, the kernel's `clamped_uniform`), rational with
+/// `weights` (laid out as `points`) when given. The net becomes the record's spline as STEP
+/// import makes it (`solidcore_nurbs::net::tensor_net`): a polynomial net's points and knots
+/// as given, a rational one's products `x·w`, unclamped knots clamped exactly. Then
+/// [`sheet_from_surface`].
+///
+/// # Errors
+/// [`NetSheetRefusal`]: sizes past [`MAX_NET_POINTS`] or [`MAX_LINE_POINTS`] (checked first,
+/// before anything is made of the net), too few points for a degree, a coordinate not finite or
+/// too large, the net's own faults, knots too close or splitting the surface, and those of
+/// [`sheet_from_surface`].
+pub fn sheet_from_net(
+    degree: [usize; 2],
+    knots: Option<[Vec<f64>; 2]>,
+    points: &[Vec<[f64; 3]>],
+    weights: Option<&[Vec<f64>]>,
+) -> Result<(Record, NetSheet), NetSheetRefusal> {
+    let nu = points.len();
+    let nv = points.first().map_or(0, Vec::len);
+    let total = points.iter().fold(0usize, |n, r| n.saturating_add(r.len()));
+    if total > MAX_NET_POINTS || nu > MAX_LINE_POINTS || nv > MAX_LINE_POINTS {
+        return Err(NetSheetRefusal::TooManyPoints {
+            count: [nu, nv],
+            total,
+        });
+    }
+    for (direction, (count, d)) in [nu, nv].into_iter().zip(degree).enumerate() {
+        if !(1..=solidcore_record::brep::MAX_SPLINE_DEGREE).contains(&d) {
+            return Err(NetSheetRefusal::Net(NetFault::Degree(d)));
+        }
+        if count < 2 || count <= d {
+            return Err(NetSheetRefusal::Count {
+                direction,
+                count,
+                degree: d,
+            });
+        }
+    }
+    if !points.iter().flatten().all(|p| coord_ok(p)) {
+        return Err(NetSheetRefusal::Point);
+    }
+    let given = match knots {
+        Some(k) => k,
+        None => {
+            let uniform = |count: usize, d: usize| {
+                clamped_uniform(count, d)
+                    .map_err(|e| NetSheetRefusal::Failed(crate::error::status(e)))
+            };
+            let [du, dv] = degree;
+            [uniform(nu, du)?, uniform(nv, dv)?]
+        }
+    };
+    let surface =
+        tensor_net(degree, given.clone(), points, weights).map_err(NetSheetRefusal::Net)?;
+    let (u, v, rational, count) = match &surface {
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => (
+            u_knots,
+            v_knots,
+            false,
+            [points.len(), points.first().map_or(0, Vec::len)],
+        ),
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => (
+            u_knots,
+            v_knots,
+            true,
+            [homogeneous.len(), homogeneous.first().map_or(0, Vec::len)],
+        ),
+        _ => return Err(NetSheetRefusal::NotSpline),
+    };
+    let resolution = scaled_zero();
+    for (direction, (k, d)) in [u, v].into_iter().zip(degree).enumerate() {
+        knot_spacing(k, d, resolution)
+            .map_err(|why| NetSheetRefusal::Spacing { direction, why })?;
+    }
+    let [gu, gv] = &given;
+    let clamped_input = [gu != u, gv != v];
+    let knots = [u.clone(), v.clone()];
+    let (record, facts) = sheet_from_surface(&surface)?;
+    Ok((
+        record,
+        NetSheet {
+            rational,
+            degree,
+            count,
+            knots,
+            clamped_input,
+            facts,
+        },
+    ))
+}
+
+#[cfg(test)]
+#[path = "net_sheet_tests.rs"]
+mod tests;

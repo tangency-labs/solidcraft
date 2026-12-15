@@ -368,6 +368,25 @@ pub(crate) fn make_cylinder(origin: [f64; 3], radius: f64, height: f64) -> Resul
     call::ops("create_cylinder", || solidcore_ops::make_cylinder(origin, radius, height))
 }
 
+/// A sheet of one face on the B-spline surface a control net gives
+/// ([`solidcore_ops::net_sheet::sheet_from_net`]), taken as a body with the record's order: the
+/// outer error is the call's (a cancel, a panic), the inner one the net's typed refusal.
+#[allow(clippy::type_complexity)]
+pub(crate) fn sheet_from_net(
+    degree: [usize; 2],
+    knots: Option<[Vec<f64>; 2]>,
+    points: &[Vec<[f64; 3]>],
+    weights: Option<&[Vec<f64>]>,
+) -> Result<std::result::Result<(Body, solidcore_ops::net_sheet::NetSheet), solidcore_ops::net_sheet::NetSheetRefusal>> {
+    use solidcore_ops::net_sheet::{NetSheetRefusal, sheet_from_net};
+    call::ops("sheet_from_net", || {
+        Ok(sheet_from_net(degree, knots, points, weights).and_then(|(record, sheet)| {
+            let (body, _) = Body::from_record(&record, true).map_err(NetSheetRefusal::Failed)?;
+            Ok((body, sheet))
+        }))
+    })
+}
+
 /// A sphere, radius positive ([`solidcore_ops::make_sphere`]).
 pub(crate) fn make_sphere(center: [f64; 3], radius: f64) -> Result<Body> {
     call::ops("create_sphere", || solidcore_ops::make_sphere(center, radius))

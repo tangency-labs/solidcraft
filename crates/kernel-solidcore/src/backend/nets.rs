@@ -4,14 +4,16 @@
 //! are the input's, each in its place.
 
 use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
+use solidcore_ops::net_sheet::{NetSheet as OpsNetSheet, NetSheetRefusal as OpsSheetRefusal, Side as OpsSide};
 use solidcore_ops::surface_cvs::{
     CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild, GapTrend as OpsTrend,
     KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, RemovedKnot as OpsRemoved, edit_faces,
     face_net_check, face_surface_net,
 };
 use solidcraft_kernel_api::nets::{
-    Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair,
-    NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetShape, RemovedKnot, RunGap,
+    BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip,
+    NearPair, NetCheck, NetCrease, NetDirection, NetEdit, NetEditRefused, NetEdited, NetInput, NetShape, NetSheet, NetSheetRefused, RemovedKnot,
+    RunGap,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -242,7 +244,60 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
     Ok((result, edited(report)))
 }
 
+/// solidcore's refusal of a net's sheet as the interface's: each by its own code and sentence.
+fn sheet_refused(r: OpsSheetRefusal) -> NetSheetRefused {
+    let why = r.to_string();
+    match r {
+        OpsSheetRefusal::Degenerate => NetSheetRefused::Degenerate(why),
+        OpsSheetRefusal::InternalPole => NetSheetRefused::InternalPole(why),
+        OpsSheetRefusal::Invalid(_) => NetSheetRefused::Invalid(why),
+        OpsSheetRefusal::Failed(_) | OpsSheetRefusal::NotSpline => NetSheetRefused::Failed(why),
+        r => NetSheetRefused::Net { code: r.code(), why },
+    }
+}
+
+/// solidcore's account of a net's sheet as the interface's.
+fn net_sheet(s: OpsNetSheet) -> NetSheet {
+    let side = |p: OpsSide| match p {
+        OpsSide::UMin => BoxSide::UMin,
+        OpsSide::UMax => BoxSide::UMax,
+        OpsSide::VMin => BoxSide::VMin,
+        OpsSide::VMax => BoxSide::VMax,
+    };
+    NetSheet {
+        rational: s.rational,
+        degree: s.degree,
+        count: s.count,
+        knots: s.knots,
+        clamped_input: s.clamped_input,
+        closed: s.facts.closed,
+        poles: s.facts.poles.into_iter().map(side).collect(),
+        creases: s.facts.creases.into_iter().map(|c| NetCrease { direction: c.direction, value: c.value, multiplicity: c.multiplicity }).collect(),
+        kink_findings: s.facts.kink_findings,
+        edges: s.facts.edges,
+        vertices: s.facts.vertices,
+    }
+}
+
+/// The sheet on `net`: SMLib's traced call (so the kernel rig replays it), its body taken as the
+/// application's. A made body: no operands, its one face new.
+fn sheet_body(net: &NetInput) -> Result<(Body, NetSheet), NetSheetRefused> {
+    let failed = |e: crate::KernelError| NetSheetRefused::Failed(e.to_string());
+    let made = crate::guard("sheet from net", || {
+        solidcraft_smlib::Brep::sheet_from_net(net.degree, net.knots.clone(), &net.points, net.weights.as_deref())
+            .map_err(|e| crate::smlib_error("sheet from net: SMLib", e))
+    })
+    .map_err(failed)?;
+    let (sheet, account) = made.map_err(sheet_refused)?;
+    let body = crate::native::body_from_smlib(&sheet).map_err(failed)?;
+    Ok((body, net_sheet(account)))
+}
+
 impl ControlNets for Solidcore {
+    fn sheet_from_net(&self, net: &NetInput) -> Result<(Body, NetSheet), NetSheetRefused> {
+        sheet_body(net)
+    }
+
     fn edit_nets(&self, body: &Body, edits: &[FaceEdit], limits: &EditLimits) -> Result<(Body, NetEdited), NetEditRefused> {
         edit_body(body, edits, limits)
     }

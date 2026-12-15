@@ -1,10 +1,12 @@
-//! Evaluation of the control-net edits: Rebuild Surface (`FeatureKind::SurfaceRebuild`,
-//! `kernel::nets::edit_nets`). The body keeps its name, its faces, edges and their names: only
-//! the surfaces of the picked faces, and the trims of the faces beside them, are made again.
+//! Evaluation of the control-net features: Rebuild Surface (`FeatureKind::SurfaceRebuild`,
+//! `kernel::nets::edit_nets`), whose body keeps its name, its faces, edges and their names (only
+//! the surfaces of the picked faces, and the trims of the faces beside them, are made again); and
+//! Surface from Net (`FeatureKind::SurfaceFromNet`, `kernel::nets::sheet_from_net`), a new sheet
+//! of one face on a given net.
 
 use super::*;
-use crate::{NetContinuity, NetCounts};
-use kernel::nets::{Continuity, EditLimits, FaceEdit, NetEdit};
+use crate::{NetContinuity, NetCounts, NetData};
+use kernel::nets::{Continuity, EditLimits, FaceEdit, NetEdit, NetInput};
 
 /// The largest tolerance a rebuild takes, in mm: a refit that may move a face farther is not a
 /// rebuild of it.
@@ -102,6 +104,32 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
         *slot = remade;
     }
     st.net_edits.insert(f.id, report);
+    Ok(())
+}
+
+/// A saved net as the kernel takes it: the points' coordinates and everything else as saved.
+pub(crate) fn net_input(net: &NetData) -> NetInput {
+    NetInput {
+        degree: [net.degree.u as usize, net.degree.v as usize],
+        knots: net.knots.as_ref().map(|k| [k.u.clone(), k.v.clone()]),
+        points: net.control_points.iter().map(|row| row.iter().map(|p| [p.x, p.y, p.z]).collect()).collect(),
+        weights: net.weights.clone(),
+    }
+}
+
+/// `SurfaceFromNet`: a new sheet body of one face on the saved net's surface, its face named by
+/// its place (`face:0`) so its name holds when the net is edited. A refusal is the feature's
+/// error, with the kernel's stable code.
+pub(super) fn eval_from_net(f: &Feature, st: &mut ModelState) -> Result<()> {
+    let FeatureKind::SurfaceFromNet { net } = &f.kind else {
+        return Err(DocError::Invalid("Surface from Net: not a net".into()));
+    };
+    let (body, sheet) =
+        kernel::nets::sheet_from_net(&net_input(net)).map_err(|why| DocError::Invalid(format!("Surface from Net: {why} ({})", why.code())))?;
+    let traced = crate::lineage::Traced::made(body, Some(vec![vec!["face:0".to_owned()]]));
+    let name = new_name(st, f, 0);
+    st.bodies.push(ModelBody::traced_new(name, traced, f.id));
+    st.net_sheets.insert(f.id, sheet);
     Ok(())
 }
 

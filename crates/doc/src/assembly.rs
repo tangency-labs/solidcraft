@@ -758,6 +758,16 @@ impl FeatureKind {
             // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
             Geo::Pinned(_) | Geo::Profiles(..) => {}
         });
+        // A given net's control points move with the frame, its weights stay: a B-spline surface
+        // is invariant under an affine map of its points, so the face is the net's surface moved.
+        if let FeatureKind::SurfaceFromNet { net } = self
+            && !is_identity(m)
+        {
+            let data = std::sync::Arc::make_mut(net);
+            for p in data.control_points.iter_mut().flatten() {
+                *p = apply_point(m, *p);
+            }
+        }
         // A box has no axis to turn: its own rotation carries the turn of the frame it moves
         // to, about its moved corner.
         if let FeatureKind::Box { corner, length, centred, turn, .. } = self

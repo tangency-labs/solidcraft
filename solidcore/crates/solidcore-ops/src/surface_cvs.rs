@@ -1940,7 +1940,7 @@ impl RecordNet<'_> {
 ///
 /// # Errors
 /// [`Error::Argument`] for knots that do not fit the net.
-fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result<NurbSurface> {
+pub(crate) fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result<NurbSurface> {
     let p = u.len().checked_sub(net.rows() + 1).ok_or(Error::Argument)?;
     let q = v.len().checked_sub(net.cols() + 1).ok_or(Error::Argument)?;
     let pw = match net {

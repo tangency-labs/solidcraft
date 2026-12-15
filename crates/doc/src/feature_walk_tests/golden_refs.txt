@@ -284,6 +284,7 @@ surface_fair
   remap_bodies: body
 surface_rebuild
   remap_bodies: body
+surface_from_net
 surface_morph
   remap_bodies: base, body, control
 unstitch
