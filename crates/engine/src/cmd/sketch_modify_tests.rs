@@ -4288,8 +4288,11 @@ fn fillet_patterned_circle_and_radial_line_round_trips() {
     assert!(sketch(&s).constraints.iter().any(|k| matches!(k.kind, ConstraintKind::PatternRadius { a, b } if a == ci || b == ci)));
     let line = ids(&run(&mut s, "sketch.line", json!({"points":[[5,0],[20,0]]}))["curves"])[0].clone();
     let f = run(&mut s, "sketch.fillet", json!({"a":circle,"b":line,"radius":2}));
+    let sketch_id = s.active_sketch.unwrap();
     let check = |session: &Session| {
-        let sk = sketch(session);
+        // Reopening preserves the sketch, but does not enter sketch edit mode.
+        let state = session.model.state();
+        let sk = &state.sketch(sketch_id).unwrap().sketch;
         let ci = sk.curve_index(&circle).unwrap();
         assert!(matches!(sk.curves[ci].kind, CurveKind::Arc { .. }));
         for constraint in &sk.constraints {
