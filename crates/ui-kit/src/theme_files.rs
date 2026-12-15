@@ -1403,7 +1403,8 @@ const BORDER_ROLES: [&str; 7] = ["primary", "secondary", "tertiary", "container"
 pub struct LookTables {
     /// Each colour as `#rrggbb` or `#rrggbbaa`, one per colour the token holds.
     pub colors: BTreeMap<String, Vec<String>>,
-    pub radii: BTreeMap<String, u8>,
+    /// Each radius in points, as a theme file writes it.
+    pub radii: BTreeMap<String, Value>,
     pub borders: BTreeMap<String, Value>,
     pub icon_palette: BTreeMap<String, Value>,
 }
@@ -1412,7 +1413,7 @@ pub struct LookTables {
 pub fn look_tables(t: &Tokens, icons: Option<Palette>) -> LookTables {
     let mut t = *t;
     let colors = keys().into_iter().filter_map(|k| slot(&mut t, k).map(|s| (k.to_string(), s.iter().map(|c| format_color(*c)).collect()))).collect();
-    let radii = RADIUS_KEYS.into_iter().filter_map(|key| radius_slot(&mut t, key).map(|value| (key.to_string(), *value))).collect();
+    let radii = RADIUS_KEYS.into_iter().filter_map(|key| radius_slot(&mut t, key).map(|value| (key.to_string(), json!(*value)))).collect();
     let mut borders = BTreeMap::new();
     for (key, stroke) in [
         ("primary", t.borders.primary),
@@ -1459,10 +1460,11 @@ pub fn look_of_tables(dark: bool, tables: &LookTables) -> Result<(Tokens, Option
     }
     for (key, value) in &tables.radii {
         let Some(slot) = radius_slot(&mut t, key) else { continue };
-        if *value > MAX_RADIUS {
-            return Err(format!("`radii.{key}` must be an integer from 0 to {MAX_RADIUS}"));
-        }
-        *slot = *value;
+        *slot = value
+            .as_u64()
+            .filter(|n| *n <= u64::from(MAX_RADIUS))
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| format!("`radii.{key}` must be an integer from 0 to {MAX_RADIUS}"))?;
     }
     let borders: BTreeMap<String, Value> =
         tables.borders.iter().filter(|(k, _)| BORDER_ROLES.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -1835,7 +1837,7 @@ mod tests {
             assert_eq!(look_of_tables(dark, &tables), Ok((tokens, icons)));
         }
         let tables = look_tables(&resolve(&custom), None);
-        assert_eq!(tables.radii.get("radius_md"), Some(&3));
+        assert_eq!(tables.radii.get("radius_md"), Some(&json!(3)));
         assert_eq!(tables.borders.len(), BORDER_ROLES.len(), "{:?}", tables.borders.keys());
     }
 
@@ -1845,7 +1847,7 @@ mod tests {
     fn a_look_leaves_out_unknown_names_and_refuses_values_that_do_not_read() {
         let mut tables = look_tables(&Tokens::dark(), None);
         tables.colors.insert("a_newer_token".into(), vec!["#123456".into()]);
-        tables.radii.insert("a_newer_radius".into(), 4);
+        tables.radii.insert("a_newer_radius".into(), json!(4));
         tables.borders.insert("a_newer_role".into(), json!({"width": 1, "color": "#123456"}));
         tables.icon_palette.insert("a_newer_ramp".into(), json!("#123456"));
         assert_eq!(look_of_tables(true, &tables), Ok((Tokens::dark(), None)));
@@ -1857,7 +1859,7 @@ mod tests {
             },
             {
                 let mut t = tables.clone();
-                t.radii.insert("radius_md".into(), 200);
+                t.radii.insert("radius_md".into(), json!(2.5));
                 (t, "radii.radius_md")
             },
             {

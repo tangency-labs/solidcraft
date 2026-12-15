@@ -568,6 +568,8 @@ impl GuestPanel {
                     }
                     egui::Event::MouseWheel { .. } | egui::Event::Zoom(_) if over => events.push(event.clone()),
                     egui::Event::ModifiersChanged(_) => events.push(event.clone()),
+                    // A key the host keeps for itself is the host's, pressed and released.
+                    egui::Event::Key { key, modifiers, .. } if host.keeps(*key, *modifiers) => {}
                     egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) if focused => {
                         events.push(event.clone());
                     }

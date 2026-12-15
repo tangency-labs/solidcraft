@@ -151,19 +151,15 @@ pub fn active(app: &SolveApp) -> bool {
     web::active(app)
 }
 
-/// Whether the app inside has the keyboard, so SolidCraft leaves its keys to it: on the desktop
-/// after a click in one of its surfaces, until a click elsewhere. In the browser its page gets the
-/// keys from the browser, and this window gets none.
-pub fn guest_has_keyboard(app: &SolveApp) -> bool {
+/// SolidCraft's shortcuts for this frame's keys (`shortcuts`, the toolbar's), each key to its owner:
+/// while the app inside has the keyboard, only on the keys SolidCraft keeps (its window's and those of
+/// the commands it owns, [`crate::keymap::kept_while_docked`]); the rest stay for the app inside,
+/// whose panel forwards them later in the frame.
+pub(crate) fn shortcuts(app: &mut SolveApp, ctx: &egui::Context, shortcuts: impl FnOnce(&mut SolveApp, &egui::Context)) {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        desktop::guest_has_keyboard(app)
-    }
+    desktop::shortcuts(app, ctx, shortcuts);
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        false
-    }
+    shortcuts(app, ctx);
 }
 
 /// Show the Simulation workspace, starting FieldCraft when it is not running.
@@ -528,8 +524,27 @@ mod desktop {
         state.hosted.is_some() || (state.render_state.is_some() && craft_dock::locate::locate(&known(DockApp::Fieldcraft)).is_some())
     }
 
-    pub(super) fn guest_has_keyboard(app: &SolveApp) -> bool {
-        app.dock_workspace.desktop.hosted.as_ref().is_some_and(|hosted| hosted.host.guest_has_keyboard())
+    /// Take out of `events` the keys and typing that go to the app inside: every key SolidCraft does
+    /// not keep (`keeps`), with the text, copy, cut and paste events.
+    pub(super) fn take_guest_keys(events: &mut Vec<egui::Event>, keeps: impl Fn(egui::Key, egui::Modifiers) -> bool) -> Vec<egui::Event> {
+        let (guest, host): (Vec<_>, Vec<_>) = std::mem::take(events).into_iter().partition(|event| match event {
+            egui::Event::Key { key, modifiers, .. } => !keeps(*key, *modifiers),
+            egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => true,
+            _ => false,
+        });
+        *events = host;
+        guest
+    }
+
+    pub(super) fn shortcuts(app: &mut SolveApp, ctx: &egui::Context, shortcuts: impl FnOnce(&mut SolveApp, &egui::Context)) {
+        let Some(hosted) = app.dock_workspace.desktop.hosted.as_ref().filter(|hosted| hosted.host.guest_has_keyboard()) else {
+            shortcuts(app, ctx);
+            return;
+        };
+        let guest = ctx.input_mut(|input| take_guest_keys(&mut input.events, |key, modifiers| hosted.host.keeps(key, modifiers)));
+        shortcuts(app, ctx);
+        // Back for the app inside: its panel forwards them when it is drawn.
+        ctx.input_mut(|input| input.events.extend(guest));
     }
 
     pub(super) fn enter(app: &mut SolveApp) -> Result<(), String> {
@@ -821,13 +836,15 @@ mod desktop {
     /// when what it is made from changed; and its keys for the actions both apps have (feature
     /// `keys`), which the host sends only when they changed.
     fn share_look_and_keys(app: &mut SolveApp) {
-        let bindings = super::bindings_of(app);
-        let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
         // Once the app has said hello: before, it is not known whether it takes them.
-        if !hosted.host.is_connected() {
+        if !app.dock_workspace.desktop.hosted.as_ref().is_some_and(|hosted| hosted.host.is_connected()) {
             return;
         }
+        let bindings = super::bindings_of(app);
+        let kept = crate::keymap::kept_while_docked(app);
+        let Some(hosted) = &mut app.dock_workspace.desktop.hosted else { return };
         hosted.host.set_keys(&bindings);
+        hosted.host.keep_keys(kept);
         let now = super::look_now();
         if hosted.look != Some(now) {
             hosted.host.set_look(&super::look_of(now));
@@ -1243,6 +1260,20 @@ mod desktop {
 
         /// The app inside is offered SolidCraft's reading commands and those that change only what
         /// the user sees, never one that switches the design, changes a setting or is saved with it.
+        /// While the docked app has the keyboard, a key SolidCraft keeps stays SolidCraft's and every
+        /// other key, with the typing, goes to the app; pointer events stay where they are.
+        #[test]
+        fn each_key_goes_to_its_owner() {
+            let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            let save = key(egui::Key::S, egui::Modifiers::COMMAND);
+            let undo = key(egui::Key::Z, egui::Modifiers::COMMAND);
+            let pointer = egui::Event::PointerMoved(egui::pos2(1.0, 2.0));
+            let mut events = vec![pointer.clone(), save.clone(), undo.clone(), egui::Event::Text("z".into())];
+            let guest = super::take_guest_keys(&mut events, |k, m| k == egui::Key::S && m == egui::Modifiers::COMMAND);
+            assert_eq!(events, vec![pointer, save]);
+            assert_eq!(guest, vec![undo, egui::Event::Text("z".into())]);
+        }
+
         #[test]
         fn the_docked_app_is_offered_no_command_that_switches_the_design_or_a_setting() {
             let offered: Vec<&str> = super::offered().iter().map(|(spec, _)| spec.id).collect();
