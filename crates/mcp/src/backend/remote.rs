@@ -621,11 +621,12 @@ pub struct Auto {
 
 impl Auto {
     fn headless_notice(&self) -> &'static str {
-        if self.had_work {
+        // A batch can edit Headless directly before look_for_app updates had_work.
+        if self.had_work || self.headless.as_ref().is_some_and(Self::headless_has_work) {
             "This session stays headless to keep the work started here. The user cannot see it in the app"
         } else {
             "The user cannot see this headless session in the app. No SolidCraft control channel was found. \
-             To connect, ask the user to start SolidCraft or, if it is already open, check Preferences > Assistant > Agents through MCP > Let AI agents connect. \
+             To connect, ask the user to open SolidCraft if needed and enable Preferences > Assistant > Agents through MCP > Let AI agents connect. \
              The next call can connect while no work has started here"
         }
     }

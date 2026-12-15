@@ -6062,7 +6062,7 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     let r = raw_tool(&mut s, "list_commands", json!({}));
     let notice = text(&r);
     assert!(notice.contains("headless session") && notice.contains("control channel"), "{r}");
-    assert!(notice.contains("Preferences > Assistant > Agents through MCP > Let AI agents connect"), "{r}");
+    assert!(notice.contains("enable Preferences > Assistant > Agents through MCP > Let AI agents connect"), "{r}");
     let init = call(&mut s, 1, "initialize", json!({}));
     assert!(init["result"]["instructions"].as_str().unwrap().contains("control channel"));
 
@@ -6079,6 +6079,13 @@ fn auto_session_bridges_to_a_late_app_only_while_empty() {
     raw_tool(&mut strict, "inspect_design", json!({}));
     assert!(strict.backend().has_ui());
     assert_eq!(strict.backend().param_check(), solidcraft_engine::schema::ParamCheck::Strict);
+
+    // A batch runs directly on the headless backend. Its own reply must already say it stays there.
+    let mut batch = Server::new(Box::new(crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(|| None), None)));
+    let step = json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}});
+    let reply = raw_tool(&mut batch, "batch", json!({"commands": [step]}));
+    assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
+    assert!(text(&reply).contains("stays headless"), "{reply}");
 
     // With work in the headless session, the app showing up changes nothing.
     port.set(None);
