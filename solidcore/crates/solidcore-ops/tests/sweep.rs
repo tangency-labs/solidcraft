@@ -4800,6 +4800,67 @@ fn full_turn_revolve_of_circle_about_normal_axis_is_refused() {
 }
 
 #[test]
+fn partial_revolve_closes_a_spline_at_the_axis() {
+    rig_fixes();
+    for (gap, angle) in [
+        (0.0, 1.2),
+        (1e-9, 1.2),
+        (1e-6, 40_f64.to_radians()),
+        (1e-9, TAU),
+    ] {
+        let profile = [
+            Curve::Nurbs {
+                degree: 3,
+                points: vec![
+                    [gap, 0.0, 8.0, 1.0],
+                    [3.0, 0.0, 9.0, 1.0],
+                    [6.0, 0.0, 9.0, 1.0],
+                    [9.0, 0.0, 8.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            },
+            line([9.0, 0.0, 8.0], [9.0, 0.0, 0.0]),
+            line([9.0, 0.0, 0.0], [0.0; 3]),
+            line([0.0; 3], [gap, 0.0, 8.0]),
+        ];
+        let body = revolve(&profile, [0.0; 3], Z, angle, true).unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "gap {gap}, angle {angle}: {check}");
+        assert!(body.is_manifold_solid().unwrap());
+        // After closing the gap, r = 9t and z = 8 + 3t(1-t). Integrate angle * r * z dr.
+        let expected = angle * 81.0 * 4.25;
+        let volume = body.volume(1e-9).unwrap();
+        assert!(rel(volume, expected) < 1e-9, "{volume} != {expected}");
+    }
+}
+
+#[test]
+fn partial_revolve_closes_both_ends_of_a_bowed_spline() {
+    rig_fixes();
+    let gap = 1e-9;
+    let profile = [
+        Curve::Nurbs {
+            degree: 2,
+            points: vec![
+                [gap, 0.0, 0.0, 1.0],
+                [6.0, 0.0, 4.0, 1.0],
+                [gap, 0.0, 8.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        },
+        line([gap, 0.0, 8.0], [gap, 0.0, 0.0]),
+    ];
+    let angle = 1.2;
+    let body = revolve(&profile, [0.0; 3], Z, angle, true).unwrap();
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check}");
+    // r = 12t(1-t), z = 8t. The integral of t²(1-t)² on [0, 1] is 1/30.
+    let expected = 0.5 * angle * 144.0 * 8.0 / 30.0;
+    let volume = body.volume(1e-9).unwrap();
+    assert!(rel(volume, expected) < 1e-9, "{volume} != {expected}");
+}
+
+#[test]
 fn revolve_near_axis_profile_stays_valid_solid() {
     use solidcore_ops::session;
 

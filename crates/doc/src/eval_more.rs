@@ -2580,7 +2580,22 @@ pub(super) fn sheet_eval(
                 found.push((edge, before.hole_corners(&whole, &edge)));
             }
             let n0 = sk.sheet.panels.len();
-            for (edge, corners) in found {
+            for ((edge, corners), p) in found.into_iter().zip(edges) {
+                // An end at a bend across the edge: the hem stops where the bend starts (#29606).
+                let back = sk.bend_setbacks_at_ends(&edge);
+                if back.iter().any(|&s| s > 1e-9) {
+                    append_warning(
+                        warning,
+                        format!(
+                            "the hem on the edge at ({:.3}, {:.3}, {:.3}) {} ({:.3} mm short of the edge's end)",
+                            p.0.x,
+                            p.0.y,
+                            p.0.z,
+                            crate::HEM_STOPS_AT_BEND,
+                            back[0].max(back[1])
+                        ),
+                    );
+                }
                 sk.add_hem_on(edge, corners, l, g, *flip)?;
             }
             tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], 0.0));
