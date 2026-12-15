@@ -16625,6 +16625,37 @@ fn a_tapped_wall_is_found_as_before() {
     assert!(found > 100, "the asks find walls ({found})");
 }
 
+/// A plate occupies z = 0..10; the first bore's counterbore occupies z = 7..10.
+/// Thus its radius-2 cylindrical wall starts 3 mm below z=10 and ends 10 mm below.
+/// Removing that face's reference triangles simulates a tessellation omitting the narrow
+/// wall: the old mesh query loses it, while its B-rep extent must remain exactly [3, 10].
+#[test]
+fn tapped_wall_extent_ignores_reference_triangles() {
+    let (model, holes) = holed_plate_sized(|_| 2.0);
+    let mut st = (*model.state()).clone();
+    let (centre, radius) = holes[0];
+    let entry = centre + Vec3::Z * 10.0;
+    let expected = super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0);
+    assert_eq!(expected.len(), 1);
+    assert_eq!((expected[0].0, expected[0].1), (3.0, 10.0));
+    for body in &mut st.bodies {
+        let mut mesh = (*body.mesh()).clone();
+        let keep: Vec<bool> = mesh
+            .tri_face
+            .iter()
+            .map(|&face| {
+                !matches!(kernel::face_surface(&body.body, face as usize),
+                Some(kernel::FaceSurface::Cylinder { radius: r, .. }) if r == radius)
+            })
+            .collect();
+        mesh.triangles = mesh.triangles.into_iter().zip(&keep).filter_map(|(t, keep)| keep.then_some(t)).collect();
+        mesh.tri_face = mesh.tri_face.into_iter().zip(&keep).filter_map(|(f, keep)| keep.then_some(f)).collect();
+        body.mesh = Arc::new(std::sync::OnceLock::from(Arc::new(mesh)));
+    }
+    assert_eq!(wall_bits(&super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0)), wall_bits(&expected));
+    assert!(tapped_wall_before(&st, entry, -Vec3::Z, radius, 10.0).0.is_empty());
+}
+
 /// #28620: the placement-only proof (`placement_local_feature`, run at the end of every
 /// evaluation) takes each body's component from the features' component table instead of
 /// searching the timeline for every body of every state.
