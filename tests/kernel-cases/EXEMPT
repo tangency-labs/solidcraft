@@ -419,6 +419,7 @@ model.control_net                 exact read query: crates/engine/tests/unit/cmd
 model.edges                       a listing of the model's topology
 model.faces                       a listing of the model's topology
 model.mesh                        a plugin's bounded copy of a body's display mesh; crates/engine/src/plugin/tests.rs
+model.select                      a read-only query of the model's faces and edges; crates/engine/src/cmd/model_select_tests.rs
 model.threads                     a listing of the model's topology
 motion.delete                     removes a motion study
 motion.export                     writes a study's results to a file
