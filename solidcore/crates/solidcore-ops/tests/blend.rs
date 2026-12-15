@@ -7767,7 +7767,7 @@ fn a_pocket_floor_with_rounded_corners_is_rounded_as_before() {
 fn a_chamfered_tray_floor_rounds_at_its_inside_corner_radius() {
     use solidcore::surface::procedural_blend::exact::ExactClass;
     use solidcore::topology::face::p2 as face;
-    use solidcore_ops::continuity::ContinuityTolerances;
+    use solidcore_ops::continuity::{ContinuityTolerances, G1AllAlong};
 
     all_fixes();
     let radius = 5.0_f64;
@@ -7902,6 +7902,15 @@ fn a_chamfered_tray_floor_rounds_at_its_inside_corner_radius() {
         assert!(continuity.unmeasured.is_empty(), "{continuity:?}");
         assert_eq!(continuity.seams.len(), 20);
         for seam in continuity.seams {
+            // A pole can make its endpoint normal undefined. The three
+            // interior stations on each seam must all return a measurement.
+            let interior = seam
+                .stations
+                .iter()
+                .filter(|s| 0.0 < s.edge_fraction && s.edge_fraction < 1.0)
+                .count();
+            assert_eq!(interior, 3, "{seam:?}");
+            assert_ne!(seam.g1_all_along, G1AllAlong::NotTangent, "{seam:?}");
             assert!(
                 seam.order_at_stations.is_some_and(|order| order >= 1),
                 "{seam:?}"
