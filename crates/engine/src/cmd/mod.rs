@@ -296,6 +296,7 @@ mod libraries;
 mod limit_warnings;
 mod machinability;
 mod markups;
+pub use markups::marked_body;
 pub mod mass_properties;
 mod material_properties;
 mod materials;
