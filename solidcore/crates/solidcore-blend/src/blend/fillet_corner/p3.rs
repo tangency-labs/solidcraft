@@ -312,6 +312,10 @@ pub struct FilletCorner {
     /// ([`crate::blend::fillet_corner::topology::nx1_end::RunsIntoEndFace`]), placed once
     /// the rails' ends are.
     pub runs_into_end_face: Option<crate::blend::fillet_corner::topology::nx1_end::RunsIntoEndFace>,
+    /// Not upstream (#32020): where this End's blend ends on the blend of the End facing it
+    /// ([`BlendEnd::Met`]): the rail's end and the end of the rib on the end face. The facing
+    /// End's are the same two points ([`blends_meet`](crate::blend::blend_corner::end::blends_meet)).
+    pub met_at: Option<[Point3; 2]>,
     /// Not upstream (solidcore-native): for each rail of an Nx1 end that ends inside the face
     /// it rolled onto ([`crate::blend::fillet_corner::topology::nx1_end::TurnedBack`]), the cap
     /// edge along the foot edge's continuation there (an `SM_FE_ON_EXTEND_EDGE` fillet edge).
@@ -719,6 +723,7 @@ impl FilletCorner {
             tight_corner: None,
             end_cap: None,
             runs_into_end_face: None,
+            met_at: None,
             turned_back_arcs: [None, None],
             continued_foot: None,
             roll_over: false,

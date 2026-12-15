@@ -47,6 +47,9 @@ mod unrouted;
 /// The stub build's bodies built face by face, as `solidcraft_kernel::assemble`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::assemble;
+/// The stub build's weld beads, as `solidcraft_kernel::bead` as in the solidcore build.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::bead;
 /// The stub build's bodies and the operations on them, under the names the solidcore build
 /// re-exports from its adapter, each refused.
 #[cfg(not(feature = "solidcore"))]
@@ -68,6 +71,10 @@ pub use stub::import::{
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::offset;
+/// The stub build's modelling operations and reads the solidcore build names at the root, each
+/// refused or unanswered.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::ops::*;
 /// The stub build's sweep path searches, under the names the solidcore build re-exports from its
 /// adapter, each unanswered.
 #[cfg(not(feature = "solidcore"))]
@@ -145,6 +152,11 @@ pub use solidcraft_kernel_api as api;
 /// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
 /// build: the type the solidcore adapter re-exports as `PathSeg` too.
 pub use solidcraft_kernel_api::PathSpan as PathSeg;
+/// A sweep's options (orientation, twist, end scale, guide rails), kernel-api's, under the name the
+/// application has always used, in every build.
+pub use solidcraft_kernel_api::SweepOptions as SweepControl;
+/// A body's seam extremes and edge polylines, as values, in every build.
+pub use solidcraft_kernel_api::body_values::{EdgeLines, SeamExtreme, SeamExtremes};
 pub use solidcraft_kernel_api::brep_values::{record_curve_heap_bytes, sketch_record_curve};
 /// What a measurement of a body's seams is asked and answers, as values, in every build.
 pub use solidcraft_kernel_api::continuity::{
@@ -161,6 +173,13 @@ pub use solidcraft_kernel_api::heal_preference::{
     HealPreferenceForTests, heal_preference_for_tests, heals_tolerance_defects, set_heals_tolerance_defects,
 };
 pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
+/// The values of operations kernel-api's families do not hold yet, in every build.
+pub use solidcraft_kernel_api::op_values::{
+    Boundary, BridgedWalls, ChannelFill, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal, CornerReport, ExtendMode,
+    FaceOffset, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide, Frame, Growth, IsoLine, LoftArrowsGiven,
+    LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_FAIR_ITERATIONS, MeetingEdge, OffsetFrom, OpenStretch, PatchReport, PatchSpec,
+    RadiusSpline, RepairOptions, Ruled, RuledCorners, RuledMode, RunArc, SectionNearest, SpaceLoftSection, Taper, UntrimHoles,
+};
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
 pub use solidcraft_kernel_api::validation::{Recorded, Validation};
@@ -177,6 +196,8 @@ pub use solidcraft_kernel_api::{
 };
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
 pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
+/// A sweep path through 3D sketch curves and its pieces, kernel-api's, in every build.
+pub use solidcraft_kernel_api::{PointPath, PointPiece as PathPiece};
 /// What an import made of the file's parts, over this build's check of them.
 pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks>;
 /// What a STEP import read, over this build's body and check of the parts.
@@ -216,6 +237,15 @@ pub type FilletOverflowScope = solidcraft_kernel_solidcore::OverflowScopeHandle;
 #[cfg(not(feature = "solidcore"))]
 #[derive(Debug)]
 pub struct FilletOverflowScope;
+
+#[cfg(not(feature = "solidcore"))]
+impl FilletOverflowScope {
+    /// Whether a fillet made meanwhile kept edges: always, as far as this build tells.
+    #[must_use]
+    pub fn kept_edges(&self) -> bool {
+        true
+    }
+}
 
 /// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a
 /// lone constant round bigger than a face beside its edge does at that face's far edge (#30466).
@@ -257,12 +287,10 @@ pub mod projection;
 pub mod query;
 pub mod record_eval;
 pub use record_eval::{RecordCurve, RecordEvaluator, RecordSurface, record_curve, record_eval, record_surface};
-#[cfg(feature = "solidcore")]
 mod report;
 pub mod result_versions;
 pub mod rigor;
 pub mod runtime;
-#[cfg(feature = "solidcore")]
 pub use report::{
     KernelRoute, active_backend, kernel_route, persistent_cache_backend, persistent_cache_kernel, route_spelling, route_spelling_words,
 };
@@ -360,5 +388,31 @@ mod tests {
         for &op in OpKind::ALL {
             assert_eq!(which(op), Which::Solidcore, "{}", op.name());
         }
+    }
+}
+
+/// `bead` gives what the weld features call, under the same names and signatures, in both builds.
+#[cfg(test)]
+mod bead_names {
+    use crate::bead::{self, BeadFace, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size};
+    use crate::{Body, Result};
+
+    #[test]
+    fn bead_gives_what_welds_call_in_both_builds() {
+        let _: fn(&Body, &[Run], BeadFace, &[[f64; 2]], [End; 2]) -> Result<Body> = bead::weld;
+        let _: fn(&[&Body], &[Placed], BeadFace, &[[f64; 2]], [End; 2]) -> Result<Body> = bead::weld_among;
+        let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, BeadFace::Arc(0.0), s) };
+        let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, 0.0, s) };
+        let _: fn(&Body, &[[f64; 3]]) -> Result<Vec<usize>> = bead::edges_at;
+        let _: fn(&Body, usize) -> Result<Vec<[usize; 2]>> = bead::corners;
+        let _: fn(&Body, usize, Option<[usize; 2]>) -> Result<f64> = bead::angle;
+        let _: fn(&[&Body], &Meet) -> Result<Option<MeetRead>> = bead::meet_read;
+        let _: fn(&[&Body], &Meet) -> Result<Option<f64>> = bead::meet_angle;
+        let _: Option<([f64; 2], f64)> = bead::legs_and_throat(Size::Legs([1.0, 1.0]), 1.5, 0.0);
+        let _: Option<([f64; 2], f64)> = bead::legs_and_throat(Size::Legs([1.0, 1.0]), 1.5, BeadFace::Halves([0.1, -0.1]));
+        // Two joints 2 apart are two stretches; a third that closes the gap makes them one.
+        let joint = |a: f64, b: f64| JointRead { ends: [[a, 0.0, 0.0], [b, 0.0, 0.0]], length: b - a };
+        assert_eq!(bead::stretches(&[joint(0.0, 1.0), joint(3.0, 4.0)], 0.1), (2, 2.0));
+        assert_eq!(bead::stretches(&[joint(0.0, 1.0), joint(3.0, 4.0), joint(1.0, 3.0)], 0.1), (1, 4.0));
     }
 }
