@@ -11698,6 +11698,140 @@ fn two_parts_of_a_turn_read_as_one_split_wall_only_on_one_cylinder() {
     );
 }
 
+/// #32168 on balls of other sizes, as pockets and standing on the plate (the same section the
+/// other way up), their centre on the plate's face: a chamfer of the rim is refused at every
+/// size past the ball's radius `r`, where its line touches the ball at its foot there. Past it
+/// the line runs through the ball before it comes to the foot asked. Up to 1.41 r it built with
+/// another size than the one asked where the rim's two edges, split at the ball's seam, had
+/// offsets apart by the rounding of the ball's curvature: the rim was then measured on the
+/// straight section. Smaller ones have their closed form ([`sphere_on_plane_chamfer`]).
+#[test]
+fn a_chamfer_wider_than_the_ball_beside_its_rim_is_refused_at_every_size() {
+    all_fixes();
+    let mut built = Vec::new();
+    for r in [5.0, 30.0, 300.0] {
+        for (op, side) in NUB_AND_SOCKET {
+            let part = || {
+                let b = sphere_on_plate(r, 2, side, &[], op);
+                let edges = circle_edges(&b, r, 2, |_| true);
+                (b, edges)
+            };
+            let chamfer = |b: &Body, edges: &[usize], d: f64| {
+                let sizes = vec![d; edges.len()];
+                blend(b, Blend::Chamfer, edges, &sizes, &[], Corners::Filled)
+            };
+            let case = format!("ball of {r}, plate on {side}, {op:?}");
+            for d in [0.04, 0.5, 0.9].map(|x| x * r) {
+                let (b, edges) = part();
+                let before = volume(&b);
+                chamfer(&b, &edges, d).unwrap_or_else(|e| panic!("{case}, {d}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}, {d}");
+                let (change, want) = ((volume(&b) - before).abs(), sphere_on_plane_chamfer(r, d));
+                assert!(rel(change, want) < 1e-6, "{case}, {d}: {change} vs {want}");
+            }
+            for d in [1.01, 1.1, 1.2, 1.23, 1.3, 1.4, 1.41, 1.42, 1.7, 1.99, 2.1].map(|x| x * r) {
+                let (b, edges) = part();
+                let before = volume(&b);
+                match chamfer(&b, &edges, d) {
+                    // up to sqrt(2) r the solver finds no surface; past it there is no room
+                    Err(Error::BlendFailed { .. } | Error::NoRoom | Error::TooLarge { .. }) => {
+                        assert_eq!(volume(&b), before, "{case}, {d}: refused, yet changed");
+                    }
+                    other => built.push((case.clone(), d, other.map(|_| volume(&b) - before))),
+                }
+            }
+        }
+    }
+    assert!(built.is_empty(), "not refused: {built:?}");
+}
+
+/// #32168's table, on its part: a ball's pocket in the middle of a plate 60 x 60 x 20, its
+/// centre on the top. A chamfer of its rim takes off its closed form
+/// ([`sphere_on_plane_chamfer`]) up to the ball's radius and is refused past it; at the radius
+/// itself, where its line touches the ball at its foot, it is one or the other. In the app 6.2,
+/// 6.5, 7 and 7.05 on the ball of 5 took off 219.82, 234.18, 258.35 and 260.77, 4.2 on the ball
+/// of 3 took off 55.80, and 7 on a pocket that breaks out through the plate's side, its centre
+/// 2.5 from it, 162.31. This part's rim was refused there before too: whether its two edges'
+/// curvatures rounded apart depended on how the ball was made. The balls of 300 in the two tests
+/// beside this one are the ones that show it here.
+#[test]
+fn a_chamfer_of_a_balls_pocket_takes_off_what_was_asked_or_is_refused() {
+    all_fixes();
+    let pocket = |r: f64, side: f64| {
+        let plate = make_box([side - 60.0, -30.0, -20.0], [60.0, 60.0, 20.0]).unwrap();
+        let ball = solidcore_ops::make_sphere([0.0; 3], r).unwrap();
+        let b = solidcore_ops::boolean::boolean(plate, ball, solidcore_ops::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let edges = circle_edges(&b, r, 2, |p| p[0] < side);
+        (b, edges)
+    };
+    let mut wrong = Vec::new();
+    for (r, side, d) in [
+        (5.0, 30.0, 4.0),
+        (5.0, 30.0, 4.9),
+        (5.0, 30.0, 5.0),
+        (5.0, 30.0, 5.5),
+        (5.0, 30.0, 6.0),
+        (5.0, 30.0, 6.2),
+        (5.0, 30.0, 6.5),
+        (5.0, 30.0, 7.0),
+        (5.0, 30.0, 7.05),
+        (3.0, 30.0, 2.94),
+        (3.0, 30.0, 3.0),
+        (3.0, 30.0, 3.9),
+        (3.0, 30.0, 4.2),
+        (5.0, 2.5, 7.0),
+    ] {
+        let (b, edges) = pocket(r, side);
+        let before = volume(&b);
+        let sizes = vec![d; edges.len()];
+        match blend(&b, Blend::Chamfer, &edges, &sizes, &[], Corners::Filled) {
+            Ok(_) => {
+                let (off, want) = (before - volume(&b), sphere_on_plane_chamfer(r, d));
+                if d > r || rel(off, want) > 1e-6 {
+                    wrong.push((r, side, d, off));
+                }
+            }
+            Err(Error::BlendFailed { .. } | Error::NoRoom | Error::TooLarge { .. }) if d >= r => {
+                assert_eq!(volume(&b), before, "{r}, {side}, {d}: refused, yet changed");
+            }
+            Err(e) => panic!("{r}, {side}, {d}: {e:?}"),
+        }
+    }
+    assert!(wrong.is_empty(), "ball, side, asked, taken off: {wrong:?}");
+}
+
+/// The rim of a large ball's pocket or of a large ball on a plate, split at the ball's seam: both
+/// its edges take the offsets measured on the ball's curve, whatever its size. The ball's
+/// curvature was 1e-8 of itself apart between the two, the offsets of 240 on a ball of 300 then
+/// farther apart than the body's tolerance, and the whole rim was measured on the straight
+/// section: about half the closed form ([`sphere_on_plane_chamfer`]) was taken off, 25.69e6 of
+/// 51.08e6.
+#[test]
+fn a_chamfer_of_a_large_balls_rim_is_measured_along_the_ball() {
+    all_fixes();
+    for (r, d) in [
+        (100.0, 90.0),
+        (300.0, 150.0),
+        (300.0, 240.0),
+        (300.0, 290.0),
+    ] {
+        for (op, side) in NUB_AND_SOCKET {
+            let case = format!("ball of {r}, plate on {side}, {op:?}, {d}");
+            let b = sphere_on_plate(r, 2, side, &[], op);
+            let edges = circle_edges(&b, r, 2, |_| true);
+            let before = volume(&b);
+            let sizes = vec![d; edges.len()];
+            blend(&b, Blend::Chamfer, &edges, &sizes, &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let (change, want) = ((volume(&b) - before).abs(), sphere_on_plane_chamfer(r, d));
+            assert!(rel(change, want) < 1e-6, "{case}: {change} vs {want}");
+        }
+    }
+}
+
 /// What a chamfer `d` takes off the rim of a ball's socket of radius `r` centred in a plate's
 /// top face, `gap` from the plate's side: the socket's section is
 /// [`sphere_on_plane_chamfer`]'s, and what lies past the side is missing. At the depth `z` the
@@ -14250,6 +14384,114 @@ fn delete_fillet_chain_takes_a_hole_chamfer_off() {
     let (back, _) = Body::from_record(&removed.record, true).unwrap();
     let v = back.volume(1e-9).unwrap();
     let want = 6000.0 - 45.0 * PI;
+    assert!((v - want).abs() < 1e-6 * want, "{v} {want}");
+}
+
+/// A hole's chamfer left as a V groove round a plug joined back into the hole: the plug's side
+/// above the groove is a band from the chamfer's lower rail up to the top's plane, where the top
+/// and the plug's side meet. Taking the chamfer off runs the top on to the plug's top edge, so
+/// the band goes with it and the groove fills: the plain plate, 40 by 30 by 5.
+#[test]
+fn delete_fillet_chain_fills_a_chamfer_groove_round_a_plug() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let plate = make_box([0.0; 3], [40.0, 30.0, 5.0]).unwrap();
+    let pin = make_cylinder([20.0, 15.0, -1.0], 3.0, 7.0).unwrap();
+    let holed = solidcore_ops::boolean::boolean(plate, pin, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let edge = nearest_edge(&holed, [20.0, 18.0, 5.0]);
+    blend(
+        &holed,
+        Blend::Chamfer,
+        &[edge],
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let plug = make_cylinder([20.0, 15.0, 0.0], 3.0, 5.0).unwrap();
+    let plugged = solidcore_ops::boolean::boolean(holed, plug, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let (cone, order) = record_faces_where(&plugged, |s| matches!(s, S::Cone { .. }));
+    assert_eq!(cone.len(), 1, "{cone:?}");
+    let before = plugged.to_record().unwrap().0;
+    let widest =
+        |r: &solidcore_record::brep::Brep| r.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    let removed = blend::delete_fillet_chain(&plugged, &order, &cone)
+        .unwrap()
+        .expect("a removable ring chamfer");
+    // the chamfer and the band of the plug's side above the groove
+    assert_eq!(removed.record.faces.len(), before.faces.len() - 2);
+    let after = widest(&removed.record);
+    assert!(after <= widest(&before), "{after}");
+    let (back, _) = Body::from_record(&removed.record, true).unwrap();
+    let v = back.volume(1e-9).unwrap();
+    assert!((v - 6000.0).abs() < 1e-6 * 6000.0, "{v}");
+}
+
+/// Three open notches 7 mm apart through a block's side, their top arcs chamfered 1 mm so the
+/// chamfers meet in ridges, the middle notch filled by a plug joined back: the middle chamfer's
+/// groove has the plug's side for its other wall, a band from the chamfer up to the top's
+/// plane. Taking the chamfer off runs the top on to the plug's top edge and leaves the band
+/// with no area: it is the one face found, and removing both by extending their neighbours
+/// gives the body made without the middle chamfer.
+#[test]
+fn a_notch_chamfer_groove_round_a_plug_leaves_the_plug_side_with_no_area() {
+    use solidcore_ops::BooleanOp::{Intersect, Subtract, Union};
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let notched = |chamfered: &[f64]| {
+        let mut body = make_box([-20.0, -20.0, 0.0], [40.0, 20.0, 10.0]).unwrap();
+        for x in [-7.0, 0.0, 7.0] {
+            let pocket = make_cylinder([x, 0.5, 0.0], 3.0, 11.0).unwrap();
+            body = solidcore_ops::boolean::boolean(body, pocket, Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        // a 1 mm chamfer's cone, cut as a frustum so that its face is the exact cone
+        for &x in chamfered {
+            let sink = make_cone([x, 0.5, 9.0], 3.0, 5.0, 2.0).unwrap();
+            body = solidcore_ops::boolean::boolean(body, sink, Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        body
+    };
+    let plug = || {
+        let disc = make_cylinder([0.0, 0.5, 0.0], 3.0, 10.0).unwrap();
+        let half = make_box([-5.0, -5.0, 0.0], [10.0, 5.0, 10.0]).unwrap();
+        solidcore_ops::boolean::boolean(disc, half, Intersect)
+            .unwrap()
+            .unwrap()
+    };
+    let want = solidcore_ops::boolean::boolean(plug(), notched(&[-7.0, 7.0]), Union)
+        .unwrap()
+        .unwrap()
+        .volume(1e-9)
+        .unwrap();
+    let plugged = solidcore_ops::boolean::boolean(plug(), notched(&[-7.0, 0.0, 7.0]), Union)
+        .unwrap()
+        .unwrap();
+    let (record, order) = plugged.to_record().unwrap();
+    let at = |p: [f64; 3]| plugged.face_at(&order, p, 0.1).unwrap().unwrap();
+    let (cone, band, next) = (
+        at([0.0, -3.0, 9.5]),
+        at([0.0, -2.5, 9.8]),
+        at([7.0, -3.0, 9.5]),
+    );
+    assert!(matches!(record.faces[cone].surface, S::Cone { .. }));
+    assert!(matches!(record.faces[band].surface, S::Cylinder { .. }));
+    let left = |f: usize| solidcore_ops::trim::faces_left_without_area(&plugged, &order, &[f]);
+    assert_eq!(left(cone).unwrap(), [band]);
+    // the next chamfer's neighbours are the top and its notch's wall, which reaches the floor
+    assert!(left(next).unwrap().is_empty());
+    let (healed, _) =
+        solidcore_ops::trim::remove_extending_neighbours(&plugged, &order, &[cone, band])
+            .unwrap()
+            .expect("the neighbours close over the groove");
+    let v = healed.volume(1e-9).unwrap();
     assert!((v - want).abs() < 1e-6 * want, "{v} {want}");
 }
 
