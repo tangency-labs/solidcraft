@@ -158,6 +158,26 @@ fn mirror_of_a_mirrored_boss_makes_all_four_bosses() {
     assert!((got - (40.0 * 40.0 * 5.0 + 4.0 * 5.0 * 5.0 * 5.0)).abs() < 1e-6, "{measured}");
 }
 
+/// #32379 review: a Mirror of a Mirror carries by the bodies the inner one changes, not its
+/// participants. The hole at x = 20 names the plate (x = -100 to 100); the inner Mirror over YZ
+/// names another body as its participant, yet replay cuts its copy (x = -20) in the plate, as the
+/// hole names it. Only the other body is then moved +10. Mirrored over x = 30, the copy lands at
+/// x = 80. Before, the inner Mirror's participant set the carry, and the Move of the other body
+/// put the copy at x = 70.
+#[test]
+fn a_mirror_of_a_mirror_carries_by_the_bodies_its_sources_cut() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-100, 0, 0], "length": 200, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [300, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Other"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10, "participants": ["Plate"]}));
+    let hole = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.mirror", json!({"features": [hole], "plane": "YZ", "participants": ["Other"]}));
+    let inner = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["Other"], "translate": [10, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": [inner], "plane": {"origin": [30, 0, 0], "normal": [1, 0, 0]}}));
+    assert_eq!(hole_centres(&mut s), vec![[-20.0, 20.0], [20.0, 20.0], [80.0, 20.0]]);
+}
+
 /// The hole centres `inspect.holes` reports, sorted by x then y, rounded to 1e-6.
 fn hole_centres(s: &mut Session) -> Vec<[f64; 2]> {
     let report = run(s, "inspect.holes", json!({}));
@@ -374,10 +394,10 @@ fn a_mirror_of_a_mirrored_moved_copy_is_the_image_of_where_the_copy_is() {
 }
 
 /// #32379 review: an edited Pattern's markers follow only the Moves before it, as its replay does.
-/// The hole at x = -30 after the Move is patterned twice 30 mm along X (the copy at x = 0); a
-/// second body is then moved into a component, a body transfer later in the timeline. The edit's
+/// The hole at x = -30 after the Move is patterned twice 30 mm along X (the copy at x = 0); the
+/// plate itself is then moved into a component, a body transfer later in the timeline. The edit's
 /// markers stay at x = 0, where replay cuts the copy. Planned to the end of the timeline, the
-/// transfer turned the carry off and the marker was drawn at x = 50.
+/// transfer of the plate turns the carry off, and the marker would be drawn at x = 50.
 #[test]
 fn an_edited_patterns_markers_ignore_a_body_transfer_after_it() {
     let mut s = Session::default();
@@ -388,10 +408,9 @@ fn an_edited_patterns_markers_ignore_a_body_transfer_after_it() {
     run(&mut s, "solid.pattern.rectangular", p.clone());
     let pattern = s.doc.features.last().map(|f| f.id).unwrap();
     run(&mut s, "solid.box", json!({"corner": [300, 0, 0], "length": 10, "width": 10, "height": 10}));
-    let other = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
     run(&mut s, "component.create", json!({"name": "Part"}));
     run(&mut s, "component.activate", json!({"component": 0}));
-    run(&mut s, "component.move_bodies", json!({"bodies": [other], "component": "Part"}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Body1"], "component": "Part"}));
     let info = s.pattern_marker_info_for_edit("solid.pattern.rectangular", &p, Some(pattern)).unwrap();
     let mut xs: Vec<f64> = info.markers.iter().map(|m| (m.positions[0].x * 1e6).round() / 1e6).collect();
     xs.sort_by(f64::total_cmp);

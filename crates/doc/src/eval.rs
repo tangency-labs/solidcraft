@@ -27488,6 +27488,27 @@ fn copies_bodies_as_they_are(src: &Feature) -> bool {
         || matches!(&src.kind, FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } if !bodies.is_empty())
 }
 
+/// The bodies a Mirror or Pattern of features changes when it is replayed: each source's own, as
+/// [`copy_targets`] takes them (a source's targets before the copier's participants), and a
+/// nested copier's in turn. Empty for any other feature, and below eight levels of nesting.
+fn copied_scope(doc: &Document, st: &ModelState, src: &Feature, depth: usize) -> Vec<String> {
+    let ids = match &src.kind {
+        FeatureKind::Mirror { features, .. } | FeatureKind::Pattern { features, .. } => features,
+        _ => return Vec::new(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for g in ids.iter().filter_map(|id| doc.feature(id.0)) {
+        let inner = if depth < 8 { copied_scope(doc, st, g, depth + 1) } else { Vec::new() };
+        let names = if inner.is_empty() { copy_targets(st, src, g).1 } else { inner };
+        for n in names {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
 /// [`moves_since`] for the Moves after timeline index `from`, whatever the source: the motion
 /// they gave the bodies `src` acts on (its targets where it names any, as a cut does, else its
 /// participants), in `own`'s frame.
@@ -27527,10 +27548,15 @@ fn motion_after(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: 
         FeatureKind::Thread { target_bodies, .. } => target_bodies.iter().map(ToString::to_string).collect(),
         _ => Vec::new(),
     };
+    // A Mirror or Pattern of features acts on the bodies its sources change, as replay copies
+    // them, not on its own participants (#32379 review).
+    let copied = copied_scope(doc, st, src, 0);
     let scope = if !made.is_empty() {
         made
     } else if !named.is_empty() {
         named
+    } else if !copied.is_empty() {
+        copied
     } else if !targets.is_empty() {
         targets
     } else {
