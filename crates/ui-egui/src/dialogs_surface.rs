@@ -1620,6 +1620,13 @@ fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>) -> Option<S
     }
 }
 
+/// The frame body `name`'s own points are kept in, to where it is shown; `frame` (the feature's
+/// component's) when no body has that name.
+fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
+    let st = s.model.state();
+    s.doc.body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
+}
+
 /// The dialog for editing a surface feature.
 /// `frame` maps the feature's component frame to the world, for an axis stored as a line.
 pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
@@ -1985,10 +1992,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceExtend { edges, up_to, neighbours, .. } => {
+        FeatureKind::SurfaceExtend { body, edges, up_to, neighbours, picks_on_bodies, .. } => {
             // The dialog edits the edges, the distance or the plane, face or body they go up to, the
             // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
+            // Where a stored point on `name` is shown: kept in that body's frame (#32918), or in
+            // the feature's component frame as designs saved before it keep them.
+            let saved = |name: &str| if *picks_on_bodies { body_frame(s, name, frame) } else { *frame };
             if !*neighbours {
                 extra.insert("neighbours".into(), json!(false));
             }
@@ -2013,12 +2023,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 }
                 _ if to_pick.is_some() => {}
                 Some(ExtendTo::Face(t)) => {
-                    extra.insert("up_to".into(), json!({"body": t.body, "point": shown(&t.point)}));
+                    let at = solidcraft_engine::doc::apply_point(&saved(t.body.as_ref()), t.point.0);
+                    extra.insert("up_to".into(), json!({"body": t.body, "point": pt(at)}));
                 }
                 Some(ExtendTo::Plane(PlaneRef::Custom { plane })) => {
-                    // `surface.extend` takes world coordinates as a new Extend does; its
-                    // constructor moves the kept plane into the component's frame.
-                    extra.insert("up_to".into(), crate::dialogs::fixed_plane_value(frame, plane));
+                    // `surface.extend` takes world coordinates as a new Extend does, and puts the
+                    // kept plane back into the sheet's frame.
+                    extra.insert("up_to".into(), crate::dialogs::fixed_plane_value(&saved(body.as_ref()), plane));
                 }
                 Some(ExtendTo::Plane(PlaneRef::Origin { name })) => {
                     extra.insert("up_to".into(), json!(name));
@@ -2032,7 +2043,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             let k = Surf::simple_restore(kind)?;
             let mut ins = inputs(&k);
             if let Some(inp) = ins.first_mut() {
-                inp.items = edges.iter().filter_map(edge).collect();
+                // Each edge on the sheet, in its frame: not an edge of another body that lies at
+                // that point in its own.
+                inp.items = if *picks_on_bodies {
+                    edges.iter().filter_map(|p| crate::dialogs::edge_sel_on(s, Some(body.as_ref()), p.0)).collect()
+                } else {
+                    edges.iter().filter_map(edge).collect()
+                };
             }
             if matches!(k, Surf::Extend { to_object: true, .. }) {
                 let mut active = 0;

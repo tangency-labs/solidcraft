@@ -4188,10 +4188,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved extensions up to a body or face, in a design with placed components, stopped at
         // the target's modelled place rather than where it is shown (#31347): they rebuild once.
         "extend-up-to-shown-31347".hash(&mut h);
-        // Saved by 0.64 and 0.65, they also read their edge picks in the feature's component
-        // frame, where the sheet was shown; the picks are now on the sheet in its own frame
-        // (#32918), so these rebuild once more, and may need their edges picked again.
-        "extend-picks-on-the-sheet-32918".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SurfaceExtend { picks_on_bodies: false, .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
+        // Saved extensions in a design with placed components read their points, kept in the
+        // feature's component frame, on a sheet in another component where it is modelled
+        // (#32918): they now take them into the sheet's frame first, and rebuild once.
+        "extend-picks-read-where-saved-32918".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::Thicken { operation, .. } if *operation != Operation::NewBody)
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())

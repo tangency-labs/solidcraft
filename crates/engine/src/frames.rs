@@ -73,7 +73,8 @@ enum K {
     /// sheet's frame (#32918): a plane, as [`K::Plane`] (into the frame of the first pick, the
     /// sheet's edge); a face `{body, point}`, the point a pick on that body, into its own frame
     /// (the extension moves the body into the sheet's frame itself); a whole body `{body}`, by its
-    /// own name. `"bounds"` and `"each_other"` stay: they are no plane names.
+    /// own name, neither of them a further placement of its part (refused: it would be read at
+    /// the first). `"bounds"` and `"each_other"` stay: they are no plane names.
     UpTo,
     /// A body name, or a list of them.
     Body,
@@ -1184,6 +1185,16 @@ impl Mapper<'_> {
             _ => return self.limit(v, body),
         };
         let target = o.get("body").and_then(Value::as_str)?.to_string();
+        // The extension reads the target where it is shown from the sheet, through their
+        // components' placements: a further placement of either (`Stop (Part:2)`) would be read
+        // at its component's first one.
+        let further = |m: &Self, name: &str| m.f.bodies(m.s).iter().any(|(world, own, _)| world == name && own != name);
+        if further(self, &target) || body.is_some_and(|sheet| further(self, sheet)) {
+            refuse(
+                "a surface extends up to a body or face only between the first placements of their parts: pick the sheet and the target on those, or extend by a distance or up to a plane",
+            );
+            return None;
+        }
         if o.get("point").is_some_and(|p| !p.is_null()) {
             // A pick on the target's face: into the target's frame, its name the component's own.
             return self.picks(v, Some(&target));
@@ -1675,7 +1686,7 @@ fn kept_picks<'a>(id: &str, params: &'a Value, out: &mut Vec<KeptPick<'a>>) {
     let body = given.get("body").and_then(Value::as_str);
     for (key, value) in given {
         match keys.iter().find(|(k, _)| *k == key.as_str()).map(|(_, kind)| *kind) {
-            Some(Pick | Picks | ToolFace | Plane | Body | HerePlane) => {}
+            Some(Pick | Picks | ToolFace | Plane | UpTo | Body | HerePlane) => {}
             Some(Here) if id.starts_with("sketch.") => match vec3(value) {
                 // A bare point is the pick itself, on the body the command names beside it.
                 Some(p) => out.push((p, body)),

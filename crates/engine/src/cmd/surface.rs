@@ -1298,6 +1298,8 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             neighbours,
             stays_surface: stays_surface(p, cmd)?,
             extend_target,
+            // `frames` put the picks on their bodies (its `surface.extend` row).
+            picks_on_bodies: true,
         },
     )
 }
@@ -6311,10 +6313,10 @@ mod tests {
         assert!((area(&s, "Sheet") - 200.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
     }
 
-    /// The sheet in a moved part and the extension made with the root active: the sheet and the
-    /// block it grows up to are read in the root's frame, where the part's sheet is shown at
-    /// x -5…5 and the block's near face at x = 15, and the extended sheet goes back into its
-    /// part's frame (0…20, area 200). The pick on the sheet's edge is where it is shown.
+    /// The sheet in a moved part and the extension made with the root active: the pick on the
+    /// sheet's edge is made where it is shown (x = 5) and kept on the sheet in its own frame
+    /// (x = 10); the block is read where it is shown from the sheet (its near face at the sheet's
+    /// own x = 20), and the sheet is extended in its part's frame (0…20, area 200).
     #[test]
     fn extend_up_to_a_body_reads_a_sheet_in_a_moved_part_where_it_is_shown() {
         let mut s = Session::default();
@@ -6388,7 +6390,8 @@ mod tests {
 
     /// The extended sheet's area and box in its own frame.
     fn own_area_and_box(s: &Session, name: &str) -> (f64, solidcraft_geom::Aabb3) {
-        let body = &s.model.state().body(name).unwrap_or_else(|| panic!("no body {name}")).body;
+        let st = s.model.state();
+        let body = &st.body(name).unwrap_or_else(|| panic!("no body {name}")).body;
         let m = solidcraft_kernel::measure(body).unwrap();
         (m.area, m.bbox)
     }
@@ -6584,6 +6587,81 @@ mod tests {
         run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.extend", "params": params}));
         let (got, b) = own_area_and_box(&s, "Sheet");
         assert!((got - 7200.0).abs() < 1e-6 && (b.max.x - 120.0).abs() < 1e-6, "{got} {b:?}");
+    }
+
+    /// Extensions saved before #32918 keep their points in the frame of the feature's component
+    /// (they save no `picks_on_bodies`), and are read there. The root's 10 x 10 sheet up to the
+    /// face of a block modelled at x = 15…20 in StopPart moved 5 mm along x, the face picked where
+    /// it is shown, (20, 5, 0): it grows to the block's near face, 200, not to its far face at its
+    /// own x = 20 (250). The sheet in SheetPart moved 5 mm back, extended from the root up to a
+    /// root block at x = 15, its edge picked where it is shown, (5, 5, 0): 200, the sheet kept at
+    /// 0…20 in its part's frame.
+    #[test]
+    fn an_extension_saved_with_its_points_in_its_components_frame_reads_them_there() {
+        fn saved_before(s: &Session, edit: &dyn Fn(&mut serde_json::Map<String, Value>)) -> Session {
+            fn find(v: &mut Value, edit: &dyn Fn(&mut serde_json::Map<String, Value>)) -> bool {
+                if let Value::Object(o) = v
+                    && o.remove("picks_on_bodies").is_some()
+                {
+                    edit(o);
+                    return true;
+                }
+                match v {
+                    Value::Object(o) => o.values_mut().any(|x| find(x, edit)),
+                    Value::Array(a) => a.iter_mut().any(|x| find(x, edit)),
+                    _ => false,
+                }
+            }
+            let mut v: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+            assert!(find(&mut v, edit), "no extension saved with its points on their bodies");
+            Session::new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap())
+        }
+        let mut s = Session::default();
+        square_sheet(&mut s);
+        run(&mut s, "component.create", json!({"name": "StopPart", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [15, -5, -5], "length": 5, "width": 20, "height": 10, "body_name": "Stop"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "StopPart:1", "space": "world", "translate": [5, 0, 0]}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"body": "Stop", "point": [20, 5, 0]}}));
+        assert!((area(&s, "Sheet") - 200.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        let old = saved_before(&s, &|o| {
+            assert!(o["up_to"].get("point").is_some(), "{o:?}");
+            o["up_to"]["point"] = json!([20.0, 5.0, 0.0]);
+        });
+        assert!((area(&old, "Sheet") - 200.0).abs() < 1e-6, "the face read where it was picked: {}", area(&old, "Sheet"));
+
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "SheetPart", "grounded": false}));
+        square_sheet(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "solid.box", json!({"corner": [15, -5, -5], "length": 5, "width": 20, "height": 10, "body_name": "Stop"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "SheetPart:1", "space": "world", "translate": [-5, 0, 0]}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[5, 5, 0]], "up_to": {"body": "Stop"}}));
+        let old = saved_before(&s, &|o| {
+            o["edges"] = json!([[5.0, 5.0, 0.0]]);
+        });
+        assert!((area(&old, "Sheet") - 200.0).abs() < 1e-6, "the edge read where it was picked: {}", area(&old, "Sheet"));
+        let own = old.model.state().body("Sheet").unwrap().body.outline_bounds();
+        assert!(own.min.x.abs() < 1e-6 && (own.max.x - 20.0).abs() < 1e-6, "kept in the part's frame: {own:?}");
+    }
+
+    /// An extension up to a body or face between further placements of parts is refused: it
+    /// would be read at the parts' first placements (#32918). Up to a distance it builds.
+    #[test]
+    fn extend_up_to_a_further_placement_is_refused() {
+        let mut s = Session::default();
+        square_sheet(&mut s);
+        run(&mut s, "component.create", json!({"name": "StopPart", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [15, -5, -5], "length": 5, "width": 20, "height": 10, "body_name": "Stop"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": "StopPart", "translate": [0, 40, 0]}));
+        let further = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).find(|n| n.starts_with("Stop (")).expect("a further placement");
+        let before = s.doc.to_json();
+        let e = s.execute("surface.extend", &json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"body": further}})).unwrap_err().to_string();
+        assert!(e.contains("first placements"), "{e}");
+        assert_eq!(s.doc.to_json(), before);
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"body": "Stop"}}));
+        assert!((area(&s, "Sheet") - 150.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
     }
 
     /// `surface-extend-moved-part-0.62.0.sc`: the sheet of
