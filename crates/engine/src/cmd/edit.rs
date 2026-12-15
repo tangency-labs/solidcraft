@@ -1931,7 +1931,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
             o.remove(*k);
         }
         for (k, why) in heavy_fields(&f.kind) {
-            if o.remove(*k).is_some() || taken_out(*k) {
+            if o.remove(*k).is_some() || taken_out(k) {
                 omitted.push(OmittedField { field: k.to_string(), what: why.to_string() });
             }
         }
