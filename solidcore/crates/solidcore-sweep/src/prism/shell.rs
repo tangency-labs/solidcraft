@@ -56,7 +56,7 @@ pub fn prism_shell(
     wall: f64,
 ) -> crate::Result<Option<Brep>> {
     let &[open] = open else { return Ok(None) };
-    if !(wall.is_finite() && wall > 0.0) || !is_manifold_solid(b)? {
+    if !wall.is_finite() || wall <= 0.0 || !is_manifold_solid(b)? {
         return Ok(None);
     }
     let Some(frame) = frame_of(b, open)? else {
@@ -69,7 +69,7 @@ pub fn prism_shell(
     if !s.region.holes.is_empty()
         || s.region.outer.segs.is_empty()
         || s.region.outer.segs.len() > MAX_SEGMENTS
-        || !(wall < s.hi - s.lo - tol)
+        || wall.partial_cmp(&(s.hi - s.lo - tol)) != Some(std::cmp::Ordering::Less)
     {
         return Ok(None);
     }
