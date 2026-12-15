@@ -13,6 +13,16 @@ pub struct Ticket {
     writes_file: AtomicBool,
     /// Tells its worker to stop: set by the window when it hands the request to one.
     stopper: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// How far the work on it is, as whoever does it last said (`control.pending` reports it).
+    progress: Mutex<Option<Progress>>,
+}
+
+/// How far the work on a request is, in its own unit; without `total` its size is unknown.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Progress {
+    pub done: f64,
+    pub total: Option<f64>,
+    pub message: Option<String>,
 }
 
 impl std::fmt::Debug for Ticket {
@@ -29,6 +39,8 @@ const RUNNING: u8 = 1;
 /// Computing off the window thread.
 const COMPUTING: u8 = 2;
 const CANCELLED: u8 = 3;
+/// Handed to another program that answers it (a docked app): asked to stop, it still answers.
+const DELEGATED: u8 = 4;
 
 /// What [`Ticket::cancel`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,12 +54,18 @@ pub enum Cancel {
     Running,
     /// It was cancelled or stopped before.
     Already,
+    /// Another program does it: it was asked to stop, and its answer says whether it did.
+    Asked,
 }
 
 impl Ticket {
     /// Cancel the request, unless it already runs on the window thread.
     pub fn cancel(&self) -> Cancel {
         let mut state = self.state.load(Ordering::Acquire);
+        if state == DELEGATED {
+            self.stop_worker();
+            return Cancel::Asked;
+        }
         loop {
             let done = match state {
                 WAITING => Cancel::Removed,
@@ -81,6 +99,22 @@ impl Ticket {
         if self.is_cancelled() {
             self.stop_worker();
         }
+    }
+
+    /// The window hands it to another program, which answers it; `stop` asks that program to stop.
+    pub fn delegated(&self, stop: impl Fn() + Send + Sync + 'static) {
+        *self.stopper.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(stop));
+        self.state.store(DELEGATED, Ordering::Release);
+    }
+
+    /// Whoever does the work says how far it is.
+    pub fn report(&self, progress: Progress) {
+        *self.progress.lock().unwrap_or_else(PoisonError::into_inner) = Some(progress);
+    }
+
+    /// How far the work is, as last reported.
+    pub fn progress(&self) -> Option<Progress> {
+        self.progress.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The window hands it to a worker (`writes_file`: an export on a copy).

@@ -676,6 +676,11 @@ connection`. What happens depends on where the request is:
   and `control.pending` gets its result.
 - **Finished**: its reply comes back as `control.pending` gives it (`done: true, reply`), with
   `cancelled: null`.
+- **Done by another program** (an app docked in the window, which answers it later): that
+  program is asked to stop, `"outcome": "asked"`, and the request stays pending until it answers;
+  its reply says whether it stopped. While it runs, `control.pending` carries the program's own
+  `progress: {done, total?, message?}`, and the window shows it as an operation, whose Stop asks
+  the same.
 
 With nothing outstanding the reply is `{"cancelled": null, "note": "nothing to cancel: …"}`.
 After a request is cancelled or stopped the connection is free at once (`control.pending` says
