@@ -551,6 +551,30 @@ fn the_centre_option_is_refused_for_another_rule() {
     assert!(s.doc.assembly.joints.is_empty(), "nothing was made");
 }
 
+/// The centre option takes a mate between two planar faces and nothing else: a mate to a datum
+/// plane has no second face centre to meet, so it is refused rather than saved to do nothing, in
+/// create and in edit (#14939).
+#[test]
+fn the_centre_option_is_refused_unless_both_sides_are_planar_faces() {
+    let mut s = plate_and_block_beside();
+    let plane = json!({"occurrence": "Plate", "plane": "XY"});
+    let bottom = json!({"occurrence": "Block", "face": [140, 50, 50]});
+    for given in [true, false] {
+        let p = json!({"type": "mate", "a": plane.clone(), "b": bottom.clone(), "center_faces": given});
+        let e = s.execute("assembly.constraint.create", &p).expect_err(&p.to_string()).to_string();
+        assert!(e.contains("takes a mate between two planar faces"), "{p}: {e}");
+    }
+    assert!(s.doc.assembly.joints.is_empty(), "nothing was made");
+    // The same mate without the option, then the option asked for it: refused again, and the mate
+    // keeps no option.
+    let r = constrain(&mut s, "mate", plane.clone(), bottom.clone(), json!({}));
+    assert!(clean(&r), "{r}");
+    let p = json!({"constraint": "Mate1", "center_faces": true});
+    let e = s.execute("assembly.constraint.edit", &p).expect_err(&p.to_string()).to_string();
+    assert!(e.contains("takes a mate between two planar faces"), "{p}: {e}");
+    assert!(!s.doc.assembly.joints[0].center_faces, "the mate has no option");
+}
+
 /// The design of `plate_and_block_beside` with a mate, saved as an older build saved it: the
 /// format number before this change and no list of the changes it has, so the format steps that
 /// are pending run as it opens.

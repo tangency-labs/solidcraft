@@ -184,6 +184,24 @@ fn a_mate_has_a_centre_to_centre_option() {
     form(&mut app).rule = Some(Constraint::Distance);
     let (text, _) = shown(&mut app);
     assert!(!text.iter().any(|t| t == option), "{text:?}");
+    // Neither has a mate to a datum plane: the option is not shown, and none is sent.
+    let mut app = plate_and_block();
+    app.start("assembly.constraint.create");
+    let mut d = app.dialog.take().unwrap();
+    d.active = 0;
+    d.pick(&app.session, Sel::Plane { name: "Plate:1/XY".into(), feature: None });
+    d.active = 1;
+    let pick = face(&app, Vec3::new(31.0, 41.0, 50.0));
+    d.pick(&app.session, pick);
+    app.dialog = Some(d);
+    let (text, _) = shown(&mut app);
+    assert_eq!(form(&mut app).rule, Some(Constraint::Mate), "{text:?}");
+    assert!(text.iter().any(|t| t == label(Constraint::Mate)), "{text:?}");
+    assert!(!text.iter().any(|t| t == option), "{text:?}");
+    let d = app.dialog.as_ref().unwrap();
+    let c = apply_commands(&app, d).unwrap();
+    assert_eq!(c[0].1["type"], "mate", "{}", c[0].1);
+    assert!(c[0].1.get("center_faces").is_none(), "{}", c[0].1);
 }
 
 /// The status line reads the preview's reply while a rule is previewed, and the saved design
