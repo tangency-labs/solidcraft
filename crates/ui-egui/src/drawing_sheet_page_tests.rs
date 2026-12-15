@@ -5784,6 +5784,66 @@ fn parts_list_tool_snaps_to_the_border_corner() {
     assert!((x - at.x).abs() < 1e-9 && (y - at.y).abs() < 1e-9, "{corner:?}: {outline:?} against {at:?}");
 }
 
+/// A dragged table snaps by the placing tool's rule: a parts list or a revision table dragged in the
+/// middle of the sheet follows the pointer, and one let go a little short of a corner of the drawing
+/// border lies in that corner, its two sides on the border's. One undo step for each drag.
+#[test]
+fn a_dragged_table_snaps_into_the_drawing_borders_corner() {
+    for kind in ["parts_list", "revision"] {
+        let mut h = assembly_sheet();
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+        let sheet = drawing.sheets.iter().find(|sheet| Some(sheet.id) == active_sheet(&h.app)).unwrap().clone();
+        let border = sheet.border.as_ref().unwrap().layout(&sheet.sheet).unwrap().drawing_border;
+        let middle = [(border.min.x + border.max.x) * 0.5, (border.min.y + border.max.y) * 0.5];
+        let set = json!({"place": {"at": middle}});
+        let added =
+            h.app.run("drawing.table.add", json!({"sheet": solidcraft_engine::doc::ids::encode(sheet.id), "kind": kind, "set": set})).unwrap();
+        let table = added["table"].as_str().unwrap().to_string();
+        settle(&mut h);
+        // [left, bottom, right, top]
+        let outline = |h: &mut Harness| -> Vec<f64> {
+            let inspected = h.app.run("drawing.table.inspect", json!({"table": table})).unwrap();
+            inspected["outline_mm"].as_array().unwrap().iter().map(number).collect()
+        };
+        let drag = |h: &mut Harness, grab: Vec2, by: Vec2| {
+            let undo = h.app.session.undo.len();
+            h.step(&json!({"drag": [on_screen(grab.x, grab.y), on_screen(grab.x + by.x, grab.y + by.y)], "steps": 6})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.session.undo.len(), undo + 1, "{kind}: one undo step for the drag");
+        };
+        let before = outline(&mut h);
+        let grab = Vec2::new((before[0] + before[2]) * 0.5, (before[1] + before[3]) * 0.5);
+        let (_, per_point) = paper_point(&mut h, grab);
+
+        let by = Vec2::new(7.25, -5.5);
+        drag(&mut h, grab, by);
+        let followed = outline(&mut h);
+        assert!((followed[0] - (before[0] + by.x)).abs() < per_point && (followed[3] - (before[3] + by.y)).abs() < per_point, "{kind}: {followed:?}");
+
+        // Let go a third of the snap band short of a corner the panels leave free.
+        let short = 4.0 * per_point;
+        let grab = grab + by;
+        let corners = [
+            ([border.min.x + short - followed[0], border.max.y - short - followed[3]], [0, 3], [border.min.x, border.max.y]),
+            ([border.max.x - short - followed[2], border.max.y - short - followed[3]], [2, 3], [border.max.x, border.max.y]),
+            ([border.min.x + short - followed[0], border.min.y + short - followed[1]], [0, 1], [border.min.x, border.min.y]),
+            ([border.max.x - short - followed[2], border.min.y + short - followed[1]], [2, 1], [border.max.x, border.min.y]),
+        ];
+        let (by, sides, at) = corners
+            .into_iter()
+            .map(|(by, sides, at)| (Vec2::new(by[0], by[1]), sides, at))
+            .find(|(by, ..)| {
+                let release = on_screen(grab.x + by.x, grab.y + by.y);
+                !crate::shell::covered(&h.app, pos2(release[0], release[1]))
+            })
+            .unwrap();
+        drag(&mut h, grab, by);
+        let snapped = outline(&mut h);
+        let [x, y] = sides;
+        assert!((snapped[x] - at[0]).abs() < 1e-9 && (snapped[y] - at[1]).abs() < 1e-9, "{kind}: {snapped:?} into {at:?}");
+    }
+}
+
 /// The panel's heading, row height, shown columns and widths go in with one Apply, as one undo step;
 /// the column only its editor reads stays. OK with nothing changed and Cancel add no step. An undo
 /// while the panel is open is what the panel then shows.

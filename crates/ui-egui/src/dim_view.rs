@@ -1670,6 +1670,16 @@ struct Drag {
     depth: usize,
     press: Vec2,
     moved: Vec2,
+    snap: Option<TableSnap>,
+}
+
+/// A dragged table's snap: the lines it snaps to and its box when the drag began, both worked out
+/// once ([`snap_drag`]), so each step is a few comparisons and nothing on the sheet is rebuilt.
+#[derive(Clone, Debug)]
+struct TableSnap {
+    lines: cad_geom::EdgeSnap,
+    moving: cad_geom::Aabb2,
+    reach: f64,
 }
 
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
@@ -1697,7 +1707,17 @@ pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, pres
     if items.is_empty() {
         return;
     }
-    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO }));
+    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO, snap: None }));
+}
+
+/// Snap the drag just begun, of a table whose box is `moving`, onto `lines` (the drawing border's
+/// inside, the title block, the other tables), within `reach` millimetres.
+pub(crate) fn snap_drag(lines: cad_geom::EdgeSnap, moving: cad_geom::Aabb2, reach: f64) {
+    DRAG.with(|g| {
+        if let Some(drag) = g.borrow_mut().as_mut() {
+            drag.snap = Some(TableSnap { lines, moving, reach });
+        }
+    });
 }
 
 /// Is a dimension text being dragged?
@@ -1715,6 +1735,7 @@ pub(crate) fn dragged() -> Option<Dragged> {
 pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let Some(drag) = DRAG.with(|g| g.borrow().clone()) else { return };
     let by = to - drag.press;
+    let by = drag.snap.as_ref().map_or(by, |s| s.lines.snap(s.moving, by, s.reach).by);
     let encode = solidcraft_engine::doc::ids::encode;
     let (mut objects, mut labels) = (Vec::new(), Vec::new());
     for (item, from) in &drag.items {

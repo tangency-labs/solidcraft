@@ -163,7 +163,7 @@ impl Extend<Vec2> for Aabb2 {
 
 /// The lines a box's edges snap to: the x and y of every target box's sides (a drawing border's
 /// inside, a title block, the other tables), gathered once, at a drag's start, so each step of the
-/// drag is a few comparisons ([`EdgeSnap::shift`]).
+/// drag is a few comparisons ([`EdgeSnap::snap`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EdgeSnap {
     xs: Vec<f64>,
@@ -184,30 +184,48 @@ impl EdgeSnap {
         snap
     }
 
-    /// How far to move `moving` so that, on each axis, its side nearest a target line lies on that
-    /// line, when within `reach`; 0 on an axis with none in reach. A box snapped on both axes sits in
-    /// a corner. Nothing moves for an empty box, a box that isn't finite, or a `reach` that is
-    /// negative or not a number.
+    /// The way to move `moving` when the pointer has gone `by`: on each axis, the side of the moved box
+    /// nearest a target line goes onto that line, when it is within `reach`; an axis with none in
+    /// reach keeps the pointer's way. Nothing snaps for an empty box, a box or way that isn't
+    /// finite, or a `reach` that is negative or not a number.
     #[must_use]
-    pub fn shift(&self, moving: Aabb2, reach: f64) -> Vec2 {
+    pub fn snap(&self, moving: Aabb2, by: Vec2, reach: f64) -> Snapped {
+        let free = Snapped {
+            by,
+            lines: [None, None],
+        };
         // Written so a NaN reach fails: only a sound reach snaps.
-        if moving.is_empty() || !(moving.min.is_finite() && moving.max.is_finite() && reach >= 0.0)
+        if moving.is_empty()
+            || !(moving.min.is_finite() && moving.max.is_finite() && by.is_finite() && reach >= 0.0)
         {
-            return Vec2::ZERO;
+            return free;
         }
+        // On one axis: the line nearest either moved side, within reach, and how far past the
+        // pointer's way that side has to go to lie on it.
         let axis = |lines: &[f64], low: f64, high: f64| {
             lines
                 .iter()
-                .flat_map(|&line| [line - low, line - high])
-                .filter(|d| d.abs() <= reach)
-                .min_by(|a, b| a.abs().total_cmp(&b.abs()))
-                .unwrap_or(0.0)
+                .flat_map(|&line| [(line, line - low), (line, line - high)])
+                .filter(|(_, d)| d.abs() <= reach)
+                .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
         };
-        Vec2::new(
-            axis(&self.xs, moving.min.x, moving.max.x),
-            axis(&self.ys, moving.min.y, moving.max.y),
-        )
+        let x = axis(&self.xs, moving.min.x + by.x, moving.max.x + by.x);
+        let y = axis(&self.ys, moving.min.y + by.y, moving.max.y + by.y);
+        Snapped {
+            by: Vec2::new(by.x + x.map_or(0.0, |s| s.1), by.y + y.map_or(0.0, |s| s.1)),
+            lines: [x.map(|s| s.0), y.map(|s| s.0)],
+        }
     }
+}
+
+/// A box's way after [`EdgeSnap::snap`]: `by`, and the target line each axis lies on (`[x, y]`),
+/// `None` on an axis that stayed free. Both snapped: the box sits in a corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Snapped {
+    /// The way to move the box: the pointer's way, plus what puts its sides on the lines.
+    pub by: Vec2,
+    /// The target line its side lies on, across x then y.
+    pub lines: [Option<f64>; 2],
 }
 
 #[cfg(test)]
@@ -222,81 +240,101 @@ mod tests {
     }
 
     /// A table near a border's inside corner moves into the corner: its left side onto the border's
-    /// left, its top onto the border's top. Farther than the reach on an axis, that axis stays.
+    /// left, its top onto the border's top. Farther than the reach on an axis, that axis keeps the
+    /// pointer's way.
     #[test]
     fn a_box_snaps_its_nearest_sides_onto_the_target_lines() {
         let border = boxed([10.0, 10.0], [400.0, 287.0]);
         let snap = EdgeSnap::new([border]);
         let table = boxed([12.0, 250.0], [100.0, 285.5]);
+        let corner = snap.snap(table, Vec2::ZERO, 3.0);
+        assert_eq!(corner.by, Vec2::new(-2.0, 1.5), "into the top-left corner");
         assert_eq!(
-            snap.shift(table, 3.0),
-            Vec2::new(-2.0, 1.5),
-            "into the top-left corner"
+            corner.lines,
+            [Some(10.0), Some(287.0)],
+            "on the border's left and top"
         );
+        let free = snap.snap(table, Vec2::ZERO, 1.0);
         assert_eq!(
-            snap.shift(table, 1.0),
-            Vec2::ZERO,
+            (free.by, free.lines),
+            (Vec2::ZERO, [None, None]),
             "both sides beyond the reach"
         );
+        // A drag: the pointer's way first, then the snap from where that leaves the box.
+        let dragged = snap.snap(table, Vec2::new(-40.0, 3.0), 3.0);
+        assert_eq!(
+            dragged.by,
+            Vec2::new(-40.0, 1.5),
+            "x free 30 mm off the left, y back onto the top"
+        );
+        assert_eq!(dragged.lines, [None, Some(287.0)]);
         let middle = boxed([150.0, 100.0], [250.0, 140.0]);
-        assert_eq!(snap.shift(middle, 3.0), Vec2::ZERO, "nowhere near a line");
+        assert_eq!(
+            snap.snap(middle, Vec2::ZERO, 3.0).lines,
+            [None, None],
+            "nowhere near a line"
+        );
         // Two lines in reach on one axis: the nearer wins.
         let two = EdgeSnap::new([border, boxed([103.0, 0.0], [200.0, 5.0])]);
         assert_eq!(
-            two.shift(table, 3.0).x,
-            -2.0,
+            two.snap(table, Vec2::ZERO, 3.0).lines[0],
+            Some(10.0),
             "the border's left 2 mm off beats the other's left 3 mm off"
         );
         let near_other = boxed([12.0, 250.0], [102.0, 285.5]);
+        let right = two.snap(near_other, Vec2::ZERO, 3.0);
         assert_eq!(
-            two.shift(near_other, 3.0).x,
-            1.0,
+            (right.by.x, right.lines[0]),
+            (1.0, Some(103.0)),
             "its right side 1 mm short of the other's left"
         );
     }
 
-    /// Hostile and empty input moves nothing and never panics.
+    /// Hostile and empty input snaps nothing, keeps the pointer's way and never panics.
     #[test]
-    fn a_snap_with_no_sound_input_moves_nothing() {
+    fn a_snap_with_no_sound_input_keeps_the_pointers_way() {
         let border = boxed([0.0, 0.0], [100.0, 100.0]);
         let table = boxed([1.0, 1.0], [20.0, 10.0]);
+        let by = Vec2::new(0.5, -0.25);
+        let free = Snapped {
+            by,
+            lines: [None, None],
+        };
+        assert_eq!(EdgeSnap::new([]).snap(table, by, 5.0), free, "no targets");
         assert_eq!(
-            EdgeSnap::new([]).shift(table, 5.0),
-            Vec2::ZERO,
-            "no targets"
-        );
-        assert_eq!(
-            EdgeSnap::new([Aabb2::EMPTY]).shift(table, 5.0),
-            Vec2::ZERO,
+            EdgeSnap::new([Aabb2::EMPTY]).snap(table, by, 5.0),
+            free,
             "an empty target"
         );
         assert_eq!(
-            EdgeSnap::new([boxed([f64::NAN, 0.0], [1.0, 1.0])]).shift(table, 5.0),
-            Vec2::ZERO,
+            EdgeSnap::new([boxed([f64::NAN, 0.0], [1.0, 1.0])]).snap(table, by, 5.0),
+            free,
             "a target that isn't finite"
         );
         let snap = EdgeSnap::new([border]);
-        assert_eq!(snap.shift(Aabb2::EMPTY, 5.0), Vec2::ZERO, "an empty box");
+        assert_eq!(snap.snap(Aabb2::EMPTY, by, 5.0), free, "an empty box");
         assert_eq!(
-            snap.shift(boxed([f64::INFINITY, 1.0], [2.0, 2.0]), 5.0),
-            Vec2::ZERO,
+            snap.snap(boxed([f64::INFINITY, 1.0], [2.0, 2.0]), by, 5.0),
+            free,
             "a box that isn't finite"
         );
+        let nan = snap.snap(table, Vec2::new(f64::NAN, 0.0), 5.0);
+        assert_eq!(nan.lines, [None, None], "a way that isn't finite");
         for reach in [-1.0, f64::NAN] {
-            assert_eq!(snap.shift(table, reach), Vec2::ZERO, "reach {reach}");
+            assert_eq!(snap.snap(table, by, reach), free, "reach {reach}");
         }
         assert_eq!(
-            snap.shift(table, 0.0),
-            Vec2::ZERO,
+            snap.snap(table, Vec2::ZERO, 0.0).lines,
+            [None, None],
             "a zero reach snaps only what already touches"
         );
+        let touching = snap.snap(boxed([0.0, 0.0], [20.0, 10.0]), Vec2::ZERO, 0.0);
         assert_eq!(
-            snap.shift(boxed([0.0, 0.0], [20.0, 10.0]), 0.0),
-            Vec2::ZERO,
+            (touching.by, touching.lines),
+            (Vec2::ZERO, [Some(0.0), Some(0.0)]),
             "already in the corner"
         );
     }
-
     /// A point's distance from a box: 0 inside and on the sides, straight across beside a side,
     /// to the corner off a corner; +∞ from an empty box or for a point that is not finite.
     #[test]

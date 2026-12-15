@@ -288,6 +288,18 @@ impl Canvas<'_> {
         Sheet { drawing: self.drawing, objects: self.objects, cuts: self.cuts, balloons: self.balloons, stale: self.stale }
     }
 
+    /// When `object` is a table, snap the drag just begun from it onto the drawing border's inside,
+    /// the title block and the other tables, by the placing tool's rule and band. The targets are
+    /// worked out once, here, from the boxes the sheet already drew ([`crate::dim_view::snap_drag`]).
+    fn snap_table(&self, object: u64) {
+        let Some(moving) = self.objects.iter().find(|o| o.object == object && o.kind.is_table()).map(|o| o.bounds_mm) else { return };
+        let space = self.drawing.sheets.iter().find(|record| record.id == self.sheet).and_then(|record| record.drawing_space().ok());
+        let others =
+            self.objects.iter().filter(|o| o.object != object && (o.kind == ObjectKind::TitleBlock || o.kind.is_table())).map(|o| o.bounds_mm);
+        let lines = cad_geom::EdgeSnap::new(space.into_iter().chain(others));
+        crate::dim_view::snap_drag(lines, moving, super::TABLE_SNAP_BAND / self.at.scale);
+    }
+
     /// Whether the press that starts this drag is on something placed on the sheet other than a
     /// detail's outline: a note, a dimension, a table, a view's label.
     fn placed_annotation(&self, app: &SolveApp) -> bool {
@@ -359,6 +371,7 @@ impl Canvas<'_> {
                 crate::viewport::select(app, Some(pick(self.drawing.id, hit.object)), false, false);
             }
             crate::dim_view::begin_drag(app, dragged(&hit), Vec2::ZERO, pointer);
+            self.snap_table(hit.object);
         } else if tool {
             // Nothing else of the sheet's own with the tool in hand: its clicks are picks.
             state.drag = None;
