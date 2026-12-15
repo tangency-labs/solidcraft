@@ -928,6 +928,8 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
     let prev_links: Vec<(u64, Vec<String>)> =
         s.doc.links.iter().map(|(&c, l)| (c, l.inherited.iter().map(|p| p.material.clone()).collect())).collect();
+    let inputs: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.param_names.clone())).collect();
+    let feature_bodies: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.body_names.clone())).collect();
     // The timeline folders that hold something now: one the removal empties goes with it (#24529).
     let held: std::collections::BTreeSet<ObjectId> =
         s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect();
@@ -948,8 +950,11 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         })?;
         removed.components.extend(tree.components);
         removed.features.extend(tree.features);
+        removed.deleted.extend(tree.deleted);
     }
     let d = s.doc_mut();
+    let gone_inputs: Vec<String> = inputs.into_iter().filter(|(feature, _)| removed.deleted.contains(feature)).flat_map(|(_, names)| names).collect();
+    d.forget_input_marks(&gone_inputs);
     let gone: BTreeSet<u64> = removed.components.iter().copied().collect();
     let imported = imported.into_iter().filter(|(feature, ..)| d.feature(*feature).is_some()).filter_map(|(feature, made, owners)| {
         let skipped: Vec<u64> = owners.iter().filter(|(_, c)| c.is_some_and(|c| gone.contains(&c))).map(|(k, _)| *k).collect();
@@ -1005,6 +1010,16 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     }
     super::component_link::prune_unused_linked_materials(d, &prune_candidates);
     remove_emptied_folders(d, &held);
+    // The configuration columns of the deleted bodies go too: a new body may take their names.
+    let surviving: std::collections::BTreeSet<&str> =
+        d.features.iter().flat_map(|f| &f.body_names).chain(d.body_components.keys()).map(String::as_str).collect();
+    let deleted: std::collections::BTreeSet<String> = feature_bodies
+        .into_iter()
+        .filter(|(feature, _)| removed.deleted.contains(feature))
+        .flat_map(|(_, names)| names)
+        .filter(|name| !surviving.contains(name.as_str()))
+        .collect();
+    d.remove_configuration_bodies(&deleted);
     let gone = removed.components;
     if gone.contains(&s.active_component) {
         s.active_component = 0;
