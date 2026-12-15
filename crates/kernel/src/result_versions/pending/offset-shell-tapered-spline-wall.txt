@@ -1,1 +1,0 @@
-offset: shell a tapered extrusion with one spline wall and collapsed tangent corners (tangency-labs/solidcore#3685)
