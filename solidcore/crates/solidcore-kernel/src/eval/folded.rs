@@ -98,22 +98,23 @@ fn hermite7(p: [[f64; 2]; 4], r: [[f64; 2]; 4], h: f64) -> [[f64; 2]; 8] {
     ]
 }
 
-/// A Bézier curve's point at `f` in `[0, 1]` (de Casteljau, The NURBS Book §1.4); `None` where it
-/// is not finite.
-fn bezier_point(ctrl: &[[f64; 2]], f: f64) -> Option<[f64; 2]> {
-    let mut pts = ctrl.to_vec();
-    while pts.len() > 1 {
-        pts = pts
-            .windows(2)
-            .map(|w| match *w {
-                [[ax, ay], [bx, by]] => [ax * (1.0 - f) + bx * f, ay * (1.0 - f) + by * f],
-                _ => [0.0; 2],
-            })
-            .collect();
+/// A degree-7 Bézier piece's point at `f` in `[0, 1]` (de Casteljau, The NURBS Book §1.4), in
+/// place on a copy of its control points (no allocation: it is read 7 times a piece, every time
+/// the pieces are halved); `None` where it is not finite.
+fn bezier_point(ctrl: &[[f64; 2]; 8], f: f64) -> Option<[f64; 2]> {
+    let mut pts = *ctrl;
+    // Level by level, each point the blend of itself and the next, as the next is still the
+    // level before's.
+    for n in (1..pts.len()).rev() {
+        for i in 0..n {
+            let [bx, by] = *pts.get(i + 1)?;
+            let a = pts.get_mut(i)?;
+            let [ax, ay] = *a;
+            *a = [ax * (1.0 - f) + bx * f, ay * (1.0 - f) + by * f];
+        }
     }
-    pts.first()
-        .copied()
-        .filter(|p| p.iter().all(|c| c.is_finite()))
+    let [x, y] = pts[0];
+    (x.is_finite() && y.is_finite()).then_some([x, y])
 }
 
 /// The pcurve on a cylinder or cone face (`label`) of a B-spline edge with no closed form there:

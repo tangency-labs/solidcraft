@@ -747,6 +747,7 @@ mod imp {
         guard(what, || {
             let shaft =
                 if matches!(input, BlendInput::Round) && native_cylinder_rims(body, edges) { smlib_round_shaft_copy_ordered(body)? } else { None };
+            let own_form = shaft.is_none();
             let (sb, order) = match shaft {
                 Some((shaft, order)) => (std::sync::Arc::new(shaft), order),
                 None => smlib_operand_ordered(body)?,
@@ -757,7 +758,12 @@ mod imp {
             };
             let edge_ids = smlib_edges_for_blend(edges, order.as_ref());
             let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
-            let (r, extra) = op(&tagged, edge_ids.as_deref()).map_err(|e| crate::failure::translated(e, |e| match e {
+            // The body's own SMLib form passed its whole check (its feature's end check, kept with
+            // its record): the blend takes it as checked rather than checking it again. Only a
+            // pass is told, and only of the form the check was of (not a shaft's copy).
+            let checked = own_form && crate::validation::known_now(body).is_some_and(|c| c.is_valid());
+            let blended = if checked { tagged.with_input_checked(|| op(&tagged, edge_ids.as_deref())) } else { op(&tagged, edge_ids.as_deref()) };
+            let (r, extra) = blended.map_err(|e| crate::failure::translated(e, |e| match e {
                 SmError::Unsupported => super::unsupported(&format!("this {what}, which SMLib cannot build exactly")),
                 SmError::Refused(solidcore_ops::Error::EdgeNotBlendable { reason: solidcore_ops::Unblendable::NotTwoFaces, .. }) => {
                     KernelError::Invalid("This open rim belongs to only one face. Pick an edge shared by two faces, or thicken the surface first.".into())
