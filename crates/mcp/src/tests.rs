@@ -6787,8 +6787,8 @@ fn a_lost_assistant_send_is_not_sent_twice() {
 }
 
 /// A screw's counterbore through MCP alone (#12321): `describe_command` lists `head` and
-/// `head_gap`, `execute` forwards them to `solid.hole` unchanged (the command has no typed
-/// contract), the recess measures as the head table says, and a wrong head or gap is refused
+/// `head_gap`, in its prose and in its input schema (RFC #32260), `execute` forwards them to
+/// `solid.hole`, the recess measures as the head table says, and a wrong head or gap is refused
 /// with the value named, leaving the part as it was.
 #[test]
 fn execute_forwards_a_screw_head_to_a_hole_and_describes_it() {
@@ -6796,7 +6796,7 @@ fn execute_forwards_a_screw_head_to_a_hole_and_describes_it() {
     let d = tool(&mut s, "describe_command", json!({"id": "solid.hole"}));
     let params = d["params"].as_str().unwrap();
     assert!(params.contains("head?: \"ISO 4762\"") && params.contains("head_gap?"), "{params}");
-    assert!(d["input"].is_null(), "no typed contract: execute forwards the parameters to the command unchanged: {d}");
+    assert!(d["input"]["properties"]["head"].is_object() && d["input"]["properties"]["head_gap"].is_object(), "{d}");
     tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 80, "width": 30, "height": 10, "body_name": "Plate"}}));
     // ISO 4762 M4 (dk 7, k 4) with the default 0.5 mm gap: a Ø4.5 bore under a Ø8 × 4.5 recess.
     let want = 24000.0 - PI * 2.25 * 2.25 * (10.0 - 4.5) - PI * 4.0 * 4.0 * 4.5;
