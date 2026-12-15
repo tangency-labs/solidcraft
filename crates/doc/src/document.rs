@@ -9145,16 +9145,32 @@ impl Document {
         Ok(gone)
     }
 
-    /// Remove model parameters not referenced by any dimension, feature or other parameter.
+    /// Remove model parameters not referenced by any dimension, feature or other parameter,
+    /// and their places among the favourites.
     pub fn prune_model_params(&mut self) {
         let used = self.referenced_names();
+        let favorites = &mut self.favorites;
         self.params.retain(|p| {
             #[cfg(test)]
             if p.model {
                 crate::prune_params_tests::count_lookup();
             }
-            !p.model || used.contains(&p.name)
+            let keep = !p.model || used.contains(&p.name);
+            if !keep {
+                favorites.remove(&p.name);
+            }
+            keep
         });
+    }
+
+    /// Forget the comment and favourite of each of `inputs`, the feature inputs of deleted
+    /// features, that no longer names anything: a later feature may take the name.
+    pub fn forget_input_marks(&mut self, inputs: &[String]) {
+        let gone: Vec<&String> = inputs.iter().filter(|name| !self.name_taken(name)).collect();
+        for name in gone {
+            self.param_comments.remove(name);
+            self.favorites.remove(name);
+        }
     }
 
     pub(crate) fn referenced_names(&self) -> std::collections::HashSet<String> {
