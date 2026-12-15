@@ -59,6 +59,77 @@ fn two_overlapping_boxes() {
     assert!(near(volume(&i), 1.0), "{}", volume(&i));
 }
 
+/// A pocket cut into a block's top that stops a wall `w` short of the block's side, the two
+/// boxes made as the app makes them (tangency-labs/solidcraft#27209): each a rectangle extruded
+/// up, the pocket from z = 0.17 by 0.25 - 0.17 (a rounding under 0.08), and every tolerance
+/// 0.00002, as they reach the kernel. A wall thinner than that tolerance is merged into the
+/// side (0.6 x 0.4 x 0.25 less the pocket run out to the side, 0.0592); from a wall of exactly
+/// the tolerance it is kept (0.0592 + 0.1 * 0.08 * w). At exactly the tolerance the pocket's rim
+/// corners lie the tolerance off the block's top edge, their drop a rounding past it: the edge
+/// was left unsplit under the rim's use, and the body failed its own check (a use trimmed to
+/// [0.375, 0.625] of an edge on [0, 1]). Each row is checked in full and as a record. Walls
+/// between the tolerance and twice it (0.00002 < w < 0.00004) are left out: their top face
+/// keeps the rim edge and the block's edge within their tolerances of each other, which the
+/// full check reports, on main as here.
+#[test]
+fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_tolerance() {
+    all_fixes();
+    let tolerance = 0.00002;
+    let made = |[x0, y0, x1, y1]: [f64; 4], z: f64, height: f64| {
+        let p = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
+        let rectangle: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect();
+        let body = extrude(
+            &rectangle,
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let (mut record, _) = body.to_record().unwrap();
+        record.tolerance = tolerance;
+        for edge in &mut record.edges {
+            edge.tolerance = tolerance;
+        }
+        for vertex in &mut record.vertices {
+            vertex.tolerance = tolerance;
+        }
+        Body::from_record(&record, true).unwrap().0
+    };
+    let (block, pocket) = (0.6 * 0.4 * 0.25, 0.1 * 0.1 * 0.08);
+    for (w, kept) in [
+        (0.00001, false),
+        (0.000019999, false),
+        (0.00002, true),
+        (0.00004, true),
+        (0.0001, true),
+    ] {
+        let cut = boolean(
+            made([0.0, 0.0, 0.6, 0.4], 0.0, 0.25),
+            made([0.5, 0.15, 0.6 - w, 0.25], 0.17, 0.25 - 0.17),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("w = {w}: the cut is empty"));
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "w = {w}: {}", report.text);
+        cut.to_record()
+            .unwrap_or_else(|e| panic!("w = {w}: no record: {e:?}"));
+        let want = block - pocket + if kept { 0.1 * 0.08 * w } else { 0.0 };
+        let got = volume(&cut);
+        assert!(
+            (got - want).abs() <= 1e-12,
+            "w = {w}: volume {got:.15} != {want:.15}"
+        );
+    }
+}
+
 /// A coarse operand can carry a wide tolerance on an edge well away from the join.
 /// The copied edge lies on two planes. Its endpoint may be displaced from the edge and
 /// the third plane while the exact boundary of the box is unchanged.
