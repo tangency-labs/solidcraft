@@ -2395,3 +2395,46 @@ fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command} {params}");
     }
 }
+
+/// A fixed point Q, a line P to Q whose end P runs on a level rail past Q (its length is the
+/// parameter `X`), and a point R held 20 from Q and 4 from the line, with no side given.
+/// Returns the session and the sketch feature.
+fn turning_line_session() -> (Session, u64) {
+    let mut s = Session::default();
+    let k = |name: &str| format!("sketch.constraint.{name}");
+    run(&mut s, "parameters.add", json!({"name": "X", "expression": "116 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Turning"}));
+    run(&mut s, "sketch.point", json!({"point": [0.0, 103.0]}));
+    run(&mut s, &k("fix"), json!({"entity": "p1", "fixed": true}));
+    run(&mut s, "sketch.point", json!({"point": [100.0, 100.0]}));
+    run(&mut s, &k("fix"), json!({"entity": "p2", "fixed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 103.0], [116.0, 103.0]]}));
+    run(&mut s, &k("coincident"), json!({"a": "l1.start", "b": "p1"}));
+    run(&mut s, &k("horizontal_vertical"), json!({"line": "l1", "mode": "horizontal"}));
+    run(&mut s, "sketch.line", json!({"points": [[116.0, 103.0], [100.0, 100.0]]}));
+    run(&mut s, &k("coincident"), json!({"a": "l2.start", "b": "l1.end"}));
+    run(&mut s, &k("coincident"), json!({"a": "l2.end", "b": "p2"}));
+    run(&mut s, "sketch.point", json!({"point": [100.0 - 4.0, 100.0 + 19.6]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p2", "p3"], "type": "distance", "value": "20 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p3", "l2"], "type": "distance", "value": "4 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "X"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Turning").map(|f| f.id).unwrap_or_default();
+    (s, feature)
+}
+
+#[test]
+fn a_size_that_turns_a_line_round_warns_with_its_name_and_a_size_that_does_not_says_nothing() {
+    let warning = |s: &Session, feature: u64| s.model.result(feature).and_then(|r| r.warning.clone());
+    // The line l2 swings half round as P passes over Q: the edit is kept, with the line named.
+    let (mut s, feature) = turning_line_session();
+    assert_eq!(warning(&s, feature), None);
+    run(&mut s, "parameters.change", json!({"name": "X", "expression": "95 mm"}));
+    let note = warning(&s, feature).unwrap_or_default();
+    assert!(note.contains("l2 turned round; check the sketch"), "{note:?}");
+    assert!(s.model.result(feature).is_some_and(|r| r.error.is_none()));
+    // The same size without a turn: no warning at all.
+    let (mut s, feature) = turning_line_session();
+    run(&mut s, "parameters.change", json!({"name": "X", "expression": "110 mm"}));
+    assert_eq!(warning(&s, feature), None);
+}

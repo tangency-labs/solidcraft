@@ -9,7 +9,7 @@ use solidcraft_geom::prelude::*;
 
 use crate::construct::switch;
 use crate::model::{ConstraintKind, CurveKind, Sketch};
-use crate::solver::{DrivingValues, edit_work_override, lm_work, solve, solve_after_value_edit};
+use crate::solver::{DrivingValues, edit_work_override, followed_points, lm_work, solve, solve_after_value_edit};
 
 struct Lcg(u64);
 impl Lcg {
@@ -780,7 +780,7 @@ fn a_line_that_passes_zero_while_it_turns_takes_its_point_round() {
         sk.add_constraint(ConstraintKind::DistanceX { p: f, q: qi, value: h }, None).unwrap();
         sk.add_constraint(ConstraintKind::DistanceX { p: f, q: pi, value: h / 2.0 + 25.0 }, None).unwrap();
         assert!(solve(&mut sk).ok());
-        (sk, r, kq)
+        (sk, r, kq, l)
     };
     // Where R belongs at `h`: beyond Q along the line's direction as it was drawn, which turns
     // over once the line has passed zero (`h` below 50), and 2 to the left of that direction.
@@ -791,7 +791,9 @@ fn a_line_that_passes_zero_while_it_turns_takes_its_point_round() {
         q + u * 32.0_f64.sqrt() + Vec2::new(-u.y, u.x) * 2.0
     };
     for path in [vec![41.34], vec![45.0], vec![48.0], vec![41.34, 58.66], vec![52.0]] {
-        let (mut sk, r, kq) = made(58.66);
+        let (mut sk, r, kq, l) = made(58.66);
+        let name = format!("{} turned round; check the sketch", sk.curves[l].id);
+        let mut was = 58.66;
         for &h in &path {
             let old = sk.driving_values();
             sk.constraints[kq].kind.set_value(h);
@@ -801,6 +803,11 @@ fn a_line_that_passes_zero_while_it_turns_takes_its_point_round() {
             // Refused is allowed (rule 7 keeps today's result with a warning where the walk does
             // not arrive); accepted with R at its mirror place is not.
             assert!(!rep.keeps_orientation() || at.dist(truth(h)) < 1e-5, "{path:?} at {h}: R at {at:?}, belongs at {:?}; {rep:?}", truth(h));
+            // Rule 7: an edit that took the line through zero names it, whatever the line's first
+            // and last directions are; one that did not says nothing.
+            let through = (was - 50.0) * (h - 50.0) < 0.0;
+            assert_eq!(rep.turned.contains(&name), through, "{path:?} at {h}: {:?}", rep.turned);
+            was = h;
         }
     }
 }
@@ -914,4 +921,56 @@ fn a_turning_line_and_a_near_miss_in_one_edit_keep_every_point() {
             assert!((signed - tangent_exact(h).1).abs() < 1e-5, "H {h}, miss {miss}: tangent signed length {signed}");
         }
     }
+}
+
+/// The report names a line the edit turned round (its name, then "turned round; check the
+/// sketch"), and says nothing of an edit that turned none. It does not refuse the edit.
+#[test]
+fn the_report_names_a_line_the_edit_turned_round() {
+    let edit = |h: f64| {
+        let (mut sk, _, k) = tangent_through_zero(10.0);
+        assert!(solve(&mut sk).ok());
+        let old = sk.driving_values();
+        sk.constraints[k].kind.set_value(h);
+        solve_after_value_edit(&mut sk, &old)
+    };
+    let past = edit(30.0);
+    assert!(past.keeps_orientation() && past.turned == ["l3 turned round; check the sketch"], "{past:?}");
+    let short = edit(12.0);
+    assert!(short.keeps_orientation() && short.turned.is_empty(), "{short:?}");
+    // A line that swings half round past a fixed point is named too, with the name it has in the sketch.
+    let mut sk = Sketch::new();
+    let (_, _, k) = add_near_miss(&mut sk, Vec2::new(0.0, 0.0), 16.0, 3.0);
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    sk.constraints[k].kind.set_value(100.0 - 5.0);
+    let swung = solve_after_value_edit(&mut sk, &old);
+    assert!(swung.keeps_orientation() && swung.turned == ["l2 turned round; check the sketch"], "{swung:?}");
+}
+
+/// Rule 3, "only for covered points": a point at the crossing of a known line and a known circle
+/// has two places, so it is followed only where its side along the line is recorded. A point
+/// that stands alone on both (no line end, no offset) has its side recorded all the same; one
+/// right under the centre (no side to speak of) has none and is not followed.
+#[test]
+fn a_point_on_a_known_line_and_a_known_circle_is_followed_only_with_its_side_recorded() {
+    let crossing = |x: f64, radius: f64| {
+        let mut sk = Sketch::new();
+        let o = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let (a, b) = (sk.add_point(Vec2::new(-10.0, 4.0), None).unwrap(), sk.add_point(Vec2::new(10.0, 4.0), None).unwrap());
+        for p in [o, a, b] {
+            sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+        }
+        let line = sk.add_line_pts(a, b, None).unwrap();
+        let c = sk.add_circle(Vec2::new(0.0, 0.0), radius, Some(o), None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c, value: radius }, None).unwrap();
+        let p = sk.add_point(Vec2::new(x, 4.0), None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c: line }, None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+        (sk, p)
+    };
+    let (sk, p) = crossing(3.0, 5.0);
+    assert!(followed_points(&sk)[p], "the other crossing is (-3, 4): the side along the line is the choice");
+    let (sk, p) = crossing(0.0, 4.0);
+    assert!(!followed_points(&sk)[p], "tangent: no side to keep, so not followed");
 }

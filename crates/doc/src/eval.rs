@@ -34108,6 +34108,8 @@ fn eval_sketch(
         // The solve may have moved the curve a text runs along.
         warns.extend(crate::project::relay_path_texts(&mut sk));
     }
+    // A size that turned a line round: the edit is kept, the sketch should be looked at.
+    warns.extend(report.turned.iter().cloned());
     // 3D constraints that fail leave the 3D curves where they were (#10608).
     if let Some(w) = report.wires.as_ref().filter(|w| !w.ok) {
         warns.push(w.failure(|f| format!("the 3D sketch constraints conflict ({f})")));

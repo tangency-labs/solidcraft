@@ -4250,8 +4250,11 @@ fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>
         let (Block::User(_, kind) | Block::TangentAt(_, kind, _)) = b else { continue };
         match **kind {
             ConstraintKind::PointOnCurve { p, c } => {
-                if let Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) = s.sk.curves.get(c).map(|x| &x.kind) {
-                    on.push((p, *centre, s.round(c).1));
+                match s.sk.curves.get(c).map(|x| &x.kind) {
+                    Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) => on.push((p, *centre, s.round(c).1)),
+                    // A point on a line is an offset of none: its place along the line is a choice too.
+                    Some(CurveKind::Line { .. }) => offsets.push((p, c)),
+                    _ => {}
                 }
             }
             ConstraintKind::Distance { p, q, value } => {
@@ -4327,6 +4330,9 @@ struct ValueEdit {
     /// How many of `orients` an edit must keep; those after it only ask for the walk: which of
     /// the two crossings of a line with a round the line's end is on.
     hard: usize,
+    /// Per orientation: the walk took its line through zero length (or turned it between two
+    /// of its steps), whatever its first and last directions are. Filled by `continue_values`.
+    passed: Vec<bool>,
 }
 
 impl ValueEdit {
@@ -4348,8 +4354,9 @@ impl ValueEdit {
         let mut all = orients(before, sub);
         let hard = all.len();
         all.extend(soft_sides(before, sub));
-        let orients = all.into_iter().map(|(o, cs)| (o, cs, reference_orientation(before, o))).collect();
-        Some(ValueEdit { changed, orients, hard })
+        let orients: Vec<_> = all.into_iter().map(|(o, cs)| (o, cs, reference_orientation(before, o))).collect();
+        let passed = vec![false; orients.len()];
+        Some(ValueEdit { changed, orients, hard, passed })
     }
 
     /// The stored state is solved for the old values: there is a solved state to continue
@@ -4777,6 +4784,9 @@ fn continue_values(
 ) -> (usize, bool) {
     let mut signs = edit.signs();
     let mut dirs = edit.dirs(&State { sk, lay, x });
+    if follow {
+        edit.passed.iter_mut().for_each(|p| *p = false);
+    }
     let mut last: Option<(Vec<f64>, usize)> = None;
     let mut proof = 0;
     let limit = if follow { FOLLOW_ITERS } else { CONTINUATION_ITERS };
@@ -4831,6 +4841,8 @@ fn continue_values(
         let since = edit.since(&signs, &dirs, &now).filter(|_| residual < ACCEPT);
         let plain = since.as_ref().is_some_and(|(t, c, _)| !t.contains(&true) && !c.contains(&true));
         let mut ok = if follow { plain } else { edit.holds(residual, &now) };
+        // The lines this step took through zero or turned on the way: named if the step is kept.
+        let mut through = vec![false; edit.orients.len()];
         if lines && ok {
             // A step on which no line turned must have reached its middle: see `reach_ok`.
             let mut runs = 0;
@@ -4855,8 +4867,11 @@ fn continue_values(
             // The halves must find the turn themselves: a line the halves turned an odd number of
             // times is one the whole step turned, and the other way round.
             let whole = turned_lines(&dirs, &seen);
-            ok = through_zero(sk, lay, sub, vars, col, edit, (x, &signs, &dirs, ends.0), (&trial.clone(), ends.1), &first, 0, &mut runs)
-                .is_some_and(|counts| counts.iter().zip(&whole).all(|(c, w)| (c % 2 == 1) == *w));
+            let counts = through_zero(sk, lay, sub, vars, col, edit, (x, &signs, &dirs, ends.0), (&trial.clone(), ends.1), &first, 0, &mut runs);
+            ok = counts.as_ref().is_some_and(|counts| counts.iter().zip(&whole).all(|(c, w)| (c % 2 == 1) == *w));
+            for (t, c) in through.iter_mut().zip(counts.iter().flatten()) {
+                *t = *c > 0;
+            }
             proof += runs;
             if ok {
                 signs = after;
@@ -4874,6 +4889,9 @@ fn continue_values(
         }
         ok &= !short;
         if ok {
+            for (p, t) in edit.passed.iter_mut().zip(&through) {
+                *p |= *t;
+            }
             over = false;
             dirs = seen.iter().zip(&dirs).map(|(n, d)| n.or(*d)).collect();
             last = Some((x.to_vec(), t));
@@ -4956,6 +4974,21 @@ fn root_of(root: &[usize], mut i: usize) -> usize {
     i
 }
 
+/// The points the walk would follow in `sk` as it stands (those `covered_points` finds, with the
+/// sides the two kinds of orientation record), for tests of what coverage requires.
+#[cfg(test)]
+pub(crate) fn followed_points(sk: &Sketch) -> Vec<bool> {
+    let lay = layout(sk, &Hold::default());
+    let x = initial_x(sk, &lay);
+    let state = State { sk, lay: &lay, x: &x };
+    let sub: Vec<(Block, Vec<usize>)> =
+        sk.constraints.iter().enumerate().filter(|(_, c)| !c.driven).map(|(i, c)| (Block::User(i, &c.kind), Vec::new())).collect();
+    let mut all = orients(&state, &sub);
+    all.extend(soft_sides(&state, &sub));
+    let orients: Vec<_> = all.into_iter().map(|(o, cs)| (o, cs, reference_orientation(&state, o))).collect();
+    covered_points(&state, &sub, &orients)
+}
+
 /// The points an edit moves that are reached from fixed things one by one: by two straight
 /// conditions, or two conditions of line, circle or distance kind. A line is known through two
 /// known points, by its direction and one known point, or by a tangent to or offset from a
@@ -4982,11 +5015,19 @@ fn covered_points(s: &State, sub: &[(Block, Vec<usize>)], orients: &[(Orient, Ve
         }
     }
     let mut thin = vec![false; n];
-    for (o, _, _) in orients {
+    // The points whose two-way choice has a recorded side to keep (a side that is under the
+    // reference clearance, or past the recording cap, is none).
+    let mut sided = vec![false; n];
+    for (o, _, reference) in orients {
         let p = match *o {
             Orient::Turn([_, _, p]) | Orient::OfLine(p, ..) | Orient::Along(_, p, ..) | Orient::SideX(_, p, _) | Orient::SideY(_, p, _) => p,
             _ => continue,
         };
+        if reference.is_some()
+            && let Some(x) = sided.get_mut(p)
+        {
+            *x = true;
+        }
         if offset(s, *o).is_some_and(|(delta, ..)| delta.abs() < ZERO_MISS)
             && let Some(t) = thin.get_mut(p)
         {
@@ -5192,15 +5233,27 @@ fn covered_points(s: &State, sub: &[(Block, Vec<usize>)], orients: &[(Orient, Ve
             }
         }
         let mut sum = vec![0u8; n];
+        let mut curved = vec![false; n];
+        let mut with_side = vec![false; n];
         for i in 0..n {
             let r = root_of(&root, i);
             if let (Some(t), Some(a), Some(b)) = (sum.get_mut(r), straight.get(i), round.get(i)) {
                 *t = t.saturating_add(*a).saturating_add(*b);
+                if let Some(c) = curved.get_mut(r) {
+                    *c |= *b > 0;
+                }
+            }
+            if known(&sided, i)
+                && let Some(w) = with_side.get_mut(r)
+            {
+                *w = true;
             }
         }
         for i in 0..n {
             let r = root_of(&root, i);
-            if !known(&pt, i) && sum.get(r).copied().unwrap_or(0) >= 2 && !known(&thin, i) {
+            // A point found by a round has two places: it is followed only with its side recorded.
+            let choice_kept = !known(&curved, r) || known(&with_side, r);
+            if !known(&pt, i) && sum.get(r).copied().unwrap_or(0) >= 2 && !known(&thin, i) && choice_kept {
                 set(&mut pt, i);
             }
         }
@@ -6095,23 +6148,19 @@ fn solve_inner(
             let now = State { sk, lay: &lay, x: &x };
             let was = State { sk, lay: &lay, x: &x0 };
             let names = |ls: Vec<usize>| ls.into_iter().filter_map(|l| sk.curves.get(l).map(|c| c.id.clone())).collect::<Vec<_>>();
+            // Turned at the end, or turned or taken through zero on the way (whatever its first
+            // and last directions), and, where the walk was asked for and did not arrive, every
+            // line it was asked about.
+            let at_end = turned_lines(&edit.dirs(&was), &edit.dirs(&now));
+            let on_the_way = |i: usize| walked == Some(true) && edit.passed.get(i).copied().unwrap_or(false);
+            let unfinished = walked == Some(false);
             let mut lines: Vec<usize> = edit
                 .orients
                 .iter()
-                .zip(turned_lines(&edit.dirs(&was), &edit.dirs(&now)))
-                .filter_map(|((o, ..), t)| base_line(*o).filter(|_| t))
+                .enumerate()
+                .zip(at_end)
+                .filter_map(|((i, (o, ..)), t)| base_line(*o).filter(|_| t || on_the_way(i) || unfinished))
                 .collect();
-            if lines.is_empty() && walked == Some(false) {
-                // No line came out turned: the ones that came near zero on the way.
-                let (miss, before, after) = (edit.misses(&was, &now), edit.lens(&was), edit.lens(&now));
-                for (((o, ..), m), (b, a)) in edit.orients.iter().zip(&miss).zip(before.iter().zip(&after)) {
-                    if let Some(l) = base_line(*o)
-                        && *m <= (b + a) / 16.0
-                    {
-                        lines.push(l);
-                    }
-                }
-            }
             lines.sort_unstable();
             lines.dedup();
             for name in names(lines) {
