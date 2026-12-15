@@ -12,7 +12,7 @@
 //! is set glyph by glyph, as it always was. Text on paper is laid out by the same rule (`paper_text`).
 
 use cad_geom::det::DetMath;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -22,7 +22,7 @@ use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
 
 use crate::fonts::fallback::{self, Han, Query};
-use crate::fonts::{FontData, SavedFontNote, face_at, face_family, font_data_saved, font_data_styled, font_dirs, variable_bold};
+use crate::fonts::{DEFAULT_FONT_FAMILY, FontData, SavedFontNote, face_at, face_family, font_data_saved, font_data_styled, font_dirs, variable_bold};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};
 use crate::model::{Result, Sketch, SketchError};
 
@@ -772,10 +772,49 @@ pub(crate) fn text_geometry_styled_in(
     style: &TextStyle,
     path: Option<&[Vec2]>,
 ) -> Result<Vec<LinkGeom>> {
+    let (geom, _) = text_geometry_styled_with_missing_in(dirs, font, text, at, height, angle, style, path)?;
+    Ok(geom)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn text_geometry_styled_with_missing(
+    font: Option<&str>,
+    text: &str,
+    at: Vec2,
+    height: f64,
+    angle: f64,
+    style: &TextStyle,
+    path: Option<&[Vec2]>,
+) -> Result<(Vec<LinkGeom>, Vec<char>)> {
+    text_geometry_styled_with_missing_in(&font_dirs(), font, text, at, height, angle, style, path)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn text_geometry_styled_with_missing_in(
+    dirs: &[PathBuf],
+    font: Option<&str>,
+    text: &str,
+    at: Vec2,
+    height: f64,
+    angle: f64,
+    style: &TextStyle,
+    path: Option<&[Vec2]>,
+) -> Result<(Vec<LinkGeom>, Vec<char>)> {
     check_text(text, at, height, angle, style)?;
     let (data, slant) = font_data_styled(font, style.bold, style.italic)?;
-    let (geom, _, _) = lay_text_in(dirs, &data, slant, text, at, height, angle, style, path)?;
-    Ok(geom)
+    let (geom, _, _, missing) = lay_text_with_missing_in(dirs, &data, slant, text, at, height, angle, style, path)?;
+    Ok((geom, missing))
+}
+
+/// Outlines and diagnostics for a saved sketch text.
+#[derive(Debug)]
+pub struct SavedTextGeometry {
+    pub geom: Vec<LinkGeom>,
+    pub note: Option<SavedFontNote>,
+    pub missing: Vec<char>,
+    /// True when `font_data_saved` fell back to the built-in font (`data.path().is_none()`),
+    /// false when the requested font's own face (requested style or regular fallback) was used.
+    pub used_builtin: bool,
 }
 
 /// [`text_geometry_styled`] for a text saved in a design: when this computer lacks its font or
@@ -793,6 +832,7 @@ pub fn saved_text_geometry(
     saved_text_geometry_in(&font_dirs(), font, text, at, height, angle, style, path)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn saved_text_geometry_in(
     dirs: &[PathBuf],
     font: Option<&str>,
@@ -803,9 +843,38 @@ pub(crate) fn saved_text_geometry_in(
     style: &TextStyle,
     path: Option<&[Vec2]>,
 ) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
+    let out = saved_text_geometry_with_missing_in(dirs, font, text, at, height, angle, style, path)?;
+    Ok((out.geom, out.note))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn saved_text_geometry_with_missing(
+    font: Option<&str>,
+    text: &str,
+    at: Vec2,
+    height: f64,
+    angle: f64,
+    style: &TextStyle,
+    path: Option<&[Vec2]>,
+) -> Result<SavedTextGeometry> {
+    saved_text_geometry_with_missing_in(&font_dirs(), font, text, at, height, angle, style, path)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn saved_text_geometry_with_missing_in(
+    dirs: &[PathBuf],
+    font: Option<&str>,
+    text: &str,
+    at: Vec2,
+    height: f64,
+    angle: f64,
+    style: &TextStyle,
+    path: Option<&[Vec2]>,
+) -> Result<SavedTextGeometry> {
     check_text(text, at, height, angle, style)?;
     let ((data, slant), mut note) = font_data_saved(font, style.bold, style.italic)?;
-    let (geom, unresolved_complex, used_fallback) = lay_text_in(dirs, &data, slant, text, at, height, angle, style, path)?;
+    let used_builtin = data.path().is_none();
+    let (geom, unresolved_complex, used_fallback, missing) = lay_text_with_missing_in(dirs, &data, slant, text, at, height, angle, style, path)?;
     if note.is_none() && (unresolved_complex || used_fallback) {
         note = Some(if unresolved_complex {
             SavedFontNote {
@@ -819,7 +888,18 @@ pub(crate) fn saved_text_geometry_in(
             }
         });
     }
-    Ok((geom, note))
+    Ok(SavedTextGeometry { geom, note, missing, used_builtin })
+}
+
+/// Formats a warning for characters missing from `font` (or [`DEFAULT_FONT_FAMILY`] when `font` is
+/// `None` or blank). Returns `None` when `missing` is empty.
+pub fn missing_glyph_warning(font: Option<&str>, missing: &[char]) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    let font_name = font.map(str::trim).filter(|f| !f.is_empty()).unwrap_or(DEFAULT_FONT_FAMILY);
+    let chars = missing.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(", ");
+    Some(format!("the font {font_name} has no glyph for {chars}; missing glyphs render as '?' or placeholder"))
 }
 
 /// What fallback fonts (if any) sketch text uses for missing complex-script characters in `text`.
@@ -924,6 +1004,7 @@ fn sketch_fallback_faces(dirs: &[PathBuf], lacking: &BTreeSet<char>, style: &Tex
 
 /// The outlines of `text` set in the face `data` (`slant`: slanted, as the font has no italic),
 /// falling back per run for missing complex-script characters in `dirs`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_text_in(
     dirs: &[PathBuf],
@@ -936,6 +1017,24 @@ pub(crate) fn lay_text_in(
     style: &TextStyle,
     path: Option<&[Vec2]>,
 ) -> Result<(Vec<LinkGeom>, bool, bool)> {
+    let (out, unresolved_complex, used_fallback, _) = lay_text_with_missing_in(dirs, data, slant, text, at, height, angle, style, path)?;
+    Ok((out, unresolved_complex, used_fallback))
+}
+
+/// [`lay_text_in`] together with unique characters in `text` that lack a glyph in `data` and
+/// were not placed on a fallback face (`face != 0`), in order of first appearance.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lay_text_with_missing_in(
+    dirs: &[PathBuf],
+    data: &FontData,
+    slant: bool,
+    text: &str,
+    at: Vec2,
+    height: f64,
+    angle: f64,
+    style: &TextStyle,
+    path: Option<&[Vec2]>,
+) -> Result<(Vec<LinkGeom>, bool, bool, Vec<char>)> {
     let metrics = TextMetrics::new(data, style)?;
     let (k, pitch) = (metrics.scale(height)?, metrics.line_pitch(height)?);
     let lean = SLANT_DEG.to_radians().det_tan();
@@ -970,11 +1069,30 @@ pub(crate) fn lay_text_in(
 
     let mut out = Vec::new();
     let mut used_fallback = false;
+    let mut missing = Vec::new();
+    let mut seen_missing = HashSet::new();
+    let mut record_missing = |slice: &str| {
+        for ch in metrics.missing(slice) {
+            if seen_missing.insert(ch) {
+                missing.push(ch);
+            }
+        }
+    };
     for (row, line) in text.split('\n').enumerate() {
         let base_y = lift - (row as f64) * pitch;
         let laid = if found.is_empty() {
+            record_missing(line);
             metrics.laid_out(line, k)
         } else {
+            if let Ok(spans) = font_spans(line, &faces, &found, false) {
+                for (span, face) in spans {
+                    if face == 0
+                        && let Some(slice) = line.get(span)
+                    {
+                        record_missing(slice);
+                    }
+                }
+            }
             mixed_line(line, &faces, &found, &scales, None, false).map_err(|_| SketchError::Invalid("a run of text the font can't shape".into()))?
         };
         let start = style.align.start(laid.width);
@@ -1016,7 +1134,7 @@ pub(crate) fn lay_text_in(
     if out.iter().any(|g| !geom_finite(g)) {
         return Err(SketchError::Invalid("the text does not fit its path".into()));
     }
-    Ok((out, unresolved_complex, used_fallback))
+    Ok((out, unresolved_complex, used_fallback, missing))
 }
 
 fn geom_finite(g: &LinkGeom) -> bool {
@@ -1129,21 +1247,35 @@ impl Sketch {
     /// The outline geometry of a text source of this sketch: its path, when it has one, is a
     /// curve of this sketch as it is now.
     pub fn text_source_geometry(&self, src: &LinkSource) -> Result<Vec<LinkGeom>> {
+        self.text_source_geometry_with_missing(src).map(|(geom, _)| geom)
+    }
+
+    /// [`Sketch::text_source_geometry`] together with unique characters in the text that lack a
+    /// glyph in the resolved font (and were not placed on a fallback font), in order of first
+    /// appearance.
+    pub fn text_source_geometry_with_missing(&self, src: &LinkSource) -> Result<(Vec<LinkGeom>, Vec<char>)> {
         let LinkSource::Text { text, at, height, angle, font, style, .. } = src else {
             return Err(SketchError::Invalid("not a text".into()));
         };
         let path = self.text_path(style)?;
-        text_geometry_styled(font.as_deref(), text, *at, *height, *angle, style, path.as_deref())
+        text_geometry_styled_with_missing(font.as_deref(), text, *at, *height, *angle, style, path.as_deref())
     }
 
     /// [`Sketch::text_source_geometry`] for a text saved in the design: set in what this computer
     /// has when it lacks the text's font, with a note saying so ([`saved_text_geometry`], #19230).
     pub fn saved_text_source_geometry(&self, src: &LinkSource) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
+        let out = self.saved_text_source_geometry_with_missing(src)?;
+        Ok((out.geom, out.note))
+    }
+
+    /// [`Sketch::saved_text_source_geometry`] together with missing glyphs and whether the resolved
+    /// font fell back to the built-in font.
+    pub fn saved_text_source_geometry_with_missing(&self, src: &LinkSource) -> Result<SavedTextGeometry> {
         let LinkSource::Text { text, at, height, angle, font, style, .. } = src else {
             return Err(SketchError::Invalid("not a text".into()));
         };
         let path = self.text_path(style)?;
-        saved_text_geometry(font.as_deref(), text, *at, *height, *angle, style, path.as_deref())
+        saved_text_geometry_with_missing(font.as_deref(), text, *at, *height, *angle, style, path.as_deref())
     }
 
     /// The points of the curve a text runs along, if it runs along one.
