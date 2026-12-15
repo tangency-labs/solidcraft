@@ -172,6 +172,10 @@ cell_grid
   sketches: [1]
   remap_refs: sketch
   remap_bodies: targets[0]
+living_hinge
+  sketches: [1]
+  remap_refs: sketch
+  remap_bodies: targets[0]
 tab_slot
   remap_bodies: slot_plates[0].body, tab_plates[0].body
 sheet_base
@@ -281,6 +285,8 @@ surface_network
 surface_match
   remap_bodies: body
 surface_fair
+  remap_bodies: body
+surface_rebuild
   remap_bodies: body
 surface_morph
   remap_bodies: base, body, control
