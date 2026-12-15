@@ -189,6 +189,7 @@ fn sign(kind: weld::Kind) -> Option<&'static str> {
         K::Plug => "⊓",
         K::Spot | K::ResistanceSpot => "○",
         K::Seam | K::ResistanceSeam => "⊖",
+        K::Stake => "▽",
         K::Stud => "⊗",
         K::Edge | K::Surfacing | K::BackingRun | K::BackingStrip | K::FlareVButt | K::FlareBevelButt => return None,
     })
