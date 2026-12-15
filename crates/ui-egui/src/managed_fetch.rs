@@ -82,5 +82,5 @@ pub fn cache_path(kind: &str, sha256: &str) -> Option<PathBuf> {
 }
 
 pub fn notify_managed_failure(app: &mut crate::SolveApp, reason: impl AsRef<str>) {
-    app.set_status(solidcraft_ui_text::tr!("managed.update_failed", reason = reason.as_ref()), true);
+    app.set_status(crate::tr!("managed.update_failed", reason = reason.as_ref()), true);
 }
