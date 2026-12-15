@@ -18735,6 +18735,8 @@ fn cam_profile_uses_retained_curves() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        old_placement: false,
+        center_faces: false,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
     let (points, placed, _) = crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
