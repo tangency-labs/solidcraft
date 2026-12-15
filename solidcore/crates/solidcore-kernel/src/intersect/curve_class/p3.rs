@@ -4705,12 +4705,13 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
     interval: &Extent1d,
     tol: f64,
 ) -> Result<bool> {
-    let runs = curve_within_edge(
+    let runs = curve_matches_edge(
         k,
         (curve, interval),
         (edge_crv, &edge_interval(geometry, edge)?),
         closed_edge(geometry, edge)?,
         tol,
+        EdgeMatch::Classification,
     )?;
     if runs {
         k.work_counters.add_curved_edge_run();
@@ -4720,6 +4721,7 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
 
 /// Prove that a trimmed curve runs within `tol` of a stretch of a trimmed edge. The drops of
 /// its ends choose the stretch, and [`curve_runs_along`] proves the whole pair on enclosures.
+/// A piece on an open edge can pass this proof even if its ends are within `tol` of each other.
 /// `closed` says the edge has one vertex at both ends, so a stretch may pass through its seam.
 ///
 /// # Errors
@@ -4727,10 +4729,27 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
 /// Errors from evaluating the curves, dropping points, or bounding the curve pieces.
 pub fn curve_within_edge(
     k: &Kernel,
+    curve: (&Curve, &Extent1d),
+    edge: (&Curve, &Extent1d),
+    closed: bool,
+    tol: f64,
+) -> Result<bool> {
+    curve_matches_edge(k, curve, edge, closed, tol, EdgeMatch::Containment)
+}
+
+#[derive(Clone, Copy)]
+enum EdgeMatch {
+    Containment,
+    Classification,
+}
+
+fn curve_matches_edge(
+    k: &Kernel,
     (curve, interval): (&Curve, &Extent1d),
     (edge_crv, edge_ivl): (&Curve, &Extent1d),
     closed: bool,
     tol: f64,
+    purpose: EdgeMatch,
 ) -> Result<bool> {
     let ends = [
         curve.evaluate_point(k, interval.min())?,
@@ -4741,8 +4760,8 @@ pub fn curve_within_edge(
     if apart.is_nan() {
         return Ok(false);
     }
-    if apart <= tol {
-        // one point: the piece runs along the edge only all the way round a closed one
+    if apart <= tol && (closed || matches!(purpose, EdgeMatch::Classification)) {
+        // Close ends can bound a loop. Classification otherwise treats them as one point.
         return Ok(closed && curve_runs_along(k, curve, interval, edge_crv, edge_ivl, tol)?);
     }
     let mut params = [0.0; 2];
