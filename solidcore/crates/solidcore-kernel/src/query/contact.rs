@@ -863,7 +863,7 @@ pub fn penetration(k: &mut Kernel, a: &Brep, b: &Brep, tol: f64) -> Result<(f64,
     let _exact = NetScope::exact(k);
     let pa = Prepared::new(k, &a, origin)?;
     let pb = Prepared::new(k, &b, origin)?;
-    let normals = planar_face_normals(&a, &b)?;
+    let normals = planar_face_normals(Some(k), &a, &b)?;
     let mut ceiling = f64::INFINITY;
     // Both bodies enclose each penetrating point. Along a common normal,
     // the thinner overlap of their supporting slabs limits either directed depth.
@@ -941,6 +941,9 @@ fn point_trim_lower(
     // bound and let the enclosing face search reduce its reach instead.
     const MAX_POINT_PIECES: usize = 64;
     k.check_cancelled("query::contact::penetration")?;
+    if *tested >= MAX_PAIRS {
+        return Ok(0.0);
+    }
     if let SurfaceKind::Plane(plane) = face.surface.kind() {
         if let Some(lower) = plane_distance_lower_bound(plane, point) {
             if lower >= want {
@@ -1242,10 +1245,13 @@ fn boxes_strictly_apart(
 const MAX_SEPARATING_NORMALS: usize = 64;
 
 /// Collects deduplicated unit normals of planar faces in `a` and `b`.
-fn planar_face_normals(a: &Brep, b: &Brep) -> Result<Vec<Vec3>> {
+fn planar_face_normals(k: Option<&Kernel>, a: &Brep, b: &Brep) -> Result<Vec<Vec3>> {
     let mut normals: Vec<Vec3> = Vec::new();
     for brep in [a, b] {
         for &f in brep.face_list() {
+            if let Some(k) = k {
+                k.check_cancelled("query::contact::penetration")?;
+            }
             if normals.len() >= MAX_SEPARATING_NORMALS {
                 return Ok(normals);
             }
@@ -1349,7 +1355,7 @@ fn separating_plane_certifies_disjoint(
     b: &Brep,
     pb: &Prepared,
 ) -> Result<bool> {
-    let normals = planar_face_normals(a, b)?;
+    let normals = planar_face_normals(None, a, b)?;
     for n in normals {
         k.check_cancelled(OP)?;
         let (Some((a0, a1)), Some((b0, b1))) = (
