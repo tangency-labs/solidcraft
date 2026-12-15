@@ -2941,9 +2941,7 @@ fn periodic_span_in_chart(
     let (lo, hi) = (domain.min(), domain.max());
     // The same parameter rounding slack as trace_curve_with's check_in_domains.
     let uv_tol = EFF_ZERO * (1.0 + domain.max_dimension());
-    let inside = |value: f64, low: f64, high: f64| {
-        value >= low - uv_tol && value <= high + uv_tol
-    };
+    let inside = |value: f64, low: f64, high: f64| value >= low - uv_tol && value <= high + uv_tol;
     let endpoints_u = inside(uv[0].x, lo.x, hi.x) && inside(uv[2].x, lo.x, hi.x);
     let endpoints_v = inside(uv[0].y, lo.y, hi.y) && inside(uv[2].y, lo.y, hi.y);
     !(closed_u && endpoints_u && controls.iter().any(|p| !inside(p.x, lo.x, hi.x))
@@ -2977,11 +2975,21 @@ mod tests {
             Vec3::new(0.5, 0.5, 0.0),
             Vec3::new(-3.0, 0.0, 0.0),
         ];
-        assert!(!periodic_span_in_chart(uv, Some(&domain), Some(true), Some(false)));
+        assert!(!periodic_span_in_chart(
+            uv,
+            Some(&domain),
+            Some(true),
+            Some(false)
+        ));
         assert!(periodic_span_in_chart(uv, None, Some(true), Some(false)));
         assert!(periodic_span_in_chart(uv, Some(&domain), None, Some(false)));
         assert!(periodic_span_in_chart(uv, Some(&domain), Some(true), None));
-        assert!(periodic_span_in_chart(uv, Some(&domain), Some(false), Some(false)));
+        assert!(periodic_span_in_chart(
+            uv,
+            Some(&domain),
+            Some(false),
+            Some(false)
+        ));
     }
 
     /// fork bcc6f01 (`sm_ComputeCurveType`, "normals that cannot be evaluated show no
