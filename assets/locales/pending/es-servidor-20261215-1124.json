@@ -20,7 +20,7 @@
     "ui.living_hinge.report_band": "A lo ancho del doblez {width}",
     "ui.living_hinge.report_cut": "Longitud de corte {length}",
     "ui.living_hinge.report_cut_tip": "Siguiendo la línea central de cada ranura: lo que recorre un láser cuando una ranura mide un kerf de ancho. Los contornos de las ranuras son {outline}.",
-    "ui.living_hinge.report_kinds": "{run_out} salen, {shortened} acortadas, {left_out} omitidas",
+    "ui.living_hinge.report_kinds": "Salen: {run_out}, acortadas: {shortened}, omitidas: {left_out}",
     "ui.living_hinge.report_slots": "{slots} en {rows}",
     "ui.living_hinge.report_slow": "{slots} ranuras: cortar más de {limit} tarda un rato",
     "ui.living_hinge.row_spacing": "Separación de filas",
