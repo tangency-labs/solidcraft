@@ -979,7 +979,7 @@ fn a_point_on_a_known_line_and_a_known_circle_is_followed_only_with_its_side_rec
 
 /// Rule 3 and the recording clearance: a side that is a hair from nothing at the size of the sketch
 /// is no side to keep, so the point is not followed; the same crossing at a clear offset is. And
-/// the same condition given twice is one condition: a point on one line, twice, is still not placed.
+/// two lines along one another are no pair: a point on both is still anywhere along them.
 #[test]
 fn a_side_under_the_clearance_and_a_condition_given_twice_do_not_cover_a_point() {
     let crossing = |x: f64, radius: f64| {
@@ -1002,18 +1002,76 @@ fn a_side_under_the_clearance_and_a_condition_given_twice_do_not_cover_a_point()
     assert!(followed_points(&sk)[p], "a clear side along the line is recorded");
     let (sk, p) = crossing(0.01, 1000.0);
     assert!(!followed_points(&sk)[p], "0.01 at a size of 1000 is no side to keep");
-    // Twice on the same line is one condition, and the circle's is still only one more: with the
-    // line given twice and nothing else, the point is not placed by two.
+    // Two lines that lie along one another place nothing, however many are given: the point is
+    // on both, and still anywhere along them.
     let mut sk = Sketch::new();
-    let (a, b) = (sk.add_point(Vec2::new(-10.0, 4.0), None).unwrap(), sk.add_point(Vec2::new(10.0, 4.0), None).unwrap());
-    for p in [a, b] {
-        sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+    let mut lines = Vec::new();
+    for reach in [10.0, 20.0] {
+        let (a, b) = (sk.add_point(Vec2::new(-reach, 4.0), None).unwrap(), sk.add_point(Vec2::new(reach, 4.0), None).unwrap());
+        for p in [a, b] {
+            sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+        }
+        lines.push(sk.add_line_pts(a, b, None).unwrap());
     }
-    let line = sk.add_line_pts(a, b, None).unwrap();
+    assert_ne!(lines[0], lines[1], "two lines of their own, not one given twice");
     let p = sk.add_point(Vec2::new(3.0, 4.0), None).unwrap();
-    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: line }, None).unwrap();
-    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: line }, None).unwrap();
-    assert!(!followed_points(&sk)[p], "one line twice does not place a point");
+    for &c in &lines {
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+    }
+    assert!(!followed_points(&sk)[p], "two lines along one another do not place a point");
+    // Lines that cross do.
+    let mut sk = Sketch::new();
+    let mut lines = Vec::new();
+    for ((x0, y0), (x1, y1)) in [((-10.0, 4.0), (10.0, 4.0)), ((3.0, -9.0), (3.0, 9.0))] {
+        let (a, b) = (sk.add_point(Vec2::new(x0, y0), None).unwrap(), sk.add_point(Vec2::new(x1, y1), None).unwrap());
+        for p in [a, b] {
+            sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+        }
+        lines.push(sk.add_line_pts(a, b, None).unwrap());
+    }
+    let p = sk.add_point(Vec2::new(3.0, 4.0), None).unwrap();
+    for &c in &lines {
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+    }
+    assert!(followed_points(&sk)[p], "two lines that cross place a point");
+}
+
+/// A point is placed by one pair of its conditions, and followed only when that pair's own
+/// two-way choice has a side recorded. A point two circles meet in has the turn of its two
+/// centres; a side recorded for something else about it (here the way it lies up from one centre)
+/// does not make up for a turn that is not listed, and the list stops at its cap.
+#[test]
+fn a_point_is_followed_only_through_the_side_of_its_own_locating_pair() {
+    let build = |fillers: usize| {
+        let mut sk = Sketch::new();
+        let fixed = |sk: &mut Sketch, x: f64, y: f64| {
+            let p = sk.add_point(Vec2::new(x, y), None).unwrap();
+            sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+            p
+        };
+        let (a, b) = (fixed(&mut sk, 0.0, 0.0), fixed(&mut sk, 0.0, 8.0));
+        let p = sk.add_point(Vec2::new(3.0, 4.0), None).unwrap();
+        // Each filler is a point on a line of its own, at a distance from `p`: the way along its
+        // line is one more side, and a connected one, listed before `p`'s turn.
+        for i in 0..fillers {
+            let reach = 500.0 + i as f64;
+            let (u, v) = (fixed(&mut sk, -reach, 10.0), fixed(&mut sk, reach, 10.0));
+            let line = sk.add_line_pts(u, v, None).unwrap();
+            let q = sk.add_point(Vec2::new(13.0 + i as f64, 10.0), None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: q, c: line }, None).unwrap();
+            let far = (10.0 + i as f64).det_hypot(6.0);
+            sk.add_constraint(ConstraintKind::Distance { p, q, value: far }, None).unwrap();
+        }
+        sk.add_constraint(ConstraintKind::Distance { p: a, q: p, value: 5.0 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p: b, q: p, value: 5.0 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::DistanceY { p: a, q: p, value: 4.0 }, None).unwrap();
+        (sk, p)
+    };
+    let (sk, p) = build(0);
+    assert!(followed_points(&sk)[p], "with room in the list, the turn of the two centres is recorded and the point followed");
+    let (sk, p) = build(256);
+    assert!(soft_sides_of(&sk) >= 256, "the list is full of the fillers' sides");
+    assert!(!followed_points(&sk)[p], "the turn is not listed, and the way up from one centre is another choice");
 }
 
 /// Rule 7, nothing accepted today becomes refused: the walk that follows the lines spends its

@@ -4348,9 +4348,18 @@ fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>
     // plumb (the end it runs to is on one side of the other).
     let (mut level, mut plumb): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
     let mut lengths: Vec<(usize, usize, usize, f64)> = Vec::new();
+    // Points held on a level or a plumb line through another: where a round meets such a line
+    // there are two places, one each side of the round's centre along the line.
+    let (mut on_level, mut on_plumb): (std::collections::BTreeSet<usize>, std::collections::BTreeSet<usize>) = Default::default();
     for (b, _) in sub {
         let (Block::User(_, kind) | Block::TangentAt(_, kind, _)) = b else { continue };
         match **kind {
+            ConstraintKind::HorizontalPoints { p, q } | ConstraintKind::DistanceY { p, q, .. } => {
+                on_level.extend([p, q]);
+            }
+            ConstraintKind::VerticalPoints { p, q } | ConstraintKind::DistanceX { p, q, .. } => {
+                on_plumb.extend([p, q]);
+            }
             ConstraintKind::Horizontal { l } => level.push(l),
             ConstraintKind::Vertical { l } => plumb.push(l),
             ConstraintKind::PointOnCurve { p, c } => {
@@ -4396,8 +4405,11 @@ fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>
         let CurveKind::Line { a, b } = c.kind else { continue };
         let points = [a, b].into_iter().chain(offsets_on.get(&l).into_iter().flatten().copied());
         for p in points {
-            let centres = on_at.get(&p).into_iter().flatten().filter(|(centre, _)| *centre != a && *centre != b);
-            let others = dists_at.get(&p).into_iter().flatten().filter(|(other, _)| *other != a && *other != b);
+            // A line's own end has no way along its line from the line's other end; a point off it
+            // has one from either end.
+            let own = p == a || p == b;
+            let centres = on_at.get(&p).into_iter().flatten().filter(|(centre, _)| !own || (*centre != a && *centre != b));
+            let others = dists_at.get(&p).into_iter().flatten().filter(|(other, _)| !own || (*other != a && *other != b));
             for &(centre, size) in centres.chain(others) {
                 #[cfg(test)]
                 follow_override::note_scan();
@@ -4418,6 +4430,18 @@ fn soft_sides(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>
             out.push((Orient::SideX(a, b, value), Vec::new()));
         } else if plumb.contains(&l) {
             out.push((Orient::SideY(a, b, value), Vec::new()));
+        }
+    }
+    // A round met by a level line: which side of its centre along x; by a plumb one, along y.
+    let mut met = std::collections::BTreeSet::new();
+    'met: for &(p, centre, size) in on.iter().chain(&dists) {
+        for (set, plumb) in [(&on_level, false), (&on_plumb, true)] {
+            if set.contains(&p) && centre != p && met.insert((centre, p, plumb)) {
+                if out.len() >= CAP {
+                    break 'met;
+                }
+                out.push((if plumb { Orient::SideY(centre, p, size) } else { Orient::SideX(centre, p, size) }, Vec::new()));
+            }
         }
     }
     // A point at two distances from two points that have none between them.
@@ -5162,6 +5186,66 @@ pub(crate) fn followed_points(sk: &Sketch) -> Vec<bool> {
     covered_points(&state, &sub, &orients)
 }
 
+/// One condition on a point that [`covered_points`] reads, once what it is measured from is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Cond {
+    /// On a line (`true`: at an offset from it, which has a side of its own).
+    Line(usize, bool),
+    /// On a level (`true`) or plumb line through a known point.
+    Axis(bool),
+    /// At a distance from this point (the root of a round's centre).
+    Round(usize),
+}
+
+/// How many conditions of one point [`covered_points`] pairs up (the first of them, sorted).
+const CONDS_LOOKED_AT: usize = 64;
+
+/// The sides recorded with a clear reference, by the points and lines they are between (roots of
+/// coincident points).
+#[derive(Default)]
+struct Recorded {
+    turns: std::collections::BTreeSet<[usize; 3]>,
+    /// Which way along a line one point is from another: (from, to, line).
+    along: std::collections::BTreeSet<(usize, usize, usize)>,
+    of_line: std::collections::BTreeSet<(usize, usize)>,
+    /// Which side of a point another is along x (`level`) or y (`plumb`).
+    level: std::collections::BTreeSet<(usize, usize)>,
+    plumb: std::collections::BTreeSet<(usize, usize)>,
+}
+
+impl Recorded {
+    /// Whether two conditions on the point `r` place it (one place, or two with the choice
+    /// between them recorded): two straight conditions that cross, or two rounds with the turn of
+    /// their centres, or a round and a straight condition with the side along it.
+    fn locates(&self, s: &State, r: usize, a: &Cond, b: &Cond) -> bool {
+        let direction = |c: &Cond| match *c {
+            Cond::Line(l, _) => {
+                let (u, v) = s.line(l);
+                (v - u).normalized()
+            }
+            Cond::Axis(level) => Some(if level { Vec2::X } else { Vec2::Y }),
+            Cond::Round(_) => None,
+        };
+        let with_round = |c: usize, straight: &Cond| -> bool {
+            let Some(d) = direction(straight) else { return false };
+            let offset = matches!(straight, Cond::Line(_, true));
+            let along = matches!(*straight, Cond::Line(l, _) if self.along.contains(&(c, r, l)));
+            let axis = (d.y.abs() < ORIENTED && self.level.contains(&(c, r))) || (d.x.abs() < ORIENTED && self.plumb.contains(&(c, r)));
+            let side = matches!(*straight, Cond::Line(l, true) if self.of_line.contains(&(r, l)));
+            (along || axis) && (!offset || side)
+        };
+        match (a, b) {
+            (Cond::Round(x), Cond::Round(y)) => {
+                let mut t = [*x, *y, r];
+                t.sort_unstable();
+                x != y && self.turns.contains(&t)
+            }
+            (Cond::Round(c), straight) | (straight, Cond::Round(c)) => with_round(*c, straight),
+            _ => direction(a).zip(direction(b)).is_some_and(|(u, v)| u.cross(v).abs() > ORIENTED),
+        }
+    }
+}
+
 /// The points an edit moves that are reached from fixed things one by one: by two straight
 /// conditions, or two conditions of line, circle or distance kind. A line is known through two
 /// known points, by its direction and one known point, or by a tangent to or offset from a
@@ -5188,19 +5272,11 @@ fn covered_points(s: &State, sub: &[(Block, Vec<usize>)], orients: &[(Orient, Ve
         }
     }
     let mut thin = vec![false; n];
-    // The points whose two-way choice has a recorded side to keep (a side that is under the
-    // reference clearance, or past the recording cap, is none).
-    let mut sided = vec![false; n];
-    for (o, _, reference) in orients {
+    for (o, _, _) in orients {
         let p = match *o {
             Orient::Turn([_, _, p]) | Orient::OfLine(p, ..) | Orient::Along(_, p, ..) | Orient::SideX(_, p, _) | Orient::SideY(_, p, _) => p,
             _ => continue,
         };
-        if reference.is_some()
-            && let Some(x) = sided.get_mut(p)
-        {
-            *x = true;
-        }
         if offset(s, *o).is_some_and(|(delta, ..)| delta.abs() < ZERO_MISS)
             && let Some(t) = thin.get_mut(p)
         {
@@ -5239,15 +5315,45 @@ fn covered_points(s: &State, sub: &[(Block, Vec<usize>)], orients: &[(Orient, Ve
             }
         }
     }
+    let mut recorded = Recorded::default();
+    for (o, _, reference) in orients {
+        if reference.is_none() {
+            continue;
+        }
+        let r = |p: usize| root_of(&root, p);
+        match *o {
+            Orient::Turn([a, b, c]) => {
+                let mut t = [r(a), r(b), r(c)];
+                t.sort_unstable();
+                recorded.turns.insert(t);
+            }
+            Orient::Along(c, p, l, _) => {
+                recorded.along.insert((r(c), r(p), l));
+                recorded.along.insert((r(p), r(c), l));
+            }
+            Orient::OfLine(p, l, _) => {
+                recorded.of_line.insert((r(p), l));
+            }
+            Orient::SideX(p, q, _) => {
+                recorded.level.insert((r(p), r(q)));
+                recorded.level.insert((r(q), r(p)));
+            }
+            Orient::SideY(p, q, _) => {
+                recorded.plumb.insert((r(p), r(q)));
+                recorded.plumb.insert((r(q), r(p)));
+            }
+            Orient::RadiusOrder(..) | Orient::Sense(..) => {}
+        }
+    }
     for _ in 0..64 {
         let mut changed = false;
-        let mut straight = vec![0u8; n];
-        let mut round = vec![0u8; n];
-        let bump = |v: &mut [u8], i: usize| {
-            if let Some(x) = v.get_mut(i) {
-                *x = x.saturating_add(1);
+        let mut conds: Vec<Vec<Cond>> = vec![Vec::new(); n];
+        let add = |conds: &mut [Vec<Cond>], i: usize, c: Cond| {
+            if let Some(x) = conds.get_mut(i) {
+                x.push(c);
             }
         };
+        let round_of = |m: usize| Cond::Round(root_of(&root, m));
         let mut set = |v: &mut [bool], i: usize| {
             if let Some(x) = v.get_mut(i)
                 && !*x
@@ -5300,10 +5406,12 @@ fn covered_points(s: &State, sub: &[(Block, Vec<usize>)], orients: &[(Orient, Ve
                         set(&mut lin, c);
                     }
                     if known(&lin, c) {
-                        bump(&mut straight, p);
+                        add(&mut conds, p, Cond::Line(c, false));
                     }
-                    if known(&rnd, c) {
-                        bump(&mut round, p);
+                    if known(&rnd, c)
+                        && let Some(m) = centre(c)
+                    {
+                        add(&mut conds, p, round_of(m));
                     }
                 }
                 ConstraintKind::PointLineDistance { p, l, .. } => {
@@ -5311,41 +5419,45 @@ fn covered_points(s: &State, sub: &[(Block, Vec<usize>)], orients: &[(Orient, Ve
                         set(&mut lin, l);
                     }
                     if known(&lin, l) {
-                        bump(&mut straight, p);
+                        add(&mut conds, p, Cond::Line(l, true));
                     }
                 }
                 ConstraintKind::PointCircleDistance { p, c, .. } => {
-                    if known(&rnd, c) {
-                        bump(&mut round, p);
+                    if known(&rnd, c)
+                        && let Some(m) = centre(c)
+                    {
+                        add(&mut conds, p, round_of(m));
                     }
                 }
                 ConstraintKind::Distance { p, q, .. } => {
                     if known(&pt, q) {
-                        bump(&mut round, p);
+                        add(&mut conds, p, round_of(q));
                     }
                     if known(&pt, p) {
-                        bump(&mut round, q);
+                        add(&mut conds, q, round_of(p));
                     }
                 }
                 ConstraintKind::Length { l, .. } => {
                     if let Some((a, b)) = ends(l) {
                         if known(&pt, b) {
-                            bump(&mut round, a);
+                            add(&mut conds, a, round_of(b));
                         }
                         if known(&pt, a) {
-                            bump(&mut round, b);
+                            add(&mut conds, b, round_of(a));
                         }
                     }
                 }
+                // On a level line through the other point (or a plumb one).
                 ConstraintKind::HorizontalPoints { p, q }
                 | ConstraintKind::VerticalPoints { p, q }
                 | ConstraintKind::DistanceX { p, q, .. }
                 | ConstraintKind::DistanceY { p, q, .. } => {
+                    let level = matches!(**k, ConstraintKind::HorizontalPoints { .. } | ConstraintKind::DistanceY { .. });
                     if known(&pt, q) {
-                        bump(&mut straight, p);
+                        add(&mut conds, p, Cond::Axis(level));
                     }
                     if known(&pt, p) {
-                        bump(&mut straight, q);
+                        add(&mut conds, q, Cond::Axis(level));
                     }
                 }
                 ConstraintKind::Midpoint { p, l } => {
@@ -5375,8 +5487,8 @@ fn covered_points(s: &State, sub: &[(Block, Vec<usize>)], orients: &[(Orient, Ve
                         set(&mut lin, l);
                     }
                     if known(&lin, l) {
-                        bump(&mut straight, a);
-                        bump(&mut straight, b);
+                        add(&mut conds, a, Cond::Line(l, false));
+                        add(&mut conds, b, Cond::Line(l, false));
                     }
                 }
                 CurveKind::Circle { c: m, .. } => {
@@ -5389,8 +5501,8 @@ fn covered_points(s: &State, sub: &[(Block, Vec<usize>)], orients: &[(Orient, Ve
                         set(&mut rnd, l);
                     }
                     if known(&rnd, l) {
-                        bump(&mut round, a);
-                        bump(&mut round, b);
+                        add(&mut conds, a, round_of(m));
+                        add(&mut conds, b, round_of(m));
                     }
                 }
                 _ => {}
@@ -5405,28 +5517,36 @@ fn covered_points(s: &State, sub: &[(Block, Vec<usize>)], orients: &[(Orient, Ve
                 set(&mut radius, c);
             }
         }
-        let mut sum = vec![0u8; n];
-        let mut curved = vec![false; n];
-        let mut with_side = vec![false; n];
-        for i in 0..n {
-            let r = root_of(&root, i);
-            if let (Some(t), Some(a), Some(b)) = (sum.get_mut(r), straight.get(i), round.get(i)) {
-                *t = t.saturating_add(*a).saturating_add(*b);
-                if let Some(c) = curved.get_mut(r) {
-                    *c |= *b > 0;
-                }
-            }
-            if known(&sided, i)
-                && let Some(w) = with_side.get_mut(r)
-            {
-                *w = true;
+        // The conditions of coincident points count together, each once.
+        let mut at: Vec<Vec<Cond>> = vec![Vec::new(); n];
+        for (i, v) in conds.into_iter().enumerate() {
+            if let Some(x) = at.get_mut(root_of(&root, i)) {
+                x.extend(v);
             }
         }
+        for v in &mut at {
+            v.sort_unstable();
+            v.dedup();
+            v.truncate(CONDS_LOOKED_AT);
+        }
+        let mut placed: Vec<Option<bool>> = vec![None; n];
         for i in 0..n {
             let r = root_of(&root, i);
-            // A point found by a round has two places: it is followed only with its side recorded.
-            let choice_kept = !known(&curved, r) || known(&with_side, r);
-            if !known(&pt, i) && sum.get(r).copied().unwrap_or(0) >= 2 && !known(&thin, i) && choice_kept {
+            if known(&pt, i) || known(&thin, i) {
+                continue;
+            }
+            let cs = at.get(r).map_or(&[][..], |v| v.as_slice());
+            let ok = match placed.get(r).copied().flatten() {
+                Some(ok) => ok,
+                None => {
+                    let ok = cs.iter().enumerate().any(|(j, a)| cs.iter().skip(j + 1).any(|b| recorded.locates(s, r, a, b)));
+                    if let Some(x) = placed.get_mut(r) {
+                        *x = Some(ok);
+                    }
+                    ok
+                }
+            };
+            if ok {
                 set(&mut pt, i);
             }
         }
