@@ -72,10 +72,10 @@ fn requests() -> Receiver<Request> {
     let _ = std::thread::Builder::new().name("mcmaster-requests".into()).spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            if let Some(request) = protocol::parse::<Request>(&line) {
-                if tx.send(request).is_err() {
-                    return;
-                }
+            if let Some(request) = protocol::parse::<Request>(&line)
+                && tx.send(request).is_err()
+            {
+                return;
             }
         }
         let _ = tx.send(Request::Quit);

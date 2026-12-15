@@ -53,10 +53,10 @@ impl Browser {
             std::thread::Builder::new().name("mcmaster-events".into()).spawn(move || {
                 for line in BufReader::new(stdout).lines() {
                     let Ok(line) = line else { break };
-                    if let Some(event) = protocol::parse::<Event>(&line) {
-                        if events.send(event).is_err() {
-                            break;
-                        }
+                    if let Some(event) = protocol::parse::<Event>(&line)
+                        && events.send(event).is_err()
+                    {
+                        break;
                     }
                 }
             })?;

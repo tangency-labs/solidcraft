@@ -91,11 +91,11 @@ pub fn from_url(url: &str) -> Option<String> {
 pub fn from_title(title: &str) -> PartInfo {
     let mut t = title.trim();
     for sep in ['|', '\u{2013}', '\u{2014}', '-'] {
-        if let Some((head, tail)) = t.rsplit_once(sep) {
-            if tail.trim().eq_ignore_ascii_case("McMaster-Carr") {
-                t = head.trim_end();
-                break;
-            }
+        if let Some((head, tail)) = t.rsplit_once(sep)
+            && tail.trim().eq_ignore_ascii_case("McMaster-Carr")
+        {
+            t = head.trim_end();
+            break;
         }
     }
     let Some(t) = clean(t) else { return PartInfo::default() };
