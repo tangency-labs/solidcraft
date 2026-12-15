@@ -584,7 +584,6 @@ fn subscribe_control_stream(conn: &Connection, mut on_event: Box<dyn FnMut(Chang
         "id": 1,
         "method": "control.subscribe",
         "params": Remote::scoped(json!({})),
-        "owner": conn.owner(),
         "client": {"pid": std::process::id(), "name": "solidcraft-mcp"},
     });
     if let Some(t) = solidcraft_engine::control_auth::APP.client_token(conn.port(), conn.explicit_token()) {

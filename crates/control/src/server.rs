@@ -272,9 +272,18 @@ impl Hub {
                 let _closed = closed_tx;
                 let connections = Arc::clone(&shared);
                 let clients = Arc::clone(&hub.clients);
-                accept(listener, open, MAX_CONNECTIONS, max_line, REFUSAL_DRAIN, &shared, Some(&clients), &spawn_thread, move |stream| {
-                    hub.serve_inner(stream, &token, requests.clone(), patient, Some(Arc::clone(&connections)))
-                });
+                let auth_token = Arc::clone(&token);
+                accept(
+                    listener,
+                    open,
+                    MAX_CONNECTIONS,
+                    max_line,
+                    REFUSAL_DRAIN,
+                    &shared,
+                    Some((&clients, auth_token.as_str())),
+                    &spawn_thread,
+                    move |stream| hub.serve_inner(stream, &token, requests.clone(), patient, Some(Arc::clone(&connections))),
+                );
             })
             .map(drop)?;
         Ok(stop)
@@ -361,7 +370,7 @@ fn accept(
     max_line: usize,
     drain: Duration,
     shared: &Arc<Accepted>,
-    clients: Option<&Arc<ActiveClients>>,
+    clients: Option<(&Arc<ActiveClients>, &str)>,
     spawn: &SpawnThread,
     handle: impl Fn(TcpStream) + Clone + Send + 'static,
 ) {
@@ -372,13 +381,20 @@ fn accept(
         if open.fetch_add(1, Ordering::Relaxed) >= max {
             open.fetch_sub(1, Ordering::Relaxed);
             // A second handle only buys the read of what it already sent; the refusal goes either
-            // way (#10967).
+            // way (#10967). Client holder metadata is disclosed only after the caller proves it
+            // holds the control token (#32652).
             let mut out = stream;
             let mut reader = out.try_clone().ok().map(|socket| BufReader::new(ClientInput { socket, deadline: None, stopped: None }));
             let mut refusal = json!({"ok": false, "error": TOO_MANY_CONNECTIONS});
-            if let Some(list) = clients.map(|c| c.snapshot()).filter(|list| !list.is_empty()) {
-                refusal["limit"] = json!(max);
-                refusal["clients"] = Value::Array(list);
+            if let Some((active, expected_token)) = clients
+                && let Some(r) = reader.as_mut()
+                && overflow_authenticated(r, expected_token, max_line, drain.min(Duration::from_millis(50)))
+            {
+                let list = active.snapshot();
+                if !list.is_empty() {
+                    refusal["limit"] = json!(max);
+                    refusal["clients"] = Value::Array(list);
+                }
             }
             refuse(&mut out, reader.as_mut(), &refusal, max_line, drain);
             continue;
@@ -517,6 +533,24 @@ fn token_of(line: &str) -> Option<String> {
 /// connection is then closed.
 fn unauthorized(docs: &str) -> Value {
     json!({"ok": false, "error": format!("unauthorized: send the control token as \"token\" (see {docs})")})
+}
+
+/// Authenticate an overflow connection within a short bounded wait before disclosing active
+/// client metadata in a `TOO_MANY_CONNECTIONS` refusal (#32652).
+fn overflow_authenticated(reader: &mut BufReader<ClientInput>, token: &str, max_line: usize, wait: Duration) -> bool {
+    reader.get_mut().deadline = Some(Instant::now() + wait);
+    loop {
+        match read_line(reader, max_line) {
+            Ok(Some(raw)) => {
+                let line = String::from_utf8_lossy(&raw);
+                if line.trim().is_empty() {
+                    continue;
+                }
+                return token_of(&line).is_some_and(|t| tokens_match(&t, token));
+            }
+            Ok(None) | Err(_) => return false,
+        }
+    }
 }
 
 /// Refuse the connection: the reply, then the end of what we send, then what the client had
@@ -2720,10 +2754,22 @@ mod tests {
             held.push(s);
         }
 
+        // An unauthenticated caller receives the generic refusal without active client metadata.
+        let mut unauth = TcpStream::connect(addr).unwrap();
+        unauth.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        send(&mut unauth, &json!({"id": 1, "method": "document.revision", "token": "wrong-token"})).unwrap();
+        let mut line = String::new();
+        BufReader::new(unauth.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let unauth_refused: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(unauth_refused["ok"], false, "{unauth_refused}");
+        assert_eq!(unauth_refused["error"], TOO_MANY_CONNECTIONS, "{unauth_refused}");
+        assert!(unauth_refused.get("clients").is_none(), "{unauth_refused}");
+        assert!(unauth_refused.get("limit").is_none(), "{unauth_refused}");
+
         let mut late = TcpStream::connect(addr).unwrap();
         late.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         send(&mut late, &json!({"id": 1, "method": "document.revision", "token": token})).unwrap();
-        let mut line = String::new();
+        line.clear();
         BufReader::new(late.try_clone().unwrap()).read_line(&mut line).unwrap();
         let refused: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(refused["ok"], false, "{refused}");

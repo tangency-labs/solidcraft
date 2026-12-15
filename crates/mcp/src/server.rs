@@ -1001,11 +1001,13 @@ fn spawn_thread<T: Send + 'static>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn run_stdin_reader(
     mut input: impl std::io::BufRead + Send,
     in_flight: &AtomicUsize,
     flight: &Mutex<FlightState>,
     side: &Mutex<Option<Side>>,
+    shutdown: &AtomicBool,
     reader_tx: &mpsc::Sender<ServeEvent>,
     reader_out: &mpsc::Sender<String>,
     refuse: &Refuse,
@@ -1013,16 +1015,25 @@ fn run_stdin_reader(
     let _done = EventDoneGuard(reader_tx, || ServeEvent::ReaderClosed);
     std::thread::scope(|scope| {
         while let Some(incoming) = read_message(&mut input, solidcraft_engine::MAX_LINE)? {
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
             if let Incoming::Line(line) = &incoming {
                 if let Some(cancelled) = cancelled_notification(line) {
                     let cancel_remote = flight.lock().ok().is_some_and(|mut f| f.cancel(&cancelled.request_id));
-                    if cancel_remote && let Some((mut remote, _, _, _)) = side_probe(side) {
+                    if cancel_remote
+                        && !shutdown.load(Ordering::SeqCst)
+                        && let Some((mut remote, _, _, _)) = side_probe(side)
+                    {
                         let sent = start_thread(refuse, "mcp cancel", scope, move || {
-                            let _ = remote.cancel_side_channel();
+                            if !shutdown.load(Ordering::SeqCst) {
+                                let _ = remote.cancel_side_channel();
+                            }
                         });
                         // A cancel with no thread of its own is sent from here: it must
                         // reach the app (#26214).
                         if sent.is_err()
+                            && !shutdown.load(Ordering::SeqCst)
                             && let Some((mut remote, _, _, _)) = side_probe(side)
                         {
                             let _ = remote.cancel_side_channel();
@@ -1034,6 +1045,7 @@ fn run_stdin_reader(
                 // takes its turn and gets that refusal, as it does when nothing is in
                 // flight. Answered here it ran with the argument dropped.
                 if in_flight.load(Ordering::SeqCst) > 0
+                    && !shutdown.load(Ordering::SeqCst)
                     && let Some((id, tool_name, args)) = side_call(line)
                     && let Some((mut remote, options, scope_paths, own)) = side_probe(side)
                     && let Some(args) = crate::tools::checked_arguments(options, &tool_name, args)
@@ -1043,6 +1055,9 @@ fn run_stdin_reader(
                     // A side call with no thread of its own takes its turn below, as when
                     // nothing is in flight (#26214).
                     let answered = start_thread(refuse, "mcp side call", scope, move || {
+                        if shutdown.load(Ordering::SeqCst) {
+                            return;
+                        }
                         let args = own_args.as_ref().unwrap_or(&args);
                         let mut result = vfs::scoped(scope_paths, || call_tool_with(&mut remote, &tool_name, args, options));
                         say_own_tab_gone(&mut result, own_args.as_ref());
@@ -1256,15 +1271,16 @@ impl Server {
                     return Err(e);
                 }
             };
+            let shutdown = AtomicBool::new(false);
             let read = std::thread::scope(|scope| {
-                let (in_flight, flight, side) = (&in_flight, &flight, &side);
+                let (in_flight, flight, side, shutdown) = (&in_flight, &flight, &side, &shutdown);
                 let reader_out = out_tx.clone();
                 let reader_tx = tx.clone();
                 let refuse = &refuse;
                 let reader = start_thread(refuse, "mcp stdin reader", scope, move || {
-                    run_stdin_reader(input, in_flight, flight, side, &reader_tx, &reader_out, refuse)
+                    run_stdin_reader(input, in_flight, flight, side, shutdown, &reader_tx, &reader_out, refuse)
                 })?;
-                self.run_serve_loop(&rx, &tx, &out_tx, in_flight, flight, side);
+                self.run_serve_loop(&rx, &tx, &out_tx, in_flight, flight, side, shutdown);
                 reader.join().unwrap_or_else(|_| Err(std::io::Error::other("the stdin reader stopped")))
             });
             self.inner.set_notifier(None);
@@ -1287,6 +1303,7 @@ impl Server {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let flight = Arc::new(Mutex::new(FlightState::new(self.inner.tools().listed)));
         let side: Arc<Mutex<Option<Side>>> = Arc::new(Mutex::new(self.side()));
+        let shutdown = Arc::new(AtomicBool::new(false));
         let (out_tx, out_rx) = mpsc::channel::<String>();
         let (tx, rx) = mpsc::channel::<ServeEvent>();
         let notify_tx = Arc::new(Mutex::new(out_tx.clone()));
@@ -1321,6 +1338,7 @@ impl Server {
         let reader_in_flight = Arc::clone(&in_flight);
         let reader_flight = Arc::clone(&flight);
         let reader_side = Arc::clone(&side);
+        let reader_shutdown = Arc::clone(&shutdown);
         let reader_tx = tx.clone();
         let reader_out = out_tx.clone();
         #[cfg(test)]
@@ -1328,7 +1346,7 @@ impl Server {
         #[cfg(not(test))]
         let reader_refuse = Refuse;
         let reader = match spawn_thread(&refuse, "mcp stdin reader", move || {
-            run_stdin_reader(input, &reader_in_flight, &reader_flight, &reader_side, &reader_tx, &reader_out, &reader_refuse)
+            run_stdin_reader(input, &reader_in_flight, &reader_flight, &reader_side, &reader_shutdown, &reader_tx, &reader_out, &reader_refuse)
         }) {
             Ok(reader) => reader,
             Err(e) => {
@@ -1339,7 +1357,7 @@ impl Server {
                 return Err(e);
             }
         };
-        let reader_closed = self.run_serve_loop(&rx, &tx, &out_tx, &in_flight, &flight, &side);
+        let reader_closed = self.run_serve_loop(&rx, &tx, &out_tx, &in_flight, &flight, &side, &shutdown);
         self.inner.set_notifier(None);
         drop(out_tx);
         let written = writer.join().unwrap_or_else(|_| Err(std::io::Error::other("the stdout writer stopped")));
@@ -1348,6 +1366,7 @@ impl Server {
         written.and(read)
     }
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
     fn run_serve_loop(
         &mut self,
         rx: &mpsc::Receiver<ServeEvent>,
@@ -1356,6 +1375,7 @@ impl Server {
         in_flight: &AtomicUsize,
         flight: &Mutex<FlightState>,
         side: &Mutex<Option<Side>>,
+        shutdown: &AtomicBool,
     ) -> bool {
         let mut watch = WatchMode::Idle;
         let mut use_poll_timeout = self.sync_watch(&mut watch, tx, out_tx);
@@ -1394,6 +1414,10 @@ impl Server {
                 break;
             }
             use_poll_timeout = self.sync_watch(&mut watch, tx, out_tx);
+        }
+        shutdown.store(true, Ordering::SeqCst);
+        if let Ok(mut s) = side.lock() {
+            *s = None;
         }
         drop(watch);
         self.inner.tools().backend.disconnect();
