@@ -1015,6 +1015,10 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
 
 /// The refusal a plain-JSON save of this design gets, with the path it was going to.
 fn json_refused(app: &SolveApp, params: &Value) -> Option<String> {
+    // Host preparation checks the writer's copy with its drawings embedded.
+    if app.services.persist_design.is_some() {
+        return None;
+    }
     let path = params.get("path").and_then(Value::as_str).filter(|path| !path.trim().is_empty()).or(app.session.path.as_deref())?;
     let json = match params.get("format").and_then(Value::as_str) {
         Some(format) => format == "json",
@@ -1023,7 +1027,7 @@ fn json_refused(app: &SolveApp, params: &Value) -> Option<String> {
     if !json {
         return None;
     }
-    solidcraft_engine::io::json_refusal(&app.session.doc).map(|why| format!("{path}: {why}"))
+    app.session.json_save_refusal(path).map(|why| format!("{path}: {why}"))
 }
 
 fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, String>) {
@@ -1632,6 +1636,45 @@ mod tests {
         // Any other message takes the offer away.
         h.app.set_status("Saved", false);
         assert!(!h.app.status_save_sc);
+    }
+
+    #[test]
+    fn json_save_keeps_separate_drawing_images_and_refuses_embedded_ones() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("Drawing.json");
+        let drawing_path = h.dir.join("Sheet.scdwg");
+        let image_path = h.dir.join("Logo.png");
+        image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 255])).save(&image_path).unwrap();
+        h.app.run("file.save_as", json!({"path": path})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("test").unwrap().sheets[0].id);
+        h.app.run("drawing.image.add", json!({"sheet": sheet, "file": image_path, "rect_mm": [10, 20, 30, 40]})).unwrap();
+
+        // Embedded image bytes cannot go in JSON; the original empty design stays intact.
+        let before = std::fs::read(&path).unwrap();
+        assert!(!super::start(&mut h.app, "file.save", json!({})));
+        assert!(h.app.saving.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(h.app.session.is_dirty());
+
+        h.app.run("drawing.save_file", json!({"path": drawing_path})).unwrap();
+        // Remove the existing drawing file so Save must actually write it again.
+        std::fs::rename(&drawing_path, h.dir.join("Previous.scdwg")).unwrap();
+        assert!(super::json_refused(&h.app, &json!({})).is_none());
+        assert!(super::start(&mut h.app, "file.save", json!({})));
+        super::tick(&mut h.app, true);
+        assert!(h.app.saving.is_none());
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved["drawings"].as_array().is_none_or(|d| d.is_empty()));
+        assert!(drawing_path.exists());
+        assert!(!std::fs::read(&drawing_path).unwrap().is_empty());
+
+        // Host saves keep the drawing embedded, even with a separate native file.
+        let writes = browser_writes(&mut h.app);
+        assert!(!super::start(&mut h.app, "file.save", json!({})));
+        assert!(writes.borrow().is_empty());
+        assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("drawing images")));
     }
 
     #[test]

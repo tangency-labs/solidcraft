@@ -4130,6 +4130,11 @@ impl Session {
         design
     }
 
+    /// Why plain JSON cannot carry the design this save would write.
+    pub fn json_save_refusal(&self, path: &str) -> Option<String> {
+        solidcraft_io::json_refusal(&self.design_saved(Some(path)))
+    }
+
     /// [`Self::design_at`] as `file.save` and `file.save_as` write it: without the bodies of
     /// linked designs when the design is saved without them ([`Session::linked_bodies`]). Only
     /// the file's copy: the session, its history and its recovery copies keep the bodies.
