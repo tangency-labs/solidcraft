@@ -45,6 +45,9 @@ pub struct Options {
     /// The app takes the host's look as its own (feature `look`): it takes it with
     /// [`crate::look::take`] and answers with [`crate::look::answer`].
     pub look: bool,
+    /// The app's shortcuts for the actions both apps have follow the host's (feature `keys`): it
+    /// takes them with [`crate::keys::take`] and answers with [`crate::keys::answer`].
+    pub keys: bool,
 }
 
 /// The app a window would run, made from the creation context.
@@ -73,6 +76,9 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
     }
     if options.look {
         features.push(crate::protocol::LOOK);
+    }
+    if options.keys {
+        features.push(crate::protocol::KEYS);
     }
     if options.parts.iter().any(|part| part.role == crate::protocol::Role::Layer3d) {
         features.push(crate::protocol::LAYER3D);
@@ -149,8 +155,8 @@ pub fn run(app: &AppInfo, tool_sets: Vec<ToolSet>, options: Options, creator: Cr
         if let Some(view) = crate::view::reported(&offscreen.ctx) {
             guest.view_changed(view)?;
         }
-        for (req, result) in crate::look::answers(&offscreen.ctx) {
-            guest.look_taken(req, result)?;
+        for (req, outcome) in crate::handoff::answers(&offscreen.ctx) {
+            guest.answer_app(req, outcome)?;
         }
         if let Some(text) = output.copied {
             guest.copied(text)?;
@@ -297,10 +303,10 @@ pub(crate) fn pace(
                     crate::view::give(&offscreen.ctx, view);
                     changed = true;
                 }
-                GuestEvent::Look { req, look } => {
-                    // A look the app had not taken yet is replaced: the newer one is installed.
-                    if let Some(replaced) = crate::look::give(&offscreen.ctx, req, look) {
-                        guest.look_replaced(replaced)?;
+                GuestEvent::ToApp { req, request } => {
+                    // One the app had not taken yet is replaced: the newer one is taken.
+                    if let Some((replaced, failure)) = crate::handoff::give(&offscreen.ctx, req, request) {
+                        guest.answer_app(replaced, Err(failure))?;
                     }
                     changed = true;
                 }
@@ -310,7 +316,7 @@ pub(crate) fn pace(
                     saves.retain(|save| *save != req);
                     designs.retain(|design: &crate::design::DesignRequest| design.req() != Some(req));
                     let queued = saves.len() + designs.len() != before;
-                    if queued || crate::look::withdraw(&offscreen.ctx, req) {
+                    if queued || crate::handoff::withdraw(&offscreen.ctx, req) {
                         guest.cancelled(req)?;
                     }
                 }
