@@ -70,6 +70,10 @@ pub(super) fn label(source: &str, resolved: &str) -> Text {
 }
 
 fn heading(app: &SolveApp, name: &str) -> Text {
+    // A tab the person renamed reads as its tab does.
+    if let Some(given) = app.toolbar_custom.tab_names.get(name) {
+        return Text::User(given.clone());
+    }
     let raw = workspace::tab_label(name);
     let caption = toolbar::ribbon_label(app, name);
     catalog_label(&workspace::word_cased(raw), &caption).unwrap_or_else(|| label(raw, &caption))
@@ -157,7 +161,7 @@ type Commands = BTreeMap<&'static str, (&'static CommandSpec, CommandFacts)>;
 /// the same snapshot contains both its pinned and its overflow placements.
 #[derive(PartialEq)]
 struct TabLayout {
-    tab: Option<&'static str>,
+    tab: Option<String>,
     active_component: bool,
     editing: bool,
     /// Annotate mode is open: the Annotate tab's Finish and Cancel show (#28812).
@@ -181,7 +185,7 @@ impl TabLayout {
         let tab = if render { Some("RENDER") } else { toolbar::builtin_ribbon_tabs(app).into_iter().find(|t| *t == app.ui.tab) };
         let p = &app.preferences;
         Self {
-            tab,
+            tab: tab.map(str::to_owned),
             active_component: toolbar::panel_shown(app, "MODEL", "ACTIVE COMPONENT"),
             editing: toolbar::panel_shown(app, "MODEL", "FINISH EDITING"),
             annotating: toolbar::panel_shown(app, "ANNOTATE", "FINISH ANNOTATE"),
@@ -530,7 +534,7 @@ impl Module<SolveApp> for CommandCatalog {
             return cached.description.clone();
         }
         let mut commands = Commands::new();
-        let tab = layout.tab.and_then(|tab| {
+        let tab = layout.tab.as_deref().and_then(|tab| {
             let node = match &layout.render_jobs {
                 Some(jobs) => self.render_tab(app, jobs),
                 None => self.tab(app, tab, &overlay, &mut commands),

@@ -5,6 +5,13 @@
 file	fn	pattern	n	status	code	reason
 crates/solidcore-cadir/src/lib.rs	Model::region_tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
 crates/solidcore-cadir/src/lib.rs	tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
+crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	1	proven	chunks_exact(unknowns)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
+crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	2	proven	chunks_exact_mut(free)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
+crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	3	proven	chunks_exact(unknowns)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
+crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	4	proven	chunks_exact_mut(free)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
+crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	5	proven	chunks_exact(free)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
+crates/solidcore-kernel/src/blend/blend_setback.rs	least_squares	chunks	1	proven	chunks_exact(cols)	Only inside the loop over k in 0..cols, so cols is at least 1.
+crates/solidcore-kernel/src/blend/blend_setback.rs	least_squares	chunks	2	proven	chunks_exact_mut(cols)	Only inside the loop over k in 0..cols, so cols is at least 1.
 crates/solidcore-kernel/src/eval/forms_view_queries/native_face.rs	eval_tile	chunks	1	proven	chunks_exact(tile.degree[0] + 1)	Private Tile roots come from surface_tiles with degree at most MAX_DEGREE (32); subdivision keeps the parent degree, so the row size is 1..=33.
 crates/solidcore-kernel/src/eval/forms_view_queries/native_face.rs	split_tile	chunks	1	proven	chunks_exact(p + 1)	Private Tile roots have degree at most MAX_DEGREE (32) and split_tile preserves it, so p + 1 is nonzero and at most 33.
 crates/solidcore-kernel/src/eval/forms_view_queries/native_face/enclosure.rs	ChartSpan::u_rows	with_capacity	1	proven	Vec::with_capacity(q + 1)	ChartSpan::new checks both native degrees in 1..=32; at most 33 interval controls are reserved.
@@ -240,6 +247,7 @@ crates/solidcore-blend/src/blend/feature_executive.rs	FeatureExecutive::take_off
 crates/solidcore-blend/src/blend/feature_executive.rs	collect_feature_loop_edges	Vec::remove	1	open	remove(kk)	
 crates/solidcore-blend/src/blend/feature_executive.rs	fix_edge_chain_list	Vec::remove	1	open	remove(id)	
 crates/solidcore-blend/src/blend/feature_executive.rs	fix_edge_chain_list	Vec::remove	2	open	remove(id)	
+crates/solidcore-blend/src/blend/fill_past_rim.rs	faces_profile	Vec::swap_remove	1	proven	swap_remove(i)	i comes from position() on the same Vec just before, so it is in bounds.
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	close_round_loop	Vec::remove	1	proven	remove(i)	i is from enumerate() over the same Vec, with no intervening mutation
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	close_round_loop	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	closing_face	windows	1	proven	windows(2)	constant non-zero size
@@ -376,6 +384,7 @@ crates/solidcore-kernel/src/blend/fillet_section/certificate.rs	gn_certify_span	
 crates/solidcore-kernel/src/blend/fillet_section/definition.rs	bern_taylor	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/definition.rs	evaluate_definition	int-rem	1	proven	(memo.next + 1) % STATION_MEMO	divisor is the non-zero constant STATION_MEMO
 crates/solidcore-kernel/src/blend/fillet_section/definition_box.rs	bern_taylor_over	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-kernel/src/blend/fillet_section/definition_box/rows.rs	RowFace::sharpen	Vec::insert	1	proven	insert(i + 1, leaf(m, hi, b))	list.get_mut(i) matched Some just above, so i < len and i + 1 <= len
 crates/solidcore-kernel/src/blend/fillet_section/form.rs	hermite_points_sided	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/form.rs	hermite_points_sided	windows	2	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/recertify.rs	pieces	swap	1	open	swap(0, 1)	
@@ -973,6 +982,9 @@ crates/solidcore-kernel/src/query/poly.rs	PolyBrep::face_normal	int-rem	3	proven
 crates/solidcore-kernel/src/query/poly.rs	PolyBrep::link_radials	int-rem	1	proven	(i + 1) % n	inside edges.iter().enumerate(), so n = edges.len() > 0
 crates/solidcore-kernel/src/query/poly.rs	PolyBrep::link_radials	int-rem	2	proven	(i + n - 1) % n	inside edges.iter().enumerate(), so n = edges.len() > 0
 crates/solidcore-kernel/src/query/tess.rs	TessSrfCache::implant_uv_segment	Vec::insert	1	proven	insert(0, TessHandle::PolyEdge(segment))	index 0 is never past the end
+crates/solidcore-kernel/src/surface/bspline_coincide.rs	AxisExtraction::apply	Vec::insert	1	proven	insert(k, k_pole)	work.get(k)? established k < len without an intervening mutation. Initial capacity reserves input.len() + insertions.len() using checked_add and try_reserve_exact, and exactly one pole is added per insertion.
+crates/solidcore-kernel/src/surface/bspline_coincide.rs	AxisExtraction::new	Vec::insert	1	proven	insert(at, t)	at = k.checked_add(1)?; the preceding guard rejects at > knots.len(), and knots.try_reserve(1) succeeds before insertion.
+crates/solidcore-kernel/src/surface/bspline_coincide/exact_verify.rs	sort_and_dedup_exact	Vec::insert	1	proven	insert(lo, v)	lo starts at 0 and the binary search keeps lo <= hi <= out.len() (hi starts at out.len(), lo only grows to mid + 1 <= hi), so lo is never past the end.
 crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	1	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
 crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	2	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
 crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	3	proven	(ii + cnt - 1) % cnt	cnt >= 2: the function returns above when it is less
@@ -1291,8 +1303,8 @@ crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	i
 crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	int-div	2	proven	(found_index - 1) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	int-rem	1	proven	found_index % 2	constant non-zero divisor
 crates/solidcore-kernel/src/topology/trimming_tools.rs	order_curves_into_loops	int-rem	2	proven	found_index % 2	constant non-zero divisor
-crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	1	proven	insert(idx + 1, new_curve)	idx is position() in self.curves, so idx + 1 <= len()
-crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	2	proven	insert(idx + 1, o)	returns Err when idx + 1 > self.orients.len()
+crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	1	proven	insert(at, new_curve)	at is idx or idx + 1 with idx = position() in self.curves, so at <= len()
+crates/solidcore-kernel/src/topology/trimming_tools/curve_loops.rs	CurveLoops::insert_into_loops	Vec::insert	2	proven	insert(at, o)	returns Err when at > self.orients.len()
 crates/solidcore-local/src/vertex_chamfer.rs	ordered	Vec::remove	1	proven	remove(best?)	best is only ever set to an index i from left.iter().enumerate() in the loop just above, so best < left.len()
 crates/solidcore-step-export/src/brep_to_model.rs	brep_to_model	with_capacity	1	proven	Vec::with_capacity(65)	constant capacity
 crates/solidcore-step-export/src/brep_to_model.rs	bspline_surface	chunks	1	proven	chunks(v_count)	v_count is net.v_count.max(1)

@@ -687,7 +687,7 @@ authoring forms (JSON, with a generated `panel!` macro and types), versioning an
 
 | | |
 |---|---|
-| Status | Asked for by the owner, 2026-11-30 |
+| Status | Proposed |
 | Started | 2026-12-01 |
 | Implements | `screen@0.1` |
 
@@ -767,13 +767,12 @@ same worker and contract, as its own small step.
 
 | | |
 |---|---|
-| Status | Decided |
+| Status | Proposed |
 | Started | 2026-12-11 |
 | Implements | `tools@0.1` |
 
-The owner [asked the lead maintainer](DISCORD_LINK_ASK) whether plugins may have their
-own ribbon tab ("People are asking for it"); the maintainer [agreed](DISCORD_LINK_YES).
-This implements the capability anticipated after #15609, without adding a workspace or mode.
+We propose an optional plugin-owned ribbon tab so related commands can stay together,
+without adding a workspace or mode.
 
 A manifest may declare one `runtime.ribbon_tab` object: `name` is a UK English label,
 1–80 printable characters; `icon` is optional, a package-relative SVG using the existing

@@ -88,6 +88,8 @@ image = { workspace = true }
 # Tests measure meshes at their own tolerances.
 solidcraft-kernel = { workspace = true }
 wat = "1"
+# The naming corpus opens design files without their model cache to compare kernels.
+zip = { workspace = true }
 
 # Most integration tests share one binary, tests/integration.rs, which takes each file in tests/ as
 # a module: every test binary links this crate and everything below it, which took minutes and about
