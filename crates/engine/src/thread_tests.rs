@@ -1517,6 +1517,77 @@ fn a_thread_saved_before_fit_face_rebuilds_as_it_did_until_edited() {
     assert!(old.doc.to_json().contains("fit_face"));
 }
 
+/// A field edit (`timeline.edit`) of a modelled thread is made as a thread is made now, as a
+/// redefine is: one saved before `fit_face` and given another size sets its face to it. An edit
+/// that gives `fit_face: false` keeps it.
+#[test]
+fn a_field_edit_of_a_modelled_thread_sets_its_face_to_the_new_size() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4.5, "height": 10, "body_name": "Shaft"}));
+    let made = run(&mut s, "solid.thread", json!({"face": [4.5, 0, 5], "designation": "M8", "modeled": true, "from": [4.5, 0, 10]}));
+    let feature = made["feature"].as_u64().unwrap();
+    let mut old = saved_before_fit_face(&s);
+    run(&mut old, "timeline.edit", json!({"feature": feature, "set": {"designation": "M6"}}));
+    assert!((over_crests(&old, "Shaft") - 6.0).abs() < 1e-6, "{}", over_crests(&old, "Shaft"));
+    let fits = |s: &Session| {
+        serde_json::from_str::<Value>(&s.doc.to_json()).unwrap()["features"].as_array().unwrap().last().unwrap()["fit_face"] == json!(true)
+    };
+    assert!(fits(&old));
+
+    let mut kept = saved_before_fit_face(&s);
+    let _ = kept.execute("timeline.edit", &json!({"feature": feature, "set": {"designation": "M6", "fit_face": false}}));
+    assert!(!fits(&kept));
+}
+
+/// A shaft grows past a shoulder at least as wide as the thread: M20 on a 10 mm shaft standing on
+/// a 40 mm block, which is left whole.
+#[test]
+fn a_modelled_thread_grows_a_shaft_next_to_a_wider_shoulder() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 10, "body_name": "Part"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 10], "radius": 5, "height": 25, "operation": "join", "targets": ["Part"]}));
+    let made = run(&mut s, "solid.thread", json!({"face": [5, 0, 25], "designation": "M20", "modeled": true, "from": [5, 0, 35]}));
+    assert!(made["warning"].is_null(), "{made}");
+    assert!(s.model.state().body("Part").unwrap().body.validity().is_empty());
+    assert!((over_crests(&s, "Part") - 20.0).abs() < 1e-6, "{}", over_crests(&s, "Part"));
+    let block = volume_between(&s, "Part", (0.0, 10.0), None);
+    assert!((block - 16000.0).abs() < 1e-3, "{block}");
+}
+
+/// A hole that would be widened through a wall thinner than its growth is refused, saying so:
+/// 1/2 NPT in the 5 mm bore of a 14 mm tube. The design is left as it was.
+#[test]
+fn a_modelled_thread_refuses_to_widen_a_hole_through_a_thin_wall() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 7, "height": 20, "body_name": "Part"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 2.5, "height": 22, "body_name": "Bore"}));
+    run(&mut s, "solid.combine", json!({"target": "Part", "tools": ["Bore"], "operation": "cut"}));
+    let before = s.doc.to_json();
+    let e = s.execute("solid.thread", &json!({"face": [2.5, 0, 10], "designation": "1/2 NPT", "modeled": true})).unwrap_err().to_string();
+    assert!(e.contains("can't widen this 5 mm hole") && e.contains("the hole would break through it"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// A modelled internal taper thread over a whole through-hole, with no `from`, starts at the mouth
+/// nearer the pick: the same part as with `from` at that mouth, and not as from the other.
+#[test]
+fn a_modelled_internal_taper_thread_starts_at_the_mouth_nearer_the_pick() {
+    let low_half = |extra: Value| {
+        let mut s = bored_plate(14.0);
+        let mut ask = json!({"designation": "1/2 NPT", "modeled": true});
+        ask.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.thread", ask);
+        volume_between(&s, "Part", (0.0, 6.0), None)
+    };
+    let from_low = low_half(json!({"face": [7, 0, 6], "from": [7, 0, 0]}));
+    let from_high = low_half(json!({"face": [7, 0, 6], "from": [7, 0, 12]}));
+    assert!((from_low - from_high).abs() > 1.0, "{from_low} vs {from_high}");
+    for (z, want) in [(5.0, from_low), (7.0, from_high)] {
+        let got = low_half(json!({"face": [7, 0, z]}));
+        assert!((got - want).abs() < 1e-3, "picked at {z}: {got} vs {want} ({from_low}, {from_high})");
+    }
+}
+
 /// A shaft a thread would grow past a narrower shoulder is refused, naming the shoulder: M20 on the
 /// 10 mm shaft standing on a 16 mm collar. The design is left as it was.
 #[test]
