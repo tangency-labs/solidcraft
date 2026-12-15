@@ -40,6 +40,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("inspect.thickness", "turns the thickness analysis on in the view, measured by the app's own worker"),
     ("inspect.zebra", "turns a surface analysis on in the view"),
     // What a copy has not.
+    ("component.links", "resolves linked files against the design's file path, which a copy has not"),
     ("doc.info", "reads the design's file, which a copy has not"),
     ("inspect.section.list", "lists the section views shown, which a copy has not"),
     ("view.status_items", "reads the status bar's items, which a copy has not"),
@@ -52,8 +53,6 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("render.settings.get", "reads the render settings"),
     ("render.status", "reads the window's render jobs, which a copy has not"),
     ("render.texture.list", "lists the render textures"),
-    // Reads design files, not the open design: its move to a copy is a change of its own.
-    ("inspect.where_used", "reads the designs under a folder from disk; moved to a copy separately"),
     // Bounded readings of one item, or of what the evaluation already holds (an `engine.execute`
     // of a `model.*` command has its evaluation computed ahead on a copy).
     ("inspect.control_net_check", "one face's control net"),
@@ -75,11 +74,13 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("annotation.plane.list", "lists records"),
     ("appearance.list", "lists records"),
     ("bend_note.list", "lists records"),
+    ("browser.find", "searches browser item names in document records, bounded with no geometry computed"),
     ("component.list", "lists records"),
     ("contact.list", "lists records"),
     ("document.list", "lists the open designs, which a copy has not"),
     ("document.revision", "reads a counter"),
     ("engine.commands", "lists the commands"),
+    ("engine.describe", "describes one command and its schemas"),
     ("explode.list", "lists records"),
     ("file.apps", "asks the system, not the design"),
     ("file.slicers", "asks the system, not the design"),

@@ -969,7 +969,8 @@ fn finish_decode(
     // Each folder's chain of parents ends at the top, walked once: a chain stops at a folder
     // already known to end there. Walking every chain with a search per step took minutes on a
     // design with 10 000 nested folders.
-    let parents: std::collections::BTreeMap<u64, Option<u64>> = d.timeline_groups.iter().map(|g| (g.id, g.parent)).collect();
+    let parents: std::collections::BTreeMap<crate::ids::ObjectId, Option<crate::ids::ObjectId>> =
+        d.timeline_groups.iter().map(|g| (g.id, g.parent)).collect();
     let mut ends = std::collections::BTreeSet::new();
     for group in &d.timeline_groups {
         if group.parent.is_some_and(|parent| !group_ids.contains(&parent)) {
@@ -2356,6 +2357,8 @@ mod tests {
             end_setback: None,
             start_extension: None,
             end_extension: None,
+            k_factor: None,
+            bend_allowance: None,
         };
         let saved = |document: &Document| -> Value { serde_json::from_str(&document.to_json()).unwrap() };
         // A flange that follows the rule saves neither key, and a design of format 23 opens as it was.
@@ -3013,9 +3016,14 @@ mod tests {
                 Some("Box1"),
             )
             .unwrap();
-        let group = d.allocate_id().unwrap();
+        let group = d.new_object_id().unwrap();
         d.timeline_groups.push(crate::TimelineGroup { id: group, name: "Details".into(), parent: None, features: vec![feature], joints: Vec::new() });
         d.configs.columns = vec![Column::SuppressFolder(group)];
+        // The folder and its column hold the folder's id as a number, as before.
+        let saved: serde_json::Value = serde_json::from_str(&d.to_json()).unwrap();
+        let number = group.number().unwrap();
+        let expected = (&serde_json::json!(number), &serde_json::json!({"suppress_folder": number}));
+        assert_eq!((&saved["timeline_groups"][0]["id"], &saved["configs"]["columns"][0]), expected);
         d.configs.rows = vec![
             std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "On".into(), cells: vec!["false".into()] }),
             std::sync::Arc::new(ConfigRow { id: d.allocate_id().unwrap(), name: "Off".into(), cells: vec!["true".into()] }),

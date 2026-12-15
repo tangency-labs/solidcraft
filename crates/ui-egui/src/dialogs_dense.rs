@@ -82,6 +82,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_surface::Surf::Extrude { .. } => "surface.extrude",
             crate::dialogs_surface::Surf::Revolve { .. } => "surface.revolve",
             crate::dialogs_surface::Surf::Sweep(_) => "surface.sweep",
+            crate::dialogs_surface::Surf::OffsetCurve(_) => "surface.offset_curve",
             crate::dialogs_surface::Surf::Midsurface(_) => "surface.midsurface",
             crate::dialogs_surface::Surf::Loft { .. } => "surface.loft",
             crate::dialogs_surface::Surf::Blend { .. } => "surface.blend",
@@ -1519,7 +1520,8 @@ pub(crate) fn name_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<Str
     enter
 }
 
-/// The windows besides Extrude whose Name row is shown while the feature is made (#18668).
+/// The windows besides Extrude whose Name row is shown while the feature is made (#18668),
+/// those of construction geometry among them (#32836).
 /// Hole is left out: its window is already as tall as it can be without pushing its refusals out of
 /// view.
 pub(super) fn names_when_new(d: &Dialog) -> bool {
@@ -1530,7 +1532,21 @@ pub(super) fn names_when_new(d: &Dialog) -> bool {
     if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
         return false;
     }
-    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Rib { .. })
+    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Rib { .. }) || names_construction(d)
+}
+
+/// The construction plane, axis and point windows (#32836): what they make is found again by
+/// its name in the browser and in other tools' pickers, so it can be given as it is made.
+fn names_construction(d: &Dialog) -> bool {
+    matches!(
+        d.kind,
+        Kind::OffsetPlane { .. }
+            | Kind::AnglePlane { .. }
+            | Kind::TangentPlane { .. }
+            | Kind::PathPlane { .. }
+            | Kind::Midplane
+            | Kind::Construct { .. }
+    )
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body, or a Cut that keeps
@@ -2007,8 +2023,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if let Some(inp) = d.inputs.iter_mut().find(|inp| inp.label == SPLIT_TOOL_FACES) {
                 inp.multi = true;
             }
-            // The whole surface body cuts with more surface bodies, picked several at once (#13303).
-            let bodies = face_tool && *sheet == 2;
+            // The whole surface body cuts with more surface bodies, picked several at once (#13303),
+            // as does a surface body picked whole as the tool.
+            let body_tool = d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Body { .. }));
+            let bodies = (face_tool && *sheet == 2) || body_tool;
             d.mode_drafts.pick(&mut d.inputs, &mut d.active, SPLIT_TOOL_BODIES, BODIES, bodies);
             if let Some(inp) = d.inputs.iter_mut().find(|inp| inp.label == SPLIT_TOOL_BODIES) {
                 inp.multi = true;
@@ -2037,7 +2055,33 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
+            // What the length below is (#32876): the gap from one copy to the next, or the way
+            // from the first copy to the last, which the command takes as `distance` and
+            // divides by the quantity. The value typed stays as it is when the type changes.
+            let extent = d.extra.contains_key("distance");
+            let mut distance_type = usize::from(extent);
+            render(
+                host,
+                [Field::segments("pp_distance_type", "ui.pattern_distance_type", &mut distance_type, &["ui.spacing", "ui.pattern_extent"], &[])],
+            );
+            if (distance_type == 1) != extent {
+                if extent {
+                    d.extra.remove("distance");
+                } else {
+                    d.extra.insert("distance".into(), json!(spacing));
+                }
+            }
             enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
+            // Along the path, or in a straight line from one copy's start on the path to the next
+            // one's: links of a chain on their pins, which stay a pitch apart round a bend.
+            extra_choice(
+                host,
+                &mut d.extra,
+                "pattern.spacing_measured",
+                "pp_spacing_measured",
+                "spacing_measured",
+                &[("pattern.spacing_along_path", "along_path"), ("pattern.spacing_straight", "straight")],
+            );
             // Where along the path the original sits: a distance, or a fraction of the path's
             // length that keeps its place as the path changes. Empty: the path's start.
             let mut mode = usize::from(*fraction);
@@ -2294,9 +2338,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Surface(k) => {
             enter |= crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts);
             // Extend's Distance drops a kept plane or face (one the dialog couldn't pick), so
-            // going back to To Object needs a new pick; the null clears it from the feature.
-            if matches!(k, crate::dialogs_surface::Surf::Extend { to_object: false, .. })
-                && d.extra.get("up_to").is_some_and(|v| !v.is_null() && v != "bounds")
+            // going back to To Object needs a new pick, and a stored Each Other; the null clears
+            // it from the feature.
+            if matches!(k, crate::dialogs_surface::Surf::Extend { to_object: false, each_other: false, .. })
+                && d.extra.get("up_to").is_some_and(crate::dialogs_surface::extend_dropped_by_distance)
             {
                 d.extra.insert("up_to".into(), Value::Null);
             }
