@@ -48,7 +48,10 @@ if [ -f "$table" ] && [ -f "$root/Cargo.toml" ]; then
     n=${n##*/v}
     if [ "$n" -gt "$design" ]; then design=$n; fi
   done
-  if [ -n "$version" ] && [ -z "$(ls "$root"/crates/doc/src/format/pending/*.rs 2>/dev/null)" ] && ! grep -q "^$version " "$table"; then
+  # (nullglob is on: no pending file leaves the array empty; `ls` with no operand would list
+  # the working folder instead)
+  left=("$root"/crates/doc/src/format/pending/*.rs)
+  if [ -n "$version" ] && [ "${#left[@]}" -eq 0 ] && ! grep -q "^$version " "$table"; then
     echo "$version $design" >> "$table"
     echo "Recorded design format $design for $version in ${table#"$root"/}; commit it with the version bump."
   fi
