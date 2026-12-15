@@ -2455,6 +2455,31 @@ fn a_size_that_turns_a_line_round_warns_with_its_name_and_a_size_that_does_not_s
     assert_eq!(warning(&s, feature), None);
 }
 
+/// The warning is a result of the edit, not part of the design: it is not saved, and a design opened
+/// again is evaluated from its stored shape, with no edit to turn a line. Opened twice it says the
+/// same; a size edited afterwards on the reopened design warns again.
+#[test]
+fn a_turned_line_warning_is_not_saved_and_a_reopened_design_evaluates_it_afresh() {
+    let warning = |s: &Session, feature: u64| s.model.result(feature).and_then(|r| r.warning.clone());
+    let (mut s, feature) = turning_line_session();
+    run(&mut s, "parameters.change", json!({"name": "X", "expression": "95 mm"}));
+    assert!(warning(&s, feature).is_some_and(|w| w.contains("l2 turned round")), "the edit warns");
+    let saved = s.doc.to_json();
+    assert!(!saved.contains("turned round"), "the warning is not part of the saved design");
+    let open = || Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let (first, second) = (open(), open());
+    let (a, b) = (warning(&first, feature), warning(&second, feature));
+    assert!(first.model.result(feature).is_some_and(|r| r.error.is_none()), "the reopened design is built");
+    assert_eq!(a, b, "the same design says the same each time it is opened");
+    assert!(a.is_none(), "stored at the turned size there is no edit to turn a line: {a:?}");
+    // Saved again unchanged, the design is the same.
+    assert_eq!(first.doc.to_json(), saved);
+    // An edit on the reopened design, back over the point, turns the line again and warns again.
+    let mut again = open();
+    run(&mut again, "parameters.change", json!({"name": "X", "expression": "116 mm"}));
+    assert!(warning(&again, feature).is_some_and(|w| w.contains("l2 turned round")), "{:?}", warning(&again, feature));
+}
+
 #[test]
 fn a_sketch_that_fails_to_solve_gets_no_turned_line_warning() {
     let warning = |s: &Session, feature: u64| s.model.result(feature).and_then(|r| r.warning.clone());
