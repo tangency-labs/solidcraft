@@ -950,3 +950,67 @@ fn the_tolerance_is_checked_and_stored() {
     });
     assert_eq!(stored, Some(Some("0.001 mm".to_string())));
 }
+
+/// #24285, the issue's own script: a floor 100 x 100 x 4 and two ribs 3 thick crossing, each
+/// leaning 15 degrees, their sections drawn through the points the script gives (to ten digits).
+/// Each rib's halfway plane runs through the middles of its section's bottom and top, at z = 2
+/// and z = 24, rising m across it per mm up: its sheet is 100 long and 22 sqrt(1 + m^2) up its
+/// slope, from the floor's halfway plane z = 2 to its top z = 24, whichever half of it the other
+/// rib's crossing leaves. With the floor's, 10000 + 4400 sqrt(1 + m^2) = 14555.2151938. The
+/// crossing is an X, each rib's foot a T, and no joint is left unmade.
+#[test]
+fn the_issue_24285_crossing_leaning_ribs_are_joined() {
+    let (bottom, top) = ([-2.0888126555, 1.0170158857], [3.806069578, 6.9118981192]);
+    let section = |swap: bool| {
+        let p = |u: f64, z: f64| if swap { json!([z, u]) } else { json!([u, z]) };
+        json!([p(bottom[0], 2.0), p(bottom[1], 2.0), p(top[1], 24.0), p(top[0], 24.0), p(bottom[0], 2.0)])
+    };
+    let mut s = design(&[
+        ("solid.box", json!({"length": 100, "width": 100, "height": 4, "corner": [-50, -50, 0], "body_name": "Part"})),
+        ("sketch.create", json!({"plane": {"origin": [-50, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "SRibX"})),
+        ("sketch.line", json!({"points": section(false)})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SRibX", "distance": 100, "operation": "new", "body_name": "RibX"})),
+        ("sketch.create", json!({"plane": {"origin": [0, -50, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}, "name": "SRibY"})),
+        ("sketch.line", json!({"points": section(true)})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SRibY", "distance": 100, "operation": "new", "body_name": "RibY"})),
+        ("solid.combine", json!({"target": "Part", "tools": ["RibX", "RibY"], "operation": "join"})),
+    ]);
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(joints_of(&analysis, "x").len(), 1, "{analysis}");
+    assert_eq!(joints_of(&analysis, "t").len(), 2, "{analysis}");
+    assert!(joints_of(&analysis, "not_joined").is_empty(), "{analysis}");
+    let m = (0.5 * (top[0] + top[1]) - 0.5 * (bottom[0] + bottom[1])) / 22.0;
+    let want = 10000.0 + 4400.0 * (1.0 + m * m).sqrt();
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    assert!((area - want).abs() < want * 1e-9, "{area} against {want}");
+    assert!(!warning.contains("a joint") && !warning.contains("was not moved"), "{warning}");
+}
+
+/// #24285: a hopper, a 60 x 60 square drawn on z = 0 and extruded 30 up with its sides tapered 20
+/// degrees outward, shelled 3 inward with its top open. Each wall's halfway plane stands
+/// 1.5 / cos 20 in from its outer face, c + z tan 20 from the axis (c = 30 - 1.5 / cos 20); the
+/// floor's is z = 1.5. Every wall meets its neighbours and the floor at a slant, and ends at the
+/// rim z = 30, which is not square to it either. The floor's sheet (2 (c + 1.5 tan 20))^2, each
+/// wall's the trapezium between the floor's line and the rim, 2 / cos 20 times the integral of
+/// c + z tan 20 from 1.5 to 30. Before #24285 the joints were made but each wall stopped short of
+/// the rim by 1.5 tan 20 up its slope.
+#[test]
+fn a_hopper_of_leaning_walls_closes_on_its_halfway_planes_and_its_rim() {
+    let mut s = design(&[
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "SB"})),
+        ("sketch.line", json!({"points": [[-30, -30], [30, -30], [30, 30], [-30, 30], [-30, -30]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SB", "distance": 30, "operation": "new", "body_name": "Part", "taper": 20})),
+        ("solid.shell", json!({"faces": [[0, 0, 30]], "thickness": 3, "direction": "inside", "body": "Part"})),
+    ]);
+    let (tan, cos) = (20.0_f64.to_radians().det_tan(), 20.0_f64.to_radians().det_cos());
+    let c = 30.0 - 1.5 / cos;
+    let floor = (2.0 * (c + 1.5 * tan)).powi(2);
+    let wall = 2.0 / cos * (c * 28.5 + tan * (900.0 - 2.25) / 2.0);
+    let want = floor + 4.0 * wall;
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({"include_review_pairs": true}));
+    assert!((area - want).abs() < want * 1e-9, "{area} against {want}");
+    assert!(!warning.contains("a joint") && !warning.contains("was not moved"), "{warning}");
+}

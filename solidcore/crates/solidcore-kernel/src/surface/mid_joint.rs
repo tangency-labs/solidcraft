@@ -3,7 +3,11 @@
 //! plane that its two faces share; where it meets another wall's sheet, its boundary edge there
 //! stands where the wall's faces end, not on the line the two halfway planes meet in. Moving
 //! the edge onto that line, and meeting the edges beside it again, extends the sheet at an inside
-//! corner (an L bracket) and trims it where it runs past the other wall (a T junction).
+//! corner (an L bracket) and trims it where it runs past the other wall (a T junction). The same
+//! move ends a sheet on the plane of a face that closes its wall at a slant (a bevelled top, a
+//! cut end): a side's target is a line, whatever the angle the walls meet at. Which sides lie
+//! along a wall's edge seen on the halfway plane is [`sides_along`]; whether one already lies on
+//! its line is [`side_on_line`]; what a move did, or why it was not made, is [`EdgeMove`].
 //!
 //! Where a flat wall meets a round one the joint is curved: the halfway plane meets the halfway
 //! cylinder in a circle (the plane square to the axis: a tube standing on a plate, a ring round a
@@ -38,6 +42,8 @@ use std::f64::consts::TAU;
 
 const MEET: &str = "surface::mid_joint::planes_meeting";
 const MOVE: &str = "surface::mid_joint::move_edge_onto_line";
+const SIDES: &str = "surface::mid_joint::sides_along";
+const ON_LINE: &str = "surface::mid_joint::side_on_line";
 
 /// The most corners a polygon may have.
 pub const MAX_CORNERS: usize = 100_000;
@@ -146,23 +152,183 @@ fn before(i: usize, n: usize) -> usize {
     }
 }
 
-/// Moves edge `edge` of `polygon` (from corner `edge` to the corner after it) onto `line`, and
-/// meets the edges beside it again there: the two corners of the edge slide along their
-/// neighbouring edges to the line. The sheet grows where the line lies outside the polygon and
-/// shrinks where it lies inside. `None` when the edge is not parallel to the line within the
-/// angular tolerance, or a neighbouring edge is.
+/// What a polygon's side is looked for along ([`sides_along`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Along {
+    /// A segment between two points: a side lies along it when it lies on its line and within
+    /// its ends.
+    Segment([Point3; 2]),
+    /// A whole line: a side lies along it when it lies on it, anywhere.
+    Line(Line3),
+}
+
+/// The sides of `polygon` (each by its first corner's index, in order) that lie along `along`:
+/// both its ends within `slack` of the line, the side parallel to it within the angular
+/// tolerance, and for a [`Along::Segment`] both ends within the segment's ends, `slack` past
+/// them allowed. A side or segment no longer than `slack` has no direction to compare and lies
+/// along nothing (a wall's edge square to the halfway plane is seen there as a point).
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for fewer than three or more than [`MAX_CORNERS`] corners, a
-/// corner or line that is not finite, an edge index past the corners, two corners at one place
-/// where an edge's direction is needed, or a line that is not in the polygon's plane (it does
-/// not meet a neighbouring edge within the zone tolerance).
+/// corner, point or direction that is not finite, a line's direction of zero length, or a
+/// `slack` that is negative or not finite.
+pub fn sides_along(
+    kernel: &Kernel,
+    polygon: &[Point3],
+    along: &Along,
+    slack: f64,
+) -> Result<Vec<usize>> {
+    let bad = |reason| SolidError::InvalidInput {
+        operation: SIDES,
+        reason,
+    };
+    let n = polygon.len();
+    if !(3..=MAX_CORNERS).contains(&n) {
+        return Err(bad("a polygon has three or more corners, and not too many"));
+    }
+    if !polygon.iter().all(|p| finite(*p)) {
+        return Err(bad("corners must be finite"));
+    }
+    if !(slack.is_finite() && slack >= 0.0) {
+        return Err(bad("the slack is a finite length, zero or more"));
+    }
+    // The line, its unit direction, and the stretch of it a side must lie within (unbounded for
+    // a whole line).
+    let (origin, unit, extent) = match along {
+        Along::Segment([s0, s1]) => {
+            if !(finite(*s0) && finite(*s1)) {
+                return Err(bad("the segment's ends must be finite"));
+            }
+            match (*s1 - *s0).length_and_unit() {
+                Some((length, unit)) if length > slack => (*s0, unit, Some(length)),
+                _ => return Ok(Vec::new()),
+            }
+        }
+        Along::Line(line) => {
+            if !(finite(line.point) && finite(line.direction)) {
+                return Err(bad("the line must be finite"));
+            }
+            let unit = line
+                .direction
+                .length_and_unit()
+                .map(|(_, unit)| unit)
+                .ok_or_else(|| bad("the line's direction has zero length"))?;
+            (line.point, unit, None)
+        }
+    };
+    let sine = det::sin(kernel.tolerances.ang_tol_rad());
+    // A point on the line within `slack` (and, on a segment, within its ends with `slack`).
+    let on = |p: Point3| {
+        let r = p - origin;
+        let t = r.dot(unit);
+        (r - (unit * t)).length() <= slack
+            && extent.is_none_or(|length| t >= -slack && t <= length + slack)
+    };
+    let mut out = Vec::new();
+    for k in 0..n {
+        let (Some(a), Some(b)) = (polygon.get(k).copied(), polygon.get(next(k, n)).copied()) else {
+            continue;
+        };
+        let Some((length, side)) = (b - a).length_and_unit() else {
+            continue;
+        };
+        if length > slack && side.cross(unit).length() <= sine && on(a) && on(b) {
+            out.push(k);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether side `edge` of `polygon` (from corner `edge` to the corner after it) already lies on
+/// `line`: both its ends within the zone tolerance of it. A side that does needs no move, and
+/// keeps its corners as they are, to the last bit (a move would only round them again).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for fewer than three or more than [`MAX_CORNERS`] corners, a
+/// corner or line that is not finite, an edge index past the corners, or a line's direction of
+/// zero length.
+pub fn side_on_line(
+    kernel: &Kernel,
+    polygon: &[Point3],
+    edge: usize,
+    line: &Line3,
+) -> Result<bool> {
+    let bad = |reason| SolidError::InvalidInput {
+        operation: ON_LINE,
+        reason,
+    };
+    let n = polygon.len();
+    if !(3..=MAX_CORNERS).contains(&n) {
+        return Err(bad("a polygon has three or more corners, and not too many"));
+    }
+    if !polygon.iter().all(|p| finite(*p)) || !finite(line.point) || !finite(line.direction) {
+        return Err(bad("corners and the line must be finite"));
+    }
+    // Before `next(edge, n)`, whose `edge + 1` would overflow at `usize::MAX`.
+    if edge >= n {
+        return Err(bad("an edge past the corners"));
+    }
+    let (Some(a), Some(b)) = (
+        polygon.get(edge).copied(),
+        polygon.get(next(edge, n)).copied(),
+    ) else {
+        return Err(bad("an edge past the corners"));
+    };
+    let along = line
+        .direction
+        .length_and_unit()
+        .map(|(_, unit)| unit)
+        .ok_or_else(|| bad("the line's direction has zero length"))?;
+    let zone = kernel.tolerances.zone_tol_3d;
+    let off = |p: Point3| {
+        let r = p - line.point;
+        (r - (along * r.dot(along))).length()
+    };
+    Ok(off(a) <= zone && off(b) <= zone)
+}
+
+/// What [`move_edge_onto_line`] did with a side.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EdgeMove {
+    /// The side moved onto the line: the polygon's corners after it, as many as before.
+    Moved(Vec<Point3>),
+    /// The side is not parallel to the line within the angular tolerance, or a side beside it
+    /// is (it does not cross the line): it cannot be moved there.
+    NotParallel,
+    /// Moving the side onto the line would turn the side beside it round, past its far corner,
+    /// folding the polygon over itself: not moved. `side` is that side (its first corner's
+    /// index).
+    Folds {
+        /// The side that would turn round.
+        side: usize,
+    },
+    /// A side beside it has no length (an earlier move closed it up), so where the side's
+    /// corner would slide along it is not known: not moved. `side` is that side.
+    Collapsed {
+        /// The side with no length.
+        side: usize,
+    },
+}
+
+/// Moves edge `edge` of `polygon` (from corner `edge` to the corner after it) onto `line`, and
+/// meets the edges beside it again there: the two corners of the edge slide along their
+/// neighbouring edges to the line. The sheet grows where the line lies outside the polygon and
+/// shrinks where it lies inside; a side already on the line is moved too, its corners met again
+/// there ([`side_on_line`] says whether it needs to be). One that cannot be moved there says why
+/// ([`EdgeMove`]). A side beside it that shrinks to nothing (a wall no taller than the plate it
+/// stands in) is no fold.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for fewer than three or more than [`MAX_CORNERS`] corners, a
+/// corner or line that is not finite, an edge index past the corners, a line's direction of zero
+/// length, or a line that is not in the polygon's plane (it does not meet a neighbouring edge
+/// within the zone tolerance).
 pub fn move_edge_onto_line(
     kernel: &Kernel,
     polygon: &[Point3],
     edge: usize,
     line: &Line3,
-) -> Result<Option<Vec<Point3>>> {
+) -> Result<EdgeMove> {
     let bad = |reason| SolidError::InvalidInput {
         operation: MOVE,
         reason,
@@ -187,20 +353,41 @@ pub fn move_edge_onto_line(
     let (k, k1) = (edge, next(edge, n));
     let (a, b) = (corner(k)?, corner(k1)?);
     let along = line.direction.unitize()?;
+    let zone = kernel.tolerances.zone_tol_3d;
+    // A side with no length (within the zone), or one beside it (an earlier move closed it up):
+    // no direction to compare, or for a corner to slide along.
+    if (b - a).length() <= zone {
+        return Ok(EdgeMove::Collapsed { side: k });
+    }
     let sine = det::sin(kernel.tolerances.ang_tol_rad());
     if (b - a).unitize()?.cross(along).length() > sine {
-        return Ok(None);
+        return Ok(EdgeMove::NotParallel);
     }
-    let (p, q) = (corner(before(k, n))?, corner(next(k1, n))?);
+    let (kp, kq) = (before(k, n), next(k1, n));
+    let (p, q) = (corner(kp)?, corner(kq)?);
+    for (from, to, side) in [(p, a, kp), (b, q, k1)] {
+        if (to - from).length() <= zone {
+            return Ok(EdgeMove::Collapsed { side });
+        }
+    }
     let line_of =
         |from: Point3, to: Point3| -> Result<(Point3, Vec3)> { Ok((from, (to - from).unitize()?)) };
     let target = (line.point, along);
-    let Some(new_a) = crossing(kernel, line_of(p, a)?, target)? else {
-        return Ok(None);
+    let (first, second) = (line_of(p, a)?, line_of(b, q)?);
+    let Some(new_a) = crossing(kernel, first, target)? else {
+        return Ok(EdgeMove::NotParallel);
     };
-    let Some(new_b) = crossing(kernel, line_of(b, q)?, target)? else {
-        return Ok(None);
+    let Some(new_b) = crossing(kernel, second, target)? else {
+        return Ok(EdgeMove::NotParallel);
     };
+    // A corner slid back past the far corner of its side turns that side round: the polygon
+    // folds. One slid onto it (the side shrinks to nothing) does not.
+    if (new_a - p).dot(first.1) < -zone {
+        return Ok(EdgeMove::Folds { side: kp });
+    }
+    if (q - new_b).dot(second.1) < -zone {
+        return Ok(EdgeMove::Folds { side: k1 });
+    }
     let moved = polygon
         .iter()
         .enumerate()
@@ -214,7 +401,7 @@ pub fn move_edge_onto_line(
             }
         })
         .collect();
-    Ok(Some(moved))
+    Ok(EdgeMove::Moved(moved))
 }
 
 const CYLINDER: &str = "surface::mid_joint::plane_meets_cylinder";
@@ -902,6 +1089,9 @@ pub struct PlanesAngle {
     pub angle: f64,
     /// Whether they are square to each other: at a right angle within the angular tolerance.
     pub square: bool,
+    /// Whether they are parallel to the kernel's precision: the angle effectively zero
+    /// ([`crate::math::EFF_ZERO_RAD`]), not a slight kink.
+    pub parallel: bool,
 }
 
 /// The unit direction of `v`, however long it is: scaled by its largest coordinate before it is
@@ -940,7 +1130,12 @@ pub fn planes_angle(kernel: &Kernel, a: &OutwardPlane, b: &OutwardPlane) -> Resu
         between
     };
     let square = ua.dot(ub).abs() <= det::sin(kernel.tolerances.ang_tol_rad());
-    Ok(PlanesAngle { angle, square })
+    let parallel = angle <= crate::math::EFF_ZERO_RAD;
+    Ok(PlanesAngle {
+        angle,
+        square,
+        parallel,
+    })
 }
 
 /// An edge of a sheet lying on a joint line: how far along the line its two ends lie, and the
@@ -1571,12 +1766,8 @@ mod tests {
         // Before: 38 x 20 and 28 x 20.
         assert!((area(&sheet_a) - 760.0).abs() < 1e-9 && (area(&sheet_b) - 560.0).abs() < 1e-9);
         // The edges at x = 2 (corner 3 to corner 0) and y = 2 (corner 3 to corner 0) move on.
-        let a = move_edge_onto_line(&k, &sheet_a, 3, &joint)
-            .unwrap()
-            .unwrap();
-        let b = move_edge_onto_line(&k, &sheet_b, 3, &joint)
-            .unwrap()
-            .unwrap();
+        let a = moved(move_edge_onto_line(&k, &sheet_a, 3, &joint).unwrap());
+        let b = moved(move_edge_onto_line(&k, &sheet_b, 3, &joint).unwrap());
         assert!(
             a.iter().any(|p| (p.x - 1.0).abs() < 1e-12
                 && (p.y - 1.0).abs() < 1e-12
@@ -1608,7 +1799,7 @@ mod tests {
             point: v(5.0, 0.0, 0.0),
             direction: v(0.0, 1.0, 0.0),
         };
-        let trimmed = move_edge_onto_line(&k, &sheet, 3, &wall).unwrap().unwrap();
+        let trimmed = moved(move_edge_onto_line(&k, &sheet, 3, &wall).unwrap());
         assert!((area(&trimmed) - 700.0).abs() < 1e-9, "{trimmed:?}");
     }
 
@@ -1626,7 +1817,10 @@ mod tests {
             point: v(5.0, 0.0, 0.0),
             direction: v(1.0, 0.0, 0.0),
         };
-        assert_eq!(move_edge_onto_line(&k, &sheet, 3, &across).unwrap(), None);
+        assert_eq!(
+            move_edge_onto_line(&k, &sheet, 3, &across).unwrap(),
+            EdgeMove::NotParallel
+        );
         // A line out of the sheet's plane does not meet its neighbouring edges.
         let off = Line3 {
             point: v(5.0, 0.0, 3.0),
@@ -1641,7 +1835,10 @@ mod tests {
         assert!(move_edge_onto_line(&k, &sheet, 4, &on).is_err());
         assert!(move_edge_onto_line(&k, &sheet, usize::MAX, &on).is_err());
         // The last edge (corner 3 back to corner 0) wraps round and is the one that moves.
-        assert!(move_edge_onto_line(&k, &sheet, 3, &on).unwrap().is_some());
+        assert!(matches!(
+            move_edge_onto_line(&k, &sheet, 3, &on).unwrap(),
+            EdgeMove::Moved(_)
+        ));
         assert!(move_edge_onto_line(&k, &sheet[..2], 0, &on).is_err());
         let nan = [v(f64::NAN, 0.0, 0.0), sheet[1], sheet[2], sheet[3]];
         assert!(move_edge_onto_line(&k, &nan, 3, &on).is_err());
@@ -1650,6 +1847,239 @@ mod tests {
             direction: v(0.0, 1.0, 0.0),
         };
         assert!(move_edge_onto_line(&k, &sheet, 3, &nan_line).is_err());
+    }
+
+    /// The corners of a move that was made.
+    fn moved(m: EdgeMove) -> Vec<Point3> {
+        match m {
+            EdgeMove::Moved(corners) => corners,
+            other => panic!("not moved: {other:?}"),
+        }
+    }
+
+    /// A 40 x 20 sheet in z = 0, its corners anticlockwise from the origin.
+    fn plate() -> [Point3; 4] {
+        [
+            v(0.0, 0.0, 0.0),
+            v(40.0, 0.0, 0.0),
+            v(40.0, 20.0, 0.0),
+            v(0.0, 20.0, 0.0),
+        ]
+    }
+
+    fn segment(a: Point3, b: Point3) -> Along {
+        Along::Segment([a, b])
+    }
+
+    #[test]
+    fn a_side_lies_along_a_longer_edge_it_is_part_of_either_way_round() {
+        let k = kernel();
+        let sheet = plate();
+        // The bottom side, x 0..40 at y = 0, lies within an edge from x = -5 to 45 seen either
+        // way; the side x = 40 lies along none of it.
+        let long = segment(v(-5.0, 0.0, 0.0), v(45.0, 0.0, 0.0));
+        assert_eq!(sides_along(&k, &sheet, &long, 1e-6).unwrap(), vec![0]);
+        let back = segment(v(45.0, 0.0, 0.0), v(-5.0, 0.0, 0.0));
+        assert_eq!(sides_along(&k, &sheet, &back, 1e-6).unwrap(), vec![0]);
+        // An edge shorter than the side: the side runs past its ends, so it is not along it.
+        let short = segment(v(10.0, 0.0, 0.0), v(30.0, 0.0, 0.0));
+        assert!(sides_along(&k, &sheet, &short, 1e-6).unwrap().is_empty());
+        // Ends past the edge's within the slack still count; past it they do not.
+        let near = segment(v(0.001, 0.0, 0.0), v(39.999, 0.0, 0.0));
+        assert_eq!(sides_along(&k, &sheet, &near, 1e-2).unwrap(), vec![0]);
+        assert!(sides_along(&k, &sheet, &near, 1e-4).unwrap().is_empty());
+        // Off the edge's line by more than the slack: not along it.
+        let off = segment(v(-5.0, 0.01, 0.0), v(45.0, 0.01, 0.0));
+        assert!(sides_along(&k, &sheet, &off, 1e-3).unwrap().is_empty());
+        assert_eq!(sides_along(&k, &sheet, &off, 2e-2).unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn sides_on_a_whole_line_are_found_wherever_they_lie_on_it() {
+        let k = kernel();
+        // An L-shaped polygon with two sides on y = 0 (x 0..10 and x 20..30).
+        let l = [
+            v(0.0, 0.0, 0.0),
+            v(10.0, 0.0, 0.0),
+            v(10.0, 5.0, 0.0),
+            v(20.0, 5.0, 0.0),
+            v(20.0, 0.0, 0.0),
+            v(30.0, 0.0, 0.0),
+            v(30.0, 10.0, 0.0),
+            v(0.0, 10.0, 0.0),
+        ];
+        let line = Along::Line(Line3 {
+            point: v(100.0, 0.0, 0.0),
+            direction: v(-3.0, 0.0, 0.0),
+        });
+        assert_eq!(sides_along(&k, &l, &line, 1e-9).unwrap(), vec![0, 4]);
+        // A line crossing the sides, not along them: none.
+        let across = Along::Line(Line3 {
+            point: v(5.0, 0.0, 0.0),
+            direction: v(0.0, 1.0, 0.0),
+        });
+        assert!(sides_along(&k, &l, &across, 1e-9).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_edge_seen_as_a_point_has_no_side_along_it() {
+        // A wall's edge square to the halfway plane is seen there as a point: no side, no error.
+        let k = kernel();
+        let point = segment(v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0));
+        assert!(sides_along(&k, &plate(), &point, 1e-6).unwrap().is_empty());
+        let within_slack = segment(v(0.0, 0.0, 0.0), v(1e-7, 0.0, 0.0));
+        assert!(sides_along(&k, &plate(), &within_slack, 1e-6)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn sides_along_refuses_nonsense() {
+        let k = kernel();
+        let edge = segment(v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0));
+        let sheet = plate();
+        assert!(sides_along(&k, &sheet[..2], &edge, 1e-6).is_err());
+        let nan = [v(f64::NAN, 0.0, 0.0), sheet[1], sheet[2], sheet[3]];
+        assert!(sides_along(&k, &nan, &edge, 1e-6).is_err());
+        let far = segment(v(0.0, 0.0, 0.0), v(f64::INFINITY, 0.0, 0.0));
+        assert!(sides_along(&k, &sheet, &far, 1e-6).is_err());
+        assert!(sides_along(&k, &sheet, &edge, -1.0).is_err());
+        assert!(sides_along(&k, &sheet, &edge, f64::NAN).is_err());
+        let still = Along::Line(Line3 {
+            point: v(0.0, 0.0, 0.0),
+            direction: v(0.0, 0.0, 0.0),
+        });
+        assert!(sides_along(&k, &sheet, &still, 1e-6).is_err());
+    }
+
+    #[test]
+    fn a_side_on_its_line_within_the_zone_tolerance_is_said_to_be_there() {
+        // The left side, x = 0, on the line x = 0 and on lines 1e-6 either side (within the zone
+        // tolerance): there. 1e-4 out it is not, and a move puts it there: the sheet grows by
+        // 20e-4.
+        let k = kernel();
+        let sheet = plate();
+        let at = |x: f64| Line3 {
+            point: v(x, 7.0, 0.0),
+            direction: v(0.0, -2.0, 0.0),
+        };
+        for x in [0.0, 1e-6, -1e-6] {
+            assert!(side_on_line(&k, &sheet, 3, &at(x)).unwrap(), "{x}");
+        }
+        assert!(!side_on_line(&k, &sheet, 3, &at(-1e-4)).unwrap());
+        // Only one end on it: not there.
+        let slant = Line3 {
+            point: v(0.0, 0.0, 0.0),
+            direction: v(0.01, 1.0, 0.0),
+        };
+        assert!(!side_on_line(&k, &sheet, 3, &slant).unwrap());
+        let grown = moved(move_edge_onto_line(&k, &sheet, 3, &at(-1e-4)).unwrap());
+        assert!(
+            (area(&grown) - (800.0 + 20.0 * 1e-4)).abs() < 1e-9,
+            "{grown:?}"
+        );
+        // Nonsense is refused.
+        assert!(side_on_line(&k, &sheet, 4, &at(0.0)).is_err());
+        assert!(side_on_line(&k, &sheet, usize::MAX, &at(0.0)).is_err());
+        assert!(side_on_line(&k, &sheet[..2], 0, &at(0.0)).is_err());
+        let still = Line3 {
+            point: v(0.0, 0.0, 0.0),
+            direction: v(0.0, 0.0, 0.0),
+        };
+        assert!(side_on_line(&k, &sheet, 3, &still).is_err());
+    }
+
+    #[test]
+    fn a_move_that_would_fold_the_sheet_is_not_made() {
+        // Moving the left side of the 40 x 20 sheet to x = 45 turns the bottom and top sides
+        // round past their far corners (x = 40): not made. To x = 40 the sheet closes up to
+        // nothing (no fold); to x = 30 it is trimmed to 10 x 20.
+        let k = kernel();
+        let sheet = plate();
+        let at = |x: f64| Line3 {
+            point: v(x, 0.0, 0.0),
+            direction: v(0.0, 1.0, 0.0),
+        };
+        assert_eq!(
+            move_edge_onto_line(&k, &sheet, 3, &at(45.0)).unwrap(),
+            EdgeMove::Folds { side: 2 }
+        );
+        let closed = moved(move_edge_onto_line(&k, &sheet, 3, &at(40.0)).unwrap());
+        assert!(area(&closed) < 1e-9, "{closed:?}");
+        let trimmed = moved(move_edge_onto_line(&k, &sheet, 3, &at(30.0)).unwrap());
+        assert!((area(&trimmed) - 200.0).abs() < 1e-9, "{trimmed:?}");
+        // The bottom side moved up past the top (y = 25) turns the left side (corner 3 to 0)
+        // round, the side before it, which is looked at first.
+        let up = Line3 {
+            point: v(0.0, 25.0, 0.0),
+            direction: v(1.0, 0.0, 0.0),
+        };
+        assert_eq!(
+            move_edge_onto_line(&k, &sheet, 0, &up).unwrap(),
+            EdgeMove::Folds { side: 3 }
+        );
+    }
+
+    #[test]
+    fn a_side_beside_one_closed_up_is_not_moved_and_says_which() {
+        // A rib's sheet whose top side an earlier joint moved onto its foot's line: the two
+        // short sides have no length. Moving one of them is Collapsed on that side, and moving
+        // the foot is Collapsed on the side before it.
+        let k = kernel();
+        let closed = [
+            v(0.0, 0.0, 0.0),
+            v(40.0, 0.0, 0.0),
+            v(40.0, 0.0, 0.0),
+            v(0.0, 0.0, 0.0),
+        ];
+        let end = Line3 {
+            point: v(45.0, 0.0, 0.0),
+            direction: v(0.0, 1.0, 0.0),
+        };
+        assert_eq!(
+            move_edge_onto_line(&k, &closed, 1, &end).unwrap(),
+            EdgeMove::Collapsed { side: 1 }
+        );
+        let foot = Line3 {
+            point: v(0.0, -2.0, 0.0),
+            direction: v(1.0, 0.0, 0.0),
+        };
+        assert_eq!(
+            move_edge_onto_line(&k, &closed, 0, &foot).unwrap(),
+            EdgeMove::Collapsed { side: 3 }
+        );
+    }
+
+    #[test]
+    fn a_side_at_an_angle_to_the_line_is_not_parallel_whichever_way() {
+        let k = kernel();
+        let sheet = plate();
+        // 1 degree off the left side's direction, through a point away from it: not parallel.
+        let tilt = Line3 {
+            point: v(-3.0, 0.0, 0.0),
+            direction: v(
+                det::sin(1.0_f64.to_radians()),
+                det::cos(1.0_f64.to_radians()),
+                0.0,
+            ),
+        };
+        assert_eq!(
+            move_edge_onto_line(&k, &sheet, 3, &tilt).unwrap(),
+            EdgeMove::NotParallel
+        );
+        // A quarter degree off (inside the half-degree tolerance) it moves, as main moved it.
+        let slight = Line3 {
+            point: v(-3.0, 10.0, 0.0),
+            direction: v(
+                det::sin(0.25_f64.to_radians()),
+                det::cos(0.25_f64.to_radians()),
+                0.0,
+            ),
+        };
+        assert!(matches!(
+            move_edge_onto_line(&k, &sheet, 3, &slight).unwrap(),
+            EdgeMove::Moved(_)
+        ));
     }
 
     /// The distance of `p` from the z axis.
@@ -3169,6 +3599,19 @@ mod tests {
         let outside =
             planes_angle(&k, &floor, &plane(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0090))).unwrap();
         assert!(!outside.square, "{outside:?}");
+        // Parallel to precision: the floor and a plane facing the other way (angle 0), and one
+        // whose normal is off by rounding. A slight kink, 0.3 degrees (inside the angular
+        // tolerance, so the planes meet in no joint line), is not parallel.
+        assert!(
+            got.parallel && !inside.parallel && !nearly.parallel,
+            "{got:?}"
+        );
+        let rounding =
+            planes_angle(&k, &floor, &plane(v(0.0, 0.0, 0.0), v(1e-15, -1e-15, 1.0))).unwrap();
+        assert!(rounding.parallel, "{rounding:?}");
+        let kink =
+            planes_angle(&k, &floor, &plane(v(0.0, 0.0, 0.0), v(0.005_236, 0.0, 1.0))).unwrap();
+        assert!(!kink.parallel && !kink.square, "{kink:?}");
         // Nonsense is refused.
         assert!(planes_angle(&k, &floor, &plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0))).is_err());
         assert!(planes_angle(&k, &floor, &plane(v(0.0, 0.0, 0.0), v(f64::NAN, 0.0, 1.0))).is_err());
