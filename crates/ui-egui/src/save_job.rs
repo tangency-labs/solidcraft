@@ -273,11 +273,11 @@ pub(crate) fn start_batch_save(
     command: &'static str,
     params: Value,
     caller: BatchCaller,
-    batch: crate::control::BatchTail,
-) -> Result<(), crate::control::BatchTail> {
+    batch: Box<crate::control::BatchTail>,
+) -> Result<(), Box<crate::control::BatchTail>> {
     let BatchCaller { reply, check, scope, chat_turn } = caller;
     let Some((rx, progress)) = start_worker(app, command, &params, check) else { return Err(batch) };
-    let request = ControlSave { reply, params, check, scope, chat_turn, batch: Some(Box::new(batch)) };
+    let request = ControlSave { reply, params, check, scope, chat_turn, batch: Some(batch) };
     app.saving = Some(Saving { command, done: SaveDone::Single(rx), progress, request: Some(Box::new(request)) });
     Ok(())
 }

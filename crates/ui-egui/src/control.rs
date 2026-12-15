@@ -600,7 +600,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                 && let Ok(params) = step_params(step)
                 && let Some(caller) = app.batch_save_caller.take()
             {
-                let tail = BatchTail {
+                let tail = Box::new(BatchTail {
                     uid: app.session.uid,
                     document_id: app.session.document_id.clone(),
                     index: i,
@@ -608,10 +608,10 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                     results: std::mem::take(&mut results),
                     checkpoint,
                     failing_before,
-                };
+                });
                 match crate::save_job::start_batch_save(app, save, params, caller, tail) {
                     Ok(()) => return Outcome::Deferred,
-                    Err(tail) => (results, failing_before) = (tail.results, tail.failing_before),
+                    Err(tail) => BatchTail { results, failing_before, .. } = *tail,
                 }
             }
             // Only where a failure can be undone: the run is run again step by step then.
