@@ -304,6 +304,23 @@ mod tests {
     }
 
     #[test]
+    fn exact_coil_topology_does_not_follow_reference_mesh_stations() {
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let section = [Vec2::new(18.0, -2.0), Vec2::new(22.0, -2.0), Vec2::new(22.0, 2.0), Vec2::new(18.0, 2.0)];
+        // A closed four-corner reference has 2 * 4 * (3 * stations) side triangles
+        // and 2 * (4 - 2) cap triangles: changing stations changes 196 to 388.
+        // The exact circular section instead sweeps to one smooth wall and two
+        // caps, exactly three faces, irrespective of that reference tessellation.
+        for (stations, triangles) in [(8, 196), (16, 388)] {
+            let reference = sweep_helix_mesh(&plane, &section, Vec3::ZERO, Vec3::Z, 8.0, 3.0, stations).unwrap();
+            assert_eq!(reference.triangles.len(), triangles);
+            let region = Region2 { outer: Loop2::circle(Vec2::new(20.0, 0.0), 2.0), holes: vec![] };
+            let exact = sweep_helix(&plane, &region, Vec3::ZERO, Vec3::Z, 8.0, 3.0).unwrap();
+            assert_eq!(exact.face_count(), 3);
+        }
+    }
+
+    #[test]
     fn coil_volume_is_section_times_helix_length() {
         // A 2 mm circle in a plane through the Z axis, 20 mm out, 3 turns, pitch 8: a screw
         // motion of an axial section sweeps π r² · 2πR · turns (spline helix: 4738.1).
