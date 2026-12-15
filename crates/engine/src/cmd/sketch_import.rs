@@ -764,6 +764,8 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         // too many points or curves for the sketch, no room left for a group's axis. Nothing the drawing
         // imported before may be refused, so it is read as it was before, each SPLINE past the point cap
         // thinned to the cap, and added instead; what that gives, an import or its error, is the answer.
+        // A drawing that fails for a reason the thinned read cannot cure is read and added twice before
+        // that error comes back.
         Err(e) if !svg => {
             let thin = solidcraft_io::read_dxf_thinned(&text)
                 .ok()
@@ -771,10 +773,9 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             match thin.filter(|g| *g != geom) {
                 Some(g) => {
                     let done = place(s, &g)?;
-                    warnings.push(
-                        "the drawing's SPLINEs with more than 500 control points were thinned to 500: kept whole they would not fit the sketch's size limit (raise Preferences > Sketch > Largest sketch to keep their full shape)"
-                            .into(),
-                    );
+                    warnings.push(format!(
+                        "the drawing could not be added with its long SPLINEs kept whole ({e}), so each SPLINE with more than 500 control points was thinned to 500, as before"
+                    ));
                     done
                 }
                 None => return Err(e),
@@ -1886,6 +1887,8 @@ EOF
         assert_eq!(sizes, vec![solidcraft_sketch::MAX_SPLINE_POINTS], "{reply}");
         let warnings = reply["warnings"].to_string();
         assert!(warnings.contains("thinned to 500"), "{warnings}");
+        // The reason the whole import failed is in the warning, not hidden behind a general sentence.
+        assert!(warnings.contains("sketch is too large"), "{warnings}");
     }
 
     /// #10875: a drawing that fits the sketch with its splines whole keeps their full shape, with no warning.
@@ -1920,6 +1923,10 @@ EOF
                 let whole_fits = base + m + if group { 2 } else { 0 } <= limit;
                 let warned = reply.get("warnings").is_some_and(|w| w.to_string().contains("thinned to 500"));
                 assert_eq!(!warned, whole_fits, "group {group}, {m} points: {reply}");
+                // Room for the points but not for a group's axis: the warning says that, not that the sketch is full.
+                if group && !whole_fits && base + m <= limit {
+                    assert!(reply["warnings"].to_string().contains("no room for a group's axis"), "{m} points: {reply}");
+                }
                 assert_eq!(sizes.len() == 1, !whole_fits, "group {group}, {m} points: {} splines", sizes.len());
                 assert_eq!(reply["group"].is_object(), group, "group {group}, {m} points");
             }
