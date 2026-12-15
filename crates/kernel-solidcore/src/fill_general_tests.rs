@@ -321,21 +321,14 @@ fn a_hexagonal_rim_fills_through_a_point_and_g1_to_walls_meeting_at_angles_holds
     eprintln!("hexagon through a point: the point is {off:e} off the surface; sealed {:.2} against {:.2} plain", sealed(&lifted), sealed(&plain));
     assert!(off <= face_tolerance(&open) && sealed(&lifted) > sealed(&plain));
     // G1 to the walls: at a corner no surface is tangent to both walls (its tangent plane there
-    // holds both rim edges), so G1 is asked only away from the corners. On walls standing square
-    // to the patch the corner is pinched too sharply for the finest grid to hold the rim within
-    // the fill's tolerance, and the fill says so.
-    match patch_edges_report(&open, &rim, &spec(Continuity::G1)) {
-        Ok((fill, r)) => {
-            report("hexagon g1", &r);
-            check_face("hexagon g1", &open, &fill);
-            assert!(r.normal_deviation_deg <= PATCH_ANGLE_TOL_DEG);
-            assert!(sealed(&fill) > sealed(&plain));
-        }
-        Err(e) => {
-            eprintln!("hexagon g1: {e}");
-            assert!(e.to_string().contains("not supported yet"), "{e}");
-        }
-    }
+    // holds both rim edges), so G1 is asked only away from the corners, and at its full weight
+    // wherever it is held. Faded with the orders above it just past each corner, the fill missed
+    // the walls there and was refused (#27981).
+    let (fill, r) = patch_edges_report(&open, &rim, &spec(Continuity::G1)).unwrap();
+    report("hexagon g1", &r);
+    check_face("hexagon g1", &open, &fill);
+    assert!(r.normal_deviation_deg <= PATCH_ANGLE_TOL_DEG);
+    assert!(sealed(&fill) > sealed(&plain));
 }
 
 #[test]
@@ -608,11 +601,11 @@ fn saddle_cut(outer: Loop2, height: f64, r: f64, axis: f64, keep: &[Vec3]) -> (B
 /// A hole of fewer than three corners is the ring whatever its count of edges, each the rim of
 /// a saddle cut on a prism's top: a whole circle (one edge), patched G1 to the walls, and three
 /// tangent arcs meeting in one corner (a half circle and two arcs twice its radius), patched
-/// G0. Each patch seals the part: the G0 one to about the cut solid's volume. Before, the loop of three was
-/// refused for its count, and the circle (cut in four at quarters of its parameter, beside its
-/// own knots) for its equations; the circle's patch then did not sew, the stitch splitting the
-/// rim a rounding off its knot (#27981). (G1 on the three arcs asks the normal to turn from
-/// the corner's tangent plane to the walls' within a few millimetres, as on the hexagon above.)
+/// G0 and G1. Each patch seals the part: the G0 one to about the cut solid's volume. Before, the
+/// loop of three was refused for its count, and the circle (cut in four at quarters of its
+/// parameter, beside its own knots) for its equations; the circle's patch then did not sew, the
+/// stitch splitting the rim a rounding off its knot; and G1 on the three arcs missed the walls
+/// by 0.69° just past the corner, where G1 was asked at a fraction of its weight (#27981).
 #[test]
 fn a_saddle_hole_of_fewer_than_three_corners_is_patched_on_any_count_of_edges() {
     use std::f64::consts::{FRAC_PI_3, PI};
@@ -627,7 +620,8 @@ fn a_saddle_hole_of_fewer_than_three_corners_is_patched_on_any_count_of_edges() 
     let walls = [Vec3::ZERO, Vec3::new(0.0, 10.0, 5.0), Vec3::new(-side, -10.0, 5.0), Vec3::new(side, -10.0, 5.0)];
     let cases = [
         ("a circle", Continuity::G1, saddle_cut(Loop2::circle(Vec2::ZERO, 10.0), 20.0, 30.0, 45.0, &[Vec3::ZERO, Vec3::new(10.0, 0.0, 5.0)])),
-        ("three arcs", Continuity::G0, saddle_cut(three, 30.0, 40.0, 62.0, &walls)),
+        ("three arcs", Continuity::G0, saddle_cut(three.clone(), 30.0, 40.0, 62.0, &walls)),
+        ("three arcs", Continuity::G1, saddle_cut(three, 30.0, 40.0, 62.0, &walls)),
     ];
     for (name, g, (open, cut)) in cases {
         let rim = free_edge_points(&open);

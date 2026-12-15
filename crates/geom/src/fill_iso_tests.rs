@@ -699,3 +699,38 @@ fn a_fill_far_from_the_origin_is_the_fill_near_it_moved() {
         }
     }
 }
+
+/// A cap G1 to the walls of a hole of three arcs meeting in one corner (a half circle and two
+/// arcs twice its radius), the walls standing square to the loop's plane. At the corner no
+/// surface is tangent to both walls, so G1 is left out within [`CLASH_SHARE`] of it; past that
+/// it is held, and asked at its full weight. Faded there with the orders above it, the cap
+/// missed the walls by 0.125° just past the corner, and was refused (#27981).
+#[test]
+fn a_cap_g1_on_three_arcs_meeting_in_one_corner_holds_the_walls_past_the_corner() {
+    use std::f64::consts::PI;
+    let s = IsoSpec { tol: 2e-5, ..spec() };
+    let at = |c: Vec3| frame(c + Vec3::Z * 30.0, Vec3::X, Vec3::Y);
+    let centres = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(-10.0, 0.0, 0.0)];
+    let edges = vec![
+        arc(at(centres[0]), 10.0, [0.0, PI], false),
+        arc(at(centres[1]), 20.0, [PI, 4.0 * PI / 3.0], false),
+        arc(at(centres[2]), 20.0, [-PI / 3.0, 0.0], false),
+    ];
+    // Each wall's normal points away from its arc's centre; the wall goes on upwards.
+    let walls = edges.clone();
+    let mut beside = move |k: usize, ts: &[f64]| -> Result<Vec<Option<Across>>, String> {
+        ts.iter()
+            .map(|t| {
+                let p = eval_edge_h(&walls[k], *t).map_err(|e| e.to_string())?.project().ok_or("a point at infinity")?;
+                let c = centres[k];
+                let normal = Vec3::new(p.x - c.x, p.y - c.y, 0.0).normalized().ok_or("the arc's centre")?;
+                Ok(Some(Across { leave: Vec3::Z, normal, bend: None, jet: None }))
+            })
+            .collect()
+    };
+    let fill = iso_fill(&edges, &mut beside, &s).unwrap();
+    eprintln!("three arcs g1: {} patches, {:?}", fill.patches.len(), fill.achieved);
+    assert_eq!(fill.patches.len(), 5, "the ring and the inner patch");
+    assert!(fill.achieved.normal_excess <= s.angle_tol, "{:?}", fill.achieved);
+    assert!(!any_fold(&fill), "the cap folds");
+}

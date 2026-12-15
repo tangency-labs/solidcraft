@@ -1489,8 +1489,8 @@ struct Station {
     t: f64,
     across: Across,
     /// The continuity order asked here: the neighbour's, or less near a corner whose neighbours
-    /// do not agree to it ([`Asked`]): orders up to `full` at their full weight, those above it
-    /// up to `order` at `fade` of it.
+    /// do not agree to it ([`Asked`]): G1 and orders up to `full` at their full weight, those above
+    /// it up to `order` at `fade` of it.
     order: usize,
     full: usize,
     fade: f64,
@@ -1514,9 +1514,10 @@ impl Station {
 
 /// What a station asks, by how near it is to corners whose neighbours agree to less (see
 /// [`corner_orders`]): within [`CLASH_SHARE`] of such a corner the orders above the corner's
-/// agreement are not asked, and over the next [`CLASH_SHARE`] they come back
+/// agreement are not asked, and over the next [`CLASH_SHARE`] those of two and up come back
 /// smoothly (`fade` from 0 to 1, a smoothstep), so the fill is not strained where they start;
-/// where the corner's tangent planes disagree the station is not held to the angle tolerance.
+/// where the corner's tangent planes disagree the station is not held to the angle tolerance,
+/// and G1 is not asked there. G1 comes back whole where the station is held again.
 struct Asked {
     asked: usize,
     full: usize,
@@ -2096,10 +2097,12 @@ fn linkage_rows(rows: &mut Vec<Row>, patch: &Patch, s: &Station, span: f64) -> S
         })
         .collect::<SplineResult<_>>()?;
     let Some(first) = derivative.first() else { return Ok(()) };
-    let fade = if s.full >= 1 { 1.0 } else { s.fade };
-    rows.push(Row { terms: along(s.patch, first, n), value: 0.0, weight: fade });
+    // G1 at its full weight: a station asks it only where it is held to the angle tolerance
+    // ([`Asked`]), so faded there it let the fill miss by up to ten times the tolerance just past
+    // a corner whose tangent planes disagree (#27981).
+    rows.push(Row { terms: along(s.patch, first, n), value: 0.0, weight: 1.0 });
     for (dir, value) in [(w, s.speed), (t, s.slide)] {
-        rows.push(Row { terms: along(s.patch, first, dir), value, weight: fade * HERMITE_WEIGHT });
+        rows.push(Row { terms: along(s.patch, first, dir), value, weight: HERMITE_WEIGHT });
     }
     let Some(jet) = s.across.jet else { return Ok(()) };
     let c = linkage(patch, s, jet.order)?;
