@@ -593,8 +593,9 @@ pub struct EditParams {
 }
 
 /// The settings `drawing.view.edit` changes, each only when given. For those that can follow
-/// the view's parent, `null` means follow it (a base view's scale can't: it has no parent; a base
-/// view's line group follows its sheet's, then its drawing's).
+/// the view's parent, `null` means follow it (a base
+/// or flat pattern view's scale follows its sheet's, and can't when the sheet has none; a base view's
+/// line group follows its sheet's, then its drawing's).
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
@@ -1128,8 +1129,9 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
-    /// Its scale (when not given, the largest preset at which it keeps the room two rows of dimensions
-    /// take to the sheet's drawing border and title block, or 1:1 with nothing to measure); saved either way.
+    /// Its scale. When not given, it follows the sheet's scale if the sheet has one; else it is the
+    /// largest preset at which it keeps the room two rows of dimensions take to the sheet's drawing
+    /// border and title block, or 1:1 with nothing to measure, and is saved.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
