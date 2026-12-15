@@ -4623,7 +4623,9 @@ mod tests {
         assert!(sampled(&old), "the format step marks it");
         assert!(errors(&old).is_empty(), "{:?}", errors(&old));
         assert_eq!(built(&old), before);
-        assert!(old.doc.to_json().contains("\"sampled_sections\":true"), "and the mark is saved");
+        let saved: Value = serde_json::from_str(&old.doc.to_json()).unwrap();
+        let loft = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "Loft").unwrap();
+        assert_eq!(loft["sampled_sections"], json!(true), "and the mark is saved");
 
         // A redefine builds what a new loft builds: exact.
         run(&mut old, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": {"sections": sections, "body_name": "L"}}));

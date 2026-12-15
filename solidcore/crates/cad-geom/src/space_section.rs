@@ -136,7 +136,16 @@ pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
                             + axis * (across.dot(across) * angle))
                             * 0.5
                     }
-                    PathSpan::Bezier(b) => b.vector_area(about)?,
+                    // In the form whose integral is exact or well conditioned: a span of two
+                    // points is its line whatever its weights, one of even weights a
+                    // polynomial (exact for Gauss–Legendre at these degrees), a rational
+                    // quadratic in standard form. Another rational span, which a section frame
+                    // refuses anyway, is integrated as it is.
+                    PathSpan::Bezier(b) => match standard(&b) {
+                        Some(PathSpan::Line { a, b }) => (a - about).cross(b - about) * 0.5,
+                        Some(PathSpan::Bezier(even)) => even.vector_area(about)?,
+                        _ => b.vector_area(about)?,
+                    },
                     PathSpan::Curve { .. } => return None,
                 };
         }
