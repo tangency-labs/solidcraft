@@ -1117,7 +1117,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     if let Some(at) = face
-        && !on_a_face(s, &body, at) && at.x.is_nan()
+        && !on_a_face(s, &body, at)
     {
         return Err(bad(cmd, format!("no face of `{body}` at {at}")));
     }
