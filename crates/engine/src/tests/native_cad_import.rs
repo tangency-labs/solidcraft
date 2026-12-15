@@ -16,6 +16,7 @@ const SKETCH_ONLY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixt
 const EMPTY_BODY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/empty_body.FCStd");
 const FAR_LINE_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/far_line_block.FCStd");
 
+#[cfg(feature = "solidcore")]
 /// A placed FreeCAD box whose lines are held 705 m from their edges used to import and measure
 /// correctly but write a record its reader refused. Exercise the real import → linked design →
 /// save → fresh uncached reopen path, not just the still-live bodies from the saving session.
@@ -343,6 +344,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         keep_removed: false,
         kept_names: Vec::new(),
         requested_kept_names: Vec::new(),
+        split_names: Vec::new(),
         profile_frame: None,
         kind: solidcraft_doc::FeatureKind::Sketch {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },

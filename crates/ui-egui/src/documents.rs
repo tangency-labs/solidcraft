@@ -2934,6 +2934,23 @@ pub fn adopt_in_new_tab(app: &mut SolveApp, session: Session) -> bool {
     }
 }
 
+/// Both the window command and a queued open answer from the tab they found, which can
+/// be behind the one shown. Keep the path each caller used for its reply.
+pub(crate) fn reused_open_reply(s: &Session, path: &str) -> Result<Value, String> {
+    use solidcraft_engine::schema::file::ReusedDesign;
+    serde_json::to_value(ReusedDesign {
+        path: path.to_owned(),
+        features: s.doc.features.len(),
+        errors: s.model.results.iter().filter(|r| r.error.is_some()).count(),
+        name: s.doc.name.clone(),
+        already_open: true,
+        reloaded: false,
+        dirty: s.is_dirty(),
+        read_only: s.read_only,
+    })
+    .map_err(|e| format!("doc.open: {e}"))
+}
+
 /// Run `id` (`file.new` or `doc.open`, given `new_tab`) in a tab of its own: a blank tab opens
 /// after the active one and is shown, then the command runs in it as it would in any tab. When the
 /// command fails the tab closes again and the design that was shown comes back, as nothing had
@@ -2951,12 +2968,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         && reuse_path_read_only(app, path, request_read_only)?
     {
         let s = session_at(app, path).unwrap_or(&app.session);
-        let mut reply = json!({"path": path, "features": s.doc.features.len(),
-            "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
-        if s.read_only {
-            reply["read_only"] = json!(true);
-        }
-        return Ok(reply);
+        return reused_open_reply(s, path);
     }
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
@@ -3034,6 +3046,13 @@ fn read_params<T: serde::de::DeserializeOwned>(command: &str, p: &Value) -> Resu
     serde_json::from_value(p).map_err(|e| format!("{command}: {e}"))
 }
 
+/// The `note` of a `document.activate` the Assistant sent while Follow tabs opened by the Assistant
+/// is off: the design stays behind the one shown, and the turn goes on with it there.
+const ACTIVATED_IN_BACKGROUND: &str = "Not brought to the front: Follow tabs opened by the Assistant is off, so the window keeps \
+     showing the design the person is on. Your next commands act on this design in its background tab, where commands that \
+     need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are refused. Ask the \
+     person to show this tab, or to turn that setting on and then send document.activate again, before such a command.";
+
 /// `document.list` and `document.activate`: the window answers them for every design tab, as the
 /// engine, with one design, cannot. Ids are the ones `document.revision` gives.
 pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, String> {
@@ -3043,7 +3062,15 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
     let reply = |value: Result<Value, serde_json::Error>| value.map_err(|e| format!("{id}: {e}"));
     if id == "document.list" {
         let DocumentListParams {} = read_params(id, p)?;
-        let documents: Vec<OpenDocument> = open_sessions(app)
+        // An Assistant turn working in a background tab acts on that tab's design, not on the
+        // shown one.
+        let active = crate::agent_chat::dispatching_turn(app)
+            .and_then(|turn| crate::agent_chat::turn_target_tab(app, &turn))
+            .and_then(|tab| app.docs.tab_index(tab))
+            .unwrap_or(app.docs.active);
+        let sessions = open_sessions(app);
+        let active_document_id = sessions.get(active).map_or_else(|| app.session.document_id.clone(), |s| s.document_id.clone());
+        let documents: Vec<OpenDocument> = sessions
             .into_iter()
             .enumerate()
             .map(|(i, s)| OpenDocument {
@@ -3051,12 +3078,13 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
                 name: tab_name(app, s),
                 // A caller kept to some folders is not told where a design outside them lives.
                 path: s.path.clone().filter(|p| solidcraft_engine::io::vfs::check(p).is_ok()),
-                active: i == app.docs.active,
+                active: i == active,
                 dirty: s.is_dirty(),
             })
             .collect();
         return reply(serde_json::to_value(DocumentListResult {
-            active_document_id: app.session.document_id.clone(),
+            shown_document_id: Some(app.session.document_id.clone()).filter(|shown| *shown != active_document_id),
+            active_document_id,
             documents,
             // The File / Start page hides every design tab (#24254).
             start_page: app.home.open,
@@ -3097,10 +3125,13 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         }
         let sessions = open_sessions(app);
         let s = &sessions[at];
+        // Not shown: the reply says so, so the next refused command is no surprise.
         return reply(serde_json::to_value(DocumentActivateResult {
             document_id: s.document_id.clone(),
             name: tab_name(app, s),
             path: s.path.clone(),
+            background: true,
+            note: Some(ACTIVATED_IN_BACKGROUND.into()),
             param_warnings: Vec::new(),
         }));
     }
@@ -3122,6 +3153,8 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         document_id: s.document_id.clone(),
         name: tab_name(app, s),
         path: s.path.clone(),
+        background: false,
+        note: None,
         param_warnings: Vec::new(),
     }))
 }
@@ -8623,6 +8656,25 @@ mod tests {
         assert!(h.app.home.open);
     }
 
+    /// #31816: Ctrl+W on a drawing sheet closes the view shown, as on the model: the key used to
+    /// go to the sheet's own shortcuts and do nothing.
+    #[test]
+    fn ctrl_w_closes_the_sheet_shown() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.session.mark_saved();
+        h.frames(2);
+        let kinds = |h: &crate::scenario::Harness| views_info(&h.app, 0).iter().map(|(v, _)| format!("{:?}", v.kind)).collect::<Vec<_>>();
+        assert_eq!(kinds(&h), ["Model", "Sheet"], "the drawing opened as its sheet's view");
+        assert!(crate::drawing_workspace::active(&h.app), "the sheet is shown");
+        h.step(&json!({"key": "W", "cmd": true})).unwrap();
+        h.frames(2);
+        assert_eq!(kinds(&h), ["Model"], "the sheet's view closed");
+        assert_eq!((h.app.docs.count(), h.app.docs.closing), (1, None), "the design stays open");
+    }
+
     #[test]
     fn tabs_keep_their_own_design() {
         let mut a = app();
@@ -8846,7 +8898,10 @@ mod tests {
         let mut a = app();
         a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let first = a.session.document_id.clone();
-        a.run("doc.open", json!({"path": file, "new_tab": true})).unwrap();
+        let loaded = a.run("doc.open", json!({"path": file, "new_tab": true})).unwrap();
+        for key in ["already_open", "reloaded", "dirty"] {
+            assert!(loaded.get(key).is_none(), "{loaded}");
+        }
         assert_eq!((a.docs.count(), a.docs.active), (2, 1));
         assert_eq!(a.session.path.as_deref(), Some(file.as_str()));
         assert!((shown_volume(&mut a) - 125.0).abs() < 1e-6);
@@ -8858,6 +8913,20 @@ mod tests {
         let shown = a.run("doc.open", json!({"path": file, "new_tab": true})).unwrap();
         assert_eq!((a.docs.count(), a.docs.active), (2, 1), "{shown}");
         assert_eq!(shown["path"], json!(file));
+        assert_eq!(shown["already_open"], true, "{shown}");
+        assert_eq!(shown["reloaded"], false, "{shown}");
+        assert_eq!(shown["dirty"], false, "{shown}");
+
+        // Opening again after an unsaved change reports the two features in memory (#18781).
+        a.run("solid.box", json!({"length": 2, "width": 3, "height": 4, "corner": [10, 0, 0]})).unwrap();
+        let edited = a.session.doc.clone();
+        switch(&mut a, 0);
+        let reused = a.run("doc.open", json!({"path": file, "new_tab": true})).unwrap();
+        assert_eq!(reused["already_open"], true, "{reused}");
+        assert_eq!(reused["reloaded"], false, "{reused}");
+        assert_eq!(reused["dirty"], true, "{reused}");
+        assert_eq!(reused["features"], 2, "{reused}");
+        assert!(std::sync::Arc::ptr_eq(&edited, &a.session.doc));
         switch(&mut a, 0);
 
         let missing = dir.join("missing.solidcraft").to_string_lossy().into_owned();

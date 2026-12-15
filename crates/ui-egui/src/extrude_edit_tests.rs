@@ -2891,6 +2891,49 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
     }
 }
 
+/// #32836: the construction plane, axis and point windows have the Name row too, and what they
+/// make takes the name typed there.
+#[test]
+fn construction_windows_take_a_name_as_the_plane_is_made() {
+    let plane = |name: &str| solidcraft_engine::Sel::Plane { name: name.into(), feature: None };
+    for (command, picks) in [("construct.plane.offset", vec![plane("XY")]), ("construct.plane.midplane", vec![plane("XY"), plane("Upper")])] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Upper"})).unwrap();
+        h.app.start(command);
+        h.frames(8);
+        assert!(crate::scenario::handle_at("dialog:Name").is_some(), "{command}: a Name row");
+        let d = h.app.dialog.as_mut().unwrap_or_else(|| panic!("{command}: a window"));
+        for (input, pick) in d.inputs.iter_mut().zip(picks) {
+            input.items = vec![pick];
+        }
+        d.extra.insert("feature_edit_name".into(), json!("  Datum A "));
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(
+            h.app.dialog.is_none(),
+            "{command}: {:?}",
+            h.app.dialog.as_ref().map(|d| (d.error.clone(), crate::dialogs::apply_commands(&h.app, d)))
+        );
+        assert_eq!(h.app.session.doc.features.last().map(|f| f.name.as_str()), Some("Datum A"), "{command}");
+    }
+    // Left blank, the plane is named as the command always has.
+    let mut h = crate::scenario::Harness::new();
+    h.app.start("construct.plane.offset");
+    h.frames(8);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![plane("XY")];
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.session.doc.features.last().is_some_and(|f| !f.name.trim().is_empty() && f.name != "Datum A"));
+    // The axis and point windows show the row as well.
+    for command in ["construct.axis.two_points", "construct.point.vertex"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.start(command);
+        h.frames(8);
+        assert!(h.app.dialog.is_some() && crate::scenario::handle_at("dialog:Name").is_some(), "{command}: a Name row");
+    }
+}
+
 /// #18668: a name another feature has is refused as the feature is made, and nothing is made.
 #[test]
 fn a_taken_name_is_refused_for_a_new_shell() {
@@ -3201,4 +3244,81 @@ fn rib_and_web_take_a_name_as_the_feature_is_made() {
         assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().map(|d| d.error.clone()));
         assert_eq!(h.app.session.doc.features.last().map(|f| f.name.as_str()), Some("Mine"), "{command}");
     }
+}
+
+/// The distance typed in the Extrude window.
+fn window_distance(h: &Harness) -> String {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Extrude { distance, .. }) => distance.clone(),
+        _ => panic!("extrude"),
+    }
+}
+
+/// With the window's Distance field clicked into first, a taper drag still leaves the keyboard in
+/// the view's box, so the number typed next is the angle (#31135).
+#[test]
+fn a_taper_drag_keeps_the_keyboard_from_the_windows_distance_field() {
+    let mut h = new_extrude_over_a_box();
+    h.step(&json!({"widget": "10 mm", "near": "Distance"})).unwrap();
+    h.frames(3);
+    let field = h.ctx.memory(|m| m.focused());
+    assert!(field.is_some() && field != Some(egui::Id::unique("sc_canvas_value")), "the window's field has the keyboard: {field:?}");
+    let before = window_distance(&h);
+    drag_taper(&mut h);
+    h.frames(6);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the view's box has the keyboard");
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "3 deg"})).unwrap();
+    h.frames(3);
+    assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the typed angle is the taper");
+    assert_eq!(window_distance(&h), before, "the distance is left alone");
+}
+
+/// Only the primary button grabs the taper handle: a right or middle press on it leaves the
+/// view's box on Distance (#31135).
+#[test]
+fn another_button_on_the_taper_handle_leaves_the_view_box_on_distance() {
+    for button in ["right", "middle"] {
+        let mut h = new_extrude_over_a_box();
+        let before = taper(&h);
+        let at = crate::scenario::handle_at("taper").unwrap();
+        h.step(&json!({"click": [at.x, at.y], "button": button})).unwrap();
+        h.frames(3);
+        let texts = view_box_texts(&h);
+        assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{button}: {texts:?}");
+        assert_eq!(taper(&h), before, "{button}: the angle is left alone");
+    }
+}
+
+/// #32041: with a component active, the Extrude window from a sketch on a moved part inside it
+/// joins that part's body.
+#[test]
+fn extrude_from_the_parent_onto_a_moved_parts_face_joins_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let gimbal = h.app.run("component.create", json!({"name":"gimbal"})).unwrap();
+    let holder = h.app.run("component.create", json!({"name":"holder","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Body2"})).unwrap();
+    h.app.run("component.activate", json!({"component":gimbal["component"]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":holder["occurrence"],"translate":[30,5,2]})).unwrap();
+    h.app.run("component.capture_position", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":{"face":[35,10,12]},"project_edges":false,"name":"Top"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[35,10],"radius":2})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(4);
+    h.app.start("solid.extrude");
+    h.frames(8);
+    let d = h.app.dialog.as_mut().unwrap();
+    let crate::dialogs::Kind::Extrude { distance, .. } = &mut d.kind else { panic!("extrude") };
+    *distance = "7 mm".into();
+    h.settle();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    let crate::dialogs::Kind::Extrude { operation, .. } = &d.kind else { panic!("extrude") };
+    assert_eq!((*operation, target_bodies(&h)), (1, Some(vec!["Body2".to_string()])), "{:?}", d.inputs.first().map(|i| &i.items));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    let want = 1000.0 + std::f64::consts::PI * 4.0 * 7.0;
+    assert_eq!(h.app.session.model.state().bodies.len(), 1, "no new body");
+    assert!((volume(&h, "Body2") - want).abs() < 1e-3 * want, "{}", volume(&h, "Body2"));
 }

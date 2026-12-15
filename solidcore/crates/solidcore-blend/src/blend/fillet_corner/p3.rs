@@ -1356,6 +1356,25 @@ impl FilletCorner {
                                 let mut c = make(FilletCornerKind::ThreeByTwoMixed);
                                 c.chamfer = is_chamfer_corner && faces_are_planes(b, vertex)?;
                                 Some(c)
+                            } else if pinched_across_smooth_edges(
+                                k,
+                                b,
+                                vertex,
+                                [eu0, eu1_],
+                                &all_eus,
+                                tan_tol_deg,
+                            )? {
+                                // Not upstream (#31367): the pinch (#16654, #31207) where the
+                                // only other edges are ones the faces run on into smoothly
+                                // (a revolved boss's own seam): the blends shrink to the
+                                // vertex, so no join or mitre is built there
+                                let mut c = blend_corner(
+                                    FilletCornerKind::NByTwo,
+                                    BlendCornerEvent::Turn,
+                                    BlendEnd::OnEndFace,
+                                );
+                                c.pinch = true;
+                                Some(c)
                             } else {
                                 // The fork's (WR-697, smlib#79 step 4b, 74e9beb): two blends of
                                 // one convexity among three or four edges are the blend
