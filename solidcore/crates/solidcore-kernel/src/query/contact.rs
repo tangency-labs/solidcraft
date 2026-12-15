@@ -27,9 +27,9 @@
 //! `lower > tol`, the boundaries do not touch, and the bodies meet only if one encloses the
 //! other: a point of each boundary is classified in the other body, `Yes` when one is
 //! inside its material, `No` when both are outside. A classification on the other's boundary
-//! or not decided is no answer, and neither is a bracket that still straddles `tol` when
-//! the pairs reach [`MAX_PAIRS`]: [`Verdict::Undecided`], with the bracket, which names
-//! the size that would decide.
+//! or not decided is no answer. Contact refinement continues until the bracket decides
+//! `tol`, checking cancellation throughout. The bounded distance-reporting query can return
+//! [`Verdict::Undecided`] when it reaches [`MAX_PAIRS`].
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the pairs wait on a heap.
 
@@ -62,7 +62,7 @@ use crate::{EntityRef, Result, SolidError};
 
 const OP: &str = "query::contact::meets";
 
-/// The most piece pairs made for one answer.
+/// The most piece pairs made for a distance-reporting answer.
 pub const MAX_PAIRS: usize = 1 << 16;
 
 /// The times a witness is moved to the other surface's closest point and back.
@@ -451,7 +451,8 @@ fn closest_on(
 }
 
 /// The bracket between `a` and `b` (as [`Prepared`]), refined until `stop` says done or the
-/// pairs reach [`MAX_PAIRS`]: `stop(lower, upper)`.
+/// optional distance-query budget is exhausted: `stop(lower, upper)`. Contact decisions
+/// keep refining, with cancellation checked on every iteration.
 fn bracket(
     k: &Kernel,
     a: &mut Brep,
@@ -459,6 +460,7 @@ fn bracket(
     b: &mut Brep,
     pb: &Prepared,
     seed: f64,
+    budget: Option<usize>,
     stop: &dyn Fn(f64, f64) -> bool,
 ) -> Result<(f64, f64, Option<[Point3; 2]>, bool)> {
     let mut heap = BinaryHeap::new();
@@ -468,7 +470,7 @@ fn bracket(
         for (ib, fb) in pb.faces.iter().enumerate() {
             for x in &fa.pieces {
                 for y in &fb.pieces {
-                    if made >= MAX_PAIRS {
+                    if budget.is_some_and(|limit| made >= limit) {
                         return Ok((0.0, f64::INFINITY, None, false));
                     }
                     if made.trailing_zeros() >= 8 {
@@ -510,15 +512,32 @@ fn bracket(
     }
     loop {
         k.check_cancelled(OP)?;
-        let Some(pair) = heap.pop() else {
+        let Some(mut pair) = heap.pop() else {
             // every piece proved off its face: no boundary is there to bound
             return Ok((f64::INFINITY, upper, witness, true));
         };
+        // A witness found after this pair was queued can separate its hulls without
+        // subdividing them. Requeue the tightened bound so the heap still exposes the
+        // global minimum; never use one pair's bound as the whole boundary's bound.
+        let (Some(fa), Some(fb)) = (pa.faces.get(pair.a.0), pb.faces.get(pair.b.0)) else {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a contact pair without its prepared faces",
+            ));
+        };
+        let axis = witness.map(|[p, q]: [Point3; 2]| [q.x - p.x, q.y - p.y, q.z - p.z]);
+        let tightened =
+            (pair_lower(&pair.a.1, &pair.b.1, axis)? - fa.slack - fb.slack).max(pair.lower);
+        if tightened > pair.lower {
+            pair.lower = tightened;
+            heap.push(pair);
+            continue;
+        }
         let lower = pair.lower.min(upper);
         if stop(lower, upper) {
             return Ok((lower, upper, witness, true));
         }
-        if made >= MAX_PAIRS {
+        if budget.is_some_and(|limit| made >= limit) {
             return Ok((lower, upper, witness, false));
         }
         let (ia, x) = &pair.a;
@@ -558,7 +577,7 @@ fn bracket(
                 continue;
             }
             let (qa, qb) = if split_a { (&q, keep) } else { (keep, &q) };
-            let lower = (pair_lower(qa, qb, axis)? - fa.slack - fb.slack).max(0.0);
+            let lower = (pair_lower(qa, qb, axis)? - fa.slack - fb.slack).max(pair.lower);
             heap.push(Pair {
                 lower,
                 a: (*ia, qa.clone()),
@@ -716,7 +735,11 @@ pub fn meets_prepared(
     }
     let pb = Prepared::new(k, b, pa.origin)?;
     let stop = |lower: f64, upper: f64| upper <= tol || lower > tol;
-    let (lower, upper, witness, done) = bracket(k, a, pa, b, &pb, tol, &stop)?;
+    // A distance-reporting work limit is not a contact certificate. In particular,
+    // nearly adjacent faces can exhaust it while their hulls still overlap. Continue
+    // subdividing those hulls until the requested clearance is decided; `bracket`
+    // checks cancellation while doing so, and neither changes `tol` nor uses a mesh.
+    let (lower, upper, witness, done) = bracket(k, a, pa, b, &pb, tol, None, &stop)?;
     let verdict = if upper <= tol {
         Verdict::Yes
     } else if !done {
@@ -769,7 +792,8 @@ pub fn boundary_distance(k: &Kernel, a: &mut Brep, b: &mut Brep, width: f64) -> 
     let pa = Prepared::new(k, a, origin)?;
     let pb = Prepared::new(k, b, origin)?;
     let stop = |lower: f64, upper: f64| upper - lower <= width * upper.max(1.0);
-    let (lower, upper, witness, done) = bracket(k, a, &pa, b, &pb, f64::INFINITY, &stop)?;
+    let (lower, upper, witness, done) =
+        bracket(k, a, &pa, b, &pb, f64::INFINITY, Some(MAX_PAIRS), &stop)?;
     Ok(Contact {
         verdict: if done {
             Verdict::Yes
