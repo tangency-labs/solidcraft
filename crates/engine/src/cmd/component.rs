@@ -901,31 +901,66 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
     let id = component(s, p, "component", cmd)?;
-    if id == 0 {
+    reply(delete_components(s, &[id], cmd)?)
+}
+
+/// Removes the components `ids` in turn, each with its subcomponents, occurrences and features,
+/// as `component.delete` removes one, in one change of the document: what the removals read of
+/// the evaluated model (the bodies' owners and names, the parts each Import builds) is read once,
+/// before the first, so the model needs evaluating once after the last rather than once after
+/// each. On a large design each evaluation can be a rebuild of minutes. Which parts an Import
+/// left skips is settled after the last, from the components that went: one inside the tree of
+/// another of `ids` can stay for a placement outside it.
+///
+/// A component that went with one removed before it (a subcomponent of it) is passed over.
+/// Refused, as `component.delete` refuses one, when one of them is the design itself or a
+/// component a linked design keeps; the caller's command then changes nothing.
+pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Result<DeleteResult> {
+    if ids.contains(&0) {
         return Err(bad(cmd, "the design itself can't be deleted"));
     }
-    // A linked design's own component is that design's to remove: deleted here, its bodies
-    // would stay behind and Update Links would bring it back.
-    if let Some(why) = super::component_link::kept_component_refusal(s, id) {
-        return Err(bad(cmd, why));
-    }
 
-    // Pin surviving features' evaluated body names before removing this component, so even a
+    // Pin surviving features' evaluated body names before removing these components, so even a
     // design loaded in memory without `Session::opened_at` keeps disambiguated names stable.
     s.pin_body_names();
-    let imported = imported_bodies_within(s, id);
+    let imported = imported_body_owners(s);
     let body_owners: Vec<(String, u64, u64)> =
         s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
     let prev_links: Vec<(u64, Vec<String>)> =
         s.doc.links.iter().map(|(&c, l)| (c, l.inherited.iter().map(|p| p.material.clone()).collect())).collect();
+    let inputs: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.param_names.clone())).collect();
+    let feature_bodies: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.body_names.clone())).collect();
     // The timeline folders that hold something now: one the removal empties goes with it (#24529).
     let held: std::collections::BTreeSet<ObjectId> =
         s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect();
-    let removed = s.doc_mut().remove_component_tree(id).map_err(|e| match e {
-        solidcraft_doc::DocError::Invalid(msg) => bad(cmd, msg),
-        e => e.into(),
-    })?;
+    let mut removed = solidcraft_doc::RemovedTree::default();
+    for &id in ids {
+        // A parent removed before it took it along.
+        if !s.doc.components.iter().any(|c| c.id == id) {
+            continue;
+        }
+        // A linked design's own component is that design's to remove: deleted here, its bodies
+        // would stay behind and Update Links would bring it back.
+        if let Some(why) = super::component_link::kept_component_refusal(s, id) {
+            return Err(bad(cmd, why));
+        }
+        let tree = s.doc_mut().remove_component_tree(id).map_err(|e| match e {
+            solidcraft_doc::DocError::Invalid(msg) => bad(cmd, msg),
+            e => e.into(),
+        })?;
+        removed.components.extend(tree.components);
+        removed.features.extend(tree.features);
+        removed.deleted.extend(tree.deleted);
+    }
     let d = s.doc_mut();
+    let gone_inputs: Vec<String> = inputs.into_iter().filter(|(feature, _)| removed.deleted.contains(feature)).flat_map(|(_, names)| names).collect();
+    d.forget_input_marks(&gone_inputs);
+    let gone: BTreeSet<u64> = removed.components.iter().copied().collect();
+    let imported = imported.into_iter().filter(|(feature, ..)| d.feature(*feature).is_some()).filter_map(|(feature, made, owners)| {
+        let skipped: Vec<u64> = owners.iter().filter(|(_, c)| c.is_some_and(|c| gone.contains(&c))).map(|(k, _)| *k).collect();
+        (!skipped.is_empty()).then_some((feature, made, skipped))
+    });
+    let imported: Vec<(u64, Vec<String>, Vec<u64>)> = imported.collect();
     let mut prune_candidates: std::collections::HashSet<String> = prev_links
         .into_iter()
         .filter(|(comp, _)| removed.components.contains(comp))
@@ -975,11 +1010,21 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     super::component_link::prune_unused_linked_materials(d, &prune_candidates);
     remove_emptied_folders(d, &held);
+    // The configuration columns of the deleted bodies go too: a new body may take their names.
+    let surviving: std::collections::BTreeSet<&str> =
+        d.features.iter().flat_map(|f| &f.body_names).chain(d.body_components.keys()).map(String::as_str).collect();
+    let deleted: std::collections::BTreeSet<String> = feature_bodies
+        .into_iter()
+        .filter(|(feature, _)| removed.deleted.contains(feature))
+        .flat_map(|(_, names)| names)
+        .filter(|name| !surviving.contains(name.as_str()))
+        .collect();
+    d.remove_configuration_bodies(&deleted);
     let gone = removed.components;
     if gone.contains(&s.active_component) {
         s.active_component = 0;
     }
-    reply(DeleteResult { deleted: gone, features: removed.features, param_warnings: Vec::new() })
+    Ok(DeleteResult { deleted: gone, features: removed.features, param_warnings: Vec::new() })
 }
 
 /// Removes the timeline folders a deletion emptied (#24529): each of `held` (the folders that held
@@ -1009,27 +1054,23 @@ fn remove_emptied_folders(d: &mut solidcraft_doc::Document, held: &std::collecti
     }
 }
 
-/// The bodies of the component tree `root` that an Import feature outside it builds (#17578): an
-/// inserted STEP assembly's Import sits in the assembly's own component and builds every part's
-/// bodies there, so deleting a part's component deletes no feature of its own. For each such
-/// Import: its id, the names of the bodies it builds now (in the order it builds them), and the
-/// file's body indices of those inside `root`, for its `skip` list.
-fn imported_bodies_within(s: &Session, root: u64) -> Vec<(u64, Vec<String>, Vec<u64>)> {
+/// The bodies each Import feature builds and the components they belong to (#17578): an inserted
+/// STEP assembly's Import sits in the assembly's own component and builds every part's bodies
+/// there, so deleting a part's component deletes no feature of its own, and the Import is to skip
+/// the part instead. For each Import: its id, the names of the bodies it builds now (in the order
+/// it builds them), and for each the file's body index with the component it belongs to, read
+/// before a removal clears those.
+fn imported_body_owners(s: &Session) -> Vec<(u64, Vec<String>, Vec<(u64, Option<u64>)>)> {
     let doc = &s.doc;
-    let inside = |c: u64| doc.component_within(c, root);
     doc.features
         .iter()
-        .filter(|f| matches!(f.kind, FeatureKind::Import { .. }) && !inside(f.component))
+        .filter(|f| matches!(f.kind, FeatureKind::Import { .. }))
         .filter_map(|f| {
             let made: Vec<String> = s.model.result(f.id)?.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
             let slots = f.body_name_slots(made.len());
-            let skipped: Vec<u64> = slots
-                .iter()
-                .zip(&made)
-                .filter(|(_, name)| doc.body_components.get(*name).is_some_and(|c| inside(*c)))
-                .map(|(k, _)| *k as u64)
-                .collect();
-            (!skipped.is_empty()).then_some((f.id, made, skipped))
+            let owners: Vec<(u64, Option<u64>)> =
+                slots.iter().zip(&made).map(|(k, name)| (*k as u64, doc.body_components.get(name).copied())).collect();
+            Some((f.id, made, owners))
         })
         .collect()
 }

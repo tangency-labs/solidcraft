@@ -1,0 +1,1 @@
+make: the merge of swept pieces resolves a grazing trim at a straight seam (tangency-labs/solidcore#3651)

@@ -538,6 +538,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint();
         return;
     }
+    // The ribbon is not drawn while a form is open, so its Search commands slot would stay at the
+    // last place and paint the closed box over the panel title (#32734). A search field in the
+    // application bar publishes its own slot every frame, so it is left alone.
+    if !crate::toolbar::search_in_header(app) {
+        ui.ctx().data_mut(|d| d.remove::<egui::Rect>(egui::Id::unique("sc_ribbon_search")));
+    }
     tool_panel::tick(app);
     live_cad::tick(app, ui.ctx());
     if !app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some()) {
@@ -1457,9 +1463,10 @@ fn viewport_frame(app: &SolveApp, proj: &Proj, ppp: f32, key: u64) -> Frame {
         images: crate::ref_images::gpu_images(app),
         clouds: Vec::new(),
         analysis: [0.0; 8],
-        analysis_colors: [0.0; 36],
+        analysis_colors: [0.0; 44],
         access: None,
         outline: false,
+        coarse_lod_px: None,
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
         eye: [eye.x as f32, eye.y as f32, eye.z as f32, if app.cam.fov > 0.0 { 1.0 } else { 0.0 }],
         ao_radius: 0.0,
@@ -1518,7 +1525,7 @@ mod tests {
         let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let frame = viewport_frame(&h.app, &proj, 1.0, 0);
         assert_eq!(frame.images.len(), 1);
-        assert_eq!(frame.images[0].id, guide);
+        assert_eq!(frame.images[0].id, crate::ref_images::gpu_key(guide));
         assert_eq!(frame.images[0].opacity, 0.5);
         assert_eq!(frame.images[0].corners[0], [-8.0, -4.0, 0.0]);
 
@@ -1533,6 +1540,16 @@ mod tests {
             })
             .collect();
         assert_eq!(painted, [guide.to_string()]);
+    }
+
+    #[test]
+    fn an_open_form_leaves_no_search_commands_box_over_its_panel() {
+        let mut h = crate::scenario::Harness::new();
+        let slot = egui::Id::unique("sc_ribbon_search");
+        h.ctx.data_mut(|d| d.insert_temp(slot, egui::Rect::from_min_size(egui::pos2(900.0, 4.0), egui::vec2(200.0, 24.0))));
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        h.frames(3);
+        assert!(h.ctx.data(|d| d.get_temp::<egui::Rect>(slot)).is_none(), "the ribbon's search slot is cleared while a form is open");
     }
 
     #[test]

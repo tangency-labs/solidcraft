@@ -13,9 +13,9 @@ use cad_geom::interval::{next_down, next_up, norm3_upper, Ivl};
 
 use super::exact_rat::ExactRat;
 use super::{
-    cross3, eval_bez_cell, norm3, scale3, try_vec, AffineMap, BezCell, CellVerdict,
-    CertifiedCoincidence, ExactBoundarySegment, ExactSpanCurve, SurfaceNet, MAX_GRID_CELLS,
-    MAX_PATCH_DEGREE,
+    cross3, eval_bez_cell, fp_cell_clearly_apart, norm3, scale3, try_vec, AffineMap, BezCell,
+    CellVerdict, CertifiedCoincidence, ExactBoundarySegment, ExactSpanCurve, ExactWork, SurfaceNet,
+    MAX_GRID_CELLS, MAX_PATCH_DEGREE,
 };
 
 /// Exact control-pole input representation prior to exact `ExactRat` Boehm decomposition.
@@ -1096,23 +1096,31 @@ pub(super) fn exact_bezier_identical_exact(a: &BezCell, b: &BezCell) -> bool {
 }
 
 fn sort_and_dedup_exact(vals: &mut Vec<ExactRat>) -> Option<()> {
-    // Deterministic insertion sort (exact knot grids are tiny, <= ~512 breakpoints, and avoids
-    // panicking inside `sort_by` if `cmp_val` hits the limb cap).
-    for i in 1..vals.len() {
-        let key = vals.get(i)?.clone();
-        let mut j = i;
-        while j > 0 {
-            let prev = vals.get(j - 1)?;
-            if prev.cmp_val(&key)? == Ordering::Greater {
-                *vals.get_mut(j)? = prev.clone();
-                j -= 1;
-            } else {
-                break;
+    // Binary insertion into a sorted, distinct list (no `sort_by`, which could not stop if
+    // `cmp_val` hits the limb cap). The grids hold few distinct breakpoints, but the input repeats
+    // each one for every piece that shares it (tens of thousands for a many-span loft), so a plain
+    // insertion sort before the dedup was quadratic in that input. Values are canonical, so
+    // `Ordering::Equal` is the `==` the old dedup used.
+    let mut out: Vec<ExactRat> = Vec::new();
+    for v in core::mem::take(vals) {
+        let (mut lo, mut hi) = (0, out.len());
+        let mut found = false;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match out.get(mid)?.cmp_val(&v)? {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => {
+                    found = true;
+                    break;
+                }
             }
         }
-        *vals.get_mut(j)? = key;
+        if !found {
+            out.insert(lo, v);
+        }
     }
-    vals.dedup();
+    *vals = out;
     Some(())
 }
 
@@ -1138,7 +1146,11 @@ fn build_exact_common_grid(
 }
 
 // Bounded P8 negative witness; unsupported conditions defer to the original map proof.
-const MAX_RAW_WITNESS_KNOTS: usize = 256;
+pub(super) const MAX_RAW_WITNESS_KNOTS: usize = 256;
+// The bound when the boolean asks its yes/no question (`BooleanQuestion`). The witness costs a
+// scan of the knots per probe, so the bound is generous: a loft through many sections has over a
+// thousand knots, and without the witness its exact decomposition costs minutes.
+pub(super) const MAX_RAW_WITNESS_KNOTS_BOOLEAN: usize = 16_384;
 const MAX_RAW_WITNESS_DEGREE: usize = 8;
 
 /// Positive-weight raw tensor de Boor evaluation using one-ULP outward IEEE
@@ -1301,11 +1313,12 @@ pub(super) fn raw_dihedral_fp_mismatch(
     swap: bool,
     flip_u: bool,
     flip_v: bool,
+    max_knots: usize,
 ) -> bool {
     if [a, b].into_iter().any(|r| {
         r.clip_domain.is_some()
             || r.u_degree.max(r.v_degree) > MAX_RAW_WITNESS_DEGREE
-            || r.u_knots.len().saturating_add(r.v_knots.len()) > MAX_RAW_WITNESS_KNOTS
+            || r.u_knots.len().saturating_add(r.v_knots.len()) > max_knots
     }) {
         return false;
     }
@@ -1403,12 +1416,13 @@ pub(super) fn raw_map_has_point_mismatch(
     map: &ExactAffineMap,
     da: &[ExactRat; 4],
     db: &[ExactRat; 4],
+    max_knots: usize,
 ) -> Option<bool> {
     if a.clip_domain.is_some()
         || b.clip_domain.is_some()
         || [a, b].into_iter().any(|r| {
             r.u_degree.max(r.v_degree) > MAX_RAW_WITNESS_DEGREE
-                || r.u_knots.len().saturating_add(r.v_knots.len()) > MAX_RAW_WITNESS_KNOTS
+                || r.u_knots.len().saturating_add(r.v_knots.len()) > max_knots
         })
     {
         return None;
@@ -1441,11 +1455,25 @@ pub(super) fn raw_map_has_point_mismatch(
         f64_slice_to_exact(&b.v_knots)?,
     );
     let mut compared = false;
-    let probes = [(0.5, 0.5), (0.25, 0.75), (0.75, 0.25), (0.125, 0.375)];
-    for (i, (fu, fv)) in probes.into_iter().enumerate() {
+    // The last probe, used only past the original knot bound (the boolean's question), is off
+    // every dyadic fraction: evenly spaced knots (a loft through many sections) can put each of
+    // the others on a knot, where the witness is unavailable.
+    let probe_count = if max_knots > MAX_RAW_WITNESS_KNOTS {
+        5
+    } else {
+        4
+    };
+    let probes = [
+        (0.5, 0.5),
+        (0.25, 0.75),
+        (0.75, 0.25),
+        (0.125, 0.375),
+        (0.381_966_011_250_105_1, 0.618_033_988_749_894_9),
+    ];
+    for (i, (fu, fv)) in probes.into_iter().take(probe_count).enumerate() {
         // Keep the existing work limit unless all three regular probes were
         // unavailable (for example, every u landed on an interior knot).
-        if i == 3 && compared {
+        if i >= 3 && compared {
             break;
         }
         let u = u0.add(&du.mul(&ExactRat::from_f64(fu)?)?)?;
@@ -2092,12 +2120,22 @@ fn exact_corners_agree(a: &ExactBezCell, b: &ExactBezCell) -> Option<bool> {
     Some(true)
 }
 
+/// `fp` is `B`'s floating net and the floating pad when its bounds were finite: then a cell whose
+/// floating probe shows it clearly apart skips its exact restriction, which a span that cannot be
+/// identical never needs unless another span is. `work` is the whole check's exact work left:
+/// each exact restriction takes one unit, and none left (or a cancelled caller) answers `None`.
+/// With `stop_at_mismatch` the first cell that is not identical answers `None` too: the caller
+/// asks only whether every cell is.
 pub(super) fn exact_certify_with_map(
     a_fp: &SurfaceNet,
     a_ex: &ExactNet,
     b_ex: &ExactNet,
     map: &ExactAffineMap,
+    fp: Option<(&SurfaceNet, f64)>,
+    work: &ExactWork<'_>,
+    stop_at_mismatch: bool,
 ) -> Option<CertifiedCoincidence> {
+    let charge = || work.charge(1);
     let rect_b_in_a = map.pullback_rect(&b_ex.domain)?;
     let u0 = if a_ex.domain[0].cmp_val(&rect_b_in_a[0])? == Ordering::Less {
         rect_b_in_a[0].clone()
@@ -2168,9 +2206,31 @@ pub(super) fn exact_certify_with_map(
         return None;
     }
 
+    // `B`'s floating pieces in `A`'s chart, for the per-cell floating disprove. Without them
+    // (an unmappable piece or unbounded floats) every cell takes the exact path, as before.
+    let fp_probe = fp.and_then(|(b_fp, pad)| {
+        let f64_map = map.to_f64_map()?;
+        let b_remapped: Option<Vec<BezCell>> = b_fp
+            .pieces
+            .iter()
+            .map(|p| f64_map.remap_piece_b(p))
+            .collect();
+        Some((b_remapped?, pad))
+    });
+    let cell_clearly_apart = |cu0: &ExactRat, cu1: &ExactRat, cv0: &ExactRat, cv1: &ExactRat| {
+        fp_probe.as_ref().is_some_and(|(b_remapped, pad)| {
+            let um = 0.5 * (cu0.to_f64_approx() + cu1.to_f64_approx());
+            let vm = 0.5 * (cv0.to_f64_approx() + cv1.to_f64_approx());
+            um.is_finite()
+                && vm.is_finite()
+                && fp_cell_clearly_apart(&a_fp.pieces, b_remapped, um, vm, *pad)
+        })
+    };
+
     let mut verdicts: Vec<Vec<CellVerdict>> = try_vec(mu)?;
     let mut diffs: Vec<Vec<Option<ExactCrossDiff>>> = try_vec(mu)?;
-    let mut cells_a: Vec<ExactBezCell> = try_vec(mu.checked_mul(nv)?)?;
+    // A cell the floating probe ruled out stays `None` until the peel step needs it.
+    let mut cells_a: Vec<Option<ExactBezCell>> = try_vec(mu.checked_mul(nv)?)?;
     let mut any_identical = false;
     let mut all_identical = true;
 
@@ -2182,6 +2242,19 @@ pub(super) fn exact_certify_with_map(
         for j in 0..nv {
             let cv0 = v_grid_ex.get(j)?;
             let cv1 = v_grid_ex.get(j + 1)?;
+            if cell_clearly_apart(cu0, cu1, cv0, cv1) {
+                // Not identical, so its exact product is not needed yet (as for a corner
+                // mismatch below), and neither is its exact restriction.
+                if stop_at_mismatch {
+                    return None;
+                }
+                cells_a.push(None);
+                all_identical = false;
+                row_v.push(CellVerdict::Unresolved);
+                row_d.push(None);
+                continue;
+            }
+            charge()?;
             let pa = find_exact_piece_covering(&a_ex.pieces, cu0, cu1, cv0, cv1)?;
             let pb = find_exact_piece_covering(&b_remapped_ex, cu0, cu1, cv0, cv1)?;
             let ra = exact_restrict_cell(pa, cu0, cu1, cv0, cv1)?;
@@ -2194,12 +2267,15 @@ pub(super) fn exact_certify_with_map(
             } else {
                 Some(exact_cross_product_diff(&ra, &rb)?)
             };
-            cells_a.push(ra);
+            cells_a.push(Some(ra));
             if diff.as_ref().is_some_and(ExactCrossDiff::all_zero) {
                 any_identical = true;
                 row_v.push(CellVerdict::Identical);
                 row_d.push(None);
             } else {
+                if stop_at_mismatch {
+                    return None;
+                }
                 all_identical = false;
                 row_v.push(CellVerdict::Unresolved);
                 row_d.push(diff);
@@ -2239,9 +2315,15 @@ pub(super) fn exact_certify_with_map(
                 }
                 let cv0 = v_grid_ex.get(j)?;
                 let cv1 = v_grid_ex.get(j + 1)?;
+                charge()?;
                 let pb = find_exact_piece_covering(&b_remapped_ex, cu0, cu1, cv0, cv1)?;
                 let rb = exact_restrict_cell(pb, cu0, cu1, cv0, cv1)?;
-                let ra = cells_a.get(i * nv + j)?;
+                let slot = cells_a.get_mut(i * nv + j)?;
+                if slot.is_none() {
+                    let pa = find_exact_piece_covering(&a_ex.pieces, cu0, cu1, cv0, cv1)?;
+                    *slot = Some(exact_restrict_cell(pa, cu0, cu1, cv0, cv1)?);
+                }
+                let ra = slot.as_ref()?;
                 *diff = Some(exact_cross_product_diff(ra, &rb)?);
             }
         }
@@ -2337,7 +2419,9 @@ pub(super) fn exact_certify_with_map(
         map: map.clone(),
         u_grid_a: u_grid_ex,
         v_grid_a: v_grid_ex,
-        cells_a,
+        // Every skipped cell was restricted in the peel step above (a skipped cell is never
+        // identical, so `all_identical` never skips that step while one is missing).
+        cells_a: cells_a.into_iter().collect::<Option<Vec<_>>>()?,
         pieces_a: a_ex.pieces.clone(),
         pieces_b: b_ex.pieces.clone(),
         dom_a: a_ex.domain.clone(),
@@ -3203,7 +3287,14 @@ mod tests {
     }
 
     fn raw_probe(a: &RawBSplineNet, b: &RawBSplineNet, map: &ExactAffineMap) -> Option<bool> {
-        raw_map_has_point_mismatch(a, b, map, &raw_probe_domain(a), &raw_probe_domain(b))
+        raw_map_has_point_mismatch(
+            a,
+            b,
+            map,
+            &raw_probe_domain(a),
+            &raw_probe_domain(b),
+            MAX_RAW_WITNESS_KNOTS,
+        )
     }
 
     #[test]
@@ -3309,13 +3400,41 @@ mod tests {
             &xs.map(|x| (x, if x == 0.0 { 2.0 } else { 1.0 })),
             2.0,
         );
-        assert!(raw_dihedral_fp_mismatch(&a, &b, false, false, false));
+        assert!(raw_dihedral_fp_mismatch(
+            &a,
+            &b,
+            false,
+            false,
+            false,
+            MAX_RAW_WITNESS_KNOTS
+        ));
         let same = raw_probe_graph(1, &k, &xs.map(|x| (x, 1.0)), 1.0e-200);
-        assert!(!raw_dihedral_fp_mismatch(&a, &same, false, false, false));
+        assert!(!raw_dihedral_fp_mismatch(
+            &a,
+            &same,
+            false,
+            false,
+            false,
+            MAX_RAW_WITNESS_KNOTS
+        ));
         let mut reverse = raw_probe_graph(1, &k, &xs.map(|x| (1.0 - x, 1.0)), 4.0);
         reverse.u_knots = k.map(|u| u * 3.0 + 2.0).to_vec();
-        assert!(!raw_dihedral_fp_mismatch(&a, &reverse, false, true, false));
-        assert!(raw_dihedral_fp_mismatch(&a, &reverse, false, false, false));
+        assert!(!raw_dihedral_fp_mismatch(
+            &a,
+            &reverse,
+            false,
+            true,
+            false,
+            MAX_RAW_WITNESS_KNOTS
+        ));
+        assert!(raw_dihedral_fp_mismatch(
+            &a,
+            &reverse,
+            false,
+            false,
+            false,
+            MAX_RAW_WITNESS_KNOTS
+        ));
     }
 
     #[test]
