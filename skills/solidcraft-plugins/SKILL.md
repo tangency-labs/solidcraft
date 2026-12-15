@@ -10,7 +10,7 @@ Read [Writing a plugin](../../docs/book/src/dev/plugins.md) for the tested Rust 
 [the runtime reference](../../docs/plugin-runtime.md) for approval, permissions and limits.
 Use the current [WIT](../../crates/craft-plugin/wit/plugin.wit) and generated command schemas
 from `solidcraft-cli commands` or `engine.describe`. Keep plugin algorithms and packages outside
-the SolidCraft host repository.
+the SolidCraft host repository. More: `reference/`.
 
 ## Rust quickstart
 
@@ -73,13 +73,3 @@ raised ceiling for larger requests. An `over_ceiling` names host policy; `exhaus
 the manifest budget. Follow each error's named limit instead of raising unrelated budgets.
 Ship a zip containing the manifest and component, without source or tests. Review its
 dry-run installation result before authorized installation or execution.
-
-## Live preview imports
-
-A command entry's preview edits a disposable scratch design. With the approved `file`
-command group it can use `component.insert_design`, `file.insert_step`, `file.insert_mesh`,
-`file.insert_gerber`, `sketch.insert_dxf`, `sketch.insert_svg`, `canvas.insert`,
-`pointcloud.insert`, and `parts.insert`. File paths must remain inside approved read
-folders under the existing manifest and folder checks. Preview cannot write files or
-run other grouped commands; a write grant does not change this. `plugin.preview` lets
-an entry omit expensive detail. New folder consent is unavailable during preview.
