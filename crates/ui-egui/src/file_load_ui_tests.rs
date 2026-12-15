@@ -3377,3 +3377,115 @@ fn each_file_kind_opens_at_its_own_starting_point() {
     assert!(!w.app.session.assembling());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Switching back to a desktop tab whose bodies are still cold (for example, because opening a
+/// second tab interrupted its initial open meshing) resumes background meshing without resetting
+/// the saved camera or exposing cold bodies to synchronous UI-thread tessellation (#33128).
+#[test]
+fn returning_to_a_tab_with_cold_bodies_resumes_open_meshing_without_resetting_camera() {
+    let ctx = crate::fonts::test_context();
+    let mut s1 = solidcraft_engine_app::session();
+    s1.execute("solid.cylinder", &json!({"base": [0, 0, 0], "radius": 10, "height": 20})).unwrap();
+    s1.execute("solid.cylinder", &json!({"base": [40, 0, 0], "radius": 10, "height": 20, "operation": "new"})).unwrap();
+    let world1 = crate::open_meshing::session_world(&s1);
+    assert_eq!(world1.bodies.len(), 2);
+    // Simulate a tab whose open meshing was interrupted partway: one body ready, one still cold.
+    let _ = world1.bodies[0].mesh_in_place();
+    assert!(world1.bodies[0].reference_ready());
+    assert!(!world1.bodies[1].reference_ready());
+
+    let mut app = SolveApp::new(s1, Default::default());
+    app.cam.yaw += 0.7;
+    app.cam.pitch -= 0.2;
+    let saved_cam = app.cam;
+
+    let mut s2 = solidcraft_engine_app::session();
+    s2.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    crate::documents::open_tab(&mut app, s2).unwrap();
+    crate::open_meshing::without_threads(|| {
+        crate::open_meshing::start(&mut app, None);
+        crate::open_meshing::refresh(&mut app, 1e6);
+        crate::open_meshing::tick(&mut app, &ctx);
+    });
+    assert!(!crate::open_meshing::active(&app), "the second tab finished meshing");
+
+    // Returning to the first tab must resume background meshing for its cold body without reframing.
+    crate::documents::switch(&mut app, 0);
+    assert!(crate::open_meshing::active(&app), "returning to a tab with cold bodies resumes open_meshing");
+    let shown = crate::open_meshing::shown_world(&app);
+    assert_eq!(shown.bodies.len(), 1, "only already-ready bodies are shown before background meshing finishes");
+    assert_eq!(shown.bodies[0].name, world1.bodies[0].name);
+    assert!(shown.bodies.iter().all(|b| b.reference_ready()));
+    assert_eq!(app.cam, saved_cam, "switching back keeps the tab's saved camera");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut now = 2e6;
+    while crate::open_meshing::active(&app) {
+        assert!(std::time::Instant::now() < deadline, "resumed open_meshing finished");
+        now += 1.0;
+        crate::open_meshing::refresh(&mut app, now);
+        crate::open_meshing::tick(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(world1.bodies.iter().all(|b| b.reference_ready()), "all bodies are now warmed");
+    assert_eq!(crate::open_meshing::shown_world(&app).bodies.len(), 2);
+    assert_eq!(app.cam, saved_cam, "finishing resumed meshing does not refit or reset the saved camera");
+}
+
+/// Update Links installs a fresh evaluated model with cold linked bodies: desktop must start
+/// background open meshing for them while preserving the user's camera (#33128).
+#[test]
+fn update_links_starts_open_meshing_for_cold_bodies_without_resetting_camera() {
+    let dir = scratch("update-links-open-meshing");
+    let part = dir.join("plate.solidcraft");
+    let case = dir.join("case.solidcraft");
+    let save_part = |height: f64| {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 30, "width": 20, "height": height})).unwrap();
+        s.execute("file.save", &json!({"path": part, "cache": false})).unwrap();
+    };
+    save_part(5.0);
+
+    let ctx = crate::fonts::test_context();
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+    app.home.open = false;
+    app.run("component.insert_design", json!({"path": part})).unwrap();
+    app.run("file.save", json!({"path": case})).unwrap();
+    for b in &crate::open_meshing::session_world(&app.session).bodies {
+        let _ = b.mesh_in_place();
+    }
+    app.open_meshing = None;
+    app.cam.yaw += 0.6;
+    app.cam.pitch -= 0.15;
+    let saved_cam = app.cam;
+
+    save_part(15.0);
+    app.start("component.update_links");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !app.file_load.idle() {
+        assert!(std::time::Instant::now() < deadline, "Update Links finished");
+        crate::file_load::tick(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    assert!(crate::open_meshing::active(&app), "Update Links with cold bodies starts open_meshing");
+    assert!(
+        crate::open_meshing::shown_world(&app).bodies.iter().all(|b| b.reference_ready()),
+        "cold rebuilt bodies are not handed synchronously to the viewport"
+    );
+    assert_eq!(app.cam, saved_cam, "Update Links preserves the camera");
+
+    let mut now = 1e6;
+    while crate::open_meshing::active(&app) {
+        assert!(std::time::Instant::now() < deadline, "Update Links open_meshing finished");
+        now += 1.0;
+        crate::open_meshing::refresh(&mut app, now);
+        crate::open_meshing::tick(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    assert!(!world.bodies.is_empty() && world.bodies.iter().all(|b| b.reference_ready()));
+    assert_eq!(crate::open_meshing::shown_world(&app).bodies.len(), world.bodies.len());
+    assert_eq!(app.cam, saved_cam, "finishing Update Links meshing keeps the camera");
+    let _ = std::fs::remove_dir_all(&dir);
+}
