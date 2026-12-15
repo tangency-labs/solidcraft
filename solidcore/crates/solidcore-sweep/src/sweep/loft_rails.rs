@@ -2265,7 +2265,10 @@ mod tests {
                 crate::sweep::loft_sections::runs::check(c).unwrap();
             }
             let station = interpolate_rail_station(&column[..1], &column[1..], 0.5).unwrap();
-            assert!(station[0].points.iter().all(|p| (p[2] - 10.0).abs() < 1e-12));
+            assert!(station[0]
+                .points
+                .iter()
+                .all(|p| (p[2] - 10.0).abs() < 1e-12));
         }
     }
 
