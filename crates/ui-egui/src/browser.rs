@@ -3245,6 +3245,11 @@ pub fn named_selection_items(app: &SolveApp, name: &str) -> Vec<Item> {
 /// Display States: what is shown and how the bodies look. The circle in front of a state applies
 /// it and is filled for the one that shows exactly what is shown now; the others are dimmed.
 fn display_state_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
+    // Like Named Selections: no folder until there is a state (the first one is saved from the
+    // viewport menu's Display States).
+    if app.session.doc.visible_display_states().next().is_none() {
+        return;
+    }
     let key = "displaystates";
     let open = is_open(app, key, false);
     let r = node_row(
