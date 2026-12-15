@@ -13,7 +13,7 @@ pub use solidcraft_space_mouse::ButtonSet;
 
 use crate::SolveApp;
 
-pub use solidcraft_space_mouse::{AxisCalibration, Calibration};
+pub use solidcraft_space_mouse::{AxisCalibration, Calibration, Kind, Settle};
 
 /// What a 3Dconnexion device reports at full deflection, in raw units, on every axis.
 pub const FULL_SCALE: i16 = 350;
@@ -695,6 +695,24 @@ pub fn calibrated(axes: Axes, calibration: Option<Calibration>) -> Axes {
     calibration.map_or(axes, |calibration| calibration.apply(axes.into()).into())
 }
 
+/// A calibrated reading of a return-to-centre cap through `settle`, `seconds` after the last
+/// frame's: a lean held still near rest drops to 0 ([`Settle`]). Any other reading as it is.
+fn settled(axes: Axes, calibration: Option<Calibration>, settle: &mut Settle, seconds: f64) -> Axes {
+    match calibration {
+        Some(calibration) if calibration.kind == solidcraft_space_mouse::Kind::ReturnToCenter => settle.filter(axes.into(), seconds).into(),
+        _ => axes,
+    }
+}
+
+/// Whether navigation reads `axes` from `device` as moving: through its `calibration`, through
+/// `settle` as the last frame left it (a copy: the frame's own is not advanced) and past
+/// [`reading_dead_zone`]. A lean that navigation has settled is not moving, so it doesn't keep the
+/// wheel filter dropping the user's wheel or wake an idle page; a new push, however gentle, changes
+/// the reading, so it is (#32226).
+pub fn moving_as_navigated(axes: Axes, calibration: Option<Calibration>, mut settle: Settle, device: Option<&str>) -> bool {
+    settled(calibrated(axes, calibration), calibration, &mut settle, 0.0).moving_past(reading_dead_zone(calibration, device))
+}
+
 /// The device's six calibrated motions, in the order of a reading: what each axis can be driven
 /// by. They name no kind of device, since calibration defined them: Translation X is whatever the
 /// user did for "slide right".
@@ -826,12 +844,7 @@ pub fn navigate_frame(app: &mut SolveApp, ctx: &egui::Context, mapping: DriverMa
     let axes = calibrated(axes, calibration);
     // A hand leaning on a cap, holding it just past the dead zone, doesn't creep the view. A
     // trackball's slow roll is steady and meant, and a device without a calibration is read as it reports.
-    let axes: Axes = match calibration {
-        Some(calibration) if calibration.kind == solidcraft_space_mouse::Kind::ReturnToCenter => {
-            app.space_mouse.settle.filter(axes.into(), seconds).into()
-        }
-        _ => axes,
-    };
+    let axes = settled(axes, calibration, &mut app.space_mouse.settle, seconds);
     // Then the user's choice of which motion drives which axis (invert and speed then go with the
     // axis, not the motion). After the settle: that works on the device's own calibrated axes.
     let axes = reassigned(axes, app.preferences.space_mouse_axis_source);
@@ -2075,6 +2088,39 @@ mod tests {
         assert!(!frame(&mut app, &ctx, DriverMapping::default(), lean, 0.02), "settled");
         app.preferences.space_mouse_calibrations.get_mut("hid 046d:c62b").unwrap().dead_zone_share = 0.01;
         assert!(frame(&mut app, &ctx, DriverMapping::default(), lean, 0.02), "a changed calibration is a fresh start");
+    }
+
+    /// The wheel filter and the browser's idle wake judge motion with navigation's own settle: a
+    /// lean navigation has settled is not motion, so it doesn't keep dropping the user's wheel,
+    /// while a gentle new push is (#32226).
+    #[test]
+    fn a_settled_lean_is_not_moving_for_the_wheel_but_a_new_push_is() {
+        let mut app = app();
+        app.space_mouse.device = Some("hid 046d:c62b".into());
+        let ctx = window(true);
+        let axes = std::array::from_fn(|source| AxisCalibration { source, reversed: false, rest: 0, dead_zone: 0, full: [350; 2] });
+        let calibration = Calibration { dead_zone_share: 0.0, kind: solidcraft_space_mouse::Kind::ReturnToCenter, axes };
+        app.preferences.space_mouse_calibrations.insert("hid 046d:c62b".into(), calibration);
+        let device = app.space_mouse.device.clone();
+        let lean = Axes { translation: [14, 0, 0], rotation: [0; 3] };
+        let judge = |app: &SolveApp, axes| moving_as_navigated(axes, Some(calibration), app.space_mouse.settle, device.as_deref());
+        assert!(judge(&app, lean), "a fresh lean is a push until it has held still");
+        for _ in 0..30 {
+            frame(&mut app, &ctx, DriverMapping::default(), lean, 0.02);
+        }
+        assert!(!frame(&mut app, &ctx, DriverMapping::default(), lean, 0.02), "navigation settled it");
+        // Judged again and again, as each frame's wheel is: still settled, and the frame's own
+        // settle isn't advanced by the judging.
+        let settle = app.space_mouse.settle;
+        for _ in 0..3 {
+            assert!(!judge(&app, lean), "the settled lean doesn't hold the wheel");
+        }
+        assert_eq!(format!("{settle:?}"), format!("{:?}", app.space_mouse.settle));
+        assert!(judge(&app, Axes { translation: [30, 0, 0], rotation: [0; 3] }), "a gentle new push");
+        assert!(judge(&app, Axes { translation: [14, 0, 0], rotation: [0, 0, 20] }), "a turn begun while leaning");
+        // Without a calibration nothing settles: the usual dead zone decides.
+        assert!(!moving_as_navigated(lean, None, Settle::default(), None));
+        assert!(moving_as_navigated(Axes { translation: [30, 0, 0], rotation: [0; 3] }, None, Settle::default(), None));
     }
 
     #[test]

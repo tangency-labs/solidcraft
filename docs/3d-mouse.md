@@ -121,14 +121,16 @@ SolidCraft does not follow 3DxWare's profile on macOS. Its default is 3DxWare's 
 All six axes move the view together, as in other CAD programs:
 
 - **Dead zone.** A calibrated device has only the dead zone its calibration measured (plus the
-  calibration's own **Dead zone** setting), and the motion eases in from its edge. A device that is
-  not calibrated has a dead zone of 20 raw units (of 350 at full deflection). Either way it is round:
-  it is taken off the length of the push and of the turn as a whole, so a push a little off one axis
-  moves in its own direction from the start instead of snapping to the axis.
+  calibration's own **Dead zone** setting), taken off each axis on its own, and the motion eases in
+  from its edge; nothing more is taken after it. A device that is not calibrated has a dead zone of
+  20 raw units (of 350 at full deflection), and that one is round: it is taken off the length of the
+  push and of the turn as a whole, so a push a little off one axis moves in its own direction from
+  the start instead of snapping to the axis.
 - **Resting hand.** On a calibrated cap, a reading that stays put close to rest on *every* axis for a
   quarter of a second counts as rest, so a hand leaning on the cap or a cap that sprang back slightly
   off its rest doesn't creep the view. While any axis is in use, nothing is cut: a gentle pan held
   through a turn keeps panning. A brief, slight drift once the hand is off is the price of that.
+  A lean that counts as rest doesn't hold the mouse wheel either, or keep the web app's page awake.
 - **Frames.** Each frame moves the view by the mean of what the device reported since the last
   frame, and while the cap moves the view is drawn at the display's rate.
 - **spacenavd** sends nothing once the cap is back at rest, only the last small leftover. When the
