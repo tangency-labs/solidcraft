@@ -3069,14 +3069,17 @@ fn evaluate_parsed_design(
         next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
         kept.session.share_doc(std::sync::Arc::new(next));
         kept.session.refresh();
-        if let Some(failed) = kept.session.model.results.iter().find_map(|r| r.error.clone()) {
+        if !allow_failing && let Some(failed) = kept.session.model.results.iter().find_map(|r| r.error.clone()) {
             return Err(EngineError::Other(format!("{shown}: with the link's parameters the part fails to build: {failed}")));
         }
         if following {
             parameters::follow_inside(&mut kept.session, &shown)?;
         }
         let read = read_part(source, bytes, configuration, &kept.session, &shown, structure, joints, false, kept.load_warnings.clone());
-        keep_part(kept);
+        // Read with failing features, the part is dropped, as a fresh read of it isn't kept.
+        if !read.as_ref().is_ok_and(|r| r.3) {
+            keep_part(kept);
+        }
         return read;
     }
     // The link's values with no row are set before the design is first built, so it is built
@@ -3118,7 +3121,8 @@ fn evaluate_parsed_design(
     {
         super::file::write_import_cache(&cache, key, &part.doc, model, pending, &json!({}));
     }
-    if early.is_some()
+    if !allow_failing
+        && early.is_some()
         && let Some(failed) = part.model.results.iter().find_map(|r| r.error.clone())
     {
         return Err(EngineError::Other(format!("{shown}: with the link's parameters the part fails to build: {failed}")));
@@ -3130,7 +3134,8 @@ fn evaluate_parsed_design(
         Some(std::sync::Arc::new(before))
     });
     // A link that gives no values and no row links the design as designed: a feature failing here
-    // may fall back to the bodies another build saved. A link with values is refused above instead.
+    // may fall back to the bodies another build saved. A link with values is refused above instead,
+    // unless failing features are allowed (`allow_failing_features`), as main's own link values are.
     let as_designed = configuration.is_none();
     if let Some(selected) = configuration {
         if let Some(row) = selected.row {
@@ -6226,8 +6231,8 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     // is not taken: the next update reads it again.
                     let failing = allow_failing_features && notes_failing_feature(&linked.6);
                     if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-                        if !same_bytes && !failing {
-                            kept.file_sha256 = Some(sha256);
+                        if failing || !same_bytes {
+                            kept.file_sha256 = (!failing).then_some(sha256);
                         }
                         kept.parameters = applied;
                         kept.parameter_units = units;

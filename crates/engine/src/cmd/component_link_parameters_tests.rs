@@ -245,6 +245,51 @@ fn a_driven_link_saves_and_opens_with_its_bodies() {
 }
 
 #[test]
+fn a_driven_link_whose_values_fail_a_feature_is_taken_only_with_failing_features_allowed() {
+    let _failed_guard = super::super::FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = folder("allow-failing");
+    let part = dir.join("plate.sc");
+    // The plate `h` high, and beside it a block `b - 2 mm` high: 3 mm with the design's own b.
+    let save = |block_height: &str| {
+        let mut p = Session::default();
+        run(&mut p, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+        run(&mut p, "parameters.add", json!({"name": "b", "expression": "5 mm"}));
+        run(&mut p, "solid.box", json!({"length": 10, "width": 20, "height": "h", "body_name": "Plate"}));
+        run(
+            &mut p,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": block_height, "corner": [30, 0, 0], "operation": "new", "body_name": "Block", "name": "Block"}),
+        );
+        run(&mut p, "file.save", json!({"path": &part}));
+    };
+    save("b - 2 mm");
+    let mut s = driven_assembly(&part);
+    run(&mut s, "component.link_parameters", json!({"component": "Plate", "set": {"b": "lift"}}));
+    // 1000 for the plate, and the block 10 mm high with b = lift = 12 mm.
+    assert!((volume(&mut s) - 2000.0).abs() < 1e-6, "{}", volume(&mut s));
+
+    // The file changes so that the link's b leaves the block nothing: `b - 12 mm` is 0 with b = 12 mm.
+    save("b - 12 mm");
+    super::super::clear_failed_design_reads();
+    let refused = fails(&mut s, "component.update_links", json!({"component": "Plate"}));
+    assert!(refused.contains("with the link's parameters the part fails to build"), "{refused}");
+    assert!((volume(&mut s) - 2000.0).abs() < 1e-6, "a refused update keeps the bodies");
+
+    // With failing features allowed it is taken as main takes a link without values: the bodies
+    // that build, the failing feature named, and no digest, so the next update reads the file again.
+    let allowed = run(&mut s, "component.update_links", json!({"component": "Plate", "allow_failing_features": true}));
+    assert_eq!(allowed["updated"], json!(["Plate"]), "{allowed}");
+    assert!(allowed["warnings"].to_string().contains("Block"), "{allowed}");
+    assert!((volume(&mut s) - 1000.0).abs() < 1e-6, "only the plate builds: {}", volume(&mut s));
+    let link = s.doc.links.values().next().unwrap();
+    assert_eq!(link.file_sha256, None, "a read with failing features keeps no digest");
+    assert_eq!(link.parameter_expressions.get("b").map(String::as_str), Some("lift"));
+    let again = fails(&mut s, "component.update_links", json!({"component": "Plate"}));
+    assert!(again.contains("with the link's parameters the part fails to build"), "{again}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_link_by_name_passes_this_designs_parameters_down() {
     let dir = folder("by-name");
     let part = dir.join("plate.sc");
