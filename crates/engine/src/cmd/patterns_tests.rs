@@ -6768,6 +6768,38 @@ fn a_mirror_of_a_named_stitch_saved_by_0_64_0_says_it_came_out_differently() {
     assert!(opened.model.results.iter().all(|r| r.warning.is_none()), "{:?}", opened.model.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
 }
 
+/// `mirror-named-stitch-0.64.0-dev-b04973d713.sc` was saved by a 0.64.0 development build of
+/// main at `b04973d713`, not a release, whose kernel families have this build's numbers, so only
+/// the pattern's fingerprint can make it rebuild. Its design is the one above without the Remove
+/// (the strip `Flat` by `F2`, Stitch1 naming its result `Joined`) and a mirror of `F` and
+/// `Stitch1` across YZ, when the copy sewed the mirrored strip into `Joined` itself: `Joined`
+/// reached across both sides, the strip + 100 mm^2, and the mirror's copy of the sheet, `Body1`,
+/// was left bare. Opened now, the mirror rebuilds once: the rebuild says they came out
+/// differently, keeps them as saved, and Undo shows each strip sewn into the sheet on its own
+/// side, both the strip + 50. Without the rebuild the saved result was shown as it was, with
+/// nothing said.
+#[test]
+fn a_mirror_of_a_named_stitch_saved_before_its_copies_changed_rebuilds_once() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-named-stitch-0.64.0-dev-b04973d713.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(body_names(&opened), ["Block", "Joined", "Body1"]);
+    let saved = [(strip() + 100.0, [-35.0, -5.0, 2.0, 35.0, 5.0, 8.0]), (strip(), [-30.0, -5.0, 2.0, -25.0, 5.0, 8.0])];
+    let as_saved = |s: &Session| {
+        let got = sheets(s);
+        got.len() == saved.len()
+            && got.iter().zip(&saved).all(|((a, bb), (area, w))| rel(*a, *area) < 1e-6 && bb.iter().zip(w).all(|(p, q)| (p - q).abs() < 1e-6))
+    };
+    assert!(as_saved(&opened), "shown as saved at first: {:?}", sheets(&opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Joined came out differently") && said.contains("Body1 came out differently"), "{said}");
+    assert!(as_saved(&opened), "kept as saved: {:?}", sheets(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(body_names(&opened), ["Block", "Joined", "Body1"]);
+    let both = [[25.0, -5.0, 2.0, 35.0, 5.0, 8.0], [-35.0, -5.0, 2.0, -25.0, 5.0, 8.0]];
+    assert!(sheets_match(&sheets(&opened), strip() + 50.0, &both), "{:?}", sheets(&opened));
+}
+
 /// #31010: a mirror of the issue's Surface Loft and the Remove of its `Fence` leaves the block
 /// closed at 15820 and no other body.
 #[test]
