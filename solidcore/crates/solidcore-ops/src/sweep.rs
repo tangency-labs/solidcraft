@@ -2640,6 +2640,62 @@ fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
     Ok(kernel_ends)
 }
 
+/// The first strip of a sheet loft through `sections` (each its curves, matched one to one as
+/// [`loft_sheet`] takes them) that has no area: `Some((section, curve))` where curve `curve` of
+/// section `section` and curve `curve` of the section after it lie on one straight line, every
+/// control point within `tol` of it (a curve lies on a line exactly when its control points do,
+/// its basis functions being independent). Such a strip is a line, not a surface, so the skin
+/// through it is refused; a caller can say so before skinning. An arc is never on a line.
+#[must_use]
+pub fn loft_strip_without_area(sections: &[Vec<Curve>], tol: f64) -> Option<(usize, usize)> {
+    let points = |c: &Curve| -> Option<Vec<[f64; 3]>> {
+        match c {
+            Curve::Line { start, end } => Some(vec![*start, *end]),
+            Curve::Arc { .. } => None,
+            Curve::Nurbs { points, .. } => {
+                Some(points.iter().map(|p| [p[0], p[1], p[2]]).collect())
+            }
+        }
+    };
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let len = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let on_one_line = |pts: &[[f64; 3]]| -> bool {
+        let Some(&a) = pts.first() else { return false };
+        // The point farthest from the first spans the line; all within `tol` of `a` is a point.
+        let Some(&b) = pts
+            .iter()
+            .max_by(|p, q| len(sub(**p, a)).total_cmp(&len(sub(**q, a))))
+        else {
+            return false;
+        };
+        let d = sub(b, a);
+        let span = len(d);
+        if !span.is_finite() {
+            return false;
+        }
+        if span <= tol {
+            return true;
+        }
+        pts.iter().all(|p| {
+            let v = sub(*p, a);
+            let c = [
+                v[1] * d[2] - v[2] * d[1],
+                v[2] * d[0] - v[0] * d[2],
+                v[0] * d[1] - v[1] * d[0],
+            ];
+            len(c) / span <= tol
+        })
+    };
+    sections.windows(2).enumerate().find_map(|(k, pair)| {
+        let [this, next] = pair else { return None };
+        this.iter().zip(next).enumerate().find_map(|(j, (a, b))| {
+            let mut pts = points(a)?;
+            pts.extend(points(b)?);
+            on_one_line(&pts).then_some((k, j))
+        })
+    })
+}
+
 /// The skin of [`loft_sheet`], [`loft_sheet_leaving`] and [`loft_sheet_with_ends`]: `matched`
 /// keeps the sections' starts.
 fn skinned_sheet(

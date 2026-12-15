@@ -45,6 +45,12 @@ pub enum KernelError {
     /// shown like any feature that isn't supported yet.
     #[error("the operation failed: not supported yet: {0}")]
     TooLarge(String),
+    /// A sheet loft whose strip between curve `curve` of section `section` and the same curve of
+    /// the section after it has no area: the two lie on one straight line, so the skin through
+    /// them is a line, not a surface (both counted from 0). Shown like any feature that isn't
+    /// supported yet; a caller with another construction may build it that way.
+    #[error("the operation failed: {}", strip_words(*.section, *.curve))]
+    DegenerateStrip { section: usize, curve: usize },
     /// The vendored kernel panicked; the model is unchanged.
     #[error("kernel internal error: {0}")]
     Internal(String),
@@ -78,6 +84,16 @@ pub enum KernelError {
     /// asks for no fallback to solidcore (`SOLIDCRAFT_KERNEL_FALLBACK=refuse`, a measurement).
     #[error("the operation failed: {op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore")]
     Refused { op: String, kernel: String, why: String },
+}
+
+/// The words of [`KernelError::DegenerateStrip`] after "the operation failed: ".
+pub fn strip_words(section: usize, curve: usize) -> String {
+    format!(
+        "not supported yet: a loft strip with no area: curve {} of sections {} and {} lies on one straight line",
+        curve.saturating_add(1),
+        section.saturating_add(1),
+        section.saturating_add(2)
+    )
 }
 
 /// An order the kernels do not build (`Continuity::built_by`) is invalid input.
@@ -209,6 +225,7 @@ impl From<KernelError> for BackendError {
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
             KernelError::WallFolds { op, largest, at } => BackendError::Invalid(fold_words(&op, &largest, &at)),
             KernelError::Datum(r) => BackendError::Invalid(r.to_string()),
+            KernelError::DegenerateStrip { section, curve } => BackendError::Failed(strip_words(section, curve)),
             KernelError::Refused { op, kernel, why } => {
                 BackendError::Failed(format!("{op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore"))
             }

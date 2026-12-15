@@ -4349,6 +4349,29 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// An L of two 3D lines lofted to the same L moved 10 along its first leg (#32055): the two
+    /// copies of that leg lie on the x axis, so the exact loft's strip between them has no area.
+    /// Before, such a loft was blended through sampled points (0.64.0: 101.1615 mm²); it still
+    /// is, the same surface bit for bit as a loft saved before marked `sampled_sections`, and its
+    /// warning says why. Never a refusal.
+    #[test]
+    fn a_surface_loft_through_3d_sketch_sections_with_a_strip_of_no_area_is_still_blended() {
+        let mut s = Session::default();
+        for (name, dx) in [("A", 0.0), ("B", 10.0)] {
+            run(&mut s, "sketch.create3d", json!({"name": name}));
+            run(&mut s, "sketch.line3d", json!({"points": [[dx, 0, 0], [dx + 10.0, 0, 0], [dx + 10.0, 10, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections = json!([{"sketch": "A", "curves": ["w1", "w2"]}, {"sketch": "B", "curves": ["w1", "w2"]}]);
+        let reply = run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Flat"}));
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("one straight line") && warning.contains("no area") && warning.contains("sampled"), "{reply}");
+        run(&mut s, "surface.loft", json!({"sections": sections, "sampled_sections": true, "body_name": "Saved"}));
+        assert_eq!(area(&s, "Flat").to_bits(), area(&s, "Saved").to_bits());
+        assert!((area(&s, "Flat") - 101.1615).abs() < 1e-3, "{}", area(&s, "Flat"));
+    }
+
+    #[cfg(feature = "solidcore")]
     /// Surface Loft through 3D sketch sections (and mixed planar + 3D sketch sections) guided by
     /// 1, 2, and 3 guide rails (#15367): both `scale` and `stretch` follow every section and rail;
     /// edge sections + rails, non-G0 continuity + rails, and closed 3D sections + rails remain

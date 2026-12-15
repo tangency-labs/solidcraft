@@ -1116,25 +1116,34 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 } else {
                     kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)
                 };
-                let body = match made {
-                    // Sections past the exact loft's size limits (a section of more than 4096 pieces,
-                    // or more curves in all than the skin takes) built as a sampled blend before
-                    // #32055 and still do, saying so. With rails they were always refused.
+                // Where the exact loft has no answer yet and the sampled blend built one before
+                // #32055, the blend still builds it, saying why. With rails these were always
+                // refused, and still are.
+                let note = match made {
+                    // Past its size limits: a section of more than 4096 pieces, or more curves in
+                    // all than the skin takes.
                     Err(kernel::KernelError::TooLarge(why)) if unrailed => {
-                        loft_blend(st, f, sections, *continuity, *crown, doc)?;
-                        append_warning(
-                            warning,
-                            format!(
-                                "the sections are too large to loft through their own curves ({why}), so the surface is blended through {BLEND_STATIONS} points sampled along each section and may round its corners"
-                            ),
-                        );
+                        format!("the sections are too large to loft through their own curves ({why})")
+                    }
+                    // A strip with no area (a section moved along its own straight piece).
+                    Err(kernel::KernelError::DegenerateStrip { section, curve }) if unrailed => format!(
+                        "curve {} of sections {} and {} lies on one straight line, so the loft through the sections' own curves would have a strip with no area",
+                        curve.saturating_add(1),
+                        section.saturating_add(1),
+                        section.saturating_add(2)
+                    ),
+                    made => {
+                        let name = new_name(st, f, 0);
+                        st.bodies.push(ModelBody::new(name, made?, f.id));
                         stays_a_surface(st, *stays_surface);
                         return Ok(());
                     }
-                    made => made?,
                 };
-                let name = new_name(st, f, 0);
-                st.bodies.push(ModelBody::new(name, body, f.id));
+                loft_blend(st, f, sections, *continuity, *crown, doc)?;
+                append_warning(
+                    warning,
+                    format!("{note}: the surface is blended through {BLEND_STATIONS} points sampled along each section and may round its corners"),
+                );
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
             }

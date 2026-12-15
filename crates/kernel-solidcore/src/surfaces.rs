@@ -2021,7 +2021,9 @@ pub use solidcraft_kernel_api::op_values::SpaceLoftSection;
 ///
 /// # Errors
 /// [`KernelError::TooLarge`] for a section of more than 4096 pieces, or more curves in all the
-/// sections and stations than the skin takes (`solidcore_ops::sweep::MAX_CURVES`); invalid input
+/// sections and stations than the skin takes (`solidcore_ops::sweep::MAX_CURVES`);
+/// [`KernelError::DegenerateStrip`] for two curves of next sections on one straight line (a strip
+/// with no area), without rails; invalid input
 /// for fewer than 2 or more than 50 sections or an empty one; a closed section is not supported
 /// yet ([`KernelError::Failed`]).
 pub fn loft_sheet_space_with_rails(sections: &[SpaceLoftSection], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
@@ -2240,6 +2242,15 @@ fn lofted_sheet_space(
             "a surface loft takes at most {} curves in all its sections and stations, this one has {curves}",
             solidcore_ops::sweep::MAX_CURVES
         )));
+    }
+    // A strip whose two curves lie on one line (a section moved along its own straight piece) has
+    // no area: refused by its kind before skinning, which would fail on it without saying why.
+    // Without rails the rows are the sections; with them (stations between) the skin's own
+    // refusal stands, as it always did. The skin leaving such a strip out is #32998.
+    if rails.is_empty()
+        && let Some((section, curve)) = imp::strip_without_area(&lofted)?
+    {
+        return Err(KernelError::DegenerateStrip { section, curve });
     }
     let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], false)?;
     let h = match sources {
@@ -3175,6 +3186,15 @@ mod imp {
             .collect();
         let degree = u32::try_from(sections.len().saturating_sub(1).clamp(1, 3)).unwrap_or(3);
         (curves, degree)
+    }
+
+    /// The first strip of the sheet [`lofted`] skins through its rows `sections` that has no area,
+    /// as (row, curve) (`solidcore_ops::sweep::loft_strip_without_area`, at the model's zone
+    /// tolerance).
+    pub(super) fn strip_without_area(sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> Result<Option<(usize, usize)>> {
+        let (curves, _) = sheet_skin(sections);
+        let tol = solidcore_ops::sweep::zone_tolerance().map_err(|e| failed(format!("surface loft: {e}")))?;
+        Ok(solidcore_ops::sweep::loft_strip_without_area(&curves, tol))
     }
 
     /// What the sheet [`lofted`] skins through its rows `sections` does where it leaves its first

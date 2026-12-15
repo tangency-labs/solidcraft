@@ -1323,8 +1323,8 @@ fn a_fuselage_of_one_curve_a_section_along_four_rails_does_not_crease() {
 
 /// A surface loft through 3D sketch sections with no guide rails runs through the sections' own
 /// curves, exactly (#32055): two V-shaped polylines one above the other make the two flat strips
-/// between them, corner to corner, with none of a sampled blend's overshoot; a section too large
-/// for the skin is a typed size refusal, which a caller may build another way.
+/// between them, corner to corner, with none of a sampled blend's overshoot. A strip with no area
+/// and a section too large for the skin are typed refusals, which a caller may build another way.
 #[test]
 fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
     use crate::{PathPiece, PointPath, SpaceLoftSection, loft_sheet_space_with_rails};
@@ -1349,6 +1349,23 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
             assert!(off(&b, Vec3::new(10.0, 10.0, z)) < 1e-9, "corner at z = {z}");
         }
     }
+
+    // An L moved 10 along its first leg: that leg's two copies lie on the x axis, a strip with no
+    // area. Refused by its kind (curve 1 of sections 1 and 2), not by the skin failing.
+    let ell = |dx: f64| {
+        SpaceLoftSection::Space(PointPath {
+            pieces: vec![PathPiece::Polyline(vec![Vec3::new(dx, 0.0, 0.0), Vec3::new(dx + 10.0, 0.0, 0.0), Vec3::new(dx + 10.0, 10.0, 0.0)])],
+        })
+    };
+    let flat = loft_sheet_space_with_rails(&[ell(0.0), ell(10.0)], &[], RailFit::Scale).unwrap_err();
+    assert_eq!(flat, KernelError::DegenerateStrip { section: 0, curve: 0 });
+    // Moved across it instead, every strip has area.
+    let across = |dy: f64| {
+        SpaceLoftSection::Space(PointPath {
+            pieces: vec![PathPiece::Polyline(vec![Vec3::new(0.0, dy, 0.0), Vec3::new(10.0, dy, 0.0), Vec3::new(10.0, dy + 10.0, 1.0)])],
+        })
+    };
+    assert!(loft_sheet_space_with_rails(&[across(0.0), across(-10.0)], &[], RailFit::Scale).is_ok());
 
     // More pieces in a section than the exact loft takes: TooLarge, not an invalid input.
     let zigzag = |z: f64| {
