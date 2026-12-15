@@ -1137,8 +1137,9 @@ pub(crate) struct SketchEntry {
     pub(crate) visibility: Visibility,
 }
 
-/// A copy of a session that evaluates commands ahead of it ([`Session::ahead`]).
-pub struct Ahead(Session);
+/// A copy of a session that evaluates commands ahead of it ([`Session::ahead`]), and the
+/// checkpoint it goes back to when one of them fails, if any ([`Session::ahead_for_batch`]).
+pub struct Ahead(Session, Option<u64>);
 
 impl Ahead {
     /// What the evaluation computes, kept for the run that follows here whatever the evaluation
@@ -1159,14 +1160,24 @@ impl Ahead {
     /// [`Ahead::evaluate`], setting `step` to the number of the command running (from 1), so a
     /// front end can say how far a batch has got.
     pub fn evaluate_counting(self, commands: &[(String, Value)], step: &std::sync::atomic::AtomicUsize) -> Result<Evaluated> {
-        let stop = self.0.stop.clone();
+        let Ahead(mut copy, rollback) = self;
+        let stop = copy.stop.clone();
         stop.within(|| {
-            let (after, _) = self.0.preview_in_place(commands, Some(step))?;
+            if let Err(e) = copy.run_in_place(commands, Some(step)) {
+                // A batch goes back to its checkpoint when a step fails: the copy too, so the
+                // design it goes back to is evaluated here and kept for that restore.
+                if let Some(id) = rollback
+                    && !solidcraft_doc::progress::cancelled()
+                {
+                    let _ = copy.restore_checkpoint(id);
+                }
+                return Err(e);
+            }
             // Stopped by its watcher: nothing it ends with will be shown.
             if !solidcraft_doc::progress::cancelled() {
-                after.world_state()?.warm_display();
+                copy.world_state()?.warm_display();
             }
-            Ok(Evaluated(after.model))
+            Ok(Evaluated(copy.model))
         })
     }
 
@@ -7768,7 +7779,7 @@ impl Session {
         copy.redo.clone_from(&self.redo);
         copy.sketch_entry.clone_from(&self.sketch_entry);
         copy.model.keep(Some(Arc::default()));
-        Ahead(copy)
+        Ahead(copy, None)
     }
 
     /// [`Session::ahead`] for `commands`: the copy also takes the checkpoints they go back to
@@ -7788,7 +7799,34 @@ impl Session {
         ahead
     }
 
+    /// [`Session::ahead_for`] for the steps of a batch that this session runs as
+    /// `control::batch_steps` does: first its own checkpoint when it goes back to it on a failing
+    /// step (`rollback`), then `taken` more (its `edit.checkpoint` steps before `commands`). The
+    /// copy takes the same, so each `edit.checkpoint` among `commands` gets the id it gets here,
+    /// unless a deferred run of `timeline.edit` steps comes before it, and a restore of it later in
+    /// the batch is evaluated ahead too. With `rollback`, the copy goes
+    /// back to that checkpoint when a command fails ([`Ahead::evaluate_counting`]), so the
+    /// batch's own restore finds the design it goes back to evaluated.
+    pub fn ahead_for_batch(&self, commands: &[(String, Value)], rollback: bool, taken: u64) -> Ahead {
+        let mut ahead = self.ahead_for(commands);
+        ahead.0.next_checkpoint = self.next_checkpoint;
+        if rollback {
+            ahead.1 = Some(ahead.0.checkpoint());
+        }
+        for _ in 0..taken {
+            ahead.0.checkpoint();
+        }
+        ahead
+    }
+
     fn preview_in_place(mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<(Self, Vec<Value>)> {
+        let replies = self.run_in_place(commands, step)?;
+        Ok((self, replies))
+    }
+
+    /// Run `commands` on this session in turn (a run of edits evaluates once, as a window's batch
+    /// runs it): their replies, or the error of the first that fails, which ends them.
+    fn run_in_place(&mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<Vec<Value>> {
         self.plugin_state.defer_user_settings();
         if commands.is_empty() {
             return Err(EngineError::Other("nothing to preview".into()));
@@ -7819,7 +7857,7 @@ impl Session {
                 }
             }
         }
-        Ok((self, replies))
+        Ok(replies)
     }
 
     /// Measure one or two selections, or three or more round ones for their spacing (see
