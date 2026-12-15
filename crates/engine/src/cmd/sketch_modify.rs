@@ -5910,7 +5910,7 @@ fn copy_through(
                 (CurveKind::EllipticalArc { c: m(c), m: m(major), r: r * scale_r, a, b }, "e")
             }
             CurveKind::Ellipse { r, .. } => {
-                if let (CurveKind::Ellipse { r: slot, .. } | CurveKind::EllipticalArc { r: slot, .. }) = &mut kind {
+                if let CurveKind::Ellipse { r: slot, .. } | CurveKind::EllipticalArc { r: slot, .. } = &mut kind {
                     *slot = r * scale_r;
                 }
                 (kind, "e")
