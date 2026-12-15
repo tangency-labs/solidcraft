@@ -98,7 +98,7 @@ pub struct ConstructionOptions {
 
 /// Runs `fn` inside a `NotificationStores` scope that preserves and updates `brep`'s own
 /// internal attributes under [`attributes::result_key`].
-pub(super) fn with_simple_notification_stores<R>(
+fn with_simple_notification_stores<R>(
     brep: &mut Brep,
     f: impl FnOnce(&mut Brep, &mut NotificationStores<'_>) -> Result<R>,
 ) -> Result<R> {
@@ -234,7 +234,7 @@ pub fn extract_solid(
     options: &ExtractOptions,
 ) -> Result<Brep> {
     let (mut brep, _) = extract_material(k, arrangement, labelled)?;
-    finish_extracted(k, &mut brep, options)?;
+    finish_extracted(k, &mut brep, options, None)?;
 
     brep.refresh_cached_topology();
     if !brep_is_manifold_solid(&brep)? {
@@ -351,8 +351,9 @@ pub(super) fn set_void_flags(k: &mut Kernel, brep: &mut Brep) -> Result<()> {
 }
 
 /// The finishing steps of an extraction ([`extract_solid`], and the joined sheet offset's
-/// `extract_sheet`): planar faces put on exact planes, redundant arrangement splits merged,
-/// and edges between analytic faces made exact, each as `options` asks.
+/// `extract_sheet`): planar faces put on exact planes, redundant arrangement splits merged
+/// (but for `keep_edges`), and edges between analytic faces made exact, each as `options`
+/// asks.
 ///
 /// # Errors
 ///
@@ -361,6 +362,7 @@ pub(super) fn finish_extracted(
     k: &mut Kernel,
     brep: &mut Brep,
     options: &ExtractOptions,
+    keep_edges: Option<&[EdgeId]>,
 ) -> Result<()> {
     if options.canonicalize_planes {
         let prev_edit = brep.editing_enabled();
@@ -380,7 +382,7 @@ pub(super) fn finish_extracted(
     if options.merge_redundant_splits {
         let prev_edit = brep.editing_enabled();
         brep.set_editing_enabled(true);
-        let merge_res = bp5::remove_topological_edges_and_vertices(k, brep, None, None);
+        let merge_res = bp5::remove_topological_edges_and_vertices(k, brep, keep_edges, None);
         brep.set_editing_enabled(prev_edit);
         merge_res?;
     }

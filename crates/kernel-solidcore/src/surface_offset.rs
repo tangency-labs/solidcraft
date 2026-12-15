@@ -267,7 +267,9 @@ mod tests {
     }
 
     /// Rows 7, 8, 10 and 25: a single face, and faces meeting smoothly (a tangent arc; a turn of
-    /// 5e-4 rad, under the tangency angle), take today's path: extended gives apart's body.
+    /// 5e-4 rad, under the tangency angle), take today's path: extended gives apart's body. So do
+    /// several components none of which turns (the block's top and bottom; three faces apart),
+    /// offset together as apart offsets them.
     #[test]
     fn extended_corners_leave_single_and_smooth_faces_as_they_were() {
         use solidcore_record::{Plane, Seg2, Vec2};
@@ -283,6 +285,9 @@ mod tests {
         };
         let psi: f64 = 5e-4;
         let near = extruded(&[vec![(-50.0, 0.0), (0.0, 0.0), (50.0 * psi.det_cos(), 50.0 * psi.det_sin())]]);
+        let bottom = face_at(&b, Vec3::new(50.0, 30.0, 0.0));
+        // Three single faces, apart from one another.
+        let apart = extruded(&[vec![(0.0, 0.0), (40.0, 0.0)], vec![(60.0, 0.0), (100.0, 0.0)], vec![(0.0, 30.0), (40.0, 30.0)]]);
         for (body, faces, d) in [
             (&b, vec![top], 5.0),
             (&b, vec![top], -5.0),
@@ -290,6 +295,9 @@ mod tests {
             (&tangent, vec![0, 1], 2.0),
             (&tangent, vec![0, 1], -2.0),
             (&near, vec![0, 1], 2.0),
+            // Two components (the top and the bottom), neither turning: one face-by-face offset.
+            (&b, vec![top, bottom], 5.0),
+            (&apart, vec![0, 1, 2], 2.0),
         ] {
             let joined = offset_surface_with(body, &faces, d, 0.01, OffsetCorners::Extended).unwrap();
             let apart = offset_surface(body, &faces, d, 0.01).unwrap();

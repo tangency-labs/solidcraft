@@ -6775,6 +6775,89 @@ fn s6_sheet_cylinder_side_and_cap_meet_on_a_circle() {
     }
 }
 
+/// A face moved past its centre of curvature is turned inside out, never built: the cylinder
+/// (r 10) and its cap moved in by 12 refuse naming the side (S1's fold, or the extraction's
+/// check that no kept piece comes from a sheet S1 turned inside out), and the cap's offset is
+/// not built without it. A distance the model cannot tell from zero is refused before S1.
+#[test]
+fn s6_sheet_a_face_moved_past_its_centre_is_refused_naming_it() {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::topology::brep::p5 as bp5;
+    let mut k = Kernel::default();
+    let mut c = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
+    c.refresh_cached_topology();
+    let bottom = offset_fixture::planar_faces_at(&k, &c, 2, 0.0);
+    c.set_editing_enabled(true);
+    bp5::remove_faces(&mut k, &mut c, true, &bottom).unwrap();
+    c.refresh_cached_topology();
+    let top = offset_fixture::planar_faces_at(&k, &c, 2, 20.0);
+    let side = c
+        .face_list()
+        .iter()
+        .copied()
+        .find(|f| !top.contains(f))
+        .unwrap();
+    let e = s6_offset(&mut k, &mut c, -12.0).unwrap_err();
+    assert!(
+        matches!(
+            e.offset_failure(),
+            Some(
+                OffsetFailure::SheetFaceVanishes { face, .. }
+                    | OffsetFailure::Folds { face, .. }
+                    | OffsetFailure::Collapses { face, .. }
+            ) if *face == side
+        ),
+        "{e:?}"
+    );
+    for d in [0.0, f64::NAN, 1e-12] {
+        let e = s6_offset(&mut k, &mut c, d).unwrap_err();
+        assert!(
+            matches!(
+                e.offset_failure(),
+                Some(OffsetFailure::DistanceUnresolved { .. })
+            ),
+            "{d}: {e:?}"
+        );
+    }
+}
+
+/// Row 23: a Y of three walls meeting along one edge has no one way its offsets meet there:
+/// refused naming that edge, the edge the three faces share.
+#[test]
+fn s6_sheet_three_faces_on_one_edge_are_refused_naming_it() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::math::{Point3, Vec3};
+    let mut k = Kernel::default();
+    let arms: Vec<Curve> = [(10.0, 0.0), (-5.0, 8.0), (-5.0, -8.0)]
+        .iter()
+        .map(|&(x, y)| {
+            Curve::from(
+                Line::create_line_segment(
+                    3,
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(x, y, 0.0),
+                    None,
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let mut y = s6_swept(&mut k, &arms, Vec3::new(0.0, 0.0, 1.0), 10.0);
+    let spine = y
+        .edge_list()
+        .iter()
+        .copied()
+        .find(|&e| solidcore::topology::edge::faces(&y, e, None).unwrap().len() == 3)
+        .expect("the Y's spine");
+    let e = s6_offset(&mut k, &mut y, 1.0).unwrap_err();
+    assert!(
+        matches!(e.offset_failure(), Some(OffsetFailure::SheetNonManifold { edge }) if *edge == spine),
+        "{e:?}"
+    );
+}
+
 /// Row 9: a hole r10 through leg b of the L at 90°. Centred (12, 0, 20) by +5 it stays inside
 /// (5600 - 100π); by -5 the mitre x = 5 cuts it, leaving a notch: 4800 - (100π - cap), cap
 /// = 100 acos(0.7) - 7√51. Centred (40, 0, 20): 5600 - 100π / 4800 - 100π.

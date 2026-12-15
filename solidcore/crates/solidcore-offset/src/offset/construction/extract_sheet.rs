@@ -22,8 +22,8 @@
 //! **Provenance.** Each face of the result is given its source face's attributes (all but
 //! temporary ones), as a kernel edit hands an entity's attributes to what it makes of it:
 //! an application's provenance (SolidCraft's history tags) rides from each picked face to its
-//! offset. Pieces of one face merge back into one face ([`finish_extracted`]); pieces of two
-//! faces never do, as they lie on different surfaces.
+//! offset. Pieces of one face merge back into one face (`finish_extracted`); pieces of two
+//! faces never do, even on one surface (two coplanar faces): the edges between them are kept.
 //!
 //! Upstream: none (solidcore-native, tangency-labs/solidcraft#32027 on #13827's construction).
 //!
@@ -40,9 +40,9 @@ use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
 use solidcore_kernel::geom::attribute::Behavior;
 use solidcore_kernel::kernel::Kernel;
+use solidcore_kernel::offset::construction::sheets::SheetClass;
 use solidcore_kernel::topology::brep::p1 as bp1;
 use solidcore_kernel::topology::brep::p5 as bp5;
-use solidcore_kernel::topology::edgeuse::p1 as eu1;
 use solidcore_kernel::topology::face::p1 as face1;
 use solidcore_kernel::topology::{edge, Brep, EdgeId, FaceId};
 
@@ -51,7 +51,9 @@ use super::extract::{
     extract_material, finish_extracted, set_void_flags, ConstructionOptions, ExtractOptions,
 };
 use super::labels::{label_arrangement, LabelledArrangement};
-use super::mitres::{build_raw_offset_surface, OffsetSpec, RawOffsetSurface, SheetId, SheetRole};
+use super::mitres::{
+    build_raw_offset_surface, OffsetSpec, RawOffsetSurface, SheetId, SheetRole, SheetSide,
+};
 
 const OP: &str = "offset::construction::extract_sheet";
 
@@ -67,28 +69,38 @@ fn failed(reason: OffsetFailure) -> SolidError {
 /// Kernel topology errors.
 fn non_manifold_edge(brep: &Brep) -> Result<Option<EdgeId>> {
     for e in bp1::edges(brep, None)? {
-        let mut faces = BTreeSet::new();
-        for eu in edge::edgeuses(brep, e, None, None)? {
-            if let Some(f) = eu1::face(brep, eu)? {
-                faces.insert(f);
-            }
-        }
-        if faces.len() > 2 {
+        if edge::faces(brep, e, None)?.len() > 2 {
             return Ok(Some(e));
         }
     }
     Ok(None)
 }
 
+/// Whether `brep` has an edge on one face only: an open sheet, which bounds no material.
+///
+/// # Errors
+///
+/// Kernel topology errors.
+fn has_free_edge(brep: &Brep) -> Result<bool> {
+    for e in bp1::edges(brep, None)? {
+        if edge::faces(brep, e, None)?.len() < 2 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The faces of the sheet (or closed set of faces) `source` offset by `distance` along their
 /// normals as one sheet: the module's model, S1 to S4 of the one-sided thicken
 /// `Thicken { d1: 0, d2: distance }`, then [`extract_sheet`].
 ///
-/// The caller gives a `distance` that is finite and not zero, and faces that face one way
-/// across their shared edges (a thicken's own precondition).
+/// The caller gives faces that face one way across their shared edges (a thicken's own
+/// precondition).
 ///
 /// # Errors
 ///
+/// [`OffsetFailure::DistanceUnresolved`] for a `distance` that is not finite or within the
+/// model tolerance of zero (the two sides of the thicken would not part);
 /// [`OffsetFailure::SheetNonManifold`] for an edge three or more faces share;
 /// [`OffsetFailure::SheetFaceVanishes`] or [`OffsetFailure::SheetOffsetEmpty`] as
 /// [`extract_sheet`] (an empty material is the latter); the construction's refusals
@@ -100,6 +112,13 @@ pub fn construct_offset_sheet(
     options: &ConstructionOptions,
 ) -> Result<Brep> {
     k.check_cancelled(OP)?;
+    let resolution = source.tolerance();
+    if !distance.is_finite() || distance.abs() <= resolution {
+        return Err(failed(OffsetFailure::DistanceUnresolved {
+            distance: distance.abs(),
+            resolution,
+        }));
+    }
     if let Some(edge) = non_manifold_edge(source)? {
         return Err(failed(OffsetFailure::SheetNonManifold { edge }));
     }
@@ -138,20 +157,23 @@ fn thicken_and_extract(
     )
 }
 
-/// The source face of `sheet` when it is an offset sheet at displacement `distance` (within
-/// `tol`), else `None` (the `0` side, a step wall, a corner step).
-fn d_side_source(
-    raw: &RawOffsetSurface,
-    sheet: SheetId,
-    distance: f64,
-    tol: f64,
-) -> Option<FaceId> {
+/// The source face of `sheet` when it is an offset sheet on the `d` side of the thicken from
+/// `0` to `distance` (its `max` side, `Forward`, for `distance > 0`; its `min` side for
+/// `distance < 0`), with whether S1 found it turned inside out ([`SheetClass::Inverted`]: past
+/// the face's centre of curvature); else `None` (the `0` side, a step wall, a corner step).
+fn d_side_source(raw: &RawOffsetSurface, sheet: SheetId, distance: f64) -> Option<(FaceId, bool)> {
+    let d_side = if distance > 0.0 {
+        SheetSide::Forward
+    } else {
+        SheetSide::Reversed
+    };
     match raw.sheets.get(sheet.0)?.role {
         SheetRole::OffsetFace {
             source,
-            displacement,
+            class,
+            side,
             ..
-        } if (displacement - distance).abs() <= tol => Some(source),
+        } if side == d_side => Some((source, class == SheetClass::Inverted)),
         _ => None,
     }
 }
@@ -174,7 +196,6 @@ fn d_side_pieces(
     labelled: &LabelledArrangement,
     distance: f64,
 ) -> Result<(BTreeMap<FaceId, KeptPiece>, BTreeSet<FaceId>)> {
-    let tol = raw.tolerance;
     let mut kept = BTreeMap::new();
     let mut inverted = BTreeSet::new();
     for (pid, flip_normal) in labelled.material_boundary_pieces() {
@@ -184,13 +205,15 @@ fn d_side_pieces(
             })
         })?;
         // `∂M`'s outward side against the piece's natural normal, as `sources_sigma` signs are
+        // (against the sheet's side in `Σ`, which for an inverted sheet already faces against
+        // its source: a piece of one bounds the material the wrong way round however it signs)
         let outward: i8 = if flip_normal { -1 } else { 1 };
         let mut source = None;
         let mut agrees = None;
         for &(sid, sign) in &piece.sources_sigma {
-            if let Some(f) = d_side_source(raw, sid, distance, tol) {
+            if let Some((f, turned)) = d_side_source(raw, sid, distance) {
                 source = Some(f);
-                if sign == outward {
+                if sign == outward && !turned {
                     agrees = Some(sign);
                     break;
                 }
@@ -219,14 +242,14 @@ fn d_side_pieces(
 ///
 /// 1. the `d`-side pieces of `∂M` are found, each with its source face, and checked: every face
 ///    of `source` keeps a piece (i) and every kept piece faces as its sheet does (ii);
-/// 2. `∂M` is extracted ([`extract_material`]) and every face but the kept pieces removed, the
-///    void flags set again (a closed set's offset shell bounds material, an open one none);
-/// 3. an open result (no material left: the regions merged as the faces went) has each face
-///    whose surface's normal runs against its source face's side turned over, so every face
-///    faces as its source does; a closed set's offset shell faces out of the material it
-///    bounds, which is its source's side;
-/// 4. each face is given its source face's attributes, then [`finish_extracted`] merges the
-///    pieces of one face, puts planar faces on planes and makes analytic edges exact.
+/// 2. `∂M` is extracted (`extract_material`) and every face but the kept pieces removed;
+/// 3. an open result (an edge on one face) bounds no material: its one region is void, and
+///    each face whose surface's normal runs against its source face's side is turned over, so
+///    every face faces as its source does; a closed set's offset shell has its void flags set
+///    again (`set_void_flags`) and faces out of the material it bounds, its source's side;
+/// 4. each face is given its source face's attributes, then `finish_extracted` merges the
+///    pieces of one face (never across an edge between two sources' pieces), puts planar faces
+///    on planes and makes analytic edges exact.
 ///
 /// # Errors
 ///
@@ -283,19 +306,36 @@ pub fn extract_sheet(
     let removed = bp5::remove_faces(k, &mut brep, true, &drop);
     brep.set_editing_enabled(prev_edit);
     removed?;
-    set_void_flags(k, &mut brep)?;
 
-    let mut bounds_material = false;
-    for r in bp1::regions(&brep, None)? {
-        bounds_material |= brep.region(r)?.is_void == 0;
-    }
-    if !bounds_material {
+    // A closed set's offset shell bounds the material between it and the regions' outside; an
+    // open sheet's faces have both sides in the one region left (the infinite one, which
+    // `remove_faces` keeps as it merges), which bounds nothing.
+    if has_free_edge(&brep)? {
+        for r in bp1::regions(&brep, None)? {
+            brep.region_mut(r)?.is_void = 1;
+        }
         for &(f, piece) in &keep {
             if !piece.along_source {
                 face1::turn_over(k, &mut brep, f)?;
             }
         }
         brep.refresh_cached_topology();
+    } else {
+        set_void_flags(k, &mut brep)?;
+    }
+
+    // Pieces of two faces stay apart where they meet on one surface (two coplanar faces), so
+    // each keeps its own source's attributes.
+    let source_of: BTreeMap<FaceId, FaceId> = keep.iter().map(|&(f, p)| (f, p.source)).collect();
+    let mut keep_edges = Vec::new();
+    for e in bp1::edges(&brep, None)? {
+        let sources: BTreeSet<FaceId> = edge::faces(&brep, e, None)?
+            .iter()
+            .filter_map(|f| source_of.get(f).copied())
+            .collect();
+        if sources.len() > 1 {
+            keep_edges.push(e);
+        }
     }
 
     for &(f, piece) in &keep {
@@ -306,7 +346,7 @@ pub fn extract_sheet(
         }
     }
 
-    finish_extracted(k, &mut brep, options)?;
+    finish_extracted(k, &mut brep, options, Some(&keep_edges))?;
     brep.refresh_cached_topology();
     Ok(brep)
 }

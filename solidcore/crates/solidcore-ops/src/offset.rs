@@ -31,7 +31,7 @@ use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
-use solidcore::offset::construction::mitres::edges::edge_turns_sharply;
+use solidcore::offset::construction::mitres::edges::brep_turns_sharply;
 use solidcore::offset::draft::{draft_surface, refuse_closing_wall, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::offset_by_shell;
 use solidcore::offset::offset_executive::closed_thicken::{
@@ -1080,9 +1080,10 @@ pub fn offset_sheet_joined(body: &Body, distance: f64, contract: Contract) -> Re
 }
 
 /// Whether two faces of `body` turn sharply across an edge they share: the construction's own
-/// fast test ([`edge_turns_sharply`], at its tangency angle), read only. A sheet with such an
-/// edge is one [`offset_sheet_joined`] joins; one without is all smooth or single faces, which a
-/// face-by-face offset sews (tangency-labs/solidcraft#32027).
+/// fast test ([`brep_turns_sharply`], at its tangency angle, the edge's uses paired as Stage S2
+/// pairs them), read on a copy. A sheet with such an edge is one [`offset_sheet_joined`] joins;
+/// one without is all smooth or single faces, which a face-by-face offset sews
+/// (tangency-labs/solidcraft#32027).
 ///
 /// # Errors
 /// The kernel's.
@@ -1091,23 +1092,7 @@ pub fn sheet_turns_sharply(body: &Body) -> Result<bool> {
         solidcore::offset::construction::mitres::MitreOptions::default().tangency_tol_rad;
     read_body("offset::sheet_turns_sharply", body, |k, b| {
         let mut work = b.clone_standing_for_self_keeping_definitions()?;
-        for e in work.edge_list().to_vec() {
-            let uses = solidcore::topology::edge::edgeuses(&work, e, None, None)?;
-            let [a, z] = uses.as_slice() else {
-                continue;
-            };
-            let (fa, fz) = (
-                solidcore::topology::edgeuse::p1::face(&work, *a)?,
-                solidcore::topology::edgeuse::p1::face(&work, *z)?,
-            );
-            if fa.is_none() || fa == fz {
-                continue;
-            }
-            if edge_turns_sharply(k, &mut work, *a, *z, tangency)? {
-                return Ok(Ok(true));
-            }
-        }
-        Ok(Ok(false))
+        Ok(Ok(brep_turns_sharply(k, &mut work, tangency)?))
     })?
 }
 

@@ -36,6 +36,8 @@
 //! - No executive state; no global state; no input-driven recursion; cancellation is polled
 //!   in refinement and branch loops.
 
+use std::collections::BTreeSet;
+
 use solidcore_kernel::curve::curve::p1::GlobalPointSolveOptions;
 use solidcore_kernel::curve::curve::{Curve, CurveKind};
 use solidcore_kernel::curve::ellipse::{Ellipse, EllipseOptions};
@@ -68,7 +70,7 @@ use solidcore_kernel::surface::surface::p4::NoObject;
 use solidcore_kernel::topology::brep::p3::with_nurb;
 use solidcore_kernel::topology::edge;
 use solidcore_kernel::topology::edgeuse::{p1 as eu1, p2 as eu2, p3 as eu3};
-use solidcore_kernel::topology::{vertexuse, Brep, EdgeuseId, VertexId};
+use solidcore_kernel::topology::{face, loopuse, vertexuse, Brep, EdgeuseId, VertexId};
 
 use crate::offset::curve_on_surfaces::curve_on_surfaces;
 
@@ -270,6 +272,52 @@ pub fn edge_turns_sharply(
         let nb = eval_b.face_normal.unitize()?;
         if na.dot(nb) < cos_thresh {
             return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether any edge between two faces of `brep` turns sharply ([`edge_turns_sharply`]), each
+/// edge's two uses paired as Stage S2 pairs them: a use in a face's outer faceuse with its
+/// radial use, taken in the other face's outer faceuse. A sheet with no such edge offsets face
+/// by face exactly; one with an edge here goes to the construction (#32027).
+///
+/// # Errors
+///
+/// Propagates kernel cancellation, missing topology and binormal errors.
+pub fn brep_turns_sharply(k: &Kernel, brep: &mut Brep, tangency_tol_rad: f64) -> Result<bool> {
+    let mut seen = BTreeSet::new();
+    for f in brep.face_list().to_vec() {
+        k.check_cancelled(OP)?;
+        let Some(fu) = face::p2::outer_faceuse(brep, f)?.or(brep.face(f)?.faceuse) else {
+            continue;
+        };
+        for lu in brep.faceuse(fu)?.loopuses.clone() {
+            if !loopuse::is_edge_loopuse(brep, lu)? {
+                continue;
+            }
+            for eu_a in eu1::loopuse_edgeuses(brep, lu)? {
+                let (Some(e), Some(eu_b)) = (eu1::edge(brep, eu_a)?, eu1::radial(brep, eu_a)?)
+                else {
+                    continue;
+                };
+                // A lamina edge has no other face; each edge between two faces once.
+                let Some(fb) = eu1::face(brep, eu_b)? else {
+                    continue;
+                };
+                if fb == f || !seen.insert(e) {
+                    continue;
+                }
+                let fu_b = face::p2::outer_faceuse(brep, fb)?.or(brep.face(fb)?.faceuse);
+                let eu_b = if eu1::faceuse(brep, eu_b)? == fu_b {
+                    eu_b
+                } else {
+                    eu1::mate(brep, eu_b)?.unwrap_or(eu_b)
+                };
+                if edge_turns_sharply(k, brep, eu_a, eu_b, tangency_tol_rad)? {
+                    return Ok(true);
+                }
+            }
         }
     }
     Ok(false)

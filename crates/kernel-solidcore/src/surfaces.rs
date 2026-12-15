@@ -1237,8 +1237,9 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
 /// [`crate::offset_surface_with`]. The picked faces are taken in components joined by the edges
 /// they share. A component with an edge its faces turn sharply across moves as one sheet
 /// (`imp::offset_sheet_joined`: across the edge its faces are extended until their offsets meet,
-/// or trimmed where they cross, each face on its source's offset); any other (one face, or faces
-/// meeting smoothly) is offset face by face as [`offset_faces`] does, sewn within `tolerance`.
+/// or trimmed where they cross, each face on its source's offset); the faces of all the others
+/// (one face, or faces meeting smoothly) are offset face by face in one [`offset_faces`], sewn
+/// within `tolerance`, so with no sharp edge the result is [`offset_faces`]' own.
 /// Components stay separate, as they are apart in `body`. A distance of zero copies the faces.
 /// Each face is the offset of the one it came from.
 pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
@@ -1250,16 +1251,26 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     let components: Vec<Vec<usize>> =
         parts.shells()?.into_iter().map(|shell| shell.into_iter().filter_map(|i| picked.get(i).copied()).collect()).collect();
     let mut made: Vec<Body> = Vec::with_capacity(components.len());
+    let mut smooth: Vec<usize> = Vec::new();
     for faces in &components {
         let joined = if faces.len() > 1 { imp::offset_sheet_joined(r, faces, distance)? } else { None };
-        made.push(match joined {
+        match joined {
             Some((record, provenance)) => {
                 let joined = Body::from_smlib_record(record)?;
                 let h = provenance.map(|faces| record_history(joined.record(), 1, faces, |_, between, faces| record::meeting(between, faces)));
-                joined.with_checked_history(h, &record::counts(&[body]))
+                made.push(joined.with_checked_history(h, &record::counts(&[body])));
             }
-            None => offset_faces(body, faces, distance, tolerance)?,
-        });
+            None => smooth.extend_from_slice(faces),
+        }
+    }
+    // With no sharp edge anywhere, the face-by-face offset of every picked face, exactly as
+    // `corners: "apart"` gives it; otherwise the smooth components' faces in one such offset.
+    if made.is_empty() {
+        return offset_faces(body, picked, distance, tolerance);
+    }
+    if !smooth.is_empty() {
+        smooth.sort_unstable();
+        made.push(offset_faces(body, &smooth, distance, tolerance)?);
     }
     if made.len() == 1 {
         return made.pop().ok_or_else(|| failed("offset: no faces were offset"));
