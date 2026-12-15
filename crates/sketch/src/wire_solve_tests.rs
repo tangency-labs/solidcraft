@@ -1712,9 +1712,7 @@ fn midpoint_extend_releases_the_moved_line_or_arc_end() {
             line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0))
         };
         let target = line(&mut sk, v(10.0, -2.0, 0.0), v(10.0, 2.0, 0.0));
-        sk.add_wire_constraint(WireConstraintKind::Midpoint {
-            p: sk.wire_point(&format!("{w}.end")).unwrap(), line: target,
-        }).unwrap();
+        sk.add_wire_constraint(WireConstraintKind::Midpoint { p: sk.wire_point(&format!("{w}.end")).unwrap(), line: target }).unwrap();
         let frame = crate::WireFrame::identity(sk.frame.0);
         sk.extend_drawn_wire(&w, &frame, crate::WirePick::World(v(10.0, 0.0, 0.0))).unwrap();
         assert!(sk.wire_constraints.is_empty());

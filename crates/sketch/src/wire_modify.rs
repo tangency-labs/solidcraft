@@ -889,7 +889,9 @@ fn apply_wire_extension(
             } else {
                 // Release point-on-curve and midpoint relations on the moved end so the line can run past it.
                 sk.wire_constraints.retain(|c| match &c.kind {
-                    WireConstraintKind::Midpoint { p, .. } | WireConstraintKind::PointOnLine { p, .. } | WireConstraintKind::PointOnCurve { p, .. } => !(p.wire == id && p.index == end_idx),
+                    WireConstraintKind::Midpoint { p, .. }
+                    | WireConstraintKind::PointOnLine { p, .. }
+                    | WireConstraintKind::PointOnCurve { p, .. } => !(p.wire == id && p.index == end_idx),
                     _ => true,
                 });
                 let mut fit = w.fit.clone();
@@ -926,7 +928,9 @@ fn apply_wire_extension(
                 Ok(WireExtendOutcome { moved: added.clone(), touched_wires: vec![added] })
             } else {
                 sk.wire_constraints.retain(|c| match &c.kind {
-                    WireConstraintKind::Midpoint { p, .. } | WireConstraintKind::PointOnLine { p, .. } | WireConstraintKind::PointOnCurve { p, .. } => !(p.wire == id && p.index == end_idx),
+                    WireConstraintKind::Midpoint { p, .. }
+                    | WireConstraintKind::PointOnLine { p, .. }
+                    | WireConstraintKind::PointOnCurve { p, .. } => !(p.wire == id && p.index == end_idx),
                     _ => true,
                 });
                 let new_arc = if at_end { WireArc { end: hit, ..arc } } else { WireArc { start: hit, ..arc } };
