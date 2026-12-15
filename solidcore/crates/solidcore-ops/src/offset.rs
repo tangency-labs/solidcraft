@@ -31,7 +31,7 @@ use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
-use solidcore::offset::construction::mitres::edges::brep_turns_sharply;
+use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::{draft_surface, refuse_closing_wall, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::offset_by_shell;
 use solidcore::offset::offset_executive::closed_thicken::{
@@ -375,6 +375,7 @@ fn offset_refused(
         OffsetFailure::SheetNonManifold { edge } => OffsetRefusal::SheetNonManifold {
             edge: edge_index(index(EntityRef::Edge(edge))),
         },
+        OffsetFailure::SheetClosedBesideOpen { .. } => OffsetRefusal::SheetClosedBesideOpen,
         OffsetFailure::Unsound { what } => match unsound(what, index) {
             Some(what) => OffsetRefusal::Unsound { what },
             None => unnamed(&o),
@@ -1062,7 +1063,9 @@ pub fn offset_sheet_with(body: &Body, distance: f64, contract: Contract) -> Resu
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6; [`Error::OffsetRefused`]
 /// with [`OffsetRefusal::SheetFaceVanishes`] (the face named), [`OffsetRefusal::SheetOffsetEmpty`]
-/// or [`OffsetRefusal::SheetNonManifold`] (the edge named); the construction's other refusals.
+/// [`OffsetRefusal::SheetNonManifold`] (the edge named) or
+/// [`OffsetRefusal::SheetClosedBesideOpen`] (a face of the closed set named); the
+/// construction's other refusals.
 pub fn offset_sheet_joined(body: &Body, distance: f64, contract: Contract) -> Result<()> {
     if !distance_ok(distance) {
         return Err(Error::Argument);
@@ -1079,20 +1082,29 @@ pub fn offset_sheet_joined(body: &Body, distance: f64, contract: Contract) -> Re
     })?
 }
 
-/// Whether two faces of `body` turn sharply across an edge they share: the construction's own
-/// fast test ([`brep_turns_sharply`], at its tangency angle, the edge's uses paired as Stage S2
-/// pairs them), read on a copy. A sheet with such an edge is one [`offset_sheet_joined`] joins;
-/// one without is all smooth or single faces, which a face-by-face offset sews
-/// (tangency-labs/solidcraft#32027).
+/// Whether two faces of `body` turn sharply across an edge they share, for an offset by
+/// `distance`: as the construction's Stage S2 classifies the edge
+/// ([`sheet_meets_sharply`]: a sampled witness, else its whole-edge tangency proof on the
+/// offsets at `distance`), read on a copy. A sheet with such an edge is one
+/// [`offset_sheet_joined`] joins; one without is all smooth or single faces, which a
+/// face-by-face offset sews (tangency-labs/solidcraft#32027).
 ///
 /// # Errors
-/// The kernel's.
-pub fn sheet_turns_sharply(body: &Body) -> Result<bool> {
-    let tangency =
-        solidcore::offset::construction::mitres::MitreOptions::default().tangency_tol_rad;
+/// [`Error::Argument`] for a distance not finite, zero or past 1e6; the construction's S1
+/// refusals for the faces at `distance` (a face that folds); the kernel's.
+pub fn sheet_turns_sharply(body: &Body, distance: f64) -> Result<bool> {
+    if !distance_ok(distance) {
+        return Err(Error::Argument);
+    }
+    let options = solidcore::offset::construction::mitres::MitreOptions::default();
     read_body("offset::sheet_turns_sharply", body, |k, b| {
         let mut work = b.clone_standing_for_self_keeping_definitions()?;
-        Ok(Ok(brep_turns_sharply(k, &mut work, tangency)?))
+        Ok(
+            match sheet_meets_sharply(k, &mut work, distance, &options) {
+                Ok(sharp) => Ok(sharp),
+                Err(e) => Err(status(e, &in_lists(b))),
+            },
+        )
     })?
 }
 

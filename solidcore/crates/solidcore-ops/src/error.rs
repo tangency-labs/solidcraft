@@ -912,6 +912,7 @@ impl Error {
                 | OffsetRefusal::FeatureOverhangsOpening { .. }
                 | OffsetRefusal::SeamIncidence { .. }
                 | OffsetRefusal::SheetNonManifold { .. }
+                | OffsetRefusal::SheetClosedBesideOpen
                 | OffsetRefusal::EdgeVanishes => Some(Remedy::Unsupported),
                 OffsetRefusal::DistanceUnresolved { resolution, .. } => {
                     resize(*resolution, Wall, Bound::AtLeast, true, None)
@@ -1219,6 +1220,10 @@ pub enum OffsetRefusal {
         /// The edge, by its record index.
         edge: Option<usize>,
     },
+    /// A sheet's faces offset as one sheet: the face is in a closed set of the faces while others
+    /// form an open sheet apart from it, so they are offset one set at a time (the face is the
+    /// error's).
+    SheetClosedBesideOpen,
     /// A face's surface cannot be extended past its edges as far as the faces beside it need
     /// to meet it: the kernel's `SolidError::ExtendRefused`, not an `OffsetFailure` (a
     /// B-spline's weight would not stay positive within the distance, a sphere would run past
@@ -1426,6 +1431,11 @@ impl std::fmt::Display for OffsetRefusal {
                 "{} bounds three or more of the faces, so the offsets meeting across it are \
                  not decided; pick faces that meet two to an edge, or corners \"apart\"",
                 named("edge", *edge, "an edge")
+            ),
+            OffsetRefusal::SheetClosedBesideOpen => write!(
+                f,
+                "it is in a closed set of the faces, offset with an open sheet apart from it; \
+                 offset the closed set and the open sheet one at a time"
             ),
             OffsetRefusal::NotExtended { refusal, largest } => {
                 let why = match refusal {
@@ -3532,6 +3542,7 @@ mod remedy_tests {
                 offset(OffsetRefusal::SheetNonManifold { edge: Some(2) }),
                 UNSUPPORTED,
             ),
+            (offset(OffsetRefusal::SheetClosedBesideOpen), UNSUPPORTED),
             // the extension is the kernel's, not a size the caller asks
             (
                 offset(OffsetRefusal::NotExtended {

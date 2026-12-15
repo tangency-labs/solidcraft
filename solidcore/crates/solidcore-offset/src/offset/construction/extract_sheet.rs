@@ -43,6 +43,7 @@ use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::offset::construction::sheets::SheetClass;
 use solidcore_kernel::topology::brep::p1 as bp1;
 use solidcore_kernel::topology::brep::p5 as bp5;
+use solidcore_kernel::topology::edgeuse::p1 as eu1;
 use solidcore_kernel::topology::face::p1 as face1;
 use solidcore_kernel::topology::{edge, Brep, EdgeId, FaceId};
 
@@ -76,18 +77,69 @@ fn non_manifold_edge(brep: &Brep) -> Result<Option<EdgeId>> {
     Ok(None)
 }
 
-/// Whether `brep` has an edge on one face only: an open sheet, which bounds no material.
+/// Whether `brep` has a lamina edge (on the boundary of one face, two edge uses): an open
+/// sheet, which bounds no material. A seam (one face on both sides of it, four uses) is not
+/// one.
 ///
 /// # Errors
 ///
 /// Kernel topology errors.
 fn has_free_edge(brep: &Brep) -> Result<bool> {
     for e in bp1::edges(brep, None)? {
-        if edge::faces(brep, e, None)?.len() < 2 {
+        if eu1::edge_is_lamina(brep, e)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// A face of a closed set of `brep`'s faces (a component joined by shared edges with no
+/// lamina edge) when another component is open, else `None`: the closed set's offset bounds
+/// material and the open sheet's none, which one extraction does not decide for both.
+///
+/// # Errors
+///
+/// Kernel topology errors.
+fn closed_beside_open(brep: &Brep) -> Result<Option<FaceId>> {
+    fn root(parent: &[usize], mut i: usize) -> usize {
+        while let Some(&p) = parent.get(i) {
+            if p == i {
+                break;
+            }
+            i = p;
+        }
+        i
+    }
+    let faces = bp1::faces(brep, None)?;
+    let index: BTreeMap<FaceId, usize> = faces.iter().enumerate().map(|(i, f)| (*f, i)).collect();
+    let mut parent: Vec<usize> = (0..faces.len()).collect();
+    let mut open = BTreeSet::new();
+    for e in bp1::edges(brep, None)? {
+        let on: Vec<usize> = edge::faces(brep, e, None)?
+            .iter()
+            .filter_map(|f| index.get(f).copied())
+            .collect();
+        if eu1::edge_is_lamina(brep, e)? {
+            open.extend(on.iter().copied());
+        }
+        if let Some((&first, rest)) = on.split_first() {
+            for &other in rest {
+                let (a, b) = (root(&parent, first), root(&parent, other));
+                if let Some(slot) = parent.get_mut(a) {
+                    *slot = b;
+                }
+            }
+        }
+    }
+    let open_roots: BTreeSet<usize> = open.iter().map(|&i| root(&parent, i)).collect();
+    if open_roots.is_empty() {
+        return Ok(None);
+    }
+    Ok(faces
+        .iter()
+        .enumerate()
+        .find(|&(i, _)| !open_roots.contains(&root(&parent, i)))
+        .map(|(_, f)| *f))
 }
 
 /// The faces of the sheet (or closed set of faces) `source` offset by `distance` along their
@@ -102,6 +154,7 @@ fn has_free_edge(brep: &Brep) -> Result<bool> {
 /// [`OffsetFailure::DistanceUnresolved`] for a `distance` that is not finite or within the
 /// model tolerance of zero (the two sides of the thicken would not part);
 /// [`OffsetFailure::SheetNonManifold`] for an edge three or more faces share;
+/// [`OffsetFailure::SheetClosedBesideOpen`] for a closed set of the faces beside an open sheet;
 /// [`OffsetFailure::SheetFaceVanishes`] or [`OffsetFailure::SheetOffsetEmpty`] as
 /// [`extract_sheet`] (an empty material is the latter); the construction's refusals
 /// (`Folds`, `Collapses`, `NotCertified`, ...) and kernel errors.
@@ -122,16 +175,28 @@ pub fn construct_offset_sheet(
     if let Some(edge) = non_manifold_edge(source)? {
         return Err(failed(OffsetFailure::SheetNonManifold { edge }));
     }
+    if let Some(face) = closed_beside_open(source)? {
+        return Err(failed(OffsetFailure::SheetClosedBesideOpen { face }));
+    }
     let spec = OffsetSpec::Thicken {
         d1: 0.0,
         d2: distance,
     };
     let built = thicken_and_extract(k, source, &spec, distance, options);
-    built.map_err(|e| match e.offset_failure() {
-        Some(OffsetFailure::ShellLeavesNoCavity { .. }) => {
-            failed(OffsetFailure::SheetOffsetEmpty { distance })
+    built.map_err(|e| {
+        if matches!(
+            e.offset_failure(),
+            Some(OffsetFailure::ShellLeavesNoCavity { .. })
+        ) {
+            // The sheet's own reason, the labelling's refusal kept as its cause and status.
+            let status = e.sm_status().unwrap_or(SM_ERR);
+            Failure::new(OP, OffsetFailure::SheetOffsetEmpty { distance })
+                .with_status(status)
+                .caused_by(e)
+                .into_error()
+        } else {
+            e
         }
-        _ => e,
     })
 }
 

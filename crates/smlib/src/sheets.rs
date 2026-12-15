@@ -45,9 +45,10 @@ impl Brep {
         r
     }
 
-    /// Whether two faces of this sheet turn sharply across an edge they share: a sheet
+    /// Whether two faces of this sheet turn sharply across an edge they share, for an offset by
+    /// `distance` (as the joined offset's construction classifies the edge): a sheet
     /// [`Brep::offset_sheet_joined`] joins (one without is single or smooth faces).
-    pub fn turns_sharply(&self) -> Result<bool> {
-        core::offset::sheet_turns_sharply(self.core())
+    pub fn turns_sharply(&self, distance: f64) -> Result<bool> {
+        core::offset::sheet_turns_sharply(self.core(), distance)
     }
 }

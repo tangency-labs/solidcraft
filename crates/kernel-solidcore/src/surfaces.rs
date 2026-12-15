@@ -2943,7 +2943,7 @@ mod imp {
     pub(super) fn offset_sheet_joined(r: &Brep, picked: &[usize], d: f64) -> Result<Option<(Brep, Option<Vec<FaceProv>>)>> {
         let one = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>())?.canonical()?;
         let (sheet, order) = crate::native::smlib_record_ordered(&one.brep)?;
-        if !sheet.turns_sharply().map_err(sm("offset"))? {
+        if !sheet.turns_sharply(d).map_err(|e| joined_refused(d, e, order.as_ref(), &one, picked))? {
             return Ok(None);
         }
         let picked_face = |canonical: usize| one.faces.get(canonical).and_then(|part| picked.get(*part).copied());
@@ -3028,6 +3028,11 @@ mod imp {
                 "offset: edge {} bounds three or more of the picked faces, so which offsets meet across it is not decided; \
                  pick faces that meet two to an edge, or use corners \"apart\"",
                 e.map_or_else(|| "?".to_owned(), edge)
+            )),
+            Some(Ops::OffsetRefused { face: f, why: Why::SheetClosedBesideOpen }) => Some(format!(
+                "offset: face {} is in a closed set of the picked faces, offset with an open sheet apart from it; \
+                 offset the closed set and the open sheet one at a time",
+                f.map_or_else(|| "?".to_owned(), face)
             )),
             _ => None,
         };

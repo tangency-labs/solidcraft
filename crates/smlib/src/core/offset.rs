@@ -259,12 +259,13 @@ pub(crate) fn offset_sheet_joined(body: &Body, distance: f64) -> Result<Body> {
     Ok(w)
 }
 
-/// Whether two faces of `body` turn sharply across an edge they share
-/// ([`solidcore_ops::offset::sheet_turns_sharply`]): a sheet [`offset_sheet_joined`] joins.
-pub(crate) fn sheet_turns_sharply(body: &Body) -> Result<bool> {
+/// Whether two faces of `body` turn sharply across an edge they share, for an offset by
+/// `distance` ([`solidcore_ops::offset::sheet_turns_sharply`]): a sheet [`offset_sheet_joined`]
+/// joins.
+pub(crate) fn sheet_turns_sharply(body: &Body, distance: f64) -> Result<bool> {
     const CALL: &str = "smlib_sheet_turns_sharply";
     require_finished(CALL, body)?;
-    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::sheet_turns_sharply(body))
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::sheet_turns_sharply(body, distance))
 }
 
 /// The closed solid `body` grown by `distance` along its faces' outward normals (negative: shrunk):

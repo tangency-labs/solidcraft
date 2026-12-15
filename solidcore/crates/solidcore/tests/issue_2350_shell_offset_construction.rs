@@ -2133,7 +2133,8 @@ fn s2b_classify_edge_pair_sharp_tangent_step_and_tilting_spline() {
     use offset_fixture::planar_faces_at;
     use solidcore::blend::fillet_executive::api::fillet_edges;
     use solidcore::math::Point3;
-    use solidcore::offset::construction::mitres::edges::classify_edge_pair;
+    use solidcore::offset::construction::mitres::edges::{brep_turns_sharply, classify_edge_pair};
+    use solidcore::offset::construction::mitres::sheet_meets_sharply;
     use solidcore::offset::construction::mitres::sheets::build_offset_sheets;
     use solidcore::offset::construction::mitres::{MitreKind, MitreOptions, OffsetSpec, SheetSide};
     use solidcore::primitive::api_primitives::create_box;
@@ -2317,6 +2318,17 @@ fn s2b_classify_edge_pair_sharp_tangent_step_and_tilting_spline() {
             }
         }
         assert!(shared_found, "stitched faces must share the straight edge");
+    }
+
+    // tangency-labs/solidcraft#32027: the joined sheet offset's question "does this sheet
+    // turn sharply?" must not stop at the sampled test, which this face passes (flat at every
+    // station); the whole-edge proof finds the tilt, on either side.
+    assert!(!brep_turns_sharply(&k, &mut sewn, opts.tangency_tol_rad).unwrap());
+    for d in [0.2, -0.2] {
+        assert!(
+            sheet_meets_sharply(&k, &mut sewn, d, &opts).unwrap(),
+            "by {d}: the tilt between stations is a sharp edge"
+        );
     }
 }
 
@@ -6858,6 +6870,54 @@ fn s6_sheet_a_face_moved_past_its_centre_is_refused_naming_it() {
             "{d}: {e:?}"
         );
     }
+}
+
+/// A closed set with a seam (a cylinder r 10, 20 high, its wall and both caps): the seam has
+/// the wall on both sides and is no free edge, so the set takes the closed route and its
+/// offset is the offset solid, r 12 by 24 (3456π) moved out 2 and r 8 by 16 (1024π) moved in 2.
+#[test]
+fn s6_sheet_a_closed_cylinder_with_its_seam_offsets_to_its_offset_solid() {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use std::f64::consts::PI;
+    for (d, want) in [(2.0, 3456.0 * PI), (-2.0, 1024.0 * PI)] {
+        let mut k = Kernel::default();
+        let mut c = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
+        c.refresh_cached_topology();
+        let mut made = s6_offset(&mut k, &mut c, d).unwrap_or_else(|e| panic!("by {d}: {e:?}"));
+        assert!(brep_is_manifold_solid(&made).unwrap(), "by {d}: a solid");
+        let got = volume(&k, &mut made).unwrap();
+        assert!((got - want).abs() <= 1e-6 * want, "by {d}: {got} vs {want}");
+    }
+}
+
+/// A closed block beside an open one (the second's top taken away) in one body: one
+/// extraction cannot make the block's offset bound material and the open box's bound none, so
+/// it is refused naming a face of the closed block.
+#[test]
+fn s6_sheet_a_closed_set_beside_an_open_sheet_is_refused_naming_it() {
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::p5 as bp5;
+    let mut k = Kernel::default();
+    let closed = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+    let open = create_box(&mut k, Point3::new(100.0, 0.0, 0.0), 10.0, 10.0, 20.0).unwrap();
+    let mut b = boolean_union(&mut k, closed, open).unwrap();
+    b.refresh_cached_topology();
+    let top = offset_fixture::planar_faces_at(&k, &b, 2, 20.0);
+    assert_eq!(top.len(), 1, "the open box's top");
+    b.set_editing_enabled(true);
+    bp5::remove_faces(&mut k, &mut b, true, &top).unwrap();
+    b.refresh_cached_topology();
+    let e = s6_offset(&mut k, &mut b, 1.0).unwrap_err();
+    let Some(OffsetFailure::SheetClosedBesideOpen { face }) = e.offset_failure() else {
+        panic!("{e:?}");
+    };
+    assert!(
+        s6_face_middle(&k, &b, *face)[0] < 50.0,
+        "a face of the closed block"
+    );
 }
 
 /// Row 23: a Y of three walls meeting along one edge has no one way its offsets meet there:

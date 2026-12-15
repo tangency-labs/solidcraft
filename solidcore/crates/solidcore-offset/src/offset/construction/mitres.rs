@@ -54,8 +54,9 @@ use solidcore_kernel::nurbs::knots::Side;
 use solidcore_kernel::offset::construction::sheets::SheetClass;
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
 use solidcore_kernel::surface::surface::p4::NoObject;
+use solidcore_kernel::topology::brep::p1 as bp1;
 use solidcore_kernel::topology::{
-    edgeuse::p1 as eu1, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId,
+    edge, edgeuse::p1 as eu1, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId,
 };
 
 use self::edges::{
@@ -745,6 +746,88 @@ fn surface_normal_near(
         .unitize()
 }
 
+/// Whether two faces of the sheet `brep` meet across an edge Stage S2 classifies sharp for the
+/// thicken from `0` to `distance` (tangency-labs/solidcraft#32027): the edges' fast sampled
+/// test ([`edges::brep_turns_sharply`]) is a witness when it finds one, and an edge it passes
+/// is classified as S2 classifies it ([`classify_edge_pair`], whose whole-edge tangency proof
+/// catches a face that tilts between the samples) on the `distance` side's sheets. A sheet with
+/// such an edge is one the joined sheet offset joins; one without offsets face by face.
+///
+/// # Errors
+///
+/// S1's refusals for the faces at `distance` (`Folds`, `NotCertified`, ...), kernel
+/// cancellation and topology errors.
+pub fn sheet_meets_sharply(
+    k: &Kernel,
+    brep: &mut Brep,
+    distance: f64,
+    options: &MitreOptions,
+) -> Result<bool> {
+    if edges::brep_turns_sharply(k, brep, options.tangency_tol_rad)? {
+        return Ok(true);
+    }
+    // No edge two faces share (a single face): nothing to prove, and no sheets to build.
+    let mut shared = false;
+    for e in bp1::edges(brep, None)? {
+        if edge::faces(brep, e, None)?.len() >= 2 {
+            shared = true;
+            break;
+        }
+    }
+    if !shared {
+        return Ok(false);
+    }
+    let tol = brep.tolerance();
+    let spec = OffsetSpec::Thicken {
+        d1: 0.0,
+        d2: distance,
+    };
+    let plan = build_offset_sheets(k, brep, &spec, options)?;
+    let side = if distance > 0.0 {
+        SheetSide::Forward
+    } else {
+        SheetSide::Reversed
+    };
+    let mut seen = BTreeSet::new();
+    for sheet_a in plan.sheets.iter().filter(|s| s.side == side) {
+        k.check_cancelled(OP)?;
+        for lu in brep.faceuse(sheet_a.source_faceuse)?.loopuses.clone() {
+            if !loopuse::is_edge_loopuse(brep, lu)? {
+                continue;
+            }
+            for eu_a in eu1::loopuse_edgeuses(brep, lu)? {
+                let (Some(e), Some(eu_b)) = (eu1::edge(brep, eu_a)?, eu1::radial(brep, eu_a)?)
+                else {
+                    continue;
+                };
+                let Some(fb) = eu1::face(brep, eu_b)? else {
+                    continue;
+                };
+                if fb == sheet_a.source_face || !seen.insert(e) {
+                    continue;
+                }
+                let Some(sheet_b) = plan
+                    .by_face
+                    .get(&(fb, side))
+                    .and_then(|id| plan.sheets.get(id.0))
+                else {
+                    continue;
+                };
+                let eu_b = if eu1::faceuse(brep, eu_b)? == Some(sheet_b.source_faceuse) {
+                    eu_b
+                } else {
+                    eu1::mate(brep, eu_b)?.unwrap_or(eu_b)
+                };
+                let kind = classify_edge_pair(k, brep, eu_a, eu_b, sheet_a, sheet_b, tol, options)?;
+                if matches!(kind, MitreKind::Sharp | MitreKind::AcrossSpine) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Builds the closed, oriented Stage S2 raw offset surface `Σ` for `brep` under `spec`, and
 /// certifies closedness (`∂Σ = 0` and geometric curve-on-surface incidence) via
 /// [`RawOffsetSurface::verify_closed`] before returning.
@@ -1169,6 +1252,7 @@ pub fn build_raw_offset_surface(
                 | MitreKind::Seam
                 | MitreKind::StepWall
                 | MitreKind::VertexGraph
+                | MitreKind::CornerStep
                 | MitreKind::ApexCap => None,
             };
             let (candidates, edge_tol) = match kind {
