@@ -623,6 +623,10 @@ pub enum NetSheetRefused {
     /// The kernel failed: why.
     #[error("the sheet failed: {0}")]
     Failed(String),
+    /// The work stopped before it gave an answer (cancelled, or out of fuel): not a refusal of the
+    /// net, so a caller passes it on as the kernel's stopped work rather than as an answer.
+    #[error("the sheet was stopped: {0}")]
+    Stopped(String),
 }
 
 impl NetSheetRefused {
@@ -635,6 +639,7 @@ impl NetSheetRefused {
             NetSheetRefused::Invalid(_) => "invalid_sheet",
             NetSheetRefused::Unsupported => "unsupported",
             NetSheetRefused::Failed(_) => "failed",
+            NetSheetRefused::Stopped(_) => "stopped",
         }
     }
 }
@@ -784,6 +789,7 @@ mod tests {
             NetSheetRefused::Invalid("checks".into()),
             NetSheetRefused::Unsupported,
             NetSheetRefused::Failed("why".into()),
+            NetSheetRefused::Stopped("cancelled".into()),
         ];
         let mut codes: Vec<&str> = all.iter().map(NetSheetRefused::code).collect();
         codes.sort_unstable();

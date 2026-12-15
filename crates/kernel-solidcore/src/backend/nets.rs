@@ -259,6 +259,8 @@ fn sheet_refused(r: OpsSheetRefusal) -> NetSheetRefused {
         OpsSheetRefusal::Degenerate => NetSheetRefused::Degenerate(why),
         OpsSheetRefusal::InternalPole => NetSheetRefused::InternalPole(why),
         OpsSheetRefusal::Invalid(_) => NetSheetRefused::Invalid(why),
+        // stopped work (cancelled, out of fuel) is passed on as stopped, not as a failure
+        OpsSheetRefusal::Failed(e) if crate::body::ops_stopped(&e) => NetSheetRefused::Stopped(why),
         OpsSheetRefusal::Failed(_) | OpsSheetRefusal::NotSpline => NetSheetRefused::Failed(why),
         r => NetSheetRefused::Net { code: r.code(), why },
     }
@@ -288,9 +290,13 @@ fn net_sheet(s: OpsNetSheet) -> NetSheet {
 }
 
 /// The sheet on `net`: SMLib's traced call (so the kernel rig replays it), its body taken as the
-/// application's. A made body: no operands, its one face new.
+/// application's. A made body: no operands, its one face new. Stopped work is
+/// [`NetSheetRefused::Stopped`], whichever channel it comes back in.
 fn sheet_body(net: &NetInput) -> Result<(Body, NetSheet), NetSheetRefused> {
-    let failed = |e: crate::KernelError| NetSheetRefused::Failed(e.to_string());
+    let failed = |e: crate::KernelError| match e {
+        crate::KernelError::Stopped(words) => NetSheetRefused::Stopped(words),
+        e => NetSheetRefused::Failed(e.to_string()),
+    };
     let made = crate::guard("sheet from net", || {
         solidcraft_smlib::Brep::sheet_from_net(net.degree, net.knots.clone(), &net.points, net.weights.as_deref())
             .map_err(|e| crate::smlib_error("sheet from net: SMLib", e))
@@ -390,5 +396,53 @@ mod tests {
             assert_eq!(r.code(), "stopped");
         }
         assert!(matches!(super::edit_refused(EditRefusal::Failed(solidcore_ops::Error::Degenerate)), NetEditRefused::Failed(_)));
+    }
+
+    /// solidcraft#32946's review: a cancelled or out-of-fuel sheet is passed on as stopped work,
+    /// with its own code, not as a failure; another failure, and a surface that is not a spline,
+    /// stay `failed`.
+    #[test]
+    fn a_stopped_sheet_refusal_is_passed_on_as_stopped() {
+        use solidcore_ops::net_sheet::NetSheetRefusal;
+        use solidcraft_kernel_api::nets::NetSheetRefused;
+        for e in [solidcore_ops::Error::Cancelled, solidcore_ops::Error::OutOfFuel { op: "sheet_from_net", spent: 10, limit: 5 }] {
+            let r = super::sheet_refused(NetSheetRefusal::Failed(e));
+            assert!(matches!(r, NetSheetRefused::Stopped(_)), "{r:?}");
+            assert_eq!(r.code(), "stopped");
+        }
+        assert!(matches!(super::sheet_refused(NetSheetRefusal::Failed(solidcore_ops::Error::Degenerate)), NetSheetRefused::Failed(_)));
+        assert!(matches!(super::sheet_refused(NetSheetRefusal::NotSpline), NetSheetRefused::Failed(_)));
+    }
+
+    /// solidcraft#32946's review: a valid net under a stopped job is stopped work wherever the
+    /// stop falls: before the kernel starts (an already stopped scope) and at each of the
+    /// kernel's checks short of the one the sheet is made within, never a failure or a refusal.
+    #[test]
+    fn a_sheet_stopped_anywhere_is_passed_on_as_stopped() {
+        use solidcraft_kernel_api::nets::{NetInput, NetSheetRefused};
+        use solidcraft_smlib::stop;
+        let net = NetInput {
+            degree: [1, 1],
+            knots: None,
+            points: vec![vec![[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]], vec![[10.0, 0.0, 0.0], [10.0, 10.0, 0.0]]],
+            weights: None,
+        };
+        let stopped = stop::Stop::new();
+        stopped.stop();
+        let r = stopped.within(|| Solidcore.sheet_from_net(&net));
+        assert!(matches!(r, Err(NetSheetRefused::Stopped(_))), "{:?}", r.err());
+        for polls in 1..=100_000_u64 {
+            let (made, spent) = stop::within_polls(polls, || Solidcore.sheet_from_net(&net));
+            match made {
+                Ok(_) => {
+                    assert!(!spent, "made, yet stopped at check {polls}");
+                    assert!(polls > 2, "stopped only before it started");
+                    return;
+                }
+                Err(NetSheetRefused::Stopped(_)) => assert!(spent, "check {polls}"),
+                Err(other) => panic!("stopped at check {polls}: {other:?} ({})", other.code()),
+            }
+        }
+        panic!("the sheet was not made within 100000 checks");
     }
 }
