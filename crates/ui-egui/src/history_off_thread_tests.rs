@@ -1026,7 +1026,7 @@ fn an_agent_batch_computes_off_the_window_thread() {
 #[test]
 fn an_agent_export_runs_on_a_copy() {
     let (mut h, tx) = agent_harness();
-    let dir = std::env::temp_dir().join(format!("sc-agent-export-{}", std::process::id()));
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-export-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("part.stl").to_string_lossy().to_string();
     let export = ask(&tx, "engine.execute", json!({"command": "file.export", "params": {"path": path}}));
@@ -1092,6 +1092,41 @@ fn an_agent_cope_computes_ahead_and_its_template_export_reads_a_copy() {
     assert!(path.is_file());
     assert!(std::sync::Arc::ptr_eq(&treated, &h.app.session.doc));
     assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// An agent's `parts.insert` is computed ahead on a copy like its other design changes: building
+/// the part and finding the holes it is seated on took the window thread minutes on a large
+/// assembly. The part is the one the command makes when it runs here, as one undo step.
+#[test]
+fn an_agent_part_insert_computes_ahead() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 30, "height": 10})).unwrap();
+    for x in [15, 45] {
+        h.app.run("solid.hole", json!({"position": [x, 15, 10], "diameter": 6.4})).unwrap();
+    }
+    let params = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [[18.2, 15, 10], [48.2, 15, 10]]});
+    let mut here = h.app.session.scratch();
+    let expected = here.execute("parts.insert", &params).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    let insert = ask(&tx, "engine.execute", json!({"command": "parts.insert", "params": params}));
+    let view = ask(&tx, "ui.inspect", json!({}));
+    h.frames(1);
+    assert!(view.try_recv().is_ok_and(|r| r["ok"] == true), "the window answers meanwhile");
+    // The worker may already have finished; while it computes, the design is untouched.
+    if h.app.agent_computing().is_some() {
+        assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc));
+    }
+    let reply = reply_to(&mut h, &insert);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(expected["joints"].as_array().map(Vec::len), Some(2), "{expected}");
+    assert_eq!(h.app.session.doc.to_json(), here.doc.to_json());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
 }
 
 /// #4604: measuring the whole design (an inspection measures every body) reads a copy off the
@@ -1411,6 +1446,108 @@ fn the_window_thread_run_reuses_what_was_computed_ahead() {
     }
 }
 
+/// A block, a boss and a hole all placed by the parameter `len` (60 mm), driven over the control
+/// channel with every design change computed ahead: a change of `len` evaluates every feature.
+fn len_driven() -> (Harness, std::sync::mpsc::Sender<crate::ControlRequest>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name": "len", "expression": "60 mm"})).unwrap();
+    for (id, p) in [
+        ("solid.box", json!({"length": "len", "width": 20, "height": 10})),
+        ("solid.box", json!({"corner": ["len / 2", 5, 10], "length": 10, "width": 10, "height": 5, "operation": "join"})),
+        ("solid.cylinder", json!({"base": ["len / 2 + 5", 10, -1], "axis": [0, 0, 1], "radius": 2, "height": 20, "operation": "cut"})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    h.app.ui.agent_cursor.show = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    h.frames(2);
+    (h, tx)
+}
+
+/// An agent's `edit.restore_checkpoint`, sent alone or as a batch's last step, is computed ahead
+/// as an undo is: the copy takes the checkpoint and evaluates the design it goes back to, and the
+/// run on the window thread finds it all, even once the evaluation cache dropped it. The window
+/// thread evaluated the whole design again, and froze for seconds on a large one. The reply (but
+/// for how many features the window thread recomputed or took from the cache), the design and the
+/// history are those of the same request run at once on the window thread.
+#[test]
+fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
+    // A reply without its times (`ms`, `*_ms`) and without the counts of features the window
+    // thread recomputed or took from the cache (`recomputed`, `restored` of the batch's
+    // `parameters.change`): computed ahead, the window recomputes none, which is the point. The
+    // restore's own `restored` (true) stays.
+    fn comparable(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                o.retain(|k, v| k != "ms" && !k.ends_with("_ms") && !(matches!(k.as_str(), "recomputed" | "restored") && v.is_u64()));
+                o.values_mut().for_each(comparable);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(comparable),
+            _ => {}
+        }
+    }
+    let restore = |checkpoint: u64| json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": checkpoint}});
+    for batch in [false, true] {
+        let request = |checkpoint: u64| {
+            if batch {
+                let change = json!({"command": "parameters.change", "params": {"name": "len", "expression": "80 mm"}});
+                ("engine.batch", json!({"commands": [change, {"command": "inspect.measure", "params": {}}, restore(checkpoint)]}))
+            } else {
+                ("engine.execute", restore(checkpoint))
+            }
+        };
+        let mut seen = Vec::new();
+        for ahead in [true, false] {
+            let (mut h, tx) = len_driven();
+            let checkpoint = h.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+            h.app.run("parameters.change", json!({"name": "len", "expression": "70 mm"})).unwrap();
+            // The same request run at once on the window thread.
+            h.app.preferences.agent_off_thread = ahead;
+            // Nothing of the design it goes back to is left in the cache.
+            *h.app.session.model.cache.lock().unwrap() = Default::default();
+            let doc = h.app.session.doc.clone();
+            let recomputed = h.app.session.model.recomputed;
+            let (method, params) = request(checkpoint);
+            let reply = ask(&tx, method, params);
+            let mut r = if ahead {
+                h.frames(1);
+                assert!(h.app.control_job.is_some(), "batch {batch}: computed ahead");
+                assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "batch {batch}: nothing applied while it computes");
+                let mut answered = None;
+                for _ in 0..500 {
+                    // The cache drops everything the evaluation ahead puts there.
+                    *h.app.session.model.cache.lock().unwrap() = Default::default();
+                    h.frames(1);
+                    if let Ok(v) = reply.try_recv() {
+                        answered = Some(v);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let r = answered.expect("answered");
+                assert_eq!(h.app.session.model.recomputed, recomputed, "batch {batch}: nothing computed again on the window thread");
+                r
+            } else {
+                reply_to(&mut h, &reply)
+            };
+            assert_eq!(r["ok"], true, "batch {batch}: {r}");
+            let v = volume(&mut h);
+            let want = 60.0 * 200.0 + 500.0 - std::f64::consts::PI * 4.0 * 15.0;
+            assert!((v - want).abs() < 1.0, "batch {batch}: the design at the checkpoint: {v}");
+            comparable(&mut r);
+            seen.push((r, h.app.session.doc.clone(), h.app.session.undo.len()));
+        }
+        let ((beside, doc, history), (here, twin, twin_history)) = (&seen[0], &seen[1]);
+        assert_eq!(beside, here, "batch {batch}: the same reply");
+        assert!(**doc == **twin, "batch {batch}: the same design");
+        assert_eq!(history, twin_history, "batch {batch}: the same history");
+    }
+}
+
 fn feature_ids(h: &Harness) -> Vec<u64> {
     h.app.session.doc.features.iter().map(|f| f.id).collect()
 }
@@ -1661,7 +1798,7 @@ fn a_batch_the_cursor_acts_out_computes_nothing_on_the_window_thread() {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn plugin_package_for_worker_test(tag: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!("solidcraft-plugin-worker-{}-{tag}", std::process::id()));
+    let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-plugin-worker-{}-{tag}", std::process::id()));
     let dir = root.join("sample");
     std::fs::create_dir_all(&dir).unwrap();
     let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
@@ -2188,6 +2325,33 @@ fn a_plugin_result_is_discarded_after_design_or_selection_changes() {
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+/// #30451: a run that the worker refuses because the design moved on before it started answers
+/// `stale_revision` and leaves the plugin's last recorded failure as it was.
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn a_plugin_run_the_worker_refuses_as_stale_keeps_the_last_failure() {
+    let (mut h, tx) = agent_harness();
+    let root = plugin_package_for_worker_test("stale-at-worker");
+    let manifest_path = root.join("sample/plugin.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["capabilities"] = json!(["commands@0.1", "design@0.1"]);
+    std::fs::write(manifest_path, manifest.to_string()).unwrap();
+    let path = root.join("sample").to_string_lossy().into_owned();
+    let inspected = h.app.run("plugin.inspect", json!({"path":path})).unwrap();
+    let expected = h.app.session.design_token();
+    // The design moves on before the run is asked for: the worker's copy refuses it.
+    h.app.run("solid.box", json!({"length":2,"width":2,"height":2,"corner":[100,100,100]})).unwrap();
+    h.app.session.plugin_state.run_failures.record("sample", "make", "an earlier trap");
+    let earlier = h.app.session.plugin_state.run_failures.get("sample").cloned();
+    let params = json!({"path":path,"approval":inspected["approval"],"entry":"make","expected_design":expected});
+    let reply = reply_to(&mut h, &ask(&tx, "engine.execute", json!({"command":"plugin.run","params":params})));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["kind"], "stale_revision", "{reply}");
+    assert_eq!(reply["expected"], json!(expected), "{reply}");
+    assert_eq!(h.app.session.plugin_state.run_failures.get("sample").cloned(), earlier, "a stale refusal is not a failed run");
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -3231,4 +3395,24 @@ fn listener_panel_adoption_budgets_the_panels_still_open_at_completion() {
     result.panels = before.clone();
     let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &remaining).unwrap();
     assert_eq!(candidate.plugin_state.panels, before);
+}
+
+/// An agent's `timeline.compute_all` builds the design again from nothing beside the window, and
+/// the run on the window thread takes what that rebuild made: it builds nothing again (the whole
+/// rebuild ran on the window, frozen for seconds, minutes on a large assembly).
+#[test]
+fn compute_all_is_built_beside_the_window_and_not_again_on_it() {
+    let mut direct = block_boss_hole();
+    let want = direct.app.run("timeline.compute_all", json!({})).unwrap();
+    let (mut h, tx) = agent_harness();
+    h.frames(2);
+    let rebuild = ask(&tx, "engine.execute", json!({"command": "timeline.compute_all", "params": {}}));
+    let r = reply_to(&mut h, &rebuild);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.session.model.recomputed, 0, "nothing built again on the window thread");
+    for key in ["features", "errors"] {
+        assert_eq!(r["result"][key], want[key], "{key}: {r}");
+    }
+    assert_eq!(want["features"], 3, "{want}");
+    assert!((volume(&mut h) - volume(&mut direct)).abs() < 1e-6, "the same design");
 }

@@ -403,8 +403,8 @@ Plugins declare placement in their manifests and supply no widget, menu or ribbo
 |---|---|
 | `menu` named `File` or `Help` | The existing File or Help menu; each item includes the plugin's name |
 | Any other `menu` name | No host menu item; the entry remains in the Plugins menu |
-| `ribbon` named for an existing Design ribbon tab | A group named for the plugin in that tab |
-| Any other `ribbon` name | One Plugins ribbon tab, with a group per plugin |
+| `ribbon` named for a Design ribbon tab other than Model | A group named for the plugin in that tab |
+| `ribbon` named Model, or any other name | No button besides the entry's own in the Model tab's Plugins group, which [`model_group`](#button-and-menu-labels) can turn off |
 
 The Design tab names are Model, Surface, Assemble, Insert, Inspect, Manage, View, Sketch,
 Sheet Metal and Weldments. Existing tab visibility and workspace rules still apply.
@@ -453,6 +453,52 @@ pinned to the ribbon keeps its button.
 Pair a label with an [icon](#icons-and-pictures), and put several entries behind one button with
 [`ribbon_groups`](#grouping-ribbon-buttons).
 
+### Entries for agents and scripts
+
+Some commands are made for MCP agents and scripts, not for clicking: a scripting entry that takes a
+`code` string, or one that returns a text summary. Set `"host_ui": false` on the entry to keep it
+out of the Model tab's **Plugins** group and the **Plugins** menu:
+
+```json
+{"name": "run", "effect": "edit", "host_ui": false,
+ "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}}}
+```
+
+The entry stays an ordinary `<plugin>.<entry>` command: MCP lists it as a tool, and scripts,
+`find_commands`, `call_command` and the plugin's own panels run it. **Preferences › Plugins** still
+lists it on the plugin's card, and `plugin.check` reports the entry with `host_ui` as declared.
+Because the entry has no host item, it declares no `slots` and is not in a
+[`ribbon_groups`](#grouping-ribbon-buttons); the manifest is invalid otherwise. A saved ribbon pin
+for it brings no button. A [workspace](#plugin-workspaces)'s own ribbon group still places an entry it
+names. Leaving `host_ui` out, or `true`, changes nothing, and `"slots": []` still means "no slots",
+not "hidden".
+
+Releases before this field existed refuse a manifest that sets it, like any unknown entry field,
+so the plugin does not load there; set `min_host_version` to match. The field is meant for
+command entries: an importer or exporter keeps its File › Open or Export row.
+
+### Buttons that run without a dialog
+
+Pressing an entry's button or menu item opens its dialog, and Run runs it. A command entry with no
+settings, such as one that only fills a [docked panel](#docked-panels), can skip that dialog: set
+`"x-solidcraft-dialog": false` on its root `input_schema`, beside `x-solidcraft-field-order`.
+
+```json
+"entries": [{"name": "toolpaths", "effect": "read",
+  "input_schema": {"type": "object", "properties": {}, "x-solidcraft-dialog": false}}]
+```
+
+- Its button then runs it straight away, as a panel's button runs its entry: through the same
+  queue and permission checks as Run, and an edit that changes the design is one undo step. A
+  successful edit says so in the status bar; a read's result shows where the entry puts it, such
+  as its panel. A refusal or failure is said in the status bar.
+- It applies only to a command entry whose `input_schema` has no properties (and nothing the
+  dialog cannot draw) and no dialog hook.
+  On an entry with fields, an importer or an exporter, the key changes nothing and the dialog
+  opens as usual. Only `false` skips the dialog.
+- A form the plugin asks for with `forms.open`, and a script's `ui.start`, still open the dialog.
+  Scripts and agents that run the entry directly are unaffected.
+
 ### Grouping ribbon buttons
 
 By default, every entry has its own button in the Model tab's **Plugins** group, including a
@@ -499,14 +545,20 @@ Each group has:
   SVG subset and theme palette as [entry icons](#icons-and-pictures). A missing or
   invalid SVG falls back to the generic plugin icon; an unsafe or malformed path is refused.
 - `entries`: 1 to 32 names from this plugin's `runtime.entries`, in menu order. Use the local
-  entry name (`spur`), without the plugin id.
+  entry name (`spur`), without the plugin id. A `"-"` between two names draws a separator line
+  between their rows, as in `["spur", "bevel", "-", "worm"]`. It is drawn in the group's ribbon
+  menu and in its Plugins submenu, and it does not count towards the 32. When an entry beside a
+  separator is left out of a menu, the line is left out too, so a menu never starts or ends with
+  one or shows two together.
 
 At most 32 groups are accepted. Unknown entry names, empty groups, duplicate labels, repeated
-entry names within a group and entries included in more than one group are refused with an
-`invalid_manifest` error naming the field and the problem. Unknown fields in a group are also
+entry names within a group, entries included in more than one group and a separator that is
+first, last or next to another are refused with an `invalid_manifest` error naming the field and
+the problem. Unknown fields in a group are also
 refused. Group icons are optional and do not need a new capability.
 
-Clicking a File, Help or ribbon item opens the same input-schema dialog as the Plugins menu.
+Clicking a File, Help or ribbon item opens the same input-schema dialog as the Plugins menu (or,
+for an entry that [skips its dialog](#buttons-that-run-without-a-dialog), runs it as the menu does).
 The host finds the entry by its namespaced `<plugin-id>.<entry>` command. The dialog uses the same
 enabled state and grant checks from every placement. Missing command-group grants leave Run off
 with an explanation. Opening a command dialog executes no plugin code; Run submits the
@@ -710,7 +762,8 @@ then call `plugin_menu::open_entry(app, p, e)`, as the Plugins menu does. Unknow
 fallback rows because the Plugins menu already lists every entry.
 
 The shared dialog draws the entry's input schema and supplies the package's content approval hash when invoking
-`plugin.run`. An entry without fields receives `{}`. Slot clicks alone do not execute a plugin.
+`plugin.run`. An entry without fields receives `{}`. Slot clicks alone do not execute a plugin,
+except an entry that [skips its dialog](#buttons-that-run-without-a-dialog), which runs on the click.
 Installing, enabling or discovering a plugin never runs an entry. Installation grants do not replace
 execution consent or the manifest-and-component identity checked by `plugin.run`.
 
@@ -743,7 +796,7 @@ themselves; to show words instead, list the options as `oneOf`, each `{"const": 
 
 ### Headings, folding sections, units and help links
 
-A long dialog can be grouped and explained with four annotations. They change only how the dialog
+A long dialog can be grouped and explained with five annotations. They change only how the dialog
 is drawn: input checks, tool schemas and the values the plugin receives stay the same.
 
 ```json
@@ -752,7 +805,8 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
     "units": {"type": "string", "enum": ["mm", "in"], "default": "mm", "x-solidcraft-section": "Carcass"},
     "width": {"type": "number", "title": "Width", "default": 600, "x-solidcraft-unit-from": "units",
               "x-solidcraft-help": "https://example.com/woodwork/width"},
-    "drawers": {"type": "integer", "title": "Drawers", "default": 2, "x-solidcraft-section": "Drawers"}
+    "drawers": {"type": "integer", "title": "Drawers", "default": 2, "x-solidcraft-section": "Drawers",
+                "x-solidcraft-section-open": false}
   }}
 ```
 
@@ -760,9 +814,12 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
   The heading belongs to its field, so it hides when a condition hides that field. Headings follow
   the dialog's field order, so use them with `"x-solidcraft-field-order": "declared"`.
 - `"x-solidcraft-sections": "collapsible"` on the root lets each heading fold away the fields under
-  it, down to the next heading or divider. Sections start open each time the dialog
-  opens. Folded fields keep their values and are still sent. A folded field with an error is
-  still drawn.
+  it, down to the next heading or divider. Sections start open each time the dialog opens unless
+  their heading field sets `"x-solidcraft-section-open": false`. Folded fields keep their values and
+  are still sent. A folded field with an error is still drawn.
+- `x-solidcraft-section-open` on a field with a non-empty `x-solidcraft-section` when
+  `"x-solidcraft-sections": "collapsible"` is set controls whether that section starts open (`true`,
+  the default) or folded (`false`) each time the dialog opens.
 - `x-solidcraft-unit-from` on a number field names a string choice in the same schema. The
   choice's current value (for example `mm` or `in`) is drawn after the number instead of `unit`.
 - A number field whose `unit` is `"mm"` (without `x-solidcraft-unit-from`) is a length, drawn as
@@ -773,8 +830,17 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
   until the link is clicked.
 
 The manifest is refused when a heading is not text or is longer than 80 characters, when
-`x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-unit-from` is not on a
-number field naming another field that is a string choice, or when a help link is not an https URL with a domain name.
+`x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-section-open` is not a
+boolean or is not on a non-empty `x-solidcraft-section` field of a collapsible schema, when
+`x-solidcraft-unit-from` is not on a number field naming another field that is a string choice, or
+when a help link is not an https URL with a domain name.
+
+### Command button label
+
+A command entry can set `"x-solidcraft-submit-label": "Create Sign"` on the root
+`input_schema` object to label its dialog's Run button. Use a single line of
+1 to 60 characters. Omit the annotation to use the translated **Run** label.
+Specialised file and Apply buttons keep their own labels.
 
 ### Font fields
 
@@ -795,6 +861,11 @@ The annotation must be `true` on a string property. It is a dialog hint: over MC
 value is still an ordinary string, and input checking accepts unknown names. The operation that
 uses the font reports an unknown font as usual. Other declared string constraints still apply.
 Use an ordinary `enum` or `oneOf` dropdown for a fixed list of names.
+
+With **Preview** on, the viewport uses the font highlighted with Up/Down
+while the picker stays open. Enter or a click accepts the font into the
+form. Escape dismisses the picker and restores the previous preview.
+The final button runs the command with the accepted font.
 
 ### Edit a stored operation through its normal form
 
@@ -1568,6 +1639,14 @@ Lists and tables scroll virtually. A list or table leaves room for the controls 
 in its group or vertical split and scrolls in the height that is left, so a button below a long
 table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
 controls after it can still hide them.
+
+When a run of the plugin fails, or the host stops it (a fuel, memory or time limit, a refused
+permission, a trap), each of the plugin's panels shows the reason in a banner at the top, with
+**Copy** and a close (×). The banner goes when the user closes it or when a run of the plugin
+succeeds. On its next run the plugin can read that failure itself: the command
+`plugin.last_failure` answers `{"failure": {"entry", "at_ms", "message"}}`, or
+`{"failure": null}` when there is none. List it in `runtime.commands`; it needs no command group.
+The host keeps one failure per plugin, in memory only, and forgets it when the app closes.
 
 ### Panels from the UI kit's own controls (preview)
 

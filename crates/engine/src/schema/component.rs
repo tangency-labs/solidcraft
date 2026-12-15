@@ -325,6 +325,11 @@ pub struct OccurrenceAlignParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub flip: Option<bool>,
+    /// Line up two round sides (circle_center snaps) on the target's axis only, keeping the place
+    /// along it (default: `false`, the picked rims meet).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub coaxial: Option<bool>,
     /// Capture the aligned position immediately (default: `true`); `false` leaves it pending.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
@@ -1662,7 +1667,11 @@ fn move_schema(schema: &mut Schema) {
         }
     }
     pairs.push(json!({"not": {"required": ["to", "to_matrix"]}}));
+    for key in ["axis", "angle", "origin", "matrix", "to", "to_matrix", "base_transform", "keep_joints"] {
+        pairs.push(json!({"not": {"required": ["until_contact", key]}}));
+    }
     schema.insert("allOf".into(), Value::Array(pairs));
+    schema.insert("dependentRequired".into(), json!({"until_contact": ["translate"]}));
 }
 
 /// `sketches` as `name_or_id_values` reads it (one name, or a list of names and ids, with its
@@ -2086,6 +2095,41 @@ pub struct MoveKeys {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "BaseTransform")]
     pub base_transform: Option<BaseTransform>,
+    /// Stop at contact (#32341): `translate` gives the direction and the longest travel, and the
+    /// occurrence moves along it only as far as it can before one of its bodies comes within
+    /// `clearance` of another body, found on each moving body's exact swept volume, so nothing is
+    /// passed through. A body it touches, or is within `clearance` of, where it starts stops it
+    /// only where the move brings them closer, so it can slide along that body or away from it; a
+    /// body it overlaps where it starts does not stop it, so a plug partly in its socket can be
+    /// pushed home. Expressions
+    /// in `translate` are not kept. A translation only, captured: not with `axis`, `angle`,
+    /// `origin`, `matrix`, `to`, `to_matrix`, `base_transform`, `keep_joints` or
+    /// `capture: false`. The reply's `until_contact` says how far it moved and what stopped it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub until_contact: Option<UntilContact>,
+}
+
+/// `until_contact.tolerance`: above 0 and at most 1 mm.
+fn until_contact_tolerance(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 1})
+}
+
+/// `occurrence.move`'s `until_contact`: what the occurrence stops at.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UntilContact {
+    /// The bodies or occurrences (ids or names) it may meet. Default: every other solid body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub against: Option<StringList>,
+    /// Stop this far short of touching, in mm. Default: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 1e6))]
+    pub clearance: Option<f64>,
+    /// How close to the stop the move ends, in mm: it ends on the clear side, at most this far
+    /// from it. Above 0, at most 1. Default: 0.01.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "until_contact_tolerance")]
+    pub tolerance: Option<f64>,
 }
 
 /// `occurrence.move`'s `to`: a placement as a position and a turn about an axis through it.
@@ -2163,9 +2207,42 @@ pub struct MoveResult {
     /// With `reverted`: the joint that holds it and what to change instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// When `angle` or `to.angle` was a plain number: that it was read as radians, the turn in
+    /// degrees, and how to give degrees instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_note: Option<String>,
+    /// With `until_contact`: how far the occurrence moved and what stopped it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_contact: Option<UntilContactResult>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// What `occurrence.move` with `until_contact` did.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UntilContactResult {
+    /// How far it moved along `translate`, in mm: 0 when joints put it back (`reverted`).
+    pub travel_mm: f64,
+    /// The length of `translate`: the longest it could have moved, in mm.
+    pub requested_mm: f64,
+    /// The pair it stopped at: a body of the occurrence (`a`) and the body it met (`b`). `null`
+    /// when it met nothing and moved the whole of `translate`.
+    pub stopped_by: Option<BodyPair>,
+    /// Pairs touching, or within `clearance`, where it started: they stopped it only where the
+    /// move brought them closer.
+    pub touching_at_start: Vec<BodyPair>,
+    /// Pairs overlapping where it started: they did not stop it.
+    pub overlapping_at_start: Vec<BodyPair>,
+    /// Pairs whose distance could not be measured (a mesh or open body): they did not stop it.
+    pub unchecked: Vec<BodyPair>,
+}
+
+/// Two bodies, by world name.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyPair {
+    pub a: String,
+    pub b: String,
 }
 
 /// Drag a placement by `point - at`, in world coordinates, and capture its position: the grabbed
@@ -2303,6 +2380,31 @@ pub struct OccurrencePropertiesParams {
     #[serde(default, deserialize_with = "about", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Point3>")]
     pub about: Option<Point3>,
+    /// Other placements measured together with this one (at most 256), each as occurrence ids
+    /// from the top of the design: `bodies` and `total` then cover them all, and `placements`
+    /// has a row for each. A placement inside another of them is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<Vec<OccurrencePath>>,
+}
+
+/// One of the placements `occurrence.properties` measured together (`with`): what its bodies
+/// add to the totals.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlacementRow {
+    /// The occurrence, by id.
+    pub occurrence: u64,
+    /// Its placement, as occurrence ids from the top.
+    pub path: Vec<u64>,
+    /// Its name.
+    pub name: Option<String>,
+    /// How many bodies were measured under it.
+    pub body_count: usize,
+    /// The mass of its closed bodies (g).
+    pub mass_g: f64,
+    /// The volume of its closed bodies (mm³).
+    pub volume_mm3: f64,
+    /// The area of all its bodies (mm²).
+    pub area_mm2: f64,
 }
 
 /// Where an occurrence sits in one frame, in the forms `occurrence.move` takes.
@@ -2340,6 +2442,9 @@ pub struct OccurrencePropertiesResult {
     /// Where it sits, in its parent and in the world, pending moves included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<OccurrencePlacement>,
+    /// With `with`: one row per placement measured, this one first. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<PlacementRow>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

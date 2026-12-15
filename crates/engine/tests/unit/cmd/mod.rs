@@ -31,6 +31,7 @@ pub(crate) mod cell_grid {
     #[path = "cell_grid_tests.rs"]
     mod tests;
 }
+mod chamfer_smooth_pick_tests;
 #[path = "."]
 pub(crate) mod component {
     #[path = "."]
@@ -46,6 +47,7 @@ pub(crate) mod component {
     #[path = "component_history_tests.rs"]
     mod history_tests;
 }
+mod component_link_saved_tests;
 #[path = "."]
 pub(crate) mod config {
     #[path = "config_certificate_tests.rs"]
@@ -168,6 +170,11 @@ pub(crate) mod notes {
 pub(crate) mod parameter_sweep {
     #[path = "parameter_sweep_tests.rs"]
     mod tests;
+}
+#[path = "."]
+pub(crate) mod parts {
+    #[path = "countersunk_insert_tests.rs"]
+    mod countersunk_insert_tests;
 }
 pub(crate) mod render {
     mod light_union_tests;
