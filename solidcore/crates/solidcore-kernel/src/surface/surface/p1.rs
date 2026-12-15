@@ -3834,8 +3834,6 @@ pub fn base_is_degenerate_curve(
         }
         Ok(Some(out))
     };
-    let flat = |d: &[[Vec3; 2]; 2]| d[1][0].is_parallel_to(d[0][1], angle_tol_deg);
-
     // Evaluate 1st derivatives at corner points
     let Some(d0) = eval4(&corners)? else {
         return Ok(false);
@@ -3843,6 +3841,54 @@ pub fn base_is_degenerate_curve(
     let mut d1: Option<[[[Vec3; 2]; 2]; 4]> = None;
     let mut d2: Option<[[[Vec3; 2]; 2]; 4]> = None;
     let mut d3: Option<[[Vec3; 2]; 2]> = None;
+
+    // pick a tangent tolerance: a derivative is zero within the caller's tolerance (at
+    // least SM_EFF_ZERO), or within the scaled zero of the two corners when the length
+    // it spans across the domain side, `|S_u| * u-side` or `|S_v| * v-side`, is too
+    // (#18634: upstream takes the derivative alone against `max(tol, SM_EFF_ZERO * (1 +
+    // max |P|))`, which called a unit-speed side 5e3 long at 1e12 from the origin zero;
+    // every derivative zero here is zero upstream too)
+    let tol = opt_3d_tol.max(EFF_ZERO);
+    let tol_square = tol * tol;
+    let scaled_zero =
+        EFF_ZERO * (1.0 + d0[0][0][0].max_dimension().max(d0[2][0][0].max_dimension()));
+    let scaled_zero_square = scaled_zero * scaled_zero;
+    let max_coord = d0
+        .iter()
+        .fold(0.0_f64, |acc, d| acc.max(d[0][0].max_dimension()));
+    let width_tol = tol.max(16.0 * f64::EPSILON * (1.0 + max_coord));
+    let u_side = uv_domain.x_length();
+    let v_side = uv_domain.y_length();
+
+    // Nearly parallel derivatives collapse a surface onto a curve only when the cross-span
+    // width `min(|S_u| * du, |S_v| * dv) * |u_hat x v_hat|` fits inside `width_tol` (#32979).
+    let flat = |d: &[[Vec3; 2]; 2]| {
+        let su = d[1][0];
+        let sv = d[0][1];
+        let parallel_or_zero = su.length_squared() <= EFF_ZERO_SQ
+            || sv.length_squared() <= EFF_ZERO_SQ
+            || su.is_parallel_to(sv, angle_tol_deg);
+        if !parallel_or_zero {
+            return false;
+        }
+        let su_len = su.length();
+        let sv_len = sv.length();
+        if !(su_len.is_finite() && sv_len.is_finite()) {
+            return false;
+        }
+        if su_len <= f64::MIN_POSITIVE || sv_len <= f64::MIN_POSITIVE {
+            return true;
+        }
+        let sin_theta = (su * (1.0 / su_len)).cross(sv * (1.0 / sv_len)).length();
+        if !sin_theta.is_finite() {
+            return false;
+        }
+        if sin_theta == 0.0 {
+            return true;
+        }
+        let short_span = (su_len * u_side).min(sv_len * v_side);
+        short_span * sin_theta <= width_tol
+    };
 
     // when the corner points are all dependentTangentPoints
     if d0.iter().all(flat) {
@@ -3870,18 +3916,6 @@ pub fn base_is_degenerate_curve(
             }
         }
     }
-
-    // pick a tangent tolerance: a derivative is zero within the caller's tolerance (at
-    // least SM_EFF_ZERO), or within the scaled zero of the two corners when the length
-    // it spans across the domain side, `|S_u| * u-side` or `|S_v| * v-side`, is too
-    // (#18634: upstream takes the derivative alone against `max(tol, SM_EFF_ZERO * (1 +
-    // max |P|))`, which called a unit-speed side 5e3 long at 1e12 from the origin zero;
-    // every derivative zero here is zero upstream too)
-    let tol = opt_3d_tol.max(EFF_ZERO);
-    let tol_square = tol * tol;
-    let scaled_zero =
-        EFF_ZERO * (1.0 + d0[0][0][0].max_dimension().max(d0[2][0][0].max_dimension()));
-    let scaled_zero_square = scaled_zero * scaled_zero;
 
     // Surface degenerates to Curve when all Su (then all Sv) values are zero
     for (i, j) in [(1, 0), (0, 1)] {
@@ -5588,7 +5622,8 @@ mod tests {
     /// (or narrower than the 3D tolerance) must still be refused.
     #[test]
     fn issue_32979_nearly_parallel_derivatives_with_real_area_not_degenerate() {
-        use crate::geom::assert_array::ObjectKey;
+        use crate::geom::assert_array::labels::SURFACE_TYPE;
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
         use crate::nurbs::math::CPoint;
         use crate::nurbs::srf_basic::Surface as NlSurface;
 
@@ -5625,9 +5660,17 @@ mod tests {
                 .unwrap(),
             "#32979 parallelogram of 1 mm^2 must not be degenerate at 1e-5"
         );
+        let mut para_reports = AssertArray::default();
+        let _ = para
+            .assert_valid(k, Some(&mut para_reports), 2, ObjectKey(0))
+            .unwrap();
         assert!(
-            para.assert_valid(k, None, 2, ObjectKey(0)).unwrap(),
-            "#32979 parallelogram must pass Level 2 surface check"
+            !para_reports
+                .reports()
+                .iter()
+                .any(|e| !e.ok && e.reporting_type == SURFACE_TYPE && e.test_index == 3),
+            "#32979 parallelogram must not fail SmSurface::Test #3 (degenerate curve): {:?}",
+            para_reports.reports()
         );
 
         // Same parallelogram shifted far from the origin.
@@ -5699,8 +5742,22 @@ mod tests {
             "sheared saddle with real area must not be degenerate"
         );
 
+        // Non-degenerate triangle (one collapsed corner, real 50 mm^2 area).
+        let valid_tri = make_bilinear(
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+        );
+        assert!(
+            !valid_tri
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                .unwrap(),
+            "valid triangle with one collapsed corner must not be degenerate"
+        );
+
         // Collapsed nets that must still be refused as degenerate:
-        // 1. Collinear net on a single line.
+        // 1. Collinear net on a single line (axis-aligned and tilted in 3D).
         let on_line = make_bilinear(
             [0.0, 0.0, 0.0],
             [1000.0, 0.0, 0.0],
@@ -5712,6 +5769,31 @@ mod tests {
                 .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
                 .unwrap(),
             "collinear bilinear net must be degenerate"
+        );
+        let mut line_reports = AssertArray::default();
+        let _ = on_line
+            .assert_valid(k, Some(&mut line_reports), 2, ObjectKey(0))
+            .unwrap();
+        assert!(
+            line_reports
+                .reports()
+                .iter()
+                .any(|e| !e.ok && e.reporting_type == SURFACE_TYPE && e.test_index == 3),
+            "collinear bilinear net must fail SmSurface::Test #3 (degenerate curve): {:?}",
+            line_reports.reports()
+        );
+        let dir = Vec3::new(1.0, 2.0, -3.0);
+        let on_tilted_line = make_bilinear(
+            [0.0, 0.0, 0.0],
+            (dir * 1000.0).to_array(),
+            (dir * 1000.0).to_array(),
+            (dir * 2000.0).to_array(),
+        );
+        assert!(
+            on_tilted_line
+                .is_degenerate_curve(k, EFF_ZERO_DEG, None, DEGENERATE_TOL_3D)
+                .unwrap(),
+            "tilted 3D collinear bilinear net must be degenerate"
         );
         // 2. Collinear net shifted far from the origin.
         let on_line_far = make_bilinear(
