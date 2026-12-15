@@ -5427,8 +5427,8 @@ pub fn keep_in_place_params(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FeatureKind;
     use crate::construct::DatumItem;
+    use crate::{FeatureKind, ModelBody};
     use std::cell::Cell;
 
     thread_local! {

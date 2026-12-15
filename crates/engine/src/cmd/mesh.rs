@@ -561,18 +561,13 @@ pub(crate) fn facet_normals(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<ca
 /// A point well inside facet `facet` of the mesh body `b`: the centroid of its largest triangle.
 /// `None` for a B-rep body, whose faces give their own inside points, or a facet with no triangle.
 pub(crate) fn facet_inside(b: &solidcraft_doc::ModelBody, facet: u32) -> Option<cad_values::Vec3> {
-    use solidcraft_geom::prelude::*;
     if !b.body.is_mesh() {
         return None;
     }
     let m = b.mesh();
-    m.triangles
-        .iter()
-        .zip(&m.tri_face)
-        .filter(|(_, tf)| **tf == facet)
-        .filter_map(|(t, _)| m.tri(t))
-        .max_by(|[a, b, c], [x, y, z]| ((*b - *a).cross(*c - *a).len()).total_cmp(&((*y - *x).cross(*z - *x).len())))
-        .map(|[a, b, c]| (a + b + c) / 3.0)
+    cad_geom::retained_triangle::largest_triangle_centroid(
+        m.triangles.iter().zip(&m.tri_face).filter(|(_, tf)| **tf == facet).filter_map(|(t, _)| m.tri(t)),
+    )
 }
 
 /// The polylines of facet `facet`'s edges of the mesh body `b`, seams left out. Empty for a B-rep

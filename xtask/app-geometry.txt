@@ -182,7 +182,7 @@ crates/doc/src/eval_more.rs:FaceSlice::outline dot=2,triangles=2
 crates/doc/src/eval_more.rs:chain_loops cross=1
 crates/doc/src/eval_more.rs:cone cross=1,normalized=1
 crates/doc/src/eval_more.rs:drill_box normalized=1
-crates/doc/src/eval_more.rs:eval atan2=1,cross=1,dot=5,normalized=4
+crates/doc/src/eval_more.rs:eval dot=2
 crates/doc/src/eval_more.rs:extend_rib_ends normalized=1
 crates/doc/src/eval_more.rs:extrusion_tool_span cross=2,dot=3
 crates/doc/src/eval_more.rs:local_frame cross=1,dot=1,normalized=2
@@ -272,7 +272,6 @@ crates/doc/src/joints_edge.rs:leaving normalized=1
 crates/doc/src/joints_face.rs:end_by_pick dot=3
 crates/doc/src/joints_face.rs:face_name_at dot=3,triangles=1
 crates/doc/src/joints_face.rs:nearer_end components=2,dot=1
-crates/doc/src/joints_face.rs:rim_neighbour dot=1,triangles=2
 crates/doc/src/joints_face.rs:x_axis dot=1
 crates/doc/src/joints_handles.rs:axis_of atan2=1,components=5,cross=1,dot=2,normalized=2
 crates/doc/src/joints_handles.rs:motion_axes cross=1,dot=1
@@ -651,7 +650,6 @@ crates/engine/src/cmd/measure_shape.rs:parallel cross=1
 crates/engine/src/cmd/measure_shape.rs:plane_plane components=1,cross=2,dot=4
 crates/engine/src/cmd/measure_shape.rs:slot_from_faces cross=1,dot=5,normalized=1
 crates/engine/src/cmd/measure_shape.rs:slot_outline cross=2,normalized=1
-crates/engine/src/cmd/mesh.rs:facet_inside cross=2,triangles=1
 crates/engine/src/cmd/mesh.rs:facet_normals cross=1,normalized=1,triangles=1
 crates/engine/src/cmd/mesh.rs:nearest_facet triangles=1
 crates/engine/src/cmd/mesh.rs:point_triangle_dist cross=2,dot=2,normalized=1
