@@ -28,7 +28,7 @@ use solidcore_ops::{
     blend_ordered, make_box, make_cone, make_cylinder, Blend, BlendOptions, Body, CheckLevel,
     Corners, Error,
 };
-use solidcore_record::brep::{Brep, Curve, Edge, Loop, Surface};
+use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, Surface};
 
 /// The record of `body`.
 fn record(body: &Body) -> Brep {
@@ -1325,9 +1325,48 @@ fn bowed_on(a: [f64; 3], b: [f64; 3], bow: f64, knots: &[f64]) -> Curve3 {
     }
 }
 
+/// The one-face record `r` of a panel lofted between two sections, on the knots `knots` along
+/// its sections (v) in place of the ones the loft gave it: the same net, its face's v domain and
+/// every pcurve's v carried by the one affine map from the loft's v domain onto `knots`'s, ends
+/// onto ends exactly. The loft puts every section on `[0, 1]` (#30641), and these tests are
+/// about the knots a face carries along an edge (an ulp apart, on a domain far from the origin, a
+/// span past the kernel's zero), which a face from elsewhere (a file, another operation) may
+/// have: the net between the two sections on `knots` is the panel lofted between them on those
+/// knots, the sections' own.
+fn on_knots(mut r: Brep, knots: &[f64]) -> Brep {
+    let [face] = &mut r.faces[..] else {
+        panic!("one panel")
+    };
+    let Surface::Spline { v_knots, .. } = &mut face.surface else {
+        panic!("a spline panel")
+    };
+    assert_eq!(v_knots.len(), knots.len(), "the sections' knot count");
+    let (from, to) = (v_knots[0], v_knots[v_knots.len() - 1]);
+    let (a, b) = (knots[0], knots[knots.len() - 1]);
+    let onto = |v: f64| {
+        let t = (v - from) / (to - from);
+        a * (1.0 - t) + b * t
+    };
+    *v_knots = knots.to_vec();
+    face.domain[1] = face.domain[1].map(onto);
+    for l in &mut face.loops {
+        let Loop::Edges { edges } = l else { continue };
+        for u in edges {
+            let Curve2::Spline { points, .. } = &mut u.pcurve else {
+                panic!("a polynomial pcurve")
+            };
+            for p in points {
+                p[1] = onto(p[1]);
+            }
+        }
+    }
+    r
+}
+
 /// Panels in a strip across y, panel `k` from `y = k` to `y = k + 1`, each lofted at degree 1
-/// between two curved cubics along x ([`bowed_on`]) on the knots `knots[k]`, sewn at 1e-6. With
-/// the sewn record and its panels' faces in order.
+/// between two curved cubics along x ([`bowed_on`]) on the knots `knots[k]` and kept on those
+/// knots along its sections ([`on_knots`]), sewn at 1e-6. With the sewn record and its panels'
+/// faces in order.
 fn knot_strip(knots: &[&[f64]]) -> (Brep, Vec<usize>) {
     let line = |y: usize, k: &[f64]| {
         let z = [[0.5, 0.0], [0.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.5, 0.0]][y];
@@ -1337,7 +1376,12 @@ fn knot_strip(knots: &[&[f64]]) -> (Brep, Vec<usize>) {
     let panels: Vec<Body> = knots
         .iter()
         .enumerate()
-        .map(|(k, kn)| loft(&[vec![line(k, kn)], vec![line(k + 1, kn)]], 1, false).unwrap())
+        .map(|(k, kn)| {
+            let lofted = loft(&[vec![line(k, kn)], vec![line(k + 1, kn)]], 1, false).unwrap();
+            Body::from_record(&on_knots(record(&lofted), kn), true)
+                .unwrap()
+                .0
+        })
         .collect();
     let r = record(&sew(&panels.iter().collect::<Vec<_>>(), 1e-6).unwrap().body);
     assert_eq!(r.faces.len(), knots.len());
