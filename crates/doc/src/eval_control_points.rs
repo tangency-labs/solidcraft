@@ -136,6 +136,7 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BodyName, Expr};
 
     fn net(u: u32, v: u32) -> NetCounts {
         NetCounts { u, v }
