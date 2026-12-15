@@ -107,6 +107,7 @@ pub mod sweep;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+pub mod tspline;
 pub mod validation;
 pub mod watch;
 
@@ -159,6 +160,7 @@ pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, Sw
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
 pub use threads::Threads;
 pub use topology::{FaceLoop, Topologies, TopologyCounts};
+pub use tspline::{TSplineError, TSplines};
 
 /// A kernel's stable name: what build features, the support matrix and reports call it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -261,6 +263,8 @@ pub enum OpKind {
     Measure,
     /// A source triangle mesh fitted as a solid, and a damaged one repaired ([`MeshFit`]).
     MeshFit,
+    /// T-splines: cages built, read, split and merged, and their sheets ([`TSplines`]).
+    TSplines,
 }
 
 impl OpKind {
@@ -304,6 +308,7 @@ impl OpKind {
         OpKind::Datum,
         OpKind::Measure,
         OpKind::MeshFit,
+        OpKind::TSplines,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -347,6 +352,7 @@ impl OpKind {
             OpKind::Datum => "datum",
             OpKind::Measure => "measure",
             OpKind::MeshFit => "mesh_fit",
+            OpKind::TSplines => "tsplines",
         }
     }
 
