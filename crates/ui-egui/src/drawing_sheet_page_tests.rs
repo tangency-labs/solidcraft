@@ -465,6 +465,96 @@ fn note_tool_places_text_on_the_active_sheet() {
     assert_eq!(note.content.0, vec![solidcraft_engine::geom::cell::Part::Text("Deburr all edges".to_owned())]);
 }
 
+#[test]
+fn an_open_note_editor_preserves_external_wrap_width_changes_and_saves_an_explicit_clear() {
+    use solidcraft_engine::geom::cell::HAlign;
+    let (mut h, _) = plate_sheet();
+    let made = h.app.run("drawing.note.add", json!({"anchor":{"sheet":"Sheet 1"},"at":[60,40],"content":"Deburr all edges"})).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(made["note"].as_str().unwrap()).unwrap();
+    let open = |h: &mut Harness| {
+        crate::drawing_workspace::edit_object(&mut h.app, "note", id);
+        h.frames(4);
+    };
+    let click = |h: &mut Harness, name: &str| {
+        let at = crate::scenario::rect_of(name).unwrap().center();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        h.frames(2);
+    };
+    let external_width = |h: &mut Harness, width: f64| {
+        h.app.run("drawing.note.edit", json!({"note":made["note"],"set":{"wrap_mm":width}})).unwrap();
+        h.frames(3);
+    };
+    let saved = |h: &Harness| {
+        let note = h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap();
+        (note.wrap_mm, note.align)
+    };
+    // Before the card opens, save a width we can undo while it remains open.
+    external_width(&mut h, 30.0);
+    open(&mut h);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    click(&mut h, "dialog:widget:Wrap width");
+    h.step(&json!({"text":"25"})).unwrap();
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), (Some(25.0), Some(HAlign::Left)));
+
+    open(&mut h);
+    click(&mut h, "dialog:widget:Wrap width");
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    external_width(&mut h, 40.0);
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), (None, Some(HAlign::Left)));
+
+    // A width-only edit must leave an externally changed note's linked content and alignment intact.
+    open(&mut h);
+    click(&mut h, "dialog:widget:Wrap width");
+    h.step(&json!({"text":"25"})).unwrap();
+    let linked = json!([{"text":"Sheet "},{"field":{"source":"sheet","key":"number"}}]);
+    h.app.run("drawing.note.edit", json!({"note":made["note"],"set":{"content":linked,"align":"right"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("drawing:note:text").is_none(), "linked content is read-only");
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), (Some(25.0), Some(HAlign::Right)));
+    let note = h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap();
+    assert!(
+        matches!(note.content.0.as_slice(), [solidcraft_engine::geom::cell::Part::Text(prefix), solidcraft_engine::geom::cell::Part::Field { .. }] if prefix == "Sheet ")
+    );
+}
+
+/// The click that makes a section or a detail view is the tool's own: it never also selects the view
+/// under it, nor opens that view's options. Both tools put themselves away on that click, so the page
+/// asks whether they are in hand before they run, as it asks every other tool. A new detail opens its
+/// own card, as Detail View does once it has placed one.
+#[test]
+fn the_click_that_makes_a_section_or_detail_view_selects_nothing() {
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let views = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().views.len();
+    // A section of the front view (centred on (140, 180), 50 x 10 mm): the line across it, then
+    // the side above the line, clicked on the front view itself.
+    let before = views(&h);
+    assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+    h.frames(2);
+    click_paper(&mut h, 100.0, 180.0);
+    click_paper(&mut h, 180.0, 180.0);
+    click_paper(&mut h, 140.0, 183.0);
+    assert_eq!(views(&h), before + 1, "the section is made");
+    assert!(h.app.session.selection.is_empty(), "the section's last click selects nothing: {:?}", h.app.session.selection);
+    assert!(!crate::drawing_workspace::inspector_visible(&h.app), "nor opens a view's options");
+    // A detail of the front view, placed with a click on the front view too.
+    let before = views(&h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.view.detail.planned"));
+    h.frames(2);
+    click_paper(&mut h, 130.0, 180.0);
+    click_paper(&mut h, 133.0, 180.0);
+    click_paper(&mut h, 150.0, 182.0);
+    assert_eq!(views(&h), before + 1, "the detail is made");
+    assert!(h.app.session.selection.is_empty(), "the detail's last click selects nothing: {:?}", h.app.session.selection);
+    let card = crate::drawing_workspace::inspector_title(&h.app);
+    assert_eq!(card, tr!("ui.drawing_detail.edit_title"), "the new detail's own card, not the front view's Edit View");
+}
+
 /// A note saved before alignments keeps its layout in the Notes tool's panel: its own entry is selected
 /// and OK changes nothing; choosing Centre is per-line centring (`centre`), a different layout, and only
 /// then does the edit set it. A note with an alignment has no such entry.
@@ -564,7 +654,7 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     assert_eq!(picked(&h), [dimension], "the right-click selects the dimension under it");
     let rows = labels(&h);
     assert_eq!(&rows[..2], ["Edit Text", "Delete"], "{rows:?}");
-    for row in ["Base View", "Dimension", "Center Mark", "Note", "Undo", "Redo"] {
+    for row in ["Base View", "Dimension", "Center Mark", "Center Line", "Note", "Undo", "Redo"] {
         assert!(rows.iter().any(|label| label == row), "{row} is offered: {rows:?}");
     }
     let undo = h.app.session.undo.len();
@@ -586,10 +676,20 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     h.step(&json!({"click": screen(140.0, 180.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = labels(&h);
-    assert_eq!(&rows[..6], ["Edit View", "Rename", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{rows:?}");
+    assert_eq!(
+        &rows[..7],
+        ["Edit View", "Rename", "Projected View", "Section View", "Move View to Sheet", "Copy View to Sheet", "Delete"],
+        "{rows:?}"
+    );
     crate::context_menu::pick(&mut h.app, "Edit View").unwrap();
     h.frames(3);
     assert!(crate::drawing_workspace::inspector_visible(&h.app), "Edit opens the view's options, as a double-click does");
+    crate::drawing_workspace::close_panel(&mut h.app);
+    h.step(&json!({"click": screen(140.0, 180.0), "button": "right"})).unwrap();
+    h.frames(3);
+    crate::context_menu::pick(&mut h.app, "Section View").unwrap();
+    h.frames(3);
+    assert!(crate::drawing_workspace::placing_section(&h.app), "Section View opens the Section tool");
     crate::drawing_workspace::close_panel(&mut h.app);
 
     // The menu's tools start as their ribbon buttons do. With a tool in hand a right-click puts
@@ -612,11 +712,29 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     h.step(&json!({"click": screen(300.0, 60.0), "button": "right"})).unwrap();
     h.frames(3);
     assert!(!crate::drawing_workspace::placing_centre_mark(&h.app));
+    h.step(&json!({"click": screen(300.0, 60.0), "button": "right"})).unwrap();
+    h.frames(3);
+    crate::context_menu::pick(&mut h.app, "Center Line").unwrap();
+    h.frames(3);
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "the menu's Center Line starts the tool");
+    h.step(&json!({"click": screen(300.0, 60.0), "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(!crate::drawing_workspace::placing_centre_line(&h.app));
 
     // `ui.menu` at a point opens the same menu on what is there.
     h.call("ui.menu", json!({"x": screen(140.0, 180.0)[0], "y": screen(140.0, 180.0)[1]}));
     h.frames(4);
     assert_eq!(labels(&h).first().map(String::as_str), Some("Edit View"));
+    h.call("ui.menu", json!({"close": true}));
+
+    // A turned view's Section View is shown but off: its cutting line isn't drawn on turned paper yet.
+    let turned = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [300, 120]})).unwrap();
+    h.app.run("drawing.view.edit", json!({"view": turned["view"], "set": {"rotation": 90}})).unwrap();
+    settle(&mut h);
+    h.step(&json!({"click": screen(300.0, 120.0), "button": "right"})).unwrap();
+    h.frames(3);
+    assert_eq!(labels(&h).first().map(String::as_str), Some("Edit View"), "the turned view is under the pointer");
+    assert_eq!(crate::context_menu::pick(&mut h.app, "Section View").unwrap_err(), "`Section View` is disabled");
     h.call("ui.menu", json!({"close": true}));
 }
 
@@ -668,8 +786,12 @@ fn the_sheet_menu_moves_a_view_to_another_sheet_in_one_undo_step() {
     h.frames(3);
     let rows = crate::context_menu::describe(&h.app)["items"].as_array().cloned().unwrap_or_default();
     let labels: Vec<&str> = rows.iter().filter_map(|row| row["label"].as_str()).collect();
-    assert_eq!(&labels[..6], ["Edit View", "Rename", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{labels:?}");
-    let sheets: Vec<&str> = rows[3]["children"].as_array().into_iter().flatten().filter_map(|row| row["label"].as_str()).collect();
+    assert_eq!(
+        &labels[..7],
+        ["Edit View", "Rename", "Projected View", "Section View", "Move View to Sheet", "Copy View to Sheet", "Delete"],
+        "{labels:?}"
+    );
+    let sheets: Vec<&str> = rows[4]["children"].as_array().into_iter().flatten().filter_map(|row| row["label"].as_str()).collect();
     assert_eq!(sheets, ["Sheet 1", "Detail"], "a row per sheet");
     let undo = h.app.session.undo.len();
     // Move's flyout is listed before Copy's, so its Detail is the one picked.
@@ -2265,7 +2387,7 @@ fn dimension_tool_says_why_it_cannot_place_before_the_click() {
     h.step(&json!({"move": [paper.left() + paper.width() * 140.0 / 420.0, paper.bottom() - paper.height() * 190.0 / 297.0]})).unwrap();
     h.frames(2);
     let why = refusal(&h.app).map(str::to_owned).unwrap_or_default();
-    assert!(why.contains("past one of them") && !why.contains("drawing.dimension.add"), "{why:?}");
+    assert!(why.contains("Place it past an end") && !why.contains("drawing.dimension.add"), "{why:?}");
     // Past the left end it places, and the reason is gone.
     h.step(&json!({"move": [paper.left() + paper.width() * 100.0 / 420.0, paper.bottom() - paper.height() * 180.0 / 297.0]})).unwrap();
     h.frames(2);
@@ -2285,6 +2407,156 @@ fn dimension_tool_escape_drops_picks_then_the_tool() {
     assert!(crate::drawing_workspace::placing_dimension(&h.app), "the tool stays on");
     h.step(&json!({"key": "Escape"})).unwrap();
     assert!(!crate::drawing_workspace::placing_dimension(&h.app));
+}
+
+/// The plate with four Ø3 holes on a 12 mm circle about its middle, seen face on in the front view
+/// and in a second front view below it, at (140, 80). On paper (1:2) the front view's hole centres
+/// are 3 mm from (140, 180), each rim a circle of radius 0.75: [`RIMS`] are a point on each. The
+/// Center Line tool is on.
+fn bolt_circle_plate() -> (Harness, String) {
+    let (mut h, front) = plate_sheet();
+    crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+    for (i, (x, z)) in [(56, 10), (50, 16), (44, 10), (50, 4)].into_iter().enumerate() {
+        let cut = json!({"radius": 1.5, "height": 100, "base": [x, -10, z], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": format!("Hole {i}")});
+        h.app.run("solid.cylinder", cut).unwrap();
+    }
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 80]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    (h, front)
+}
+
+/// A point on each front-view hole's rim, on paper, as [`bolt_circle_plate`] lays them out.
+const RIMS: [(f32, f32); 4] = [(143.75, 180.0), (140.75, 183.0), (137.75, 180.0), (140.75, 177.0)];
+
+/// The open drawing's centre marks, lines and circles, counted.
+fn centre_records(h: &Harness) -> (usize, usize, usize) {
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    (drawing.centre_marks.len(), drawing.centre_lines.len(), drawing.centre_circles.len())
+}
+
+/// Four holes picked in one view make one pitch circle on OK, in one undo step, and the tool stays
+/// in hand for the next holes.
+#[test]
+fn centre_line_tool_makes_a_pitch_circle_from_four_picked_holes() {
+    use crate::drawing_workspace::centre_line::{apply, picked, result};
+    let (mut h, _) = bolt_circle_plate();
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app));
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    assert_eq!(picked(&h.app), 4, "each click picks a hole");
+    assert_eq!(result(&h.app).as_deref(), Some("4 holes: a pitch circle through them."));
+    assert_eq!(centre_records(&h), (0, 0, 0), "picking adds nothing yet");
+    apply(&mut h.app);
+    h.frames(2);
+    assert_eq!(centre_records(&h), (0, 0, 1), "OK adds one pitch circle");
+    assert_eq!(picked(&h.app), 0, "and the tool starts again");
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "still in hand");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes it all back");
+}
+
+/// Enter with the sheet taking keys is the Center Line tool's OK (#19942's hands-on check): with one
+/// hole picked it does nothing; with four it adds the pitch circle in one undo step, and the tool
+/// starts again, still in hand.
+#[test]
+fn centre_line_tool_enter_on_the_sheet_is_ok() {
+    use crate::drawing_workspace::centre_line::picked;
+    let (mut h, _) = bolt_circle_plate();
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!((centre_records(&h), picked(&h.app)), ((0, 0, 0), 1), "one hole: Enter adds nothing and keeps the pick");
+    for (x, y) in &RIMS[1..] {
+        h.frames(30);
+        click_paper(&mut h, *x, *y);
+    }
+    assert_eq!(picked(&h.app), 4);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!(centre_records(&h), (0, 0, 1), "Enter adds the pitch circle, as OK does");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert_eq!(picked(&h.app), 0, "the tool starts again");
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "still in hand");
+}
+
+/// Two holes make a centre mark on each and one centre line between their centres, in one undo
+/// step (#19942). One hole makes nothing. A click on a picked hole drops it (a double-click picks it
+/// once), and a hole in another view is not taken.
+#[test]
+fn centre_line_tool_joins_two_holes_and_drops_a_hole_clicked_again() {
+    use crate::drawing_workspace::centre_line::{apply, picked, result};
+    let (mut h, front) = bolt_circle_plate();
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    assert_eq!(picked(&h.app), 1, "the second click of a double-click is not the tool's, as in the Dimension tool");
+    // Wait out the double-click time.
+    h.frames(30);
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    assert_eq!(picked(&h.app), 0, "a second click on a hole drops it");
+    h.frames(30);
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1 - 100.0);
+    assert_eq!(picked(&h.app), 1, "the same hole in the view below is not taken");
+    assert_eq!(result(&h.app).as_deref(), Some("1 hole: pick another for a center line."));
+    apply(&mut h.app);
+    assert_eq!(centre_records(&h), (0, 0, 0), "one hole makes nothing");
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    assert_eq!(result(&h.app).as_deref(), Some("2 holes: a center mark on each and a center line between them."));
+    apply(&mut h.app);
+    assert_eq!(centre_records(&h), (2, 1, 0), "two holes: a mark on each and one centre line");
+    let line = h.app.session.drawing("drawing.inspect").unwrap().centre_lines[0].id;
+    let read = h.app.run("drawing.center_line.inspect", json!({"line": solidcraft_engine::doc::ids::encode(line)})).unwrap();
+    assert_eq!(read["view"], json!(front), "on the front view: {read}");
+    assert_eq!(read["status"], json!("ok"), "both ends name a hole's centre: {read}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes the marks and the line back");
+}
+
+/// Picks stand only for the sheet and design revision they were made on: after an undo or on
+/// another sheet, OK makes nothing from them. A refusal is cleared by the next OK that works.
+#[test]
+fn centre_line_tool_drops_stale_picks_and_clears_an_old_refusal() {
+    use crate::drawing_workspace::centre_line::{apply, picked, result, set_overshoot};
+    let (mut h, _) = bolt_circle_plate();
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    assert_eq!(picked(&h.app), 2);
+    // An edit and its undo that leave the views where they are, so the rims below are where they were.
+    h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    apply(&mut h.app);
+    assert_eq!((picked(&h.app), centre_records(&h)), (0, (0, 0, 0)), "picks from before the undo make nothing");
+
+    h.frames(30);
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    set_overshoot(&mut h.app, "-1 mm");
+    apply(&mut h.app);
+    let refused = result(&h.app).unwrap_or_default();
+    assert_eq!((picked(&h.app), centre_records(&h)), (2, (0, 0, 0)), "a refusal keeps the picks: {refused}");
+    set_overshoot(&mut h.app, "2 mm");
+    apply(&mut h.app);
+    assert_eq!(centre_records(&h), (2, 1, 0));
+    assert_eq!(result(&h.app).as_deref(), Some("No holes picked yet."), "the old refusal is gone");
+}
+
+/// Esc drops the tool's picks first and keeps the tool, as in a sketch; the next Esc leaves it.
+#[test]
+fn centre_line_tool_escape_drops_picks_then_the_tool() {
+    use crate::drawing_workspace::centre_line::picked;
+    let (mut h, _) = bolt_circle_plate();
+    click_paper(&mut h, RIMS[1].0, RIMS[1].1);
+    assert_eq!(picked(&h.app), 1);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert_eq!(picked(&h.app), 0);
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "the tool stays on");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(!crate::drawing_workspace::placing_centre_line(&h.app));
 }
 
 /// A plate 100 × 80 × 20 mm in component Part, placed once, seen face on in a 1:2 front view centred
@@ -2687,9 +2959,9 @@ fn dimension_tool_enter_where_it_cannot_place_adds_nothing_and_says_why() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
     assert_eq!(picked_shapes(&h.app).len(), 2, "the picks stay");
     let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
-    assert!(status.contains("past one of them"), "{status}");
+    assert!(status.contains("Place it past an end"), "{status}");
     // The message log holds the reason once: `run` reports it, and nothing writes it again.
-    let logged: u32 = h.app.messages.iter().filter(|m| m.text.contains("past one of them")).map(|m| m.count).sum();
+    let logged: u32 = h.app.messages.iter().filter(|m| m.text.contains("Place it past an end")).map(|m| m.count).sum();
     assert_eq!(logged, 1, "the reason is logged once");
 }
 
@@ -3200,6 +3472,21 @@ fn a_note_previews_exactly_as_it_is_placed() {
     assert_eq!(drawn_items(shown), drawn_items(&drawn_group(&mut h, id)), "the preview is what was placed");
 }
 
+/// A note on an edge of a view previews as it will be placed (#4896): its leader, its arrowhead on the
+/// plate's bottom front edge's middle and its text, item for item the group the window's sheet draws
+/// once it is, its place from the view's centre.
+#[test]
+fn an_edge_note_previews_exactly_as_it_is_placed() {
+    let (mut h, front) = plate_sheet();
+    let params = json!({"anchor": {"edge": {"view": front, "edge": [50, 0, 0]}}, "at": [40, 30], "content": "DEBURR", "align": "centre"});
+    let preview = solidcraft_engine::drawing_scene::note_preview_scene(&h.app.session, &params).unwrap();
+    let [shown] = &preview.groups[..] else { panic!("one group: {:?}", preview.groups.len()) };
+    assert!(shown.items.iter().any(|item| matches!(item, Item::Fill { .. })), "it has its arrowhead: {}", drawn_items(shown));
+    let added = h.app.run("drawing.note.add", params).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(added["note"].as_str().unwrap()).unwrap();
+    assert_eq!(drawn_items(shown), drawn_items(&drawn_group(&mut h, id)), "the preview is what was placed");
+}
+
 /// The plate sheet with two revision rows: the harness and the rows' ids, the oldest first.
 fn revised_sheet() -> (Harness, [u64; 2]) {
     let (mut h, _) = plate_sheet();
@@ -3544,21 +3831,6 @@ fn a_revision_tag_previews_exactly_as_it_is_placed() {
         let id = solidcraft_engine::doc::ids::decode(added["tag"].as_str().unwrap()).unwrap();
         assert_eq!(drawn_items(shown), drawn_items(&drawn_group(&mut h, id)), "the preview is what was placed: {typed}");
     }
-}
-
-/// A note on an edge of a view previews as it will be placed (#4896): its leader, its arrowhead on the
-/// plate's bottom front edge's middle and its text, item for item the group the window's sheet draws
-/// once it is, its place from the view's centre.
-#[test]
-fn an_edge_note_previews_exactly_as_it_is_placed() {
-    let (mut h, front) = plate_sheet();
-    let params = json!({"anchor": {"edge": {"view": front, "edge": [50, 0, 0]}}, "at": [40, 30], "content": "DEBURR", "align": "centre"});
-    let preview = solidcraft_engine::drawing_scene::note_preview_scene(&h.app.session, &params).unwrap();
-    let [shown] = &preview.groups[..] else { panic!("one group: {:?}", preview.groups.len()) };
-    assert!(shown.items.iter().any(|item| matches!(item, Item::Fill { .. })), "it has its arrowhead: {}", drawn_items(shown));
-    let added = h.app.run("drawing.note.add", params).unwrap();
-    let id = solidcraft_engine::doc::ids::decode(added["note"].as_str().unwrap()).unwrap();
-    assert_eq!(drawn_items(shown), drawn_items(&drawn_group(&mut h, id)), "the preview is what was placed");
 }
 
 /// Frames until no view or dimension is waiting to be drawn.
@@ -4316,7 +4588,16 @@ fn each_kind_of_line_is_painted_in_its_colour() {
     let clips = vec![(1, Clip::Rect { min: Vec2::new(0.0, 0.0), max: Vec2::new(55.0, 100.0) })];
     let scene = Scene { size_mm: Vec2::new(100.0, 100.0), groups, fonts: Vec::new(), clips };
     let marks = Marks::of(&scene, 1, 0.01);
-    let roles: Vec<(u64, LineRole)> = marks.groups.iter().flat_map(|group| group.roles.iter().map(|role| (group.owner, *role))).collect();
+    let roles: Vec<(u64, LineRole)> = marks
+        .groups
+        .iter()
+        .flat_map(|group| {
+            group.roles.iter().zip(&group.marks).flat_map(|(role, mark)| {
+                let count = if let Mark::Dashed { stroke, .. } = mark { stroke.ordinary.len() } else { 1 };
+                std::iter::repeat_n((group.owner, *role), count)
+            })
+        })
+        .collect();
     let dashes = roles.iter().filter(|(owner, role)| *owner == 1 && *role == LineRole::Hidden).count();
     assert!(dashes > 5, "the hidden line's dashes, cut at the clip: {roles:?}");
     assert_eq!(roles.iter().filter(|(owner, _)| *owner == 1).count(), dashes + 1, "and the visible line: {roles:?}");
@@ -4354,6 +4635,15 @@ fn square(at: Vec2, side: f64) -> Loop2 {
     Loop2 { segs: (0..4).map(|i| Seg2::Line { a: p[i], b: p[(i + 1) % 4] }).collect() }
 }
 
+/// The same ordinary-width runs as before: a cached pattern stores its original
+/// runs together, while a solid mark stores one. Their geometric expectations stay unchanged.
+fn ordinary_line_runs(mark: &Mark) -> Box<dyn Iterator<Item = &Vec<Vec2>> + '_> {
+    match mark {
+        Mark::Line { points, .. } => Box::new(std::iter::once(points)),
+        Mark::Dashed { stroke, .. } => Box::new(stroke.ordinary.iter().map(|run| &run.points)),
+        _ => Box::new(std::iter::empty()),
+    }
+}
 /// A stroke, a dashed stroke, an arc and a fill with a hole each become what they are: the dashes
 /// at their lengths, the arc within the tolerance, the fill's triangles its area.
 #[test]
@@ -4382,7 +4672,7 @@ fn marks_draw_each_item_of_the_scene() {
     };
     let marks = Marks::of(&scene, 7, 0.01);
     assert!(marks.error.is_none(), "{:?}", marks.error);
-    let lines: Vec<&Vec<Vec2>> = marks.iter().filter_map(|m| if let Mark::Line { points, .. } = m { Some(points) } else { None }).collect();
+    let lines: Vec<&Vec<Vec2>> = marks.iter().flat_map(ordinary_line_runs).collect();
     assert_eq!(lines.len(), 1 + 3 + 1, "the line, three dashes, the arc");
     // Each 5 mm dash is drawn 0.35 mm shorter about its middle, so its round caps end it at 5 mm:
     // from 0.175 + 10k to 4.825 + 10k.
@@ -4505,8 +4795,7 @@ fn a_chain_line_keeps_its_dots_under_round_caps() {
     };
     let marks = Marks::of(&scene, 7, 0.01);
     assert!(marks.error.is_none(), "{:?}", marks.error);
-    let ends: Vec<(f64, f64)> =
-        marks.iter().filter_map(|m| if let Mark::Line { points, .. } = m { Some((points.first()?.x, points.last()?.x)) } else { None }).collect();
+    let ends: Vec<(f64, f64)> = marks.iter().flat_map(ordinary_line_runs).filter_map(|points| Some((points.first()?.x, points.last()?.x))).collect();
     let expected = [(0.25, 11.75), (13.75, 13.75), (15.75, 27.25), (29.25, 29.25)];
     assert!(ends.len() == expected.len() && ends.iter().zip(expected).all(|(a, b)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9), "{ends:?}");
 }
@@ -4529,8 +4818,7 @@ fn a_dotted_line_starts_on_its_dot() {
     };
     let marks = Marks::of(&scene, 7, 0.01);
     assert!(marks.error.is_none(), "{:?}", marks.error);
-    let ends: Vec<(f64, f64)> =
-        marks.iter().filter_map(|m| if let Mark::Line { points, .. } = m { Some((points.first()?.x, points.last()?.x)) } else { None }).collect();
+    let ends: Vec<(f64, f64)> = marks.iter().flat_map(ordinary_line_runs).filter_map(|points| Some((points.first()?.x, points.last()?.x))).collect();
     assert_eq!(ends, [(0.0, 0.0), (2.0, 2.0)]);
 }
 
@@ -4551,7 +4839,7 @@ fn the_plate_sheet_draws_its_lines_and_text() {
     let paper = Aabb2 { min: Vec2::ZERO, max: Vec2::new(420.0, 297.0) }.inflated(1.0);
     for m in marks.iter() {
         let b = match m {
-            Mark::Line { bounds, .. } | Mark::Fill { bounds, .. } => bounds,
+            Mark::Line { bounds, .. } | Mark::Dashed { bounds, .. } | Mark::Fill { bounds, .. } => bounds,
             Mark::Picture { rect, .. } => rect,
         };
         assert!(paper.contains(b.min) && paper.contains(b.max), "{b:?}");
@@ -5640,7 +5928,11 @@ fn right_click_on_a_line_hides_its_body_in_that_view() {
     h.step(&json!({"click": on_screen(140.0, 150.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = menu_labels(&h);
-    assert_eq!(&rows[..6], ["Edit View", "Rename", "Projected View", "Move View to Sheet", "Copy View to Sheet", "Delete"], "{rows:?}");
+    assert_eq!(
+        &rows[..7],
+        ["Edit View", "Rename", "Projected View", "Section View", "Move View to Sheet", "Copy View to Sheet", "Delete"],
+        "{rows:?}"
+    );
     h.call("ui.menu", json!({"close": true}));
 
     // On the door's left edge.
@@ -5648,8 +5940,8 @@ fn right_click_on_a_line_hides_its_body_in_that_view() {
     h.frames(3);
     let rows = menu_labels(&h);
     assert_eq!(
-        &rows[..7],
-        ["Edit View", "Rename", "Projected View", "Hide in This View", "Move View to Sheet", "Copy View to Sheet", "Delete"],
+        &rows[..8],
+        ["Edit View", "Rename", "Projected View", "Section View", "Hide in This View", "Move View to Sheet", "Copy View to Sheet", "Delete"],
         "{rows:?}"
     );
     let undo = h.app.session.undo.len();
@@ -6358,4 +6650,142 @@ fn balloon_tip_respects_drawn_flag_and_group_drag() {
         None,
         "Reset Arrow Tip clears manual tip from balloon circle right-click"
     );
+}
+
+/// The ordinary [3,0.75] hidden pattern has a 4.5 px period at 1.2 physical px/mm.
+/// Its 0.9 px gap must remain 0.9 px after the 0.25 mm stroke is widened from 0.3 to
+/// one pixel. Compensating for only 0.25 mm leaves 0.2 px instead.
+#[test]
+fn pixel_floor_preserves_native_dash_gaps_within_an_octave_and_at_hidpi() {
+    fn caps(shape: &egui::Shape, out: &mut Vec<(Pos2, f32)>) {
+        match shape {
+            egui::Shape::Circle(circle) => out.push((circle.center, circle.radius)),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| caps(shape, out)),
+            _ => {}
+        }
+    }
+    let center = Vec2::new(40.0, 40.0);
+    let arc = Seg2::Arc { center, radius: 20.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 };
+    let points: Vec<_> = (0..=2912).map(|i| arc.point_at(f64::from(i) / 2912.0)).collect();
+    let chords: Vec<_> = points.windows(2).map(|pair| Seg2::Line { a: pair[0], b: pair[1] }).collect();
+    let paths = [vec![Seg2::Line { a: Vec2::new(10.0, 40.0), b: Vec2::new(50.0, 40.0) }], vec![arc], chords];
+    for path in paths {
+        let scene = Scene::new(
+            Vec2::new(100.0, 100.0),
+            vec![Group {
+                object: 1,
+                kind: ObjectKind::View,
+                items: vec![Item::Stroke {
+                    path,
+                    closed: false,
+                    width_mm: 0.25,
+                    pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 0.0 }),
+                }],
+            }],
+        );
+        let marks = Marks::of(&scene, 1, 0.0001);
+        assert!(marks.error.is_none());
+        let Mark::Dashed { stroke, .. } = marks.iter().next().unwrap() else { panic!("expected a patterned mark") };
+        let original = stroke.points.as_ptr();
+        // 1.1 and 1.2 physical px/mm have the same flattening octave; switching
+        // only device scale must still update the exact cap-width cache.
+        assert_eq!((0.2_f64 / 1.1).det_log2().floor(), (0.2_f64 / 1.2).det_log2().floor());
+        for (scale, ppp) in [(1.2, 1.0_f32), (1.1, 1.0), (0.6, 2.0), (1.2, 2.0), (10.0, 1.0)] {
+            let at = OnScreen { centre: pos2(20.0, 900.0), target: Vec2::ZERO, scale };
+            let visible = Aabb2 { min: Vec2::ZERO, max: scene.size_mm };
+            let ctx = egui::Context::default();
+            let mut ends = Vec::new();
+            for shape in marks.ink_shapes(&at, visible, [Color32::BLACK; 5], ppp, None, false) {
+                caps(&shape, &mut ends);
+            }
+            assert!(ends.len() >= 4);
+            let gap = (ends[1].0.distance(ends[2].0) - ends[1].1 - ends[2].1) * ppp;
+            let expected = 0.75 * scale * f64::from(ppp);
+            assert!((f64::from(gap) - expected).abs() < 0.02, "scale={scale}, ppp={ppp}, gap={gap}, expected={expected}");
+            let width = ends[0].1 * 2.0 * ppp;
+            assert!((f64::from(width) - (0.25 * scale * f64::from(ppp)).max(1.0)).abs() < 1e-5);
+            assert_eq!(stroke.points.as_ptr(), original, "zoom reuses the octave-flattened source");
+            if 0.25 * scale * f64::from(ppp) < 1.0 {
+                let cached = stroke.scaled.borrow().as_ref().unwrap().runs.as_ptr();
+                // Selected/hovered paint must reuse the same runs, too.
+                let _ = frame_on(&ctx, egui::RawInput::default(), |ui| {
+                    marks.paint_lit(ui.painter(), &at, visible, ppp, &PictureTextures::default(), &[], &[1], Color32::RED);
+                });
+                assert_eq!(stroke.scaled.borrow().as_ref().unwrap().runs.as_ptr(), cached);
+            }
+        }
+    }
+}
+
+#[test]
+fn pixel_floor_dash_cache_keeps_short_dots_phase_and_point_limits() {
+    let pattern = Dashes { lengths_mm: vec![0.5, 1.5], phase_mm: 0.25 };
+    let points = vec![Vec2::ZERO, Vec2::new(4.0, 0.0)];
+    let mut budget = MAX_POINTS;
+    let ordinary = dashed(&points, false, &pattern.under_round_caps(0.5), &mut budget).unwrap();
+    let stroke =
+        DashedStroke { points, closed: false, pattern, ordinary: ordinary.into_iter().map(DashRun::new).collect(), scaled: RefCell::new(None) };
+    for width in [1.0, 2.0, 0.5] {
+        let mut budget = MAX_POINTS;
+        let mut dots = Vec::new();
+        stroke.with_runs(0.5, width, &mut budget, |run| dots.push(run.points.clone())).unwrap();
+        assert_eq!(dots, [vec![Vec2::ZERO, Vec2::ZERO], vec![Vec2::new(2.0, 0.0), Vec2::new(2.0, 0.0)]]);
+    }
+    let mut emitted = false;
+    assert!(matches!(stroke.with_runs(0.5, 1.0, &mut 0, |_| emitted = true), Err(Fault::TooMany)));
+    assert!(!emitted, "the point limit is checked before painting any cached runs");
+    assert_eq!(stroke.scaled.borrow().as_ref().unwrap().width_mm, 2.0, "an over-budget replacement is never cached");
+}
+
+#[test]
+fn pixel_floor_dash_cache_culls_each_run_and_keeps_ordinary_paint_on_failure() {
+    fn circle_count(shape: &egui::Shape) -> usize {
+        match shape {
+            egui::Shape::Circle(_) => 1,
+            egui::Shape::Vec(shapes) => shapes.iter().map(circle_count).sum(),
+            _ => 0,
+        }
+    }
+    let scene = Scene::new(
+        Vec2::new(1200.0, 100.0),
+        vec![Group {
+            object: 1,
+            kind: ObjectKind::View,
+            items: vec![Item::Stroke {
+                path: vec![Seg2::Line { a: Vec2::new(0.0, 10.0), b: Vec2::new(1000.0, 10.0) }],
+                closed: false,
+                width_mm: 0.25,
+                pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 0.0 }),
+            }],
+        }],
+    );
+    let marks = Marks::of(&scene, 1, 0.01);
+    let Mark::Dashed { stroke, .. } = marks.iter().next().unwrap() else { panic!("expected a patterned mark") };
+    let at = OnScreen { centre: pos2(20.0, 100.0), target: Vec2::ZERO, scale: 1.2 };
+    let visible = Aabb2 { min: Vec2::new(0.0, 9.0), max: Vec2::new(3.0, 11.0) };
+    let paint = || marks.ink_shapes(&at, visible, [Color32::BLACK; 5], 1.0, None, false).into_iter().map(|shape| circle_count(&shape)).sum::<usize>();
+    assert_eq!(paint(), 2, "only the first dash's two caps are submitted, not every offscreen dash");
+    let busy = stroke.scaled.borrow_mut();
+    assert_eq!(paint(), 2, "a cache failure falls back to the checked ordinary run instead of omitting it");
+    drop(busy);
+}
+
+#[test]
+fn a_view_wholly_in_a_dash_gap_keeps_its_empty_view_selection_fallback() {
+    let scene = Scene::new(
+        Vec2::new(100.0, 100.0),
+        vec![Group {
+            object: 1,
+            kind: ObjectKind::View,
+            items: vec![Item::Stroke {
+                path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(0.25, 0.0) }],
+                closed: false,
+                width_mm: 0.25,
+                pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 3.25 }),
+            }],
+        }],
+    );
+    let marks = Marks::of(&scene, 1, 0.01);
+    assert!(marks.error.is_none());
+    assert!(!marks.draws(1, ObjectKind::View), "no visible dash: selection still uses the view box");
 }

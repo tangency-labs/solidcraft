@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 78;
+const COUNTERS: usize = 81;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -321,6 +321,7 @@ pub struct WorkCounters {
     line_boxes_dropped_across: Cell<u64>,
     contact_stretch_certifications: Cell<u64>,
     uv_trim_builds: Cell<u64>,
+    moved_edges_unproved: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
     fillet_split_face_classifications: Cell<u64>,
@@ -349,6 +350,8 @@ pub struct WorkCounters {
     surface_control_net_weight_passes: Cell<u64>,
     rational_surface_approximation_rounds: Cell<u64>,
     boundary_solve_cache_copies: Cell<u64>,
+    derived_cache_tree_builds: Cell<u64>,
+    face_trim_domains: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -754,6 +757,15 @@ impl WorkCounters {
         self.uv_trim_builds.get()
     }
 
+    /// Moved edges a curved trim extension took on its measured gaps alone
+    /// (`topology::brep::trim_extend::curved`): their distance from the surface could not be
+    /// enclosed (a procedural blend's net only approximates the surface; a surface with no
+    /// net), so nothing bounds it between the points measured. Not the fork's.
+    #[must_use]
+    pub fn moved_edges_unproved(&self) -> u64 {
+        self.moved_edges_unproved.get()
+    }
+
     /// Certified bounds on a new UV trim's distance from its edge
     /// (`topology::edgeuse::p3::trim_deviation_bound`, and its same-parameter form
     /// `trim_same_parameter_deviation_bound` that gates a boolean's carried trims): each
@@ -994,6 +1006,23 @@ impl WorkCounters {
         self.boundary_solve_cache_copies.get()
     }
 
+    /// Builds of the surface decomposition a trimmed surface cache starts from
+    /// (`SmSurfaceCache::BuildTree` for a derived cache): each a pass over the surface's
+    /// whole net, before any face boundary is implanted. One the surface's memo answers
+    /// (`BaseTreeMemo`) is not counted. Not the fork's (#26359).
+    #[must_use]
+    pub fn derived_cache_tree_builds(&self) -> u64 {
+        self.derived_cache_tree_builds.get()
+    }
+
+    /// Face trim domains a fillet's split worked out from the face's trim curves, to classify
+    /// points on the two faces of a split (#6478): a split keeps each face's domain for all
+    /// its classifications, so this grows with the faces split, not with the points.
+    #[must_use]
+    pub fn face_trim_domains(&self) -> u64 {
+        self.face_trim_domains.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1046,6 +1075,7 @@ impl WorkCounters {
         self.seam_tests.set(0);
         self.contact_stretch_certifications.set(0);
         self.uv_trim_builds.set(0);
+        self.moved_edges_unproved.set(0);
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
         self.fillet_split_face_classifications.set(0);
@@ -1074,6 +1104,8 @@ impl WorkCounters {
         self.surface_control_net_weight_passes.set(0);
         self.rational_surface_approximation_rounds.set(0);
         self.boundary_solve_cache_copies.set(0);
+        self.derived_cache_tree_builds.set(0);
+        self.face_trim_domains.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1175,6 +1207,12 @@ impl WorkCounters {
     pub(crate) fn add_uv_trim_build(&self) {
         self.uv_trim_builds
             .set(self.uv_trim_builds.get().saturating_add(1));
+    }
+
+    /// Counts one moved edge taken on its measured gaps alone.
+    pub(crate) fn add_moved_edge_unproved(&self) {
+        self.moved_edges_unproved
+            .set(self.moved_edges_unproved.get().saturating_add(1));
     }
 
     /// Counts one certified bound on a trim's distance from its edge.
@@ -1345,6 +1383,12 @@ impl WorkCounters {
             .set(self.boundary_solve_cache_copies.get().saturating_add(1));
     }
 
+    /// Counts one build of the surface decomposition a trimmed surface cache starts from.
+    pub(crate) fn add_derived_cache_tree_build(&self) {
+        self.derived_cache_tree_builds
+            .set(self.derived_cache_tree_builds.get().saturating_add(1));
+    }
+
     /// Counts `visits` slots and keys visited for a list operand merge's records.
     pub(crate) fn add_merge_record_visits(&self, visits: u64) {
         self.merge_record_visits
@@ -1361,6 +1405,12 @@ impl WorkCounters {
     pub(crate) fn add_face_extreme_control_points(&self, n: u64) {
         self.face_extreme_control_points
             .set(self.face_extreme_control_points.get().saturating_add(n));
+    }
+
+    /// Counts one face trim domain worked out for a split's classifications.
+    pub fn add_face_trim_domain(&self) {
+        self.face_trim_domains
+            .set(self.face_trim_domains.get().saturating_add(1));
     }
 
     /// Counts one evaluation of a mass-property iso-curve integrand.
@@ -1429,6 +1479,7 @@ impl WorkCounters {
             line_boxes_dropped_across,
             contact_stretch_certifications,
             uv_trim_builds,
+            moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
             fillet_split_face_classifications,
@@ -1457,6 +1508,8 @@ impl WorkCounters {
             surface_control_net_weight_passes,
             rational_surface_approximation_rounds,
             boundary_solve_cache_copies,
+            derived_cache_tree_builds,
+            face_trim_domains,
         } = self;
         [
             face_pairs,
@@ -1509,6 +1562,7 @@ impl WorkCounters {
             line_boxes_dropped_across,
             contact_stretch_certifications,
             uv_trim_builds,
+            moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
             fillet_split_face_classifications,
@@ -1537,6 +1591,8 @@ impl WorkCounters {
             surface_control_net_weight_passes,
             rational_surface_approximation_rounds,
             boundary_solve_cache_copies,
+            derived_cache_tree_builds,
+            face_trim_domains,
         ]
     }
 
