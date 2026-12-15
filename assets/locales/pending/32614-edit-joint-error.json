@@ -1,0 +1,26 @@
+{
+  "en": {
+    "joint.pick_side_again": "{joint} is in error. Pick {side} again: {reason}"
+  },
+  "ar": {
+    "joint.pick_side_again": "يوجد خطأ في {joint}. حدد {side} مجددًا: {reason}"
+  },
+  "de": {
+    "joint.pick_side_again": "{joint} ist fehlerhaft. {side} erneut wählen: {reason}"
+  },
+  "he": {
+    "joint.pick_side_again": "יש שגיאה ב-{joint}. יש לבחור שוב את {side}: {reason}"
+  },
+  "ja": {
+    "joint.pick_side_again": "{joint} はエラーです。{side} を再選択してください: {reason}"
+  },
+  "ko": {
+    "joint.pick_side_again": "{joint}에 오류가 있습니다. {side}을(를) 다시 선택하세요: {reason}"
+  },
+  "vi": {
+    "joint.pick_side_again": "{joint} đang bị lỗi. Hãy chọn lại {side}: {reason}"
+  },
+  "zh": {
+    "joint.pick_side_again": "{joint} 出错。请重新选择{side}：{reason}"
+  }
+}
