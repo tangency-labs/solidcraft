@@ -1,6 +1,7 @@
 //! A note drawn from its styled content (#27221, slice 2a): unstyled content draws exactly as plain
 //! text does, and each style changes what it says it changes.
 use solidcraft_doc::drawing::note::Anchor;
+use solidcraft_doc::drawing::rich_content::RichContent;
 use solidcraft_geom::cell::{Content, HAlign, Part};
 use solidcraft_geom::paper::text::TextRun;
 use solidcraft_sketch::{Baseline, List, Paragraph, Rich, Run, RunStyle};
@@ -144,4 +145,51 @@ fn a_bold_run_the_font_cant_set_draws_nothing_and_says_why() {
     let why = on.why.expect("a reason");
     assert!(why.contains("stock") && why.contains("no bold face"), "{why}");
     assert!(on.group.items.is_empty(), "nothing is drawn: {:?}", on.group.items.len());
+}
+
+/// N8: the box a styled note's text takes, which the off-paper warning reads, is the box the sheet
+/// draws round it, not the box its words would take unstyled.
+#[test]
+fn a_styled_notes_text_box_is_the_box_it_draws() {
+    let n = note([100.0, 80.0], Some(3.5), None, None);
+    let big = one_paragraph(vec![("ROUND", RunStyle { size_mm: Some(7.0), ..RunStyle::default() })]);
+    let drawn = note_group_rich(&n, &big, &[Vec2::new(40.0, 40.0)], LINE_MM, &fonts()).layout.text_boxes[0];
+    let b = text_box(&n, &big, &fonts()).expect("a box");
+    let along = |f: fn(&Vec2) -> f64| (drawn.iter().map(f).fold(f64::MAX, f64::min), drawn.iter().map(f).fold(f64::MIN, f64::max));
+    let ((x0, x1), (y0, y1)) = (along(|p| p.x), along(|p| p.y));
+    for (got, want) in [(b.min.x, x0), (b.max.x, x1), (b.min.y, y0), (b.max.y, y1)] {
+        assert!((got - want).abs() < 1e-9, "{b:?} vs x {x0}..{x1}, y {y0}..{y1}");
+    }
+    let plain = text_box(&n, &Rich::plain("ROUND"), &fonts()).expect("a box");
+    assert!(b.max.y - b.min.y > (plain.max.y - plain.min.y) * 1.8, "the 7 mm line makes it taller: {b:?} {plain:?}");
+}
+
+/// N9: a styled note's fields are read run by run, and each run says what its field says in its own
+/// style; a line break in what one says starts the next line in the same paragraph style. An
+/// unstyled note is read whole, as before.
+#[test]
+fn a_styled_notes_fields_are_read_run_by_run() {
+    let bold = RunStyle { bold: true, ..RunStyle::default() };
+    let mut n = note([100.0, 80.0], None, None, None);
+    n.content = RichContent::new(Rich {
+        paragraphs: vec![Paragraph {
+            runs: vec![
+                Run { content: Part::Text("Steel ".into()), style: RunStyle::default() },
+                Run { content: Part::Text("stock".into()), style: bold },
+            ],
+            align: None,
+            list: List::None,
+            indent: 1,
+            line_spacing: 1.5,
+        }],
+    });
+    let contents = note_contents(&n);
+    assert_eq!(contents, vec![Content(vec![Part::Text("Steel ".into())]), Content(vec![Part::Text("stock".into())])]);
+    let text = note_text(&n, vec!["Steel ".into(), "A\nB".into()]);
+    let said: Vec<Vec<(&str, bool)>> = text.paragraphs.iter().map(|p| p.runs.iter().map(|r| (r.content.as_str(), r.style.bold)).collect()).collect();
+    assert_eq!(said, vec![vec![("Steel ", false), ("A", true)], vec![("B", true)]]);
+    assert!(text.paragraphs.iter().all(|p| p.indent == 1 && p.line_spacing == 1.5), "each line keeps its paragraph's style");
+    let plain = note([100.0, 80.0], None, None, None);
+    assert_eq!(note_contents(&plain), vec![plain.content.joined()]);
+    assert_eq!(note_text(&plain, vec!["ROUND\nedge".into()]), Rich::plain("ROUND\nedge"));
 }
