@@ -6628,6 +6628,39 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     assert!(failed.is_empty(), "after an unchanged OK:\n{}", failed.join("\n"));
 }
 
+/// Edit Feature of a surface change made with the root active on a sheet of a moved part: OK on an
+/// unchanged form keeps the saved points, which the command takes where the sheet is shown.
+#[test]
+fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
+    let cases = [
+        ("surface.extend", json!({"body": "Sheet", "edges": [[120, 5, 0]], "distance": 5})),
+        ("surface.untrim", json!({"face": {"body": "Sheet", "point": [102, 2, 0]}, "holes": [[112, 5, 0]], "in_place": true})),
+        ("surface.match", json!({"body": "Next", "faces": [[140, 5, 0]], "target": "Sheet", "edges": [[120, 5, 0]], "order": "g1"})),
+    ];
+    for (command, params) in cases {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        for (name, x) in [("Sheet", 0), ("Next", 30)] {
+            h.app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 10]})).unwrap();
+            if name == "Sheet" {
+                h.app.run("sketch.circle.center", json!({"center": [10, 5], "diameter": 4})).unwrap();
+            }
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": name, "profiles": [0], "body_name": name})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occ(&h.app, "Part"), "space": "world", "translate": [100, 0, 0]})).unwrap();
+        let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        let saved = |app: &SolveApp| serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap();
+        let before = saved(&h.app);
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("{command}: no dialog"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_eq!(saved(&h.app), before, "{command}");
+    }
+}
+
 /// Edit Feature of a pattern or a mirror of bodies made before its part was placed: OK on an
 /// unchanged form pinned the feature to the first placement the shown body name resolves to, so
 /// the part's other placements lost their copies.

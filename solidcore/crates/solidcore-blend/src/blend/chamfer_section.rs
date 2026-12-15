@@ -183,7 +183,13 @@ fn offsets_at(a: &Support, b: &Support, fa: f64, fb: f64, sin_cos: (f64, f64)) -
     }
     let ra = cross(rhs, scale(mb, -1.0)) / det;
     let rb = cross(ma, rhs) / det;
-    if !(ra.is_finite() && rb.is_finite() && ra > 0.0 && rb > 0.0) {
+    // An offset may be negative: the point stands off that face on its far side (a bored
+    // ball's rim chamfered 1 on the ball and 2 down the bore puts it inside the bore), and its
+    // foot there is still the nearest point of the face's circle while the point has not passed
+    // that circle's centre, `1 - kappa r > 0` (always on a straight face, and on one that bends
+    // towards the other face). A positive offset is taken as before.
+    let stands_off = |f: &Support, r: f64| r > 0.0 || (r < 0.0 && 1.0 - f.kappa * r > 0.0);
+    if !(ra.is_finite() && rb.is_finite() && stands_off(a, ra) && stands_off(b, rb)) {
         return Section::NoChamfer(
             "the chamfer's distances fold on the faces' curves: its feet leave the wedge",
         );
@@ -245,8 +251,8 @@ fn chord_at(a: &Support, b: &Support, d: f64) -> Option<f64> {
 /// size along support 1.
 ///
 /// [`Section::NoChamfer`] where the sizes do not fit (an angle's line misses the other face, a
-/// chord longer than the faces allow) or fold (an offset not positive, a setback on the straight
-/// section not positive).
+/// chord longer than the faces allow) or fold (an offset of 0, a negative offset past its face's
+/// centre of curvature, a setback on the straight section not positive).
 ///
 /// # Errors
 ///
@@ -506,21 +512,71 @@ mod tests {
         assert!(close(foot(1).unwrap(), 3.0 * det::asin(0.625)));
     }
 
+    /// An offset may be negative: distances 1 and 0.1 at a wedge of 0.3 pi on straight faces
+    /// stand off at the planar offsets `((0.1 - cos w) / sin w, (1 - 0.1 cos w) / sin w)`, the
+    /// first -0.603 (0.1 < cos(0.3 pi) = 0.588: the point is past the first face), as
+    /// `ChamferDefinition::offsets` signs them. On the bored ball's rim (as below), 1 round the
+    /// ball and 2 down the bore stand 0.188 inside the bore: the point `F_a + r_a m_a` is the
+    /// point `F_b + r_b m_b` with `r_b` negative, and each foot is still its point's nearest on
+    /// its face's circle.
+    #[test]
+    fn an_offset_past_its_face_is_negative() {
+        let w = 0.3 * crate::math::PI;
+        let (s, c) = det::sin_cos(w);
+        let [r1, r2] = fits(w, [0.0, 0.0], ChamferSize::Distances([1.0, 0.1]));
+        assert!(
+            close(r1, (0.1 - c) / s) && close(r2, (1.0 - 0.1 * c) / s),
+            "{r1} {r2}"
+        );
+        assert!(r1 < 0.0);
+        let [ra, rb] = fits(
+            det::acos(0.4),
+            [0.2, 0.0],
+            ChamferSize::Distances([1.0, 2.0]),
+        );
+        // the feet: the chord 1 round the circle of radius 5 from the rim (2, sqrt 21), and
+        // (2, sqrt 21 - 2) on the bore; the point is on the ball's radius through its foot at
+        // the bore foot's height: ra = 5 (1 - z_P / z_Q), rb = rho_Q (1 - ra / 5) - 2
+        let t = det::atan2(21f64.sqrt(), 2.0) - 2.0 * det::asin(0.1);
+        let (sin_t, cos_t) = det::sin_cos(t);
+        let (rho_q, z_q) = (5.0 * cos_t, 5.0 * sin_t);
+        let want_a = 5.0 * (1.0 - (21f64.sqrt() - 2.0) / z_q);
+        let want_b = rho_q * (1.0 - want_a / 5.0) - 2.0;
+        assert!(
+            close(ra, want_a) && close(rb, want_b),
+            "{ra} {rb} against {want_a} {want_b}"
+        );
+        assert!(rb < 0.0);
+    }
+
     /// Sizes the section has no chamfer for are a [`Section::NoChamfer`], not an error: a
     /// chord of 5 at a wedge of 1 between faces that bend away from each other on circles of
-    /// radius 1, whose points are never more than 2 + 2 cos(1/2) = 3.76 apart, and distances 1
-    /// and 0.1 at a wedge of 0.3 pi on straight faces, which fold (0.1 < cos(0.3 pi) = 0.59). A
+    /// radius 1, whose points are never more than 2 + 2 cos(1/2) = 3.76 apart, and distances 3
+    /// and 1 at a bored ball's rim (the ball, radius 5, bending towards the bore by 1/5, at a
+    /// wedge of acos(2/5) to the straight bore). Their feet, 3 round the ball and 1 down the
+    /// bore, stand off at offsets -1.855 from the ball and 3.845 from the bore, whose setbacks on
+    /// the straight section, `(r_b + r_a cos w) / sin w` and `(r_a + r_b cos w) / sin w`, are
+    /// 3.386 and -0.346: the second is behind the edge. Distances 2 and 0.1 at a wedge of
+    /// 0.05 pi, the first face bending towards the second by 1/2 and the second away from the
+    /// first by 2, stand off -2.61 from the second face, past its circle's centre 1/2 behind it:
+    /// the second foot is the farthest point of that circle from the point, not its nearest. A
     /// wedge outside (0, pi) is an error.
     #[test]
     fn sizes_with_no_chamfer_on_the_section_are_not_an_error() {
         let chord = offsets(1.0, [-1.0, -1.0], ChamferSize::Chord(5.0)).unwrap();
         assert!(matches!(chord, Section::NoChamfer(_)), "{chord:?}");
-        let fold = offsets(
-            0.3 * crate::math::PI,
-            [0.0, 0.0],
-            ChamferSize::Distances([1.0, 0.1]),
+        let behind = offsets(
+            det::acos(0.4),
+            [0.2, 0.0],
+            ChamferSize::Distances([3.0, 1.0]),
         );
-        assert!(matches!(fold, Ok(Section::NoChamfer(_))), "{fold:?}");
+        assert!(matches!(behind, Ok(Section::NoChamfer(_))), "{behind:?}");
+        let past = offsets(
+            0.05 * crate::math::PI,
+            [0.5, -2.0],
+            ChamferSize::Distances([2.0, 0.1]),
+        );
+        assert!(matches!(past, Ok(Section::NoChamfer(_))), "{past:?}");
         assert!(offsets(4.0, [0.0, 0.0], ChamferSize::Distances([1.0, 1.0])).is_err());
     }
 }
