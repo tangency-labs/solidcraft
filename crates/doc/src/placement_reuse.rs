@@ -715,6 +715,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             placements,
             components: pat_components,
             occurrences: _,
+            seeds: _,
             join: _,
             blend_copies_together: _,
         } => {
@@ -1038,6 +1039,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::ReplaceFace { .. }
         | FeatureKind::Align { .. }
         | FeatureKind::CellGrid { .. }
+        | FeatureKind::LivingHinge { .. }
         | FeatureKind::TabSlot { .. }
         | FeatureKind::ShaftSpline { .. }
         | FeatureKind::SheetCornerJoin { .. }
