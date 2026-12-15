@@ -144,6 +144,7 @@ pub(crate) const BODY_NAME_KEYS: &[&str] = &[
     "bodies",
     "body",
     "exclude_pairs",
+    "face_bodies",
     "face_body",
     "ignore",
     "keep_body",
