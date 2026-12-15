@@ -36,7 +36,8 @@ pub(super) const ISOMETRIC_ORIENTATIONS: [(NamedView, &str, &str); 4] = [
 ];
 
 const QUARTER_TURNS: [(f64, &str); 4] = [(0.0, "0°"), (90.0, "90°"), (180.0, "180°"), (270.0, "270°")];
-/// The reductions and enlargements of ISO 5455, with 1:4 and 4:1 (#32932).
+/// The reductions and enlargements of ISO 5455, with 1:4 and 4:1 (#32932). After them the list
+/// has one more entry, for a scale typed in.
 const SCALES: [&str; 15] = ["1:200", "1:100", "1:50", "1:20", "1:10", "1:5", "1:4", "1:2", "1:1", "2:1", "4:1", "5:1", "10:1", "20:1", "50:1"];
 /// Where the panel starts: 1:1.
 const FULL_SIZE: usize = 8;
@@ -141,6 +142,8 @@ pub(super) struct Placement {
     orientation: NamedView,
     angle: String,
     scale: usize,
+    /// The scale typed in, used when `scale` is the entry after [`SCALES`].
+    typed_scale: String,
     /// Whether a base view follows its sheet's scale, when the sheet has one; `scale` otherwise.
     as_sheet: bool,
     style: usize,
@@ -164,6 +167,7 @@ impl Placement {
             orientation: NamedView::Front,
             angle: "0".into(),
             scale: FULL_SIZE,
+            typed_scale: String::new(),
             as_sheet: true,
             style: 0,
             parent: None,
@@ -233,18 +237,48 @@ impl Placement {
         self.sheet_scale(drawing).filter(|_| self.as_sheet && self.parent.is_none())
     }
 
-    fn scale(&self, drawing: &Drawing) -> String {
-        match self.followed(drawing) {
-            Some(scale) => scale.to_string(),
-            None => SCALES.get(self.scale).copied().unwrap_or("1:1").to_owned(),
+    /// The scale chosen in the list when the view does not follow its sheet's: the listed one, or
+    /// the one typed in when it reads as a scale (`None` when it does not).
+    fn own_scale(&self) -> Option<String> {
+        match SCALES.get(self.scale) {
+            Some(listed) => Some((*listed).to_owned()),
+            None => self.typed_scale.trim().parse::<Scale>().ok().map(|scale| scale.to_string()),
         }
     }
 
-    /// The Scale choice: on a sheet with a scale, following it comes first.
+    /// The scale a base view is placed at: its sheet's when it follows that, else its own (`None`
+    /// when a typed scale does not read as one: nothing is previewed or placed until it does).
+    fn scale(&self, drawing: &Drawing) -> Option<String> {
+        match self.followed(drawing) {
+            Some(scale) => Some(scale.to_string()),
+            None => self.own_scale(),
+        }
+    }
+
+    /// Stop following the sheet's scale, choose the list's last entry and type `text` as the scale.
+    #[cfg(test)]
+    pub(super) fn type_scale(&mut self, text: &str) {
+        self.as_sheet = false;
+        self.scale = SCALES.len();
+        self.typed_scale = text.to_owned();
+    }
+
+    /// Stop following the sheet's scale and choose a listed scale by its text.
+    #[cfg(test)]
+    pub(super) fn choose_scale(&mut self, listed: &str) -> bool {
+        let found = SCALES.iter().position(|scale| *scale == listed);
+        self.as_sheet = false;
+        self.scale = found.unwrap_or(self.scale);
+        found.is_some()
+    }
+
+    /// The Scale choice: on a sheet with a scale, following it comes first; after the listed
+    /// scales comes one more entry, for a scale typed in (#32932).
     fn scale_field(&mut self, ui: &mut egui::Ui, sheet: Option<Scale>) {
         let as_sheet = sheet.map(|scale| tr!("ui.drawing_panel.scale_as_sheet", scale = &scale.to_string()));
         let first = usize::from(as_sheet.is_some());
-        let labels: Vec<&str> = as_sheet.as_deref().into_iter().chain(SCALES).collect();
+        let other = tr!("ui.drawing_panel.scale_other");
+        let labels: Vec<&str> = as_sheet.as_deref().into_iter().chain(SCALES).chain(std::iter::once(other)).collect();
         let mut chosen = if first == 1 && self.as_sheet { 0 } else { self.scale + first };
         let row = ui_kit::choice_row(ui, tr!("ui.scale"), "base_view_scale", &mut chosen, &labels);
         crate::scenario::publish_handle("drawing:placement:scale", row.rect.right_center() - vec2(12.0, 0.0));
@@ -253,6 +287,13 @@ impl Placement {
         }
         if let Some(scale) = chosen.checked_sub(first) {
             self.scale = scale;
+        }
+        let follows = first == 1 && self.as_sheet;
+        if !follows && self.scale >= SCALES.len() {
+            ui_kit::text_row(ui, tr!("ui.drawing_panel.scale_typed"), &mut self.typed_scale, "1:50");
+            if self.own_scale().is_none() && !self.typed_scale.trim().is_empty() {
+                ui_kit::text(ui, tr!("ui.drawing_panel.scale_unread"), ui_kit::Text::Error("ui.drawing_panel.scale_unread"));
+            }
         }
     }
 
@@ -263,7 +304,7 @@ impl Placement {
     fn target(&self, drawing: &Drawing, cursor: Vec2) -> Option<(Vec2, Option<Beside>, Value)> {
         let Some(parent) = self.parent else {
             let direction = self.direction()?;
-            let mut request = json!({"view":direction,"scale":self.scale(drawing),"visual_style":self.style()});
+            let mut request = json!({"view":direction,"scale":self.scale(drawing)?,"visual_style":self.style()});
             if let Some(path) = &self.source {
                 request["source"] = json!({"occurrences":[path]});
             }
