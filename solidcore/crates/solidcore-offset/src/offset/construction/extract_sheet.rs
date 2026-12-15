@@ -270,6 +270,18 @@ fn thicken_and_extract(
         }
         None => {}
     }
+    // A lamina corner the convention could not solve is built by the vertex graph, the path
+    // before it, whose free segment the convention exists to correct: not joined there, said
+    // with the convention's cause, rather than a joined sheet whose corner went unchecked.
+    if let Some(corner) = raw.vertex_graph_corners.first() {
+        return Err(failed(OffsetFailure::SheetNotJoined {
+            defect: LAMINA_CORNER_UNSOLVED,
+            stage: S2_BUILD,
+            cause: Some(corner.cause.kind()),
+            face: None,
+            edge: None,
+        }));
+    }
     let report = raw
         .verify_closed(k)
         .map_err(|e| not_joined(S2_CHECK, None, e))?;
@@ -326,6 +338,10 @@ const S2_CHECK: &str = "the closedness check (S2)";
 const S3: &str = "the arrangement (S3)";
 const S4: &str = "the winding labels (S4)";
 const EXTRACTION: &str = "the extraction";
+
+/// What [`OffsetFailure::SheetNotJoined`] says of a lamina corner the convention could not
+/// solve ([`super::mitres::VertexGraphCorner`]).
+const LAMINA_CORNER_UNSOLVED: &str = "a free corner the lamina convention could not solve";
 
 /// What [`OffsetFailure::SheetNotJoined`] says of an edge of a face whose neighbours' mitres
 /// meet past it, the face keeping some of itself ([`turned_over`]).

@@ -286,6 +286,7 @@ impl std::fmt::Display for OffsetKeptApart {
             "EndpointMismatch" => Some("an edge does not reach its corner"),
             defect if defect.contains("collapsed") => Some("a face closes to nothing there"),
             defect if defect.contains("turns over") => Some("the neighbouring faces' offsets meet past that edge"),
+            defect if defect.contains("lamina convention") => Some("a corner at a free edge could not be solved"),
             _ => None,
         };
         let stage = self.stage.as_deref().unwrap_or("the construction");
