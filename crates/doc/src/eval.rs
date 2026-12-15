@@ -11528,6 +11528,7 @@ impl Model {
                                             if let crate::DocError::RefusedFaces { faces, .. } = &e {
                                                 refused_faces = Some(Arc::new((**faces).clone()));
                                             }
+                                            let e = crate::parting_draft::name_body_choices(eval_doc, f, &next, e);
                                             kernel::KernelError::Failed(e.in_feature(&f.name).to_string())
                                         }
                                     })?;
