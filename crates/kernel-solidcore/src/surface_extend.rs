@@ -1162,9 +1162,22 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode, measure: 
 /// solidcore-ops' note on the extension of the edge picked at `at`, as the adapter says it.
 fn said(n: solidcraft_smlib::trim::ExtendNote, at: Vec3) -> Option<ExtendNote> {
     match n {
-        solidcraft_smlib::trim::ExtendNote::MiddleOnly { uniform_up_to } => Some(ExtendNote::MiddleOnly { at, uniform_up_to }),
+        solidcraft_smlib::trim::ExtendNote::MiddleOnly { uniform_up_to, why } => {
+            Some(ExtendNote::MiddleOnly { at, uniform_up_to, why: offset_refusal(&why) })
+        }
         // a note this adapter does not say yet
         _ => None,
+    }
+}
+
+/// Why the edge's offset across the surface was not built, in words: the kernel's own reason
+/// where it gives one (the offset folds over itself, leaves the surface, …).
+fn offset_refusal(why: &solidcore_ops::Error) -> String {
+    match why {
+        solidcore_ops::Error::Refused { reason, .. } => (*reason).to_string(),
+        solidcore_ops::Error::Unsupported(what) | solidcore_ops::Error::Unported(what) => format!("not supported yet: {what}"),
+        solidcore_ops::Error::TooFar { .. } => "the edge's offset across the surface does not reach that far".into(),
+        e => e.to_string(),
     }
 }
 

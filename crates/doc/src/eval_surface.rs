@@ -2357,8 +2357,8 @@ fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
     // Shown to a thousandth of a mm, without a minus sign on a value that rounds to zero.
     let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
     match n {
-        kernel::ExtendNote::MiddleOnly { at, uniform_up_to } => {
-            let said = format!("the edge at [{}, {}, {}] is extended {} mm at its middle only", mm(at.x), mm(at.y), mm(at.z), mm(d));
+        kernel::ExtendNote::MiddleOnly { at, uniform_up_to, why } => {
+            let said = format!("the edge at [{}, {}, {}] is extended {} mm at its middle only ({why})", mm(at.x), mm(at.y), mm(at.z), mm(d));
             Some(match uniform_up_to {
                 Some(up_to) => format!("{said}: the surface can be extended the same distance all along that edge up to {} mm", mm(*up_to)),
                 None => format!("{said}: the surface can't be extended {} mm all along that edge", mm(d)),
@@ -2377,17 +2377,20 @@ mod tests {
     #[test]
     fn an_extension_met_at_the_middle_only_says_so() {
         let at = Vec3::new(30.0, 120.0, -0.0001);
-        let named = kernel::ExtendNote::MiddleOnly { at, uniform_up_to: Some(12.3456) };
+        let why = "the edge's offset across the surface folds over itself".to_string();
+        let named = kernel::ExtendNote::MiddleOnly { at, uniform_up_to: Some(12.3456), why: why.clone() };
         assert_eq!(
             middle_only(&named, 20.1 + 0.2).as_deref(),
             Some(
-                "the edge at [30, 120, 0] is extended 20.3 mm at its middle only: the surface can be extended the same distance all along that edge up to 12.346 mm"
+                "the edge at [30, 120, 0] is extended 20.3 mm at its middle only (the edge's offset across the surface folds over itself): the surface can be extended the same distance all along that edge up to 12.346 mm"
             )
         );
-        let unnamed = kernel::ExtendNote::MiddleOnly { at, uniform_up_to: None };
+        let unnamed = kernel::ExtendNote::MiddleOnly { at, uniform_up_to: None, why };
         assert_eq!(
             middle_only(&unnamed, 20.0).as_deref(),
-            Some("the edge at [30, 120, 0] is extended 20 mm at its middle only: the surface can't be extended 20 mm all along that edge")
+            Some(
+                "the edge at [30, 120, 0] is extended 20 mm at its middle only (the edge's offset across the surface folds over itself): the surface can't be extended 20 mm all along that edge"
+            )
         );
         // after a warning already said, not over it
         let mut warning = Some("earlier".to_string());

@@ -104,7 +104,7 @@ pub enum Measure {
 }
 
 /// What a caller may want to say about an extension that built ([`extend_sheet_measured`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ExtendNote {
     /// Asked [`Measure::AllAlong`], the distance is met at the middle of the side only: the
@@ -114,6 +114,9 @@ pub enum ExtendNote {
     MiddleOnly {
         /// The longest distance the offset route names that it builds, where it names one.
         uniform_up_to: Option<f64>,
+        /// Why the offset route did not build: its refusal or failure, typed as it was, so the
+        /// reason is kept although the extension builds.
+        why: Error,
     },
 }
 
@@ -500,9 +503,9 @@ fn one_face(
 /// Where that is not built (its offset folds over itself or leaves the surface, the surface
 /// cannot be continued under it, any other refusal or failure of that route but a
 /// cancellation), the surface grows past the side as [`Measure::AtMiddle`] has it
-/// ([`surface_grown`]), with [`ExtendNote::MiddleOnly`] (but for a distance no farther than the
-/// body's tolerance, along which the two cannot differ by more than it), or is refused as that
-/// is: what builds measured at the middle builds here.
+/// ([`surface_grown`]), with [`ExtendNote::MiddleOnly`] keeping that route's refusal (but for a
+/// distance no farther than the body's tolerance, along which the two cannot differ by more
+/// than it), or is refused as that is: what builds measured at the middle builds here.
 #[allow(clippy::too_many_arguments)]
 fn all_along(
     k: &mut Kernel,
@@ -515,15 +518,25 @@ fn all_along(
     how: Continuity,
     distance: f64,
 ) -> solidcore::Result<Result<(Brep, Option<ExtendNote>)>> {
-    let note = match curved_trim_grown(k, b, f, picked, how, distance) {
+    // The offset route is tried first and the box route kept where it does not build: a case
+    // that built on main (measured at the middle) must still build. Which route builds is not
+    // known before trying (a fold, a surface that cannot be continued under the trim, a
+    // geodesic that does not settle); its refusal is kept in the note, typed, not dropped.
+    let why = match curved_trim_grown(k, b, f, picked, how, distance) {
         Ok(Ok(r)) => return Ok(Ok(plain(r))),
         Err(e) if e.is_cancelled() => return Err(e),
-        Ok(Err(Error::NoEffect)) => None,
-        Ok(Err(Error::TooFar { largest })) => Some(ExtendNote::MiddleOnly {
+        Ok(Err(why)) => why,
+        Err(e) => refused(e),
+    };
+    let note = match why {
+        Error::NoEffect => None,
+        Error::TooFar { largest } => Some(ExtendNote::MiddleOnly {
             uniform_up_to: largest,
+            why,
         }),
-        Ok(Err(_)) | Err(_) => Some(ExtendNote::MiddleOnly {
+        why => Some(ExtendNote::MiddleOnly {
             uniform_up_to: None,
+            why,
         }),
     };
     Ok(surface_grown(k, b, f, surf, dom, grow, how, distance)?.map(|r| (r, note)))

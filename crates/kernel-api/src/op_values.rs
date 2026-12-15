@@ -197,7 +197,7 @@ pub struct ExtendOptions<'a, B> {
 
 /// What a caller may want to say about a surface extension that built (`extend_surface_noted`).
 /// A copy of solidcore's, which the adapter converts.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ExtendNote {
     /// The distance is met at the middle of the side the edge runs along only, not all along the
@@ -210,6 +210,8 @@ pub enum ExtendNote {
         at: Vec3,
         /// The longest distance the offset is built to, where the kernel names one.
         uniform_up_to: Option<f64>,
+        /// Why the offset across the surface was not built, in the kernel's words.
+        why: String,
     },
 }
 

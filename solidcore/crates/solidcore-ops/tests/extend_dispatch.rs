@@ -729,7 +729,8 @@ fn a_side_one_step_extends_all_along_grows_its_surface_as_before() {
 /// z = 5 about (10, 30) of radius 10 from (0, 30) through (10, 20) to (20, 30), bulging into the
 /// sheet. Its curved edge moved 20 outward runs past the half circle's centre (radius 10): its
 /// offset folds over itself. Measured all along, the sheet grows as measured at the middle,
-/// bit for bit, with the note; nothing that builds at the middle is refused. A distance within
+/// bit for bit, with the note, which keeps the offset route's refusal (its fold); nothing that
+/// builds at the middle is refused. A distance within
 /// the body's tolerance is answered as at the middle too.
 #[test]
 fn an_offset_that_cannot_be_built_keeps_the_middle_extension_and_says_so() {
@@ -757,10 +758,19 @@ fn an_offset_that_cannot_be_built_keeps_the_middle_extension_and_says_so() {
         Measure::AllAlong,
     )
     .unwrap();
-    assert!(
-        matches!(note, Some(ExtendNote::MiddleOnly { .. })),
-        "{note:?}"
-    );
+    // the note keeps the offset route's refusal, typed, in the kernel's words
+    match &note {
+        Some(ExtendNote::MiddleOnly {
+            why: Error::Refused { reason, .. },
+            ..
+        }) => assert!(reason.contains("folds over itself"), "{reason}"),
+        // the same refusal typed as too far, with the distance the offset builds to (#32982)
+        Some(ExtendNote::MiddleOnly {
+            why: Error::TooFar { largest },
+            uniform_up_to,
+        }) => assert_eq!(largest, uniform_up_to),
+        other => panic!("{other:?}"),
+    }
     let (middle, _) = extend_sheet_measured(
         &sheet,
         &order,
