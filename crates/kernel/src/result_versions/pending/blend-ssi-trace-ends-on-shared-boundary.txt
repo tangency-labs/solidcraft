@@ -1,0 +1,1 @@
+blend: a surface intersection trace that runs into a boundary both surfaces share ends on it, with its tangent reflected across the last chord (solidcore#3718)
