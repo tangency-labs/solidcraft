@@ -989,24 +989,12 @@ fn budget_s_lifts_the_exact_intersection_cap_and_reports_unchecked_pairs() {
     let mut s = Session::default();
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
-    run(
-        &mut s,
-        "solid.box",
-        json!({"length": 400, "width": 60, "height": 10, "corner": [-200, -30, -10], "operation": "new", "body_name": "Rail"}),
-    );
-    run(
-        &mut s,
-        "solid.box",
-        json!({"length": 10, "width": 60, "height": 40, "corner": [60, -30, 0], "operation": "new", "body_name": "Stop"}),
-    );
+    run(&mut s, "solid.box", json!({"length": 400, "width": 60, "height": 10, "corner": [-200, -30, -10], "operation": "new", "body_name": "Rail"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 60, "height": 40, "corner": [60, -30, 0], "operation": "new", "body_name": "Stop"}));
 
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "component.create", json!({"name": "Carriage", "grounded": false}));
-    run(
-        &mut s,
-        "solid.box",
-        json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, 20], "operation": "new", "body_name": "Plate"}),
-    );
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, 20], "operation": "new", "body_name": "Plate"}));
     for i in 0..6 {
         for j in 0..6 {
             let x = -25.0 + 10.0 * f64::from(i);
@@ -1026,11 +1014,8 @@ fn budget_s_lifts_the_exact_intersection_cap_and_reports_unchecked_pairs() {
     // Without `budget_s`: 36 curved pins on the rail need 72 exact intersections, exceeding the
     // default cap of 48. The sweep reports `budget_ran_out: "intersections"` and names the
     // unchecked pin/rail pairs with `why: "cap"`.
-    let capped = run(
-        &mut s,
-        "joint.sweep",
-        json!({"joint": "X", "from": 0, "to": 50, "step": 2, "occurrences": ["Carriage:1"], "against": ["Base:1"]}),
-    );
+    let capped =
+        run(&mut s, "joint.sweep", json!({"joint": "X", "from": 0, "to": 50, "step": 2, "occurrences": ["Carriage:1"], "against": ["Base:1"]}));
     let capped_at = num(&capped["stopped_at"]);
     assert!((capped_at - 30.0).abs() < 0.05, "expected plate to meet stop at ~30 mm, got {capped_at}: {capped}");
     assert!(by_parts(&capped["stopped_by"], "Carriage:1", "Base:1"), "{capped}");
