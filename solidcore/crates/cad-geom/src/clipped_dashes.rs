@@ -44,21 +44,24 @@ pub fn append_clipped_polyline_dashes(
             continue;
         }
         if let Some((start, end)) = clip_segment(x0, y0, dx, dy, [left, top, right, bottom]) {
-            let mut along = length * start;
+            let clipped_start_along = length * start;
+            let mut along = clipped_start_along;
             let end_along = length * end;
+            let clipped_start = [x0 + dx * start, y0 + dy * start];
             while along < end_along && output.len() - initial_len < max_additional_dashes {
                 let (draw, section) = phase(path_distance + along, cycle, pattern);
                 let next = (along + section).min(end_along);
                 if draw && next > along {
-                    let start_t = along / length;
-                    let end_t = next / length;
-                    let point_at = |t: f64| {
+                    // Interpolate from the clipped start so a large off-screen origin does not
+                    // erase the precision of a short visible dash through cancellation.
+                    let point_at = |distance: f64| {
+                        let t = (distance - clipped_start_along) / length;
                         [
-                            (x0 + dx * t).clamp(left, right),
-                            (y0 + dy * t).clamp(top, bottom),
+                            (clipped_start[0] + dx * t).clamp(left, right),
+                            (clipped_start[1] + dy * t).clamp(top, bottom),
                         ]
                     };
-                    output.push([point_at(start_t), point_at(end_t)]);
+                    output.push([point_at(along), point_at(next)]);
                 }
                 if next <= along {
                     break;
