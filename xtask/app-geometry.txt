@@ -1989,7 +1989,7 @@ crates/sketch/src/shape.rs:Shape::param dot=1
 crates/sketch/src/shape.rs:Shape::param_on dot=1
 crates/sketch/src/shape.rs:Shape::project normalized=1
 crates/sketch/src/shape.rs:Shape::tangent normalized=1
-crates/sketch/src/shape.rs:curves_tangent_within dot=1,normalized=1
+crates/sketch/src/shape.rs:curves_tangent_at dot=1,normalized=1
 crates/sketch/src/shape.rs:find_tangent_drag dot=2,normalized=3
 crates/sketch/src/shape.rs:infer_line_direction dot=1,normalized=1
 crates/sketch/src/shape.rs:infer_line_extension dot=1,normalized=1
