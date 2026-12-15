@@ -2012,7 +2012,8 @@ pub fn curve_on_frame(k: &Kernel, frame: &Frame, level: f64, seg: &Seg2) -> Resu
     }
     let at = |p: Point2| to_world(frame, p, level);
     // An elliptic rational quadratic is constructed as its analytic support ellipse,
-    // bounded to the conic's own parameter interval. Other conics keep their rational form.
+    // bounded to the conic's own parameter interval when that construction succeeds.
+    // Otherwise retain the exact rational conic; an analytic upgrade must not refuse it.
     if let Seg2::Conic { a, apex, b, w } = *seg {
         if let Some(arc) = super::recognition::conic_ellipse(a, apex, b, w)
             .filter(|arc| w >= std::f64::consts::FRAC_1_SQRT_2 && arc.ratio < 1.0)
@@ -2028,15 +2029,18 @@ pub fn curve_on_frame(k: &Kernel, frame: &Frame, level: f64, seg: &Seg2) -> Resu
             let placement =
                 Axis2Placement::new(at(arc.center), x * u.x + y * u.y, x * v.x + y * v.y);
             let interval = Extent1d::from_min_max(start.to_degrees(), end.to_degrees());
-            return Ellipse::create_canonical(
+            match Ellipse::create_canonical(
                 k,
                 &placement,
                 radius,
                 radius * arc.ratio,
                 Some(&interval),
                 None,
-            )
-            .map(Curve::from);
+            ) {
+                Ok(ellipse) => return Ok(Curve::from(ellipse)),
+                Err(error) if error.is_unported_or_cancelled() => return Err(error),
+                Err(_) => {} // Keep the original rational conic on construction failure.
+            }
         }
     }
     match *seg {

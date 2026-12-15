@@ -10513,6 +10513,31 @@ fn trimmed_dimensioned_ellipse_profile_and_round_trip() {
     assert!((actual - expected).abs() <= expected * 1e-9, "{actual} != {expected}");
 }
 
+/// Whole sketch ellipses also reach the shared conic-to-analytic upgrade. Translation
+/// leaves area unchanged; affine scaling of the unit disc gives volume pi * a * b * h.
+#[test]
+fn whole_sketch_ellipses_extrude_at_small_distant_and_nearly_circular_sizes() {
+    for (center, a, b, h) in [
+        ([0.0, 0.0], 0.05, 0.03, 0.1),
+        ([10_000.0, -20_000.0], 15.0, 10.0, 5.0),
+        ([0.0, 0.0], 15.0, 14.999, 5.0),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.ellipse", json!({
+            "center": center, "major": [center[0] + a, center[1]], "minor_radius": b
+        }));
+        run(&mut s, "features.extrude", json!({"sketch": "S", "depth": h}));
+        let measured = run(&mut s, "model.measure", json!({}));
+        let actual = measured["total"]["volume_mm3"].as_f64().unwrap();
+        let expected = std::f64::consts::PI * a * b * h;
+        assert!(
+            (actual - expected).abs() <= expected * 1e-9,
+            "centre {center:?}, axes {a}, {b}, height {h}: {actual} != {expected}"
+        );
+    }
+}
+
 #[test]
 fn broken_ellipse_routes_attachments_to_their_surviving_arc() {
     let mut s = Session::default();
