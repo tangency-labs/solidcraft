@@ -831,6 +831,23 @@ fn pattern_on_path_spacing_extent_and_flip() {
     assert!(rel(volume(&mut s), PLATE - HOLE) < 1e-4);
 }
 
+/// Along a 3D sketch curve the copies stand on the curve and turn with its own tangent, as along
+/// the same curve drawn in 2D. They followed the chords between the curve's drawn points.
+#[test]
+fn a_pattern_along_a_3d_arc_turns_its_copies_with_the_arc() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "Rail"}));
+    let arc = run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [0, 20, 0], "end": [-20, 0, 0]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [19, -3, 0], "length": 2, "width": 6, "height": 2}));
+    run(&mut s, "solid.pattern.path", json!({"bodies": ["Body1"], "path_sketch": "Rail", "path": [arc], "count": 2, "distance": 20.0 * PI}));
+    // Half a turn along: the box is the original turned right round, 2 wide and 6 deep.
+    let [min, max] = body_boxes(&mut s)[0];
+    for (have, want) in min.into_iter().chain(max).zip([-21.0, -3.0, 0.0, -19.0, 3.0, 2.0]) {
+        assert!((have - want).abs() < 1e-5, "{min:?} {max:?}");
+    }
+}
+
 /// The bounding boxes of the bodies, `[min, max]` each, in order of their lowest x, then y.
 fn body_boxes(s: &mut Session) -> Vec<[[f64; 3]; 2]> {
     let m = run(s, "inspect.measure", json!({}));
