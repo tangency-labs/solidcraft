@@ -286,6 +286,15 @@ pub(super) fn topology_unavailable(app: &SolveApp, tool: &str) -> Option<&'stati
     {
         return Some("forms.fill.cap_topology_unavailable");
     }
+    if matches!(tool, "delete_edges" | "delete_points") && form.hierarchy.is_some() {
+        return Some("forms.prototype.base_tool_required");
+    }
+    if tool == "delete_edges" && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_))) {
+        return Some("forms.prototype.select_edges_for_tool");
+    }
+    if tool == "delete_points" && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Vertex(_))) {
+        return Some("forms.prototype.select_points_for_tool");
+    }
     if matches!(tool, "extrude_faces" | "delete_faces" | "subdivide") && surface::selected_faces(app).is_empty() {
         return Some("forms.prototype.select_faces_for_tool");
     }

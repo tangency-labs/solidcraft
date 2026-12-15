@@ -72,7 +72,16 @@ and segments, or **CAD diagnostics** to run a CAD check.
    In Insert Point, use Undo or Backspace to take back the last pick and continue the chain.
    The panel shows the active insertion tool's options until you cancel it.
    Tools with an Apply/Cancel preview stage their result before accepting it.
-   Delete faces and Dissolve edge act immediately and can be undone.
+   Delete faces, Delete edges, Delete points and Dissolve edge act immediately and can be undone.
+   Delete edges and Delete points take the selected edges and points out of the cage of a Form
+   without local refinement or dissolved seams: the faces beside a deleted edge merge, the edges
+   between selected points go too, and a point left with two edges is removed. Delete neighbouring
+   loops by points one at a time, because the edges between the loops would go too. Deleting a
+   whole loop that Insert Edge added gives back the faces from before the insert; every other point
+   stays where it is. Only four-sided results are accepted, and a closed ring keeps at least three
+   loops; otherwise the tool says why and changes nothing.
+   With symmetry on, the mirrored edges and points go too. The surface changes where points are
+   removed; Dissolve edge only hides a seam and keeps every point.
    With Insert Edge active, **Whole edge loop** previews a midpoint cut on the
    hovered face. Press **M** to switch between the face's U and V axes. On refined
    forms the loop can continue through aligned T-junctions and existing fine
