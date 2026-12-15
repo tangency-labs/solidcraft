@@ -2719,7 +2719,6 @@ fn a_notch_cannot_hide_a_tear_parting_the_blank() {
     assert_eq!(s.doc.to_json(), before, "the refused feature changed the design");
 }
 
-
 /// A mirrored copy of a relieved sheet carries the relief: the copy's flat is the source's mirrored
 /// in the plane, so the notch is the same size and its tear (here) the same slit, turned over.
 #[test]
