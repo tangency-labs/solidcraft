@@ -2369,14 +2369,41 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A patch's or a boundary surface's edges picked anew: their names now (#33103). An edit of
     // anything else leaves the names alone, the picks being where the edges were, not where they are.
+    // Picks sent again at the same coordinates are named anew too, as a blend's are. A pick the
+    // edit leaves as it was keeps the name it has: its point may be where the edge was, where no
+    // edge is now.
+    let resent = ["edges", "continuity", "body", "u", "v"].iter().any(|field| sets_path(set, field));
     if let (Some(now), Some(was)) = (surface_edge_picks(&nf.kind), surface_edge_picks(&f.kind))
-        && now != was
+        && (now != was || resent)
     {
         if unbuilt_before {
             nf.edge_names.clear();
         } else {
             s.flush_deferred_edits();
-            nf.edge_names = solidcraft_doc::surface_edge_names(&s.doc, &s.model.state_before(id), nf.component, &nf.kind);
+            let fresh = solidcraft_doc::surface_edge_names(&s.doc, &s.model.state_before(id), nf.component, &nf.kind);
+            let flat = |picks: &SurfaceEdgePicks| -> Vec<(Option<String>, cad_values::Vec3)> {
+                picks.1.iter().flat_map(|(body, points)| points.iter().map(move |p| (body.clone(), *p))).collect()
+            };
+            let (now_flat, was_flat) = (flat(&now), flat(&was));
+            let kept = |pick: &(Option<String>, cad_values::Vec3)| {
+                (now.0 == was.0)
+                    .then(|| was_flat.iter().position(|w| w == pick))
+                    .flatten()
+                    .and_then(|k| f.edge_names.get(k))
+                    .filter(|n| !n.is_empty())
+            };
+            let names: Vec<String> = now_flat
+                .iter()
+                .enumerate()
+                .map(|(k, pick)| {
+                    let new = fresh.get(k).filter(|n| !n.is_empty());
+                    let old = kept(pick);
+                    // What the caller sent is named where it is now, if an edge is there.
+                    let (first, second) = if resent { (new, old) } else { (old, new) };
+                    first.or(second).cloned().unwrap_or_default()
+                })
+                .collect();
+            nf.edge_names = if names.iter().all(String::is_empty) { Vec::new() } else { names };
         }
     }
     // New or reordered flange edges (or edges re-sent at the same coordinates): their names now, so

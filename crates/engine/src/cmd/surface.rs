@@ -3021,8 +3021,28 @@ mod tests {
         let mut old = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
         let r = run(&mut old, "parameters.change", json!({"name": "C", "expression": "12 mm"}));
         assert!(r["errors"].to_string().contains("no edge at [5, 0, 3]"), "{r}");
-        // Edges picked anew are named anew: the bottom rim, wherever the top goes after.
         let patch = s.doc.features.iter().find(|f| f.name == "Patch1").unwrap().id;
+        // An edit that leaves the loop alone keeps its names, though its points are where the
+        // edges were: one edge given a continuity of its own, picked where it is now.
+        run(&mut s, "parameters.change", json!({"name": "C", "expression": "20 mm"}));
+        let names = |s: &Session| s.doc.features.iter().find(|f| f.name == "Patch1").unwrap().edge_names.clone();
+        let before = names(&s);
+        run(&mut s, "timeline.edit", json!({"feature": patch, "set": {"continuity": {"edges": [{"edge": [5, 0, 20], "g": "g0"}]}}}));
+        let after = names(&s);
+        assert_eq!((after.len(), &after[..4], &after[4]), (5, &before[..], &before[0]), "the loop's names stay; the new pick is the first edge");
+        assert_eq!(top_at(&mut s), (20.0, 20.0));
+        let r = run(&mut s, "parameters.change", json!({"name": "C", "expression": "7 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        assert_eq!(top_at(&mut s), (7.0, 7.0));
+        run(&mut s, "timeline.edit", json!({"feature": patch, "set": {"continuity": {}}}));
+        run(&mut s, "parameters.change", json!({"name": "C", "expression": "3 mm"}));
+        // A design saved before the names were kept gets them when its picks are sent again.
+        let legacy = old.doc.features.iter().find(|f| f.name == "Patch1").unwrap().id;
+        run(&mut old, "parameters.change", json!({"name": "C", "expression": "3 mm"}));
+        run(&mut old, "timeline.edit", json!({"feature": legacy, "set": {"edges": [[5, 0, 3], [10, 3, 3], [5, 6, 3], [0, 3, 3]]}}));
+        let r = run(&mut old, "parameters.change", json!({"name": "C", "expression": "12 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        // Edges picked anew are named anew: the bottom rim, wherever the top goes after.
         run(&mut s, "timeline.edit", json!({"feature": patch, "set": {"edges": [[5, 0, 0], [10, 3, 0], [5, 6, 0], [0, 3, 0]]}}));
         let r = run(&mut s, "parameters.change", json!({"name": "C", "expression": "9 mm"}));
         assert_eq!(r["errors"], json!([]), "{r}");
