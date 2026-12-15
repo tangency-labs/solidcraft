@@ -44,8 +44,11 @@
 //! nothing else of the body within `d` of a dimple: each face but the top, the wall and the
 //! other end has a box apart from the dimple's grown by `d`, or lies on the top's side behind
 //! it and apart from the hole's column, or is a plane square to the axis further than `d`
-//! below the apex. Anything else (an elliptic rim, a cone or B-spline wall, a top not square
-//! to the axis, an arc of a rim) is left to the executive, which refuses the fold as before.
+//! below the apex ([`clear`]). A hole that pinches with something else within `d` of a dimple
+//! is refused as its tube's fold (`OffsetFailure::TubeFolds`, naming its rim and the largest
+//! distance short of its radius): the dimple there is not the space the rim alone leaves.
+//! Anything else (an elliptic rim, a cone or B-spline wall, a top not square to the axis, an
+//! arc of a rim) is left to the executive, which refuses the fold as before.
 //!
 //! Deviations: none (no upstream counterpart). Any step that does not go through leaves the
 //! body to the executive unchanged; only a cancellation is passed on.
@@ -75,6 +78,8 @@ use crate::topology::topology_traverser::Marks;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
 use crate::Result;
 
+const OP: &str = "offset::offset_executive::tube_pinch";
+
 /// A rim of a pinched hole: the circle where its wall meets a plane square to its axis.
 #[derive(Debug, Clone, Copy)]
 struct Rim {
@@ -103,6 +108,9 @@ struct Hole {
     rims: Vec<Rim>,
     /// The cylinder's radius.
     rho: f64,
+    /// Whether nothing else of the body comes within the distance of its dimples ([`clear`]):
+    /// a hole that is not clear is refused (its tube folds, and the dimple would be wrong).
+    clear: bool,
 }
 
 /// Whether two boxes share no point.
@@ -275,13 +283,15 @@ fn pinched_hole(k: &Kernel, b: &Brep, w: FaceId, d: f64, tol: f64) -> Result<Opt
     if rims.is_empty() {
         return Ok(None);
     }
-    let hole = Hole {
+    let mut hole = Hole {
         walls,
         floor,
         rims,
         rho,
+        clear: false,
     };
-    Ok(clear(k, b, &hole, d, tol)?.then_some(hole))
+    hole.clear = clear(k, b, &hole, d, tol)?;
+    Ok(Some(hole))
 }
 
 /// Whether nothing of `b` but the hole's own faces comes within `d` of a dimple of `hole`
@@ -355,7 +365,10 @@ fn filled(k: &mut Kernel, b: &Brep, d: f64, count: usize) -> Result<Option<Brep>
     let mut x = brep_copy(k, b)?;
     let tol = x.tolerance();
     // the holes again, as the copy's faces (the copy numbers its objects afresh)
-    let holes = pinched_holes(k, &x, d)?;
+    let holes: Vec<Hole> = pinched_holes(k, &x, d)?
+        .into_iter()
+        .filter(|h| h.clear)
+        .collect();
     if holes.len() != count {
         return Ok(None);
     }
@@ -557,6 +570,25 @@ pub fn offset_with_pinched_rims(
         return Ok(None);
     }
     let holes = or_none(pinched_holes(k, b, distance).map(Some))?.unwrap_or_default();
+    // a hole whose rims pinch but with something else of the body within the distance of a
+    // dimple: its tube folds and this event does not build it; refused, naming the rim and
+    // the largest distance its tube is regular at (short of the hole's radius)
+    if let Some(h) = holes.iter().find(|h| !h.clear) {
+        if let Some(rim) = h.rims.first() {
+            use crate::error::offset::OffsetFailure;
+            use crate::error::Failure;
+            let largest = (h.rho - b.tolerance()).max(0.0);
+            return Err(Failure::new(
+                OP,
+                OffsetFailure::TubeFolds {
+                    edge: rim.edge,
+                    distance,
+                    largest: (largest > 0.0).then_some(largest),
+                },
+            )
+            .into_error());
+        }
+    }
     if holes.is_empty() {
         return Ok(None);
     }

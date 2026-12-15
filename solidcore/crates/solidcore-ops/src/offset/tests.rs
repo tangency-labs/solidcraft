@@ -17140,6 +17140,32 @@ mod tube_pinch {
         assert_pinched(&x, want, rho, d, 1, &[]);
     }
 
+    /// A through hole's rim with a 2 x 2 x 2 boss on the top 3.5 from the hole's axis, grown by
+    /// 4: the boss is within the distance of the dimple over the rim (its offset reaches into
+    /// it), so the dimple is not the space the rim leaves alone and the hole is not this event's.
+    /// Its tube folds: refused as the fold, naming the largest distance short of the hole's
+    /// radius, the body as it came in.
+    #[test]
+    fn a_boss_beside_a_pinched_rim_is_refused_as_the_fold() {
+        all_fixes();
+        let x = holed(20.0, 4.0, 3.0, -1.0);
+        let boss = make_box([3.5, -1.0, 4.0], [2.0, 2.0, 2.0]).unwrap();
+        let x = crate::boolean::boolean(x, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let before = volume(&x);
+        let e = offset_solid(&x, 4.0, true).unwrap_err();
+        let Error::WallFolds {
+            largest: Some(largest),
+            ..
+        } = e
+        else {
+            panic!("{e:?}");
+        };
+        assert!(largest < 3.0 && largest > 3.0 - 1e-3, "largest {largest}");
+        assert!(rel(volume(&x), before) < 1e-12);
+    }
+
     /// A plate with an elliptic hole (semi-axes 5 and 3) grown by 4: its rim is not a circle,
     /// outside this event, and its offset stays refused.
     #[test]
