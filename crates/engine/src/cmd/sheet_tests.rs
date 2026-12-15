@@ -14764,7 +14764,7 @@ fn old_single_flange_panel_attachment_reopens_only_on_its_verified_cap() {
     let component = made["component"].as_u64().unwrap();
     let occurrence = made["occurrence"].as_u64().unwrap();
     run(&mut moved, "occurrence.move", json!({"occurrence": occurrence, "translate": [200, 0, 0], "capture": true}));
-    for feature in &mut moved.doc.features {
+    for feature in &mut moved.doc_mut().features {
         feature.component = component;
     }
     let moved = Session::new(solidcraft_doc::Document::from_json(&moved.doc.to_json()).unwrap());
