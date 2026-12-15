@@ -459,6 +459,13 @@ impl Asking {
         assert!(worker.wait(std::time::Duration::from_secs(60)));
         Asking { asked: Asked { params: Value::Null, design: Default::default(), editing: None }, worker }
     }
+
+    /// A thread that works until the sender is dropped.
+    pub(crate) fn busy(ctx: &egui::Context) -> (Self, std::sync::mpsc::Sender<()>) {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let worker = crate::starting::Worker::spawn("extremum-tie", ctx.clone(), move || stopped.recv().ok().and(None)).unwrap();
+        (Asking { asked: Asked { params: Value::Null, design: Default::default(), editing: None }, worker }, stop)
+    }
 }
 
 /// Whether an Extremum form is still working out what ties.
@@ -536,6 +543,8 @@ pub(crate) fn overlay(app: &mut SolveApp, painter: &egui::Painter, proj: &crate:
         let tie = match answer.filter(|(of, _)| *of == asked) {
             Some((_, tie)) => tie,
             None => {
+                // Until it is known, the tie of the picks before asks for nothing.
+                e.tie = None;
                 let Some(tie) = work_out(app, painter.ctx(), &cmd, &asked) else { return };
                 tie
             }

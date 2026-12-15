@@ -6607,6 +6607,23 @@ fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
     assert_eq!(tie(&h), Some((2, 0)));
     assert!(!hidden(&h), "two corners still tie");
     assert_eq!(h.app.dialog.as_ref().unwrap().active, 4);
+    // While the tie of changed picks is worked out, the one before asks for nothing.
+    let (busy, stop) = crate::dialogs_extremum::Asking::busy(&egui::Context::default());
+    h.app.extremum_asking = Some(busy);
+    let Kind::Extremum(e) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Extremum form") };
+    e.min = true;
+    h.frames(2);
+    assert_eq!(tie(&h), None);
+    assert!(hidden(&h), "the tie before is out of date");
+    drop(stop);
+    let Kind::Extremum(e) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Extremum form") };
+    e.min = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while tie(&h).is_none() {
+        assert!(std::time::Instant::now() < deadline, "the tie was never worked out");
+        h.frames(1);
+    }
+    assert_eq!(tie(&h), Some((2, 0)));
     // Without its centre the form asks nothing, so the tie and the third row go with it.
     let centre = std::mem::take(&mut h.app.dialog.as_mut().unwrap().inputs[1].items);
     // A thread that finished for other picks is not waited for, though this form asks nothing.
@@ -6631,6 +6648,21 @@ fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
     d.active = 2;
     crate::dialogs::right_click(&mut h.app);
     assert!(h.app.dialog.as_ref().unwrap().confirm);
+}
+
+/// #32752: where two bodies touch, a saved face shows as the face of the body it was picked on.
+#[test]
+fn a_saved_face_two_bodies_share_shows_on_its_own_body() {
+    use solidcraft_engine::doc::construct::GeoRef;
+    let mut h = Harness::new();
+    for (name, x) in [("Left", 0), ("Right", 40)] {
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [x, 0, 0], "body_name": name})).unwrap();
+    }
+    for name in ["Left", "Right"] {
+        let saved: GeoRef = serde_json::from_value(json!({"type": "face", "at": [40, 15, 10], "body": name})).unwrap();
+        let shown = crate::dialogs::model_axis_sel(&h.app.session, &saved);
+        assert!(matches!(&shown, Some(Sel::Face { body, .. }) if body == name), "{name}: {shown:?}");
+    }
 }
 
 /// Edit Feature on an extremum one of whose two faces is gone shows the face that is left and

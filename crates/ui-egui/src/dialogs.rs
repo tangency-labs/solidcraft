@@ -13237,7 +13237,8 @@ pub(crate) fn model_axis_sel(s: &Session, g: &solidcraft_engine::doc::construct:
     POINT_SHOWN.with(|c| c.set(true));
     let found = match g {
         GeoRef::Edge { .. } => edge_sel(s, at),
-        GeoRef::Face { .. } => face_sel(s, at),
+        // Where bodies touch, the face of the body it was picked on.
+        GeoRef::Face { body, .. } => body.as_ref().and_then(|b| face_sel_on(s, Some(&b.0), at)).or_else(|| face_sel(s, at)),
         _ => None,
     };
     POINT_SHOWN.with(|c| c.set(false));
