@@ -5364,13 +5364,15 @@ fn a_drag_picture_at_every_slope_paints_what_testing_each_whole_box_paints() {
     // The same pixels as testing every pixel in each triangle's box, over lines at all slopes.
     let mut mixed: Vec<egui::Mesh> = (0..24)
         .map(|k| {
-            let t = k as f32 * 0.27;
+            // A half-turn of directions, as the rational points of the unit circle.
+            let t = k as f32 * 0.1 - 1.2;
+            let (cos, sin) = ((1.0 - t * t) / (1.0 + t * t), 2.0 * t / (1.0 + t * t));
             let c = [40.0 + 7.3 * k as f32 % 30.0, 35.0 + 3.1 * k as f32 % 25.0];
-            line([c[0] - 30.0 * t.cos(), c[1] - 30.0 * t.sin()], [c[0] + 30.0 * t.cos(), c[1] + 30.0 * t.sin()], 0.7 + 0.13 * k as f32)
+            line([c[0] - 30.0 * cos, c[1] - 30.0 * sin], [c[0] + 30.0 * cos, c[1] + 30.0 * sin], 0.7 + 0.13 * k as f32)
         })
         .collect();
-    mixed.push(line([2.0, 20.25], [78.0, 20.2500005], 3.0));
-    mixed.push(line([20.5, 1.0], [20.5000005, 70.0], 1.0));
+    mixed.push(line([2.0, 20.25], [78.0, 20.25 + 2e-6], 3.0));
+    mixed.push(line([20.5, 1.0], [20.5 + 2e-6, 70.0], 1.0));
     mixed.push(line([3.0, 3.0], [77.0, 4.0], 0.9));
     let boxed = picture_by_boxes(&mixed, [0, 0], [80, 72], 1.0);
     assert_eq!(picture_of(&mixed, [0, 0], [80, 72], 1.0), boxed, "the same pixels as testing each whole box");
