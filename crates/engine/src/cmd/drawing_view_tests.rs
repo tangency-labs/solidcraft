@@ -1767,8 +1767,11 @@ fn a_mirrored_bend_is_drawn_exact() {
 
 /// `mirrored-bend-0.64.0.sc` was saved by the released SolidCraft 0.64.0 (`solidcraft-cli run`,
 /// headless) from the design of the test above: the bend's mirror was then a surface of
-/// revolution, not a torus, and the file keeps that result. Opened now, the Mirror is evaluated
-/// again (its fingerprint carries the torus salt, #26246) and the view is drawn exact.
+/// revolution, not a torus, and the file keeps that result (0.64.0 itself draws it approximate).
+/// Opened now, it is evaluated again and the view is drawn exact (#26246). This does not need the
+/// Mirror's torus salt: the model cache of a build with another evaluation source (any change
+/// under `solidcore/` or the evaluation crates) is `CacheStanding::Stale`, never adopted as the
+/// model, so the whole design is evaluated; `native_cache.rs` `standing`.
 #[test]
 fn a_mirrored_bend_saved_by_0_64_0_is_drawn_exact_once_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirrored-bend-0.64.0.sc");
