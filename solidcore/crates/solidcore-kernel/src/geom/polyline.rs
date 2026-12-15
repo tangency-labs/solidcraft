@@ -1,7 +1,7 @@
 //! Simplification of a sampled polyline in model space.
 
-use crate::Vec3;
 use crate::geom::geom_utility::p1::segment_point_distance;
+use crate::Vec3;
 
 /// Simplify a polyline (Douglas and Peucker), then merge retained neighbors closer than
 /// `min_step` where the resulting segment stays within `tol` of the original points.
@@ -96,6 +96,7 @@ fn dp_indices(points: &[Vec3], tol: f64, turn: Option<usize>) -> Vec<usize> {
 }
 
 /// Retained indices and the largest distance of a removed point to its replacement segment.
+#[must_use]
 pub fn simplify_indices(points: &[Vec3], tol: f64) -> (Vec<usize>, f64) {
     let indices = dp_indices(points, tol, loop_turn(points));
     let mut error = 0.0_f64;

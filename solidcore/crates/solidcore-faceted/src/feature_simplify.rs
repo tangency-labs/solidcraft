@@ -143,10 +143,8 @@ fn tri_edges(t: [u32; 3]) -> [(u32, u32); 3] {
 
 fn chain_indices(pts: &[P3], tol: f64, closed: bool) -> (Vec<bool>, f64) {
     let mut points: Vec<Vec3> = pts.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
-    if closed {
-        if let Some(p) = points.first().copied() {
-            points.push(p);
-        }
+    if let Some(p) = points.first().copied().filter(|_| closed) {
+        points.push(p);
     }
     let (indices, error) = solidcore_kernel::geom::polyline::simplify_indices(
         &points
@@ -283,6 +281,15 @@ fn simplify_edge(points: &[Vec3], tolerance: f64) -> Vec<Vec3> {
     .into_iter()
     .map(|p| Vec3::new(p.x, p.y, p.z))
     .collect()
+}
+
+/// Whether `p` is within `tol` of the triangle. The kernel's closest point is always on the
+/// triangle, so a distance it gives is never less than the real one.
+fn within_triangle(p: Vec3, triangle: &[Vec3; 3], tol: f64) -> bool {
+    let [a, b, c, p] = [triangle[0], triangle[1], triangle[2], p]
+        .map(|q| solidcore_kernel::Vec3::new(q.x, q.y, q.z));
+    solidcore_kernel::geom::geom_utility::p2::triangle_point_distance(a, b, c, p)
+        .is_ok_and(|d| d.distance <= tol)
 }
 
 /// The area of a ring (positive counter-clockwise).
@@ -1090,13 +1097,10 @@ impl FaceChains {
             while let Some((tri, depth)) = stack.pop() {
                 // Distance to a convex triangle is convex: one target must cover
                 // all three vertices to certify the entire source triangle.
-                if targets.iter().any(|q| {
-                    tri.iter().all(|p| {
-                        let c =
-                            cad_geom::simplify::nearest::closest_on_triangle(*p, q[0], q[1], q[2]);
-                        norm([p.x - c.x, p.y - c.y, p.z - c.z]) <= tol
-                    })
-                }) {
+                if targets
+                    .iter()
+                    .any(|q| tri.iter().all(|p| within_triangle(*p, q, tol)))
+                {
                     continue;
                 }
                 if depth == 12 {
@@ -1398,14 +1402,12 @@ mod tests {
         let tetra = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
         let mut triangles = tetra.to_vec();
         triangles.extend(tetra.map(|t| t.map(|i| i + 4)));
-        assert!(
-            FaceChains::new(&FaceMesh {
-                positions: &positions,
-                triangles: &triangles,
-                tri_face: &[0, 1, 2, 3, 4, 5, 6, 7]
-            })
-            .is_none()
-        );
+        assert!(FaceChains::new(&FaceMesh {
+            positions: &positions,
+            triangles: &triangles,
+            tri_face: &[0, 1, 2, 3, 4, 5, 6, 7]
+        })
+        .is_none());
     }
 
     #[test]
