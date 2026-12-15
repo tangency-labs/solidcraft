@@ -1784,6 +1784,22 @@ fn a_mirrored_bend_saved_by_0_64_0_is_drawn_exact_once_opened() {
     snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden", "max_error_mm": 1e-7}));
 }
 
+/// `bent-arms-hidden-lines-26246.sc` is the design #26246 was reported on (a swept pipe along a
+/// line and an arc, mirrored and joined, then shelled; saved by 0.54.1): its front and top views
+/// with hidden lines are drawn by exact hidden lines, none from the mesh, so the hidden edges
+/// along the bends are dashed.
+#[test]
+fn the_reported_bent_arms_are_drawn_exact_from_the_front_and_the_top() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bent-arms-hidden-lines-26246.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for view in ["front", "top"] {
+        let v = snap(&mut s, json!({"view": view, "scale": "1:1", "visual_style": "visible_hidden"}));
+        assert_eq!((&v["status"]["lines"], &v["status"]["provenance"]), (&json!("exact"), &json!("hidden_lines")), "{view}: {v}");
+        snap(&mut s, json!({"view": view, "scale": "1:1", "visual_style": "visible_hidden", "max_error_mm": 1e-7}));
+    }
+}
+
 /// A cylinder split round its middle keeps its exact lines and draws only the split from the mesh,
 /// as the viewport does: `hlr` draws no edge between two faces of one surface yet (#2455). From the
 /// front at 1:1 its outline (two 30 mm sides and two 20 mm rims seen edge on) is analytic, and the
