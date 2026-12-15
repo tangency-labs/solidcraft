@@ -2249,9 +2249,9 @@ fn picture_of<'a>(meshes: impl IntoIterator<Item = &'a egui::Mesh>, origin: [i32
     picture_counted(meshes, origin, size, ppp).0
 }
 
-/// [`picture_of`], and how many pixel centres it tested. Each triangle is walked row by row between
-/// its edges, not over its whole box, so a long diagonal line costs about its length, not its
-/// width times its height (#30733).
+/// [`picture_of`], and how many pixel centres it tested. Which pixels each triangle covers, and its
+/// corners' weights there, are [`cad_geom::raster::cover_triangle`]'s: a long diagonal line costs
+/// about its length, not its width times its height (#30733).
 fn picture_counted<'a>(meshes: impl IntoIterator<Item = &'a egui::Mesh>, origin: [i32; 2], size: [usize; 2], ppp: f32) -> (Vec<Color32>, usize) {
     let [width, height] = size;
     let mut tested = 0usize;
@@ -2261,63 +2261,19 @@ fn picture_counted<'a>(meshes: impl IntoIterator<Item = &'a egui::Mesh>, origin:
     }
     let place = |v: &egui::epaint::Vertex| [v.pos.x * ppp - origin[0] as f32, v.pos.y * ppp - origin[1] as f32];
     let rgba = |c: Color32| [c.r(), c.g(), c.b(), c.a()].map(f32::from);
-    // Positive inside a triangle whose corners run so the area is positive.
-    let edge = |p0: [f32; 2], p1: [f32; 2], p: [f32; 2]| (p1[0] - p0[0]) * (p[1] - p0[1]) - (p1[1] - p0[1]) * (p[0] - p0[0]);
-    // A centre on the edge from p0 to p1 counts when the triangle lies below it (a top edge) or to
-    // its right (a left edge), screen y pointing down.
-    let counts = |w: f32, p0: [f32; 2], p1: [f32; 2]| w > 0.0 || (w == 0.0 && (p1[1] < p0[1] || (p1[1] == p0[1] && p1[0] > p0[0])));
     for mesh in meshes {
         for &[i, j, k] in mesh.indices.as_chunks::<3>().0 {
             let corner = |n: u32| mesh.vertices.get(n as usize);
             let (Some(a), Some(b), Some(c)) = (corner(i), corner(j), corner(k)) else { continue };
-            let (a, mut b, mut c) = ((place(a), rgba(a.color)), (place(b), rgba(b.color)), (place(c), rgba(c.color)));
-            let mut area = edge(a.0, b.0, c.0);
-            if !area.is_finite() || area == 0.0 {
-                continue;
-            }
-            if area < 0.0 {
-                std::mem::swap(&mut b, &mut c);
-                area = -area;
-            }
-            // The pixels whose centres lie in the triangle's box.
-            let range = |lo: f32, hi: f32, n: usize| ((lo - 0.5).ceil().max(0.0) as usize, ((hi - 0.5).floor() + 1.0).clamp(0.0, n as f32) as usize);
-            let (x0, x1) = range(a.0[0].min(b.0[0]).min(c.0[0]), a.0[0].max(b.0[0]).max(c.0[0]), width);
-            let (y0, y1) = range(a.0[1].min(b.0[1]).min(c.0[1]), a.0[1].max(b.0[1]).max(c.0[1]), height);
-            for y in y0..y1 {
-                let cy = y as f32 + 0.5;
-                // Where this row's centres can lie inside each edge: w(x) = k + d x, kept where it is
-                // not negative, a pixel wider each way for rounding. The exact test below decides.
-                let (mut lo, mut hi) = (f32::NEG_INFINITY, f32::INFINITY);
-                for (p0, p1) in [(b.0, c.0), (c.0, a.0), (a.0, b.0)] {
-                    let d = -(p1[1] - p0[1]);
-                    let k = (p1[0] - p0[0]) * (cy - p0[1]) + (p1[1] - p0[1]) * p0[0];
-                    if d > 0.0 {
-                        lo = lo.max(-k / d);
-                    } else if d < 0.0 {
-                        hi = hi.min(-k / d);
-                    } else if k < 0.0 {
-                        hi = f32::NEG_INFINITY;
-                    }
-                }
-                if lo > hi {
-                    continue;
-                }
-                let first = ((lo - 0.5).floor() - 1.0).max(x0 as f32) as usize;
-                let last = ((hi - 0.5).ceil() + 2.0).clamp(0.0, x1 as f32) as usize;
-                for x in first..last {
-                    tested += 1;
-                    let p = [x as f32 + 0.5, cy];
-                    let (wa, wb, wc) = (edge(b.0, c.0, p), edge(c.0, a.0, p), edge(a.0, b.0, p));
-                    if !(counts(wa, b.0, c.0) && counts(wb, c.0, a.0) && counts(wc, a.0, b.0)) {
-                        continue;
-                    }
-                    let src: [f32; 4] = std::array::from_fn(|i| (wa * a.1[i] + wb * b.1[i] + wc * c.1[i]) / area / 255.0);
-                    let Some(pixel) = pixels.get_mut(y * width + x) else { continue };
-                    let dst = rgba(*pixel);
-                    let out: [u8; 4] = std::array::from_fn(|i| ((src[i] + dst[i] / 255.0 * (1.0 - src[3])) * 255.0).round().clamp(0.0, 255.0) as u8);
-                    *pixel = Color32::from_rgba_premultiplied(out[0], out[1], out[2], out[3]);
-                }
-            }
+            let colours = [rgba(a.color), rgba(b.color), rgba(c.color)];
+            tested += cad_geom::raster::cover_triangle([place(a), place(b), place(c)], width, height, |x, y, [wa, wb, wc], area| {
+                // The corners' premultiplied colours mixed by their weights, laid "over" the pixel.
+                let src: [f32; 4] = std::array::from_fn(|i| (wa * colours[0][i] + wb * colours[1][i] + wc * colours[2][i]) / area / 255.0);
+                let Some(pixel) = pixels.get_mut(y * width + x) else { return };
+                let dst = rgba(*pixel);
+                let out: [u8; 4] = std::array::from_fn(|i| ((src[i] + dst[i] / 255.0 * (1.0 - src[3])) * 255.0).round().clamp(0.0, 255.0) as u8);
+                *pixel = Color32::from_rgba_premultiplied(out[0], out[1], out[2], out[3]);
+            });
         }
     }
     (pixels, tested)
