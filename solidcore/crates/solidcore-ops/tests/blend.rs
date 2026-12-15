@@ -11344,13 +11344,13 @@ fn a_chamfer_of_a_rim_through_a_spheres_poles_is_measured_along_the_sphere() {
 /// The volume and area of a ball of radius 5 about the origin with a bore of radius 2 along z,
 /// its upper rim E = (2, sqrt 21) chamfered `on_ball` on the ball and `down_bore` down the
 /// bore, each the straight line from the edge to its foot in the plane through the axis. In
-/// (rho, z) the foot on the bore is P = (2, sqrt 21 - down_bore) and the foot on the ball Q
-/// the chord `on_ball` from E, turned 2 asin(on_ball / 10) about the centre away from the bore.
+/// (rho, z) the foot on the bore is P = `(2, sqrt 21 - down_bore)` and the foot on the ball Q
+/// the chord `on_ball` from E, turned `2 asin(on_ball / 10)` about the centre away from the bore.
 /// By Pappus on the section bounded by the ball's arc from (2, -sqrt 21) up to Q, the chamfer's
 /// line Q P and the bore from P down: the volume is pi |closed integral of rho^2 dz|, the arc's
 /// part 125 [sin t - sin^3 t / 3] at its angles t, a straight piece's (z1 - z0)(rho0^2 + rho0
-/// rho1 + rho1^2) / 3; the area the ball's zone 10 pi (z_Q + sqrt 21), the chamfer's cone
-/// pi (rho_P + rho_Q) |PQ| and the bore's 4 pi (z_P + sqrt 21).
+/// rho1 + rho1^2) / 3; the area the ball's zone `10 pi (z_Q + sqrt 21)`, the chamfer's cone
+/// `pi (rho_P + rho_Q) |PQ|` and the bore's `4 pi (z_P + sqrt 21)`.
 fn bored_ball_rim_chamfer(on_ball: f64, down_bore: f64) -> (f64, f64) {
     let root21 = 21f64.sqrt();
     let rim = det::atan2(root21, 2.0);
