@@ -14,6 +14,24 @@ const APART: f64 = 2e-6;
 /// turns by 120 degrees.
 const ACROSS: f64 = 0.75 * PI;
 
+/// Why the controls were not settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Unsettled {
+    /// This many groups ended on the plane or axis, or on the wrong side of the plane, and no
+    /// neighbour places them.
+    Unplaced(usize),
+    /// The cage folds where this many groups were placed by their neighbours.
+    Folds(usize),
+}
+impl Unsettled {
+    /// The groups that strayed.
+    pub(super) fn groups(self) -> usize {
+        match self {
+            Self::Unplaced(groups) | Self::Folds(groups) => groups,
+        }
+    }
+}
+
 /// A control and its copies, from partner to partner.
 pub(super) fn group(partners: &[usize], first: usize) -> impl Iterator<Item = usize> + '_ {
     let next = move |&v: &usize| partners.get(v).copied().filter(|&v| v != first);
@@ -36,7 +54,7 @@ pub(super) fn settled(
     map: &SymmetryMap,
     pairing: &Pairing,
     kept: &[bool],
-) -> Result<Vec<Vec3>, usize> {
+) -> Result<Vec<Vec3>, Unsettled> {
     let order = map.order();
     let position = |v: usize| cage.points.get(v).copied().unwrap_or(Vec3::ZERO);
     let placed = |v: usize, p: Vec3| match map {
@@ -77,7 +95,7 @@ pub(super) fn settled(
             place.is_none()
         });
         if strays.len() == before {
-            return Err(before);
+            return Err(Unsettled::Unplaced(before));
         }
     }
     let placed = out.into_iter().enumerate();
@@ -85,7 +103,7 @@ pub(super) fn settled(
         .map(|(v, p)| p.unwrap_or_else(|| position(v)))
         .collect();
     if strayed > 0 && folded(cage, map, &pairing.partners, &points) {
-        return Err(strayed);
+        return Err(Unsettled::Folds(strayed));
     }
     Ok(points)
 }
@@ -132,6 +150,9 @@ fn beside(
 /// that its copies lie in each other. A face whose corners are the copies of one control is a regular
 /// polygon around the axis wherever that control is: it cannot fold, and it points the other way
 /// than before only where a control had turned it over.
+///
+/// These are all the tests there are. Faces are not tested against each other, so copies that
+/// overlap anywhere else are not found.
 pub(super) fn folded(
     cage: Cage<'_>,
     map: &SymmetryMap,

@@ -981,6 +981,90 @@ fn a_sheet_the_axis_passes_through_is_not_copied_onto_itself() {
     }
 }
 
+/// Faces are not tested against each other. Four separate sheets around the axis, at 0, 90, 180
+/// and 270 degrees, each from 2 to 4 mm out and 60 degrees wide: with s = sqrt(3) the first has
+/// its inner corners at (s, -1) and (s, 1) and its outer ones at (2 s, -2) and (2 s, 2). Its outer
+/// corners are dragged to (2, -2 s) and (2, 2 s), 120 degrees apart, and its sector is kept. No
+/// face is turned over, no edge runs across the axis (the widest turns 120 degrees around it) and
+/// the axis passes through no face, so the other three become its quarter turns, and each lies
+/// in the next for 30 degrees: (1.9, 1.9, 0) is in the kept sheet, which reaches y = 2.5 there,
+/// and in its copy, which share no control. This pins that the result is made; a check of faces
+/// against each other would refuse it.
+#[test]
+fn copies_that_overlap_away_from_the_axis_are_made() {
+    let s = 3.0_f64.sqrt();
+    let given = [(s, -1.0), (2.0 * s, -2.0), (2.0 * s, 2.0), (s, 1.0)];
+    let dragged = [(s, -1.0), (2.0, -2.0 * s), (2.0, 2.0 * s), (s, 1.0)];
+    // Quarter turns about Z.
+    let turned = |k: usize, (x, y): (f64, f64)| match k {
+        0 => (x, y),
+        1 => (-y, x),
+        2 => (-x, -y),
+        _ => (y, -x),
+    };
+    let sheets = |first: [(f64, f64); 4], others: [(f64, f64); 4]| Net {
+        points: (0..4)
+            .flat_map(|k| if k == 0 { first } else { others }.map(|at| turned(k, at)))
+            .map(|(x, y)| Vec3::new(x, y, 0.0))
+            .collect(),
+        faces: (0..4).map(|k| (4 * k..4 * k + 4).collect()).collect(),
+    };
+    let cage = sheets(dragged, given);
+    assert!(cage.points[4].dist(Vec3::new(1.0, s, 0.0)) < 1e-15);
+    assert!(cage.points[5].dist(Vec3::new(2.0, 2.0 * s, 0.0)) < 1e-15);
+    let made = repeated(cage.view(), about_z(4), CircularKeep::Sector(0), 1e-6).unwrap();
+    assert_eq!(
+        made.partners,
+        [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3]
+    );
+    assert_points(&made.points, &sheets(dragged, dragged));
+    assert!(made.points[5].dist(Vec3::new(2.0 * s, 2.0, 0.0)) < 1e-12);
+    // On the same side of all four edges of a sheet, which are in order around it.
+    let covers = |sheet: usize, x: f64, y: f64| {
+        let of = &made.points[4 * sheet..4 * sheet + 4];
+        (0..4).all(|i| {
+            let (a, b) = (of[i], of[(i + 1) % 4]);
+            (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) > 0.0
+        })
+    };
+    assert!(covers(0, 1.9, 1.9) && covers(1, 1.9, 1.9));
+    assert!(covers(0, 1.9, 2.5) && !covers(0, 1.9, 2.6) && !covers(0, 1.7, 0.0));
+    assert!(!covers(2, 1.9, 1.9) && !covers(3, 1.9, 1.9));
+    assert!((0..4).all(|sheet| !covers(sheet, 0.0, 0.0)));
+}
+
+/// Copies that would end on the axis are refused as that, not as a fold. A closed cage of six
+/// faces between two poles on the axis, at z = 5 and -5: each face runs from the top pole down one
+/// of six controls around the axis to the bottom pole and up the next, so those six have only the
+/// poles for neighbours. Four of them lie at (17, 10, 0), (-17, 10, 0) and half a turn from each.
+/// The other two should lie half a turn apart too, but one was dragged from (-5, 0, 0) to
+/// (5, 0, 1), beside its partner at (5, 0, 0): turned back by half a turn it lies at (-5, 0, 1),
+/// and the average of the two is (0, 0, 0.5), on the axis. The poles belong on the axis and say
+/// nothing of where the pair belongs. Left at (-5, 0, 0) the cage is made as it is.
+#[test]
+fn copies_that_would_end_on_the_axis_with_no_neighbour_to_place_them_are_refused_as_that() {
+    let melon = |dragged: Vec3| Net {
+        points: vec![
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(0.0, 0.0, -5.0),
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::new(17.0, 10.0, 0.0),
+            Vec3::new(-17.0, 10.0, 0.0),
+            dragged,
+            Vec3::new(-17.0, -10.0, 0.0),
+            Vec3::new(17.0, -10.0, 0.0),
+        ],
+        faces: (0..6).map(|k| vec![0, 2 + k, 1, 2 + (k + 1) % 6]).collect(),
+    };
+    let cancelling = melon(Vec3::new(5.0, 0.0, 1.0));
+    let made = repeated(cancelling.view(), about_z(2), CircularKeep::Average, 1e-6);
+    assert_eq!(made.unwrap_err(), Unsymmetric::OnAxis(1));
+    let whole = melon(Vec3::new(-5.0, 0.0, 0.0));
+    let made = repeated(whole.view(), about_z(2), CircularKeep::Average, 1e-6).unwrap();
+    assert_eq!(made.partners, [0, 1, 5, 6, 7, 2, 3, 4]);
+    assert_points(&made.points, &whole);
+}
+
 /// A control the cage does not have is refused before the layout is searched: a cube does not
 /// repeat three times about Z.
 #[test]

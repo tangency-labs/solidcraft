@@ -203,6 +203,13 @@ impl Symmetry {
         }
         Ok(())
     }
+    /// Checks a record that comes from outside: a saved one, or a browser reply. A circular record
+    /// has to be the cage's own symmetry ([`Self::validate_reflection`]): `constrain` moves every
+    /// edited control to where the record says it belongs. A mirror record is read as it always
+    /// was, by its partners alone.
+    pub fn validate_record(&self, cage: &Cage) -> Result<()> {
+        if self.circular.is_some() { self.validate_reflection(cage) } else { self.validate(cage) }
+    }
     /// Check that subdivision masks and positions are invariant under the symmetry.
     pub fn validate_reflection(&self, cage: &Cage) -> Result<()> {
         self.validate(cage)?;
@@ -358,6 +365,36 @@ mod tests {
             Symmetry { axis: 3, ..turned.clone() },
         ] {
             assert!(broken.map().is_err() && !broken.reflect(Vec3::X).is_finite() && broken.rederive(&cage).is_err());
+        }
+    }
+    /// What a saved circular record is read with. A cube of 20 mm, mirrored about YZ and repeating
+    /// twice about Z: both leave z as it is, so a corner raised by 1.5e-6 mm misses its partner by
+    /// that much. The partners a command finds there are found again, and pass; raised by 2.5e-6 mm
+    /// they do not. Every control as its own partner leads back as it should and is no symmetry of
+    /// the cube: its corners lie 10 mm from the plane and 14 mm from the axis. A record from
+    /// outside is held to that only if it is circular.
+    #[test]
+    fn a_record_is_the_cages_symmetry_only_where_its_partners_lie() {
+        let cage = super::super::primitives::Parameters { dimensions: [20.0; 3], segments: [1; 3], ..Default::default() }.build().unwrap();
+        assert_eq!(cage.points.len(), 8);
+        let turn = SymmetryMap::Circular(CircularAxis::new(Vec3::ZERO, Vec3::Z, 2).unwrap());
+        for symmetry in [Symmetry::new(&cage, 0).unwrap(), Symmetry::of(turn, Vec::new()).rederive(&cage).unwrap()] {
+            symmetry.validate_reflection(&cage).unwrap();
+            let raised = |by: f64| {
+                let mut cage = cage.clone();
+                cage.points[0].z += by;
+                cage
+            };
+            assert_eq!(symmetry.rederive(&raised(1.5e-6)).unwrap(), symmetry);
+            symmetry.validate_reflection(&raised(1.5e-6)).unwrap();
+            assert!(symmetry.rederive(&raised(2.5e-6)).is_err() && symmetry.validate_reflection(&raised(2.5e-6)).is_err());
+            let own = Symmetry { partners: (0..8).collect(), ..symmetry.clone() };
+            own.validate(&cage).unwrap();
+            assert!(own.validate_reflection(&cage).unwrap_err().0.contains("control positions must"));
+            // A record from outside: only the circular one is held to it.
+            symmetry.validate_record(&cage).unwrap();
+            assert_eq!(own.validate_record(&cage).is_err(), symmetry.circular.is_some());
+            assert_eq!(symmetry.validate_record(&raised(2.5e-6)).is_err(), symmetry.circular.is_some());
         }
     }
     /// A quarter turn about Z carries (x, y) onto (-y, x).

@@ -113,6 +113,17 @@ fn refusals_name_the_reason() {
     assert_eq!(text(Some(&[5])), format!("{repeats}; it repeats 5 times"));
     assert!(text(Some(&[])).starts_with(&format!("{repeats}, nor any other number of times")));
     assert_eq!(text(None), format!("{repeats}; the cage is too large to try other numbers"));
+    // What is tested for a fold, and no more: copies that overlap elsewhere are made.
+    assert_eq!(
+        refused(Unsymmetric::Folded).to_string(),
+        "subdivision: the result would fold (a face turned over, an edge across the axis, or the axis through a face that is not its own copy); \
+         move the axis to the middle of the cage, keep another sector or average all sectors"
+    );
+    assert_eq!(
+        refused(Unsymmetric::OnAxis(2)).to_string(),
+        "subdivision: points that belong around the axis would meet their copies on it (groups of copies: 2); move them off the axis, keep one \
+         sector instead of the average or move the axis"
+    );
     let error = |cage: &Cage, x: f64| mirror(cage, plane(Vec3::X, x), MirrorKeep::Positive, 1e-6).unwrap_err().to_string();
     assert_eq!(error(&block([4.0, 2.0, 2.0], [2, 1, 1]), 5.0), "subdivision: the mirror plane does not pass through the Form");
     // Both controls of each inner pair on the plane would end in one place.

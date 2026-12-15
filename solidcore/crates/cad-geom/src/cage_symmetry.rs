@@ -9,7 +9,7 @@ use crate::symmetry::{CircularAxis, MAX_SECTORS, MirrorPlane, SymmetryMap};
 use crate::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 use pairing::{ON_FIXED, Pairing, Unpaired, Work, pair};
-use settling::{folded, group, groups, settled};
+use settling::{Unsettled, folded, group, groups, settled};
 
 mod pairing;
 mod settling;
@@ -94,8 +94,12 @@ pub enum Unsymmetric {
         /// reached before all were tried.
         fits: Option<Vec<usize>>,
     },
-    /// Copies of the kept sector would overlap.
+    /// The result would fold: a face turned over, an edge across the axis, or a face the axis passes
+    /// through that is not its own copy. Copies that overlap anywhere else are not searched for.
     Folded,
+    /// This many groups of copies would end on the axis, all in one place, and no neighbour shows
+    /// where they belong: their kept controls lie on the axis, or cancel in the average.
+    OnAxis(usize),
     /// The cage has no such control to name the kept sector.
     NoControl,
     /// The control that should name the kept sector lies on the axis or belongs there.
@@ -129,7 +133,8 @@ pub fn mirrored(
         MirrorKeep::Negative => side(false),
         MirrorKeep::Average => vec![true; cage.points.len()],
     };
-    let points = settled(cage, &map, &pairing, &kept).map_err(Unsymmetric::Across)?;
+    let points =
+        settled(cage, &map, &pairing, &kept).map_err(|why| Unsymmetric::Across(why.groups()))?;
     Ok(symmetric(
         cage,
         &map,
@@ -171,10 +176,13 @@ pub fn repeated(
             sector(cage, axis, &pairing, control, p)
         }
     };
-    let points = settled(cage, &map, &pairing, &kept)
-        .ok()
-        .filter(|points| !folded(cage, &map, &pairing.partners, points))
-        .ok_or(Unsymmetric::Folded)?;
+    let points = settled(cage, &map, &pairing, &kept).map_err(|why| match why {
+        Unsettled::Unplaced(groups) => Unsymmetric::OnAxis(groups),
+        Unsettled::Folds(_) => Unsymmetric::Folded,
+    })?;
+    if folded(cage, &map, &pairing.partners, &points) {
+        return Err(Unsymmetric::Folded);
+    }
     Ok(symmetric(
         cage,
         &map,

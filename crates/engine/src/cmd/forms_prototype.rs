@@ -4674,13 +4674,42 @@ mod tests {
         assert_eq!(made.symmetry, Some(symmetry.clone()));
         let feature = s.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
         assert!(s.model.result(feature).unwrap().error.is_none(), "{:?}", s.model.result(feature).unwrap().error);
-        let saved = serde_json::to_value(s.doc.as_ref()).unwrap();
-        let restored: crate::doc::Document = serde_json::from_value(saved).unwrap();
+        // Read as a saved design is, which holds the record to its cage: nothing is turned off.
+        let restored = crate::doc::Document::from_json(&s.doc.to_json()).unwrap();
+        assert!(restored.load_warnings.is_empty(), "{:?}", restored.load_warnings);
         assert_eq!(restored.feature(feature).unwrap(), s.doc.feature(feature).unwrap());
         s.execute("form.edit", &json!({"feature":feature})).unwrap();
         let f = s.forms_prototype.as_ref().unwrap();
         assert_eq!(f.symmetry, Some(symmetry));
         assert_eq!(f.cage, made.cage);
+    }
+
+    /// A cube of 20 mm repeating twice about its Z axis, saved with every control as its own
+    /// partner, which no command writes: the corner at (10, 10, 10) lies 14 mm from the axis, and
+    /// that record would send it, moved by 1 mm in x, onto the axis at (0, 0, 10). Opened, the
+    /// corner goes where it is sent, alone. Nor does the editor take the record from anywhere else.
+    #[test]
+    fn a_saved_circular_symmetry_with_a_corner_off_the_axis_as_its_own_partner_is_not_taken() {
+        use crate::doc::{Document, FeatureKind};
+        use solidcraft_kernel::api::record::Vec3;
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":1})).unwrap();
+        s.execute("form.prototype.make_circular", &json!({"axis":2,"sectors":2})).unwrap();
+        let feature = s.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        let mut document = s.doc.as_ref().clone();
+        let FeatureKind::Form { definition, .. } = &mut document.feature_mut(feature).unwrap().kind else { panic!("expected the Form") };
+        definition.symmetry.as_mut().unwrap().partners = (0..8).collect();
+        let forged = definition.as_ref().clone();
+        let mut reopened = Session::new(Document::from_json(&document.to_json()).unwrap());
+        reopened.refresh();
+        reopened.execute("form.edit", &json!({"feature":feature})).unwrap();
+        let corner = forged.cage.points.iter().position(|&p| p.dist(Vec3::new(10.0, 10.0, 10.0)) < 1e-9).unwrap();
+        reopened.execute("form.prototype.set_vertices", &json!({"vertices":[corner],"positions":[[11.0,10.0,10.0]]})).unwrap();
+        let mut expected = forged.cage.points.clone();
+        expected[corner] = Vec3::new(11.0, 10.0, 10.0);
+        assert_eq!(reopened.forms_prototype.as_ref().unwrap().cage.points, expected);
+        let Err(refused) = crate::forms_prototype::Form::from_definition(forged, 1, None) else { panic!("taken") };
+        assert!(refused.to_string().contains("control positions must repeat around the axis"), "{refused}");
     }
 
     #[test]

@@ -358,7 +358,7 @@ impl Form {
         }
         parameters.validate().map_err(error)?;
         if let Some(s) = &symmetry {
-            s.validate(&cage).map_err(error)?;
+            s.validate_record(&cage).map_err(error)?;
         }
         if let Some(h) = &hierarchy
             && h.evaluate().map_err(error)? != cage

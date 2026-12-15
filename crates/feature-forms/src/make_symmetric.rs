@@ -52,9 +52,14 @@ fn refused(why: Unsymmetric) -> SubdivisionError {
             };
             format!("the cage layout does not repeat {sectors} times around this axis{others}")
         }
-        Unsymmetric::Folded => {
-            "copies of the kept sector would overlap; move the axis to the middle of the cage, keep another sector or average all sectors".into()
-        }
+        // Names what is tested. Copies that overlap anywhere else are made, so it promises no more.
+        Unsymmetric::Folded => "the result would fold (a face turned over, an edge across the axis, or the axis through a face that is not its own \
+                                copy); move the axis to the middle of the cage, keep another sector or average all sectors"
+            .into(),
+        Unsymmetric::OnAxis(groups) => format!(
+            "points that belong around the axis would meet their copies on it (groups of copies: {groups}); move them off the axis, keep one sector \
+             instead of the average or move the axis"
+        ),
         Unsymmetric::NoControl => "the point that names the kept sector does not exist".into(),
         Unsymmetric::NoSector => "the point that names the kept sector lies on the axis or belongs there; choose another one".into(),
         Unsymmetric::TooMuchWork => "no pairing was found within the work limit; the cage is too large or has too many separate pieces".into(),

@@ -216,13 +216,24 @@ one centred on the point selected when the tool opened. Points on the axis then
 move only along it. A layout that does not repeat that many times is refused
 with the counts that do fit: a cylinder's square end caps repeat two or four
 times around, a tube with eight points around its ring two, four or eight times.
-A cage of many hundred points is refused without those counts. An axis so far
-off the middle that copies of the kept sector would overlap is refused too. The
-symmetry row shows **Circular** with the sector count; choose **Off** to turn it
-off.
+A cage of many hundred points is refused without those counts. A result that
+would fold is refused too, as with an axis far off the middle: a face that
+would face the other way than all of its copies did, with three or more sectors
+an edge that would run across the axis, or a face the axis passes through that
+is not its own copy. So is one in which points that belong around the axis
+would meet their copies on it, with no neighbouring point to show where they
+belong. Faces are not tested against each other, so copies that overlap
+anywhere else are made as they are; the preview shows them before Apply. The
+symmetry row shows **Circular** with the sector count; choose **Off** to turn
+it off.
 
 Both tools work on an unrefined Form without Match or Form Surface, and Apply is
 one Undo step.
+
+A saved circular symmetry has to be the cage's own: every point's partner one
+sector further around, with the faces and creases to match. A design in which
+it is not, which no command writes, opens with that Form's symmetry turned off
+and a warning that names the Form.
 
 ## Geometry and source references
 
