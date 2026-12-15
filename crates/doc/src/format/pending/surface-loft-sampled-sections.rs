@@ -22,15 +22,20 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
     if features.len() > crate::document::MAX_FEATURES {
         return Err(DocError::Invalid("document too large".into()));
     }
-    // Each sketch feature's 3D curves (wires), by the feature's id: read once, so each section
-    // curve is one lookup.
-    let mut wires: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
+    // Each sketch feature's saved planar curves, by the feature's id: read once, so each
+    // section curve is one lookup. A section curve that is not one of them is taken for a 3D
+    // curve: a saved wire, or one a link refresh adds when the sketch is evaluated, which the
+    // file does not hold. The mark only matters to a loft the evaluation finds through 3D
+    // curves, so a curve taken for one wrongly (one deleted since) changes nothing.
+    let mut planar: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
     for f in features.iter() {
-        let (Some(id), Some(ids)) = (f.get("id").and_then(Value::as_u64), f.get("sketch").and_then(|s| s.get("wires")).and_then(Value::as_array))
-        else {
-            continue;
-        };
-        wires.entry(id).or_default().extend(ids.iter().filter_map(|w| w.get("id").and_then(Value::as_str)));
+        let Some(id) = f.get("id").and_then(Value::as_u64) else { continue };
+        let Some(sketch) = f.get("sketch").filter(|s| s.is_object()) else { continue };
+        let curves = sketch.get("curves").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let wires: BTreeSet<&str> =
+            sketch.get("wires").and_then(Value::as_array).into_iter().flatten().filter_map(|w| w.get("id").and_then(Value::as_str)).collect();
+        // A wire's id is its own, whatever a planar curve is called.
+        planar.entry(id).or_default().extend(curves.iter().filter_map(|c| c.get("id").and_then(Value::as_str)).filter(|c| !wires.contains(c)));
     }
     let mut marks = Vec::new();
     for (k, feature) in features.iter().enumerate() {
@@ -51,8 +56,10 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
             continue;
         }
         let in_space = sections.iter().any(|s| {
-            let Some(ids) = s.get("sketch").and_then(Value::as_u64).and_then(|sketch| wires.get(&sketch)) else { return false };
-            s.get("curves").and_then(Value::as_array).is_some_and(|c| c.iter().filter_map(Value::as_str).any(|c| ids.contains(c)))
+            let flat = s.get("sketch").and_then(Value::as_u64).and_then(|sketch| planar.get(&sketch));
+            s.get("curves")
+                .and_then(Value::as_array)
+                .is_some_and(|c| c.iter().filter_map(Value::as_str).any(|c| !flat.is_some_and(|f| f.contains(c))))
         });
         if in_space {
             marks.push(k);
@@ -102,6 +109,27 @@ mod tests {
         assert_eq!(empty, json!({"name": "Untitled"}));
         let too_many = vec![json!({"id": 1, "type": "box"}); crate::document::MAX_FEATURES + 1];
         assert!(super::step(&mut json!({"features": too_many})).is_err());
+    }
+
+    /// A section curve that is no saved planar curve of its sketch is taken for a 3D curve (a
+    /// link refresh adds wires the file does not hold): a loft through one is marked too. A loft
+    /// through saved planar curves only, or through profiles, is not.
+    #[test]
+    fn a_surface_loft_through_a_curve_a_link_refresh_adds_is_marked() {
+        let linked = json!({"id": 1, "type": "sketch", "sketch": {"curves": [{"id": "l1"}], "links": [{"id": "k"}]}});
+        let flat = json!({"id": 2, "type": "sketch", "sketch": {"curves": [{"id": "l1"}, {"id": "l2"}]}});
+        let sec = |sketch: u64, curve: &str| json!({"sketch": sketch, "curves": [curve]});
+        let mut v = json!({"features": [
+            linked, flat,
+            {"id": 10, "type": "surface_loft", "sections": [sec(1, "k.e3"), sec(2, "l1")]},
+            {"id": 11, "type": "surface_loft", "sections": [sec(1, "l1"), sec(2, "l2")]},
+            {"id": 12, "type": "surface_loft", "sections": [{"sketch": 2, "profiles": [0]}, {"sketch": 1, "profiles": [0]}]},
+            {"id": 13, "type": "surface_loft", "sections": [sec(9, "x"), sec(2, "l1")]}
+        ]});
+        super::step(&mut v).unwrap();
+        let marked: Vec<u64> =
+            v["features"].as_array().unwrap().iter().filter(|f| f["sampled_sections"] == json!(true)).map(|f| f["id"].as_u64().unwrap()).collect();
+        assert_eq!(marked, [10, 13], "a refreshed curve, and a sketch the file does not hold");
     }
 
     /// A surface loft that already says `sampled_sections`, either way, keeps what it says; one
