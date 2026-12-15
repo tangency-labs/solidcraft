@@ -69,6 +69,12 @@ enum K {
     /// (else of the body it names), whether or not it lies on a body: a point in the air or a
     /// plane origin off the surface has no body under it to find the frame by.
     Plane,
+    /// What a surface extension runs up to (`surface.extend`'s `up_to`), which it reads in its
+    /// sheet's frame (#32918): a plane, as [`K::Plane`] (into the frame of the first pick, the
+    /// sheet's edge); a face `{body, point}`, the point a pick on that body, into its own frame
+    /// (the extension moves the body into the sheet's frame itself); a whole body `{body}`, by its
+    /// own name. `"bounds"` and `"each_other"` stay: they are no plane names.
+    UpTo,
     /// A body name, or a list of them.
     Body,
     /// Points on a combine's tools (one, or a list): into the frame of the body `target` names,
@@ -240,6 +246,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // plane given by points.
         // Its tool face and curves it reads in its own component, as the whole trim was taken.
         "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
+        // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
+        // edges go there, and what it runs up to is read from there (`K::UpTo`).
+        "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],
@@ -307,7 +316,6 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
             | "surface.match"
             | "surface.fair"
             | "surface.morph"
-            | "surface.extend"
             | "surface.untrim"
             | "surface.blend"
             | "surface.patch"
@@ -1166,6 +1174,24 @@ impl Mapper<'_> {
             }
         }
         Some(Value::Object(m))
+    }
+
+    /// [`K::UpTo`]: what a surface extension runs up to.
+    fn up_to(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
+        let o = match v {
+            Value::String(word) if matches!(word.trim(), "bounds" | "each_other") => return None,
+            Value::Object(o) if o.contains_key("body") => o,
+            _ => return self.limit(v, body),
+        };
+        let target = o.get("body").and_then(Value::as_str)?.to_string();
+        if o.get("point").is_some_and(|p| !p.is_null()) {
+            // A pick on the target's face: into the target's frame, its name the component's own.
+            return self.picks(v, Some(&target));
+        }
+        let own = self.own_name(&target)?;
+        let mut out = o.clone();
+        out.insert("body".into(), Value::String(own));
+        Some(Value::Object(out))
     }
 
     fn plane(&mut self, v: &Value) -> Option<Value> {
@@ -2273,7 +2299,7 @@ fn map_local_with_input(
             if id == "solid.split_face" && *k == "plane" && obj.get("tool").is_some_and(|t| !t.is_null()) {
                 continue;
             }
-            let is_pick = matches!(kind, Pick | Picks | ToolPicks | ToolFace | Plane | Here | HerePlane | ActivePicks);
+            let is_pick = matches!(kind, Pick | Picks | ToolPicks | ToolFace | Plane | UpTo | Here | HerePlane | ActivePicks);
             if is_pick != pass {
                 continue;
             }
@@ -2379,6 +2405,7 @@ fn map_local_with_input(
                     }
                 }
                 Plane => m.limit(v, body.as_deref()),
+                UpTo => m.up_to(v, body.as_deref()),
                 ToolFace => m.tool_face(v, body.as_deref()),
                 Body => m.body(v),
                 TargetPoints => {

@@ -4188,6 +4188,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved extensions up to a body or face, in a design with placed components, stopped at
         // the target's modelled place rather than where it is shown (#31347): they rebuild once.
         "extend-up-to-shown-31347".hash(&mut h);
+        // Saved by 0.64 and 0.65, they also read their edge picks in the feature's component
+        // frame, where the sheet was shown; the picks are now on the sheet in its own frame
+        // (#32918), so these rebuild once more, and may need their edges picked again.
+        "extend-picks-on-the-sheet-32918".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::Thicken { operation, .. } if *operation != Operation::NewBody)
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
@@ -8982,6 +8986,17 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         FeatureKind::SurfaceBlend { from, to, .. } => {
             reads.placed_body(st, &from.body);
             reads.placed_body(st, &to.body);
+        }
+        // An extension up to a body or face reads that body where it is shown from the sheet
+        // (#32918): moving the sheet's part or the target's extends it again.
+        FeatureKind::SurfaceExtend {
+            body,
+            up_to: Some(crate::ExtendTo::Body(target) | crate::ExtendTo::Face(crate::FaceAt { body: target, .. })),
+            ..
+        } => {
+            frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+            reads.placed_body(st, body);
+            reads.placed_body(st, target);
         }
         // A mutual trim, and a fillet or chamfer of two surfaces, cut the second body where it is
         // shown from the first.
