@@ -367,9 +367,9 @@ pub fn held_row(
         return Err(SolidError::invalid_input(OP, "a rational surface"));
     }
     let dir = along(side);
-    let (own_degree, own_knots) = match dir {
-        Direction::V => (s.q(), s.v_knots()),
-        _ => (s.p(), s.u_knots()),
+    let own_degree = match dir {
+        Direction::V => s.q(),
+        _ => s.p(),
     };
     // clamped both ways: across the side too, or its first or last row is not its boundary
     if !(clamped(s.u_knots(), s.p()) && clamped(s.v_knots(), s.q()) && clamped(knots, degree)) {
