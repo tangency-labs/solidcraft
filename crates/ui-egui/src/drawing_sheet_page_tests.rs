@@ -3578,8 +3578,10 @@ fn a_balloon_tip_drag_edits_once_on_release() {
 
     // Rested part of the way, then moved on: the tip the drag shows is where the release puts it,
     // its whole way from where it began, though the sheet already holds the rested part.
+    settle(&mut h);
     let (first, second) = (egui::vec2(-15.0, 10.0), egui::vec2(-10.0, 20.0));
     drag_in_frames(&mut h, from, first, 20);
+    assert!(matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::BalloonTip(_))), "the tip drags again");
     h.frames(3);
     assert_ne!(h.app.session.doc.to_json(), original, "the rest moved the tip");
     for k in 1..=20 {
@@ -3601,11 +3603,9 @@ fn a_balloon_tip_drag_edits_once_on_release() {
 /// (a Delete of another object) stays done.
 #[test]
 fn esc_after_another_command_mid_drag_leaves_that_command_done() {
-    use solidcraft_engine::Sel;
     let (mut h, _) = plate_sheet();
-    let record = h.app.session.drawing("drawing.inspect").unwrap();
-    let (drawing, dimension) = (record.id, record.dimensions[0].id);
-    let sheet = solidcraft_engine::doc::ids::encode(record.sheets[0].id);
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let note = h.app.run("drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [20, 20], "content": "Other"})).unwrap()["note"].clone();
     let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
     let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
     let from = screen_of(&mut h, table);
@@ -3614,16 +3614,13 @@ fn esc_after_another_command_mid_drag_leaves_that_command_done() {
     h.frames(3);
     assert!(crate::dim_view::preview().is_some(), "the drag is still going");
     let rested = h.app.session.doc.to_json();
-    h.app.session.selection = vec![Sel::Drawing { drawing, object: dimension }];
-    h.app.run("selection.delete", json!({})).unwrap();
+    h.app.run("drawing.note.delete", json!({"note": note})).unwrap();
     let deleted = h.app.session.doc.to_json();
     assert_ne!(deleted, rested, "the delete ran");
     let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
     h.frame_with(vec![esc]);
     release(&mut h, from + by);
-    let record = h.app.session.drawing("drawing.inspect").unwrap();
-    assert!(record.dimensions.iter().all(|d| d.id != dimension), "Esc left the delete done");
-    assert_eq!(h.app.session.doc.to_json(), deleted, "Esc undid nothing");
+    assert_eq!(h.app.session.doc.to_json(), deleted, "Esc undid nothing: the note stays deleted, the table where it rested");
 }
 
 /// What the pointer is over, and what is selected, is lit in the accent colour as in a sketch,
