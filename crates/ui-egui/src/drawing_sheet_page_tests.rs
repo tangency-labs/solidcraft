@@ -3444,7 +3444,7 @@ fn screen_of(h: &mut Harness, object: u64) -> egui::Pos2 {
     OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen((bounds.min + bounds.max) * 0.5)
 }
 
-/// A drag of a table, a note or a selection of a view and a note goes as a view's does (#30731): the
+/// A drag of a table, a note or a selection of a table and a note goes as a view's does (#30731): the
 /// sheet shows it where it goes, and nothing runs until the pointer lets go. A move every frame
 /// rebuilt the sheet every frame, which with a parts list on the sheet lagged by a tenth of a second
 /// a step. Then one `drawing.object.move` by the whole way, the same drawing as that one command
@@ -3452,15 +3452,14 @@ fn screen_of(h: &mut Harness, object: u64) -> egui::Pos2 {
 #[test]
 fn a_placed_drag_moves_nothing_until_release_then_moves_once() {
     use solidcraft_engine::Sel;
-    let (mut h, front) = plate_sheet();
+    let (mut h, _) = plate_sheet();
     let decode = |v: &Value, key: &str| solidcraft_engine::doc::ids::decode(v[key].as_str().unwrap()).unwrap();
     let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
     let table = decode(&h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap(), "table");
     let note =
         decode(&h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap(), "note");
-    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
     let encode = solidcraft_engine::doc::ids::encode;
-    for (what, grab, objects) in [("table", table, vec![table]), ("note", note, vec![note]), ("view and note", note, vec![front, note])] {
+    for (what, grab, objects) in [("table", table, vec![table]), ("note", note, vec![note]), ("table and note", note, vec![table, note])] {
         let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
         h.app.session.selection = objects.iter().map(|&object| Sel::Drawing { drawing, object }).collect();
         let from = screen_of(&mut h, grab);
@@ -3484,6 +3483,49 @@ fn a_placed_drag_moves_nothing_until_release_then_moves_once() {
         h.app.run("drawing.object.move", json!({"objects": objects, "by_mm": [way.x, way.y]})).unwrap();
         assert_eq!(h.app.session.doc.to_json(), moved, "{what}: the drag gives what one move by its way gives");
         h.app.run("edit.undo", json!({})).unwrap();
+    }
+}
+
+/// A selection with a view in it moves as the pointer goes. Moving a view also moves the views lined
+/// up with it, and a view lined up with its parent keeps its parent's centre across its free axis.
+/// A preview of the dragged marks alone would show neither. The front view with a note: the right
+/// view follows it up and down. The right view with a note: it moves only along its free axis.
+#[test]
+fn a_drag_of_a_view_and_a_note_moves_the_views_lined_up_as_the_move_does() {
+    use solidcraft_engine::Sel;
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let decode = |v: &Value| solidcraft_engine::doc::ids::decode(v["note"].as_str().unwrap()).unwrap();
+    let note = decode(&h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap());
+    let right = h.app.session.drawing("drawing.inspect").unwrap().views.iter().map(|v| v.id).find(|&id| id != front).unwrap();
+    let centres = |h: &Harness| {
+        let d = h.app.session.drawing("drawing.inspect").unwrap();
+        (d.view_centre(front).unwrap(), d.view_centre(right).unwrap())
+    };
+    for (what, view) in [("front and note", front), ("right and note", right)] {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+        h.app.session.selection = vec![Sel::Drawing { drawing, object: view }, Sel::Drawing { drawing, object: note }];
+        let from = screen_of(&mut h, note);
+        let (before, undo) = (centres(&h), h.app.session.undo.len());
+        let by = egui::vec2(60.0, -40.0);
+        drag_in_frames(&mut h, from, by, 30);
+        assert!(crate::dim_view::preview().is_none(), "{what}: moves as the pointer goes, not as a preview");
+        let ((front_was, right_was), (front_is, right_is)) = (before, centres(&h));
+        if view == front {
+            assert_ne!(front_is, front_was, "{what}: the front view moved during the drag");
+            assert_eq!(
+                (right_is.x, right_is.y - right_was.y),
+                (right_was.x, front_is.y - front_was.y),
+                "{what}: the right view follows it up and down"
+            );
+        } else {
+            assert_eq!(front_is, front_was, "{what}: the front view stays");
+            assert!(right_is.x != right_was.x && right_is.y == right_was.y, "{what}: the right view moves only along its free axis");
+        }
+        release(&mut h, from + by);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{what}: one undo step");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(30);
     }
 }
 

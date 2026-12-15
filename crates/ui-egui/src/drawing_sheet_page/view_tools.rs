@@ -158,12 +158,19 @@ pub(super) fn placed(kind: ObjectKind) -> bool {
 /// where they go and moves them once, on release, as a view's drag does: a move every frame
 /// rebuilt the sheet every frame (#30731).
 ///
-/// The one exception: a drag with a dimension's text in it, alone or in a selection, still moves
-/// as the pointer goes. Moving that text lays the dimension's lines out again, and the engine can't
-/// yet lay out one dimension at a new place for a preview. When it can, this branch goes.
+/// Two exceptions still move as the pointer goes, alone or in a selection:
+/// - a dimension's text: moving it lays the dimension's lines out again, and the engine can't yet lay
+///   out one dimension at a new place for a preview;
+/// - a view: moving it also moves its dimensions and the views lined up with it, and keeps a view
+///   lined up with its parent on its free axis. The preview moves only the dragged marks, by the
+///   pointer's way, so it would show a place the move doesn't make.
+///
+/// When the preview places each thing as the move does, these branches go.
 fn begin_sheet_drag(app: &SolveApp, drawing: &Drawing, items: Vec<(crate::dim_view::Dragged, Vec2)>, pointer: Vec2) {
-    let dimension = items.iter().any(|(item, _)| matches!(item, crate::dim_view::Dragged::Drawing(id) if drawing.dimension(*id).is_some()));
-    if dimension {
+    let live = items
+        .iter()
+        .any(|(item, _)| matches!(item, crate::dim_view::Dragged::Drawing(id) if drawing.dimension(*id).is_some() || drawing.view(*id).is_some()));
+    if live {
         crate::dim_view::begin_group_drag(app, items, pointer);
     } else {
         crate::dim_view::begin_preview_drag(app, items, pointer);
