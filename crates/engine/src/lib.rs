@@ -108,6 +108,7 @@ pub use cmd::extrude_reach;
 pub use cmd::feature_to_object_target;
 pub use cmd::find_command;
 pub use cmd::joinable_body;
+pub use cmd::marked_body;
 pub use cmd::motion::AutomaticExplode;
 pub use cmd::motion_warm::{WarmStart, study_step_copy, warm_start_after};
 pub use cmd::named_view_camera;
@@ -7873,14 +7874,14 @@ impl Session {
                 failure = Some(StepFailure { index: i, command: None, error: EngineError::Other("missing `command`".into()) });
                 break;
             };
-            let p = c.get("params").cloned().unwrap_or(Value::Null);
+            let mut run = || step_params(c).and_then(|p| self.execute(id, &p));
             let r = match profile {
                 Some(profile) => {
-                    let (r, step) = timing::time(profile, || self.execute(id, &p));
+                    let (r, step) = timing::time(profile, run);
                     steps.push(step.to_json(i, id));
                     r
                 }
-                None => self.execute(id, &p),
+                None => run(),
             };
             match r {
                 Ok(r) => {
@@ -7937,6 +7938,16 @@ impl StepFailure {
             Some(id) => EngineError::Other(format!("step {} ({id}): {}", self.index + 1, self.error)),
             None => EngineError::Other(format!("script step {}: {}", self.index + 1, self.error)),
         }
+    }
+}
+
+/// A step's `params`: an object, or null when it has none. Commands read named parameters, so
+/// text or a list would run the command as if it were given none.
+pub fn step_params(step: &Value) -> Result<Value> {
+    match step.get("params") {
+        None | Some(Value::Null) => Ok(Value::Null),
+        Some(p @ Value::Object(_)) => Ok(p.clone()),
+        Some(_) => Err(EngineError::Other("`params` must be an object".into())),
     }
 }
 
