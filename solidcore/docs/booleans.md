@@ -462,7 +462,12 @@ its open boundary, where such a piece is the loop's own end, so there it stays (
 rounds an inset with). A piece with both ends loose (two bodies touching along a line) or one
 that continues a chain stays too: the merge may close the loop with it. So does a piece coincident
 with a face, the copy of an edge a coincident pair places whole on the other body's face of the same
-surface (a bore recut coaxially at its own radius, above).
+surface (a bore recut coaxially at its own radius, above). And so does a piece whose loose end is on
+a vertex of its edge or on the boundary of its face: the edge or the face ends there, so the piece is
+a whole line the bodies touch along, not a curve that left the edge, which ends inside both (the rig
+case `booleans/3665-join-extrude-column-on-floor-and-curved-walls`: the seam of a channel's inner
+wall lies on the line where a column standing in the channel is tangent to the wall, and the
+column's top circle touches the seam in one point, where the piece ends).
 
 **A curve end on the face's boundary.** An interval of a curve inside a face used to take an end
 the boundary intersections left unclassified for a point inside the face

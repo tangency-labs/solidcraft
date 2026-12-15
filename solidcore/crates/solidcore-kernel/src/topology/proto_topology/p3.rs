@@ -2901,7 +2901,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// (two bodies touching along a line), or one that continues a chain (one other proto edge
     /// at its other end), may be what the merge closes the loop with, and stays; so does a piece
     /// coincident with a proto face, an edge a coincident face pair copies whole onto the
-    /// other body's face of the same surface (a bore recut coaxially at its own radius). One pass
+    /// other body's face of the same surface (a bore recut coaxially at its own radius), and a
+    /// piece whose loose end is on a vertex of its edge or on the boundary of its face: there
+    /// the edge or the face ends, so the piece is the whole of a line the bodies touch along,
+    /// not a curve that left the edge, which ends inside both (a channel wall's seam on the
+    /// line where a column standing in the channel is tangent to the wall, up to the column's
+    /// top circle, which touches the seam in that one point). One pass
     /// finds them all: deleting a spur leaves its loose proto vertex without proto edges and an
     /// odd number of others at its other one, so it makes no new spur, and a spur found before
     /// is checked again before it goes. The caller runs it only where both B-reps are closed
@@ -2932,7 +2937,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Whether `pe` lies on an edge of one B-rep and in a face of the other, by every one of
     /// its definitions, and is a spur of the loop: one of its two (distinct) proto vertices has
-    /// no other proto edge, the other an even number of others, at least two
+    /// no other proto edge, the other an even number of others, at least two; it coincides with
+    /// no proto face, and its loose end lies inside its edge and inside its face
     /// ([`Self::drop_loose_edge_in_face_pieces`]).
     fn is_loose_edge_in_face_piece(&self, pe: ProtoEdgeId) -> Result<bool> {
         let e = self
@@ -2979,10 +2985,40 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // one end reaches no other proto edge; the other is on a loop without this one: an even
         // number of others, at least two, run through it
         let on_loop = |n: usize| n >= 3 && (n - 1) % 2 == 0;
-        let spur = (at_start == 1 && on_loop(at_end)) || (at_end == 1 && on_loop(at_start));
+        let loose = if at_start == 1 && on_loop(at_end) {
+            start
+        } else if at_end == 1 && on_loop(at_start) {
+            end
+        } else {
+            return Ok(false);
+        };
         // a piece that coincides with a proto face is a copy of an edge onto a face of the same
         // surface, which coincident face pairs place whole: it is no curve's spur
-        Ok(spur && e.coinc_proto_faces().is_empty())
+        if !e.coinc_proto_faces().is_empty() {
+            return Ok(false);
+        }
+        // a curve that left the edge's tolerance ends inside the edge and inside the face; a
+        // loose end on the edge's vertex or on the face's boundary is where the edge or the face
+        // ends, so the piece is a whole line of contact there
+        let (edge_side, face_side) = if as_kind(topos.0, ClassObjectKind::Edge).is_some() {
+            (1, 2)
+        } else {
+            (2, 1)
+        };
+        let vds = self
+            .proto_vertex(loose)
+            .ok_or(dangling("proto vertex is deleted"))?
+            .vertex_definitions();
+        let mut inside = !vds.is_empty();
+        for &vd in vds {
+            let v = self
+                .vertex_def(vd)
+                .ok_or(dangling("vertex definition is deleted"))?;
+            inside = inside
+                && v.src_topo_type(edge_side) == PointClassType::Edge
+                && v.src_topo_type(face_side) == PointClassType::Face;
+        }
+        Ok(inside)
     }
 }
 
