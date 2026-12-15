@@ -4292,6 +4292,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // beside (#31196) rebuild once, so a design that comes out differently says so.
         "sheet-return-gap-31196".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
+        // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
+        // in a closed cavity facing the cavity (#32517) rebuild once: a plate standing on such a
+        // face got no tabs, or no holes in the face it bolts to.
+        "faces-in-closed-cavity-32517".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetHem { .. }) {
         // Saved hems predating one beside a contour flange's bend stopping where the bend starts
         // (#29606) rebuild once, so a design that comes out differently says so.

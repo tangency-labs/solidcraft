@@ -3860,6 +3860,163 @@ fn a_blind_hole_and_a_boss_move_by_their_rings_either_way() {
     }
 }
 
+/// The block 40 x 40 x 20 with a closed cavity 30 x 30 x 10 from z = 5 (23000 of material), with
+/// `tool` joined into the cavity.
+fn in_a_cavity(tool: Body) -> Body {
+    let hollow = crate::boolean::boolean(
+        make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap(),
+        make_box([-15.0, -15.0, 5.0], [30.0, 30.0, 10.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    crate::boolean::boolean(hollow, tool, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// [`in_a_cavity`] with a pin of radius 4, 5 high, on the cavity's floor.
+fn pin_in_a_cavity() -> Body {
+    in_a_cavity(make_cylinder([0.0, 0.0, 4.0], 4.0, 6.0).unwrap())
+}
+
+/// The record index of the face of `b` whose tight box has the corners `lo` and `hi`.
+fn face_in_box(b: &Body, order: &Order, lo: [f64; 3], hi: [f64; 3]) -> usize {
+    face(b, order, |bx| {
+        let (a, z) = (bx.min(), bx.max());
+        [a.x - lo[0], a.y - lo[1], a.z - lo[2]]
+            .into_iter()
+            .chain([z.x - hi[0], z.y - hi[1], z.z - hi[2]])
+            .all(|gap| gap.abs() < 1e-6)
+    })
+}
+
+/// A pin, a block, a ball or a column standing in a closed cavity moves the way its distance
+/// says (#32517): the block 40 x 40 x 20 with a closed cavity 30 x 30 x 10 (23000 of material),
+/// and on the cavity's floor (z = 5) what stands there. Neither side of such a face is the
+/// outside of the body, and the offset took the material's: +0.5 made the pin's radius 3.5.
+/// The cavity's own floor and wall, with the pin beside them, move as they did.
+#[test]
+fn what_stands_in_a_closed_cavity_moves_its_own_way() {
+    // what moves, the body, the moved face's box (its corners), the distance, the volume after
+    type Row = (&'static str, fn() -> Body, [[f64; 3]; 2], f64, f64);
+    all_fixes();
+    let pin = pin_in_a_cavity;
+    let block = || in_a_cavity(make_box([-4.0, -4.0, 4.0], [8.0, 8.0, 6.0]).unwrap());
+    let ball = || in_a_cavity(make_sphere([0.0, 0.0, 5.0], 4.0).unwrap());
+    let column = || in_a_cavity(make_cylinder([0.0, 0.0, 4.0], 4.0, 12.0).unwrap());
+    let disk = |r: f64| PI * r * r;
+    let half_ball = |r: f64| 2.0 / 3.0 * PI * r * r * r;
+    let rows: [Row; 9] = [
+        (
+            "the pin's side out",
+            pin,
+            [[-4.0, -4.0, 5.0], [4.0, 4.0, 10.0]],
+            0.5,
+            23000.0 + disk(4.5) * 5.0,
+        ),
+        (
+            "the pin's side in",
+            pin,
+            [[-4.0, -4.0, 5.0], [4.0, 4.0, 10.0]],
+            -0.5,
+            23000.0 + disk(3.5) * 5.0,
+        ),
+        (
+            "the pin's top",
+            pin,
+            [[-4.0, -4.0, 10.0], [4.0, 4.0, 10.0]],
+            0.5,
+            23000.0 + disk(4.0) * 5.5,
+        ),
+        (
+            "the block's side",
+            block,
+            [[4.0, -4.0, 5.0], [4.0, 4.0, 10.0]],
+            0.5,
+            23000.0 + 8.5 * 8.0 * 5.0,
+        ),
+        (
+            "the block's top",
+            block,
+            [[-4.0, -4.0, 10.0], [4.0, 4.0, 10.0]],
+            0.5,
+            23000.0 + 8.0 * 8.0 * 5.5,
+        ),
+        (
+            "the ball",
+            ball,
+            [[-4.0, -4.0, 5.0], [4.0, 4.0, 9.0]],
+            0.5,
+            23000.0 + half_ball(4.5),
+        ),
+        (
+            "the column's side",
+            column,
+            [[-4.0, -4.0, 5.0], [4.0, 4.0, 15.0]],
+            0.5,
+            23000.0 + disk(4.5) * 10.0,
+        ),
+        (
+            "the cavity's floor",
+            pin,
+            [[-15.0, -15.0, 5.0], [15.0, 15.0, 5.0]],
+            0.5,
+            23000.0 + 900.0 * 0.5 + disk(4.0) * 4.5,
+        ),
+        (
+            "the cavity's wall",
+            pin,
+            [[15.0, -15.0, 5.0], [15.0, 15.0, 15.0]],
+            0.5,
+            23000.0 + 300.0 * 0.5 + disk(4.0) * 5.0,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, body, [lo, hi], d, want) in rows {
+        let b = body();
+        let o = order(&b);
+        let moved = face_in_box(&b, &o, lo, hi);
+        offset_faces(&b, &o, &[moved], d).unwrap();
+        assert!(
+            b.check(crate::CheckLevel::All).unwrap().is_valid(),
+            "{what}"
+        );
+        let got = volume(&b);
+        // a volume that is not a number is wrong too
+        let right = rel(got, want) <= 1e-9;
+        if !right {
+            wrong.push(format!("{what}: {got}, not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Draft and the side a chamfer's first size goes on read the same outward side (#32517): in the
+/// closed cavity the draft leaned out instead of in, and the pin's top counted as facing down.
+#[test]
+fn a_draft_and_a_chamfers_first_side_face_out_in_a_closed_cavity() {
+    const Z: [f64; 3] = [0.0, 0.0, 1.0];
+    all_fixes();
+    // one side of the 8 x 8 x 5 block leaned in by a fifth about its foot loses 8 (5 * 1) / 2
+    let b = in_a_cavity(make_box([-4.0, -4.0, 4.0], [8.0, 8.0, 6.0]).unwrap());
+    let o = order(&b);
+    let side = face_in_box(&b, &o, [4.0, -4.0, 5.0], [4.0, 4.0, 10.0]);
+    let atan_fifth = 0.197_395_559_849_880_78;
+    super::draft(&b, &o, &[side], [0.0, 0.0, 5.0], Z, Z, atan_fifth).unwrap();
+    assert!(rel(volume(&b), 23300.0) < 1e-9, "{}", volume(&b));
+
+    let b = pin_in_a_cavity();
+    // off the side's seam, which ends on the rim at (4, 0)
+    let rim = edge_at(&b, [0.0, 4.0, 10.0]);
+    let mut up = crate::blend::edge_faces_along(&b, rim, Z)
+        .unwrap()
+        .map(|(_, up)| up);
+    up.sort_by(f64::total_cmp);
+    // the pin's side, level, and its top
+    assert!(up[0].abs() < 1e-12 && (up[1] - 1.0).abs() < 1e-12, "{up:?}");
+}
+
 /// The 30 x 20 x 10 block with a boss of radius 3 and height 10 at (15, 10) on its top, turned
 /// from a block 20 high: everything above z = 10 but the boss taken away, so the boss's top is
 /// the high block's plane.
