@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::content::Contents;
-use crate::schema::{check_arguments, check_prompt_arguments};
+use crate::schema::{check_arguments, check_prompt_arguments, read_quoted_booleans};
 
 /// The newest protocol revision we speak; offered when the client asks for one we don't know.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -500,11 +500,12 @@ impl<T: Tools> Server<T> {
             "tools/list" => Ok(json!({"tools": self.tools.list()})),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or((INVALID_PARAMS, "missing tool `name`".to_string()))?;
-                let args = match params.get("arguments") {
+                let mut args = match params.get("arguments") {
                     None | Some(Value::Null) => json!({}),
                     Some(a) => a.clone(),
                 };
                 let definition = self.tools.definition(name);
+                read_quoted_booleans(definition.as_slice(), name, &mut args);
                 check_arguments(definition.as_slice(), name, &args).map_err(|e| (INVALID_PARAMS, e))?;
                 let progress =
                     progress_token(params).and_then(|token| self.notifier.as_ref().and_then(|emit| ProgressReporter::new(token, Arc::clone(emit))));

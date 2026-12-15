@@ -347,6 +347,70 @@ fn outermost_order_and_forbidden_bottom_are_declarative() {
 }
 
 #[test]
+fn a_closed_pinned_panel_reopens_outermost_when_others_took_its_place() {
+    let mut service = fixture_service(false).unwrap();
+    service.dispatch(transaction(vec![fixture_open("fixture.pin", "pin", "pins", Zone::Left, 0).unwrap()])).unwrap();
+    service.dispatch(transaction(vec![Mutation::Close { instance: id("pin") }])).unwrap();
+    // While the pin is closed, another panel takes the outer place on its side.
+    open(&mut service, "one", "first");
+    service
+        .dispatch(transaction(vec![Mutation::Open { kind: PanelKind::new("fixture.pin").unwrap(), instance: id("pin"), destination: None }]))
+        .unwrap();
+    assert_eq!(service.layout().sections.first().unwrap().tabs, vec![id("pin")]);
+    validate(service.layout(), service.registry()).unwrap();
+}
+
+/// The Assistant button's own transaction: open, unfold the remembered section, activate.
+#[test]
+fn a_closed_pinned_panel_reopens_under_the_identity_it_remembers() {
+    let mut service = fixture_service(false).unwrap();
+    service.dispatch(transaction(vec![fixture_open("fixture.pin", "pin", "pins", Zone::Left, 0).unwrap()])).unwrap();
+    service.dispatch(transaction(vec![Mutation::Close { instance: id("pin") }])).unwrap();
+    open(&mut service, "one", "first");
+    service
+        .dispatch(transaction(vec![
+            Mutation::Open { kind: PanelKind::new("fixture.pin").unwrap(), instance: id("pin"), destination: None },
+            Mutation::Collapse { section: section("pins"), collapsed: false },
+            Mutation::Activate { instance: id("pin") },
+        ]))
+        .unwrap();
+    assert_eq!(service.layout().sections.first().unwrap().id, section("pins"));
+    validate(service.layout(), service.registry()).unwrap();
+}
+
+/// A pin in its own outer column beside another comes back in its own column, still folded.
+#[test]
+fn a_closed_pinned_panel_reopens_in_its_own_outer_column() {
+    let mut service = fixture_service(false).unwrap();
+    service.dispatch(transaction(vec![fixture_open("fixture.pin", "pin", "pins", Zone::Left, 0).unwrap()])).unwrap();
+    service
+        .dispatch(transaction(vec![
+            Mutation::Open {
+                kind: PanelKind::new("fixture.log").unwrap(),
+                instance: id("one"),
+                destination: Some(Destination::Relative {
+                    section: section("pins"),
+                    placement: RelativePlacement::AfterColumn,
+                    new_section: section("first"),
+                    new_column: Some(ColumnId::new("beside").unwrap()),
+                    size: size(280.0, 240.0),
+                }),
+            },
+            Mutation::Collapse { section: section("pins"), collapsed: true },
+        ]))
+        .unwrap();
+    service.dispatch(transaction(vec![Mutation::Close { instance: id("pin") }])).unwrap();
+    service
+        .dispatch(transaction(vec![Mutation::Open { kind: PanelKind::new("fixture.pin").unwrap(), instance: id("pin"), destination: None }]))
+        .unwrap();
+    let pins = service.layout().section(&section("pins")).unwrap();
+    assert!(pins.collapsed);
+    assert_ne!(pins.column, service.layout().section(&section("first")).unwrap().column);
+    assert_eq!(service.layout().sections.first().unwrap().id, section("pins"));
+    validate(service.layout(), service.registry()).unwrap();
+}
+
+#[test]
 fn joins_intersect_two_dimensional_constraints_without_changing_active_tab() {
     let base = synthetic_registry().unwrap().get(&PanelKind::new("fixture.log").unwrap()).unwrap().clone();
     let mut registry = PanelRegistry::default();
