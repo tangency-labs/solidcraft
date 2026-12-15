@@ -912,8 +912,11 @@ fn the_hosts_look_becomes_the_apps() {
         host.is_connected().then_some(())
     });
     let [r, g, b, _] = BLUE_SET.to_array();
-    let look =
-        craft_dock::protocol::Look { dark: true, colors: [("accent".to_owned(), vec![format!("#{r:02x}{g:02x}{b:02x}ff")])].into_iter().collect() };
+    let look = craft_dock::protocol::Look {
+        dark: true,
+        colors: [("accent".to_owned(), vec![format!("#{r:02x}{g:02x}{b:02x}ff")])].into_iter().collect(),
+        ..Default::default()
+    };
     let req = host.set_look(&look).expect("a look sent");
     assert_eq!(host.set_look(&look), None, "the same look is not sent again");
     let mut seen = Vec::new();
@@ -1265,6 +1268,7 @@ fn eframe_app_draws_with_msaa_and_depth() {
             view: false,
             look: false,
             undock: false,
+            keys: false,
         };
         craft_dock::eframe_guest::run(&app("DepthApp"), Vec::new(), options, Box::new(make_depth_app)).expect("eframe guest");
         return;
