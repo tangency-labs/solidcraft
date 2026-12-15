@@ -2,7 +2,7 @@
 
 `run_script {source}` runs a TypeScript program inside SolidCraft. The program calls the same commands as `batch`, plus its own maths, loops and checks, in one tool call. Use it when a part needs more than a few steps, computed positions, or a check between steps. For one or two quick changes, `call_command` is enough.
 
-The script is TypeScript with the types stripped, not checked. It runs in a sandbox: no files, network, clock or `Math.random`, and `Math.sin` and the rest give the same bits on every machine.
+The script is TypeScript with the types stripped, not checked. It runs in a sandbox: no files, network, clock or `Math.random`, and `Math.sin` and the rest give the same bits on every machine. Write powers as `Math.pow(a, b)`: `**` is refused, because it would use the platform's maths.
 
 ## The shape of a script
 
@@ -92,7 +92,7 @@ solid.cylinder({ diameter: 2 * R, height: t, base: [0, 0, 0], name: "Flange" }, 
 let volume = Math.PI * R * R * t;
 for (let i = 0; i < n; i++) {
   const a = (2 * Math.PI * i) / n;
-  volume -= Math.PI * (bolt / 2) ** 2 * t;
+  volume -= Math.PI * Math.pow(bolt / 2, 2) * t;
   solid.hole({ position: [(pcd / 2) * Math.cos(a), (pcd / 2) * Math.sin(a), t], diameter: bolt, name: `Bolt${i + 1}` },
     { expect: { volume_mm3: volume } });
 }
