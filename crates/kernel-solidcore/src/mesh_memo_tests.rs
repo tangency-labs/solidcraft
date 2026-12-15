@@ -90,6 +90,22 @@ fn cylinder_end_at_finds_both_ends_without_tessellating() {
 }
 
 #[test]
+fn cylinder_end_at_obeys_a_cancelled_watch() {
+    struct Cancelled;
+    impl crate::watch::Watch for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+
+    let body = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 5.0).unwrap().keeping_meshes();
+    assert!(crate::watch::watching(std::sync::Arc::new(Cancelled), || crate::cylinder_end_at(&body, Vec3::ZERO)).is_none());
+    assert!(body.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
+}
+
+#[test]
 fn cylinder_end_at_uses_the_extreme_of_an_oblique_trim() {
     let tube = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
     let slant = solidcore_record::Plane { origin: Vec3::Z * 10.0, x: Vec3::X, y: Vec3::new(0.0, 2.0, -1.0).normalized().unwrap() };
