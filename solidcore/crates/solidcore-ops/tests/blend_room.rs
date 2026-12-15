@@ -6,7 +6,8 @@
 //! naming the size that builds (T-4583); a crease round too large for the narrow strip of an
 //! earlier round refused naming the size that builds, its sizing's work bounded
 //! (solidcore#3553); a boss's foot round running past the block's rim, trimmed by the block's
-//! side continued (owner 2026-12-06: overflow builds); a concave chamfer at least as wide as
+//! side continued (owner 2026-12-06: overflow builds), and past a leaning round wall's rim, by that
+//! wall continued (SolidCraft #31899); a concave chamfer at least as wide as
 //! the floor it runs along, built flush with the continued outer wall (#24779).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
@@ -658,6 +659,146 @@ fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
             "r {r}: the rounded body is valid"
         );
     }
+}
+
+/// The area two circles of radii `a` and `b`, their centres `d` apart, have in common, the
+/// first not round the second.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn common_area(a: f64, b: f64, d: f64) -> f64 {
+    if d + a <= b {
+        return std::f64::consts::PI * a * a;
+    }
+    if a + b <= d {
+        return 0.0;
+    }
+    let half_angle = |a: f64, b: f64| det::acos((d * d + a * a - b * b) / (2.0 * d * a));
+    let kite = (a + b - d) * (d + a - b) * (d - a + b) * (a + b + d);
+    a * a * half_angle(a, b) + b * b * half_angle(b, a) - 0.5 * det::sqrt(kite)
+}
+
+/// SolidCraft #31899: the foot of a boss on the top of a part whose round wall leans, chamfered
+/// and rounded wider than the room to the rim: a truncated cone narrower or wider at its top
+/// than at its base, and a tapered hole. The wall, a cone, is continued up into the void as an
+/// upright one is (#31695) and trims the blend. What the blend adds is the integral over the
+/// height `u` of the circle about the boss's axis that its section reaches to, as far as it
+/// lies over the part, less the boss's own; by midpoints over `s`, `u = size s^2`. Before, a
+/// wall that leans was refused.
+#[test]
+fn a_boss_foot_blend_past_a_leaning_walls_rim_is_trimmed_by_that_wall() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    const N: u32 = 100_000;
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let cone = |base, top| make_cone([0.0; 3], base, top, 15.0).unwrap();
+    let cut = |a, b| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let plate = || make_cylinder([0.0; 3], 40.0, 15.0).unwrap();
+    // the part, its wall's radius at the top and what that gains per height, whether the part
+    // lies inside the wall, the boss's radius and its axis's distance from the wall's, and the
+    // least chamfer and round taken (a wall leaning in over the top face still refuses some that
+    // pass its rim by less)
+    let parts = [
+        (
+            "narrowing",
+            cone(30.0, 25.0),
+            25.0,
+            -1.0 / 3.0,
+            true,
+            17.5,
+            6.5,
+            [1.5, 3.0],
+        ),
+        (
+            "widening",
+            cone(22.0, 25.0),
+            25.0,
+            0.2,
+            true,
+            17.5,
+            6.5,
+            [1.2, 1.2],
+        ),
+        (
+            "near a point",
+            cone(1.0, 25.0),
+            25.0,
+            1.6,
+            true,
+            17.5,
+            6.5,
+            [1.2, 1.2],
+        ),
+        (
+            "hole widening",
+            cut(plate(), cone(7.0, 10.0)),
+            10.0,
+            0.2,
+            false,
+            8.0,
+            19.0,
+            [1.2, 3.0],
+        ),
+        (
+            "hole narrowing",
+            cut(plate(), cone(13.0, 10.0)),
+            10.0,
+            -0.2,
+            false,
+            8.0,
+            19.0,
+            [1.2, 1.2],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, part, rim, lean, inside, radius, off, least) in parts {
+        let over = |rho: f64, u: f64| {
+            let common = common_area(rho, rim + lean * u, off);
+            if inside {
+                common
+            } else {
+                pi * rho * rho - common
+            }
+        };
+        // the boss along x and along y: its seam over the rim, and clear of it
+        for at in [[off, 0.0, 15.0], [0.0, off, 15.0]] {
+            let boss = make_cylinder(at, radius, 25.0).unwrap();
+            let body = boolean(part.copy().unwrap(), boss, BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let base = volume(&part) + pi * radius * radius * 25.0;
+            let foot = edge_at(&body, [at[0], at[1] - radius, 15.0]);
+            for size in [1.2, 1.5, 2.0, 3.0] {
+                for (kind, least) in [Blend::Chamfer, Blend::Round].into_iter().zip(least) {
+                    if size < least {
+                        continue;
+                    }
+                    let b = body.copy().unwrap();
+                    let case = format!("{name} {at:?} {kind:?} {size}");
+                    if let Err(e) = blend(&b, kind, &[foot], &[size], &[], Corners::Filled) {
+                        wrong.push(format!("{case}: {e}"));
+                        continue;
+                    }
+                    let added: f64 = (0..N)
+                        .map(|i| {
+                            let s = (f64::from(i) + 0.5) / f64::from(N);
+                            let u = size * s * s;
+                            let in_from_the_rail = match kind {
+                                Blend::Chamfer => u,
+                                _ => det::sqrt(u * (2.0 * size - u)),
+                            };
+                            let rho = radius + size - in_from_the_rail;
+                            (over(rho, u) - over(radius, u)) * 2.0 * size * s
+                        })
+                        .sum();
+                    let want = base + added / f64::from(N);
+                    let v = volume(&b);
+                    if rel(v, want) > 1e-8 || !b.check(CheckLevel::All).unwrap().is_valid() {
+                        wrong.push(format!("{case}: {v} vs {want}, or not valid"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// SolidCraft #31107: an oversize concave round (`r = 50`) on a stepped cylinder pair whose

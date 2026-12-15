@@ -10,7 +10,7 @@ Read [Writing a plugin](../../docs/book/src/dev/plugins.md) for the tested Rust 
 [the runtime reference](../../docs/plugin-runtime.md) for approval, permissions and limits.
 Use the current [WIT](../../crates/craft-plugin/wit/plugin.wit) and generated command schemas
 from `solidcraft-cli commands` or `engine.describe`. Keep plugin algorithms and packages outside
-the SolidCraft host repository.
+the SolidCraft host repository. More: `reference/`.
 
 ## Rust quickstart
 
