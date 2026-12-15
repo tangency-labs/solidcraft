@@ -3178,7 +3178,8 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         doc.print_faces.clear();
     }
     let replaced = app.docs.active;
-    open_tab(app, Session::opened(doc, None))?;
+    let session = Session::opened_validating(doc, None, app.session.validation());
+    open_tab(app, session)?;
     close(app, replaced, true);
     let errors = app.session.model.results.iter().filter(|r| r.error.is_some()).count();
     let revision = app.session.design_revision();

@@ -1710,6 +1710,42 @@ fn sketched(h: &mut Harness) {
 }
 
 #[test]
+fn document_import_builds_with_the_active_validation_mode() {
+    use solidcraft_engine::{doc::Model, kernel::Validation};
+
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("solid.box", json!({"length":30,"width":20,"height":10})).unwrap();
+    let kept = h.call("document.export", json!({}));
+    assert_eq!(kept["ok"], true, "{kept}");
+
+    // Switching tabs sets the session's mode after opening. Only a model built
+    // with the same validation mode can reuse the imported feature's result.
+    let restored = |h: &Harness, mode| {
+        let mut probe = Model::new();
+        probe.set_validation(mode);
+        probe.prime(&h.app.session.model);
+        probe.evaluate(&h.app.session.doc);
+        probe.last_restored
+    };
+    let reuse = |h: &Harness| (restored(h, Validation::Off), restored(h, Validation::EachFeature));
+    let check = |h: &mut Harness, expected| {
+        let back = h.call("document.import", json!({"text":kept["result"]["text"]}));
+        assert_eq!(back["ok"], true, "{back}");
+        assert_eq!(back["result"]["errors"], 0);
+        let imported = reuse(h);
+        let rebuilt = h.app.run("timeline.compute_all", json!({})).unwrap();
+        assert_eq!(rebuilt["errors"], 0);
+        let recomputed = reuse(h);
+        assert_eq!(recomputed, expected, "the rebuild must use the active mode");
+        assert_eq!(imported, recomputed, "the initial import must use the same validation as the rebuild");
+    };
+    check(&mut h, (0, 1)); // EachFeature by default.
+    h.app.run("diagnostics.validation", json!({"mode":"off"})).unwrap();
+    check(&mut h, (1, 0));
+}
+
+#[test]
 fn a_host_keeps_the_design_and_gives_it_back_with_its_timeline() {
     let mut h = Harness::new();
     h.app.embed_editor = true;
