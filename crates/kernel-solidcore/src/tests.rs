@@ -1470,7 +1470,7 @@ fn body_contact_propagates_the_stop_token() {
     stop.stop();
 
     let stopped = stop.within(|| a.meets(&b));
-    assert!(matches!(stopped, Err(KernelError::Failed(s)) if s.contains("cancelled")));
+    assert!(matches!(&stopped, Err(KernelError::Stopped(s)) if s.contains("cancelled")), "{stopped:?}");
     assert!(a.meets(&b).unwrap());
 }
 
