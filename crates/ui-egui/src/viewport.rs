@@ -9717,6 +9717,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     // Shift lights one letter of a text, not the whole text.
     crate::sketch_text::one_letter().hash(&mut h);
     app.viewport.hover_plane.hash(&mut h);
+    app.hovered_sketch_plane.hash(&mut h);
     app.viewport.hover_origin.hash(&mut h);
     // The hovered joint lights the geometry it uses (#27919).
     crate::joint_references::hovered_joint(app).hash(&mut h);
@@ -10464,6 +10465,17 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 *base
             };
             quad(&mut sc, q, fill, if selected { t.sel_edge } else { t.origin_plane_edge }, through);
+        }
+        // Draw the solved plane itself, including offsets and component placement.
+        // Like a hidden Origin hover it never enters the pick lists or saved visibility.
+        if let Some((uid, id)) = app.hovered_sketch_plane
+            && uid == app.session.uid
+            && app.session.active_sketch == Some(id)
+            && let Some(ss) = st.sketch(id)
+        {
+            let plane = ss.plane;
+            let (_, corners) = component_origin_quad("", &plane, origin_plane_size_at(app, plane.origin));
+            quad(&mut sc, &corners, t.origin_plane_hover, t.origin_plane_edge, true);
         }
         // The Origin item whose Browser row is under the pointer (#15658): a drawn one lights up
         // below; a hidden one is drawn lit for the hover only, and stays out of the pick lists.

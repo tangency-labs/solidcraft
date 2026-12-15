@@ -992,6 +992,9 @@ pub struct SolveApp {
     pub(crate) sketch_notices: sketch_notice::State,
     pub(crate) prepared_edit_starts: std::collections::BTreeMap<u64, String>,
     pub(crate) sketch_finish_processing: bool,
+    /// Session and sketch whose plane field is hovered, or awaiting a successful Finish.
+    pub(crate) hovered_sketch_plane: Option<(u64, u64)>,
+    redefine_after_finish: Option<(u64, u64)>,
     pub(crate) sketch_refreshes: std::collections::BTreeMap<u64, sketch_view::ModelRefresh>,
     pub(crate) stopped_sketch_refreshes: std::collections::BTreeSet<u64>,
     pub(crate) sketch_edit_sequences: std::collections::BTreeMap<u64, u64>,
@@ -1580,6 +1583,8 @@ impl SolveApp {
             sketch_edit_sequences: Default::default(),
             view_ribbons: Default::default(),
             sketch_finish_processing: false,
+            hovered_sketch_plane: None,
+            redefine_after_finish: None,
             sketch_refreshes: Default::default(),
             stopped_sketch_refreshes: Default::default(),
             view_gizmo: view_gizmo::State::default(),
@@ -4831,6 +4836,14 @@ impl SolveApp {
             });
         }
         self.sketch_closed_in(open, None);
+        if let Some((uid, sketch)) = self.redefine_after_finish.take()
+            && finished
+            && uid == self.session.uid
+            && open == Some(sketch)
+            && self.session.doc.feature(sketch).is_some()
+        {
+            browser::redefine_sketch(self, sketch);
+        }
     }
 
     fn sketch_closed_in(&mut self, open: Option<u64>, owner: Option<u64>) {
@@ -5875,6 +5888,11 @@ impl SolveApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         // The frame starts first: a frame stuck anywhere in its logic is written down (#32464).
         frame_watch::begin(self);
+        if self.hovered_sketch_plane.is_some()
+            && !solidcraft_ui_registry::rect_of("sketch_palette:plane").is_some_and(|rect| ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p)))
+        {
+            self.hovered_sketch_plane = None;
+        }
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         pattern_skip::update(self, ctx);
