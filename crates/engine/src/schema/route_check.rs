@@ -277,6 +277,18 @@ pub enum RouteRoundedSample {
         /// The centreline length with the rounded corners, in mm.
         length_mm: f64,
     },
+    /// The arcs fit, but a rounded corner's radius is less than half the cable's outside
+    /// diameter (the call's `od` or the saved route's own): the cable cannot bend that tight
+    /// without folding its inner side on itself, so the pose has no length (#32658).
+    Folds {
+        sample: usize,
+        /// The corner, by its place in `anchors`.
+        corner: usize,
+        /// The corner's radius, in mm.
+        radius_mm: f64,
+        /// Half the cable's outside diameter: the least radius it bends to, in mm.
+        min_radius_mm: f64,
+    },
     /// A span is short of the straight the arcs take from its two ends.
     ShortSpan {
         sample: usize,
