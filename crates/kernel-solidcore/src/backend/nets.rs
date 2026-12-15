@@ -7,8 +7,8 @@ use solidcore_ops::surface_cvs::{
 };
 use solidcore_ops::surface_cvs::{Falloff as OpsFalloff, Picks as OpsPicks, Shape as OpsShape, move_face_net};
 use solidcraft_kernel_api::nets::{
-    CreaseRun, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, NetFalloffShape, NetMove, NetMoveRefused,
-    NetMoved, NetPicks, RemovedKnot, RunGap,
+    CreaseRun, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetFalloffShape, NetMove,
+    NetMoveRefused, NetMoved, NetPicks, RemovedKnot, RunGap,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -147,11 +147,20 @@ fn move_body(body: &Body, mv: &NetMove) -> Result<(Body, NetMoved), NetMoveRefus
         return Err(NetMoveRefused::Net(NetRefused::NoRecord));
     }
     // the face's own refusal first (not a spline, trimmed, periodic), in the interface's words
-    let read = crate::guard("control net", || Ok(face_surface_net(body.record(), mv.face, usize::MAX)))
+    let read = crate::guard("control net", || Ok(face_surface_net(body.record(), mv.face, MAX_NET_POINTS)))
         .map_err(|_| NetMoveRefused::Net(NetRefused::Unreadable))?;
     let read = read.map_err(|r| NetMoveRefused::Net(refused(r)))?;
     if let Some(why) = read.edit_refusal() {
         return Err(NetMoveRefused::Net(refused(why)));
+    }
+    // net_weights scans every pick for each point. Regions expand to individual picks,
+    // and saved designs can bypass the command's list limit.
+    let picks_len = match &mv.picks {
+        NetPicks::Points(v) => v.len(),
+        NetPicks::Rows(v) | NetPicks::Columns(v) => v.len(),
+    };
+    if picks_len.saturating_mul(read.net.points.len()) > 1 << 24 {
+        return Err(NetMoveRefused::Refused("too many control points for this net; select a smaller region or use rows or columns".into()));
     }
     let falloff = mv.falloff.map(|f| OpsFalloff {
         radius: f.radius,
@@ -187,7 +196,9 @@ fn move_body(body: &Body, mv: &NetMove) -> Result<(Body, NetMoved), NetMoveRefus
         }
     }
     // what moved: the face's net before and after, point by point
-    let after = face_surface_net(&record, mv.face, usize::MAX).map_err(|r| NetMoveRefused::Refused(refused(r).to_string()))?;
+    let after = crate::guard("moved control net", || Ok(face_surface_net(&record, mv.face, MAX_NET_POINTS)))
+        .map_err(failed)?
+        .map_err(|r| NetMoveRefused::Refused(refused(r).to_string()))?;
     let (mut moved_points, mut largest_move) = (0usize, 0.0f64);
     for (a, b) in read.net.points.iter().zip(&after.net.points) {
         let d = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
