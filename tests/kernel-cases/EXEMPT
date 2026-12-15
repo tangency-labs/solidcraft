@@ -46,6 +46,7 @@ assembly.bom.item.set             the bill of materials: its tests in crates/eng
 assembly.bom.renumber             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
 assembly.constraint.create        assembly placement: tested in joints_relations_tests.rs
 assembly.constraint.edit          assembly placement: tested in joints_relations_tests.rs
+assembly.drag_scope               the window's choice of what a drag moves: no geometry, tested in crates/engine/src/cmd/drag_scope.rs and crates/ui-egui/src/joint_drag.rs
 assembly.propagate                updates linked designs on disk, no geometry of its own: crates/engine/src/cmd/where_used_tests.rs
 assembly.stability                 read-only statics over the mass properties; closed-form chassis, payload and study cases in crates/engine/tests/unit/cmd/assembly_stability_tests.rs
 bend_note.delete                  bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
@@ -418,6 +419,7 @@ model.control_net                 exact read query: crates/engine/tests/unit/cmd
 model.edges                       a listing of the model's topology
 model.faces                       a listing of the model's topology
 model.mesh                        a plugin's bounded copy of a body's display mesh; crates/engine/src/plugin/tests.rs
+model.select                      a read-only query of the model's faces and edges; crates/engine/src/cmd/model_select_tests.rs
 model.threads                     a listing of the model's topology
 motion.delete                     removes a motion study
 motion.export                     writes a study's results to a file

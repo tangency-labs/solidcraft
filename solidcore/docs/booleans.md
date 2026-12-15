@@ -286,13 +286,16 @@ the orientation of the sector's face use does. One case differs from upstream. A
 the sheet (an edge of B lying in a face or on an edge of A) the one sector is the whole turn round
 the edge, from one side of the sheet to the other: the faces of A on both sides are found in it,
 and read from its face use both got one class, so neither part of a body cut through was closed.
-There the side is the one the face of A leaves the edge on, from the binormals at the edge
-(`edge::lamina_side_at_edge`, `topology/edge.rs`), for a flood set that holds A's faces on one side
-of the edge only (`on_one_side`, `merge/p4.rs`). Two cases have no side of the sheet to read and
-keep upstream's reading, so their results are what they were: a face leaving the edge within 10° of
-the sheet (lying back on it, or running on in its plane past the edge), and a flood set that holds
-A's faces on both sides of the edge, where the sheet touches A and parts nothing. A reading that
-fails at every point of the edge fails the slice.
+At such an edge, classify B in A's material sector (`lamina_side_classify_at_edge`,
+`query/edge.rs`). When B enters the material, each side of B borders one wall of A. The wall's
+edge use facing the material runs opposite to the edge use on that side of B, as radial partners
+do. This also decides a cut from a concave edge that leaves more than half a turn of material
+on one side. Both walls can then point into the same half-space of B's tangent plane.
+
+Without a material sector that B divides, read the half-space the face of A leaves into, as
+before. A face within 10° of B's plane gives no half-space reading. A flood set that reaches
+both walls can mean a touch from outside (`on_one_side`, `merge/p4.rs`). In either case keep
+the original sector's reading. A reading that fails at every point of the edge fails the slice.
 
 ## 5. Coincident and near-coincident faces
 
@@ -447,6 +450,27 @@ points where the edge is tangent to the face are the ends of a stretch the two s
 two (an edge of tolerance 7.6e-3 running 4.5e-3 off a face: two curve ends 0.019 apart on it,
 their distances from the face 4e-5 apart). With two vertices for one crossing the intersection
 loop stayed open between them.
+
+**A spur on an edge in a face.** A tube's hole rim, read at a STEP file's tolerance of 0.01, runs
+within that of an M4 thread's flank over about 80° of the hole, up to 0.0095 below the flank's curve
+across the hole's wall. That curve is classified on the rim where the gap is within the rim's
+tolerance (-13° to -54° about the hole) and off the wall beyond it: the piece on the rim ends at
+-54°, where no other curve does, while the loop runs through its other end on the flank's curve
+across the tube's outside, which meets the rim at -15° and -82° only. Imprinted, it left the loop
+open. A proto edge on an edge of one body and in a face of the other, one end of which no other
+proto edge reaches while an even number of others (at least two) run through the other, is taken for
+such a spur and deleted after `ResolveOverlappingProtoEdges` (`drop_loose_edge_in_face_pieces`,
+`proto_topology/p3.rs`), where both bodies are closed and manifold. Another body's curves may end on
+its open boundary, where such a piece is the loop's own end, so there it stays (the shell an offset
+rounds an inset with). A piece with both ends loose (two bodies touching along a line) or one
+that continues a chain stays too: the merge may close the loop with it. So does a piece coincident
+with a face, the copy of an edge a coincident pair places whole on the other body's face of the same
+surface (a bore recut coaxially at its own radius, above). And so does a piece whose loose end is on
+a vertex of its edge or on the boundary of its face: the edge or the face ends there, so the piece is
+a whole line the bodies touch along, not a curve that left the edge, which ends inside both (the rig
+case `booleans/3665-join-extrude-column-on-floor-and-curved-walls`: the seam of a channel's inner
+wall lies on the line where a column standing in the channel is tangent to the wall, and the
+column's top circle touches the seam in one point, where the piece ends).
 
 **A curve end on the face's boundary.** An interval of a curve inside a face used to take an end
 the boundary intersections left unclassified for a point inside the face
@@ -691,6 +715,22 @@ its arcs, which reaches the corner: one point, the box and the sphere meeting th
 along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 apart at 1e-5: one
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
+
+Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
+points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
+`intersect/curve_class/p3.rs`) is a curve of its own even when it is shorter than the intersector's
+tolerance, when it lies inside both objects. An end piece of that kind that is not kept (outside an
+object) is cut off at the end of an open curve instead of moving the curve's end to its far side. A
+boundary one object finds two points from the other's interval end, inside that interval, with its
+own piece between them inside it, stays a boundary of its own instead of being snapped onto that
+end, when the interval's middle has the end's class (`homogenize_boundaries`, `p6.rs`). When a face
+splits, a definition within the splitting edge's tolerance is on neither child's interior; it
+follows the new child when each of its ends has an imprinted vertex there and one of them only there
+(`final_vertices_child`, `proto_topology/p2.rs`). A plane on the flat top of a faceted body whose
+corner vertex lies 1.4e-5 below it crosses the two thin wall triangles at that corner in pieces 7e-7
+long: each piece's ends are 7e-7 apart with tolerances of 5e-7, two points. Dropped as shorter than
+the 1e-6 tolerance, they left the cut's loop open (`solidcore-ops` `split/tests.rs`,
+`a_faceted_body_cut_on_its_flat_top_splits`).
 
 For a chart vertex on a smooth closed material edge, overlapping crossing regions can
 reach the old rim even when the new intersection lies on a different face. During lookup
@@ -1195,7 +1235,11 @@ an edge is still on S, so a trimmed face keeps its definition.
 
 **What keeps it.** A face split by an imprinted edge gets a copy of its surface from
 `Surface::copy_and_add_analytics` (`topology/brep/p9.rs`, `make_edge_in_face_with_vu_with_curve_identity`), and a face
-copied from B into A does too (`merge/p2.rs`, `make_faceuse`). That copy carries the definition
+copied from B into A does too (`merge/p2.rs`, `make_faceuse`). For a B-spline without a procedural
+definition, a vertex surrounded by that face's seams (`vertex::inside_face`) marks a pole. Its
+trim ends can have different parameters at one point. If an analytic fit opens a singular side
+into a ring, or a sphere's analytic generator fails the surface check, the copy keeps the
+original B-spline. The surface copy carries the definition
 (`surface/surface/p2.rs`, `carry_definition`): a `ProceduralBlend` is copied whole, and a
 `KeptDefinition` (an exact round, a corner, a draft) rides on the copy. A sweep's definition is kept
 only on a B-spline piece, since it is read point for point on its net. The test

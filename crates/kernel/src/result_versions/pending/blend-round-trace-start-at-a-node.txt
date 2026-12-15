@@ -1,1 +1,0 @@
-blend: a round whose edge starts where its two faces touch (two revolves meeting at a point) traces each edge from that point along the edge, where one side could start along another branch and be refused as having no room or fail with a surface computation failure (#31466)

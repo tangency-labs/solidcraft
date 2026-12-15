@@ -4379,8 +4379,6 @@
   "ui.copy": "Copiar",
   "ui.corner": "Esquina",
   "ui.corners": "Esquinas",
-  "ui.cosmetic_thread_markings": "Marcas cosméticas de rosca",
-  "ui.cosmetic_thread_markings_help": "Mostra marcas esquemáticas nas paredes cilíndricas roscadas. Só cambia a visualización, nunca o deseño nin as exportacións.",
   "ui.counterbore": "Avellanado cilíndrico",
   "ui.countersink": "Avellanado cónico",
   "ui.create": "Crear",

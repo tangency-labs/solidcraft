@@ -2855,7 +2855,7 @@ mod imp {
         let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
         let frames = solidcore_ops::sweep::loft_end_frames(&curves, degree, true, [middle; 2])
             .map_err(|e| KernelError::Failed(format!("loft end frames: {e}")))?;
-        Ok(frames.map(crate::LoftEndFrame::of))
+        Ok(frames.map(crate::loft_shape::end_frame))
     }
 
     /// Both ends of a loft as the skin without conditions leaves them, only passing through
