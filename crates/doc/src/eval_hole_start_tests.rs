@@ -599,7 +599,7 @@ fn face_decisions_use_the_cylinder_instead_of_its_display_facets() {
         // scale (20 mm): 7.11e-14 mm, far below the pick tolerance.
         let (distance, face) = nearest_object_face(b, Vec3::new(5.0, 0.0, 10.0), None).unwrap();
         assert_eq!(face, near[0].2 as usize);
-        assert!(distance >= 0.0 && distance <= 16.0 * f64::EPSILON * 20.0, "distance {distance}");
+        assert!((0.0..=16.0 * f64::EPSILON * 20.0).contains(&distance), "distance {distance}");
         // Starting on the top cap, the ray passes that cap and reaches the bottom
         // exactly 20 below it, even when solid ray firing refuses the boundary start.
         let hit = ray_face(b, Vec3::new(0.0, 0.0, 20.0), -Vec3::Z).unwrap();
