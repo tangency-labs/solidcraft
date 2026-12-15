@@ -3233,6 +3233,10 @@ fn editing_stages(
     lock: &MarkLock,
     faces: &mut Faces,
 ) -> Result<bool> {
+    // Mixed solid/sheet booleans deliberately retain lower-dimensional faces.
+    // Record the operand contract before selection and deletion change topology.
+    let solid_operands = crate::topology::brep::p2::is_manifold_solid(primary)?
+        && crate::topology::brep::p2::is_manifold_solid(other)?;
     let marks = (lock.mark_type1(), lock.mark_type2());
     let mut settled = false;
     for _ in 0..10 {
@@ -3435,12 +3439,14 @@ fn editing_stages(
     intersector.propagate_regions(kernels, primary, other, attributes, operation)?;
     // #2963: remove only an extraneous cone sheet in an otherwise solid result.
     // Region flags alone are provisional during extrusion and cannot prove this.
-    if matches!(
-        operation,
-        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
-    ) && bp::regions(primary, None)?
-        .into_iter()
-        .any(|r| primary.region(r).is_ok_and(|r| r.is_void() == 0))
+    if solid_operands
+        && matches!(
+            operation,
+            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+        )
+        && bp::regions(primary, None)?
+            .into_iter()
+            .any(|r| primary.region(r).is_ok_and(|r| r.is_void() == 0))
     {
         let mut sheets = Vec::new();
         for f in bp::faces(primary, None)? {

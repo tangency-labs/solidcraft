@@ -14054,13 +14054,24 @@ fn cone_slot_cut_has_no_void_sided_sheet() {
             volume(&result),
             stock - removed
         );
-        for point in [[33.75, 5.3, 0.0], [33.75, 5.2, 0.0], [33.75, 5.25, 0.0]] {
+        for point in [[33.75, 5.3, 0.0], [33.75, 5.2, 0.0]] {
             assert_eq!(
                 result.classify_point(point).unwrap(),
                 PointClass::Outside,
                 "{point:?}"
             );
         }
+        // At y=5.25 the stock radius is 33.75. The tool's outer radius is
+        // (35+end)/2: equal for the coincident tool, but 33.749425 for the
+        // perturbed tool. That leaves real stock up to its conical boundary.
+        assert_eq!(
+            result.classify_point([33.75, 5.25, 0.0]).unwrap(),
+            if end == 32.5 {
+                PointClass::Outside
+            } else {
+                PointClass::OnBoundary
+            }
+        );
     }
 }
 
