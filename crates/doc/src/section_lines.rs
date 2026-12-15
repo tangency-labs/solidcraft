@@ -329,6 +329,11 @@ pub(crate) fn kept_lines(saved: &[&SectionLine], held: &[&str], today: &[([Neigh
     if one_each && let Some(taken) = match_lines(saved, today) {
         return Kept::Proven(taken);
     }
+    // A curve the link holds that no line was saved for is read as before; each saved line is
+    // proven, so the others are no reason to refuse.
+    if !one_each && match_lines(saved, today).is_some() {
+        return Kept::AsBefore;
+    }
     let saved_on = |side: Vec2| saved.iter().filter(|line| same_side(line.side, side)).count();
     let today_on = |side: Vec2| today.iter().filter(|(_, found)| same_side(*found, side)).count();
     if today.len() < held.len() || saved.iter().any(|line| today_on(line.side) < saved_on(line.side)) {

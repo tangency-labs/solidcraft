@@ -1913,6 +1913,10 @@ fn one_piece_is_followed_only_when_every_saved_line_is_proven_on_it() {
     let line = |outer: &str, x: f64| ([Some("low".to_string()), Some(outer.to_string())], Vec2::new(x, 0.0));
     let whole = [line("high", 1.0), line("high", -1.0)];
     assert_eq!(kept_lines(&lines, &["l1", "l2"], &whole), Kept::Proven(vec![1, 0]));
+    // A curve more that no line was saved for, with both saved lines proven: read as before.
+    assert_eq!(kept_lines(&lines, &["l1", "l2", "l3"], &whole), Kept::AsBefore);
+    // The same where one of the saved lines is not proven: refused.
+    assert_eq!(kept_lines(&lines, &["l1", "l2", "l3"], &[line("high", 1.0), line("groove", 1.0)]), Kept::Short);
     // Stopped at another face, the sides say which, a groove or not.
     let stopped = [line("groove", -1.0), line("groove", 1.0)];
     assert_eq!(kept_lines(&lines, &["l1", "l2"], &stopped), Kept::Proven(vec![0, 1]));

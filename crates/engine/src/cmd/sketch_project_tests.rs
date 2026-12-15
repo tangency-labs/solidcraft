@@ -8589,10 +8589,12 @@ fn a_ring_groove_across_both_lines_builds_the_link_with_each_line_stopped_at_the
     doc.features.splice(at..at, groove);
     let s = Session::new(doc);
     assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
-    let ends = section_line_ends(&s, cut);
+    let ends: std::collections::BTreeMap<_, _> = section_line_ends(&s, cut).into_iter().collect();
     assert_eq!(ends.len(), 2, "{ends:?}");
-    for (_, [a, b]) in &ends {
-        assert!(a.x.abs() > 9.99 && (a.x - b.x).abs() < 1e-6 && a.y.abs() < 1e-6 && (b.y - 20.0).abs() < 1e-6, "{ends:?}");
+    // Each saved line on its own side, from the foot to the groove.
+    for (id, x) in [("l1", -10.0), ("l2", 10.0)] {
+        let [a, b] = ends[id];
+        assert!((a.x - x).abs() < 1e-6 && (b.x - x).abs() < 1e-6 && a.y.abs() < 1e-6 && (b.y - 20.0).abs() < 1e-6, "{id}: {ends:?}");
     }
 }
 
