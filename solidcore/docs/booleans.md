@@ -621,7 +621,7 @@ Still on the intersection tolerance:
 - a vertex of one operand on a line edge of the other (`split_edges_at_vertices`,
   `topology_intersector/p2.rs`), the two vertices of a pair that a proto vertex relates
   (`find_or_create_proto_vertex_crossing`, `proto_topology/p3.rs`) and the combine radius of
-  two exactly placed definitions, or vertex definitions beside a native vertex pair
+  two exactly placed definitions, or a native vertex pair beside a closed edge
   (`EXACT_TOL_FACTOR`, `proto_topology/p2.rs`): moving the
   first with the proto vertices turns the unions of two boxes whose faces cross at
   atan(0.1), 8e-7 and 1.5e-5 off (`wr_614_coincident_strip_crossing.rs`,
@@ -1348,7 +1348,7 @@ A reviewer can check each of these on a change to the boolean.
   seam stretch of `edge_solutions` read `coincidence_tol_3d`; the intersection
   curve along an edge (`edge_solutions`), a vertex on a line edge (`split_edges_at_vertices`),
   the vertex pair of a proto vertex, the combine radius for exactly placed definitions
-  and beside native vertex pairs, the interval along an edge (`classify_edge_interval`), the
+  and for native vertex pairs beside a closed edge, the interval along an edge (`classify_edge_interval`), the
   check's Surface test 6 and the import healer still read the intersection tolerance. Until
   they move, a groove more than 1e-5 and up to 2e-5 deep (at the default 1e-5) is lost by the
   difference and a boss overhanging a rim by as much is dropped by the union. The intersection curve, the

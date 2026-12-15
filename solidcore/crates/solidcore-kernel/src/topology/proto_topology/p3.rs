@@ -3443,7 +3443,9 @@ fn crossing_region<O: ClassObject>(
 /// treated as a shared run for its reach along that edge. This bound does not prove that
 /// the curves never cross. Surface intersections need this too: their line or circle can
 /// reproduce a native edge with a different parameterization and no copied-edge identity.
-/// The opposite edge or face still supplies its own crossing reach. `edge_run_proofs`
+/// Only an opposite end on an edge counts: that edge supplies its own crossing reach. An
+/// end inside a face has none, and dropping this edge's reach would leave the end
+/// with the bare tolerance ball (a shell wall's offset curves along an edge ended so). `edge_run_proofs`
 /// belongs to this one curve interval over unedited operand edges and records each edge's
 /// whole-interval result once, including an unproved result.
 ///
@@ -3490,7 +3492,7 @@ fn runs_along_edge<O: ClassObject>(
         edge_run_proofs.push((e, proved));
         proved
     };
-    if certified {
+    if certified && other_end.edge_object().is_some() {
         return Ok(true);
     }
     if other_mid.point_class() != PointClassType::Face {

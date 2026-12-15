@@ -122,8 +122,11 @@
 //!   crossing (a crossing 4.8e-5 from a vertex definition with 1e-5 tolerances, the
 //!   flange-corner case; a line 7.5e-5 from another, `wr_614`). Definitions an inexact
 //!   solve placed otherwise keep upstream's factor. Vertex definitions also use the sum
-//!   when either definition is a native vertex pair: widening that fixed anchor would erase
-//!   a distinct curved exit's connection beside a seam. This also applies when combining
+//!   when one is a native vertex pair and the other lies on a closed edge: the closed
+//!   edge runs on through the native seam vertex, so a crossing beside it is a distinct
+//!   exit, and widening the fixed anchor would erase its connection (#19253). Beside an
+//!   open edge the edge ends at the native vertex, a crossing near its end is that end
+//!   and keeps upstream's factor. This also applies when combining
 //!   a late definition with one already imprinted (`combine_with_imprinted`).
 //! - **Not upstream: ends fitted to proto vertices (WR-452, WR-453, #435, #410).**
 //!   [`ProtoTopologyManager::imprint_edge_definition`] first fits each end of the definition's
@@ -212,13 +215,13 @@ const OP_RESOLVE_PV: &str =
 
 /// `sdTolFactor` of `CanCombineVertexDefinitions`: the distance allowed between two
 /// combinable vertex definitions, in units of their summed tolerances. Upstream's, kept
-/// for inexactly placed definitions except beside a native vertex pair
+/// for inexactly placed definitions except a native vertex pair beside a closed edge
 /// ([`ProtoTopologyManager::vertex_combine_factor`]).
 const VD_TOL_FACTOR: f64 = 5.0;
 
 /// Not upstream: the distance allowed between two combinable definitions (vertex or edge)
-/// that are both exactly placed (`exactly_placed`), or two vertex definitions when either
-/// is a native vertex pair, in units of their summed tolerances. Exactly placed positions
+/// that are both exactly placed (`exactly_placed`), or two vertex definitions when one
+/// is a native vertex pair and the other lies on a closed edge, in units of their summed tolerances. Exactly placed positions
 /// are closed-form intersections of linear objects, exact to rounding, so
 /// two of them are one point (one curve) exactly when their tolerance balls (tubes) meet:
 /// farther apart than the sum of their tolerances they are distinct by the kernel's own
@@ -2505,9 +2508,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// tolerances: [`EXACT_TOL_FACTOR`] when both are exactly placed (each source object a
     /// vertex, an edge on a line or a face on a plane), upstream's `VD_TOL_FACTOR`
     /// otherwise. A native vertex pair also fixes its event without an inexact solve:
-    /// keep a separate crossing definition outside its summed zones, even if that crossing
-    /// is solved on curved geometry. Deleting it at the wider solve radius can erase the
-    /// periodic boundary connection beside the native seam vertex (#19253).
+    /// beside a closed edge, which runs on through its seam vertex, keep a separate
+    /// crossing definition outside its summed zones, even if that crossing is solved on
+    /// curved geometry. Deleting it at the wider solve radius can erase the periodic
+    /// boundary connection beside the native seam vertex (#19253). Beside an open edge
+    /// the edge ends at the native vertex: a crossing near that end is the end, as when a
+    /// round's arc leaves a face tangentially, and keeps the wider radius.
     fn vertex_combine_factor(
         &self,
         brep: &impl ProtoBrep<O>,
@@ -2524,8 +2530,26 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 .into_iter()
                 .all(|o| o.is_some_and(|o| o.class_kind() == ClassObjectKind::Vertex)))
         };
+        // whether a source edge of the definition runs on through its own end vertex: a
+        // closed edge, whose seam vertex is no end of the run
+        let beside_seam = |vd: VertexDefId| -> Result<bool> {
+            let d = self.vd_ref(vd)?;
+            for o in [d.src_topo(1), d.src_topo(2)].into_iter().flatten() {
+                if o.class_kind() != ClassObjectKind::Edge {
+                    continue;
+                }
+                let start = brep.edge_start_vertex(o)?;
+                if start.is_some() && start == brep.edge_other_vertex(o, start)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
         Ok(
-            if (exact(vd1)? && exact(vd2)?) || native_pair(vd1)? || native_pair(vd2)? {
+            if (exact(vd1)? && exact(vd2)?)
+                || (native_pair(vd1)? && beside_seam(vd2)?)
+                || (native_pair(vd2)? && beside_seam(vd1)?)
+            {
                 EXACT_TOL_FACTOR
             } else {
                 VD_TOL_FACTOR
@@ -4364,8 +4388,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// [`ProtoTopologyManager::can_combine_vertex_definitions`] with the distance allowed
     /// between the two definitions `factor` times their summed tolerances (upstream's 5,
-    /// or [`EXACT_TOL_FACTOR`] for exactly placed definitions or beside a native vertex
-    /// pair; [`Self::vertex_combine_factor`] selects the factor).
+    /// or [`EXACT_TOL_FACTOR`] for exactly placed definitions or a native vertex pair beside
+    /// a closed edge; [`Self::vertex_combine_factor`] selects the factor).
     fn can_combine_vertex_definitions_within(
         &self,
         k: &Kernel,
