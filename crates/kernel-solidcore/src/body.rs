@@ -3826,6 +3826,19 @@ impl Body {
         crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || crate::mesh_cache::mesh(self, t, || self.mesh_of(plan)))
     }
 
+    /// [`Body::mesh`]'s triangles at `t`, for a caller that reads only the triangles and the face
+    /// of each ([`Body::faces`]): the same triangles to the bit, without the display edges'
+    /// flags ([`Body::flag_mesh_edges`]), which only drawing reads. Those flags measured each
+    /// edge's faces along it, as much as planning the faces on a threaded body: a naming pass
+    /// asking for its faces' centres paid for them on a mesh nothing draws. A mesh already kept
+    /// is read as it is. Only for a body meshed from its own plan
+    /// ([`Body::mesh_flagged_for_itself`]).
+    fn triangles(&self, t: &MeshTolerance) -> Result<Mesh> {
+        crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || {
+            crate::mesh_cache::triangles(self, t, || Ok(self.made_plan(t)?.plan.evaluate().0))
+        })
+    }
+
     /// The mesh of a plan this body made.
     fn mesh_of_made(&self, made: &MadePlan) -> Result<Mesh> {
         self.flagged(made.plan.evaluate().0)
@@ -4402,7 +4415,10 @@ impl Body {
 
     /// Faces with area and centroid.
     pub fn faces(&self, tol: f64) -> Result<Vec<FaceInfo>> {
-        let m = self.mesh(&MeshTolerance::chord(tol))?;
+        let t = MeshTolerance::chord(tol);
+        // A body whose mesh is not its own plan's (a mesh body, one another kernel holds, a placed
+        // copy, one keeping its meshes) is meshed as [`Body::mesh`] meshes it.
+        let m = if self.mesh_flagged_for_itself() { self.triangles(&t)? } else { self.mesh(&t)? };
         let nf = self.face_count();
         let mut acc: Vec<(f64, Vec3, Vec3, bool)> = vec![(0.0, Vec3::ZERO, Vec3::ZERO, true); nf];
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
