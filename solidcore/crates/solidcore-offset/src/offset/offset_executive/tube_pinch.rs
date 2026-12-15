@@ -115,8 +115,11 @@ fn apart(a: &Extent3d, b: &Extent3d) -> bool {
 /// between the heights `h0 <= h1` along it.
 fn column_box(c: Point3, a: Vec3, r: f64, h0: f64, h1: f64) -> Extent3d {
     let ends = [c + a * h0, c + a * h1];
-    let reach = |x: f64| r * (1.0 - x * x).max(0.0).sqrt();
-    let (rx, ry, rz) = (reach(a.x), reach(a.y), reach(a.z));
+    // the radius times the sine of the axis's angle to each coordinate axis, from the other two
+    // components (not `1 - x^2`, which cancels for an axis near that coordinate's), padded by
+    // a few rounding units of the radius
+    let reach = |p: f64, q: f64| r * (p * p + q * q).sqrt() * (1.0 + 1e-12) + r * 1e-12;
+    let (rx, ry, rz) = (reach(a.y, a.z), reach(a.x, a.z), reach(a.x, a.y));
     Extent3d::from_points(
         Point3::new(
             ends[0].x.min(ends[1].x) - rx,
