@@ -51,6 +51,14 @@ pub fn moved_corner(
     corner: Vec2,
     d: f64,
 ) -> Option<Vec2> {
+    // How far the carriers may sit off where they should, from rounding alone: every point here
+    // is made of the corner, the centres, the radii and the move `d` by a few operations, each off
+    // by at most an ulp of the largest of them, so a gap below 16 ulps of their sum is a touch
+    // (a line moved 99.99 onto a circle of radius 0.01 about a corner 100 away lands 1e-14 off,
+    // while its distance to the circle is 1e-15).
+    let size = |v: Vec2| v.x.abs() + v.y.abs();
+    let reach =
+        |c: Vec2, r: f64| 16.0 * f64::EPSILON * (size(corner) + size(c) + r.abs() + d.abs());
     let nearest = |p: Vec2, q: Vec2| {
         if p.dist(corner) <= q.dist(corner) {
             p
@@ -72,9 +80,8 @@ pub fn moved_corner(
             let h = w - t * w.dot(t);
             let foot = c + h;
             let disc = r * r - h.dot(h);
-            // a line touching the circle may land a few ulps outside it
-            let slack = 8.0 * f64::EPSILON * r * r;
-            (disc >= -slack).then(|| {
+            // a line touching the circle may land outside it by rounding (`reach`)
+            (h.dot(h).sqrt() <= r + reach(c, r)).then(|| {
                 let root = if disc > 0.0 { disc.sqrt() } else { 0.0 };
                 nearest(foot - t * root, foot + t * root)
             })
@@ -88,8 +95,10 @@ pub fn moved_corner(
             let u = (c1 - c0) * (1.0 / l);
             let x = (l * l + r0 * r0 - r1 * r1) / (2.0 * l);
             let h2 = r0 * r0 - x * x;
-            (h2 >= 0.0).then(|| {
-                let (m, n) = (c0 + u * x, Vec2::new(-u.y, u.x) * h2.sqrt());
+            // circles touching may land apart by rounding (`reach`)
+            (x.abs() <= r0 + reach(c0, r0) + reach(c1, r1)).then(|| {
+                let half = if h2 > 0.0 { h2.sqrt() } else { 0.0 };
+                let (m, n) = (c0 + u * x, Vec2::new(-u.y, u.x) * half);
                 nearest(m + n, m - n)
             })
         }
@@ -204,6 +213,35 @@ mod tests {
         let along = (0.0011f64 * 0.0011 - 0.0001 * 0.0001).sqrt();
         let want = Vec2::new(0.0001 * u + u * along, -0.0001 * u + u * along);
         assert!(at.dist(want) < 1e-15, "{at:?}, expected {want:?}");
+        // nearly touching, from the third review: an arc of radius 100 about the origin, moved
+        // -99.99 to radius 0.01, after a line from (99.980001000025, -0.9998) to its start (100, 0)
+        // moved the same; the line lands 1e-14 off the circle by rounding, a touch, not a miss
+        let big = Seg2::Arc {
+            center: o,
+            radius: 100.0,
+            start: 0.0,
+            sweep: 1.0,
+        };
+        let shrunk = Seg2::Arc {
+            center: o,
+            radius: 100.0 - 99.99,
+            start: 0.0,
+            sweep: 1.0,
+        };
+        let chord = Seg2::Line {
+            a: Vec2::new(99.980_001_000_025, -0.9998),
+            b: Vec2::new(100.0, 0.0),
+        };
+        let at = moved_corner(
+            &chord,
+            None,
+            &big,
+            Some(&shrunk),
+            Vec2::new(100.0, 0.0),
+            -99.99,
+        )
+        .expect("the moved line touches the shrunk circle");
+        assert!((at.dist(o) - (100.0 - 99.99)).abs() < 1e-12, "{at:?}");
         // a line touching the circle (y = -0.0011) still meets it, at its foot
         let at = moved_corner(
             &far,
