@@ -1455,26 +1455,37 @@ fn joint_kind(all: &[Vec<Chain>], (left, right): (usize, usize)) -> Joint {
     if rho.iter().any(|x| !(x.is_finite() && *x > 0.0)) {
         return Joint::Free;
     }
-    let rho_tol = ends
-        .iter()
-        .map(|(l, r)| l.rel_err + r.rel_err)
-        .fold(ONE_DERIVATIVE, f64::max);
-    let mean = det::exp(rho.iter().map(|x| det::ln(*x)).sum::<f64>() / rho.len() as f64);
-    let kappa: Vec<f64> = ends
-        .iter()
-        .zip(&rho)
-        .map(|((l, r), k)| r.slope - k * l.slope)
-        .collect();
-    let kappa_tol = ends
-        .iter()
-        .zip(&rho)
-        .map(|((l, r), &k)| (l.rel_err + r.rel_err) * k * l.slope.abs())
-        .fold(ONE_DERIVATIVE, f64::max);
-    let alike = |v: &[f64], tol: f64| {
-        let m = v.iter().sum::<f64>() / v.len() as f64;
-        v.iter().all(|x| (x - m).abs() <= tol)
+    let intervals_agree = |items: &[(f64, f64)]| -> bool {
+        let mut lo = f64::NEG_INFINITY;
+        let mut hi = f64::INFINITY;
+        for &(a, b) in items {
+            if !(a.is_finite() && b.is_finite()) {
+                return false;
+            }
+            lo = lo.max(a);
+            hi = hi.min(b);
+        }
+        lo <= hi
     };
-    if rho.iter().all(|x| (mean / x - 1.0).abs() <= rho_tol) && alike(&kappa, kappa_tol) {
+    let rho_intervals: Vec<(f64, f64)> = ends
+        .iter()
+        .zip(&rho)
+        .map(|((l, r), &x)| {
+            let e = ONE_DERIVATIVE.max(l.rel_err + r.rel_err);
+            (x * (1.0 - e).max(0.0), x * (1.0 + e))
+        })
+        .collect();
+    let mean = det::exp(rho.iter().map(|x| det::ln(*x)).sum::<f64>() / rho.len() as f64);
+    let kappa_intervals: Vec<(f64, f64)> = ends
+        .iter()
+        .zip(&rho)
+        .map(|((l, r), &k)| {
+            let v = r.slope - k * l.slope;
+            let e = ONE_DERIVATIVE.max((l.rel_err + r.rel_err) * k * l.slope.abs());
+            (v - e, v + e)
+        })
+        .collect();
+    if intervals_agree(&rho_intervals) && intervals_agree(&kappa_intervals) {
         return Joint::Kept;
     }
     let target = if straight(all, right, &tangent) {
@@ -2594,5 +2605,50 @@ mod tests {
             let runs = loft_runs(&sections, true, true).unwrap();
             assert_eq!(runs, as_given(&sections), "origin {o:?}");
         }
+    }
+
+    /// A single high-uncertainty section (short legs far from the origin) must not relax the
+    /// agreement test between the other sections in a multi-section loft.
+    #[test]
+    fn uncertain_section_does_not_mask_mismatch_between_other_sections() {
+        let two_cubics = |z: f64, l_leg: f64, r_leg: f64| -> RunSection {
+            let cubic = |pts: [[f64; 3]; 4]| SectionCurve {
+                degree: 3,
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                points: pts.into_iter().map(|[x, y, z]| [x, y, z, 1.0]).collect(),
+            };
+            let left = cubic([
+                [-3.0 * l_leg, 0.0, z],
+                [-2.0 * l_leg, 0.0, z],
+                [-l_leg, 0.0, z],
+                [0.0, 0.0, z],
+            ]);
+            let right = cubic([
+                [0.0, 0.0, z],
+                [r_leg, 0.0, z],
+                [2.0 * r_leg, 0.0, z],
+                [3.0 * r_leg, 0.0, z],
+            ]);
+            RunSection {
+                pieces: vec![left, right],
+                joins: vec![false, false],
+            }
+        };
+        // Sections 0 and 1 disagree by 1% (rho = 1.0 vs 1.01) at well-conditioned coordinates;
+        // section 2 has tiny legs at z = 1e9 (huge rel_err ~ 0.018). The joint must still be
+        // matched (not kept), resolving the 1% mismatch.
+        let sections = [
+            two_cubics(0.0, 10.0, 10.0),
+            two_cubics(10.0, 10.0, 10.1),
+            two_cubics(1.0e9, 1.0e-4, 1.0e-4),
+        ];
+        let chains: Vec<Vec<Chain>> = sections
+            .iter()
+            .map(|s| section_chains(s, false).unwrap().0)
+            .collect();
+        assert!(
+            matches!(joint_kind(&chains, (0, 1)), Joint::Matched(_)),
+            "uncertain third section must not hide 1% speed-ratio mismatch"
+        );
     }
 }
