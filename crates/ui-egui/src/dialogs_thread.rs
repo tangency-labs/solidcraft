@@ -918,6 +918,9 @@ pub struct CustomRows {
     /// The thread service's refusal of the designation the rows make (an angle off 20 to 90°, a
     /// pitch too coarse for the diameter), which the command gives too.
     pub(crate) refusal: Option<String>,
+    /// The Saved sizes section's size picked, name prompt and error ([`crate::thread_sizes`]),
+    /// kept when the rows are read again from a new designation.
+    pub(crate) saved: crate::tool_form::presets::PersonalState,
 }
 
 impl CustomRows {
@@ -938,6 +941,7 @@ impl CustomRows {
             source: String::new(),
             error: None,
             refusal: None,
+            saved: Default::default(),
         }
     }
 
@@ -948,7 +952,7 @@ impl CustomRows {
     /// (`Custom Tr20x1.500001` keeps its pitch through a new diameter, and a parameter name in
     /// Diameter stays a parameter name on reopen); none for any other text. A 60° or a 55° V is its
     /// own choice, a V of another angle or angle expression a V at an angle.
-    fn of(designation: &str) -> Option<CustomRows> {
+    pub(crate) fn of(designation: &str) -> Option<CustomRows> {
         let parts = threads::custom_expr_parts(designation)?;
         let listed = |choice: &CustomProfile| match (*choice, parts.profile) {
             (CustomProfile::V(a), CustomProfile::V(b)) => (a - b).abs() < 1e-9,
@@ -978,6 +982,7 @@ impl CustomRows {
             source: designation.to_string(),
             error: None,
             refusal: None,
+            saved: Default::default(),
         })
     }
 
@@ -1011,6 +1016,15 @@ impl CustomRows {
         }
     }
 
+    /// The designation of numbers of the thread the rows make (a row's parameter worked out to its
+    /// value now), as the thread service writes it; none when the rows make no custom thread the
+    /// service reads. A saved size keeps this, so it means the same thread in any design.
+    pub(crate) fn portable(&self, doc: &Document) -> Option<String> {
+        let (evaluated, _) = self.made(doc).ok()?;
+        let written = thread(&evaluated)?.designation;
+        custom_of_numbers(&written).then_some(written)
+    }
+
     /// The evaluated literal designation and the authored designation (a words expression when any
     /// active row references a parameter, else the literal designation) of the rows' values, or
     /// why a row is no length or angle, or why the service writes none of them.
@@ -1041,6 +1055,12 @@ impl CustomRows {
         let (pitch, pitch_expr) = eval_row("thread.pitch", &self.pitch, Quantity::Length)?;
         threads::custom_expr_designation(doc, profile, diameter, diameter_expr.as_deref(), pitch, pitch_expr.as_deref(), angle_expr.as_deref())
     }
+}
+
+/// Whether `designation` is a custom thread of numbers (`Custom 10x1.5x90`, no parameter in it)
+/// that the thread service reads.
+pub(crate) fn custom_of_numbers(designation: &str) -> bool {
+    threads::custom_parts(designation).is_some() && thread(designation).is_some()
 }
 
 /// A typical size of the series (a hole's, `internal`, as a hole lists them), for the Designation
@@ -1355,7 +1375,9 @@ fn custom_rows(
     face: Option<f64>,
 ) -> bool {
     if rows.as_ref().is_none_or(|r| r.source != *designation) {
+        let saved = rows.as_mut().map(|r| std::mem::take(&mut r.saved)).unwrap_or_default();
         if let Some(mut read) = CustomRows::of(designation) {
+            read.saved = saved;
             let evaluated = evaluated_designation(doc, designation);
             if thread(&evaluated).is_none() {
                 read.refusal = threads::read_thread(&evaluated).err();
@@ -1363,6 +1385,7 @@ fn custom_rows(
             *rows = Some(Box::new(read));
         } else if rows.is_none() {
             let mut fresh = CustomRows::for_face(face);
+            fresh.saved = saved;
             if designation.trim().is_empty() {
                 if let Some(made) = fresh.compose(doc) {
                     *designation = made;
