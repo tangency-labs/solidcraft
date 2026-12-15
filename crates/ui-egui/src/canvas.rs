@@ -758,7 +758,8 @@ fn chamfer_profile_handles(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Pa
     for (id, position, index) in points {
         let Some(point) = proj.to_screen(start + delta * position) else { continue };
         crate::scenario::publish_handle(&format!("chamfer:point:{id}"), point);
-        let response = ui.interact(
+        let response = crate::motion::handle(
+            ui,
             chamfer_handle_rect(point),
             egui::Id::unique(("chamfer_point", id)),
             if index.is_some() { egui::Sense::click_and_drag() } else { egui::Sense::click() },
