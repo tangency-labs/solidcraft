@@ -15,11 +15,6 @@ pub const MIN_HELIX_TURNS: f64 = 1e-3;
 /// The size a helical sweep's pitch must exceed: the screw sweep's lower bound.
 pub const MIN_HELIX_PITCH: f64 = 1e-6;
 
-/// Rotate `v` about the unit axis `k` by `ang` (Rodrigues).
-fn rot(v: Vec3, k: Vec3, ang: f64) -> Vec3 {
-    v * ang.det_cos() + k.cross(v) * ang.det_sin() + k * (k.dot(v) * (1.0 - ang.det_cos()))
-}
-
 /// Whether a screw motion sweeps `region` on `plane` without folding over itself: about `axis`
 /// through `axis_origin`, rising `pitch` per turn. Per radian of turn a point `r` from the axis
 /// origin moves `k × r + (pitch / 2π) k`, so its speed across the plane, along the plane's unit
@@ -186,39 +181,7 @@ fn check_turns_clear(plane: &Plane, lp: &Loop2, axis_origin: Vec3, k: Vec3, pitc
 /// faceted booleans (modelled threads).
 pub fn sweep_helix_mesh(plane: &Plane, polygon: &[Vec2], axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64, stations: usize) -> Result<Mesh> {
     let _span = solidcraft_profile::span("kernel", "sweep_helix_mesh");
-    let k = axis.normalized().ok_or_else(|| KernelError::Invalid("helix axis".into()))?;
-    let m = polygon.len();
-    if !(pitch.is_finite() && turns.is_finite() && turns > 0.0 && turns <= 200.0 && (3..=64).contains(&m) && (8..=720).contains(&stations)) {
-        return Err(KernelError::Invalid("helix mesh: turns in (0, 200], 3…64 corners, 8…720 stations".into()));
-    }
-    let n = (turns * stations as f64).ceil() as usize;
-    let total = std::f64::consts::TAU * turns;
-    let mut mesh = Mesh::default();
-    for i in 0..=n {
-        let a = total * i as f64 / n as f64;
-        for q in polygon {
-            let w = plane.to_world(*q);
-            mesh.positions.push(axis_origin + rot(w - axis_origin, k, a) + k * (pitch * a / std::f64::consts::TAU));
-        }
-    }
-    let id = |i: usize, j: usize| u32::try_from(i * m + j % m).unwrap_or(0);
-    for i in 0..n {
-        for j in 0..m {
-            mesh.triangles.push([id(i, j), id(i + 1, j), id(i + 1, j + 1)]);
-            mesh.triangles.push([id(i, j), id(i + 1, j + 1), id(i, j + 1)]);
-        }
-    }
-    for j in 1..m - 1 {
-        mesh.triangles.push([id(0, 0), id(0, j), id(0, j + 1)]);
-        mesh.triangles.push([id(n, 0), id(n, j + 1), id(n, j)]);
-    }
-    mesh.tri_face = vec![0; mesh.triangles.len()];
-    if mesh.measure().volume < 0.0 {
-        for t in &mut mesh.triangles {
-            t.swap(1, 2);
-        }
-    }
-    Ok(mesh)
+    cad_geom::helix::sweep_helix_mesh(plane, polygon, axis_origin, axis, pitch, turns, stations).map_err(|why| KernelError::Invalid(why.into()))
 }
 
 /// Which side of the section's `plane` a loft to a point's `apex` lies on, `true` along its
