@@ -7719,8 +7719,6 @@
   "ui.copy_details_tip": "Copie le message complet pour permettre de le rechercher ou de le signaler.",
   "ui.corner": "Angle",
   "ui.corners": "Angles",
-  "ui.cosmetic_thread_markings": "Marquages de filetage cosmétiques",
-  "ui.cosmetic_thread_markings_help": "Afficher des marquages schématiques sur les parois cylindriques filetées. Ne modifie que l’affichage, jamais la conception ni les exports.",
   "ui.counterbore": "Lamage",
   "ui.countersink": "Fraisure",
   "ui.crash_card.closed": "SolidCraft s’est fermé de façon inattendue",
