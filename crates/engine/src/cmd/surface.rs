@@ -5401,8 +5401,9 @@ mod tests {
         assert_eq!(s.doc.features.len(), before);
     }
 
-    /// #32273's quarter cylinder (R 10, 10 high, the arc from (10, 0) to (0, 10) extruded up z).
-    fn quarter_cylinder(s: &mut Session) {
+    /// #32273's quarter cylinder "Sheet" (R 10, 10 high, the arc from (10, 0) to (0, 10) extruded up z);
+    /// [`quarter_cylinder`] is 20 high and named by its caller.
+    fn short_quarter_cylinder(s: &mut Session) {
         run(s, "sketch.create", json!({"plane": "XY", "name": "A"}));
         let arc = run(s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["created"]["curves"][0]
             .as_str()
@@ -5424,7 +5425,7 @@ mod tests {
     fn extend_a_cylinder_up_to_a_target_near_its_edge() {
         let natural = 10.0 * (5.0 * std::f64::consts::PI + 10.0 * 0.3f64.det_asin());
         let mut s = Session::default();
-        quarter_cylinder(&mut s);
+        short_quarter_cylinder(&mut s);
         run(&mut s, "solid.box", json!({"corner": [-13, 0, -5], "length": 10, "width": 20, "height": 20, "body_name": "Stop"}));
         let edge = [0.0, 10.0, 5.0];
         let plane = json!({"origin": [-3, 0, 0], "normal": [1, 0, 0]});
@@ -5458,7 +5459,7 @@ mod tests {
     #[test]
     fn extend_a_cylinder_up_to_a_target_past_its_turn_names_why() {
         let mut s = Session::default();
-        quarter_cylinder(&mut s);
+        short_quarter_cylinder(&mut s);
         let before = s.doc.features.len();
         let ask = json!({"body": "Sheet", "edges": [[0, 10, 5]], "up_to": {"origin": [-30, 0, 0], "normal": [1, 0, 0]}});
         let e = s.execute("surface.extend", &ask).unwrap_err().to_string();

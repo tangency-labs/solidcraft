@@ -2198,11 +2198,14 @@ pub fn box_max_distance_to_point(a: Point3, b: Point3, point: Point3) -> Result<
 /// The farthest of the points `from` from the plane through `origin` square to `normal` (any
 /// length): how long an extension from them must be, at the least, to reach the plane from
 /// each, a path on a surface being never shorter than the straight distance (not upstream).
-/// 0 for no points.
+/// 0 for no points. The normal is made unit first, so a long normal does not overflow a
+/// distance that is itself a double; the reduction is the open maths crate's
+/// ([`cad_geom::plane_geom::farthest_from_plane`]).
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a non-finite coordinate or a normal of no length.
+/// [`SolidError::InvalidInput`] for a non-finite coordinate, a normal of no length, or a
+/// distance that is not a finite double.
 pub fn farthest_from_plane(from: &[Point3], origin: Point3, normal: Vec3) -> Result<f64> {
     let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
     let length = normal.length();
@@ -2213,10 +2216,21 @@ pub fn farthest_from_plane(from: &[Point3], origin: Point3, normal: Vec3) -> Res
             "non-finite point or a normal of no length",
         ));
     }
-    Ok(from
-        .iter()
-        .map(|p| (*p - origin).dot(normal).abs() / length)
-        .fold(0.0, f64::max))
+    if from.is_empty() {
+        return Ok(0.0);
+    }
+    let unit = normal * (1.0 / length);
+    match cad_geom::plane_geom::farthest_from_plane(
+        cad_values::Vec3::from(origin),
+        cad_values::Vec3::from(unit),
+        from.iter().map(|&p| cad_values::Vec3::from(p)),
+    ) {
+        Some((d, _, _)) if d.is_finite() => Ok(d),
+        _ => Err(SolidError::invalid_input(
+            OP,
+            "a distance from the plane too large for a double",
+        )),
+    }
 }
 
 /// The farthest of the points `from` from the box with opposite corners `a` and `b` (0 for a
@@ -2225,17 +2239,42 @@ pub fn farthest_from_plane(from: &[Point3], origin: Point3, normal: Vec3) -> Res
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a non-finite coordinate.
+/// [`SolidError::InvalidInput`] for a non-finite coordinate, or a distance that is not a
+/// finite double. Each distance is scaled by its largest gap before it is squared, so it does
+/// not overflow where it is itself a double.
 pub fn farthest_from_box(from: &[Point3], a: Point3, b: Point3) -> Result<f64> {
     let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
     if !from.iter().all(|p| finite(*p)) || !finite(a) || !finite(b) {
         return Err(SolidError::invalid_input(OP, "non-finite point"));
     }
     let target = Extent3d::from_points(a, b);
-    Ok(from
+    // how far `v` lies outside `lo..hi` (0 within)
+    let gap = |v: f64, lo: f64, hi: f64| (lo - v).max(v - hi).max(0.0);
+    let far = from
         .iter()
-        .map(|p| target.min_distance(&Extent3d::from_points(*p, *p)))
-        .fold(0.0, f64::max))
+        .map(|p| {
+            let g = [
+                gap(p.x, target.min.x, target.max.x),
+                gap(p.y, target.min.y, target.max.y),
+                gap(p.z, target.min.z, target.max.z),
+            ];
+            let m = g[0].max(g[1]).max(g[2]);
+            if m == 0.0 || !m.is_finite() {
+                // inside, or a gap past the largest double (refused below)
+                return m;
+            }
+            let [x, y, z] = g.map(|c| c / m);
+            m * crate::geom::vector3d::sqrt(x * x + y * y + z * z)
+        })
+        .fold(0.0, f64::max);
+    if far.is_finite() {
+        Ok(far)
+    } else {
+        Err(SolidError::invalid_input(
+            OP,
+            "a distance from the box too large for a double",
+        ))
+    }
 }
 
 /// The distance from vertex `id`'s point to `point`, as [`point_distance`] (not
@@ -4576,5 +4615,31 @@ mod tests {
         );
         assert!(farthest_from_plane(&pts, lo, Vec3::ZERO).is_err());
         assert!(farthest_from_box(&[Point3::new(f64::NAN, 0.0, 0.0)], lo, hi).is_err());
+    }
+
+    /// A distance that is itself a double is given though its square or the dot product with a
+    /// long normal is not: 1e200 from the plane x = 0 with a normal 1e150 long, and 1e200 past
+    /// the box [0, 1]³ along x (its gaps 1e200 - 1, which rounds to 1e200); a distance past the
+    /// largest double is refused.
+    #[test]
+    fn a_far_distance_does_not_overflow() {
+        let far = [Point3::new(1e200, 0.0, 0.0)];
+        let lo = Point3::new(0.0, 0.0, 0.0);
+        let d = farthest_from_plane(&far, lo, Vec3::new(1e150, 0.0, 0.0)).unwrap();
+        // the unit normal within a rounding or two of (1, 0, 0)
+        assert!((d / 1e200 - 1.0).abs() < 1e-15, "{d}");
+        let hi = Point3::new(1.0, 1.0, 1.0);
+        assert_eq!(farthest_from_box(&far, lo, hi).unwrap(), 1e200 - 1.0);
+        let corner = [Point3::new(1e200, 1e200, 0.0)];
+        let d = farthest_from_box(&corner, lo, hi).unwrap();
+        assert!((d / 1e200 - std::f64::consts::SQRT_2).abs() < 1e-15, "{d}");
+        let apart = [Point3::new(f64::MAX, 0.0, 0.0)];
+        assert!(farthest_from_plane(&apart, Point3::new(-f64::MAX, 0.0, 0.0), Vec3::X).is_err());
+        assert!(farthest_from_box(
+            &apart,
+            Point3::new(-f64::MAX, 0.0, 0.0),
+            Point3::new(-f64::MAX, 1.0, 1.0)
+        )
+        .is_err());
     }
 }
