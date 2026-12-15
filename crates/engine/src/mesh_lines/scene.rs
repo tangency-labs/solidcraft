@@ -900,7 +900,9 @@ mod tests {
         let at = |x: u32, y: u32| y * (N + 1) + x;
         let sheet = Mesh {
             positions: (0..=N).flat_map(|y| (0..=N).map(move |x| Vec3::new(f64::from(x), f64::from(y), 0.))).collect(),
-            triangles: (0..N).flat_map(|y| (0..N).flat_map(move |x| [[at(x, y), at(x + 1, y), at(x + 1, y + 1)], [at(x, y), at(x + 1, y + 1), at(x, y + 1)]])).collect(),
+            triangles: (0..N)
+                .flat_map(|y| (0..N).flat_map(move |x| [[at(x, y), at(x + 1, y), at(x + 1, y + 1)], [at(x, y), at(x + 1, y + 1), at(x, y + 1)]]))
+                .collect(),
             ..Default::default()
         };
         let place = |mesh: usize, offset: Vec3| Placement {
