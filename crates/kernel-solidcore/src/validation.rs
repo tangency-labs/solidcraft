@@ -130,19 +130,6 @@ pub(crate) fn step() -> Step {
     })
 }
 
-/// What a step whose result is valid by construction does with SMLib's check of it: a straight
-/// prism over a region proven simple (`cad_geom::simple_region`). Checked at once where every
-/// step is ([`Validation::EachStep`]: the rig and the tests that ask for it keep proving the
-/// construction), and otherwise not checked, nor left for the end of the feature: the body
-/// carries its proof, as a primitive does. Under a recording [`Validation::Off`] it does what
-/// [`Validation::EachFeature`] does, so the recorded build stays that mode's.
-pub(crate) fn step_certified() -> Step {
-    CURRENT.with(|c| match c.borrow().as_deref() {
-        Some(Scope { mode: Validation::EachStep, .. }) => Step::Check,
-        _ => Step::Skip,
-    })
-}
-
 /// Whether the evaluation skips SMLib's checks ([`Validation::Off`]), for a step that checks its
 /// result at once under the other modes. Unlike [`step`], it never leaves a check for the end
 /// of the feature.
@@ -167,6 +154,12 @@ pub(crate) struct Unchecked {
     what: String,
     /// Exact identity of operand zero for a subtract, not an arbitrary Boolean.
     pub(crate) cut_target: Option<usize>,
+    /// The result is valid by construction (a straight prism over a region proven simple,
+    /// `cad_geom::simple_region`): what the feature's end does for it is make its SMLib form, as
+    /// the check would have made it, off the evaluation's thread where the check would have run
+    /// ([`check_kept`], [`detach_kept`]); the check itself runs only where SMLib's import
+    /// refuses its record, which then refuses it as for any result.
+    pub(crate) proved: bool,
     /// The bodies the step combined (to name one that already fails the check): let go once the
     /// check takes them.
     operands: std::sync::Mutex<Option<Vec<Operand>>>,
@@ -211,7 +204,7 @@ impl Unchecked {
             crate::body::RecordCell::Held(h) => Of::Held(Arc::downgrade(h)),
             r => Of::Record(Arc::downgrade(r.arc())),
         };
-        Unchecked { of, what: what.to_string(), cut_target: None, operands: std::sync::Mutex::new(Some(operands)) }
+        Unchecked { of, what: what.to_string(), cut_target: None, proved: false, operands: std::sync::Mutex::new(Some(operands)) }
     }
 
     /// The step's operands, taken (once), when this is `record`'s.
@@ -654,6 +647,7 @@ pub fn check_kept(body: &Body) -> Result<()> {
         return Ok(());
     }
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
+        Some((u, _)) if u.proved && body.smlib().is_ok() => Ok(()),
         Some((u, operands)) => verdict(&u.what, Some(body), check_imported(&u.what, body), &operands, u.cut_target),
         None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[], None),
         None => verdict(
@@ -675,6 +669,8 @@ pub fn kept_check_intact(body: &Body) -> bool {
 
 /// What [`check_kept`] makes of SMLib's check of what step `what` made of `operands`.
 fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operands: &[Operand], cut_target: Option<usize>) -> Result<()> {
+    #[cfg(test)]
+    VERDICTS.with(|v| v.set(v.get() + 1));
     match check? {
         DecodedCheck::Valid => Ok(()),
         DecodedCheck::Refused(detail) => {
@@ -800,6 +796,12 @@ impl Checked {
     fn ran(failure: Option<CheckFailure>) -> Checked {
         failure.map_or(Checked::Passed, Checked::Failed)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the checks [`check_kept`] and [`KeptCheck::run`] judged on this thread ([`verdict`]).
+    static VERDICTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1044,6 +1046,9 @@ enum Kept {
     Step { what: String, body: Box<Body>, operands: Vec<Operand>, cut_target: Option<usize> },
     /// A copy of the body's SMLib form, made when the check was detached.
     Copy(Box<Result<solidcraft_smlib::Brep>>),
+    /// A result valid by construction ([`Unchecked::proved`]): its SMLib form made, and the
+    /// step's check ([`Kept::Step`]) run only where SMLib's import refuses its record.
+    Proved(Box<Kept>),
 }
 
 /// [`check_kept`] of `body`, detached from it: the step's result and operands are taken now, or
@@ -1056,7 +1061,8 @@ pub fn detach_kept(body: &Body) -> KeptCheck {
         return KeptCheck(Kept::Nothing, stop);
     }
     if let Some((u, operands)) = body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
-        return KeptCheck(Kept::Step { what: u.what.clone(), body: Box::new(body.clone()), operands, cut_target: u.cut_target }, stop);
+        let step = Kept::Step { what: u.what.clone(), body: Box::new(body.clone()), operands, cut_target: u.cut_target };
+        return KeptCheck(if u.proved { Kept::Proved(Box::new(step)) } else { step }, stop);
     }
     // Another kernel's body does not change: its kernel checks it when the check runs.
     if body.held_body().is_some() {
@@ -1079,6 +1085,10 @@ impl Kept {
             Kept::Nothing => Ok(()),
             // Both branches own the SMLib form they check: the work's token stops them.
             Kept::Step { what, body, operands, cut_target } => verdict(&what, Some(&body), check_imported(&what, &body), &operands, cut_target),
+            Kept::Proved(step) => match *step {
+                Kept::Step { ref body, .. } if body.smlib().is_ok() => Ok(()),
+                step => step.run(),
+            },
             Kept::Copy(copy) => verdict(
                 "SMLib",
                 None,
@@ -1095,10 +1105,10 @@ mod tests {
     use super::*;
 
     /// A straight extrusion of a region proven simple (lines and whole circles, holes inside)
-    /// is valid by construction: an evaluation checking each feature leaves no check for its
-    /// end, and SMLib's full check passes on every such solid all the same, over polygons of 3
-    /// to 64 sides, concave ones, ones with collinear runs, discs, and circular and square
-    /// holes, small and large. Where every step is checked the extrusion is still checked. A
+    /// is valid by construction: an evaluation checking each feature leaves only its SMLib form
+    /// to make at its end, no check, and SMLib's full check passes on every such solid all the
+    /// same, over polygons of 3 to 64 sides, concave ones, ones with collinear runs, discs, and
+    /// circular and square holes, small and large. Where every step is checked the extrusion is still checked. A
     /// region with a partial arc is not proven: its solid is checked at the feature's end.
     #[test]
     fn a_prism_over_a_proven_simple_region_is_valid_by_construction() {
@@ -1165,9 +1175,18 @@ mod tests {
             assert!(cad_geom::simple_region::prism_proven(r, 3.0), "region {i} is proven");
             let (bodies, deferred) = validating(Validation::EachFeature, || crate::extrude(&Plane::XY, std::slice::from_ref(r), 0.0, 3.0));
             let bodies = bodies.unwrap_or_else(|e| panic!("region {i}: {e}"));
-            assert!(!deferred, "region {i}: no check left for the feature's end");
-            for b in &bodies {
-                assert!(b.holds_kernel_form(), "region {i}: the SMLib form is made, as the skipped check made it");
+            assert!(deferred, "region {i}: its form is left for the feature's end");
+            for (j, b) in bodies.iter().enumerate() {
+                assert!(!b.holds_kernel_form(), "region {i}: no SMLib form made on the evaluation's thread");
+                let before = VERDICTS.get();
+                // as the feature's end runs it beside the evaluation, and in line
+                if j % 2 == 0 {
+                    detach_kept(b).run().unwrap();
+                } else {
+                    check_kept(b).unwrap();
+                }
+                assert_eq!(VERDICTS.get(), before, "region {i}: no check at the feature's end");
+                assert!(b.holds_kernel_form(), "region {i}: the SMLib form is made there, as the check made it");
                 assert_eq!(failing_check(b).unwrap(), Checked::Passed, "region {i}");
             }
             let (checked, _) = validating(Validation::EachStep, || crate::extrude(&Plane::XY, std::slice::from_ref(r), 0.0, 3.0));
@@ -1185,7 +1204,10 @@ mod tests {
         let r = Region2 { outer: slot, holes: vec![] };
         assert!(!cad_geom::simple_region::prism_proven(&r, 3.0));
         let (bodies, deferred) = validating(Validation::EachFeature, || crate::extrude(&Plane::XY, std::slice::from_ref(&r), 0.0, 3.0));
-        assert!(bodies.is_ok() && deferred, "the slot's solid is left for the feature's check");
+        assert!(deferred, "the slot's solid is left for the feature's check");
+        let before = VERDICTS.get();
+        check_kept(&bodies.unwrap().remove(0)).unwrap();
+        assert_eq!(VERDICTS.get(), before + 1, "the slot's solid is checked");
     }
 
     /// A check that fails only warning tests of a curve keeps the body; a face test failed
