@@ -1798,6 +1798,8 @@ pub struct Session {
     contact_meshes: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_sweep::ContactMeshes>>,
     /// Monotonic counter bumped whenever `self.doc` is mutated or replaced (#24011).
     doc_generation: u64,
+    /// Successful undo and redo steps, including steps that only change visibility.
+    history_traversals: u64,
     /// Features copied with `timeline.copy` (pasted by `timeline.paste`).
     pub clipboard: Vec<solidcraft_doc::Feature>,
     /// Sketch geometry copied with `sketch.copy` (pasted by `sketch.paste`).
@@ -2780,6 +2782,7 @@ impl Session {
             body_name_change: None,
             contact_meshes: Default::default(),
             doc_generation: 0,
+            history_traversals: 0,
             clipboard: Vec::new(),
             sketch_clipboard: None,
             appearance_clipboard: None,
@@ -3330,6 +3333,11 @@ impl Session {
     /// on view-only updates such as selection, visibility or active component changes (#24011).
     pub fn doc_revision(&self) -> u64 {
         self.doc_generation
+    }
+
+    /// Changes when Undo or Redo clears picks, even on a round trip to the same design.
+    pub fn history_traversals(&self) -> u64 {
+        self.history_traversals
     }
 
     /// Whose steps undo and redo go through: the open drawing's (by id), or the model's (`None`),
@@ -6481,6 +6489,7 @@ impl Session {
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
             doc_generation: self.doc_generation,
+            history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
             appearance_clipboard: self.appearance_clipboard.clone(),
@@ -6725,6 +6734,7 @@ impl Session {
             body_name_change: None,
             contact_meshes: Default::default(),
             doc_generation: self.doc_generation,
+            history_traversals: self.history_traversals,
             clipboard: Vec::new(),
             sketch_clipboard: None,
             appearance_clipboard: None,
@@ -7492,6 +7502,7 @@ impl Session {
             .cloned()
             .collect();
         self.doc_generation = self.doc_generation.wrapping_add(1);
+        self.history_traversals = computed.history_traversals;
         self.doc = computed.doc;
         for change in link_reads {
             Arc::make_mut(&mut self.plugin_state.link_reads).insert(change.component);

@@ -296,6 +296,21 @@ fn cancelled_preselection_respects_new_picks_and_model_changes() {
 }
 
 #[test]
+fn cancelled_preselection_stays_cleared_after_a_visibility_history_round_trip() {
+    let mut app = plate_and_block();
+    let hidden = app.session.visibility.hidden_origin.iter().any(|name| name == "XY");
+    app.session.execute("browser.visibility", &json!({"items":["XY"],"visible":hidden})).unwrap();
+    let design = app.session.design_token();
+    app.session.selection = vec![face(&app, Vec3::new(5.0, 5.0, 10.0))];
+    app.start("joint.create");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(app.session.design_token(), design);
+    crate::dialogs::cancel(&mut app);
+    assert!(!app.session.has_selection());
+}
+
+#[test]
 fn cancelled_preselection_keeps_select_all_as_a_scope() {
     let mut app = plate_and_block();
     // On large assemblies Select All holds a scope instead of listing every body.
