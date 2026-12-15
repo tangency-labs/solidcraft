@@ -210,7 +210,10 @@ fn export_variant(trial: &mut Session, result: &VariantResult, paths: &[String])
         .iter()
         .map(|path| match trial.execute("file.export", &json!({"path": path})) {
             Ok(reply) => match reply["bytes"].as_u64() {
-                Some(bytes) => VariantMeshFile::Written { path: path.clone(), bytes },
+                Some(bytes) => {
+                    let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+                    VariantMeshFile::Written { path: path.clone(), bytes, warnings }
+                }
                 None => VariantMeshFile::Failed { path: path.clone(), error: "export did not return a file size".into() },
             },
             Err(e) => VariantMeshFile::Failed { path: path.clone(), error: e.to_string() },

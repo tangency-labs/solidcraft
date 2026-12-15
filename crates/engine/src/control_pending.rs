@@ -69,6 +69,8 @@ pub fn command_reads_only(id: &str) -> bool {
 /// only answers with its contents. `file.locks` lists lock files, and deletes the stale ones only
 /// when `prune_stale` is true: a write of files, never a change to the design. `motion.simulate`
 /// and `motion.load_case` given an `output_path` write their result there.
+/// `inspect.parameter_variants` only compares, unless it is given an `export`: then it writes the
+/// selected variant's mesh files.
 pub fn command_effect(id: &str, params: &Value) -> Effect {
     let id = crate::find_command(id).map_or(id, |c| c.id);
     if id == "file.locks" {
@@ -76,6 +78,9 @@ pub fn command_effect(id: &str, params: &Value) -> Effect {
     }
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
     let given = |key: &str| params.get(key).is_some_and(|p| !p.is_null());
+    if id == "inspect.parameter_variants" && given("export") {
+        return Effect::WritesFile;
+    }
     if FILE_COMMANDS.contains(&id) || (exports && given("path")) || (OUTPUT_PATH_COMMANDS.contains(&id) && given("output_path")) {
         Effect::WritesFile
     } else if command_reads_only(id) || exports {

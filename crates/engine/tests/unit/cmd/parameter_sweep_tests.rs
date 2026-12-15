@@ -187,3 +187,17 @@ fn a_selected_variant_exports_both_mesh_formats_without_editing_the_design() {
     std::fs::remove_dir(dir).unwrap();
     assert_eq!(s.doc.param("span").map(|p| p.expr.as_str()), Some("40 mm"));
 }
+
+/// Comparing variants only reads; exporting the selected one writes its files, so a `dry_run`
+/// batch refuses it as it refuses `file.export`.
+#[test]
+fn parameter_variants_write_files_only_when_they_export() {
+    use solidcraft_engine::control_pending::{effect, reads_only};
+    let call = |params: Value| json!({"command": "inspect.parameter_variants", "params": params});
+    let variants = json!([{"name": "Wide", "set": {"w": 40}}]);
+    for p in [call(json!({"variants": variants})), call(json!({"variants": variants, "export": null}))] {
+        assert!(reads_only("engine.execute", &p), "{p}");
+    }
+    let p = call(json!({"variants": variants, "export": {"variant": "Wide", "paths": ["/tmp/wide.stl"]}}));
+    assert_eq!(effect("engine.execute", &p), solidcraft_control::Effect::WritesFile, "{p}");
+}

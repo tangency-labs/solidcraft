@@ -111,8 +111,18 @@ pub struct VariantMeshExports {
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum VariantMeshFile {
-    Written { path: String, bytes: u64 },
-    Failed { path: String, error: String },
+    Written {
+        path: String,
+        bytes: u64,
+        /// What the export left out or changed, as `file.export` reports it: for example a body
+        /// that collapses at the mesh's 32-bit precision and is missing from the file.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
+    },
+    Failed {
+        path: String,
+        error: String,
+    },
 }
 
 /// Rebuild the design in a copy at each value of a parameter and report what fails, turns over
