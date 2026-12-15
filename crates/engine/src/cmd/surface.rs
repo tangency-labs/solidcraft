@@ -2815,6 +2815,8 @@ mod tests {
         );
         let c = s.doc.world_body_name(&s.model.state(), "C", part, &[copy]);
 
+        sheet(&mut s, "XY", "Loose", [0.0, 60.0], [5.0, 65.0]);
+
         // With the root active the result would be made at the part's first placement: refused.
         for (cmd, params) in
             [("surface.stitch", json!({"bodies": [a, b]})), ("surface.thicken", json!({"bodies": [a], "thickness": 2, "operation": "new_body"}))]
@@ -2838,6 +2840,7 @@ mod tests {
             json!({"bodies": [c], "thickness": 2, "operation": "cut", "targets": ["Outside"]}),
             json!({"bodies": [c], "thickness": 2, "operation": "cut"}),
             json!({"bodies": ["C"], "thickness": 2, "operation": "cut", "targets": [s.doc.world_body_name(&s.model.state(), "Block", part, &[copy])]}),
+            json!({"bodies": ["Loose"], "thickness": 2, "operation": "cut", "targets": [s.doc.world_body_name(&s.model.state(), "Block", part, &[copy])]}),
         ] {
             let e = s.execute("surface.thicken", &params).unwrap_err().to_string();
             assert!(e.contains("(Part:2)`"), "{params}: {e}");
@@ -2850,7 +2853,7 @@ mod tests {
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         for s in [&s, &cold] {
             // The stitched sheet, C, the block and the new slab, each in both placements.
-            assert_eq!(s.world_state().unwrap().bodies.len(), 9);
+            assert_eq!(s.world_state().unwrap().bodies.len(), 10);
             assert_eq!(low(s, &slab), [0.0, 0.0, 0.0]);
             assert_eq!(low(s, &on_copy), [0.0, 40.0, 0.0]);
         }
