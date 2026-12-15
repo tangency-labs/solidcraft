@@ -120,6 +120,7 @@ pub use thread_forms::thread_series;
 mod walk;
 pub mod weld;
 pub use profile_refs::WHOLE_PROFILE_TOO_MANY_CURVES;
+pub use profile_refs::crossing_loop_notes;
 pub use profile_refs::profile_fallback_notes;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
@@ -303,6 +304,9 @@ pub use eval::hole_through_recess_check;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
+pub use eval::living_hinge::HingeReport;
+pub use eval::living_hinge::MAX_CUT_SLOTS;
+pub use eval::living_hinge::SLOW_CUT_SLOTS;
 pub use eval::loft_shape::{
     LoftHandleAt, LoftHandleConnector, LoftHandleEnd, LoftHandleLabel, LoftHandlePoint, LoftHandleSection, LoftHandles, loft_handles,
 };
@@ -312,9 +316,7 @@ pub use eval::mesh_content_digest;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
-pub use eval::pattern_marker_info;
 pub use eval::pattern_matrices;
-pub use eval::pattern_member_catalogue;
 pub use eval::pattern_row;
 pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
@@ -358,6 +360,8 @@ pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 pub use eval::{feature_operation, keeps_removed_material};
 pub use eval::{installation_now, solved_shape};
+pub use eval::{pattern_marker_info, pattern_marker_info_within};
+pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
 pub use name_lookup::pick_reach;
@@ -821,6 +825,8 @@ mod coil_tests;
 mod drafting_profile_tests;
 #[cfg(test)]
 mod feature_walk_tests;
+#[cfg(test)]
+mod living_hinge_tests;
 #[cfg(test)]
 mod named_projection_tests;
 #[cfg(test)]
