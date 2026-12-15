@@ -1,10 +1,12 @@
 //! Feature `undock` (docs/docking-protocol.md, Undocking): the host moves the guest into a
 //! top-level window of its own (`undock.out`) and back into its surfaces (`undock.in`); the user's
 //! asks from inside the guest arrive as `undock.wanted`, and closing that window as
-//! `undock.closed`. The guest process, its device and its state stay the same.
+//! `undock.closed`. On the desktop the guest process, its device and its state stay the same; on
+//! the web the session moves to another page ([`crate::session::web::moving`]).
 //!
-//! The wire: [`HostRequest`] and [`GuestNote`]. The host's side is [`crate::host::Host`]'s; the
-//! guest's runner ([`crate::eframe_guest`]) moves the app. The app, through its egui context: while
+//! The wire: [`HostRequest`] and [`GuestNote`]. The host's side is [`crate::host::Host`]'s on the
+//! desktop; the guest's runner ([`crate::eframe_guest`], or the guest's page on the web) moves the
+//! app. The app, through its egui context: while
 //! undocked ([`undocked`], [`host`]) it shows what it shows when it runs alone (its title, menu and
 //! status bar) and a way back into the host ("Dock in SolidCraft"). The host decides: the app only
 //! asks, with [`ask`].
@@ -51,8 +53,7 @@ messages! {
 #[derive(Clone, Default)]
 struct Undocked(Option<String>);
 
-// The user's ask reaches the desktop's runner (eframe_guest); a page has no window of its own.
-#[cfg(not(target_arch = "wasm32"))]
+/// The user's ask, for the runner.
 #[derive(Clone, Copy, Default)]
 struct Asked(Option<bool>);
 
@@ -60,7 +61,6 @@ fn undocked_id() -> egui::Id {
     egui::Id::unique("craft_dock::undock::undocked")
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn asked_id() -> egui::Id {
     egui::Id::unique("craft_dock::undock::asked")
 }
@@ -77,21 +77,18 @@ pub fn host(ctx: &egui::Context) -> Option<String> {
 }
 
 /// The user asks for the app to be `docked` in its host again, or to have a window of its own.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn ask(ctx: &egui::Context, docked: bool) {
     ctx.data_mut(|data| data.insert_temp(asked_id(), Asked(Some(docked))));
 }
 
 /// The runner: the app now shows in its own window beside `host`, or (`None`) in the host's
 /// panel again.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn set_undocked(ctx: &egui::Context, host: Option<String>) {
+pub fn set_undocked(ctx: &egui::Context, host: Option<String>) {
     ctx.data_mut(|data| data.insert_temp(undocked_id(), Undocked(host)));
 }
 
 /// The runner: the user's newest ask since the last one taken.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn take_ask(ctx: &egui::Context) -> Option<bool> {
+pub fn take_ask(ctx: &egui::Context) -> Option<bool> {
     ctx.data_mut(|data| data.get_temp_mut_or_default::<Asked>(asked_id()).0.take())
 }
 

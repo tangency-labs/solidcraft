@@ -69,5 +69,5 @@ web-sys = { version = "0.3", features = [
     "Headers", "ReadableStream", "RequestCredentials", "RequestRedirect", "ReadableStreamDefaultReader",
     "BeforeUnloadEvent", "Event", "EventTarget", "KeyboardEvent", "Response", "FormData", "RequestInit", "MediaQueryList", "Gamepad", "Performance",
     "PointerEvent", "Node", "VisibilityState", "WheelEvent", "MouseEvent", "AddEventListenerOptions", "Touch", "TouchEvent", "TouchList",
-    "DedicatedWorkerGlobalScope", "MessageEvent", "Worker", "WorkerGlobalScope", "WorkerOptions", "WorkerType",
+    "DedicatedWorkerGlobalScope", "MessageEvent", "MessagePort", "Worker", "WorkerGlobalScope", "WorkerOptions", "WorkerType",
 ] }

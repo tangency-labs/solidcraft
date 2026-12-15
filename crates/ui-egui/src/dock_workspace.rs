@@ -25,8 +25,9 @@
 //!
 //! In the browser FieldCraft is its own page in an `iframe` over the viewport (`WebDock`, which
 //! the web app gives), with its own ribbon and no 3D layer (docs/docking-protocol.md, "On the
-//! web"); its session agrees only the presentation, so `app.dock.close` and `app.dock.run`
-//! refuse there.
+//! web"); `app.dock.run` and `app.dock.commands` reach it over its session, and `app.dock.undock`
+//! moves its session into a browser window of its own (and `app.dock.dock` back), which the
+//! browser opens only from the user's click.
 
 use serde_json::Value;
 
@@ -135,6 +136,17 @@ pub trait WebDock {
     /// The user saved: ask the other app to save its work too (feature `document`); returns the
     /// request, whose answer [`WebDock::take_heard`] brings.
     fn save(&self) -> Result<u64, String>;
+    /// Whether the other app can move into a window of its own and back (feature `undock`), and no
+    /// move is under way.
+    fn movable(&self) -> bool;
+    /// Whether the other app is in a window of its own, or moving there: the panel is free.
+    fn undocked(&self) -> bool;
+    /// Move the other app into a browser window of its own; returns the request, whose answer
+    /// [`WebDock::take_heard`] brings ([`WebHeard::Moved`]). The browser opens a window only
+    /// within a click's activation: call it from the user's.
+    fn undock(&self) -> Result<u64, String>;
+    /// Move the other app back into this page; answered as [`WebDock::undock`] is.
+    fn dock(&self) -> Result<u64, String>;
 }
 
 /// What the other app said about a request of [`WebDock`].
@@ -152,6 +164,12 @@ pub enum WebHeard {
     Saved { req: u64, outcome: Result<craft_dock::protocol::SaveOutcome, craft_dock::envelope::Failure> },
     /// Whether it has work its file does not hold (`document.modified`).
     Modified(bool),
+    /// The answer to move `req` ([`WebDock::undock`], [`WebDock::dock`]): `Ok` once the other app
+    /// is in its new place.
+    Moved { req: u64, result: Result<(), craft_dock::envelope::Failure> },
+    /// The user asked, from inside the other app, for it to be `docked`, or to have a window of
+    /// its own; this page decides.
+    MoveWanted { docked: bool },
 }
 
 /// Where the other app's page is.
@@ -184,10 +202,7 @@ pub(crate) fn options_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         desktop::options_items(app)
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        Vec::new()
-    }
+    web::options_items(app)
 }
 
 /// SolidCraft's shortcuts for this frame's keys (`shortcuts`, the toolbar's), each key to its owner:
@@ -209,10 +224,7 @@ pub(crate) fn workspace_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         desktop::workspace_items(app)
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        Vec::new()
-    }
+    web::workspace_items(app)
 }
 
 /// Show the Simulation workspace, starting FieldCraft when it is not running, or docking it back
@@ -365,7 +377,7 @@ pub(crate) fn ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) {
     #[cfg(not(target_arch = "wasm32"))]
     desktop::ribbon(app, ui, rect);
     #[cfg(target_arch = "wasm32")]
-    let _ = (app, ui, rect);
+    web::ribbon(app, ui, rect);
 }
 
 /// Lay the app's 3D layer over SolidCraft's own view (its results on the design), after the view
@@ -1610,15 +1622,22 @@ mod web {
         look: Option<(super::LookNow, craft_dock::protocol::Look)>,
         /// The page's unsaved work, as the desktop's host keeps it (feature `document`).
         pub(super) work: craft_dock::document::GuestWork,
+        /// Whether the app was in a window of its own last frame: back from it, its workspace shows.
+        was_undocked: bool,
     }
 
     /// Every frame: what the app's session said (it ended, it closed), SolidCraft's look and keys
-    /// for it, the answers and progress of the control requests delegated to the app, their
-    /// cancels, and the keys of SolidCraft's actions pressed in it.
+    /// for it, the answers and progress of the control requests delegated to the app, its moves,
+    /// their cancels, and the keys of SolidCraft's actions pressed in it.
     pub(super) fn frame(app: &mut SolveApp, ctx: &egui::Context) {
         app.dock_workspace.web.ctx = Some(ctx.clone());
         let Some(dock) = app.services.web_dock.as_deref() else { return };
         dock.update();
+        // Docked back from a window of its own: its workspace shows again, with it inside.
+        let undocked = dock.undocked();
+        if std::mem::replace(&mut app.dock_workspace.web.was_undocked, undocked) && !undocked && dock.state() == WebDockState::Open {
+            app.dock_workspace.web.shown = true;
+        }
         if dock.state() == WebDockState::Open {
             let now = super::look_now();
             let web = &mut app.dock_workspace.web;
@@ -1658,6 +1677,22 @@ mod web {
                     said.push(super::saved_said(outcome));
                 }
                 WebHeard::Modified(modified) => web.work.noted(modified),
+                // The answer to a control request's move completes its reply; one the window made
+                // itself says only a refusal.
+                WebHeard::Moved { req, result } => {
+                    if super::delegate::waits(&web.asking, req) {
+                        let answer = result.map(|()| ("undocked", json!(dock.undocked())));
+                        super::delegate::answer(&mut app.delegated, &mut web.asking, label, req, answer);
+                    } else if let Err(failure) = result {
+                        said.push((tr!("ui.dock_move_failed", app = label, reason = &failure.to_string()).to_string(), true));
+                    }
+                }
+                // The user's ask from inside the app: SolidCraft agrees.
+                WebHeard::MoveWanted { docked } => {
+                    if let Err(e) = if docked { dock.dock() } else { dock.undock() } {
+                        said.push((tr!("ui.dock_move_failed", app = label, reason = &e).to_string(), true));
+                    }
+                }
             }
         }
         super::delegate::cancel_stopped(&mut app.delegated, &mut web.asking, &mut Page(dock), label, ctx);
@@ -1689,6 +1724,19 @@ mod web {
         }
     }
 
+    /// The workspace's options while it is shown: open FieldCraft in a window of its own.
+    pub(super) fn options_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
+        match app.services.web_dock.as_deref() {
+            Some(dock) if active(app) && dock.movable() => {
+                vec![
+                    crate::context_menu::cmd(app, "app.dock.undock", "Open FieldCraft in its own window").with(json!({})),
+                    crate::ui_kit::Item::sep(),
+                ]
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The app's page, as the delegated control requests reach it.
     struct Page<'a>(&'a dyn super::WebDock);
 
@@ -1705,8 +1753,8 @@ mod web {
             self.0.cancel_within(req, grace)
         }
 
-        fn place(&mut self, _docked: bool) -> Result<u64, String> {
-            Err("an app inside the web app has no window of its own".into())
+        fn place(&mut self, docked: bool) -> Result<u64, String> {
+            if docked { self.0.dock() } else { self.0.undock() }
         }
     }
 
@@ -1737,12 +1785,52 @@ mod web {
         app.services.web_dock.as_ref().map_or(WebDockState::Closed, |dock| dock.state())
     }
 
+    /// Whether the workspace shows the app: chosen, open, and in this page, not in a window of its
+    /// own (or moving there).
     pub(super) fn active(app: &SolveApp) -> bool {
-        app.dock_workspace.web.shown && state(app) != WebDockState::Closed
+        app.dock_workspace.web.shown && state(app) != WebDockState::Closed && !undocked(app)
     }
 
+    fn undocked(app: &SolveApp) -> bool {
+        app.services.web_dock.as_deref().is_some_and(|dock| dock.undocked())
+    }
+
+    /// Open the app inside, or dock it back from its own window.
     pub(super) fn enter(app: &mut SolveApp) -> Result<(), String> {
-        app.run("app.dock.open", json!({})).map(|_| ())
+        let command = if undocked(app) && state(app) == WebDockState::Open { "app.dock.dock" } else { "app.dock.open" };
+        app.run(command, json!({})).map(|_| ())
+    }
+
+    /// The Workspace menu's rows while the app is in a window of its own: dock it back, or close it.
+    pub(super) fn workspace_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
+        if !undocked(app) || state(app) != WebDockState::Open {
+            return Vec::new();
+        }
+        vec![
+            crate::context_menu::cmd(app, "app.dock.dock", "Dock FieldCraft").with(json!({})),
+            crate::context_menu::cmd(app, "app.dock.close", "Close FieldCraft").with(json!({})),
+        ]
+    }
+
+    /// The workspace's ribbon card: the app draws its own ribbon in its page, so the card holds
+    /// the way into a window of its own, at its right end (feature `undock`).
+    pub(super) fn ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) {
+        if !app.services.web_dock.as_deref().is_some_and(|dock| dock.movable()) {
+            return;
+        }
+        let t = solidcraft_theme::Tokens::get();
+        let at = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - t.space_8 - t.control_height / 2.0, rect.center().y),
+            egui::Vec2::splat(t.control_height),
+        );
+        let undock = crate::ui_kit::icon_button_at(ui, at, "window_other", tr!("cmd.app.dock.undock"));
+        crate::scenario::publish_target("dock:undock", undock.rect);
+        // In the click's own frame: the browser opens a window only within its activation.
+        if undock.clicked()
+            && let Err(error) = app.run("app.dock.undock", json!({}))
+        {
+            app.set_status(error, true);
+        }
     }
 
     pub(super) fn menu_rows(app: &SolveApp) -> Vec<(String, String)> {
@@ -1767,6 +1855,13 @@ mod web {
             "app.dock.close" => {
                 dock.close();
                 app.dock_workspace.web.shown = false;
+                Ok(v)
+            }
+            // The window's own move (its menu, the app's ask): its answer, or refusal, comes as
+            // heard. A control request waits for it instead (`start_control`).
+            "app.dock.undock" | "app.dock.dock" => {
+                let moved = if command == "app.dock.dock" { dock.dock() } else { dock.undock() };
+                moved.map_err(|e| format!("{command}: {}: {e}", super::LABEL))?;
                 Ok(v)
             }
             other => Err(format!("{other}: not in the browser")),

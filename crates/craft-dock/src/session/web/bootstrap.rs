@@ -1,16 +1,20 @@
 //! Handing the port and the token over (docs/docking-protocol.md, "Transport › Web"): the only
-//! messages that go through `window.postMessage`. The guest page, once it listens, asks its parent
-//! with a [`Ready`]; the host answers a `Ready` from the guest's window at the guest's origin (as
-//! many as it docks that `iframe`) with `{ craftDock: 2, token }` and one port of a fresh
-//! `MessageChannel`, posted to that exact origin. Everything after goes over the port
-//! ([`crate::transport::web`]).
+//! messages that go through `window.postMessage`. The guest page, once it listens, asks its host's
+//! window (its parent, or the opener of a window of its own) with a [`Ready`]; the host answers a
+//! `Ready` from the guest's window at the guest's origin (as many as it docks that `iframe`) with
+//! `{ craftDock: 2, token }` and one port of a fresh `MessageChannel`, posted to that exact origin.
+//! Everything after goes over the port ([`crate::transport::web`]).
+//!
+//! A session that moves to another page ("Session › Undocking") adds two posts: the new page's
+//! bootstrap names the session it resumes and carries the move's port beside the session's, and
+//! the page the session leaves is offered the move's other port ([`offer_move`]).
 
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
-use web_sys::{MessageEvent, Window};
+use web_sys::{MessageEvent, MessagePort, Window};
 
-use super::{Bootstrap, Origin, Posted, Ready, TOKEN_BYTES, Token, accept_bootstrap, accept_ready};
+use super::{Accepted, Bootstrap, Move, Origin, Posted, Ready, TOKEN_BYTES, Token, accept_bootstrap, accept_move, accept_ready};
 use crate::transport::web::{Receiver, Sender, channel, halves};
 use crate::{Error, Result};
 
@@ -75,39 +79,95 @@ impl HostBootstrap {
     /// the token to `docked`. A page asks once each time it loads, so an ask after the first is
     /// the page loaded again; one past `asks` gets nothing.
     pub fn listen(guest_window: Window, guest: Origin, asks: usize, mut docked: impl FnMut(Halves, Token) + 'static) -> Result<HostBootstrap> {
-        let window = web_sys::window().ok_or_else(|| Error("no window".to_owned()))?;
         let mut left = asks;
-        let listener = Listener::add(&window, move |event: MessageEvent| {
+        Self::answer(guest_window.clone(), guest.clone(), move || {
             if left == 0 {
-                return;
+                return None;
             }
-            let from_frame = event.source().is_some_and(|source| js_sys::Object::is(&source, &guest_window));
-            if !data_json(&event).is_some_and(|data| accept_ready(from_frame, &event.origin(), &guest, &data)) {
-                return;
-            }
-            match offer(&guest_window, &guest) {
+            match offer(&guest_window, &guest, Bootstrap::new, None) {
                 Ok((halves, token)) => {
                     left -= 1;
                     docked(halves, token);
                 }
                 Err(e) => log::warn!("dock: could not hand the port to {guest}: {e}"),
             }
+            Some(())
+        })
+    }
+
+    /// Answer the first [`Ready`] from `guest_window` at `guest`, the page session `session` moves
+    /// to, with a fresh token and channel and `moving`, the move's port, beside it; `docked` gets
+    /// this side's halves and the token. The move's port goes once: the page loaded again gets
+    /// nothing.
+    pub fn resuming(
+        guest_window: Window,
+        guest: Origin,
+        session: String,
+        moving: MessagePort,
+        docked: impl FnOnce(Halves, Token) + 'static,
+    ) -> Result<HostBootstrap> {
+        let mut once = Some((session, moving, docked));
+        Self::answer(guest_window.clone(), guest.clone(), move || {
+            let (session, moving, docked) = once.take()?;
+            match offer(&guest_window, &guest, |token| Bootstrap::resuming(token, session), Some(&moving)) {
+                Ok((halves, token)) => docked(halves, token),
+                Err(e) => log::warn!("dock: could not hand the port to {guest}: {e}"),
+            }
+            Some(())
+        })
+    }
+
+    /// Call `answer` at each [`Ready`] from `guest_window` at `guest`, until it says it is done
+    /// (`None`).
+    fn answer(guest_window: Window, guest: Origin, mut answer: impl FnMut() -> Option<()> + 'static) -> Result<HostBootstrap> {
+        let window = web_sys::window().ok_or_else(|| Error("no window".to_owned()))?;
+        let mut done = false;
+        let listener = Listener::add(&window, move |event: MessageEvent| {
+            if done {
+                return;
+            }
+            let from_guest = event.source().is_some_and(|source| js_sys::Object::is(&source, &guest_window));
+            if data_json(&event).is_some_and(|data| accept_ready(from_guest, &event.origin(), &guest, &data)) {
+                done = answer().is_none();
+            }
         })?;
         Ok(HostBootstrap { _listener: listener })
     }
 }
 
-/// Post a bootstrap with a fresh token and the far port of a fresh channel to `guest` only.
-fn offer(guest_window: &Window, guest: &Origin) -> Result<(Halves, Token)> {
+/// Post a bootstrap (`bootstrap` of a fresh token) and the far port of a fresh channel, then
+/// `moving` when given, to `guest` only.
+fn offer(guest_window: &Window, guest: &Origin, bootstrap: impl FnOnce(Token) -> Bootstrap, moving: Option<&MessagePort>) -> Result<(Halves, Token)> {
     let token = random_token()?;
     let (tx, rx, far) = channel().map_err(|e| Error(format!("channel: {e}")))?;
-    let message = to_js(&Bootstrap::new(token.clone()))?;
-    guest_window.post_message_with_transfer(&message, guest.as_str(), &js_sys::Array::of1(&far)).map_err(|e| js_error("postMessage", e))?;
+    let message = to_js(&bootstrap(token.clone()))?;
+    let ports = js_sys::Array::of1(&far);
+    if let Some(moving) = moving {
+        ports.push(moving);
+    }
+    guest_window.post_message_with_transfer(&message, guest.as_str(), &ports).map_err(|e| js_error("postMessage", e))?;
     Ok(((tx, rx), token))
 }
 
-/// The guest's half: asks the framing page for its bootstrap and takes the first one from its
-/// parent at an accepted host origin. Dropping it stops listening.
+/// Offer `port`, one end of a move's channel, to the page in `guest_window` at `guest` that a
+/// session leaves ([`Move`]); the page the session moves to holds the other end.
+pub fn offer_move(guest_window: &Window, guest: &Origin, port: &MessagePort) -> Result<()> {
+    let message = to_js(&Move::new())?;
+    guest_window.post_message_with_transfer(&message, guest.as_str(), &js_sys::Array::of1(port)).map_err(|e| js_error("postMessage", e))
+}
+
+/// What a guest page takes from its bootstrap.
+pub struct Docked {
+    pub halves: Halves,
+    pub token: Token,
+    /// The session the page resumes, and the move's port its state comes over; `None` for a new
+    /// session.
+    pub resume: Option<(String, MessagePort)>,
+}
+
+/// The guest's half: asks its host's window for its bootstrap and takes the first one from it at
+/// an accepted host origin; then takes the host's offers of a move's port. Dropping it stops
+/// listening.
 pub struct GuestBootstrap {
     _listener: Listener,
 }
@@ -118,39 +178,66 @@ impl GuestBootstrap {
         web_sys::window().and_then(|w| w.parent().ok().flatten().map(|p| !js_sys::Object::is(&p, &w))).unwrap_or(false)
     }
 
-    /// Listen for the bootstrap, then ask each of `hosts` for it (the browser drops a message to an
-    /// origin that is not the parent's). `docked` gets the transport halves over the handed port
-    /// and the token, once; every other message to the window is ignored.
-    pub fn ask(hosts: Vec<Origin>, docked: impl FnOnce(Halves, Token) + 'static) -> Result<GuestBootstrap> {
+    /// The window that may dock this page: its parent while it is framed, else the window that
+    /// opened it (a host moves a session into a window of its own); `None` for a page on its own.
+    pub fn host_window() -> Option<Window> {
+        let window = web_sys::window()?;
+        if Self::framed() {
+            return window.parent().ok().flatten();
+        }
+        // A window of another origin is a cross-origin proxy, which `instanceof Window` (and so
+        // `dyn_into`) does not recognise; `postMessage` is what it allows.
+        let opener = window.opener().ok()?;
+        (!opener.is_null() && !opener.is_undefined()).then(|| opener.unchecked_into::<Window>())
+    }
+
+    /// Listen for the bootstrap, then ask each of `hosts` for it at the host's window (the browser
+    /// drops a message to an origin that is not that window's). `docked` gets what the bootstrap
+    /// handed, once; after it `moves` gets each move's port the host offers. Every other message
+    /// to the window is ignored.
+    pub fn ask(hosts: Vec<Origin>, docked: impl FnOnce(Docked) + 'static, mut moves: impl FnMut(MessagePort) + 'static) -> Result<GuestBootstrap> {
         let window = web_sys::window().ok_or_else(|| Error("no window".to_owned()))?;
-        let parent = window.parent().map_err(|e| js_error("window.parent", e))?.ok_or_else(|| Error("no parent window".to_owned()))?;
+        let host = Self::host_window().ok_or_else(|| Error("no window docks this page".to_owned()))?;
         let mut docked = Some(docked);
-        let own_parent = parent.clone();
+        let own_host = host.clone();
         let accepted = hosts.clone();
         let listener = Listener::add(&window, move |event: MessageEvent| {
-            if docked.is_none() {
-                return;
-            }
-            let from_parent = event.source().is_some_and(|source| js_sys::Object::is(&source, &own_parent));
+            let from_host = event.source().is_some_and(|source| js_sys::Object::is(&source, &own_host));
             let Some(data) = data_json(&event) else { return };
             let ports = event.ports();
-            let posted = Posted { from_parent, origin: &event.origin(), data: &data, ports: ports.length() as usize };
-            let token = match accept_bootstrap(&posted, &accepted) {
-                Ok(token) => token,
+            let posted = Posted { from_host, origin: &event.origin(), data: &data, ports: ports.length() as usize };
+            let port = |at: u32| ports.get(at).dyn_into::<MessagePort>().ok();
+            if docked.is_none() {
+                match (accept_move(&posted, &accepted), port(0)) {
+                    (Ok(()), Some(moving)) => moves(moving),
+                    (Err(why), _) => log::debug!("dock: ignored a message to the window: {why:?}"),
+                    (Ok(()), None) => {}
+                }
+                return;
+            }
+            let Accepted { token, resume } = match accept_bootstrap(&posted, &accepted) {
+                Ok(accepted) => accepted,
                 Err(why) => {
                     log::debug!("dock: ignored a message to the window: {why:?}");
                     return;
                 }
             };
-            let Ok(port) = ports.get(0).dyn_into::<web_sys::MessagePort>() else { return };
+            let Some(session_port) = port(0) else { return };
+            let resume = match resume {
+                Some(session) => match port(1) {
+                    Some(moving) => Some((session, moving)),
+                    None => return,
+                },
+                None => None,
+            };
             if let Some(docked) = docked.take() {
                 log::info!("dock: docked by {}", event.origin());
-                docked(halves(port), token);
+                docked(Docked { halves: halves(session_port), token, resume });
             }
         })?;
         let ready = to_js(&Ready::new())?;
-        for host in &hosts {
-            parent.post_message(&ready, host.as_str()).map_err(|e| js_error("postMessage", e))?;
+        for host_origin in &hosts {
+            host.post_message(&ready, host_origin.as_str()).map_err(|e| js_error("postMessage", e))?;
         }
         Ok(GuestBootstrap { _listener: listener })
     }
