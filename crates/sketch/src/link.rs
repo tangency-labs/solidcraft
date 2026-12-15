@@ -417,6 +417,15 @@ pub struct SectionLine {
     /// The unit direction in the sketch from the axis to the line: which half of the plane it
     /// is on.
     pub side: Vec2,
+    /// The names, without piece parts, of the faces that shared an edge with the face linked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<String>,
+    /// Whether it was the only line on its side of the axis of all the pieces of its face.
+    #[serde(default)]
+    pub alone: bool,
+    /// The unit direction from the `inner` end to the `outer` one, as linked.
+    #[serde(default)]
+    pub toward: Vec2,
 }
 
 /// Most members one link may leave out.

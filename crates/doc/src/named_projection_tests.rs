@@ -1777,7 +1777,15 @@ fn a_saved_section_line_takes_one_line_of_today_or_none_at_all() {
     use solidcraft_sketch::SectionLine;
 
     let (right, left) = (Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0));
-    let saved = |side| SectionLine { curve: String::new(), inner: "F1:side:a".into(), outer: "F2:side:b".into(), side };
+    let saved = |side| SectionLine {
+        curve: String::new(),
+        inner: "F1:side:a".into(),
+        outer: "F2:side:b".into(),
+        side,
+        beside: Vec::new(),
+        alone: true,
+        toward: Vec2::new(0.0, 1.0),
+    };
     let (one, two) = (saved(right), saved(left));
     let line = |inner: &str, outer: &str, side| ([Some(inner.to_string()), Some(outer.to_string())], side);
     let (a, b, c) = ("F1:side:a", "F2:side:b", "F3:side:c");
@@ -1828,4 +1836,39 @@ fn a_section_line_is_joined_back_onto_a_piece_it_left() {
     let mut forked = lines;
     forked.push(part(2, 2.0, 2.5, [11, 13]));
     assert!(join_lines(forked, &[1, 2], pair).is_none());
+}
+
+#[test]
+fn a_line_of_a_face_that_is_whole_again_is_only_the_one_that_was_alone_and_still_leaves_its_neighbour_the_same_way() {
+    use crate::section_lines::{Merged, merged_line};
+    use solidcraft_sketch::SectionLine;
+    let (right, up, down) = (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0));
+    let (a, b, c, d) = ("F1:side:a", "F2:side:b", "F3:side:c", "F4:side:d");
+    let saved = SectionLine {
+        curve: String::new(),
+        inner: a.into(),
+        outer: b.into(),
+        side: right,
+        beside: vec![a.into(), b.into(), c.into()],
+        alone: true,
+        toward: up,
+    };
+    let line = |inner: &str, outer: &str, toward| -> Merged { ([Some(inner.to_string()), Some(outer.to_string())], right, toward) };
+    assert_eq!(merged_line(&saved, &[line(a, b, up)]), Some(0));
+    // One end moved onto a face that was beside the piece.
+    assert_eq!(merged_line(&saved, &[line(c, b, up)]), Some(0));
+    // Onto one that was not.
+    assert_eq!(merged_line(&saved, &[line(d, b, up)]), None);
+    // Both ends moved.
+    assert_eq!(merged_line(&saved, &[line(c, c, up)]), None);
+    // The line now leaves the face it kept the other way: it swapped sides of it.
+    assert_eq!(merged_line(&saved, &[line(a, c, down)]), None);
+    // Read the other way round, it still leaves each face the same way.
+    assert_eq!(merged_line(&saved, &[line(b, a, down)]), Some(0));
+    assert_eq!(merged_line(&saved, &[line(b, a, up)]), None);
+    // Two lines on its side now, or two lines of the face when it was linked.
+    assert_eq!(merged_line(&saved, &[line(a, b, up), line(c, d, up)]), None);
+    assert_eq!(merged_line(&SectionLine { alone: false, ..saved.clone() }, &[line(a, b, up)]), None);
+    // A line on the other side of the axis is not it.
+    assert_eq!(merged_line(&saved, &[([Some(a.to_string()), Some(b.to_string())], Vec2::new(-1.0, 0.0), up)]), None);
 }

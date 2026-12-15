@@ -6,6 +6,8 @@
 //! Nothing is taken for being near: every saved line has one line of today that could be it, or the
 //! link is left as it is.
 
+use std::collections::BTreeSet;
+
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{Curve, Link, LinkGeom, LinkKind, LinkSource, SectionLine, Sketch};
@@ -19,6 +21,18 @@ const MAX_LINES: usize = 512;
 /// Whether two directions in the sketch from the axis lead to the same side of it.
 fn same_side(a: Vec2, b: Vec2) -> bool {
     solidcraft_kernel::points::same_direction([a.x, a.y, 0.0], [b.x, b.y, 0.0])
+}
+
+fn unit(v: Vec2) -> Option<Vec2> {
+    let [x, y, _] = solidcraft_kernel::points::unit_direction([v.x, v.y, 0.0])?;
+    Some(Vec2::new(x, y))
+}
+
+/// Whether the directions `a` and `b` are less than a right angle apart: `a` keeps its sense
+/// beside `b`, and not beside `b` turned back as well, which a square one would.
+fn under_a_quarter_turn(a: Vec2, b: Vec2) -> bool {
+    let keeps = |like: Vec2| solidcraft_kernel::affine::same_sense([a.x, a.y, 0.0], [like.x, like.y, 0.0]) == Some([a.x, a.y, 0.0]);
+    keeps(b) && !keeps(-b)
 }
 
 /// How far `p` lies from the sketch's origin along the direction `side`.
@@ -181,10 +195,7 @@ fn captured(st: &ModelState, plane: &Plane, sk: &Sketch, link: &str) -> Option<V
     let l = sk.link(link).filter(|l| l.kind == LinkKind::Intersect && l.placement.is_none())?;
     let LinkSource::Face { body, at } = &l.source else { return None };
     let name = l.face_name.as_deref()?;
-    // A face that is a piece already has siblings its own name would not count.
-    if whole(name)?.to_string() != name {
-        return None;
-    }
+    let wanted = whole(name)?;
     let target = st.body(body).filter(|b| !b.body.is_mesh() && b.body.face_count() <= MAX_FACES)?;
     let (face, _) = crate::naming::face_on_body(target, name, *at)?;
     let names = crate::naming::names(target);
@@ -199,6 +210,23 @@ fn captured(st: &ModelState, plane: &Plane, sk: &Sketch, link: &str) -> Option<V
     let between =
         |line: &Line| neighbours(line, |e| topology.edge_face_pair(e), |f| neighbour_name(names.faces.get(f as usize)?, names.verified(f as usize)));
     let today: Vec<([Neighbour; 2], Vec2)> = lines.iter().map(|line| (between(line), line.side)).collect();
+    let beside: BTreeSet<String> = (0..topology.edge_count())
+        .filter_map(|e| topology.edge_face_pair(e))
+        .filter_map(|[a, b]| match (a == face, b == face) {
+            (true, false) => Some(b as usize),
+            (false, true) => Some(a as usize),
+            _ => None,
+        })
+        .filter(|&f| names.verified(f))
+        .filter_map(|f| Some(whole(names.faces.get(f)?)?.to_string()))
+        .collect();
+    // The lines of all the pieces of the face, for whether a line was alone on its side.
+    let pieces: Vec<u32> = (0u32..).zip(names.faces.iter()).filter(|(_, found)| whole(found).as_ref() == Some(&wanted)).map(|(i, _)| i).collect();
+    let of_pieces = pieces
+        .iter()
+        .all(|&piece| names.verified(piece as usize))
+        .then(|| join_lines(face_lines(target, plane, &pieces)?, &pieces, |e| topology.edge_face_pair(e)))
+        .flatten();
     let mut taken = Vec::new();
     held.into_iter()
         .map(|(curve, a, b)| {
@@ -213,7 +241,10 @@ fn captured(st: &ModelState, plane: &Plane, sk: &Sketch, link: &str) -> Option<V
             }
             taken.push(index);
             let [inner, outer] = between(line);
-            let saved = SectionLine { curve, inner: inner?, outer: outer?, side: line.side };
+            let alone = of_pieces.as_ref().is_some_and(|all| all.iter().filter(|other| same_side(other.side, line.side)).count() == 1);
+            let [from, to] = line.ends;
+            let toward = unit(to - from)?;
+            let saved = SectionLine { curve, inner: inner?, outer: outer?, side: line.side, beside: beside.iter().cloned().collect(), alone, toward };
             // Two lines of the section between the same faces on the same side cannot be told
             // apart later, whether or not the link holds them both.
             match_lines(&[&saved], &today)?;
@@ -231,6 +262,10 @@ pub(crate) fn lines_on_pieces(st: &ModelState, plane: &Plane, sk: &Sketch, l: &L
     }
     let target = st.body(body).filter(|b| !b.body.is_mesh() && b.body.face_count() <= MAX_FACES)?;
     let wanted = whole(name)?;
+    // Neighbours saved for a piece do not say which lines of its siblings are its own.
+    if wanted.to_string() != name {
+        return None;
+    }
     let names = crate::naming::names(target);
     let pieces: Vec<u32> = (0u32..).zip(names.faces.iter()).filter(|(_, found)| whole(found).as_ref() == Some(&wanted)).map(|(i, _)| i).collect();
     // One unproven face of the same stem may be a piece or not: nothing is read from any.
@@ -256,11 +291,109 @@ pub(crate) fn lines_on_pieces(st: &ModelState, plane: &Plane, sk: &Sketch, l: &L
         .into_iter()
         .zip(held)
         .zip(saved)
-        .map(|((index, (_, a, b)), line)| {
-            let [p, q] = lines.get(index)?.ends;
-            // Drawn the way the held curve is: from the axis outwards, or back towards it.
-            let outwards = out_along(line.side, a) <= out_along(line.side, b);
-            Some(if outwards { LinkGeom::Line(p, q) } else { LinkGeom::Line(q, p) })
+        .map(|((index, (_, a, b)), line)| Some(drawn_as(lines.get(index)?, line.side, a, b)))
+        .collect()
+}
+
+/// The new line `line`, drawn the way the held curve from `a` to `b` is.
+fn drawn_as(line: &Line, side: Vec2, a: Vec2, b: Vec2) -> LinkGeom {
+    let [p, q] = line.ends;
+    if in_kernel_order(side, line.on_cylinder, a, b) { LinkGeom::Line(p, q) } else { LinkGeom::Line(q, p) }
+}
+
+/// Whether `a` then `b` are the ends of a line on the side `side` in the kernel's order: from the
+/// axis outwards, or on a cylinder, whose ends are as far from the axis, a quarter turn from
+/// `side`.
+fn in_kernel_order(side: Vec2, on_cylinder: bool, a: Vec2, b: Vec2) -> bool {
+    let along = if on_cylinder { side.perp() } else { side };
+    out_along(along, a) <= out_along(along, b)
+}
+
+/// The one face the piece `name` of `body` is part of now, when the link saved what its lines run
+/// between and the face is whole again.
+pub(crate) fn whole_again(st: &ModelState, l: &Link, name: &str, body: &str) -> Option<u32> {
+    if l.kind != LinkKind::Intersect || l.placement.is_some() || l.section_lines.is_empty() {
+        return None;
+    }
+    let target = st.body(body).filter(|b| !b.body.is_mesh() && b.body.face_count() <= MAX_FACES)?;
+    let wanted = whole(name)?;
+    let whole_name = wanted.to_string();
+    if whole_name == name {
+        return None;
+    }
+    let names = crate::naming::names(target);
+    let mut of_it = (0u32..).zip(names.faces.iter()).filter(|(_, found)| whole(found).as_ref() == Some(&wanted));
+    let (face, found) = of_it.next()?;
+    (of_it.next().is_none() && *found == whole_name && names.verified(face as usize)).then_some(face)
+}
+
+/// A line of today's section as [`merged_line`] reads it: the neighbour at each end, the side and
+/// the direction from its first end to its second.
+pub(crate) type Merged = ([Neighbour; 2], Vec2, Vec2);
+
+/// The line of `today`, the lines of the face the piece is part of now, that `saved` is. It must
+/// have been alone on its side when linked and be the one line there now; keep a neighbour at one
+/// end or both, and leave each such end the way it did; and at an end that changed, meet a face
+/// that was beside the piece already.
+pub(crate) fn merged_line(saved: &SectionLine, today: &[Merged]) -> Option<usize> {
+    let mut on_side = today.iter().enumerate().filter(|(_, (_, side, _))| same_side(*side, saved.side));
+    let (index, (between, _, toward)) = on_side.next()?;
+    if !saved.alone || on_side.next().is_some() {
+        return None;
+    }
+    let same = |now: &Neighbour, was: &str| now.as_deref().and_then(whole).is_some_and(|now| Some(now) == whole(was));
+    let [first, second] = between;
+    let mut kept = [false; 2];
+    for (end, was) in [(0, &saved.inner), (1, &saved.outer)] {
+        let at = [same(first, was), same(second, was)];
+        // At its own end of the line if it is there, else at the other.
+        let now = if at.get(end) == Some(&true) {
+            end
+        } else if at.get(1 - end) == Some(&true) {
+            1 - end
+        } else {
+            continue;
+        };
+        // The direction along the line from an end turns over between the two ends.
+        let way = if now == end { saved.toward } else { -saved.toward };
+        if !under_a_quarter_turn(*toward, way) || std::mem::replace(kept.get_mut(now)?, true) {
+            return None;
+        }
+    }
+    let changed_beside = between.iter().zip(kept).all(|(now, kept)| {
+        kept || now.as_deref().and_then(whole).is_some_and(|now| saved.beside.iter().any(|was| whole(was).as_ref() == Some(&now)))
+    });
+    (kept.contains(&true) && changed_beside).then_some(index)
+}
+
+/// The lines of the link `l` on `face`, the whole face its piece is part of now, in the order of
+/// the link's curves. `None`, and the link is refused, unless every line is proven
+/// ([`merged_line`]) and no two are one line now.
+pub(crate) fn merged_lines(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, body: &str, face: u32) -> Option<Vec<LinkGeom>> {
+    let target = st.body(body)?;
+    let held = held_lines(sk, &l.id)?;
+    let lines = face_lines(target, plane, &[face])?;
+    let names = crate::naming::names(target);
+    let topology = target.body.topology();
+    let today: Vec<Merged> = lines
+        .iter()
+        .map(|line| {
+            let between =
+                neighbours(line, |e| topology.edge_face_pair(e), |f| neighbour_name(names.faces.get(f as usize)?, names.verified(f as usize)));
+            let [from, to] = line.ends;
+            (between, line.side, to - from)
+        })
+        .collect();
+    let mut taken = Vec::with_capacity(held.len());
+    held.into_iter()
+        .map(|(curve, a, b)| {
+            let saved = l.section_lines.iter().find(|line| line.curve == curve)?;
+            let index = merged_line(saved, &today)?;
+            if taken.contains(&index) {
+                return None;
+            }
+            taken.push(index);
+            Some(drawn_as(lines.get(index)?, saved.side, a, b))
         })
         .collect()
 }
@@ -296,10 +429,7 @@ fn found_cut_ends(st: &ModelState, plane: &Plane, sk: &Sketch, l: &Link, body: &
     for (curve, a, b) in held {
         let Some(saved) = l.section_lines.iter().find(|line| line.curve == curve) else { continue };
         // The held curve may be drawn either way round: its inner end first.
-        // On a cylinder both are as far from the axis, and the order runs a quarter turn from
-        // `side`.
-        let along = if on_cylinder { saved.side.perp() } else { saved.side };
-        let [p, q] = if out_along(along, a) <= out_along(along, b) { [a, b] } else { [b, a] };
+        let [p, q] = if in_kernel_order(saved.side, on_cylinder, a, b) { [a, b] } else { [b, a] };
         for (end, was, neighbour) in [(0, p, &saved.inner), (1, q, &saved.outer)] {
             // An end of unknown neighbour may be the same face, so it competes and is never taken.
             let mut could = lines

@@ -3382,34 +3382,46 @@ pub(crate) fn refresh_sketch_links_with(
         if !l.auto_face
             && let (Some(name), LinkSource::Face { body, at }) = (&l.face_name, &mut source)
         {
-            let found = st.body(body).and_then(|target| {
-                if l.kind == LinkKind::Project {
-                    crate::name_lookup::locate_projected_face(target, name, *at)
-                } else {
-                    crate::naming::face_on_body(target, name, *at)
-                }
-            });
-            let found = found.or_else(|| {
-                if !crate::name_lookup::refound_at_saved_point(name, st.body(body)) {
-                    return None;
-                }
-                let hit = unchanged_face_at_saved_point(st, plane, l, sk, body, *at)?;
-                warn.push(format!("projected face `{name}` has a new name; it was found again at its saved point, with the same edges"));
-                Some(hit)
-            });
-            match found {
-                Some((index, p)) => {
-                    *at = p;
-                    named_face = Some((body.clone(), index, p));
-                }
-                // A cone face in several pieces: the lines the link saved, where each is proven.
-                None => match relative.is_none().then(|| crate::section_lines::lines_on_pieces(st, plane, sk, l, name, body)).flatten() {
+            // A piece whose face is whole again: the lines the link saved, where each is proven.
+            // Looking the piece's name up could give it the whole face with every line on it.
+            if let Some(face) = relative.is_none().then(|| crate::section_lines::whole_again(st, l, name, body)).flatten() {
+                match crate::section_lines::merged_lines(st, plane, sk, l, body, face) {
                     Some(geom) => on_pieces = Some(geom),
                     None => {
                         lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                         continue;
                     }
-                },
+                }
+            } else {
+                let found = st.body(body).and_then(|target| {
+                    if l.kind == LinkKind::Project {
+                        crate::name_lookup::locate_projected_face(target, name, *at)
+                    } else {
+                        crate::naming::face_on_body(target, name, *at)
+                    }
+                });
+                let found = found.or_else(|| {
+                    if !crate::name_lookup::refound_at_saved_point(name, st.body(body)) {
+                        return None;
+                    }
+                    let hit = unchanged_face_at_saved_point(st, plane, l, sk, body, *at)?;
+                    warn.push(format!("projected face `{name}` has a new name; it was found again at its saved point, with the same edges"));
+                    Some(hit)
+                });
+                match found {
+                    Some((index, p)) => {
+                        *at = p;
+                        named_face = Some((body.clone(), index, p));
+                    }
+                    // A cone face in several pieces: the lines the link saved, where each is proven.
+                    None => match relative.is_none().then(|| crate::section_lines::lines_on_pieces(st, plane, sk, l, name, body)).flatten() {
+                        Some(geom) => on_pieces = Some(geom),
+                        None => {
+                            lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
+                            continue;
+                        }
+                    },
+                }
             }
         }
         // An edge the link keeps by name is that edge of its body, wherever it went. When no

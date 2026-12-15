@@ -8111,3 +8111,157 @@ fn a_tie_where_the_wall_meets_its_top_stays_there_when_the_line_is_cut_below() {
     assert_tie(&s, sketch, 20.0, x);
     assert_eq!(s.model.state().sketch(sketch).unwrap().sketch.constraints.len(), 1);
 }
+
+/// A cone, radius 10 at the bottom and 5 at the top, and a slab of the height `h` across it, its
+/// two sides along X: `profile` in the XY plane. The `YZ` section of each piece of the cone face
+/// that `picks` name is then taken while the slab is 12 mm high.
+fn slabbed_cone(profile: &[[i64; 2]], picks: &[[i64; 3]]) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "12 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Cone"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [5, -10], [0, -10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Cone", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slab"}));
+    run(&mut s, "sketch.line", json!({"points": profile, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slab", "distance": "h", "operation": "join"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Section"}));
+    for at in picks {
+        run(&mut s, "sketch.intersect", json!({"refs": [{"face": at, "body": "Body1"}]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = s.doc.features.last().unwrap().id;
+    (s, sketch)
+}
+
+const WIDE_ONE_SIDE: [[i64; 2]; 8] = [[-20, -1], [20, -1], [20, 1], [4, 1], [4, 4], [-4, 4], [-4, 1], [-20, 1]];
+const WIDE_BOTH_SIDES: [[i64; 2]; 12] =
+    [[-20, -1], [-4, -1], [-4, -4], [4, -4], [4, -1], [20, -1], [20, 1], [4, 1], [4, 4], [-4, 4], [-4, 1], [-20, 1]];
+const PLAIN_SLAB: [[i64; 2]; 4] = [[-20, -1], [20, -1], [20, 1], [-20, 1]];
+const BOTH_PIECES: [[i64; 3]; 2] = [[0, 9, 2], [0, -9, 2]];
+
+/// The sketch's linked lines: id and ends, the lower end first.
+fn linked_sections(s: &Session, sketch: u64) -> Vec<(String, [cad_values::Vec2; 2])> {
+    assert!(s.model.result(sketch).unwrap().error.is_none(), "{:?}", s.model.result(sketch));
+    section_line_ends(s, sketch)
+}
+
+fn set(s: &mut Session, name: &str, value: &str) {
+    run(s, "parameters.change", json!({"name": name, "expression": value}));
+}
+
+#[test]
+fn section_lines_of_pieces_that_become_one_face_keep_their_links() {
+    for profile in [&WIDE_ONE_SIDE[..], &WIDE_BOTH_SIDES, &PLAIN_SLAB] {
+        let (mut s, sketch) = slabbed_cone(profile, &BOTH_PIECES);
+        let before = linked_sections(&s, sketch);
+        assert_eq!(before.len(), 2, "{before:?}");
+        set(&mut s, "h", "6 mm");
+        let file = std::env::temp_dir().join(format!("solidcraft-merged-pieces-{}-{}.solidcraft", std::process::id(), profile.len()));
+        run(&mut s, "file.save_as", json!({"path": file.to_string_lossy()}));
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": file.to_string_lossy()}));
+        let _ = std::fs::remove_file(&file);
+        for after in [linked_sections(&s, sketch), linked_sections(&reopened, sketch)] {
+            assert_eq!(after.len(), 2, "one line per link: {after:?}");
+            for ((id, old), (new_id, new)) in before.iter().zip(&after) {
+                assert_eq!(id, new_id);
+                assert_eq!(old[0].x > 0.0, new[0].x > 0.0, "{id} crossed the axis: {old:?} {new:?}");
+                // The whole side of the cone, from the bottom to the top.
+                assert!((new[0].y - new[1].y).abs() - 10.0 < 1e-6 && ((new[0] - new[1]).length() - 125f64.sqrt()).abs() < 1e-6, "{new:?}");
+            }
+        }
+        set(&mut reopened, "h", "12 mm");
+        run(&mut s, "edit.undo", json!({}));
+        for again in [linked_sections(&s, sketch), linked_sections(&reopened, sketch)] {
+            assert_eq!(again.len(), 2, "{again:?}");
+            for ((_, old), (_, new)) in before.iter().zip(&again) {
+                assert!((old[0] - new[0]).length() < 1e-6 && (old[1] - new[1]).length() < 1e-6, "{old:?} {new:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_merged_section_line_follows_an_end_onto_a_face_that_was_already_beside_its_piece() {
+    // A tall wide part: at 12 mm the line ends below, on its wall.
+    let profile = [[-20, -1], [20, -1], [20, 1], [4, 1], [4, 7], [-4, 7], [-4, 1], [-20, 1]];
+    let (mut s, sketch) = slabbed_cone(&profile, &[[0, 9, 2]]);
+    let before = linked_sections(&s, sketch);
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!((before[0].1[1].y - before[0].1[0].y).abs() < 9.0, "cut short by the wall: {before:?}");
+    set(&mut s, "h", "4 mm");
+    let after = linked_sections(&s, sketch);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!((&after[0].0, after[0].1[0].x > 0.0), (&before[0].0, before[0].1[0].x > 0.0), "{after:?}");
+    assert!(((after[0].1[0] - after[0].1[1]).length() - 125f64.sqrt()).abs() < 1e-6, "{after:?}");
+}
+
+/// The sketch says its projections are lost.
+fn assert_lost(s: &Session, sketch: u64) {
+    let error = s.model.result(sketch).unwrap().error.clone().unwrap_or_default();
+    assert!(error.contains("lost") && error.contains("project it again"), "{error:?}");
+}
+
+#[test]
+fn a_merged_face_is_refused_when_the_line_now_ends_on_a_face_the_piece_never_touched() {
+    // The slab covers the whole top of the cone, so the piece picked does not reach it.
+    let profile = [[-20, -1], [20, -1], [20, 1], [6, 1], [6, 7], [-6, 7], [-6, 1], [-20, 1]];
+    let (mut s, sketch) = slabbed_cone(&profile, &[[0, 9, 2]]);
+    assert_eq!(linked_sections(&s, sketch).len(), 1);
+    set(&mut s, "h", "4 mm");
+    assert_lost(&s, sketch);
+}
+
+/// A cylinder of radius 10 and height 30, with a groove `depth` deep from z = 10 to 14, and the
+/// `YZ` section of each band that `picks` name.
+fn grooved_cylinder(picks: &[[i64; 3]]) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "depth", "expression": "2 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Groove"}));
+    run(&mut s, "sketch.line", json!({"points": [[8, -10], [12, -10], [12, -14], [8, -14]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Groove", "axis": "Z", "angle": "360 deg", "operation": "cut", "name": "Ring"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Section"}));
+    for at in picks {
+        run(&mut s, "sketch.intersect", json!({"refs": [{"face": at}]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = s.doc.features.last().unwrap().id;
+    (s, sketch)
+}
+
+#[test]
+fn one_band_of_two_does_not_take_the_other_when_the_groove_between_them_is_filled() {
+    for picks in [&[[0, 10, 5]][..], &[[0, 10, 22]], &[[0, 10, 5], [0, 10, 22]]] {
+        let (mut s, sketch) = grooved_cylinder(picks);
+        // A band's section is a line on each side of the axis.
+        let before = linked_sections(&s, sketch);
+        assert_eq!(before.len(), 2 * picks.len(), "{before:?}");
+        run(&mut s, "timeline.suppress", json!({"feature": "Ring", "suppressed": true}));
+        assert_lost(&s, sketch);
+    }
+}
+
+#[test]
+fn a_merged_face_without_the_saved_neighbours_is_lost_as_before() {
+    let (s, sketch) = slabbed_cone(&WIDE_BOTH_SIDES, &BOTH_PIECES);
+    let mut doc = (*s.doc).clone();
+    let mut old = saved_sketch(&s, sketch);
+    old.links.iter_mut().for_each(|link| link.section_lines.clear());
+    for feature in &mut doc.features {
+        if feature.id == sketch
+            && let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+        {
+            *sketch = old.clone();
+        }
+    }
+    let mut s = Session::new(doc);
+    set(&mut s, "h", "6 mm");
+    assert_lost(&s, sketch);
+}
