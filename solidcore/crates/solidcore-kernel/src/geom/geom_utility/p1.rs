@@ -254,17 +254,24 @@ impl ClosestPoints {
 /// Signed area of the closed polygon `points` projected to the plane with unit normal
 /// `unit_normal` (`smgu_PolygonArea`); a non-unit normal scales the result.
 ///
+/// Coordinates are shifted to the first point before taking cross products (not upstream):
+/// subtracting a constant origin leaves the closed-polygon sum unchanged in exact
+/// arithmetic while keeping intermediate products at the polygon's own size instead of its
+/// distance from the world origin, avoiding catastrophic cancellation on small loops far
+/// from the origin (#31749).
+///
 /// Errors: `InvalidInput` for an empty point list (upstream reads `sPoints[-1]`).
 pub fn polygon_area(points: &[Point3], unit_normal: Vec3) -> Result<f64> {
-    let Some(&first_last) = points.last() else {
+    let (Some(&origin), Some(&first_last)) = (points.first(), points.last()) else {
         return Err(invalid("geom::geom_utility::p1::polygon_area", "no points"));
     };
-    let mut last = first_last;
+    let mut last = first_last - origin;
     let mut total_area = 0.0;
     for &curr in points {
-        let cross = last.cross(curr);
+        let rel = curr - origin;
+        let cross = last.cross(rel);
         total_area += cross.dot(unit_normal);
-        last = curr;
+        last = rel;
     }
     total_area /= 2.0;
     Ok(total_area)
@@ -2157,6 +2164,33 @@ mod tests {
         assert_eq!(polygon_area(&pts, Vec3::Z).unwrap(), 1.0);
         assert_eq!(polygon_area(&pts, -Vec3::Z).unwrap(), -1.0);
         assert!(polygon_area(&[], Vec3::Z).is_err());
+    }
+
+    /// Regression for #31749: a tiny polygon far from the origin (`r = 0.0002` at
+    /// `(100_000, -200_000, 50_000)`) must preserve its exact signed area and orientation
+    /// without cancellation from world-origin cross products.
+    #[test]
+    fn polygon_area_tiny_loop_far_from_origin() {
+        let n_sides = 24usize;
+        let r = 0.0002_f64;
+        let center = v(100_000.0, -200_000.0, 50_000.0);
+        let pts: Vec<Point3> = (0..n_sides)
+            .map(|i| {
+                let a = 2.0 * PI * (i as f64) / (n_sides as f64);
+                center + v(r * det::cos(a), r * det::sin(a), 0.0)
+            })
+            .collect();
+        let want = 0.5 * (n_sides as f64) * r * r * det::sin(2.0 * PI / (n_sides as f64));
+        let pos = polygon_area(&pts, Vec3::Z).unwrap();
+        let neg = polygon_area(&pts, -Vec3::Z).unwrap();
+        assert!(
+            pos > 0.0 && (pos - want).abs() < 1e-6 * want,
+            "pos={pos:.12e}, want={want:.12e}"
+        );
+        assert!(
+            neg < 0.0 && (neg + want).abs() < 1e-6 * want,
+            "neg={neg:.12e}, want={want:.12e}"
+        );
     }
 
     #[test]

@@ -477,3 +477,25 @@ fn sixty_and_hundred_and_twenty_degree_corners_lose_their_closed_form_reliefs() 
     let want = before - 6.0 * removed(1.5, 2.0 * PI / 3.0, 5.0);
     assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
 }
+
+/// A face a dogbone skipped is reported at a point inside it. It used to be the face's first
+/// vertex, a point three faces share: the round wall's was on the plate's bottom, and the point
+/// fed back as a pick chose the bottom, whose four outside corners were skipped instead.
+#[test]
+fn a_skipped_face_is_reported_at_a_point_that_picks_it_again() {
+    let build = || {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 8, "height": 6, "corner": [2, 2, 5], "operation": "cut"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 12, "base": [28, 15, -1], "operation": "cut"}));
+        s
+    };
+    // The hole's round wall at (32, 15, 5) has no corner to relieve; the pocket's floor at (7, 6, 5) has.
+    let out = run(&mut build(), "solid.dogbone", json!({"faces": [[32, 15, 5], [7, 6, 5]], "diameter": 2}));
+    let skipped = out["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{out}");
+    assert_eq!(skipped[0]["reason"], "not_planar");
+    let at = skipped[0]["at"].clone();
+    let again = run(&mut build(), "solid.dogbone", json!({"faces": [at, [7, 6, 5]], "diameter": 2}));
+    assert_eq!(again["skipped"], out["skipped"], "the reported point picked another face: {again}");
+}
