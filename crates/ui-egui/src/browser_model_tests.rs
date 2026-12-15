@@ -767,6 +767,39 @@ fn a_design_saved_before_nested_groups_keeps_its_browser_order() {
     }
 }
 
+/// Both lists in the command reply exceed the old UI truncation point (#33144).
+#[test]
+fn expand_and_collapse_all_apply_every_key_in_a_large_reply() {
+    let mut h = Harness::new();
+    let doc = h.app.session.doc_mut();
+    let mut parent = 0;
+    for name in ["Room", "Rack", "Part"] {
+        let component = doc.add_component_unplaced(Some(name), parent).unwrap();
+        for _ in 0..22 {
+            doc.add_occurrence(component, parent, solidcraft_engine::doc::IDENTITY).unwrap();
+        }
+        parent = component;
+    }
+    for (command, open) in [("browser.expand_all", true), ("browser.collapse_all", false)] {
+        let reply = h.app.run(command, json!({})).unwrap();
+        for field in ["open_by_default", "closed_by_default"] {
+            let keys = reply[field].as_array().unwrap();
+            assert!(keys.len() > 10_000);
+            for key in keys {
+                let key = key.as_str().unwrap();
+                assert_eq!(h.app.tree.expanded.contains(key), open, "{command}: {key}");
+                assert_eq!(h.app.tree.collapsed.contains(key), !open, "{command}: {key}");
+            }
+        }
+        assert!(!h.app.tree.collapsed.contains("c0"));
+        // Saved and restored, the folds past the first 10,000 keys are the same too.
+        let folds = (h.app.tree.expanded.clone(), h.app.tree.collapsed.clone());
+        let prefs = h.app.prefs();
+        h.app.load_prefs(&prefs);
+        assert!((&h.app.tree.expanded, &h.app.tree.collapsed) == (&folds.0, &folds.1), "{command}: the saved folds differ");
+    }
+}
+
 /// #9274: placements start closed, so a large assembly opens as a short list. Opening one shows
 /// its own placements still closed, and closing and reopening it leaves them as they were.
 /// Expand All opens them, and the "Components start open" preference opens every one as before.

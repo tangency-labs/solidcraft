@@ -2159,10 +2159,18 @@ impl SolveApp {
         }
         // Browser folders the user opened or closed.
         let keys = |k: &str| -> std::collections::BTreeSet<String> {
+            use solidcraft_engine::schema::browser::{MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS};
             v.get(k)
                 .and_then(Value::as_array)
-                .map(|a| a.iter().take(10_000).filter_map(|x| x.as_str().map(str::to_string)).collect())
-                .unwrap_or_default()
+                .into_iter()
+                .flatten()
+                .take(MAX_FOLD_KEYS)
+                .filter_map(Value::as_str)
+                .scan(MAX_FOLD_KEY_BYTES, |remaining, key| {
+                    *remaining = remaining.checked_sub(key.len())?;
+                    Some(key.to_owned())
+                })
+                .collect()
         };
         self.tree.collapsed = keys("browser_collapsed");
         self.tree.expanded = keys("browser_expanded");
@@ -2860,12 +2868,9 @@ impl SolveApp {
                 self.ui.layout = layout;
             }
             if matches!(id, "browser.expand_all" | "browser.collapse_all") {
-                let strings = |key: &str| -> Vec<String> {
-                    v.get(key)
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).take(10_000).collect())
-                        .unwrap_or_default()
-                };
+                // The engine bounds the two lists together. Borrow every key in the
+                // accepted reply so neither list is copied or silently cut short.
+                let strings = |key: &str| v.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
                 browser::apply_fold(
                     self,
                     v.get("open").and_then(Value::as_bool).unwrap_or(id == "browser.expand_all"),

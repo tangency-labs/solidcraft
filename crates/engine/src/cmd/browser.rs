@@ -23,10 +23,11 @@ use crate::schema::browser::{
     BrowserMoveParams, BrowserMoved, BrowserOpacityParams, BrowserOpacityResult, BrowserOrderParams, BrowserOrdered, BrowserRenameGroupParams,
     BrowserUngroupParams, BrowserUngrouped, BrowserVisibilityParams, BrowserVisibilityResult, DocumentCertifyGeometryParams,
     DocumentCertifyGeometryResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis, FrameFaceParam, HiddenByFolder,
-    Isolated, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams, PlaneSized, RedefineAttachment,
-    RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams, RepairResult, RepairSewn,
-    ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult, ViewHome, ViewListParams,
-    ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams, VisibilityState,
+    Isolated, MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams,
+    PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams,
+    RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult,
+    ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams,
+    VisibilityState,
 };
 use crate::schema::view_navigation::CameraReply;
 use crate::schema::{TypedContract, output_schema_for};
@@ -1695,9 +1696,46 @@ fn category_folders(s: &Session, names: &[String], sketches: bool) -> (Vec<Strin
 }
 
 /// Browser rows that start open (`c0`, Bodies, placements) vs closed (Origin, Features).
-struct FoldKeys {
+struct FoldKeys<'a> {
+    cmd: &'a str,
     open: BTreeSet<String>,
     closed: BTreeSet<String>,
+    placements_left: usize,
+    rows_left: usize,
+    bytes_left: usize,
+}
+
+impl<'a> FoldKeys<'a> {
+    fn new(cmd: &'a str) -> Self {
+        Self {
+            cmd,
+            open: BTreeSet::new(),
+            closed: BTreeSet::new(),
+            placements_left: MAX_FOLD_PLACEMENTS,
+            rows_left: MAX_FOLD_KEYS,
+            bytes_left: MAX_FOLD_KEY_BYTES,
+        }
+    }
+
+    fn add_open(&mut self, key: String) -> Result<()> {
+        self.add(key, true)
+    }
+
+    fn add_closed(&mut self, key: String) -> Result<()> {
+        self.add(key, false)
+    }
+
+    // Stop while collecting. A component with many groups can multiply into
+    // millions of row keys well before the placement walk reaches its own bound.
+    fn add(&mut self, key: String, open: bool) -> Result<()> {
+        self.rows_left =
+            self.rows_left.checked_sub(1).ok_or_else(|| bad(self.cmd, format!("expand/collapse exceeds {MAX_FOLD_KEYS} browser rows")))?;
+        self.bytes_left =
+            self.bytes_left.checked_sub(key.len()).ok_or_else(|| bad(self.cmd, "expand/collapse exceeds the browser row key size limit"))?;
+        let rows = if open { &mut self.open } else { &mut self.closed };
+        rows.insert(key);
+        Ok(())
+    }
 }
 
 enum FoldScope {
@@ -1708,8 +1746,7 @@ enum FoldScope {
     Group { prefix: String, component: u64, id: ObjectId },
 }
 
-const MAX_FOLD_KEYS: usize = 10_000;
-const MAX_FOLD_PLACEMENTS: usize = 100_000;
+const MAX_FOLD_PLACEMENTS: usize = solidcraft_doc::MAX_PLACEMENTS;
 
 fn occurrence_fold_key(path: &[u64]) -> String {
     format!("o:{}", path.iter().map(u64::to_string).collect::<Vec<_>>().join("/"))
@@ -1787,25 +1824,53 @@ fn fold_scope(s: &Session, p: &Value, cmd: &str) -> Result<FoldScope> {
     Ok(FoldScope::Tree)
 }
 
-fn folder_has_items(s: &Session, component: u64, folder: &str) -> bool {
-    let has_groups = s.doc.browser_groups.iter().any(|g| g.component == component && g.folder == folder);
-    has_groups
-        || match folder {
-            "bodies" => s.model.state().bodies.iter().any(|b| s.doc.model_body_component(b) == component),
-            "sketches" => s.doc.features.iter().any(|f| f.component == component && matches!(f.kind, FeatureKind::Sketch { .. })),
-            "construction" => s.doc.features.iter().any(|f| f.component == component && f.kind.is_construction()),
-            _ => false,
+/// The rows under each component, common to every placement of it. Read the
+/// timeline, groups and body owners once, even for thousands of copies.
+#[derive(Default)]
+struct ComponentRows {
+    folders: BTreeSet<&'static str>,
+    groups: Vec<ObjectId>,
+    sketches: Vec<u64>,
+    features: bool,
+}
+
+fn component_rows(s: &Session) -> BTreeMap<u64, ComponentRows> {
+    let mut rows = BTreeMap::<u64, ComponentRows>::new();
+    for component in s.doc.body_owners(&s.model.state()) {
+        rows.entry(component).or_default().folders.insert("bodies");
+    }
+    for g in &s.doc.browser_groups {
+        let row = rows.entry(g.component).or_default();
+        row.groups.push(g.id);
+        if let Some(folder) = FOLDERS.into_iter().find(|folder| *folder == g.folder) {
+            row.folders.insert(folder);
         }
+    }
+    for f in &s.doc.features {
+        let row = rows.entry(f.component).or_default();
+        if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+            row.folders.insert("sketches");
+            if sketch_has_children(sketch) {
+                row.sketches.push(f.id);
+            }
+        } else {
+            row.features = true;
+        }
+        if f.kind.is_construction() {
+            row.folders.insert("construction");
+        }
+    }
+    rows
 }
 
 fn sketch_has_children(sketch: &solidcraft_sketch::Sketch) -> bool {
     !sketch.patterns.is_empty() || !sketch.links.is_empty() || !sketch.groups.is_empty()
 }
 
-fn collect_folder_keys(s: &Session, prefix: &str, component: u64, folder: &str, keys: &mut FoldKeys) {
-    keys.open.insert(format!("{prefix}/{folder}"));
+fn collect_folder_keys(s: &Session, prefix: &str, component: u64, folder: &str, keys: &mut FoldKeys<'_>) -> Result<()> {
+    keys.add_open(format!("{prefix}/{folder}"))?;
     for g in s.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == folder) {
-        keys.open.insert(format!("{prefix}/g{}", g.id));
+        keys.add_open(format!("{prefix}/g{}", g.id))?;
     }
     if folder == "sketches" {
         let occurrence = prefix.starts_with("o:");
@@ -1814,16 +1879,17 @@ fn collect_folder_keys(s: &Session, prefix: &str, component: u64, folder: &str, 
                 && sketch_has_children(sketch)
             {
                 let key = if occurrence { format!("{prefix}/s:{}/patterns", f.id) } else { format!("s:{}/patterns", f.id) };
-                keys.open.insert(key);
+                keys.add_open(key)?;
             }
         }
     }
+    Ok(())
 }
 
-fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: ObjectId, keys: &mut FoldKeys) {
+fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: ObjectId, keys: &mut FoldKeys<'_>) -> Result<()> {
     let mut sketch_ids = BTreeSet::new();
     for g in s.doc.browser_groups.iter().filter(|g| g.component == component && s.doc.group_within(g.id, id)) {
-        keys.open.insert(format!("{prefix}/g{}", g.id));
+        keys.add_open(format!("{prefix}/g{}", g.id))?;
         if g.folder == "sketches" {
             for key in g.item_keys() {
                 if let Ok(fid) = key.parse::<u64>() {
@@ -1839,90 +1905,87 @@ fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: ObjectId, k
                 && sketch_has_children(sketch)
             {
                 let key = if occurrence { format!("{prefix}/s:{}/patterns", f.id) } else { format!("s:{}/patterns", f.id) };
-                keys.open.insert(key);
+                keys.add_open(key)?;
             }
         }
     }
+    Ok(())
 }
 
-fn has_native_features(s: &Session, component: u64) -> bool {
-    s.doc.features.iter().any(|f| f.component == component && !matches!(f.kind, FeatureKind::Sketch { .. }))
-}
-
-fn collect_component_keys(s: &Session, prefix: &str, component: u64, root_extras: bool, keys: &mut FoldKeys) {
-    keys.open.insert(prefix.to_string());
-    for folder in FOLDERS {
-        if folder_has_items(s, component, folder) {
-            keys.open.insert(format!("{prefix}/{folder}"));
-        }
-    }
-    for g in s.doc.browser_groups.iter().filter(|g| g.component == component) {
-        keys.open.insert(format!("{prefix}/g{}", g.id));
-    }
-    if has_native_features(s, component) {
-        keys.closed.insert(format!("{prefix}/features"));
-    }
+fn collect_component_keys(s: &Session, prefix: &str, rows: Option<&ComponentRows>, root_extras: bool, keys: &mut FoldKeys<'_>) -> Result<()> {
+    keys.add_open(prefix.to_string())?;
     let occurrence = prefix.starts_with("o:");
     if occurrence {
-        keys.closed.insert(format!("{prefix}/origin"));
+        keys.add_closed(format!("{prefix}/origin"))?;
     }
-    for f in s.doc.features.iter().filter(|f| f.component == component) {
-        if let FeatureKind::Sketch { sketch, .. } = &f.kind
-            && sketch_has_children(sketch)
-        {
-            let key = if occurrence { format!("{prefix}/s:{}/patterns", f.id) } else { format!("s:{}/patterns", f.id) };
-            keys.open.insert(key);
+    if let Some(rows) = rows {
+        for folder in &rows.folders {
+            keys.add_open(format!("{prefix}/{folder}"))?;
+        }
+        for id in &rows.groups {
+            keys.add_open(format!("{prefix}/g{id}"))?;
+        }
+        if rows.features {
+            keys.add_closed(format!("{prefix}/features"))?;
+        }
+        for id in &rows.sketches {
+            let key = if occurrence { format!("{prefix}/s:{id}/patterns") } else { format!("s:{id}/patterns") };
+            keys.add_open(key)?;
         }
     }
     if root_extras {
-        keys.closed.insert("docsettings".into());
-        keys.closed.insert("namedviews".into());
-        keys.closed.insert("origin".into());
+        keys.add_closed("docsettings".into())?;
+        keys.add_closed("namedviews".into())?;
+        keys.add_closed("origin".into())?;
         if !s.doc.canvases.is_empty() {
-            keys.open.insert("canvases".into());
+            keys.add_open("canvases".into())?;
         }
         if !s.doc.point_clouds.is_empty() {
-            keys.open.insert("point_clouds".into());
+            keys.add_open("point_clouds".into())?;
         }
         if !s.doc.assembly.joints.is_empty() {
-            keys.open.insert("c0/joints".into());
+            keys.add_open("c0/joints".into())?;
         }
         if !s.section.is_empty() || !s.section_hidden.is_empty() {
-            keys.open.insert("analysis".into());
+            keys.add_open("analysis".into())?;
         }
     }
+    Ok(())
 }
 
 /// Every placement row from `start` down, at every level, as the browser lists them: a
 /// component's placements under each placement of it, an id already on the path left out. The
 /// walk reads the design's placements only, so one placement whose transform or component is
 /// broken neither stops the fold nor costs a world placement per row (#11866).
-fn walk_fold(s: &Session, start: &[u64], root_extras: bool, keys: &mut FoldKeys, cmd: &str) -> Result<()> {
+fn walk_fold(s: &Session, start: &[u64], root_extras: bool, keys: &mut FoldKeys<'_>) -> Result<()> {
     let start_component = if start.is_empty() { 0 } else { s.occurrence_placement(start)?.component };
     let mut children: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
     for o in &s.doc.occurrences {
         children.entry(o.parent).or_default().push((o.id, o.component));
     }
-    let mut stack = vec![(start.to_vec(), start_component)];
-    let mut count = 0usize;
-    while let Some((path, component)) = stack.pop() {
-        count += 1;
-        if count > MAX_FOLD_PLACEMENTS {
-            return Err(bad(cmd, "expand/collapse exceeds 100000 placements"));
+    let rows = component_rows(s);
+    // Keep only the current path and one child cursor per level. A wide assembly
+    // repeated down a deep branch must not queue copies of every descendant path.
+    let mut path = start.to_vec();
+    let mut stack = vec![(start_component, 0usize)];
+    while let Some((component, next)) = stack.last_mut() {
+        if *next == 0 {
+            keys.placements_left = keys
+                .placements_left
+                .checked_sub(1)
+                .ok_or_else(|| bad(keys.cmd, format!("expand/collapse exceeds {MAX_FOLD_PLACEMENTS} placements")))?;
+            let prefix = if path.is_empty() { "c0".to_string() } else { occurrence_fold_key(&path) };
+            collect_component_keys(s, &prefix, rows.get(component), root_extras && path.is_empty(), keys)?;
         }
-        let prefix = if path.is_empty() { "c0".to_string() } else { occurrence_fold_key(&path) };
-        collect_component_keys(s, &prefix, component, root_extras && path.is_empty(), keys);
-        if path.len() >= 64 {
+        let Some(&(id, child)) = children.get(component).and_then(|list| list.get(*next)).filter(|_| path.len() < 64) else {
+            stack.pop();
+            path.pop();
             continue;
-        }
-        for (id, child_component) in children.get(&component).into_iter().flatten() {
-            if path.contains(id) {
-                continue;
-            }
-            let mut child = Vec::with_capacity(path.len() + 1);
-            child.extend_from_slice(&path);
-            child.push(*id);
-            stack.push((child, *child_component));
+        };
+        *next += 1;
+        if !path.contains(&id) {
+            path.push(id);
+            stack.push((child, 0));
         }
     }
     Ok(())
@@ -1930,13 +1993,13 @@ fn walk_fold(s: &Session, start: &[u64], root_extras: bool, keys: &mut FoldKeys,
 
 fn fold_tree(s: &mut Session, p: &Value, open: bool, cmd: &str) -> Result<Value> {
     let scope = fold_scope(s, p, cmd)?;
-    let mut keys = FoldKeys { open: BTreeSet::new(), closed: BTreeSet::new() };
+    let mut keys = FoldKeys::new(cmd);
     match &scope {
-        FoldScope::Component(id) => collect_component_keys(s, &format!("c{id}"), *id, false, &mut keys),
-        FoldScope::Tree => walk_fold(s, &[], true, &mut keys, cmd)?,
-        FoldScope::Occurrence(path) => walk_fold(s, path, false, &mut keys, cmd)?,
-        FoldScope::Folder { prefix, component, folder } => collect_folder_keys(s, prefix, *component, folder, &mut keys),
-        FoldScope::Group { prefix, component, id } => collect_group_keys(s, prefix, *component, *id, &mut keys),
+        FoldScope::Component(id) => collect_component_keys(s, &format!("c{id}"), component_rows(s).get(id), false, &mut keys)?,
+        FoldScope::Tree => walk_fold(s, &[], true, &mut keys)?,
+        FoldScope::Occurrence(path) => walk_fold(s, path, false, &mut keys)?,
+        FoldScope::Folder { prefix, component, folder } => collect_folder_keys(s, prefix, *component, folder, &mut keys)?,
+        FoldScope::Group { prefix, component, id } => collect_group_keys(s, prefix, *component, *id, &mut keys)?,
     }
     if !open {
         // Collapse All folds what is under the clicked row; the row itself stays open.
@@ -1948,9 +2011,6 @@ fn fold_tree(s: &mut Session, p: &Value, open: bool, cmd: &str) -> Result<Value>
             FoldScope::Group { prefix, id, .. } => format!("{prefix}/g{id}"),
         };
         keys.open.remove(&own);
-    }
-    if keys.open.len().saturating_add(keys.closed.len()) > MAX_FOLD_KEYS {
-        return Err(bad(cmd, "expand/collapse exceeds 10000 browser rows"));
     }
     let (open_by_default, closed_by_default) = (keys.open.into_iter().collect(), keys.closed.into_iter().collect());
     reply(cmd, BrowserFoldResult { open, open_by_default, closed_by_default, param_warnings: Vec::new() })
@@ -7064,6 +7124,71 @@ mod tests {
         let open = strs(&only, "open_by_default");
         assert!(open.iter().any(|k| k.starts_with('c') && k != "c0" && !k.starts_with("c0/")), "{open:?}");
         assert!(!open.contains(&format!("o:{occ}")), "{open:?}");
+    }
+
+    /// #33144: 100 racks of 100 parts use just 200 occurrences. Both the placement rows
+    /// and the Origin rows under them exceed 10,000, in different default-fold lists.
+    #[test]
+    fn expand_and_collapse_all_reach_every_row_in_a_large_repeated_assembly() {
+        let mut s = Session::default();
+        let doc = s.doc_mut();
+        let rack = doc.add_component_unplaced(Some("Rack"), 0).unwrap();
+        let part = doc.add_component_unplaced(Some("Part"), rack).unwrap();
+        let racks: Vec<_> = (0..100).map(|_| doc.add_occurrence(rack, 0, solidcraft_doc::IDENTITY).unwrap()).collect();
+        let parts: Vec<_> = (0..100).map(|_| doc.add_occurrence(part, rack, solidcraft_doc::IDENTITY).unwrap()).collect();
+        let undo = s.undo.len();
+        for (command, expand) in [("browser.collapse_all", false), ("browser.expand_all", true)] {
+            let reply = run(&mut s, command, json!({}));
+            assert_eq!(reply["open"], expand);
+            let open = strs(&reply, "open_by_default");
+            let closed = strs(&reply, "closed_by_default");
+            assert_eq!(open.len(), 10_100 + usize::from(expand));
+            assert_eq!(closed.len(), 10_100 + 3);
+            assert_eq!(open.iter().any(|key| key == "c0"), expand);
+            for rack in &racks {
+                for part in &parts {
+                    let key = format!("o:{rack}/{part}");
+                    assert!(open.binary_search(&key).is_ok(), "{key}");
+                    assert!(closed.binary_search(&format!("{key}/origin")).is_ok(), "{key}");
+                }
+            }
+
+            let below = run(&mut s, command, json!({"path":[racks[0]]}));
+            let branch = strs(&below, "open_by_default");
+            assert_eq!(branch.len(), 100 + usize::from(expand));
+            let parent = format!("o:{}", racks[0]);
+            assert_eq!(branch.contains(&parent), expand);
+            assert!(parts.iter().all(|id| branch.contains(&format!("{parent}/{id}"))));
+        }
+        assert_eq!(s.undo.len(), undo);
+    }
+
+    /// Use small budgets to exercise each independent limit without allocating
+    /// hundreds of thousands of rows. The design has four root keys, plus two
+    /// keys for each placement, even when both placements share one component.
+    #[test]
+    fn expand_and_collapse_all_bound_rows_bytes_and_placements_while_walking() {
+        let mut s = Session::default();
+        let doc = s.doc_mut();
+        let part = doc.add_component(Some("Part"), 0).unwrap();
+        doc.add_occurrence(part, 0, solidcraft_doc::IDENTITY).unwrap();
+        let mut keys = super::FoldKeys::new("browser.expand_all");
+        keys.rows_left = 8;
+        keys.placements_left = 3;
+        super::walk_fold(&s, &[], true, &mut keys).unwrap();
+        let bytes = super::MAX_FOLD_KEY_BYTES - keys.bytes_left;
+        assert_eq!((keys.rows_left, keys.placements_left), (0, 0));
+        for (limit, message) in [(0, "browser rows"), (1, "key size"), (2, "placements")] {
+            let mut keys = super::FoldKeys::new("browser.collapse_all");
+            match limit {
+                0 => keys.rows_left = 7,
+                1 => keys.bytes_left = bytes - 1,
+                _ => keys.placements_left = 2,
+            }
+            let err = super::walk_fold(&s, &[], true, &mut keys).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+            assert!(keys.open.len() + keys.closed.len() < 8);
+        }
     }
 
     /// #11866: Collapse All on the whole tree rolls up every nested level, placements inside

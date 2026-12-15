@@ -1621,10 +1621,16 @@ pub(crate) fn toggle_fold(app: &mut SolveApp, key: &str, default: bool) {
 
 /// Apply Expand All / Collapse All to the rows the command listed, whichever way each starts.
 /// They count as folded by hand: the next Find in Browser leaves them as they are.
-pub fn apply_fold(app: &mut SolveApp, open: bool, open_by_default: &[String], closed_by_default: &[String]) {
-    app.tree.found_rows.retain(|(row, _)| !open_by_default.contains(row) && !closed_by_default.contains(row));
+pub fn apply_fold<K: AsRef<str>>(app: &mut SolveApp, open: bool, open_by_default: &[K], closed_by_default: &[K]) {
+    // The command sorts each list. Avoid rescanning the entire reply for every
+    // row temporarily opened by Find in Browser.
+    app.tree.found_rows.retain(|(row, _)| {
+        let absent = |keys: &[K]| keys.binary_search_by(|key| key.as_ref().cmp(row.as_str())).is_err();
+        absent(open_by_default) && absent(closed_by_default)
+    });
     let searching = app.tree.search.on();
     for key in open_by_default.iter().chain(closed_by_default) {
+        let key = key.as_ref();
         set_open(app, key, false, open);
         if !open && searching {
             app.tree.search.close(key);
