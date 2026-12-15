@@ -1757,7 +1757,8 @@ const APP_START: Duration = Duration::from_secs(180);
 /// The real FieldCraft, named by `CRAFT_DOCK_FIELDCRAFT`, docks: it says hello as `fieldcraft` with
 /// its tool sets and features, lists its catalogue (commands and jobs), draws its panel and its
 /// ribbon placed on its own, answers a command it does not have with a failure, refuses a save
-/// outside its caller's roots, and leaves on `session.close`. Skipped without the variable.
+/// outside its caller's roots, keeps its model and its file while the host's design moves between
+/// its own file and its unsaved copy, and leaves on `session.close`. Skipped without the variable.
 #[test]
 fn fieldcraft_docks() {
     if craft_dock::is_docked() {
@@ -1835,9 +1836,78 @@ fn fieldcraft_docks() {
     let refused = answer.expect_err("a save outside the roots is refused");
     assert_eq!((refused.class, refused.code.as_str()), (Class::Refused, "commands.failed"), "{refused:?}");
     assert!(!target.exists(), "nothing was written outside the roots");
+    keeps_its_model_across_the_designs_files(&mut host, &mut seen, &base, &inside);
     let _ = std::fs::remove_dir_all(&base);
     eprintln!("FieldCraft {} docked; its answer to an unknown command: {failure}; to a save outside its roots: {refused}", app.version);
     close(&mut host);
+}
+
+/// A saved design in the host, its model saved by the host into `inside` (the caller's roots):
+/// an edit moves the design to the host's copy of its unsaved changes, and a save moves it back.
+/// Both are the same design, so FieldCraft keeps its model, and the host's save writes the model's
+/// file each time, with no file chooser.
+fn keeps_its_model_across_the_designs_files(host: &mut Host, seen: &mut Vec<HostEvent>, base: &std::path::Path, inside: &std::path::Path) {
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/solidcraft-cli/tests/corpus/m0-box-fillet-hole.solidcraft");
+    let saved = base.join("design.solidcraft");
+    let copy = base.join("cache").join("design-1.solidcraft");
+    std::fs::create_dir_all(base.join("cache")).expect("the host's cache folder");
+    for file in [&saved, &copy] {
+        std::fs::copy(&corpus, file).expect("the design");
+    }
+    let design = craft_dock::DesignId(1);
+    let name = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let give = |host: &mut Host, seen: &mut Vec<HostEvent>, file: &std::path::Path, what: &str| {
+        let req = host.set_design(design, &name(file), "design", Vec::new()).expect("set_design");
+        let taken = until_within(APP_START, what, || {
+            poll(host, seen);
+            seen.iter().find_map(|event| match event {
+                HostEvent::Design { req: answered, result } if *answered == req => Some(result.clone()),
+                _ => None,
+            })
+        });
+        taken.unwrap_or_else(|failure| panic!("{what}: {failure}"));
+    };
+    let ran = |host: &mut Host, seen: &mut Vec<HostEvent>, run: craft_dock::commands::Run| {
+        let req = host.run(run, None).expect("run");
+        until_within(APP_START, "FieldCraft's answer", || {
+            poll(host, seen);
+            seen.iter().find_map(|event| match event {
+                HostEvent::Ran { req: answered, result } if *answered == req => Some(result.clone()),
+                _ => None,
+            })
+        })
+    };
+    let host_save = |host: &mut Host, seen: &mut Vec<HostEvent>| {
+        let req = host.save().expect("save");
+        until_within(APP_START, "FieldCraft's answer to the host's save", || {
+            poll(host, seen);
+            seen.iter().find_map(|event| match event {
+                HostEvent::Saved { req: answered, outcome } if *answered == req => Some(outcome.clone()),
+                _ => None,
+            })
+        })
+    };
+    give(host, seen, &saved, "the saved design");
+    let study = name(&inside.join("study.fieldcraft"));
+    let save_as = craft_dock::commands::Run { roots: Some(vec![name(inside)]), ..run_of("file.save_as", serde_json::json!({"path": study})) };
+    ran(host, seen, save_as).expect("the host's save_as into the roots");
+    ran(host, seen, run_of("model.reference_point.create", serde_json::json!({"name": "RP", "xyz": [1, 2, 3]}))).expect("a reference point");
+    let info = |host: &mut Host, seen: &mut Vec<HostEvent>| {
+        ran(host, seen, run_of("model.info", serde_json::json!({}))).expect("model.info")["definitions"].clone()
+    };
+    let model = info(host, seen);
+    assert_ne!(model, serde_json::json!({}), "the model has its definitions");
+
+    give(host, seen, &copy, "the design's unsaved copy, after an edit");
+    std::fs::remove_file(&study).expect("the study's file");
+    let outcome = host_save(host, seen);
+    assert_eq!(outcome, Ok(SaveOutcome::Saved { path: study.clone() }), "the host's save writes the model's file");
+    assert!(std::path::Path::new(&study).is_file(), "the model's file is written again");
+    assert_eq!(info(host, seen), model, "the edit kept FieldCraft's model");
+
+    give(host, seen, &saved, "the saved design, after the host saved it");
+    assert_eq!(host_save(host, seen), Ok(SaveOutcome::Saved { path: study.clone() }), "the host's save after the design's own");
+    assert_eq!(info(host, seen), model, "the host's save kept FieldCraft's model");
 }
 
 // ---------------------------------------------------------------------------------------------
