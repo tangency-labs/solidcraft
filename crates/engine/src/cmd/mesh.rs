@@ -569,19 +569,6 @@ pub(crate) fn point_triangle_dist(p: cad_values::Vec3, a: cad_values::Vec3, b: c
     if inside { h.abs() } else { [(a, b), (b, c), (c, a)].iter().map(|(u, v)| p.dist_to_segment(*u, *v)).fold(f64::INFINITY, f64::min) }
 }
 
-/// Normal-turn estimates for imported mesh bodies only. A B-rep must use its exact surfaces.
-pub(crate) fn minimum_radii(b: &solidcraft_doc::ModelBody, face: Option<u32>) -> Result<Vec<Option<(f64, cad_values::Vec3)>>> {
-    if !b.body.is_mesh() {
-        return Err(bad("inspect.minimum_radius", "select a mesh body"));
-    }
-    let mesh = b.mesh();
-    let (first, count) = match face {
-        Some(f) => (f, 1),
-        None => (0, mesh.tri_face.iter().copied().max().map(|f| f.saturating_add(1)).unwrap_or(0).min(100_000)),
-    };
-    Ok(cad_geom::mesh_radius::face_min_radius(&mesh.positions, &mesh.normals, mesh.triangles.iter().zip(&mesh.tri_face), first, count))
-}
-
 #[cfg(test)]
 #[path = "mesh_tests.rs"]
 mod tests;

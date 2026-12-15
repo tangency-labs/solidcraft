@@ -322,6 +322,19 @@ fn face_min_radius(m: &solidcraft_geom::Mesh, first: u32, count: u32) -> Vec<Opt
     cad_geom::mesh_radius::face_min_radius(&m.positions, &m.normals, triangles, first, count)
 }
 
+/// Normal-turn estimates for imported mesh bodies only. A B-rep must use its exact surfaces.
+fn mesh_body_minimum_radii(b: &solidcraft_doc::ModelBody, face: Option<u32>) -> Result<Vec<Option<(f64, cad_values::Vec3)>>> {
+    if !b.body.is_mesh() {
+        return Err(bad("inspect.minimum_radius", "select a mesh body"));
+    }
+    let mesh = b.mesh();
+    let (first, count) = match face {
+        Some(f) => (f, 1),
+        None => (0, mesh.tri_face.iter().copied().max().map(|f| f.saturating_add(1)).unwrap_or(0).min(100_000)),
+    };
+    Ok(cad_geom::mesh_radius::face_min_radius(&mesh.positions, &mesh.normals, mesh.triangles.iter().zip(&mesh.tri_face), first, count))
+}
+
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.minimum_radius";
     // Curves, edges and faces are read, and every face listed, as they are shown: a placed
@@ -371,14 +384,14 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let (bi, f) = mesh_facet_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh()).ok_or_else(|| bad(cmd, "no face there"))?;
         let body = world.bodies.get(bi).ok_or_else(|| bad(cmd, "body"))?;
-        items.push((item, super::mesh::minimum_radii(body, Some(f))?.into_iter().next().flatten()));
+        items.push((item, mesh_body_minimum_radii(body, Some(f))?.into_iter().next().flatten()));
     }
     if items.is_empty() {
         // Every face of every body: a B-rep body's from each face's exact surface, a mesh body's
         // in one pass over its mesh.
         for b in world.bodies.iter().filter(|b| s.body_visible(&b.name)) {
             if b.body.is_mesh() {
-                for (f, found) in super::mesh::minimum_radii(b, None)?.into_iter().enumerate() {
+                for (f, found) in mesh_body_minimum_radii(b, None)?.into_iter().enumerate() {
                     items.push((format!("{}:face{f}", b.name), found));
                 }
             } else {
