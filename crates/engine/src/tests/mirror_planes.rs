@@ -461,26 +461,29 @@ fn only_a_copier_after_a_move_needs_the_moves_records_in_the_saved_model() {
     run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
     let mut old_cache = s.model.saved(&s.doc).expect("a checked model keeps its cache");
     assert!(old_cache.records.get("move_records").is_some(), "a copier after the Move: marked");
+    assert!(saved_moves(&old_cache) > 0, "a copier after the Move: its record is kept");
     assert!(solidcraft_doc::Model::adopt(&s.doc, &old_cache).is_ok());
     old_cache.records.as_object_mut().unwrap().remove("move_records");
     assert!(solidcraft_doc::Model::adopt(&s.doc, &old_cache).is_err(), "saved without the records: evaluated again");
 }
 
-/// A design saved without the Moves' records (by an older build) is adopted when no feature copy
-/// follows its Move. A Mirror added afterwards changes the Move's fingerprint, so the model is
-/// evaluated again from the Move, with its record, and the copy lands at X +30 (#32379 review).
+/// How many saved states hold Move records.
+fn saved_moves(saved: &solidcraft_doc::SavedModel) -> usize {
+    saved.records["states"].as_array().expect("saved states").iter().filter(|st| st.get("moved").is_some()).count()
+}
+
+/// With no feature copy after its Move, the saved states keep no Move record (they would grow
+/// with the Moves times the later states), and the model is adopted without them. A Mirror added
+/// afterwards changes the Move's fingerprint, so the model is evaluated again from the Move, with
+/// its record, and the copy lands at X +30 (#32379 review).
 #[test]
 fn a_mirror_added_to_a_model_saved_without_move_records_rebuilds_from_the_move() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
     run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
     run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-50, 0, 0]}));
-    let mut saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
-    let mut stripped = 0;
-    for state in saved.records["states"].as_array_mut().expect("saved states") {
-        stripped += usize::from(state.as_object_mut().and_then(|o| o.remove("moved")).is_some());
-    }
-    assert!(stripped > 0, "the saved states held the Move's record");
+    let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+    assert_eq!(saved_moves(&saved), 0, "no copier: the states keep no Move record");
     s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("no copier: adopted without the records");
     run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
     assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [30.0, 20.0]]);

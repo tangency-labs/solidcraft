@@ -1,7 +1,8 @@
 //! A design's model cache keeps, with each saved state, the in-place Moves made so far (`moved`),
-//! and marks a cache that holds them (`move_records`). A Mirror or Pattern of features copied
-//! after a Move reads them to carry its copies where the Move took the source (#32379). Nothing
-//! in the timeline changes.
+//! and marks a cache that holds them (`move_records`), when a Mirror or Pattern of features follows
+//! an in-place Move; other designs' states keep no such record. That Mirror or Pattern reads
+//! them to carry its copies where the Move took the source (#32379). Nothing in the timeline
+//! changes.
 //!
 //! An older design has no such records and needs no step. Only a design with a Mirror or Pattern
 //! of features after an in-place Move reads them: its cache is not adopted without the

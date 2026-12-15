@@ -507,6 +507,9 @@ struct Writer {
     /// map includes earlier features too; writing those points per state grows quadratically.
     named_faces: Vec<Json>,
     named_face_index: HashMap<(u64, Vec<[u64; 3]>), usize>,
+    /// Whether a feature Mirror or Pattern reads an in-place Move's record: only then do the
+    /// states keep `moved`, which grows with the Moves times the states after them (#32379).
+    keep_moved: bool,
 }
 
 impl Writer {
@@ -825,8 +828,10 @@ impl Writer {
         if !st.modelled_threads.is_empty() {
             r["modelled_threads"] = serde_json::to_value(&st.modelled_threads).ok()?;
         }
-        // The in-place Moves so far, which carry later copies of earlier features (#32379).
-        if !st.moved.is_empty() {
+        // The in-place Moves so far, which carry later copies of earlier features (#32379). Kept
+        // only when a copier reads them: a copier added later changes the Move's fingerprint, so
+        // the Move is evaluated again and makes its record then.
+        if self.keep_moved && !st.moved.is_empty() {
             r["moved"] = serde_json::to_value(&st.moved).ok()?;
         }
         self.states.push(r);
@@ -945,7 +950,7 @@ impl Model {
             return None;
         }
         kernel::guard("save the model", || {
-            let mut w = Writer::default();
+            let mut w = Writer { keep_moved: has_move_read_by_copier(doc), ..Writer::default() };
             let mut features = Vec::with_capacity(self.results.len());
             let mut pending = Vec::new();
             for (k, (feature, r)) in doc.features.iter().zip(&self.results).enumerate() {
