@@ -2250,13 +2250,11 @@ fn straight_step_plane(
     }
     let y = square * (1.0 / h);
     let domain = Extent2d::from_bounds(ax.min(0.0) - tol, -tol, ax.max(len) + tol, h + tol);
-    Ok(Some(Surface::from(Plane::new(
-        p0,
-        x,
-        y,
-        Vec2::new(1.0, 1.0),
-        &domain,
-    ))))
+    // With its NURB (the bilinear net over the domain), as a recognised plane carries one: the
+    // arrangement's surface caches read the net.
+    let mut plane = Plane::new(p0, x, y, Vec2::new(1.0, 1.0), &domain);
+    plane.make_nurb()?;
+    Ok(Some(Surface::from(plane)))
 }
 
 /// `rail` collapsed onto `apex`: the same degree, knots and weights, every control point at
