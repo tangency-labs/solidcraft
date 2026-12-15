@@ -18,8 +18,18 @@ pub enum KernelError {
     /// A stored B-rep number failed the coordinate ceiling check.
     #[error("invalid input: {cause}", cause = solidcore_record::brep::Invalid(BREP_COORDINATE_CEILING))]
     CoordinateCeiling,
+    /// The half-space tool would exceed the extrusion builder's allowed reach: the plane is too
+    /// far from the body. Callers word it for their command and the design's unit.
+    #[error("the plane is out of range")]
+    HalfSpaceOutOfRange,
     #[error("the operation failed: {0}")]
     Failed(String),
+    /// Work that stopped before it gave an answer: cancelled, out of fuel, or a call made inside
+    /// another (solidcore's stops, as its adapter's `ops_failure` reads them). Not a refusal of
+    /// the input: a caller passes it on rather than reading it as an answer. The same words as
+    /// [`KernelError::Failed`] of the same words, so what a user reads is unchanged.
+    #[error("the operation failed: {0}")]
+    Stopped(String),
     /// A full check refused a cut at a uniquely identified original target face.
     #[error("the operation failed: {detail}")]
     GrazingCut { detail: String, target_id: usize, face: usize },
@@ -126,11 +136,11 @@ pub const BREP_COORDINATE_CEILING: &str = "non-finite or excessive coordinate";
 
 impl KernelError {
     /// The words after "the operation failed: " of the operation's failure:
-    /// [`KernelError::Failed`]'s, [`KernelError::GrazingCut`]'s, or a failed call of the solidcore wrapper's
-    /// ([`KernelError::Wrapper`]). `None` for any other error.
+    /// [`KernelError::Failed`]'s, [`KernelError::Stopped`]'s, [`KernelError::GrazingCut`]'s, or a failed call of
+    /// the solidcore wrapper's ([`KernelError::Wrapper`]). `None` for any other error.
     pub fn failed_words(&self) -> Option<String> {
         match self {
-            KernelError::Failed(m) | KernelError::GrazingCut { detail: m, .. } => Some(m.clone()),
+            KernelError::Failed(m) | KernelError::Stopped(m) | KernelError::GrazingCut { detail: m, .. } => Some(m.clone()),
             KernelError::Wrapper { call, error, note } => Some(wrapper_words(call, error, note)),
             _ => None,
         }
@@ -142,6 +152,7 @@ impl KernelError {
     pub fn failed_and(self, words: &str) -> KernelError {
         match self {
             KernelError::Failed(m) => KernelError::Failed(m + words),
+            KernelError::Stopped(m) => KernelError::Stopped(m + words),
             KernelError::GrazingCut { detail, target_id, face } => KernelError::GrazingCut { detail: detail + words, target_id, face },
             KernelError::Wrapper { call, error, note } => KernelError::Wrapper { call, error, note: note + words },
             e => e,
@@ -178,6 +189,7 @@ impl From<KernelError> for BackendError {
     fn from(e: KernelError) -> BackendError {
         match e {
             KernelError::Invalid(m) => BackendError::Invalid(m),
+            e @ KernelError::HalfSpaceOutOfRange => BackendError::Invalid(e.to_string()),
             // The same words the record check gave before this had its own variant.
             KernelError::CoordinateCeiling => BackendError::Invalid(solidcore_record::brep::Invalid(BREP_COORDINATE_CEILING).to_string()),
             KernelError::TooLarge(why) => {
@@ -186,6 +198,9 @@ impl From<KernelError> for BackendError {
             }
             KernelError::Internal(m) => BackendError::Internal(m),
             KernelError::Failed(m) | KernelError::GrazingCut { detail: m, .. } => BackendError::Failed(m),
+            // The interface's `Cancelled` names an operation, not these words: a stop crossing
+            // back keeps its words as a failure.
+            KernelError::Stopped(m) => BackendError::Failed(m),
             KernelError::Wrapper { call, error, note } => BackendError::Failed(wrapper_words(&call, &error, &note)),
             // The words after "the operation failed: ", so the way back reads the same.
             KernelError::Lip(r) => BackendError::Failed(format!("raising a band: {r}")),
@@ -240,6 +255,7 @@ mod tests {
         assert_eq!(words(KernelError::Invalid("an open profile".into())), "invalid input: an open profile");
         assert_eq!(words(KernelError::CoordinateCeiling), "invalid input: portable B-rep: non-finite or excessive coordinate");
         assert_eq!(words(KernelError::Failed("no section".into())), "the operation failed: no section");
+        assert_eq!(words(KernelError::Stopped("walls: cancelled".into())), "the operation failed: walls: cancelled");
         let wrapper = KernelError::Wrapper { call: "SMLib chamfer: operation".into(), error: call.clone(), note: "; try a smaller size".into() };
         assert_eq!(words(wrapper.clone()), "the operation failed: SMLib chamfer: operation: SMLib status 1001; try a smaller size");
         assert_eq!(
@@ -277,6 +293,10 @@ mod tests {
         assert_eq!(wrapper.failed_words().as_deref(), Some("SMLib chamfer: operation: SMLib status 1001; try a smaller size"));
         assert_eq!(wrapper.wrapper_status(), Some(1001));
         assert_eq!(KernelError::Failed("a".into()).failed_and("b"), KernelError::Failed("ab".into()));
+        let stop = KernelError::Stopped("walls: cancelled".into());
+        assert_eq!(stop.failed_words().as_deref(), Some("walls: cancelled"));
+        assert_eq!(stop.clone().failed_and("; b"), KernelError::Stopped("walls: cancelled; b".into()));
+        assert_eq!(BackendError::from(stop), BackendError::Failed("walls: cancelled".into()));
         let cut = KernelError::GrazingCut { detail: "Bad CurveCusp".into(), target_id: 11, face: 2 };
         assert_eq!(cut.failed_words().as_deref(), Some("Bad CurveCusp"));
         assert_eq!(BackendError::from(cut.clone()), BackendError::Failed("Bad CurveCusp".into()));

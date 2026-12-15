@@ -2934,6 +2934,23 @@ pub fn adopt_in_new_tab(app: &mut SolveApp, session: Session) -> bool {
     }
 }
 
+/// Both the window command and a queued open answer from the tab they found, which can
+/// be behind the one shown. Keep the path each caller used for its reply.
+pub(crate) fn reused_open_reply(s: &Session, path: &str) -> Result<Value, String> {
+    use solidcraft_engine::schema::file::ReusedDesign;
+    serde_json::to_value(ReusedDesign {
+        path: path.to_owned(),
+        features: s.doc.features.len(),
+        errors: s.model.results.iter().filter(|r| r.error.is_some()).count(),
+        name: s.doc.name.clone(),
+        already_open: true,
+        reloaded: false,
+        dirty: s.is_dirty(),
+        read_only: s.read_only,
+    })
+    .map_err(|e| format!("doc.open: {e}"))
+}
+
 /// Run `id` (`file.new` or `doc.open`, given `new_tab`) in a tab of its own: a blank tab opens
 /// after the active one and is shown, then the command runs in it as it would in any tab. When the
 /// command fails the tab closes again and the design that was shown comes back, as nothing had
@@ -2951,12 +2968,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         && reuse_path_read_only(app, path, request_read_only)?
     {
         let s = session_at(app, path).unwrap_or(&app.session);
-        let mut reply = json!({"path": path, "features": s.doc.features.len(),
-            "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
-        if s.read_only {
-            reply["read_only"] = json!(true);
-        }
-        return Ok(reply);
+        return reused_open_reply(s, path);
     }
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
@@ -3034,6 +3046,13 @@ fn read_params<T: serde::de::DeserializeOwned>(command: &str, p: &Value) -> Resu
     serde_json::from_value(p).map_err(|e| format!("{command}: {e}"))
 }
 
+/// The `note` of a `document.activate` the Assistant sent while Follow tabs opened by the Assistant
+/// is off: the design stays behind the one shown, and the turn goes on with it there.
+const ACTIVATED_IN_BACKGROUND: &str = "Not brought to the front: Follow tabs opened by the Assistant is off, so the window keeps \
+     showing the design the person is on. Your next commands act on this design in its background tab, where commands that \
+     need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are refused. Ask the \
+     person to show this tab, or to turn that setting on and then send document.activate again, before such a command.";
+
 /// `document.list` and `document.activate`: the window answers them for every design tab, as the
 /// engine, with one design, cannot. Ids are the ones `document.revision` gives.
 pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, String> {
@@ -3043,7 +3062,15 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
     let reply = |value: Result<Value, serde_json::Error>| value.map_err(|e| format!("{id}: {e}"));
     if id == "document.list" {
         let DocumentListParams {} = read_params(id, p)?;
-        let documents: Vec<OpenDocument> = open_sessions(app)
+        // An Assistant turn working in a background tab acts on that tab's design, not on the
+        // shown one.
+        let active = crate::agent_chat::dispatching_turn(app)
+            .and_then(|turn| crate::agent_chat::turn_target_tab(app, &turn))
+            .and_then(|tab| app.docs.tab_index(tab))
+            .unwrap_or(app.docs.active);
+        let sessions = open_sessions(app);
+        let active_document_id = sessions.get(active).map_or_else(|| app.session.document_id.clone(), |s| s.document_id.clone());
+        let documents: Vec<OpenDocument> = sessions
             .into_iter()
             .enumerate()
             .map(|(i, s)| OpenDocument {
@@ -3051,12 +3078,13 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
                 name: tab_name(app, s),
                 // A caller kept to some folders is not told where a design outside them lives.
                 path: s.path.clone().filter(|p| solidcraft_engine::io::vfs::check(p).is_ok()),
-                active: i == app.docs.active,
+                active: i == active,
                 dirty: s.is_dirty(),
             })
             .collect();
         return reply(serde_json::to_value(DocumentListResult {
-            active_document_id: app.session.document_id.clone(),
+            shown_document_id: Some(app.session.document_id.clone()).filter(|shown| *shown != active_document_id),
+            active_document_id,
             documents,
             // The File / Start page hides every design tab (#24254).
             start_page: app.home.open,
@@ -3097,10 +3125,13 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         }
         let sessions = open_sessions(app);
         let s = &sessions[at];
+        // Not shown: the reply says so, so the next refused command is no surprise.
         return reply(serde_json::to_value(DocumentActivateResult {
             document_id: s.document_id.clone(),
             name: tab_name(app, s),
             path: s.path.clone(),
+            background: true,
+            note: Some(ACTIVATED_IN_BACKGROUND.into()),
             param_warnings: Vec::new(),
         }));
     }
@@ -3122,6 +3153,8 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         document_id: s.document_id.clone(),
         name: tab_name(app, s),
         path: s.path.clone(),
+        background: false,
+        note: None,
         param_warnings: Vec::new(),
     }))
 }
@@ -3326,7 +3359,8 @@ pub(crate) fn close_clean_tab(
     {
         return Err("finish the file operation or save prompt before closing a document".into());
     }
-    if dirty(app, at) {
+    let discard = request.discard.unwrap_or(false);
+    if !discard && dirty(app, at) {
         return Err(dirty_close_error(slot.session.read_only));
     }
     let closed = slot.session.document_id.clone();
@@ -3338,7 +3372,7 @@ pub(crate) fn close_clean_tab(
         let landing = activate_after.unwrap_or_else(|| app.docs.active_tab());
         crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, landing);
     }
-    close(app, at, false);
+    close_with_next(app, at, false, discard, None);
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
@@ -3366,7 +3400,7 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     if let Some(id) = request.document_id.as_deref()
         && id != app.session.document_id
     {
-        return Err("the active document changed; nothing was closed".into());
+        return Err(close_guard_error(app, id));
     }
     if app.agent_chat.following_document && !app.preferences.agent_shared_session {
         return Err("cannot close a design tab during an assistant turn unless shared session across tabs is enabled".into());
@@ -3400,7 +3434,8 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     if app.docs.count() == 1 && active_is_blank(app) {
         return Err("no open design to close".into());
     }
-    if dirty(app, app.docs.active) {
+    let discard = request.discard.unwrap_or(false);
+    if !discard && dirty(app, app.docs.active) {
         return Err(dirty_close_error(app.session.read_only));
     }
     // Agents act for the user and may close any tab, including one whose assistant is busy: the
@@ -3410,7 +3445,7 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         app.docs.busy_close_confirmed = Some(tab);
     }
     let closed = app.session.document_id.clone();
-    close_with_next(app, app.docs.active, false, next_override);
+    close_with_next(app, app.docs.active, false, discard, next_override);
     if app.session.document_id == closed {
         return Err("the active design could not be closed".into());
     }
@@ -3424,11 +3459,21 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     .map_err(|e| format!("document.close: {e}"))
 }
 
+/// Why `document.close` refused a `document_id` that is not the active design's: it names another
+/// open tab (the call closes only the active one), or no open design at all.
+fn close_guard_error(app: &SolveApp, id: &str) -> String {
+    if open_sessions(app).iter().any(|s| s.document_id == id) {
+        "that document_id is an open design but not the active one; nothing was closed (document.close closes the active design: pass the design as `document` to close it behind the shown one, or show it first with document.activate)".into()
+    } else {
+        "no open design has that document_id; nothing was closed (document.list names the open designs)".into()
+    }
+}
+
 fn dirty_close_error(read_only: bool) -> String {
     if read_only {
-        "the design was opened read-only and has unsaved changes; save it to another file with file.save_as before document.close".into()
+        "the design was opened read-only and has unsaved changes; keep them with file.save_as, or pass discard: true to drop them".into()
     } else {
-        "the design has unsaved changes; save it before document.close".into()
+        "the design has unsaved changes; save it before document.close, or pass discard: true to drop them".into()
     }
 }
 
@@ -3455,10 +3500,12 @@ pub(crate) fn tab_assistant_busy(app: &SolveApp, i: usize) -> bool {
 /// Close tab `i`: asks first when an assistant is busy on it or when it has unsaved changes
 /// (`force`: close anyway).
 pub fn close(app: &mut SolveApp, i: usize, force: bool) {
-    close_with_next(app, i, force, None);
+    close_with_next(app, i, force, force, None);
 }
 
-fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Option<usize>) {
+/// [`close`], showing tab `next_override` next when given. `discard` drops unsaved changes
+/// without asking; only `force` also passes a busy assistant or another close's question.
+fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, next_override: Option<usize>) {
     if app.docs.group.is_some() || app.file_picker_busy() || (!force && (app.docs.closing.is_some() || app.docs.closing_busy.is_some())) {
         return;
     }
@@ -3472,7 +3519,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Opt
         return;
     }
     app.docs.closing_busy = None;
-    if !force && dirty(app, i) {
+    if !discard && dirty(app, i) {
         app.docs.closing = Some(i);
         return;
     }
@@ -3946,26 +3993,35 @@ pub fn tabs_info(app: &SolveApp) -> Vec<(String, bool)> {
 pub(crate) struct WindowTitle {
     initialized: bool,
     design: Option<(String, String, bool)>,
+    /// The kernel the title names: the one the router asks first, when it is not solidcore.
+    kernel: Option<String>,
 }
 
 impl WindowTitle {
-    fn update(&mut self, name: Option<&str>, dirty: bool, language: &str) -> Option<String> {
-        let unchanged = match (&self.design, name) {
-            (None, None) => true,
-            (Some((old_name, old_language, old_dirty)), Some(name)) => old_name == name && old_language == language && *old_dirty == dirty,
-            _ => false,
-        };
+    fn update(&mut self, name: Option<&str>, dirty: bool, language: &str, kernel: Option<&str>) -> Option<String> {
+        let unchanged = self.kernel.as_deref() == kernel
+            && match (&self.design, name) {
+                (None, None) => true,
+                (Some((old_name, old_language, old_dirty)), Some(name)) => old_name == name && old_language == language && *old_dirty == dirty,
+                _ => false,
+            };
         if self.initialized && unchanged {
             return None;
         }
         self.initialized = true;
         self.design = name.map(|name| (name.to_owned(), language.to_owned(), dirty));
+        self.kernel = kernel.map(str::to_owned);
+        // The kernel the designs are built on, when it is not solidcore (Preferences' Kernel).
+        let app = match kernel {
+            Some(kernel) => format!("SolidCraft ({kernel})"),
+            None => "SolidCraft".into(),
+        };
         Some(match name {
             Some(name) => {
                 let name = solidcraft_ui_text::Locale::for_language(language).given_name(name);
-                format!("{name}{} — SolidCraft", if dirty { " *" } else { "" })
+                format!("{name}{} — {app}", if dirty { " *" } else { "" })
             }
-            None => "SolidCraft".into(),
+            None => app,
         })
     }
 }
@@ -3989,7 +4045,8 @@ pub(crate) fn sync_window_title(app: &mut SolveApp, ctx: &egui::Context) {
         format!("{} · {window}", locale.given_name(&app.session.doc.name))
     });
     let name = child_title.as_deref().or_else(|| (!no_design).then_some(app.session.doc.name.as_str()));
-    if let Some(title) = app.window_title.update(name, app.session.is_dirty(), &app.preferences.language) {
+    let kernel = solidcraft_engine::kernel::held_kernel::first();
+    if let Some(title) = app.window_title.update(name, app.session.is_dirty(), &app.preferences.language, kernel.as_deref()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
 }
@@ -5885,11 +5942,16 @@ mod tests {
     #[test]
     fn window_title_formats_dirty_state_and_suppresses_unchanged_titles() {
         let mut title = WindowTitle::default();
-        assert_eq!(title.update(Some("Plate"), false, "en").as_deref(), Some("Plate — SolidCraft"));
-        assert!(title.update(Some("Plate"), false, "en").is_none());
-        assert_eq!(title.update(Some("Plate"), true, "en").as_deref(), Some("Plate * — SolidCraft"));
-        assert_eq!(title.update(None, true, "en").as_deref(), Some("SolidCraft"));
-        assert!(title.update(None, false, "fr").is_none());
+        assert_eq!(title.update(Some("Plate"), false, "en", None).as_deref(), Some("Plate — SolidCraft"));
+        assert!(title.update(Some("Plate"), false, "en", None).is_none());
+        assert_eq!(title.update(Some("Plate"), true, "en", None).as_deref(), Some("Plate * — SolidCraft"));
+        assert_eq!(title.update(None, true, "en", None).as_deref(), Some("SolidCraft"));
+        assert!(title.update(None, false, "fr", None).is_none());
+        // The kernel the designs are built on, when it is not solidcore, and back.
+        assert_eq!(title.update(Some("Plate"), false, "en", Some("other")).as_deref(), Some("Plate — SolidCraft (other)"));
+        assert!(title.update(Some("Plate"), false, "en", Some("other")).is_none());
+        assert_eq!(title.update(Some("Plate"), false, "en", None).as_deref(), Some("Plate — SolidCraft"));
+        assert_eq!(title.update(None, false, "en", Some("other")).as_deref(), Some("SolidCraft (other)"));
     }
 
     #[test]
@@ -8594,6 +8656,25 @@ mod tests {
         assert!(h.app.home.open);
     }
 
+    /// #31816: Ctrl+W on a drawing sheet closes the view shown, as on the model: the key used to
+    /// go to the sheet's own shortcuts and do nothing.
+    #[test]
+    fn ctrl_w_closes_the_sheet_shown() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.session.mark_saved();
+        h.frames(2);
+        let kinds = |h: &crate::scenario::Harness| views_info(&h.app, 0).iter().map(|(v, _)| format!("{:?}", v.kind)).collect::<Vec<_>>();
+        assert_eq!(kinds(&h), ["Model", "Sheet"], "the drawing opened as its sheet's view");
+        assert!(crate::drawing_workspace::active(&h.app), "the sheet is shown");
+        h.step(&json!({"key": "W", "cmd": true})).unwrap();
+        h.frames(2);
+        assert_eq!(kinds(&h), ["Model"], "the sheet's view closed");
+        assert_eq!((h.app.docs.count(), h.app.docs.closing), (1, None), "the design stays open");
+    }
+
     #[test]
     fn tabs_keep_their_own_design() {
         let mut a = app();
@@ -8817,7 +8898,10 @@ mod tests {
         let mut a = app();
         a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let first = a.session.document_id.clone();
-        a.run("doc.open", json!({"path": file, "new_tab": true})).unwrap();
+        let loaded = a.run("doc.open", json!({"path": file, "new_tab": true})).unwrap();
+        for key in ["already_open", "reloaded", "dirty"] {
+            assert!(loaded.get(key).is_none(), "{loaded}");
+        }
         assert_eq!((a.docs.count(), a.docs.active), (2, 1));
         assert_eq!(a.session.path.as_deref(), Some(file.as_str()));
         assert!((shown_volume(&mut a) - 125.0).abs() < 1e-6);
@@ -8829,6 +8913,20 @@ mod tests {
         let shown = a.run("doc.open", json!({"path": file, "new_tab": true})).unwrap();
         assert_eq!((a.docs.count(), a.docs.active), (2, 1), "{shown}");
         assert_eq!(shown["path"], json!(file));
+        assert_eq!(shown["already_open"], true, "{shown}");
+        assert_eq!(shown["reloaded"], false, "{shown}");
+        assert_eq!(shown["dirty"], false, "{shown}");
+
+        // Opening again after an unsaved change reports the two features in memory (#18781).
+        a.run("solid.box", json!({"length": 2, "width": 3, "height": 4, "corner": [10, 0, 0]})).unwrap();
+        let edited = a.session.doc.clone();
+        switch(&mut a, 0);
+        let reused = a.run("doc.open", json!({"path": file, "new_tab": true})).unwrap();
+        assert_eq!(reused["already_open"], true, "{reused}");
+        assert_eq!(reused["reloaded"], false, "{reused}");
+        assert_eq!(reused["dirty"], true, "{reused}");
+        assert_eq!(reused["features"], 2, "{reused}");
+        assert!(std::sync::Arc::ptr_eq(&edited, &a.session.doc));
         switch(&mut a, 0);
 
         let missing = dir.join("missing.solidcraft").to_string_lossy().into_owned();
@@ -9784,6 +9882,56 @@ mod tests {
         assert_eq!(a.docs.closing_busy, None, "no confirmation is asked");
         assert!(turn.load(std::sync::atomic::Ordering::Relaxed), "the turn goes on");
         assert_eq!(a.agent_chat.target_tab(), Some(main_tab), "in the tab shown");
+    }
+
+    /// `document.close` with `discard: true` closes a design with unsaved changes, behind the shown
+    /// one or shown, without a save prompt. It lifts that refusal only: a mismatched
+    /// `document_id`, an open save prompt and an Assistant call waiting on the tab still keep it
+    /// open with its changes, and the default still refuses.
+    #[test]
+    fn document_close_discard_drops_unsaved_changes_and_keeps_the_other_guards() {
+        let mut a = app();
+        a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let id_a = a.session.document_id.clone();
+        let mut b = solidcraft_engine_app::session();
+        b.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let id_b = b.document_id.clone();
+        open_tab_behind(&mut a, b).unwrap();
+        let tab_b = a.docs.slot(1).expect("background slot").tab;
+        assert!(dirty(&a, 0) && dirty(&a, 1));
+
+        for p in [json!({"document_id": id_b}), json!({"document_id": id_b, "discard": false})] {
+            let err = close_clean_tab(&mut a, tab_b, &p, None).unwrap_err();
+            assert!(err.contains("unsaved") && err.contains("discard: true"), "{p}: {err}");
+        }
+        let err = close_clean_tab(&mut a, tab_b, &json!({"document_id": id_a, "discard": true}), None).unwrap_err();
+        assert!(err.contains("nothing was closed"), "{err}");
+        a.docs.closing = Some(0);
+        assert!(close_clean_tab(&mut a, tab_b, &json!({"discard": true}), None).is_err(), "a save prompt is open");
+        assert!(close_clean(&mut a, &json!({"discard": true})).is_err(), "a save prompt is open");
+        a.docs.closing = None;
+        let (mut waiting, _reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
+        waiting.chat_turn = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        a.docs.slot_for_tab_mut(tab_b).unwrap().jobs.chat_jobs.held.push_back(waiting);
+        let err = close_clean_tab(&mut a, tab_b, &json!({"discard": true}), None).unwrap_err();
+        assert!(err.contains("`solid.box`"), "{err}");
+        a.docs.slot_for_tab_mut(tab_b).unwrap().jobs.chat_jobs.held.clear();
+        assert_eq!(a.docs.count(), 2);
+        assert!(dirty(&a, 0) && dirty(&a, 1), "nothing was thrown away");
+
+        let closed = close_clean_tab(&mut a, tab_b, &json!({"document_id": id_b, "discard": true}), None).unwrap();
+        assert_eq!(closed["closed_document_id"], id_b, "{closed}");
+        assert_eq!(closed["document_id"], id_a, "{closed}");
+        assert_eq!(a.docs.count(), 1);
+        assert!(a.docs.closing.is_none() && a.docs.closing_busy.is_none(), "no question was asked");
+        assert!(dirty(&a, 0), "the shown design keeps its changes");
+
+        // The shown design, the last one: a blank design takes its place.
+        let err = close_clean(&mut a, &json!({"document_id": id_a})).unwrap_err();
+        assert!(err.contains("unsaved"), "{err}");
+        let closed = close_clean(&mut a, &json!({"document_id": id_a, "discard": true})).unwrap();
+        assert_eq!(closed["closed_document_id"], id_a, "{closed}");
+        assert!(active_is_blank(&a) && a.docs.closing.is_none());
     }
 
     #[test]
