@@ -4036,7 +4036,7 @@ fn most_material(among: impl Iterator<Item = (usize, Rigid3)>, area: impl Fn(usi
 
 /// How far (as a share of the sheet's reach) a panel's place may lie off the flat's plane and
 /// still lie in it: a rounding of the places, which the maker computed alike.
-const IN_FLAT: f64 = 1e-9;
+pub(crate) const IN_FLAT: f64 = 1e-9;
 
 /// What the development of `sheet` lays its flat out from (see `solidcraft_feature_sheet_metal::develop`):
 /// the panel the flat was taken from (see [`made_flat`]), a roll's too, at the flat's origin; and

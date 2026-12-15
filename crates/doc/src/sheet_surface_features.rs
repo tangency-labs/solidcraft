@@ -3126,6 +3126,183 @@ impl SurfaceSheet {
         Some(out)
     }
 
+    /// The sheet of a body that a mirror joined to its own copy by `m` (see [`Self::copied`]):
+    /// this sheet with the copy's panels, joints and records beside its own, in one sheet whose
+    /// flat pattern holds both halves. A mirror across a plane square to the flat (a plane across
+    /// the sheet, as the mirror that completes half a part makes the other half) gives a copy whose
+    /// flat lies in this sheet's flat, facing its way; the copy's letters and press-in hardware
+    /// move into this sheet's flat. Every cut, recess, hole, bore and bead keeps its panel's chart,
+    /// so it comes with its panel; the copy's panels get new keys, and the records named by a panel
+    /// key follow. None for a copy whose flat lies elsewhere (a mirror across a plane along the
+    /// flat, which lays the copy over the sheet or beside it out of the flat), for a sheet that
+    /// already keeps a change its flat can't hold, and for a sheet with perforation fields (their
+    /// grids would have to run over both halves). The body is not built here: see
+    /// [`Self::build`].
+    pub fn doubled(&self, m: &crate::Mat) -> Option<SurfaceSheet> {
+        if self.altered_by.is_some() || !self.perforations.is_empty() || !self.perforation_joints.is_empty() {
+            return None;
+        }
+        let mut copy = self.copied(&self.body, m)?;
+        // The copy's flat plane must be this sheet's, facing its way, to the tolerance the flat's
+        // places are held to (see `flat_anchors`): a copy further off would not anchor in the
+        // doubled sheet's flat, and would be laid out beside it with a gap.
+        let onto = copy.flat.then(&self.flat.inverse());
+        let reach = self.sheet.panels.iter().map(|p| crate::sheet_surface_cuts::loop_box(&p.region.outer).size().len()).fold(1.0, f64::max);
+        if onto.z.dist(Vec3::Z) > crate::sheet_surface_convert::IN_FLAT || onto.shift.z.abs() > crate::sheet_surface_convert::IN_FLAT * reach {
+            return None;
+        }
+        let flat = |p: Vec2| {
+            let q = onto.point(Vec3::new(p.x, p.y, 0.0));
+            Vec2::new(q.x, q.y)
+        };
+        let in_flat = |r: &Region2| crate::sheet_surface_convert::rigid_region(r, flat);
+        let pn = self.sheet.panels.len();
+        let jn = self.sheet.joints.len();
+        // New keys for the copy's panels: the sheet's records are keyed by a panel's name, and a
+        // name names its panel's fact.
+        let mut fresh = std::collections::HashMap::new();
+        for panel in &copy.sheet.panels {
+            let mut name = format!("{}~mirror", panel.name);
+            while self.sheet.panels.iter().any(|p| p.name == name) || fresh.values().any(|v| *v == name) {
+                name.push('m');
+            }
+            fresh.insert(panel.name.clone(), name);
+        }
+        let key = |name: &str| fresh.get(name).cloned().unwrap_or_else(|| name.to_string());
+        let mut out = self.clone();
+        for panel in &mut copy.sheet.panels {
+            panel.name = key(&panel.name);
+        }
+        for joint in &mut copy.sheet.joints {
+            joint.a.panel += pn;
+            joint.b.panel += pn;
+        }
+        for corner in &mut copy.sheet.corners {
+            corner.joints = [corner.joints[0] + jn, corner.joints[1] + jn];
+        }
+        for cut in &mut copy.sheet.cuts {
+            cut.panel += pn;
+        }
+        out.sheet.panels.append(&mut copy.sheet.panels);
+        out.sheet.joints.append(&mut copy.sheet.joints);
+        out.sheet.corners.append(&mut copy.sheet.corners);
+        out.sheet.cuts.append(&mut copy.sheet.cuts);
+        out.places.append(&mut copy.places);
+        // Records kept by a panel's place among the sheet's panels.
+        for b in &mut copy.bores {
+            b.panel += pn;
+        }
+        out.bores.append(&mut copy.bores);
+        for bead in &mut copy.beads {
+            bead.panel += pn;
+        }
+        out.beads.append(&mut copy.beads);
+        for r in &mut copy.recesses {
+            r.panel += pn;
+        }
+        out.recesses.append(&mut copy.recesses);
+        for c in &mut copy.countersinks {
+            c.panel += pn;
+        }
+        out.countersinks.append(&mut copy.countersinks);
+        for l in &mut copy.loose {
+            l.panel += pn;
+        }
+        out.loose.append(&mut copy.loose);
+        // Records kept by a panel's key.
+        for h in &mut copy.holes {
+            h.panel = key(&h.panel);
+        }
+        out.holes.append(&mut copy.holes);
+        for c in &mut copy.sketch_curves {
+            c.0 = key(&c.0);
+        }
+        out.sketch_curves.append(&mut copy.sketch_curves);
+        for (name, boundary) in std::mem::take(&mut copy.converted_boundaries) {
+            out.converted_boundaries.insert(key(&name), boundary);
+        }
+        for (j, mut rip) in std::mem::take(&mut copy.converted_rips) {
+            rip.joint.a.panel += pn;
+            rip.joint.b.panel += pn;
+            out.converted_rips.insert(j + jn, rip);
+        }
+        // Records kept by a joint's or a bend's place among the sheet's joints.
+        for (j, relief, size, feature) in copy.corner_reliefs {
+            out.corner_reliefs.push((j + jn, relief, size, feature));
+        }
+        for (j, shape) in copy.bend_reliefs {
+            out.bend_reliefs.push((j + jn, shape));
+        }
+        for pair in copy.junctions {
+            out.junctions.push([pair[0] + jn, pair[1] + jn]);
+        }
+        for (j, end) in copy.kept_ends {
+            out.kept_ends.push((j + jn, end));
+        }
+        // What made each panel, by its key: the copy's bend's rim and the panel a fold was parted
+        // from named by their panel's new key too.
+        let rename_part = |part: &mut SheetPart, fresh: &std::collections::HashMap<String, String>| {
+            let names: Vec<&mut String> = match part {
+                SheetPart::Cap { panel, .. }
+                | SheetPart::Rim { panel, .. }
+                | SheetPart::Bend { panel, .. }
+                | SheetPart::BendEnd { panel, .. }
+                | SheetPart::Tab { panel, .. } => vec![panel],
+                SheetPart::Relief { panels } => panels.iter_mut().collect(),
+                _ => Vec::new(),
+            };
+            for name in names {
+                if let Some(new) = fresh.get(name.as_str()) {
+                    *name = new.clone();
+                }
+            }
+        };
+        use crate::sheet_surface_convert::PanelMade;
+        for (name, made) in &mut copy.recipes {
+            *name = key(name);
+            match made {
+                PanelMade::Bend { on: Some(part), .. } => rename_part(part, &fresh),
+                PanelMade::Fold { from, .. } => *from = key(from),
+                _ => {}
+            }
+        }
+        out.recipes.append(&mut copy.recipes);
+        // The copy's flat records, in this sheet's flat.
+        out.labels.extend(copy.labels.iter().map(in_flat));
+        for h in &mut copy.hardware {
+            h.center = flat(h.center);
+        }
+        out.hardware.append(&mut copy.hardware);
+        // The halves' panels are not jointed to each other, so `refuse_overlaps` does not hold
+        // them apart: the flat joins the sheet's pieces with a union, and material the copy lays
+        // over the sheet's own would have the shared area counted once, leaving the blank short
+        // of what one half needs. Refused then, as a mirror the flat has no room for.
+        if out.copy_overlaps_in_flat(self) {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Whether the copy's flat lies over the sheet's own (see [`Self::doubled`]): the flat joins
+    /// the sheet's pieces with a union, and the two halves are not jointed to each other, so
+    /// material the copy lays over the sheet's own would have the shared area counted once,
+    /// leaving the blank short of what one half needs. The doubled sheet's flat covers the sheet's
+    /// own twice when the copy lies clear of it; less than that where the two overlap. (Panels
+    /// that meet along an edge share no area, and the sheet's own overlaps are in both flats.)
+    fn copy_overlaps_in_flat(&self, before: &SurfaceSheet) -> bool {
+        /// The area of a sheet's flat: its pieces joined as the flat pattern joins them.
+        fn flat_area(sheet: &SurfaceSheet) -> Option<f64> {
+            let dev = sheet.develop().ok()?;
+            let mut work = crate::sheet::FlatWork::new();
+            let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut work).ok()?;
+            let joined = crate::sheet_surface::join_pieces(&pieces.geometry, &mut work).ok()?;
+            let of = |l: &Loop2| crate::kernel::affine::loop_signed_area(l).map_or(0.0, |s| s.value.abs());
+            Some(joined.iter().map(|r| of(&r.outer) - r.holes.iter().map(of).sum::<f64>()).sum())
+        }
+        let (Some(one), Some(both)) = (flat_area(before), flat_area(self)) else { return false };
+        both < 2.0 * one - 1e-6 * (2.0 * one).max(1.0)
+    }
+
     /// Every chart and the flat turned over (u → −u), with the parts as the turned sheet's own
     /// build reports them: see [`Self::copied`].
     fn turn_charts_over(&mut self) {

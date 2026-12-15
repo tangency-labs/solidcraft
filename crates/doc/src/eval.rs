@@ -4139,6 +4139,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // And those predating modelled thread records on the copies.
         "body-copy-modelled-threads".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Mirror { bodies, combine: true, .. } if !bodies.is_empty()) {
+        // A sheet metal body joined to its own mirror used to keep the joined solid and refuse the
+        // flat pattern (#32967); the sheet now holds both halves, and the flat pattern, the DXF
+        // and the bend table are written. Every combined mirror of named bodies rebuilds once: the
+        // document does not say which bodies are sheets, and a mirror of solids rebuilds to the
+        // same body.
+        "mirror-sheet-flat-32967".hash(&mut h);
+    }
     if let FeatureKind::Pattern { features, bodies, pattern: PatternKind::Path { .. }, .. } = &f.kind
         && bodies.is_empty()
         && !features.is_empty()
@@ -23419,6 +23427,27 @@ fn scale_sheet_holes(st: &mut ModelState, bodies: &[crate::BodyName], m: &crate:
     }
 }
 
+/// `sheet` with the mirror `m`'s copy of its body beside it (see [`SurfaceSheet::doubled`]),
+/// where the sheet's build of it is the body the mirror `joined`: its volume and centroid alike
+/// to the millionth of its size. (Its area is not: the two halves touch where the mirror's plane
+/// cut them, and the join takes their facing walls away while the sheet keeps each half's own, a
+/// wall that is no face of the joined body.) None otherwise, so a mirror the sheet can't hold
+/// stays refused as before.
+///
+/// Only the sheet is doubled: the model body stays the joined solid, as the mirror made it, so
+/// what is built on it after (a fillet along the seam, a cut across it, an export) sees the same
+/// body it always did. The sheet is the model's own, and its flat pattern reads both halves.
+fn doubled_sheet(sheet: &crate::SurfaceSheet, joined: &Body, m: &crate::Mat) -> Option<crate::SurfaceSheet> {
+    let mut doubled = sheet.doubled(m)?;
+    let built = doubled.build().ok()?;
+    let (a, b) = (solidcraft_kernel::measure_mass(&built).ok()?, solidcraft_kernel::measure_mass(joined).ok()?);
+    let far = b.bbox.size().len().max(1.0);
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-6 * y.abs().max(1.0);
+    let at = |p: Vec3, q: Vec3| p.dist(q) <= 1e-6 * far;
+    (near(a.volume, b.volume) && a.centroid.dist(b.centroid) <= 1e-6 * far && at(a.bbox.min, b.bbox.min) && at(a.bbox.max, b.bbox.max))
+        .then_some(doubled)
+}
+
 /// Whether scaling a body about `origin` by effective factors `eff` leaves `t` unmoved and
 /// unscaled within exact tolerance (sub-nanometre on its axis endpoints and diameter).
 fn scale_keeps_thread(t: &ThreadInfo, origin: Vec3, eff: [f64; 3]) -> bool {
@@ -33289,6 +33318,18 @@ fn eval_feature_kind(
                             copy_modelled_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
                             st.threads.extend(threads);
                             let mut outputs = vec![p.mb.name.clone()];
+                            // A sheet metal body joined to its own mirror: where the copy lies in
+                            // the sheet's flat, the sheet holds both halves (see
+                            // `SurfaceSheet::doubled`). The body stays the joined solid; only the
+                            // sheet record grows.
+                            let doubled = if parts.len() == 1 {
+                                st.surface_sheets
+                                    .iter()
+                                    .position(|s| s.body == p.mb.name)
+                                    .and_then(|i| doubled_sheet(st.surface_sheets.get(i)?, &parts[0].0, &p.own).map(|s| (i, s)))
+                            } else {
+                                None
+                            };
                             for (k, (piece, lineage)) in parts.into_iter().enumerate() {
                                 if k == 0 {
                                     if let Some(slot) = st.bodies.get_mut(p.index) {
@@ -33304,6 +33345,9 @@ fn eval_feature_kind(
                                     st.bodies.push(body);
                                     output += 1;
                                 }
+                            }
+                            if let Some((i, sheet)) = doubled {
+                                st.surface_sheets.set(i, sheet);
                             }
                             joined_threads(st, std::slice::from_ref(&p.mb.name), &outputs)?;
                         }
@@ -33345,6 +33389,15 @@ fn eval_feature_kind(
                     copy_modelled_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
                     st.threads.extend(threads);
                     let mut outputs = vec![mb.name.clone()];
+                    // The same doubling as a unique target's mirror (see above).
+                    let doubled = if pieces.len() == 1 {
+                        st.surface_sheets
+                            .iter()
+                            .position(|s| s.body == mb.name)
+                            .and_then(|i| doubled_sheet(st.surface_sheets.get(i)?, &pieces[0], &p.own).map(|s| (i, s)))
+                    } else {
+                        None
+                    };
                     for (k, (piece, lineage)) in pieces.into_iter().zip(lineages).enumerate() {
                         if k == 0 {
                             if let Some(slot) = st.bodies.get_mut(p.index) {
@@ -33360,6 +33413,9 @@ fn eval_feature_kind(
                             st.bodies.push(body);
                             output += 1;
                         }
+                    }
+                    if let Some((i, sheet)) = doubled {
+                        st.surface_sheets.set(i, sheet);
                     }
                     joined_threads(st, std::slice::from_ref(&mb.name), &outputs)?;
                     // Only after the union names each record's output body can a reflected copy be matched to the record it lands on.
