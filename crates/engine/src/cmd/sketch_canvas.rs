@@ -924,6 +924,40 @@ mod tests {
         assert_eq!(by_name.is_ok(), marked.is_ok(), "marked: {marked:?}, found by name: {by_name:?}");
     }
 
+    #[test]
+    fn deleting_a_component_takes_its_images_and_decals() {
+        let mut s = Session::new(solidcraft_doc::Document::default());
+        s.execute("canvas.insert", &json!({"path": png(40, 20), "name": "Plan"})).unwrap();
+        s.execute("solid.box", &json!({"width": 40, "length": 30, "height": 10})).unwrap();
+        s.execute("component.from_bodies", &json!({"bodies": ["Body1"]})).unwrap();
+        let part = s.doc.components.last().unwrap().id;
+        s.execute("component.activate", &json!({"component": part})).unwrap();
+        s.execute("canvas.decal", &json!({"path": png(40, 20), "face": [20, 15, 10], "name": "Label", "width": 20})).unwrap();
+        s.execute("canvas.insert", &json!({"path": png(40, 20), "name": "Locked"})).unwrap();
+        s.execute("canvas.edit", &json!({"canvas": "Locked", "locked": true})).unwrap();
+        s.execute("component.create", &json!({"name": "Inner"})).unwrap();
+        s.execute("canvas.insert", &json!({"path": png(40, 20), "name": "Nested"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let names = |s: &Session| s.doc.canvases.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&s), ["Plan", "Label", "Locked", "Nested"]);
+
+        s.execute("component.delete", &json!({"component": part})).unwrap();
+        assert_eq!(names(&s), ["Plan"]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(names(&s), ["Plan", "Label", "Locked", "Nested"]);
+
+        // Selected together with their component, in the Browser or by a box.
+        let id = |s: &Session, name: &str| s.doc.canvases.iter().find(|c| c.name == name).unwrap().id;
+        for picked in [json!([id(&s, "Label"), "Locked"]), json!([id(&s, "Label"), id(&s, "Plan")])] {
+            let with_plan = picked[1] != "Locked";
+            s.execute("selection.delete", &json!({"components": [part], "canvases": picked})).unwrap();
+            assert_eq!(names(&s), if with_plan { vec![] } else { vec!["Plan".to_string()] });
+            assert!(s.doc.components.iter().all(|c| c.id != part));
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(names(&s), ["Plan", "Label", "Locked", "Nested"]);
+        }
+    }
+
     /// Renaming a body keeps the canvases and decals on its faces, through undo, redo and
     /// reopening; they go on following the face under the new name.
     #[test]
