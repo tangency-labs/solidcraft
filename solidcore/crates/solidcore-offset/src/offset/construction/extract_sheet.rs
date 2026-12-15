@@ -18,10 +18,14 @@
 //! sheet does. Either failing refuses, naming the face
 //! ([`OffsetFailure::SheetFaceVanishes`]); every face failing refuses as
 //! [`OffsetFailure::SheetOffsetEmpty`]. A body is never built without a face that was picked.
+//! Two such faces are refused before S3, which cannot cut them: a sheet S1 found turned inside
+//! out, and a face whose neighbours' mitres meet past one of its edges (that edge of its sheet
+//! runs back against its input edge, the face's loop folding over itself).
 //!
 //! **Not joined.** Where Stage S2 cannot build or certify `Σ` closed (a gap its closedness
-//! check finds, or a step of its own failing as the kernel's fault), the faces are not joined:
-//! [`OffsetFailure::SheetNotJoined`] names what S2 found and the input face and edge beside it.
+//! check finds, or a step of its own failing as the kernel's fault), or S3, S4 or the
+//! extraction fail as the kernel's fault, the faces are not joined:
+//! [`OffsetFailure::SheetNotJoined`] names what was found and the input face and edge beside it.
 //! The kernel's caller moves those faces apart (each on its own offset, as corners "apart"
 //! moves them) and says so, never silently; no refusal is made of input the face-by-face offset
 //! builds.
@@ -60,8 +64,8 @@ use super::extract::{
 };
 use super::labels::{label_arrangement, LabelledArrangement};
 use super::mitres::{
-    assemble_raw_offset_surface, ClosednessDefect, MitreEdgeId, OffsetSpec, RawOffsetSurface,
-    SheetId, SheetRole, SheetSide,
+    assemble_raw_offset_surface, ClosednessDefect, MitreEdgeId, MitreVertexId, OffsetSpec,
+    RawOffsetSurface, SheetId, SheetRole, SheetSide, VertexProvenance,
 };
 
 const OP: &str = "offset::construction::extract_sheet";
@@ -163,8 +167,9 @@ fn closed_beside_open(brep: &Brep) -> Result<Option<FaceId>> {
 /// model tolerance of zero (the two sides of the thicken would not part);
 /// [`OffsetFailure::SheetNonManifold`] for an edge three or more faces share;
 /// [`OffsetFailure::SheetClosedBesideOpen`] for a closed set of the faces beside an open sheet;
-/// [`OffsetFailure::SheetNotJoined`] where S2 cannot close the boundary the offset is cut from
-/// (what it found and where named; the caller moves the faces apart instead, saying so);
+/// [`OffsetFailure::SheetNotJoined`] where S2 cannot close the boundary the offset is cut from,
+/// or a later step fails as the kernel's fault (what was found and where named; the caller
+/// moves the faces apart instead, saying so);
 /// [`OffsetFailure::SheetFaceVanishes`] or [`OffsetFailure::SheetOffsetEmpty`] as
 /// [`extract_sheet`] (an empty material is the latter); the construction's refusals
 /// (`Folds`, `Collapses`, `NotCertified`, ...) and kernel errors.
@@ -212,8 +217,10 @@ pub fn construct_offset_sheet(
 
 /// S1 to S4 of `spec` on `source`, then [`extract_sheet`] at `distance`. Where S2 cannot
 /// close `Σ` (its closedness report has a defect, or a step of its own fails as the kernel's
-/// fault), [`OffsetFailure::SheetNotJoined`] says what it found and where: the faces are not
-/// joined, and a caller moves them apart instead (#32027's fallback), never without saying so.
+/// fault), or S3, S4 or the extraction fail as the kernel's fault ([`not_joined`]),
+/// [`OffsetFailure::SheetNotJoined`] says what was found and where: the faces are not joined,
+/// and a caller moves them apart instead (#32027's fallback), never without saying so. A face
+/// S3 cannot cut (turned inside out, or trimmed past an edge) is refused first, by name.
 fn thicken_and_extract(
     k: &mut Kernel,
     source: &mut Brep,
@@ -224,28 +231,8 @@ fn thicken_and_extract(
     // S2's refusals of the input (a face that folds, a face not certified, ...) and a
     // cancellation stay as they are; any other failure of S2 is its own limit, which the
     // faces are moved apart for, said (the location best-effort: it only names the place)
-    let raw = match assemble_raw_offset_surface(k, source, spec, &options.mitre) {
-        Ok(raw) => raw,
-        Err(e @ SolidError::Cancelled { .. }) => return Err(e),
-        Err(e) if e.offset_failure().is_some_and(|o| !o.is_defect()) => return Err(e),
-        Err(e) => {
-            let (face, edge) = match e.entity() {
-                Some(EntityRef::Face(f)) => (Some(f), None),
-                Some(EntityRef::Edge(x)) => (
-                    edge::faces(source, x, None)
-                        .ok()
-                        .and_then(|on| on.first().copied()),
-                    Some(x),
-                ),
-                _ => (None, None),
-            };
-            let defect = match e.offset_failure() {
-                Some(OffsetFailure::Defect { why }) => *why,
-                _ => "a step of the construction failed",
-            };
-            return Err(failed(OffsetFailure::SheetNotJoined { defect, face, edge }));
-        }
-    };
+    let raw = assemble_raw_offset_surface(k, source, spec, &options.mitre)
+        .map_err(|e| not_joined(Some(&*source), e))?;
     // A face whose `d`-side sheet S1 found turned inside out (past its centre of curvature)
     // keeps no piece: (ii) refuses every piece of that sheet, and (i) the face without one.
     // So it is refused here, as `extract_sheet` would refuse it, before S3 cuts the sheet up.
@@ -260,7 +247,12 @@ fn thicken_and_extract(
             }));
         }
     }
-    let report = raw.verify_closed(k)?;
+    // A face whose neighbours' mitres meet past one of its edges is trimmed away there: its
+    // loop runs back over itself, which S3 cannot cut. Refused naming it, as (i) refuses it.
+    if let Some(face) = face_trimmed_past_an_edge(source, &raw, distance)? {
+        return Err(failed(OffsetFailure::SheetFaceVanishes { face, distance }));
+    }
+    let report = raw.verify_closed(k).map_err(|e| not_joined(None, e))?;
     if let Some(defect) = report.defects.first() {
         let (face, edge) = defect_place(source, &raw, defect).unwrap_or((None, None));
         return Err(failed(OffsetFailure::SheetNotJoined {
@@ -269,8 +261,13 @@ fn thicken_and_extract(
             edge,
         }));
     }
-    let arrangement = build_arrangement(k, None, &raw, &options.arrangement)?;
-    let labelled = label_arrangement(k, &arrangement, Some(&raw), spec)?;
+    // S3 and S4 are the construction's own steps too: what they cannot do is its limit, said
+    // as not joined, never as a bare kernel error; the extraction's refusals stay as they are.
+    // (Their entities are the arrangement's, not the input's: no place is named.)
+    let arrangement =
+        build_arrangement(k, None, &raw, &options.arrangement).map_err(|e| not_joined(None, e))?;
+    let labelled =
+        label_arrangement(k, &arrangement, Some(&raw), spec).map_err(|e| not_joined(None, e))?;
     extract_sheet(
         k,
         source,
@@ -280,6 +277,82 @@ fn thicken_and_extract(
         distance,
         &options.extract,
     )
+    .map_err(|e| not_joined(None, e))
+}
+
+/// A failure `e` of a step of the joined construction as [`OffsetFailure::SheetNotJoined`]:
+/// what it found (a defect's own words, else "a step of the construction failed") and, given
+/// the `source` its entities name (S2's), where, best-effort. A cancellation and a refusal of
+/// the input (an offset failure that is not a defect: a face that folds, one that vanishes,
+/// ...) stay as they are.
+fn not_joined(source: Option<&Brep>, e: SolidError) -> SolidError {
+    if matches!(e, SolidError::Cancelled { .. })
+        || e.offset_failure().is_some_and(|o| !o.is_defect())
+    {
+        return e;
+    }
+    let (face, edge) = match (source, e.entity()) {
+        (Some(_), Some(EntityRef::Face(f))) => (Some(f), None),
+        (Some(source), Some(EntityRef::Edge(x))) => (
+            edge::faces(source, x, None)
+                .ok()
+                .and_then(|on| on.first().copied()),
+            Some(x),
+        ),
+        _ => (None, None),
+    };
+    let defect = match e.offset_failure() {
+        Some(OffsetFailure::Defect { why }) => *why,
+        _ => "a step of the construction failed",
+    };
+    failed(OffsetFailure::SheetNotJoined { defect, face, edge })
+}
+
+/// The first face of `source` whose `d`-side offset sheet (the thicken from `0` to
+/// `distance`) has an edge turned over: an edge between the images of two input vertices
+/// whose chord runs against the chord between those vertices. Its neighbours' mitres have met
+/// past that edge, so the face is trimmed away there (an inward offset past a narrow face,
+/// the L's short leg moved in past `a tan(θ/2)`). Edges whose ends come from one input
+/// vertex (a mitre's rulings, a closed edge's seam) say nothing and are skipped.
+///
+/// # Errors
+///
+/// Kernel topology errors (an input vertex not in `source`).
+fn face_trimmed_past_an_edge(
+    source: &Brep,
+    raw: &RawOffsetSurface,
+    distance: f64,
+) -> Result<Option<FaceId>> {
+    let input_vertex =
+        |v: MitreVertexId| match raw.vertices.get(v.0).map(|m| (m.provenance, m.point)) {
+            Some((VertexProvenance::InputVertex(of) | VertexProvenance::StepCorner(of), at)) => {
+                Some((of, at))
+            }
+            _ => None,
+        };
+    for sheet in &raw.sheets {
+        let Some((face, _)) = d_side_source(raw, sheet.id, distance) else {
+            continue;
+        };
+        for oe in sheet.loops.iter().flat_map(|l| &l.edges) {
+            let Some(e) = raw.edges.get(oe.edge.0) else {
+                continue;
+            };
+            let (Some((va, pa)), Some((vb, pb))) = (input_vertex(e.start), input_vertex(e.end))
+            else {
+                continue;
+            };
+            if va == vb {
+                continue;
+            }
+            let chord = pb - pa;
+            let along = source.vertex(vb)?.point - source.vertex(va)?.point;
+            if chord.length() > raw.tolerance.max(e.tolerance) && chord.dot(along) < 0.0 {
+                return Ok(Some(face));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The kind of an S2 closedness defect, as the joined offset names it
@@ -420,6 +493,11 @@ fn d_side_pieces(
         let mut source = None;
         let mut agrees = None;
         for &(sid, sign) in &piece.sources_sigma {
+            // the part of a hole past its sheet's outer loop (a hole beside a mitre that trims
+            // the face short of it) is no part of the sheet: the face is trimmed away there
+            if piece.sheet_winding(sid) != 1 {
+                continue;
+            }
             if let Some((f, turned)) = d_side_source(raw, sid, distance) {
                 source = Some(f);
                 if sign == outward && !turned {

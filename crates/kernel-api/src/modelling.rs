@@ -239,10 +239,11 @@ pub struct OffsetKeptApart {
     /// The picked faces moved apart, by index in the body's face order.
     pub faces: Vec<usize>,
     /// What the joined construction found, in its own words: a gap's kind (`CurveOffSheet`,
-    /// `EndpointMismatch`, ...) or those of a step of it that failed. The note's text says it
-    /// in the user's.
+    /// `EndpointMismatch`, ...), those of a step of it that failed, or `SheetFaceVanishes` (a
+    /// face its neighbours' offsets trim away). The note's text says it in the user's.
     pub defect: String,
-    /// A face of the body beside the gap, where the construction names one.
+    /// A face of the body beside the gap (the face trimmed away), where the construction names
+    /// one.
     pub face: Option<usize>,
     /// The body's edge at the gap, where the construction names one.
     pub edge: Option<usize>,
@@ -251,6 +252,13 @@ pub struct OffsetKeptApart {
 impl std::fmt::Display for OffsetKeptApart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let faces: Vec<String> = self.faces.iter().map(ToString::to_string).collect();
+        if self.defect == "SheetFaceVanishes" {
+            write!(f, "faces {} kept apart: joined, ", faces.join(", "))?;
+            return match self.face {
+                Some(face) => write!(f, "the offset of face {face} would be trimmed away by its neighbours'"),
+                None => write!(f, "the offset of a face would be trimmed away by its neighbours'"),
+            };
+        }
         write!(f, "faces {} kept apart: the joined offset could not be closed", faces.join(", "))?;
         match (self.face, self.edge) {
             (Some(face), Some(edge)) => write!(f, " at edge {edge} of face {face}")?,

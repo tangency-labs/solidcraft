@@ -259,9 +259,10 @@ mod tests {
     }
 
     /// Rows 2, 3 and 14: at 45° and 135° each leg grows or shrinks by d cot(θ/2); at 45° moved
-    /// in by 20, leg a is 1.7157 long; by 21 it would vanish, refused naming it.
+    /// in by 20, leg a is 1.7157 long; by 21 it would vanish: the faces move apart, as 0.65.0
+    /// moves them, with a note naming it.
     #[test]
-    fn extended_corners_extend_and_trim_at_other_angles_and_refuse_a_vanishing_face() {
+    fn extended_corners_extend_and_trim_at_other_angles_and_keep_a_vanishing_face_apart() {
         let cot = |deg: f64| 1.0 / (deg.to_radians() / 2.0).det_tan();
         for (theta, d) in [(45.0, 5.0), (45.0, -5.0), (135.0, 5.0), (135.0, -5.0), (45.0, -20.0)] {
             let out = offset_surface_with(&l_sheet(theta), &[0, 1], d, 0.01, OffsetCorners::Extended).unwrap().0;
@@ -271,8 +272,14 @@ mod tests {
         }
         let l = l_sheet(45.0);
         let leg_a = face_at(&l, Vec3::new(10.0, 10.0, 20.0));
-        let e = offset_surface_with(&l, &[0, 1], -21.0, 0.01, OffsetCorners::Extended).unwrap_err().to_string();
-        assert!(e.contains(&format!("face {leg_a} by")) && e.contains("trimmed away") && e.contains("corners \"apart\""), "{e}");
+        let (out, notes) = offset_surface_with(&l, &[0, 1], -21.0, 0.01, OffsetCorners::Extended).unwrap();
+        let apart = offset_surface_with(&l, &[0, 1], -21.0, 0.01, OffsetCorners::Apart).unwrap().0;
+        assert_eq!(format!("{:?}", out.record()), format!("{:?}", apart.record()));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(
+            notes.first().map(ToString::to_string).as_deref(),
+            Some(format!("faces 0, 1 kept apart: joined, the offset of face {leg_a} would be trimmed away by its neighbours'").as_str())
+        );
     }
 
     /// Rows 7, 8, 10 and 25: a single face, and faces meeting smoothly (a tangent arc; a turn of

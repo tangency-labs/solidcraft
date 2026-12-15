@@ -5301,6 +5301,7 @@ fn s4_walls_touch_rig_4711_and_non_manifold_vertex() {
             mult_sigma: if rev { -1 } else { 1 },
             sources_b: Vec::new(),
             sources_sigma: Vec::new(),
+            sigma_winding: Vec::new(),
         });
         cells[pc.0].boundary_pieces.push(pid);
         cells[nc.0].boundary_pieces.push(pid);
@@ -6904,7 +6905,7 @@ fn s6_sheet_block_top_and_side_meet_at_their_mitre() {
 /// Rows 5 to 5‴: all of a block's faces take the same route (the thicken of a closed set has
 /// no walls; its d side is the offset shell, a solid): the cube 100 by +5 is [-5, 105]³
 /// (72600, 1331000), by -5 [5, 95]³ (48600, 729000); the probe block 100 × 60 × 20 by +5
-/// 26200 / 231000, by -5 11800 / 45000. By -10 and -30 every face is trimmed away.
+/// 26200 / 231000, by -5 11800 / 45000. By -10 and -30 a mitre line collapses in S2: not joined.
 #[test]
 fn s6_sheet_a_closed_set_offsets_to_its_offset_solid() {
     use solidcore::math::Point3;
@@ -6940,25 +6941,20 @@ fn s6_sheet_a_closed_set_offsets_to_its_offset_solid() {
             "{what}: volume {got} vs {vol}"
         );
     }
-    // By -10 the block's 20 high sides close to nothing, a mitre line collapsing in S2: the
-    // faces are not joined (`SheetNotJoined`, the collapse named), which the kernel's caller
-    // moves apart, saying so. By -30 nothing is left.
-    let mut k = Kernel::default();
-    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 60.0, 20.0).unwrap();
-    b.refresh_cached_topology();
-    let e = s6_offset(&mut k, &mut b, -10.0).unwrap_err();
-    assert!(
-        matches!(e.offset_failure(), Some(OffsetFailure::SheetNotJoined { defect, .. }) if defect.contains("collapsed")),
-        "block by -10: {e:?}"
-    );
-    let mut k = Kernel::default();
-    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 60.0, 20.0).unwrap();
-    b.refresh_cached_topology();
-    let e = s6_offset(&mut k, &mut b, -30.0).unwrap_err();
-    assert!(
-        matches!(e.offset_failure(), Some(OffsetFailure::SheetOffsetEmpty { distance }) if *distance == -30.0),
-        "block by -30: {e:?}"
-    );
+    // By -10 the block's 20 high sides close to nothing, and by -30 every face does: a mitre
+    // line collapses in S2 either way, so the faces are not joined (`SheetNotJoined`, the
+    // collapse named), which the kernel's caller moves apart, saying so. One rule for every
+    // S2 defect: the caller gives 0.65.0's body, kept apart, with a note.
+    for d in [-10.0, -30.0] {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 60.0, 20.0).unwrap();
+        b.refresh_cached_topology();
+        let e = s6_offset(&mut k, &mut b, d).unwrap_err();
+        assert!(
+            matches!(e.offset_failure(), Some(OffsetFailure::SheetNotJoined { defect, .. }) if defect.contains("collapsed")),
+            "block by {d}: {e:?}"
+        );
+    }
 }
 
 /// Rows 6 to 6″ and 19: an open block (no top) offset out by 5 keeps one sheet of 5 faces and

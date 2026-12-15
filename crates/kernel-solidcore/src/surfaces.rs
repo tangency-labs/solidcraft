@@ -3029,8 +3029,9 @@ mod imp {
     }
 
     /// SMLib's refusal `e` of a joined sheet offset when it is the construction's
-    /// `SheetNotJoined` (it could not close the joined offset): what it found and where, in the
-    /// body's numbering, as the note the caller gives with the faces moved apart.
+    /// `SheetNotJoined` (it could not close the joined offset) or `SheetFaceVanishes` (a face its
+    /// neighbours' offsets trim away, which moved on its own is all there): what it found and
+    /// where, in the body's numbering, as the note the caller gives with the faces moved apart.
     fn kept_apart(
         e: &solidcraft_smlib::Error,
         order: Option<&solidcraft_smlib::history::Order>,
@@ -3049,15 +3050,23 @@ mod imp {
                 face: face.and_then(|f| body_face(order, one, picked, f)),
                 edge: edge.and_then(|x| body_edge(order, one, x)),
             }),
+            // a face its neighbours' offsets trim away: moved on its own it is all there, as
+            // 0.65.0 builds it, so the faces move apart and the note names it
+            Ops::OffsetRefused { face, why: Why::SheetFaceVanishes { .. } } => Some(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: "SheetFaceVanishes".to_owned(),
+                face: face.and_then(|f| body_face(order, one, picked, f)),
+                edge: None,
+            }),
             _ => None,
         }
     }
 
     /// SMLib's refusal of a joined sheet offset by `d` (of the faces `picked` of a body, as the
     /// record `one` holds them, in SMLib's numbering `order`), in the feature's words where it is
-    /// the joined offset's own: a face trimmed away by its neighbours (named by its index in the
-    /// body), every face trimmed away, an edge three faces share (named likewise). Anything else
-    /// as a face's own offset words it ([`offset_refused`]).
+    /// the joined offset's own: every face trimmed away, an edge three faces share (named by its
+    /// index in the body), a closed set beside an open sheet. Anything else as a face's own
+    /// offset words it ([`offset_refused`]). (A face trimmed away moves apart: [`kept_apart`].)
     fn joined_refused(
         d: f64,
         e: solidcraft_smlib::Error,
@@ -3075,17 +3084,6 @@ mod imp {
             _ => None,
         };
         let words = match refusal {
-            Some(Ops::OffsetRefused { face: Some(f), why: Why::SheetFaceVanishes { .. } }) => Some(format!(
-                "offset: the offset of face {} by {} mm is trimmed away by its neighbours' offsets across their sharp edges, so nothing of it would be left; \
-                 use a smaller distance, or corners \"apart\" to move each face on its own",
-                face(*f),
-                mm(d)
-            )),
-            Some(Ops::OffsetRefused { face: None, why: Why::SheetFaceVanishes { .. } }) => Some(format!(
-                "offset: the offset of a face by {} mm is trimmed away by its neighbours' offsets across their sharp edges, so nothing of it would be left; \
-                 use a smaller distance, or corners \"apart\" to move each face on its own",
-                mm(d)
-            )),
             Some(Ops::OffsetRefused { why: Why::SheetOffsetEmpty { .. }, .. }) => Some(format!(
                 "offset: every face's offset by {} mm is trimmed away by its neighbours', so nothing would be left; use a smaller distance",
                 mm(d)
