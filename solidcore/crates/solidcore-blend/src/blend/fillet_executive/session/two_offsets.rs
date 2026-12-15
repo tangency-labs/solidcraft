@@ -1440,11 +1440,12 @@ impl FilletSession<'_> {
                         // No chamfer of these sizes on the exact section (the angle's line
                         // misses the other face, the distances fold on the faces' curves, the
                         // chord does not fit, the offsets' setbacks on the straight section
-                        // fold at this wedge), so the size is measured on the straight section:
-                        // the exact section refuses a chamfer the straight section builds only
-                        // where a face is in the way of the one asked
-                        // (`chamfer_section::blocked_by`) and the one built would land on that
-                        // face all the same, at another size than the one asked.
+                        // fold at this wedge). Where no face is in the way of the one asked
+                        // (`chamfer_section::blocked_by`), it is refused: the straight
+                        // section's chamfer would be another size. Where a face is in the way,
+                        // it is refused if the straight section's would land on that face all
+                        // the same, at another size than the one asked; otherwise the size is
+                        // measured on the straight section, as before.
                         match chamfer_section::offsets(wedge, bends, size)? {
                             chamfer_section::Section::Fits(along_first) => {
                                 let r = if on_second {
@@ -1461,9 +1462,20 @@ impl FilletSession<'_> {
                                 Some((c, along_first))
                             }
                             chamfer_section::Section::NoChamfer(_) => {
-                                let landing = chamfer_section::blocked_by(wedge, bends, size)
-                                    .zip(asked.offsets().ok())
-                                    .and_then(|(on, r)| {
+                                let blocked = chamfer_section::blocked_by(wedge, bends, size);
+                                // No face is in the way: the section is exact, and it has no
+                                // chamfer of these sizes, so the straight section's would be
+                                // another size than the one asked, built without a word.
+                                // Refused instead, unless made as before (designs saved before
+                                // it, `set_chamfers_as_before`), which measure the sizes on the
+                                // straight section.
+                                let as_before =
+                                    self.objects.measure == super::ChamferMeasure::AsBefore;
+                                if blocked.is_none() && !as_before {
+                                    return Err(size_invalid(id));
+                                }
+                                let landing =
+                                    blocked.zip(asked.offsets().ok()).and_then(|(on, r)| {
                                         let foot =
                                             chamfer_section::foot_of_offsets(wedge, bends, r, on)?;
                                         Some((on, foot))

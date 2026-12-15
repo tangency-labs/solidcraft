@@ -3850,9 +3850,12 @@ impl<'target> FilletSession<'target> {
 
     /// Whether chamfers are made as designs saved before their sizes were measured exactly were
     /// built (`on`): a knife edge's chamfer is the chord between the contacts of the ball of
-    /// radius its distance, equal distances only. Off (the default), the sizes asked: a knife
-    /// edge's distances are measured along its faces from the edge, as on any other edge
-    /// ([`crate::blend::chamfer_section::knife`]). Set it before preparing the chamfers.
+    /// radius its distance, equal distances only; and sizes the exact section across a curved
+    /// face has no chamfer for, with no face in the way, are measured on the straight section
+    /// (another size). Off (the default), the sizes asked: a knife edge's distances are measured
+    /// along its faces from the edge, as on any other edge
+    /// ([`crate::blend::chamfer_section::knife`]), and sizes with no chamfer are refused. Set it
+    /// before preparing the chamfers.
     pub fn set_chamfers_as_before(&mut self, on: bool) {
         self.objects.measure = if on {
             ChamferMeasure::AsBefore

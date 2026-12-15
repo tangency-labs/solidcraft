@@ -4446,10 +4446,12 @@ impl FilletOverflow {
 pub enum ChamferMeasure {
     /// The sizes asked: at a knife edge (two faces tangent along it, folded back on each other)
     /// each distance is the straight line from the edge to its foot on its face, in the plane
-    /// square to the edge, as on any other edge. What a new chamfer gets.
+    /// square to the edge, as on any other edge; sizes with no chamfer on a curved face's exact
+    /// section are refused, never built at another size. What a new chamfer gets.
     Exact,
     /// As chamfers were built before: at a knife edge, equal distances only, the chord between
-    /// the contacts of the ball of radius the distance.
+    /// the contacts of the ball of radius the distance; and sizes a curved face's exact section
+    /// has no chamfer for measured on the straight section instead (another size), not refused.
     AsBefore,
 }
 

@@ -26384,3 +26384,68 @@ fn a_knife_edges_chamfer_distances_are_along_its_faces() {
         assert!(rel(a, want_a) <= 1e-9, "{knives:?}: area {a}, not {want_a}");
     }
 }
+
+/// A ball of radius 5 bored through by a hole of radius 2, its upper rim chamfered 3 on the ball
+/// and 1 down the bore, each the straight line from the edge to its foot in the plane through
+/// the axis. The exact section's offsets put the straight section's second setback behind the
+/// edge (-0.346), which no chamfer definition holds, so there is no chamfer of these sizes to
+/// build: refused, the body left as it was. Main measured the sizes on the straight section
+/// instead and built another size without a word; a design saved before still does
+/// (`chamfers_as_before`). 1 and 1 still builds.
+#[test]
+fn a_chamfer_with_no_section_of_its_sizes_is_refused_not_built_another_size() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    let root21 = 21f64.sqrt();
+    let bored = || {
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+        boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    // the bored ball: pi H^3 / 6 with H = 2 sqrt 21
+    let whole = 28.0 * root21 * PI;
+    let body = bored();
+    assert!(rel(volume(&body), whole) < 1e-9);
+    let rim = edge_at(&body, [0.0, 2.0, root21]);
+    let refused = chamfer_sides_facing(
+        &body,
+        &[rim],
+        3.0,
+        ChamferSecond::Distance(1.0),
+        [0.0, 0.0, 1.0],
+    );
+    assert!(refused.is_err(), "3 on the ball and 1 down the bore built");
+    assert!(
+        rel(volume(&body), whole) < 1e-9,
+        "the refused chamfer changed the body"
+    );
+    let body = bored();
+    let rim = edge_at(&body, [0.0, 2.0, root21]);
+    chamfer_sides_facing(
+        &body,
+        &[rim],
+        1.0,
+        ChamferSecond::Distance(1.0),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap_or_else(|e| panic!("1 and 1: {e:?}"));
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    assert!(volume(&body) < whole);
+    // made as before (a design saved before), 3 and 1 builds as main built it: the sizes measured
+    // on the straight section, a valid solid
+    let _as_before = solidcore_ops::chamfers_as_before(true);
+    let body = bored();
+    let rim = edge_at(&body, [0.0, 2.0, root21]);
+    chamfer_sides_facing(
+        &body,
+        &[rim],
+        3.0,
+        ChamferSecond::Distance(1.0),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap_or_else(|e| panic!("3 and 1 as before: {e:?}"));
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    assert!(volume(&body) < whole);
+}
