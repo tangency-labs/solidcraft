@@ -16,10 +16,10 @@ use super::features::{add_feature, check_expr, plane_param, sketch_id};
 use crate::params::{bad, opt_vec3, req_expr, str_, vec3};
 use crate::schema::construct::{
     AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, ConstructAutoResult,
-    ExtremumCylindricalParams, ExtremumLinearParams, ExtremumProximityParams, ExtremumSphericalParams, ExtremumToolParams, MidplaneParams,
-    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams,
-    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams,
-    PointTwoEdgesParams, PointVertexParams,
+    ExtremumCylindricalParams, ExtremumLinearParams, ExtremumSphericalParams, ExtremumToolParams, MidplaneParams, PlaneAlongPathParams,
+    PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams, PlaneTwoEdgesParams,
+    PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams, PointTwoEdgesParams,
+    PointVertexParams,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -52,7 +52,6 @@ const EXTREMUM_TOOL_CONTRACT: TypedContract<ExtremumToolParams> = TypedContract:
 const EXTREMUM_LINEAR_CONTRACT: TypedContract<ExtremumLinearParams> = TypedContract::new();
 const EXTREMUM_CYLINDRICAL_CONTRACT: TypedContract<ExtremumCylindricalParams> = TypedContract::new();
 const EXTREMUM_SPHERICAL_CONTRACT: TypedContract<ExtremumSphericalParams> = TypedContract::new();
-const EXTREMUM_PROXIMITY_CONTRACT: TypedContract<ExtremumProximityParams> = TypedContract::new();
 const PLANE_TWO_EDGES_CONTRACT: TypedContract<PlaneTwoEdgesParams> = TypedContract::new();
 const PLANE_AXIS_POINT_CONTRACT: TypedContract<PlaneAxisPointParams> = TypedContract::new();
 const PLANE_THREE_POINTS_CONTRACT: TypedContract<PlaneThreePointsParams> = TypedContract::new();
@@ -139,7 +138,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("extremum")
         .contract(&EXTREMUM_TOOL_CONTRACT)
         .output(output_schema_for::<ConstructAutoResult>)
-        .params("method: linear|cylindrical|spherical|proximity; with: {the method's parameters}. Builds with that method's command. Returns method: the command used"),
+        .params("method: linear|cylindrical|spherical; with: {the method's parameters}. Builds with that method's command. Returns method: the command used"),
     CommandSpec::new("construct.extremum.linear", "Linear Extremum", crate::checked!("construct.extremum.linear", extremum_linear)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("extremum_linear")
@@ -158,12 +157,6 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EXTREMUM_SPHERICAL_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!("of: list of {body: name} or face/edge refs, on one body; centre: point ref; end?: max|min (default max, the farthest); ", extremum_then!(), " up to 3; name?")),
-    CommandSpec::new("construct.extremum.proximity", "Proximity Point", crate::checked!("construct.extremum.proximity", extremum_proximity)).begins_edit()
-        .at("SOLID", "CONSTRUCT")
-        .icon("extremum_proximity")
-        .contract(&EXTREMUM_PROXIMITY_CONTRACT)
-        .output(output_schema_for::<FeatureResult>)
-        .params(concat!("of: list of {body: name} or face/edge refs, on one body; to: point, axis or plane ref (nearest to it); ", extremum_then!(), " up to 3; name?")),
     CommandSpec::new("construct.plane.midplane", "Midplane", crate::checked!("construct.plane.midplane", plane_mid)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_midplane")
@@ -579,7 +572,6 @@ fn extremum_method(method: &str) -> Option<&'static str> {
         "linear" => "construct.extremum.linear",
         "cylindrical" => "construct.extremum.cylindrical",
         "spherical" => "construct.extremum.spherical",
-        "proximity" => "construct.extremum.proximity",
         _ => return None,
     })
 }
@@ -591,7 +583,7 @@ fn extremum_tool(s: &mut Session, p: &Value) -> Result<Value> {
         .get("method")
         .and_then(Value::as_str)
         .and_then(extremum_method)
-        .ok_or_else(|| bad(cmd, "`method` must be linear, cylindrical, spherical or proximity"))?;
+        .ok_or_else(|| bad(cmd, "`method` must be linear, cylindrical or spherical"))?;
     let with = p.get("with").cloned().unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     let spec = super::find_command(method).ok_or_else(|| bad(cmd, format!("no command `{method}`")))?;
     let mut reply = spec.run_nested(s, &with)?;
@@ -611,10 +603,6 @@ fn extremum_cylindrical(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn extremum_spherical(s: &mut Session, p: &Value) -> Result<Value> {
     point_of_picks(s, p, "construct.extremum.spherical")
-}
-
-fn extremum_proximity(s: &mut Session, p: &Value) -> Result<Value> {
-    point_of_picks(s, p, "construct.extremum.proximity")
 }
 
 /// The most parts an extremum searches; the same number as the `max` of each extremum
@@ -680,13 +668,7 @@ fn extremum_def(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelSta
             (Extremum::Along { dir, end: end()?, sense }, 2)
         }
         "construct.extremum.cylindrical" => (Extremum::FromAxis { axis: pick("axis")?, end: end()? }, 3),
-        "construct.extremum.spherical" => (Extremum::FromPoint { centre: pick("centre")?, end: end()? }, 3),
-        _ => {
-            if p.get("end").is_some_and(|v| !v.is_null()) {
-                return Err(bad(cmd, "a proximity point is the nearest: it takes no `end`"));
-            }
-            (Extremum::Nearest { to: pick("to")? }, 3)
-        }
+        _ => (Extremum::FromPoint { centre: pick("centre")?, end: end()? }, 3),
     };
     let list = match p.get("then") {
         None | Some(Value::Null) => Vec::new(),
@@ -727,9 +709,7 @@ pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
         "construct.point.edge_plane" => PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")? },
         "construct.point.along_path" => PointDef::AlongPath { path: pick("path")?, t: t_param(s, p, cmd)?, chain: chain_param(p, cmd)? },
         "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p, st)? },
-        "construct.extremum.linear" | "construct.extremum.cylindrical" | "construct.extremum.spherical" | "construct.extremum.proximity" => {
-            extremum_def(s, cmd, p, st)?
-        }
+        "construct.extremum.linear" | "construct.extremum.cylindrical" | "construct.extremum.spherical" => extremum_def(s, cmd, p, st)?,
         _ => return Ok(None),
     }))
 }

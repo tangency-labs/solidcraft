@@ -600,10 +600,11 @@ fn a_linear_extremum_is_one_point_after_enough_directions() {
 
 /// From the origin corner the box's farthest point is its far corner (40, 30, 20); from
 /// (60, 15, 10) its nearest is (40, 15, 10) on the face x = 40, 20 away. From the Z axis its
-/// farthest points are its upright edge at (40, 30), all of it; Z then leaves its top end.
-/// Nearest to the point (60, 15, 10), as a proximity point, is (40, 15, 10) as well.
+/// farthest points are its upright edge at (40, 30), all of it; Z then leaves its top end. From
+/// the upright line through (60, 15) a point (x, y, z) is sqrt((x - 60)² + (y - 15)²) away, least
+/// at x = 40, y = 15 whatever z: the upright segment there, which Z narrows to (40, 15, 20).
 #[test]
-fn spherical_cylindrical_and_proximity_extremums() {
+fn spherical_and_cylindrical_extremums() {
     let mut s = part();
     run(&mut s, "construct.extremum.spherical", json!({"of": [{"body": "Box"}], "centre": {"point": [0, 0, 0]}, "name": "Far"}));
     assert!(near(point(&s, "Far"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&s, "Far"));
@@ -615,17 +616,14 @@ fn spherical_cylindrical_and_proximity_extremums() {
         json!({"of": [{"body": "Box"}], "axis": {"axis": "Z"}, "then": [{"dir": {"axis": "Z"}}], "name": "Out"}),
     );
     assert!(near(point(&s, "Out"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&s, "Out"));
-    run(&mut s, "construct.extremum.proximity", json!({"of": [{"body": "Box"}], "to": {"point": [60, 15, 10]}, "name": "Close"}));
-    assert!(near(point(&s, "Close"), Vec3::new(40.0, 15.0, 10.0)), "{:?}", point(&s, "Close"));
-    // Nearest to a plane above the box: its top face, which X and Y narrow to a corner.
-    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 50, "name": "Above"}));
-    let then = json!([{"dir": {"axis": "X"}}, {"dir": {"axis": "Y"}}]);
-    run(&mut s, "construct.extremum.proximity", json!({"of": [{"body": "Box"}], "to": {"plane": "Above"}, "then": then, "name": "Under"}));
-    assert!(near(point(&s, "Under"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&s, "Under"));
-    // A plane through the box is nearest along a curve: refused.
-    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}));
-    let through = s.execute("construct.extremum.proximity", &json!({"of": [{"body": "Box"}], "to": {"plane": "Mid"}, "then": then}));
-    assert!(through.unwrap_err().to_string().contains("passes through the body"));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [60, 15, 0]}, "b": {"point": [60, 15, 5]}, "name": "Post"}));
+    let then = json!([{"dir": {"axis": "Z"}}]);
+    run(
+        &mut s,
+        "construct.extremum.cylindrical",
+        json!({"of": [{"body": "Box"}], "axis": {"axis": "Post"}, "end": "min", "then": then, "name": "In"}),
+    );
+    assert!(near(point(&s, "In"), Vec3::new(40.0, 15.0, 20.0)), "{:?}", point(&s, "In"));
 }
 
 /// The farthest point from a construction point follows it, and fails when a change leaves
@@ -658,7 +656,7 @@ fn an_extremum_that_a_change_ties_fails_until_a_direction_settles_it() {
 
 /// What an extremum cannot use is refused, and adds nothing: no parts, parts of two bodies, a
 /// direction parallel to the first, a third in the plane of the first two, too many directions,
-/// a proximity point's end, an unknown body or end, and the tool without its method.
+/// an unknown body or end, and the tool without its method or with one it has not got.
 #[test]
 fn extremum_refusals_add_nothing() {
     let mut s = part();
@@ -676,7 +674,7 @@ fn extremum_refusals_add_nothing() {
             json!({"of": [{"body": "Box"}], "centre": {"point": [20, 15, 10]}, "then": [x, {"dir": {"axis": "Y"}}, {"dir": "XY", "end": "min"}, x]}),
         ),
         ("construct.extremum.cylindrical", json!({"of": [{"body": "Box"}], "axis": z, "then": [x, {"dir": {"axis": "Y"}}, {"dir": {"axis": "Y"}}]})),
-        ("construct.extremum.proximity", json!({"of": [{"body": "Box"}], "to": {"point": [60, 15, 10]}, "end": "max"})),
+        ("construct.extremum", json!({"method": "proximity", "with": {"of": [{"body": "Box"}], "to": {"point": [60, 15, 10]}}})),
         ("construct.extremum.linear", json!({"of": [{"body": "Nothing"}], "direction": z})),
         ("construct.extremum.linear", json!({"of": [{"body": "Box"}], "direction": z, "end": "top"})),
         ("construct.extremum", json!({"with": {"of": [{"body": "Box"}], "direction": z}})),

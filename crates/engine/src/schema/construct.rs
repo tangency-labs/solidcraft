@@ -263,27 +263,6 @@ pub struct ExtremumSphericalParams {
     pub common: ConstructionCommon,
 }
 
-/// Add a construction point where a body, or some of its faces and edges, is nearest to an
-/// object (a proximity point). Where several points tie, `then` narrows them to one.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct ExtremumProximityParams {
-    /// What is searched, all on one solid body: the body itself, or faces and edges of it.
-    #[schemars(length(min = 1, max = 1000))]
-    pub of: Vec<ExtremumPartParam>,
-    /// The object: a point (a vertex, a construction point, a sketch point, a fixed point or a
-    /// centre), an axis (X, Y, Z or a construction axis) or a plane. A plane that passes through
-    /// the body is refused: they are nearest along a curve.
-    pub to: GeoRefParam,
-    /// Up to three directions, in order, for a tie: the second not parallel to the first, the
-    /// third not in the plane of the first two.
-    #[serde(default)]
-    #[schemars(length(max = 3))]
-    pub then: Vec<ExtremumToward>,
-    #[serde(flatten, deserialize_with = "feature_common")]
-    pub common: ConstructionCommon,
-}
-
 /// Which kind of extremum `construct.extremum` builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -294,8 +273,6 @@ pub enum ExtremumMethod {
     Cylindrical,
     /// Farthest from or nearest to a point: `construct.extremum.spherical`.
     Spherical,
-    /// Nearest to an object: `construct.extremum.proximity`.
-    Proximity,
 }
 
 /// Add an extremum point by the method named: the method's own command, with `with` as its

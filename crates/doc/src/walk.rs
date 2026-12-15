@@ -926,7 +926,7 @@ impl Walk for PointDef {
                             f(Geo::Dir(v));
                         }
                     }
-                    E::FromAxis { axis: r, .. } | E::FromPoint { centre: r, .. } | E::Nearest { to: r } => f(Geo::Construct(r)),
+                    E::FromAxis { axis: r, .. } | E::FromPoint { centre: r, .. } => f(Geo::Construct(r)),
                 }
                 for t in then {
                     f(Geo::Construct(&mut t.dir));

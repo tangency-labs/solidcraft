@@ -146,8 +146,7 @@ pub enum PointDef {
     /// whatever their order.
     Average { points: Vec<GeoRef> },
     /// Where one body, or some of its faces and edges (`of`), reaches an extreme (#32752): its
-    /// top along a direction, or its greatest or least distance from an axis or a point, or
-    /// where it is nearest to an object. Where several points tie, each direction of `then`
+    /// top along a direction, or its greatest or least distance from an axis or a point. Where several points tie, each direction of `then`
     /// in turn keeps those farthest along it (or against it, for `Min`). It must come to one
     /// point: a tie that is left fails, asking for another direction.
     Extremum {
@@ -173,8 +172,6 @@ pub enum Extremum {
     FromAxis { axis: GeoRef, end: End },
     /// The greatest or least distance from a point: a spherical extremum.
     FromPoint { centre: GeoRef, end: End },
-    /// The least distance to a point, a line or a plane: a proximity point.
-    Nearest { to: GeoRef },
 }
 
 /// A direction that narrows a tie: the parts farthest along it (`Max`) or against it (`Min`).
@@ -228,7 +225,6 @@ impl Extremum {
             Extremum::Along { dir, .. } => vec![dir],
             Extremum::FromAxis { axis, .. } => vec![axis],
             Extremum::FromPoint { centre, .. } => vec![centre],
-            Extremum::Nearest { to } => vec![to],
         }
     }
 
@@ -237,7 +233,6 @@ impl Extremum {
             Extremum::Along { dir, .. } => vec![dir],
             Extremum::FromAxis { axis, .. } => vec![axis],
             Extremum::FromPoint { centre, .. } => vec![centre],
-            Extremum::Nearest { to } => vec![to],
         }
     }
 }
@@ -2047,7 +2042,6 @@ pub(crate) fn extremum<'a>(ctx: &Ctx<'a>, of: &[GeoRef], measure: &Extremum, the
             far_or_near(centre, *end)
         }
         Extremum::FromPoint { centre, end } => far_or_near(kernel::ExtremeCentre::Point(point(ctx, centre)?), *end),
-        Extremum::Nearest { to } => kernel::ExtremeMeasure::Nearest(nearest_to(ctx, to)?),
     };
     let then = then.iter().map(|t| Ok(direction(ctx, &t.dir, t.sense)? * t.end.sign())).collect::<Result<Vec<_>>>()?;
     let size = body.body.size();
@@ -2153,30 +2147,6 @@ fn direction(ctx: &Ctx, g: &GeoRef, sense: Option<Vec3>) -> Result<Vec3> {
         return Err(bad("the direction has turned since it was picked: pick it again"));
     }
     Ok(d)
-}
-
-/// What a proximity point is nearest to: a point, a line or a plane. A face, an edge or a
-/// body as an object is not measured to yet.
-fn nearest_to(ctx: &Ctx, g: &GeoRef) -> Result<kernel::ExtremeCentre> {
-    match g {
-        GeoRef::Plane { .. } | GeoRef::SketchPlane { .. } => {
-            let p = plane(ctx, g)?;
-            Ok(kernel::ExtremeCentre::Plane { origin: p.origin, normal: p.normal() })
-        }
-        GeoRef::World { .. } | GeoRef::Axis { .. } => {
-            let (origin, direction) = line(ctx, g)?;
-            Ok(kernel::ExtremeCentre::Axis { origin, direction })
-        }
-        GeoRef::Datum { datum } => match resolve_datum_in(ctx.doc, datum, ctx.component)? {
-            ConstructGeom::Plane(p) => Ok(kernel::ExtremeCentre::Plane { origin: p.origin, normal: p.normal() }),
-            ConstructGeom::Axis { origin, dir } => Ok(kernel::ExtremeCentre::Axis { origin, direction: dir }),
-            ConstructGeom::Point(p) => Ok(kernel::ExtremeCentre::Point(p)),
-        },
-        GeoRef::Face { .. } | GeoRef::Edge { .. } | GeoRef::PlacedEdge { .. } | GeoRef::SketchCurve { .. } | GeoRef::Body { .. } => {
-            Err(bad("a proximity point is nearest to a point, an axis or a plane; a face, an edge, a curve or a body is not measured to yet"))
-        }
-        _ => Ok(kernel::ExtremeCentre::Point(point(ctx, g)?)),
-    }
 }
 
 /// What a tie that is left says: what ties, after which direction, and the way out. A whole

@@ -127,7 +127,7 @@ const PICKED_AXES: [&str; 5] = [
 
 /// The construction points (`cmd::picked_point`): an Edit Feature of a point maps its references
 /// as a whole, as the picked planes and axes do.
-const PICKED_POINTS: [&str; 11] = [
+const PICKED_POINTS: [&str; 10] = [
     "construct.point.vertex",
     "construct.point.two_edges",
     "construct.point.three_planes",
@@ -138,7 +138,6 @@ const PICKED_POINTS: [&str; 11] = [
     "construct.extremum.linear",
     "construct.extremum.cylindrical",
     "construct.extremum.spherical",
-    "construct.extremum.proximity",
 ];
 
 /// The parameters each command takes in world coordinates.
@@ -2105,7 +2104,6 @@ fn map_local_with_input(
                     E::Along { dir, .. } => ("direction", dir),
                     E::FromAxis { axis, .. } => ("axis", axis),
                     E::FromPoint { centre, .. } => ("centre", centre),
-                    E::Nearest { to } => ("to", to),
                 };
                 out[key] = serde_json::to_value(reference).ok()?;
                 if let Some(list) = out.get_mut("then").and_then(Value::as_array_mut) {

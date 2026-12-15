@@ -18,14 +18,6 @@ pub enum ExtremeCentre {
         /// Its direction, of any length but none.
         direction: Vec3,
     },
-    /// The plane through `origin` square to `normal`: the distance is a height along the
-    /// normal, on whichever side the body lies (a proximity point to a plane).
-    Plane {
-        /// A point of the plane.
-        origin: Vec3,
-        /// Its normal, of any length but none.
-        normal: Vec3,
-    },
 }
 
 /// What an extremum asks first.
@@ -33,9 +25,9 @@ pub enum ExtremeCentre {
 pub enum ExtremeMeasure {
     /// The top along a direction: a linear extremum.
     Along(Vec3),
-    /// The greatest distance from a point, a line or a plane.
+    /// The greatest distance from a point or a line.
     Farthest(ExtremeCentre),
-    /// The least distance from a point, a line or a plane.
+    /// The least distance from a point or a line.
     Nearest(ExtremeCentre),
 }
 

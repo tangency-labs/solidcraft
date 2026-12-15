@@ -49,9 +49,6 @@
 //! ([`crate::query::api_queries::closest_to_members`]). A part is solved only where its box
 //! may come nearer than the least distance found, plus the tolerance.
 //!
-//! From a plane ([`Centre::Plane`]) a distance is a height along its normal, so the body's
-//! tops along the normal and against it answer, both kinds (`from_plane`).
-//!
 //! Known limits: two farthest points of one searched part that its directions do not tell
 //! apart (closer than the search's last cells) are followed to one of them; a solved part's
 //! nearest points are found as one, the one its solve answers (#20438).
@@ -100,14 +97,6 @@ pub enum Centre {
         /// Its direction, of any length but none.
         direction: Vec3,
     },
-    /// The plane through `origin` square to `normal`: the distance is to it, on whichever
-    /// side the body lies ([`from_plane`]).
-    Plane {
-        /// A point of the plane.
-        origin: Point3,
-        /// Its normal, of any length but none.
-        normal: Vec3,
-    },
 }
 
 /// A [`Centre`] checked: its point, and its unit direction for a line.
@@ -128,10 +117,6 @@ impl Measured {
             Centre::Point(_) | Centre::Axis { .. } => {
                 Err(SolidError::invalid_input(OP, "the centre is not finite"))
             }
-            Centre::Plane { .. } => Err(SolidError::invalid_input(
-                OP,
-                "a plane is measured from by its normal",
-            )),
         }
     }
 
@@ -196,9 +181,6 @@ pub fn farthest(
     tol: f64,
 ) -> Result<Support> {
     check_tolerance(tol)?;
-    if let Centre::Plane { origin, normal } = centre {
-        return from_plane(k, b, scope, origin, normal, Reach::Farthest, tol);
-    }
     let c = Measured::new(centre)?;
     let Parts {
         faces,
@@ -857,9 +839,6 @@ pub fn nearest(
     tol: f64,
 ) -> Result<Support> {
     check_tolerance(tol)?;
-    if let Centre::Plane { origin, normal } = centre {
-        return from_plane(k, b, scope, origin, normal, Reach::Nearest, tol);
-    }
     let c = Measured::new(centre)?;
     let Parts {
         faces,
@@ -922,71 +901,6 @@ pub fn nearest(
         return Err(SolidError::query(OP, QueryFailure::ExtremeUnsettled));
     }
     Ok(settled(found, best, tol, |d| d <= best + tol))
-}
-
-/// Which end of the distances [`from_plane`] asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reach {
-    Farthest,
-    Nearest,
-}
-
-/// Where `scope`'s parts of `b` are farthest from or nearest to the plane through `origin`
-/// square to `normal`. A point's distance from it is its height `(p - origin) . n` along the
-/// unit normal, made positive, so the parts' heights run from the body's bottom along `n`
-/// to its top ([`super::support`] along `-n` and `n`). The farthest are the top or the
-/// bottom, whichever is farther, both where they tie. The nearest are the bottom of a body
-/// on the plane's front, the top of one behind it, or where it touches; a body the plane
-/// passes through is nearest along the curve where they meet, no point, and refused.
-fn from_plane(
-    k: &mut Kernel,
-    b: &mut Brep,
-    scope: &Scope,
-    origin: Point3,
-    normal: Vec3,
-    reach: Reach,
-    tol: f64,
-) -> Result<Support> {
-    if !finite3(origin) {
-        return Err(SolidError::invalid_input(OP, "the plane is not finite"));
-    }
-    let n = unit_direction(normal)?;
-    let at = (origin - Point3::new(0.0, 0.0, 0.0)).dot(n);
-    let top = super::support(k, b, scope, n, tol)?;
-    let bottom = super::support(k, b, scope, -n, tol)?;
-    // Heights above the plane of the body's top and bottom.
-    let (high, low) = (top.level - at, -bottom.level - at);
-    let side = |s: Support, level: f64| Support {
-        level: level.max(0.0),
-        touches: s.touches,
-    };
-    match reach {
-        Reach::Nearest if low >= -tol => Ok(side(bottom, low)),
-        Reach::Nearest if high <= tol => Ok(side(top, -high)),
-        Reach::Nearest => Err(SolidError::invalid_input(
-            OP,
-            "the plane passes through the body: they are nearest all along where they meet",
-        )),
-        Reach::Farthest => {
-            let (up, down) = (high, -low);
-            if up > down + tol {
-                Ok(side(top, up))
-            } else if down > up + tol {
-                Ok(side(bottom, down))
-            } else {
-                let mut touches = top.touches;
-                for t in bottom.touches {
-                    if !touches.contains(&t) {
-                        touches.push(t);
-                    }
-                }
-                Ok(Support {
-                    level: up.max(down),
-                    touches,
-                })
-            }
-        }
-    }
 }
 
 /// The touches of `found` whose distance `keep` holds, each point once ([`Found::point`]),
@@ -1689,58 +1603,6 @@ mod tests {
         let e = close_then(&mut k, body, beside, &[Z]);
         assert!(e.is_one_point(), "{e:?}");
         assert!(near(points(&e.touches)[0], p(5.0, 20.0, 30.0)), "{e:?}");
-    }
-
-    /// The 10 x 20 x 30 box from the origin and the plane z = 40: its top face, at z = 30, is
-    /// nearest, 10 away, whichever way the normal points; x then y leave the corner
-    /// (10, 20, 30). The plane z = -5 is nearest the bottom face, 5 away. The plane z = 15
-    /// passes through it and is refused. From z = 10 the top is farthest, 20 away against the
-    /// bottom's 10; from z = 15 both are, 15 away, and z leaves the top.
-    #[test]
-    fn a_box_is_nearest_and_farthest_from_a_plane_on_its_sides() {
-        let mut k = kernel();
-        let body = |k: &mut Kernel| create_box(k, p(0.0, 0.0, 0.0), 10.0, 20.0, 30.0);
-        let plane = |z: f64, normal: Vec3| Centre::Plane {
-            origin: p(3.0, -7.0, z),
-            normal,
-        };
-
-        for normal in [Z, -Z * 2.0] {
-            let s = close(&mut k, body, plane(40.0, normal));
-            assert!((s.level - 10.0).abs() <= 1e-9, "{s:?}");
-            assert!(!s.is_one_point(), "{s:?}");
-            assert!(
-                s.touches
-                    .iter()
-                    .all(|t| t.point().is_none_or(|q| (q.z - 30.0).abs() <= 1e-9)),
-                "{s:?}"
-            );
-        }
-        let e = close_then(&mut k, body, plane(40.0, Z), &[X, Y]);
-        assert!(e.is_one_point(), "{e:?}");
-        assert!(near(points(&e.touches)[0], p(10.0, 20.0, 30.0)), "{e:?}");
-
-        let s = close(&mut k, body, plane(-5.0, Z));
-        assert!((s.level - 5.0).abs() <= 1e-9, "{s:?}");
-        let e = close_then(&mut k, body, plane(-5.0, Z), &[X, Y]);
-        assert!(near(points(&e.touches)[0], p(10.0, 20.0, 0.0)), "{e:?}");
-
-        let mut b = body(&mut k).unwrap();
-        let crossed = nearest(&mut k, &mut b, &Scope::default(), plane(15.0, Z), TOL);
-        assert!(
-            matches!(crossed, Err(SolidError::InvalidInput { .. })),
-            "{crossed:?}"
-        );
-
-        let s = far(&mut k, body, plane(10.0, Z));
-        assert!((s.level - 20.0).abs() <= 1e-9, "{s:?}");
-        let e = far_then(&mut k, body, plane(10.0, Z), &[X, Y]);
-        assert!(near(points(&e.touches)[0], p(10.0, 20.0, 30.0)), "{e:?}");
-        let s = far(&mut k, body, plane(15.0, Z));
-        assert!((s.level - 15.0).abs() <= 1e-9, "{s:?}");
-        let e = far_then(&mut k, body, plane(15.0, Z), &[Z, X, Y]);
-        assert!(e.is_one_point(), "{e:?}");
-        assert!(near(points(&e.touches)[0], p(10.0, 20.0, 30.0)), "{e:?}");
     }
 
     /// The sphere of radius 5 about (1, 2, 3). From (1, 2, 10) its nearest point is
