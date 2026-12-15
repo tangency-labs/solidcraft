@@ -65,23 +65,25 @@ pub fn sweep_helix_mesh(
     // Keep the historical signed-volume winding rule, including the origin-based
     // sum when the mesh has no certified closed-surface measurement.
     let volume = crate::mass::closed_surface_volume(&mesh.positions, mesh.triangle_indices())
-        .map(|(volume, _)| volume)
-        .unwrap_or_else(|| {
-            mesh.triangles
-                .iter()
-                .filter_map(|t| {
-                    let [a, b, c] = *t;
-                    Some(
-                        mesh.positions.get(a as usize)?.dot(
-                            mesh.positions
-                                .get(b as usize)?
-                                .cross(*mesh.positions.get(c as usize)?),
-                        ),
-                    )
-                })
-                .sum::<f64>()
-                / 6.0
-        });
+        .map_or_else(
+            || {
+                mesh.triangles
+                    .iter()
+                    .filter_map(|t| {
+                        let [a, b, c] = *t;
+                        Some(
+                            mesh.positions.get(a as usize)?.dot(
+                                mesh.positions
+                                    .get(b as usize)?
+                                    .cross(*mesh.positions.get(c as usize)?),
+                            ),
+                        )
+                    })
+                    .sum::<f64>()
+                    / 6.0
+            },
+            |(volume, _)| volume,
+        );
     if volume < 0.0 {
         for t in &mut mesh.triangles {
             t.swap(1, 2);
