@@ -1705,6 +1705,7 @@ fn s2a_verify_closed_certifies_via_curve_on_surfaces_and_detects_defects() {
         vertices,
         dropped_spines: Vec::new(),
         vertex_graph_corners: Vec::new(),
+        unextended: Vec::new(),
     };
     let report = base.verify_closed(&k).unwrap();
     assert!(

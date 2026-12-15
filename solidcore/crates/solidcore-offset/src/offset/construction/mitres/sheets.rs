@@ -32,7 +32,7 @@ use solidcore_kernel::curve::curve::CurveKind;
 use solidcore_kernel::curve::ellipse::Ellipse;
 use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{
-    EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
+    EntityRef, ErrorKind, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
 use solidcore_kernel::geom::axis2_placement::Axis2Placement;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -137,6 +137,10 @@ pub struct SheetPlan {
     pub displacements: BTreeMap<(FaceId, SheetSide), f64>,
     /// True when the spec is a two-sided thicken of a sheet body.
     pub is_thicken: bool,
+    /// A thicken's unmoved copies whose extension failed, so they keep their face's own domain
+    /// (`kept_if_unmoved`): the error's kind and the operation it came from, so a gap S2's
+    /// closedness check then finds on such a sheet names it as its cause (#32027).
+    pub unextended: BTreeMap<(FaceId, SheetSide), (ErrorKind, &'static str)>,
 }
 
 type DisplacementEntry = (FaceId, SheetSide, f64);
@@ -765,19 +769,24 @@ fn moved_face_reach(
 
 /// `extended` (an extension of `base`), or `base` itself where the extension failed and the
 /// sheet is a thicken's unmoved copy (`unmoved_twin`), whose extension is only an aid to the
-/// proof and the trims. A cancellation, and any failure for another sheet, stays an error.
+/// proof and the trims: then with the failure's kind and operation, which the plan keeps
+/// ([`SheetPlan::unextended`]). Work given up (a cancellation, a spent budget, an unported
+/// call), and any failure for another sheet, stays an error.
 ///
 /// # Errors
 ///
-/// `extended`'s error, but for an unmoved copy's that is not a cancellation.
+/// `extended`'s error, but for an unmoved copy's that is not work given up.
 fn kept_if_unmoved(
     base: &Surface,
     extended: Result<Surface>,
     unmoved_twin: bool,
-) -> Result<Surface> {
+) -> Result<(Surface, Option<(ErrorKind, &'static str)>)> {
     match extended {
-        Err(e) if unmoved_twin && !matches!(e, SolidError::Cancelled { .. }) => Ok(base.clone()),
-        other => other,
+        Ok(surface) => Ok((surface, None)),
+        Err(e) if unmoved_twin && !e.is_unported_or_cancelled() => {
+            Ok((base.clone(), Some((e.kind(), e.operation()))))
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -894,6 +903,7 @@ pub fn build_offset_sheets(
         spine_faces: BTreeSet::new(),
         displacements,
         is_thicken,
+        unextended: BTreeMap::new(),
     };
 
     for (face, side, d) in entries {
@@ -981,11 +991,14 @@ pub fn build_offset_sheets(
                 plan.spine_faces.insert((face, side));
                 continue;
             };
-            let extended = kept_if_unmoved(
+            let (extended, failed) = kept_if_unmoved(
                 &base,
                 extend_analytic_surface(k, &base, reach_dist),
                 unmoved_twin,
             )?;
+            if let Some(failed) = failed {
+                plan.unextended.insert((face, side), failed);
+            }
             (base, extended, class, 0.0)
         } else {
             let revolved_exact = match surface.kind() {
@@ -997,11 +1010,14 @@ pub fn build_offset_sheets(
                         }
                         RevolvedOffset::Exact { surface, class } => {
                             let base = *surface;
-                            let extended = kept_if_unmoved(
+                            let (extended, failed) = kept_if_unmoved(
                                 &base,
                                 extend_analytic_surface(k, &base, reach_dist),
                                 unmoved_twin,
                             )?;
+                            if let Some(failed) = failed {
+                                plan.unextended.insert((face, side), failed);
+                            }
                             Some((base, extended, class, 0.0))
                         }
                         RevolvedOffset::NonCircular => None,
@@ -1024,8 +1040,11 @@ pub fn build_offset_sheets(
                             (ext_off, base_bound.max(ext_bound))
                         }
                         Err(SolidError::ExtendRefused { .. }) => (base.clone(), base_bound),
-                        // an unmoved copy keeps its face's own domain (`kept_if_unmoved`)
-                        Err(e) if unmoved_twin && !matches!(e, SolidError::Cancelled { .. }) => {
+                        // an unmoved copy keeps its face's own domain (`kept_if_unmoved`), the
+                        // failure kept for the closedness check to name
+                        Err(e) if unmoved_twin && !e.is_unported_or_cancelled() => {
+                            plan.unextended
+                                .insert((face, side), (e.kind(), e.operation()));
                             (base.clone(), base_bound)
                         }
                         Err(e) => return Err(e),

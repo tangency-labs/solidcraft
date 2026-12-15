@@ -42,7 +42,9 @@ use solidcore_kernel::curve::curve::{Curve, CurveKind};
 use solidcore_kernel::curve::ellipse::{Ellipse, EllipseOptions};
 use solidcore_kernel::curve::line::Line;
 use solidcore_kernel::error::offset::OffsetFailure;
-use solidcore_kernel::error::{Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT};
+use solidcore_kernel::error::{
+    ErrorKind, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT,
+};
 use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::extent2d::Extent2d;
 use solidcore_kernel::geom::geom_utility::p2::ContinuityType;
@@ -336,6 +338,10 @@ pub struct RawOffsetSurface {
     /// solved by the vertex graph instead (the construction's path before the convention), each
     /// with its cause. Empty where every lamina corner was solved by the convention.
     pub vertex_graph_corners: Vec<VertexGraphCorner>,
+    /// A thicken's unmoved sheets whose extension failed, so they keep their face's own domain
+    /// (an aid to the proof only, tangency-labs/solidcraft#32027): each with the failure's
+    /// kind and the operation it came from, for a gap on such a sheet to name as its cause.
+    pub unextended: Vec<(FaceId, SheetSide, ErrorKind, &'static str)>,
 }
 
 /// A lamina corner solved by the vertex graph because the convention (α) could not solve it
@@ -2242,5 +2248,10 @@ pub(crate) fn assemble_raw_offset_surface(
         vertices: out_vertices,
         dropped_spines: plan.spine_faces.into_iter().collect(),
         vertex_graph_corners,
+        unextended: plan
+            .unextended
+            .into_iter()
+            .map(|((face, side), (kind, operation))| (face, side, kind, operation))
+            .collect(),
     })
 }

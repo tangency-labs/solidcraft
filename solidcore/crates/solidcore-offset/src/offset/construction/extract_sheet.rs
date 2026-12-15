@@ -275,10 +275,28 @@ fn thicken_and_extract(
         .map_err(|e| not_joined(S2_CHECK, None, e))?;
     if let Some(defect) = report.defects.first() {
         let (face, edge) = defect_place(source, &raw, defect).unwrap_or((None, None));
+        // a gap on an unmoved sheet whose extension failed (it kept its face's own domain)
+        // names that failure as its cause: its kind and the operation it came from
+        let unextended = defect_sheets(&raw, defect).iter().find_map(|sid| {
+            let Some(SheetRole::OffsetFace {
+                source: of, side, ..
+            }) = raw.sheets.get(sid.0).map(|s| &s.role)
+            else {
+                return None;
+            };
+            raw.unextended
+                .iter()
+                .find(|(f, s, _, _)| f == of && s == side)
+                .map(|&(_, _, kind, operation)| (kind, operation))
+        });
+        let (found, cause) = match unextended {
+            Some((kind, operation)) => (operation, Some(kind)),
+            None => (defect_kind(defect), None),
+        };
         return Err(failed(OffsetFailure::SheetNotJoined {
-            defect: defect_kind(defect),
+            defect: found,
             stage: S2_CHECK,
-            cause: None,
+            cause,
             face,
             edge,
         }));
@@ -464,11 +482,16 @@ fn turned_over(source: &Brep, raw: &RawOffsetSurface, distance: f64) -> Result<O
 }
 
 /// Twice the vector area of the closed polygon `points` (Newell's sum of `p_i × p_(i+1)`):
-/// along the normal it turns about, as long as twice the area it encloses.
+/// along the normal it turns about, as long as twice the area it encloses. Taken about the
+/// first point, so the products stay the polygon's size wherever it lies (the area is the
+/// same about any point).
 fn vector_area(points: &[Point3]) -> Vec3 {
+    let Some(&o) = points.first() else {
+        return Vec3::ZERO;
+    };
     let mut sum = Vec3::ZERO;
     for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
-        sum += a.cross(*b);
+        sum += (*a - o).cross(*b - o);
     }
     sum
 }
@@ -504,6 +527,33 @@ const fn defect_kind(defect: &ClosednessDefect) -> &'static str {
     }
 }
 
+/// The sheets of `raw` an S2 closedness defect touches: its own sheet, the sheets of a curve
+/// off them, or the sheets whose loops use the edge it names.
+fn defect_sheets(raw: &RawOffsetSurface, defect: &ClosednessDefect) -> Vec<SheetId> {
+    let on_edge = |id: MitreEdgeId| -> Vec<SheetId> {
+        raw.sheets
+            .iter()
+            .filter(|s| {
+                s.loops
+                    .iter()
+                    .flat_map(|l| &l.edges)
+                    .any(|oe| oe.edge == id)
+            })
+            .map(|s| s.id)
+            .collect()
+    };
+    match defect {
+        ClosednessDefect::EmptySheet { sheet }
+        | ClosednessDefect::EmptyLoop { sheet, .. }
+        | ClosednessDefect::DanglingEdgeRef { sheet, .. }
+        | ClosednessDefect::BrokenLoopChain { sheet, .. } => vec![*sheet],
+        ClosednessDefect::CurveOffSheet { sheets, .. } => sheets.clone(),
+        ClosednessDefect::DanglingVertexRef { edge, .. }
+        | ClosednessDefect::UnbalancedEdgeUse { edge, .. }
+        | ClosednessDefect::EndpointMismatch { edge, .. } => on_edge(*edge),
+    }
+}
+
 /// Where in `source` an S2 closedness defect of `raw` lies: a face beside it (an offset
 /// sheet's source, else a face of a step wall's edge) and the input edge at it (a step wall's
 /// edge, else the edge two offset sheets' source faces share), each where the sheets the
@@ -517,28 +567,7 @@ fn defect_place(
     raw: &RawOffsetSurface,
     defect: &ClosednessDefect,
 ) -> Result<(Option<FaceId>, Option<EdgeId>)> {
-    let on_edge = |id: MitreEdgeId| -> Vec<SheetId> {
-        raw.sheets
-            .iter()
-            .filter(|s| {
-                s.loops
-                    .iter()
-                    .flat_map(|l| &l.edges)
-                    .any(|oe| oe.edge == id)
-            })
-            .map(|s| s.id)
-            .collect()
-    };
-    let sheets: Vec<SheetId> = match defect {
-        ClosednessDefect::EmptySheet { sheet }
-        | ClosednessDefect::EmptyLoop { sheet, .. }
-        | ClosednessDefect::DanglingEdgeRef { sheet, .. }
-        | ClosednessDefect::BrokenLoopChain { sheet, .. } => vec![*sheet],
-        ClosednessDefect::CurveOffSheet { sheets, .. } => sheets.clone(),
-        ClosednessDefect::DanglingVertexRef { edge, .. }
-        | ClosednessDefect::UnbalancedEdgeUse { edge, .. }
-        | ClosednessDefect::EndpointMismatch { edge, .. } => on_edge(*edge),
-    };
+    let sheets = defect_sheets(raw, defect);
     let mut faces: Vec<FaceId> = Vec::new();
     let mut edge = None;
     for sid in &sheets {
@@ -770,4 +799,21 @@ pub fn extract_sheet(
     finish_extracted(k, &mut brep, *options, Some(&keep_edges))?;
     brep.refresh_cached_topology();
     Ok(brep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 1 × 2 rectangle turns about +z with twice its area, 4, at the origin and 1e9 away
+    /// alike: the products are taken about its first point, not the origin.
+    #[test]
+    fn a_polygons_vector_area_does_not_depend_on_where_it_lies() {
+        for at in [0.0, 1e9] {
+            let p = |x: f64, y: f64| Point3::new(at + x, at + y, at);
+            let n = vector_area(&[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 2.0), p(0.0, 2.0)]);
+            assert_eq!(n, Vec3::new(0.0, 0.0, 4.0), "at {at}");
+        }
+        assert_eq!(vector_area(&[]), Vec3::ZERO);
+    }
 }
