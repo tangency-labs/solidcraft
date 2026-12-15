@@ -2205,6 +2205,9 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
         Some(t) => serde_json::from_str(t).map_err(|e| format!("params: {e}"))?,
         None => json!({}),
     };
+    if !p.is_object() && !p.is_null() {
+        return Err("exec: params must be a JSON object, such as '{\"plane\": \"XZ\"}'".into());
+    }
     let mut s = match input {
         Some(path) => load(path)?,
         None => Session::default(),
@@ -2566,7 +2569,7 @@ fn bench_ops(mut s: Session, script: &str) -> Result<Session, String> {
     };
     for op in ops {
         let id = op.get("command").and_then(Value::as_str).ok_or("--ops: each step needs a `command`")?;
-        let p = op.get("params").cloned().unwrap_or(Value::Null);
+        let p = solidcraft_engine::step_params(op).map_err(|e| format!("{id}: {e}"))?;
         let steps = s.undo.len();
         time(&mut s, id, &p)?;
         // Commands that are no undo step (showing and hiding) have nothing to undo.
