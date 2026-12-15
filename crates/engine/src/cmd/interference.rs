@@ -297,15 +297,19 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
                 let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
                     return Contact::Undecided;
                 };
-                if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
-                    return Contact::Apart;
+                let contact = if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
+                    Contact::Apart
+                } else {
+                    match a.body.meets(&b.body) {
+                        Ok(false) => Contact::Apart,
+                        Ok(true) => Contact::Meets,
+                        Err(_) => Contact::Undecided,
+                    }
+                };
+                if started.elapsed() >= budget {
+                    return Contact::TimedOut;
                 }
-                match a.body.meets(&b.body) {
-                    Ok(false) => Contact::Apart,
-                    Ok(true) => Contact::Meets,
-                    Err(_) if started.elapsed() >= budget => Contact::TimedOut,
-                    Err(_) => Contact::Undecided,
-                }
+                contact
             })
         })
         .0
