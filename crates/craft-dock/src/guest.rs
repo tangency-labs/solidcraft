@@ -16,9 +16,8 @@ use crate::envelope::{Envelope, Failure, Progress};
 use crate::input::Translator;
 use crate::protocol::{
     AdapterId, AnyHostNote, AnyHostRequest, CLIPBOARD, Clipboard, DesignChange, DesignOpen, FRAMES, Format, FrameNext, FrameReady, GuestNote,
-    HelloFields, HostNote, HostRequest, KeyPressed, KeysSet, LookSet, Modified, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role,
-    SURFACES, SaveOutcome, Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, fields_of,
-    read_fields,
+    HelloFields, HostNote, HostRequest, KeysSet, LookSet, POPUPS, Part, PartPlaced, PartRemoved, PopupsShown, Resize, Role, SURFACES, SaveOutcome,
+    Shown, Size, Surface, TOOL_SETS, TextureAdded, TextureId, ToolSet, ToolSets, ViewSet, WelcomeFields, fields_of, read_fields,
 };
 use crate::session::{self, AppInfo, CORE, Empty, Features, Hello, Inbound, NoteSender, Peer, Reason, Welcome};
 use crate::surface::{self, POOL_SIZE, SharedTexture};
@@ -764,19 +763,16 @@ impl Guest {
         self.peer.note(&GuestNote::ViewChanged(ViewSet { serial: self.view, view }), Vec::new()).map(|_| ())
     }
 
-    /// Tell the host whether the app has work its file does not hold (feature `document`).
-    pub fn modified(&mut self, modified: bool) -> Result<()> {
-        self.peer.note(&GuestNote::Modified(Modified { modified }), Vec::new()).map(|_| ())
-    }
-
     /// The user copied `text`: it goes to the host's clipboard (feature `clipboard`).
     pub fn copied(&mut self, text: String) -> Result<()> {
         self.peer.note(&GuestNote::Copied(Clipboard { text }), Vec::new()).map(|_| ())
     }
 
-    /// A key of `action`, whose command the host owns, was pressed in the app (feature `keys`).
-    pub fn key_pressed(&mut self, action: String) -> Result<()> {
-        self.peer.note(&GuestNote::KeyPressed(KeyPressed { action }), Vec::new()).map(|_| ())
+    /// What the app handed out in its pass goes to the host, as a page's session sends it
+    /// ([`crate::handoff::pump`]): its answers to the look, keys and saves, whether it has unsaved
+    /// work, and the keys of the host's actions pressed in it.
+    pub(crate) fn hand_out(&mut self, ctx: &egui::Context) -> Result<()> {
+        crate::handoff::pump(ctx, &mut self.peer)
     }
 
     /// Ask the host for one [`GuestEvent::FrameNext`].

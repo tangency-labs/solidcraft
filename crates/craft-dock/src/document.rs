@@ -1,6 +1,6 @@
-//! Feature `document` for an app run by [`crate::eframe_guest::run`] with
-//! [`crate::eframe_guest::Options::document`]: when the user saves in the host, the app saves its
-//! own work too.
+//! Feature `document`: when the user saves in the host, the app saves its own work too. The
+//! session hands the host's requests to the app: [`crate::eframe_guest::run`] with its
+//! `Options::document` on the desktop, [`crate::handoff`] in a page.
 //!
 //! The runner leaves each request in the app's egui context before the pass that follows it. The
 //! app takes it in that pass ([`take_save_request`]), saves as its own File › Save would (asking for
@@ -68,14 +68,39 @@ pub(crate) fn give(ctx: &egui::Context, reqs: impl IntoIterator<Item = u64>) {
     ctx.data_mut(|data| data.get_temp_mut_or_default::<Requests>(requests_id()).0.extend(reqs.into_iter().map(|req| SaveRequest { req })));
 }
 
+/// The runner: take back request `req` if the app has not taken it. Returns whether it had not.
+pub(crate) fn withdraw(ctx: &egui::Context, req: u64) -> bool {
+    ctx.data_mut(|data| {
+        let requests = &mut data.get_temp_mut_or_default::<Requests>(requests_id()).0;
+        let before = requests.len();
+        requests.retain(|request| request.req != req);
+        requests.len() != before
+    })
+}
+
 /// The runner: the app's answers given since the last call.
 pub(crate) fn answers(ctx: &egui::Context) -> Vec<(u64, Result<SaveOutcome, Failure>)> {
     ctx.data_mut(|data| std::mem::take(&mut data.get_temp_mut_or_default::<Answers>(answers_id()).0))
 }
 
-/// The runner: whether the app has unsaved work, as it last said.
-pub(crate) fn modified(ctx: &egui::Context) -> Option<bool> {
-    ctx.data(|data| data.get_temp::<Modified>(modified_id())).and_then(|modified| modified.0)
+/// The session: whether the app has unsaved work, as it last said, when that changed since the
+/// last call.
+pub(crate) fn modified_change(ctx: &egui::Context) -> Option<bool> {
+    ctx.data_mut(|data| {
+        let now = data.get_temp::<Modified>(modified_id()).and_then(|modified| modified.0)?;
+        let told = data.get_temp_mut_or_default::<Told>(told_id());
+        (told.0 != Some(now)).then(|| {
+            told.0 = Some(now);
+            now
+        })
+    })
+}
+
+#[derive(Clone, Default)]
+struct Told(Option<bool>);
+
+fn told_id() -> egui::Id {
+    egui::Id::unique("craft_dock::document::told")
 }
 
 #[cfg(test)]
@@ -93,5 +118,28 @@ mod tests {
         assert_eq!(take_save_request(&ctx), None);
         assert_eq!(answers(&ctx), vec![(1, Ok(SaveOutcome::Saved { path: "a.fcm".into() }))]);
         assert!(answers(&ctx).is_empty());
+    }
+
+    /// A request withdrawn before the app took it is gone; once taken it is the app's to answer.
+    #[test]
+    fn a_request_is_withdrawn_only_before_the_app_takes_it() {
+        let ctx = egui::Context::default();
+        give(&ctx, [1, 2]);
+        assert!(withdraw(&ctx, 1) && !withdraw(&ctx, 1));
+        assert_eq!(take_save_request(&ctx), Some(SaveRequest { req: 2 }));
+        assert!(!withdraw(&ctx, 2));
+    }
+
+    /// The host is told whether the app has unsaved work when that changes, once each time.
+    #[test]
+    fn unsaved_work_is_told_when_it_changes() {
+        let ctx = egui::Context::default();
+        assert_eq!(modified_change(&ctx), None, "the app said nothing yet");
+        set_modified(&ctx, true);
+        assert_eq!(modified_change(&ctx), Some(true));
+        set_modified(&ctx, true);
+        assert_eq!(modified_change(&ctx), None);
+        set_modified(&ctx, false);
+        assert_eq!(modified_change(&ctx), Some(false));
     }
 }

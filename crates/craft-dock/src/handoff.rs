@@ -1,14 +1,15 @@
 //! The host's requests an app takes through its egui context and answers there: its look (feature
-//! `look`) and its keys (feature `keys`). Whatever runs the session, the desktop's
-//! [`crate::eframe_guest`] or a page's session on the web ([`hand`], [`cancel`], [`pump`]), hands
-//! each request to the app with [`give`] and sends what [`answers`] returns; the app takes and
-//! answers through [`crate::look`] and [`crate::keys`]. A newer request of a feature replaces one
-//! the app has not taken yet.
+//! `look`), its keys (feature `keys`), and its saves (feature `document`, whose requests
+//! [`crate::document`] keeps). Whatever runs the session, the desktop's [`crate::eframe_guest`] or
+//! a page's session on the web ([`hand`], [`cancel`]), hands each request to the app with [`give`];
+//! both send what the app handed out with [`pump`]. The app takes and answers through
+//! [`crate::look`], [`crate::keys`] and [`crate::document`]. A newer request of a feature replaces
+//! one the app has not taken yet.
 
 use serde_json::Value;
 
 use crate::envelope::Failure;
-use crate::protocol::{Bindings, GuestNote, HostRequest, KeyPressed, KeysSet, Look, LookSet, codes};
+use crate::protocol::{Bindings, GuestNote, HostRequest, KeyPressed, KeysSet, Look, LookSet, Modified, codes};
 use crate::session::Message as _;
 use crate::session::Peer;
 use crate::transport::MessageSender;
@@ -97,19 +98,21 @@ pub fn hand<S: MessageSender, K>(ctx: &egui::Context, peer: &mut Peer<S, K>, req
             if let Some((replaced, failure)) = give(ctx, req, request) {
                 peer.answer(replaced, Err(failure))?;
             }
-            ctx.request_repaint();
         }
+        Err(HostRequest::Save(_)) => crate::document::give(ctx, [req]),
         Err(other) => {
             peer.answer(req, Err(Failure::unknown_method(other.name())))?;
+            return Ok(());
         }
     }
+    ctx.request_repaint();
     Ok(())
 }
 
 /// The same session: the host withdrew request `req`. Returns whether it was one handed to the app
 /// and not yet taken, which is then answered cancelled.
 pub fn cancel<S: MessageSender, K>(ctx: &egui::Context, peer: &mut Peer<S, K>, req: u64) -> crate::Result<bool> {
-    if !withdraw(ctx, req) {
+    if !withdraw(ctx, req) && !crate::document::withdraw(ctx, req) {
         return Ok(false);
     }
     peer.answer(req, Err(Failure::cancelled()))?;
@@ -121,6 +124,16 @@ pub fn cancel<S: MessageSender, K>(ctx: &egui::Context, peer: &mut Peer<S, K>, r
 pub fn pump<S: MessageSender, K>(ctx: &egui::Context, peer: &mut Peer<S, K>) -> crate::Result<()> {
     for (req, outcome) in answers(ctx) {
         peer.answer(req, outcome)?;
+    }
+    for (req, outcome) in crate::document::answers(ctx) {
+        let outcome = match outcome {
+            Ok(saved) => serde_json::to_value(saved).map_err(Failure::unwritable),
+            Err(failure) => Err(failure),
+        };
+        peer.answer(req, outcome)?;
+    }
+    if let Some(modified) = crate::document::modified_change(ctx) {
+        peer.note(&GuestNote::Modified(Modified { modified }), Vec::new())?;
     }
     for action in crate::keys::pressed(ctx) {
         peer.note(&GuestNote::KeyPressed(KeyPressed { action }), Vec::new())?;
@@ -193,4 +206,104 @@ pub(crate) fn take<T: Clone + Send + Sync + 'static>(ctx: &egui::Context, featur
 /// The app answered request `req`.
 pub(crate) fn answer(ctx: &egui::Context, req: u64, result: Result<Value, Failure>) {
     ctx.data_mut(|data| data.get_temp_mut_or_default::<Answers>(answers_id()).0.push((req, result)));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::convert::Infallible;
+    use std::rc::Rc;
+
+    use serde::Serialize;
+    use serde_json::json;
+
+    use super::*;
+    use crate::document::{answer_save, set_modified, take_save_request};
+    use crate::envelope::{Envelope, Note, Request, Response};
+    use crate::protocol::{DOCUMENT, KEYS, LOOK, SaveOutcome};
+    use crate::session::{AppInfo, CORE, Features, Inbound, Welcome};
+    use crate::transport::{Binding, Received};
+
+    /// A transport that keeps what it sent.
+    #[derive(Clone, Default)]
+    struct Wire(Rc<RefCell<Vec<Envelope>>>);
+
+    impl MessageSender for Wire {
+        type Handle = Infallible;
+        const BINDING: Binding = Binding::Desktop;
+
+        fn send<M: Serialize>(&mut self, message: &M, _: Vec<Self::Handle>) -> std::io::Result<()> {
+            let message = serde_json::to_value(message).and_then(serde_json::from_value).map_err(std::io::Error::other)?;
+            self.0.borrow_mut().push(message);
+            Ok(())
+        }
+    }
+
+    impl Wire {
+        fn take(&self) -> Vec<Envelope> {
+            std::mem::take(&mut self.0.borrow_mut())
+        }
+    }
+
+    /// A session that agreed the features the handoff serves.
+    fn running(wire: &Wire) -> Peer<Wire, ()> {
+        let mut peer = Peer::awaiting_hello(wire.clone());
+        let agreed: Features = [CORE, LOOK, KEYS, DOCUMENT].iter().map(|(name, version)| ((*name).to_owned(), *version)).collect();
+        let welcome = Welcome { app: AppInfo::new("SolidCraft", "0"), features: agreed.clone(), fields: Default::default() };
+        peer.agree(0, agreed, &welcome).expect("the session starts");
+        wire.take();
+        peer
+    }
+
+    /// The host's request `req` arrives, as the session reads it.
+    fn arrive(peer: &mut Peer<Wire, ()>, req: u64, method: &str) -> HostRequest {
+        let request = Envelope::Request(Request { req, method: method.to_owned(), params: json!({}), timeout_ms: None });
+        match peer.receive::<HostRequest, GuestNote, Infallible>(Received::Message(request, Vec::new())) {
+            Some(Inbound::Request { request, .. }) => request,
+            _ => panic!("request {req} ({method}) arrives"),
+        }
+    }
+
+    /// A save handed to the app is answered with its outcome, and whether it has unsaved work and
+    /// the host's keys pressed in it follow, all in one pump.
+    #[test]
+    fn a_save_reaches_the_app_and_its_answer_the_host() {
+        let (ctx, wire) = (egui::Context::default(), Wire::default());
+        let mut peer = running(&wire);
+        let request = arrive(&mut peer, 1, "document.save");
+        hand(&ctx, &mut peer, 1, request).expect("handed");
+        assert_eq!(take_save_request(&ctx).map(|request| request.req), Some(1));
+        let saved = SaveOutcome::Saved { path: "/study.fieldcraft".into() };
+        answer_save(&ctx, 1, Ok(saved.clone()));
+        set_modified(&ctx, false);
+        crate::keys::press(&ctx, "file.save");
+        pump(&ctx, &mut peer).expect("pumped");
+        let sent = wire.take();
+        assert!(
+            matches!(&sent[..], [
+                Envelope::Response(Response { res: 1, outcome: Ok(answer) }),
+                Envelope::Note(Note { note: modified, params: unsaved }),
+                Envelope::Note(Note { note: pressed, params: action }),
+            ] if *answer == serde_json::to_value(&saved).expect("written")
+                && modified == "document.modified" && *unsaved == json!({"modified": false})
+                && pressed == "keys.pressed" && *action == json!({"action": "file.save"})),
+            "{sent:?}"
+        );
+        pump(&ctx, &mut peer).expect("pumped");
+        assert!(wire.take().is_empty(), "each goes once");
+    }
+
+    /// A save withdrawn before the app took it is answered cancelled and never reaches the app; a
+    /// request the handoff never had is left to the session's other features.
+    #[test]
+    fn a_save_withdrawn_before_the_app_takes_it_is_cancelled() {
+        let (ctx, wire) = (egui::Context::default(), Wire::default());
+        let mut peer = running(&wire);
+        let request = arrive(&mut peer, 2, "document.save");
+        hand(&ctx, &mut peer, 2, request).expect("handed");
+        assert!(cancel(&ctx, &mut peer, 2).expect("cancelled"));
+        assert!(matches!(&wire.take()[..], [Envelope::Response(Response { res: 2, outcome: Err(_) })]));
+        assert_eq!(take_save_request(&ctx), None);
+        assert!(!cancel(&ctx, &mut peer, 9).expect("not ours"));
+    }
 }

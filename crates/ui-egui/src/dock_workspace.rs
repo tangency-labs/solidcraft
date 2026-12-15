@@ -132,6 +132,9 @@ pub trait WebDock {
     /// SolidCraft's look and keys for the other app (features `look`, `keys`). Cheap to call every
     /// frame: each goes to it once its session runs and again only when it changed.
     fn share(&self, look: &craft_dock::protocol::Look, bindings: &craft_dock::protocol::Bindings);
+    /// The user saved: ask the other app to save its work too (feature `document`); returns the
+    /// request, whose answer [`WebDock::take_heard`] brings.
+    fn save(&self) -> Result<u64, String>;
 }
 
 /// What the other app said about a request of [`WebDock`].
@@ -145,6 +148,8 @@ pub enum WebHeard {
     Progress(craft_dock::envelope::Progress),
     /// A key of this action, whose command SolidCraft owns, was pressed in it (`keys.pressed`).
     KeyPressed(String),
+    /// How its save for request `req` went (feature `document`).
+    Saved { req: u64, outcome: Result<craft_dock::protocol::SaveOutcome, craft_dock::envelope::Failure> },
 }
 
 /// Where the other app's page is.
@@ -230,7 +235,18 @@ pub(crate) fn save_too(app: &mut SolveApp) {
     #[cfg(not(target_arch = "wasm32"))]
     desktop::save_too(app);
     #[cfg(target_arch = "wasm32")]
-    let _ = app;
+    web::save_too(app);
+}
+
+/// What the app inside said about the save SolidCraft asked of it (feature `document`), for the
+/// status line: the text and whether it is an error.
+fn saved_said(outcome: Result<craft_dock::protocol::SaveOutcome, craft_dock::envelope::Failure>) -> (String, bool) {
+    use craft_dock::protocol::SaveOutcome;
+    match outcome {
+        Ok(SaveOutcome::Saved { path }) => (tr!("ui.dock_saved", app = LABEL, path = &path).to_string(), false),
+        Ok(SaveOutcome::Cancelled) => (tr!("ui.dock_save_cancelled", app = LABEL).to_string(), true),
+        Err(failure) => (tr!("ui.dock_save_failed", app = LABEL, reason = &failure.to_string()).to_string(), true),
+    }
 }
 
 /// The window's GPU device, which the other app's textures are opened on.
@@ -456,7 +472,7 @@ mod desktop {
 
     use craft_dock::host::{Host, HostConfig, HostEvent};
     use craft_dock::locate::Known;
-    use craft_dock::protocol::{Grid, GridPlane, Role, SaveOutcome, UpAxis, ViewState, VisualStyle};
+    use craft_dock::protocol::{Grid, GridPlane, Role, UpAxis, ViewState, VisualStyle};
     use craft_dock::ui::GuestPanel;
     use serde_json::{Value, json};
     use solidcraft_engine::schema::dock::DockApp;
@@ -1011,11 +1027,7 @@ mod desktop {
                 HostEvent::KeyPressed(action) => hosted.pressed.push(action),
                 HostEvent::Saved { outcome, .. } => {
                     log::info!("dock: {label} answered a save: {outcome:?}");
-                    said.push(match outcome {
-                        Ok(SaveOutcome::Saved { path }) => (tr!("ui.dock_saved", app = label, path = &path).to_string(), false),
-                        Ok(SaveOutcome::Cancelled) => (tr!("ui.dock_save_cancelled", app = label).to_string(), true),
-                        Err(failure) => (tr!("ui.dock_save_failed", app = label, reason = &failure.to_string()).to_string(), true),
-                    });
+                    said.push(super::saved_said(outcome));
                 }
                 HostEvent::Design { result: Err(failure), .. } => {
                     log::warn!("dock: {label} could not open the design: {failure}");
@@ -1361,6 +1373,7 @@ mod web {
         let label = super::LABEL;
         let web = &mut app.dock_workspace.web;
         let mut pressed = Vec::new();
+        let mut said = Vec::new();
         for heard in dock.take_heard() {
             match heard {
                 WebHeard::Ran { req, result } => {
@@ -1376,6 +1389,10 @@ mod web {
                 }
                 WebHeard::Progress(progress) => super::delegate::progress(&mut app.delegated, &web.asking, progress),
                 WebHeard::KeyPressed(action) => pressed.push(action),
+                WebHeard::Saved { req, outcome } => {
+                    log::info!("dock: {label} answered save request {req}: {outcome:?}");
+                    said.push(super::saved_said(outcome));
+                }
             }
         }
         super::delegate::cancel_stopped(&app.delegated, &web.asking, &mut Page(dock), label, ctx);
@@ -1384,6 +1401,23 @@ mod web {
         }
         for action in pressed {
             super::press_as_own(app, &action);
+        }
+        for (text, error) in said {
+            app.set_localized_status(text, error);
+        }
+    }
+
+    /// The user's Save asks the app's page to save its work too, once its session agreed
+    /// `document`.
+    pub(super) fn save_too(app: &mut SolveApp) {
+        let Some(dock) = app.services.web_dock.as_deref() else { return };
+        if dock.state() != WebDockState::Open {
+            return;
+        }
+        if let Err(e) = dock.save() {
+            log::warn!("dock: {} was not asked to save: {e}", super::LABEL);
+            let text = tr!(app, "ui.dock_save_failed", app = super::LABEL, reason = &e).to_string();
+            app.set_localized_status(text, true);
         }
     }
 
