@@ -16,13 +16,16 @@
 //! (XInput 1's ProximityOut; XInput 2 has no proximity events). XWayland gives a pen no proximity
 //! class and sends nothing when it goes out of range, so there a pen only leaves by moving off. A thread waits on the connection and wakes the
 //! app for each event, so a pen taken out of range over an idle window still ends its hover.
+//! X has one cursor for the mouse and the pen: when the mouse takes it off the window, a pen still
+//! in range leaves too, since X sends the pen's events, its ProximityOut included, to whatever
+//! window the cursor is over now.
 //!
 //! Which device is a pen comes from what X says about it: its XInput device type (`TABLET`,
 //! `STYLUS`, `ERASER`) or an absolute `Abs Pressure` axis, never its name. A device X calls a
 //! touchpad (`TOUCHPAD`, or `TOUCH` for a tablet's finger surface) stays the mouse, pressure axis or
 //! not. Touchscreens are left to winit's touch events.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -176,32 +179,41 @@ pub fn to_event(device: &Device, e: &XEvent, pixels_per_point: f32, time: f64) -
     Some(event)
 }
 
-/// Which pens are over the window, so each one's Enter and Leave come once, as the web's
-/// `pointerover` and `pointerleave` do. The mouse's pass through as X sends them.
+/// Which pens are over the window, with their source (pen or eraser), so each one's Enter and
+/// Leave come once, as the web's `pointerover` and `pointerleave` do. The mouse's pass through as
+/// X sends them.
 #[derive(Default)]
-pub struct Over(HashSet<i64>);
+pub struct Over(HashMap<i64, Source>);
 
 impl Over {
     /// One event, as the events to send: an Enter goes first when a pen wasn't over the window
-    /// yet, and a pen's Enter or Leave only goes when it changes that.
+    /// yet, and a pen's Enter or Leave only goes when it changes that. The mouse's Leave takes
+    /// every pen still over the window with it, first.
     pub fn track(&mut self, e: PointerEvent, out: &mut Vec<PointerEvent>) {
         if !e.is_pen() {
+            if e.phase == Phase::Leave {
+                let mut pens: Vec<_> = self.0.drain().collect();
+                pens.sort_unstable_by_key(|(id, _)| *id);
+                for (id, source) in pens {
+                    out.push(PointerEvent::new(source, id, Phase::Leave, e.sample.pos, e.sample.time));
+                }
+            }
             out.push(e);
             return;
         }
         match e.phase {
             Phase::Leave => {
-                if self.0.remove(&e.id) {
+                if self.0.remove(&e.id).is_some() {
                     out.push(e);
                 }
             }
             Phase::Enter => {
-                if self.0.insert(e.id) {
+                if self.0.insert(e.id, e.source).is_none() {
                     out.push(e);
                 }
             }
             _ => {
-                if self.0.insert(e.id) {
+                if self.0.insert(e.id, e.source).is_none() {
                     out.push(PointerEvent { phase: Phase::Enter, button: None, ..e.clone() });
                 }
                 out.push(e);
@@ -559,6 +571,39 @@ mod tests {
         out.clear();
         over.track(PointerEvent::new(Source::Mouse, MOUSE, Phase::Leave, at, 0.0), &mut out);
         assert_eq!(out.len(), 1, "the mouse's Leave goes as X sent it");
+    }
+
+    /// A pen hovers, then the mouse takes the cursor off the window (seen on Xorg with a uinput
+    /// tablet): X sends the pen's ProximityOut to the window under the cursor now, not this one,
+    /// so the mouse's Leave is the pen's Leave too. Back over the window it enters again.
+    #[test]
+    fn the_mouse_taking_the_cursor_away_ends_a_pens_hover() {
+        let mouse = classify(Some("MOUSE"), &[], false).unwrap();
+        let eraser = Device { source: Source::Eraser, ..pen() };
+        let hover = |device| XEvent { device, kind: Some(Kind::Motion), x: 4.0, y: 6.0, ..XEvent::default() };
+        let mouse_leave = XEvent { device: 4, kind: Some(Kind::Leave), x: 2558.0, y: 799.0, time: 9, ..XEvent::default() };
+        let mut over = Over::default();
+        let mut out = Vec::new();
+        over.track(to_event(&pen(), &hover(12), 1.0, 0.0).unwrap(), &mut out);
+        over.track(to_event(&eraser, &hover(13), 1.0, 0.0).unwrap(), &mut out);
+        out.clear();
+        over.track(to_event(&mouse, &mouse_leave, 2.0, 1.0).unwrap(), &mut out);
+        let left: Vec<_> = out.iter().map(|e| (e.source, e.id, e.phase, e.sample.pos)).collect();
+        let at = egui::pos2(1279.0, 399.5);
+        assert_eq!(
+            left,
+            [
+                (Source::Pen, PEN_IDS + 12, Phase::Leave, at),
+                (Source::Eraser, PEN_IDS + 13, Phase::Leave, at),
+                (Source::Mouse, MOUSE, Phase::Leave, at)
+            ]
+        );
+        out.clear();
+        // A late ProximityOut for the pen that already left adds nothing.
+        over.track(to_event(&pen(), &XEvent { kind: Some(Kind::Leave), ..hover(12) }, 1.0, 2.0).unwrap(), &mut out);
+        assert!(out.is_empty());
+        over.track(to_event(&pen(), &hover(12), 1.0, 3.0).unwrap(), &mut out);
+        assert_eq!(out.iter().map(|e| e.phase).collect::<Vec<_>>(), [Phase::Enter, Phase::Move]);
     }
 
     /// A pen taken out of range over an idle window: the waiting thread wakes the app, and the
