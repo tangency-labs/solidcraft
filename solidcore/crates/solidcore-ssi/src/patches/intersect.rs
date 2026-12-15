@@ -36,7 +36,7 @@ use std::collections::HashMap;
 
 use crate::patches::surface3::Surf;
 
-use crate::patch::ExactPatchSource;
+use crate::patch::ExactPatch;
 use crate::patches::algebraic::{Algebraic, Fitter, MAX_DEGREE};
 use crate::patches::bspline_coincide;
 use crate::patches::coincide::{self, Spacing};
@@ -114,13 +114,19 @@ pub struct CurvePoint {
 /// curve was proved rather than guessed later from sampled normals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CurveKind {
-    /// The surfaces cross transversally along the curve.
+    /// The surfaces cross transversally along the curve (certified exact real-number incidence).
     Crossing,
     /// The surfaces are tangent along the curve (a proved valley or higher-order
     /// contact curve).
     Tangent,
     /// The boundary of a region where the two surfaces coincide.
     RegionBoundary,
+    /// Explicitly tolerance-classified contact curve (NOT a certified exact
+    /// real-number crossing): emitted when a tolerance-discovered tangent or
+    /// zero-edge sweep was certified inside the 1-ULP/strip tolerance band rather
+    /// than by an exact real-number incidence witness. Never merged into
+    /// [`CurveKind::Crossing`].
+    ToleranceContact,
 }
 
 /// One traced arc before joining, carrying the kind proved for it.
@@ -236,18 +242,29 @@ pub fn intersect_bodies(
     body_b: &[Patch],
     options: &Options,
 ) -> Result<Intersection, Error> {
-    intersect_bodies_with_exact(body_a, body_b, options, None, None)
+    let sets_a: Vec<Vec<Piece>> = body_a
+        .iter()
+        .enumerate()
+        .map(|(i, p)| p.bezier_pieces(i))
+        .collect::<Result<_, _>>()?;
+    let sets_b: Vec<Vec<Piece>> = body_b
+        .iter()
+        .enumerate()
+        .map(|(i, p)| p.bezier_pieces(i))
+        .collect::<Result<_, _>>()?;
+    intersect_bodies_exact(body_a, body_b, &sets_a, &sets_b, options, None, None)
 }
 
-/// Internal entry point used by `global_surface_intersect` to supply untouched original
-/// homogeneous B-spline nets (prior to `split_srf` and `c / w` projection) for exact `ExactRat`
-/// coincidence certification.
-pub(crate) fn intersect_bodies_with_exact(
+/// Intersects precomputed Bézier pieces. Kernel surfaces also supply the restricted
+/// homogeneous net for tracing and the original net for exact coincidence checking.
+pub(crate) fn intersect_bodies_exact(
     body_a: &[Patch],
     body_b: &[Patch],
+    sets_a: &[Vec<Piece>],
+    sets_b: &[Vec<Piece>],
     options: &Options,
-    exact_a: Option<&[Option<ExactPatchSource>]>,
-    exact_b: Option<&[Option<ExactPatchSource>]>,
+    exact_a: Option<&[ExactPatch]>,
+    exact_b: Option<&[ExactPatch]>,
 ) -> Result<Intersection, Error> {
     let none = |body: &[Patch]| vec![None; body.len()];
     let bspline = body_a
@@ -268,31 +285,44 @@ pub(crate) fn intersect_bodies_with_exact(
     // transversal paraboloids, ssi-corpus c1n_parab_parab_circle). Where the
     // other side has one the field path applies already, and the fit is only
     // cost (3.9 -> 10.7 ms, c9n_deg6_circle).
-    let quadric = |body: &[Patch], others: &[Patch]| -> Vec<Option<Algebraic>> {
-        body.iter()
-            .enumerate()
-            .map(|(i, p)| {
-                if p.analytic.is_some() || others.iter().all(|o| o.analytic.is_some()) {
-                    return None;
-                }
-                let mut fitter = Fitter::new(p, i)?;
-                (0..2).find_map(|_| if fitter.open() { fitter.next() } else { None })
-            })
-            .collect()
-    };
-    let (pre_a, pre_b) = (quadric(body_a, body_b), quadric(body_b, body_a));
+    let quadric =
+        |body: &[Patch], sets: &[Vec<Piece>], others: &[Patch]| -> Vec<Option<Algebraic>> {
+            body.iter()
+                .zip(sets)
+                .map(|(p, pcs)| {
+                    if p.analytic.is_some() || others.iter().all(|o| o.analytic.is_some()) {
+                        return None;
+                    }
+                    let mut fitter = Fitter::from_pieces(pcs.clone())?;
+                    (0..2).find_map(|_| if fitter.open() { fitter.next() } else { None })
+                })
+                .collect()
+        };
+    let (pre_a, pre_b) = (
+        quadric(body_a, sets_a, body_b),
+        quadric(body_b, sets_b, body_a),
+    );
     match intersect_with(
-        body_a, body_b, &short, &pre_a, &pre_b, exact_a, exact_b, false,
+        body_a, body_b, sets_a, sets_b, &short, &pre_a, &pre_b, exact_a, exact_b, false,
     ) {
         Err(refused @ Error::Tangent { .. }) => {
             let (mut forms_a, mut forms_b) = (none(body_a), none(body_b));
             let mut fitters: Vec<(bool, usize, Fitter)> = body_a
                 .iter()
+                .zip(sets_a)
                 .enumerate()
-                .map(|(i, p)| (true, i, p))
-                .chain(body_b.iter().enumerate().map(|(i, p)| (false, i, p)))
-                .filter(|(_, _, p)| p.analytic.is_none())
-                .filter_map(|(in_a, i, p)| Fitter::new(p, i).map(|f| (in_a, i, f)))
+                .map(|(i, (p, pcs))| (true, i, p, pcs))
+                .chain(
+                    body_b
+                        .iter()
+                        .zip(sets_b)
+                        .enumerate()
+                        .map(|(i, (p, pcs))| (false, i, p, pcs)),
+                )
+                .filter(|(_, _, p, _)| p.analytic.is_none())
+                .filter_map(|(in_a, i, _, pcs)| {
+                    Fitter::from_pieces(pcs.clone()).map(|f| (in_a, i, f))
+                })
                 .collect();
             fitters.sort_by_key(|(in_a, i, _)| {
                 (
@@ -345,16 +375,17 @@ pub(crate) fn intersect_bodies_with_exact(
             if forms_a.iter().chain(&forms_b).all(Option::is_none) {
                 if short.budget < options.budget && exhausted(&refused) {
                     return intersect_with(
-                        body_a, body_b, options, &pre_a, &pre_b, exact_a, exact_b, true,
+                        body_a, body_b, sets_a, sets_b, options, &pre_a, &pre_b, exact_a, exact_b,
+                        true,
                     );
                 }
                 return intersect_with(
-                    body_a, body_b, options, &pre_a, &pre_b, exact_a, exact_b, true,
+                    body_a, body_b, sets_a, sets_b, options, &pre_a, &pre_b, exact_a, exact_b, true,
                 )
                 .map_err(|_| refused);
             }
             intersect_with(
-                body_a, body_b, options, &forms_a, &forms_b, exact_a, exact_b, true,
+                body_a, body_b, sets_a, sets_b, options, &forms_a, &forms_b, exact_a, exact_b, true,
             )
         }
         other => other,
@@ -379,11 +410,13 @@ const LOCAL_REACH: f64 = 1.0 / 16.0;
 fn intersect_with(
     body_a: &[Patch],
     body_b: &[Patch],
+    sets_a: &[Vec<Piece>],
+    sets_b: &[Vec<Piece>],
     options: &Options,
     forms_a: &[Option<Algebraic>],
     forms_b: &[Option<Algebraic>],
-    exact_a: Option<&[Option<ExactPatchSource>]>,
-    exact_b: Option<&[Option<ExactPatchSource>]>,
+    exact_a: Option<&[ExactPatch]>,
+    exact_b: Option<&[ExactPatch]>,
     local: bool,
 ) -> Result<Intersection, Error> {
     let fields_a: Vec<Option<Field>> = body_a
@@ -406,19 +439,6 @@ fn intersect_with(
                 .or_else(|| f.as_ref().map(Field::Algebraic))
         })
         .collect();
-    // Each patch's Bézier pieces, made once for every use below (five times,
-    // a 31 x 31 span plane's took most of its 39 ms, ssi-corpus
-    // c9n_many_spans_plane_sphere).
-    let sets_a: Vec<Vec<Piece>> = body_a
-        .iter()
-        .enumerate()
-        .map(|(i, p)| p.bezier_pieces(i))
-        .collect::<Result<_, _>>()?;
-    let sets_b: Vec<Vec<Piece>> = body_b
-        .iter()
-        .enumerate()
-        .map(|(i, p)| p.bezier_pieces(i))
-        .collect::<Result<_, _>>()?;
     let pieces_a: Vec<Piece> = sets_a.iter().flatten().cloned().collect();
     let pieces_b: Vec<Piece> = sets_b.iter().flatten().cloned().collect();
     let mut bounds = [
@@ -508,29 +528,31 @@ fn intersect_with(
     let mut certified_arc_count: usize = 0;
     let mut points: Vec<CurvePoint> = Vec::new();
     let mut vertices: Vec<V3> = Vec::new();
-    for (ia, ((pa, &field_a), set_a)) in body_a.iter().zip(&fields_a).zip(&sets_a).enumerate() {
-        for (ib, ((pb, &field_b), set_b)) in body_b.iter().zip(&fields_b).zip(&sets_b).enumerate() {
+    for (ia, ((pa, &field_a), set_a)) in body_a.iter().zip(&fields_a).zip(sets_a).enumerate() {
+        for (ib, ((pb, &field_b), set_b)) in body_b.iter().zip(&fields_b).zip(sets_b).enumerate() {
+            let exact_patch_a = exact_a.and_then(|s| s.get(ia));
+            let exact_patch_b = exact_b.and_then(|s| s.get(ib));
+            let hom_a = exact_patch_a.map(ExactPatch::homogeneous);
+            let hom_b = exact_patch_b.map(ExactPatch::homogeneous);
             let non_analytic_pair = pa.analytic.is_none() && pb.analytic.is_none();
             let check_exact = || {
                 let require_exact = exact_a.is_some() || exact_b.is_some();
-                let ex_a = exact_a.and_then(|s| s.get(ia)).and_then(Option::as_ref);
-                let ex_b = exact_b.and_then(|s| s.get(ib)).and_then(Option::as_ref);
                 bspline_coincide::check(
                     pa,
                     ia,
                     set_a,
-                    ex_a,
+                    exact_patch_a.map(|patch| &patch.source),
                     require_exact,
                     pb,
                     ib,
                     set_b,
-                    ex_b,
+                    exact_patch_b.map(|patch| &patch.source),
                     &spacing,
                 )
             };
-            if let Some(found) =
-                quadric::pair(pa, ia, field_a, set_a, pb, ib, field_b, set_b, &closed)?
-            {
+            if let Some(found) = quadric::pair(
+                pa, ia, field_a, set_a, hom_a, pb, ib, field_b, set_b, hom_b, &closed,
+            )? {
                 coincident.push((ia, ib));
                 shared.extend(found.arcs);
                 loops.extend(found.loops);
@@ -549,9 +571,9 @@ fn intersect_with(
                 coincident.push((ia, ib));
                 loops.extend(found.curves);
                 certified_arc_count += found.arc_count;
-            } else if let Some(arcs) =
-                coincide::boundary(pa, ia, field_a, set_a, pb, ib, field_b, set_b, &spacing)?
-            {
+            } else if let Some(arcs) = coincide::boundary(
+                pa, ia, field_a, set_a, hom_a, pb, ib, field_b, set_b, hom_b, &spacing,
+            )? {
                 coincident.push((ia, ib));
                 shared.extend(arcs);
             } else if let Some(found) = (options.exact_nets && !non_analytic_pair)
@@ -561,9 +583,9 @@ fn intersect_with(
                 coincident.push((ia, ib));
                 loops.extend(found.curves);
                 certified_arc_count += found.arc_count;
-            } else if let Some((arcs, touches, crossings)) =
-                trace2d::trace_pair(pa, ia, field_a, set_a, pb, ib, field_b, set_b, &field)?
-            {
+            } else if let Some((arcs, touches, crossings)) = trace2d::trace_pair_with_hom(
+                pa, ia, field_a, set_a, hom_a, pb, ib, field_b, set_b, hom_b, &field,
+            )? {
                 coincident.push((ia, ib));
                 shared.extend(arcs);
                 vertices.extend(crossings);
@@ -643,10 +665,13 @@ fn intersect_with(
             {
                 let side = of_patch_mut(&mut sides_b, b)?;
                 if side.is_none() {
-                    *side = Some(Side::with_pieces(
+                    *side = Some(Side::with_hom_pieces(
                         of_patch(body_b, b)?,
                         b.patch,
-                        of_patch(&sets_b, b)?.clone(),
+                        of_patch(sets_b, b)?.clone(),
+                        exact_b
+                            .and_then(|s| s.get(b.patch))
+                            .map(ExactPatch::homogeneous),
                     )?);
                 }
                 if let Some(side) = side {
@@ -1645,6 +1670,105 @@ fn unfolded(arc: Vec<CurvePoint>, link: f64) -> Vec<CurvePoint> {
     arc
 }
 
+#[derive(Clone, Copy)]
+enum TwinDecision {
+    Keep,
+    KeepRanked,
+    Discard,
+}
+
+fn contact_rank(kind: CurveKind) -> Option<u8> {
+    match kind {
+        CurveKind::Crossing => Some(3),
+        CurveKind::Tangent => Some(2),
+        CurveKind::ToleranceContact => Some(1),
+        CurveKind::RegionBoundary => None,
+    }
+}
+
+/// Equality of the *stored polyline and both parameter tracks*, up to reversal.
+/// This does not prove two separately sampled continuous branches coincide.
+fn same_sampled_arc(a: &[CurvePoint], b: &[CurvePoint]) -> bool {
+    if a.len() < 2 || a.len() != b.len() {
+        return false;
+    }
+    let same_node = |(a, b): (&CurvePoint, &CurvePoint)| {
+        a.p == b.p
+            && a.a == b.a
+            && a.b == b.b
+            && a.p
+                .into_iter()
+                .chain([a.a.u, a.a.v, a.b.u, a.b.v])
+                .all(f64::is_finite)
+    };
+    a.iter().zip(b).all(same_node) || a.iter().zip(b.iter().rev()).all(same_node)
+}
+
+/// Resolve exact mixed-kind duplicate records before the legacy proximity test.
+/// Exact sample equality is transitive; no chain of pairwise distance tests can
+/// consume a different branch. Keep the winner's own index, direction and UVs.
+fn rank_contact_twins(arcs: &[Arc]) -> Option<Vec<TwinDecision>> {
+    struct Group {
+        first: usize,
+        winner: (u8, usize),
+        rest: Vec<usize>,
+        mixed: bool,
+    }
+    type EndpointKey = (usize, [u64; 3], [u64; 3]);
+    let mut ranks = arcs.iter().filter_map(|arc| contact_rank(arc.kind));
+    let first = ranks.next()?;
+    if !ranks.any(|rank| rank != first) {
+        return None;
+    }
+
+    let mut bins: HashMap<EndpointKey, Vec<Group>> = HashMap::new();
+    // Signed zeros denote the same coordinate for equality and bucketing.
+    let bits = |p: V3| p.map(|x| if x == 0.0 { 0 } else { x.to_bits() });
+    for (i, arc) in arcs.iter().enumerate() {
+        let Some(rank) = contact_rank(arc.kind) else {
+            continue;
+        };
+        let Some((a, b)) = arc.points.first().zip(arc.points.last()) else {
+            continue;
+        };
+        let (a, b) = (bits(a.p), bits(b.p));
+        let groups = bins
+            .entry((arc.points.len(), a.min(b), a.max(b)))
+            .or_default();
+        if let Some(group) = groups.iter_mut().find(|g| {
+            arcs.get(g.first)
+                .is_some_and(|other| same_sampled_arc(&other.points, &arc.points))
+        }) {
+            group.mixed |= rank != group.winner.0;
+            if rank > group.winner.0 {
+                group.winner = (rank, i);
+            }
+            group.rest.push(i);
+        } else {
+            groups.push(Group {
+                first: i,
+                winner: (rank, i),
+                rest: Vec::new(),
+                mixed: false,
+            });
+        }
+    }
+
+    let mut out = vec![TwinDecision::Keep; arcs.len()];
+    for group in bins.into_values().flatten().filter(|g| g.mixed) {
+        for i in std::iter::once(group.first).chain(group.rest) {
+            if let Some(d) = out.get_mut(i) {
+                *d = if i == group.winner.1 {
+                    TwinDecision::KeepRanked
+                } else {
+                    TwinDecision::Discard
+                };
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Arcs joined end to start into curves; an arc traced twice (along a piece
 /// boundary, either way) is kept once. No curve runs through a vertex (where branches
 /// cross): curves end there, as the edges of the intersection's graph. Arcs of
@@ -1653,8 +1777,15 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
     let at_vertex = |p: V3| vertices.iter().any(|&v| norm(sub(v, p)) < ctx.link);
     let cell = ctx.link * 4.0;
     let key_of = |p: V3| p.map(|x| (x / cell).floor() as i64);
+    let ranked = rank_contact_twins(&arcs);
     let mut unique: Vec<Arc> = Vec::new();
-    for arc in arcs {
+    let mut protected = Vec::new();
+    for (i, arc) in arcs.into_iter().enumerate() {
+        let keep_ranked = match ranked.as_ref().and_then(|decisions| decisions.get(i)) {
+            Some(TwinDecision::Discard) => continue,
+            Some(TwinDecision::KeepRanked) => true,
+            Some(TwinDecision::Keep) | None => false,
+        };
         let kind = arc.kind;
         let points = unfolded(arc.points, ctx.link);
         let (Some(first), Some(last), Some(middle)) =
@@ -1667,7 +1798,13 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
         // side, ran opposite ways, and joined end to start with its copy it was
         // a closed loop of twice its length (ssi-corpus
         // y23_t6_ex6_four_boundary_curves).
-        let twin = unique.iter().any(|other| {
+        let twin = unique.iter().zip(&protected).any(|(other, &other_ranked)| {
+            // Equal mixed-kind records have already been settled. Do not let
+            // an ambiguous same-kind proximity test displace that witness, or
+            // use it to suppress a different record.
+            if keep_ranked || other_ranked || other.kind != kind {
+                return false;
+            }
             let (Some(o_first), Some(o_last), Some(o_middle)) = (
                 other.points.first(),
                 other.points.last(),
@@ -1682,6 +1819,7 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
         });
         if !twin {
             unique.push(Arc { kind, points });
+            protected.push(keep_ranked);
         }
     }
     let mut starts: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
@@ -2030,5 +2168,182 @@ mod tests {
         assert_eq!(through.len(), 2);
         assert_eq!(through[0].kind, CurveKind::Crossing);
         assert_eq!(through[1].kind, CurveKind::Tangent);
+    }
+
+    /// Doot Round 7j #2: twin-deduplication MUST NEVER delete an exact `Crossing`
+    /// arc because of a nearby `ToleranceContact` arc (or vice versa), in EITHER
+    /// insertion order.
+    #[test]
+    fn doot_r7j_join_arcs_never_drops_crossing_for_nearby_tolerance_contact() {
+        let ctx = Ctx {
+            tolerance: 1e-11,
+            link: 1e-7,
+            resolution: 1e-5,
+            pad: 1e-12,
+            max_step: 0.02,
+            max_turn: 0.06,
+            budget: 1000,
+            visits: 0,
+        };
+        let off = det::powi(2.0, -25);
+        let tol_arc = Arc {
+            kind: CurveKind::ToleranceContact,
+            points: arc(&[[0.0, off, 0.0], [1.0, off, 0.0]]),
+        };
+        let cross_arc = Arc {
+            kind: CurveKind::Crossing,
+            points: arc(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        };
+        for (label, input) in [
+            ("tol_first", vec![tol_arc.clone(), cross_arc.clone()]),
+            ("crossing_first", vec![cross_arc, tol_arc]),
+        ] {
+            let curves = join_arcs(input, &[], &ctx);
+            assert_eq!(
+                curves.len(),
+                2,
+                "{label}: cross-kind proximity filter must preserve both curves, got {:?}",
+                curves.iter().map(|c| c.kind).collect::<Vec<_>>()
+            );
+            assert!(
+                curves.iter().any(|c| c.kind == CurveKind::Crossing),
+                "{label}: exact Crossing must survive"
+            );
+            assert!(
+                curves.iter().any(|c| c.kind == CurveKind::ToleranceContact),
+                "{label}: ToleranceContact must survive separately"
+            );
+        }
+    }
+    fn twin_test_ctx() -> Ctx {
+        Ctx {
+            tolerance: 1e-11,
+            link: 1e-7,
+            resolution: 1e-5,
+            pad: 1e-12,
+            max_step: 0.02,
+            max_turn: 0.06,
+            budget: 1000,
+            visits: 0,
+        }
+    }
+
+    fn cubic_trace(kind: CurveKind, sign: f64) -> Arc {
+        let points = [0.0, 0.25, 0.5, 0.75, 1.0]
+            .into_iter()
+            .map(|t| CurvePoint {
+                p: [t, 0.0, sign * t * (1.0 - t) * (t - 0.5)],
+                a: Param {
+                    patch: 2,
+                    u: t,
+                    v: 0.25,
+                },
+                b: Param {
+                    patch: 3,
+                    u: 1.0 - t,
+                    v: 0.75,
+                },
+            })
+            .collect();
+        Arc { kind, points }
+    }
+
+    #[test]
+    fn exact_contact_twins_keep_the_whole_best_arc_in_both_orders_and_directions() {
+        for (better, worse) in [
+            (CurveKind::Crossing, CurveKind::Tangent),
+            (CurveKind::Crossing, CurveKind::ToleranceContact),
+            (CurveKind::Tangent, CurveKind::ToleranceContact),
+        ] {
+            for reverse_better in [false, true] {
+                let mut good = cubic_trace(better, 1.0);
+                if reverse_better {
+                    good.points.reverse();
+                }
+                for reverse_worse in [false, true] {
+                    let mut low = cubic_trace(worse, 1.0);
+                    if reverse_worse {
+                        low.points.reverse();
+                    }
+                    for input in [vec![good.clone(), low.clone()], vec![low, good.clone()]] {
+                        let curves = join_arcs(input, &[], &twin_test_ctx());
+                        assert_eq!(curves.len(), 1);
+                        assert_eq!(curves[0].kind, better);
+                        assert!(!curves[0].closed);
+                        let out = &curves[0].points;
+                        assert_eq!(out.len(), good.points.len());
+                        for (a, b) in out.iter().zip(&good.points) {
+                            assert_eq!(a.p.map(f64::to_bits), b.p.map(f64::to_bits));
+                            assert_eq!(a.a, b.a);
+                            assert_eq!(a.b, b.b);
+                        }
+                    }
+                }
+            }
+        }
+        let [low, mid, high] = [
+            CurveKind::ToleranceContact,
+            CurveKind::Tangent,
+            CurveKind::Crossing,
+        ]
+        .map(|kind| cubic_trace(kind, 1.0));
+        for input in [
+            vec![low.clone(), mid.clone(), high.clone()],
+            vec![low.clone(), high.clone(), mid.clone()],
+            vec![mid.clone(), low.clone(), high.clone()],
+            vec![mid.clone(), high.clone(), low.clone()],
+            vec![high.clone(), low.clone(), mid.clone()],
+            vec![high.clone(), mid.clone(), low.clone()],
+        ] {
+            let curves = join_arcs(input, &[], &twin_test_ctx());
+            assert_eq!(curves.len(), 1);
+            assert_eq!(curves[0].kind, CurveKind::Crossing);
+        }
+    }
+
+    #[test]
+    fn coincident_endpoints_and_midpoint_are_not_branch_identity() {
+        let a = cubic_trace(CurveKind::Crossing, 1.0);
+        let b = cubic_trace(CurveKind::ToleranceContact, -1.0);
+        for input in [vec![a.clone(), b.clone()], vec![b, a.clone()]] {
+            assert_eq!(join_arcs(input, &[], &twin_test_ctx()).len(), 2);
+        }
+        // A broad earlier same-kind hit must not consume the actual Crossing
+        // that ranks over its exact contact twin.
+        let c = cubic_trace(CurveKind::Crossing, -1.0);
+        let t = cubic_trace(CurveKind::ToleranceContact, 1.0);
+        for input in [
+            vec![c.clone(), a.clone(), t.clone()],
+            vec![t.clone(), c.clone(), a.clone()],
+            vec![a.clone(), t.clone(), c.clone()],
+        ] {
+            let curves = join_arcs(input, &[], &twin_test_ctx());
+            assert_eq!(curves.len(), 2);
+            assert!(curves.iter().all(|c| c.kind == CurveKind::Crossing));
+            assert!(curves
+                .iter()
+                .any(|c| same_sampled_arc(&c.points, &a.points)));
+        }
+    }
+
+    #[test]
+    fn mixed_twins_require_whole_locus_and_both_uv_tracks() {
+        let a = cubic_trace(CurveKind::Crossing, 1.0);
+        let base = cubic_trace(CurveKind::ToleranceContact, 1.0);
+        let mut short = base.clone();
+        short.points.truncate(3);
+        let mut different_sheet = base.clone();
+        different_sheet.points[2].b.patch += 1;
+        let mut different_uv = base.clone();
+        different_uv.points[2].a.v += 0.125;
+        let mut diverges = base.clone();
+        diverges.points[4].p[2] += 0.125;
+        let mut region = base.clone();
+        region.kind = CurveKind::RegionBoundary;
+        for b in [short, different_sheet, different_uv, diverges, region] {
+            for input in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+                assert_eq!(join_arcs(input, &[], &twin_test_ctx()).len(), 2);
+            }
+        }
     }
 }
