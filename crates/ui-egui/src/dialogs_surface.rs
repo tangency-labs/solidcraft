@@ -2088,7 +2088,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 ],
             )
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, in_place } => {
+        FeatureKind::SurfaceUntrim { face, holes, outer, in_place, .. } => {
             let (index, picked) = match holes {
                 None => (0, Vec::new()),
                 Some(points) if points.is_empty() => (2, Vec::new()),

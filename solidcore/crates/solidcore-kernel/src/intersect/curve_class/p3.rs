@@ -425,6 +425,18 @@ pub fn curve_is_degenerate(
 /// vertices was not made. The loop was left open there. A 2D classification curve's piece,
 /// and a NaN distance, are not two points.
 ///
+/// Not upstream (#32502): the ends must be farther apart than the reach by more than
+/// [`TWO_POINTS_MARGIN`] of it. Ends exactly the reach apart are one point, since either may
+/// lie where the other is, and the two lengths are then often one length read twice. Where
+/// a block's top corner lies g inside two walls of a box, the line where its top plane
+/// crosses one wall has an end piece g long, from the wall's corner edge to the foot of the
+/// corner, and that end's deviation, its distance from the corner, is g too. Read sharply,
+/// rounding chose at each corner and pose, and where it chose two points at g 1.9e-5 the
+/// union was refused. The two lengths differ by rounding alone: 1e-16 near the origin, and
+/// far from it, where the boolean moves the operands near the origin, by the rounding of
+/// that move (2.8e-11 at 1e5). The margin is far above both and far below a real gap (#3700's
+/// ends 7e-7 apart at a reach of 5e-7 are 40% past it).
+///
 /// # Errors
 ///
 /// Those of the objects' zone tolerances and of evaluating `curve`.
@@ -448,8 +460,12 @@ pub(crate) fn interval_ends_are_two_points<O: ClassObject>(
     }
     let start = curve.evaluate_point(k, this.interval.min())?;
     let end = curve.evaluate_point(k, this.interval.max())?;
-    Ok(start.distance(end) > reach)
+    Ok(start.distance(end) > reach * (1.0 + TWO_POINTS_MARGIN))
 }
+
+/// How far past their reach two ends of a short piece must lie, as a fraction of the reach,
+/// to be two points ([`interval_ends_are_two_points`]): ends at the reach are one point.
+const TWO_POINTS_MARGIN: f64 = 1.0e-3;
 
 // ---- helpers ------------------------------------------------------------------------------
 
