@@ -784,6 +784,11 @@ fn floor_edges(b: &Body, corner: f64) -> Vec<usize> {
 /// nineteen points spread over its work: each stops there, as `Cancelled`, with the body as it
 /// was. The token is polled once more, by the session as the call returns; a cancel taken for
 /// the held refusal went on to search for a size that builds.
+///
+/// The work is counted on a warmed run. Work kept between calls in one process makes the first
+/// round of a process longer than the ones after it (about a tenth more polls), so a count taken
+/// on it would put the late cancels past the end of the later rounds' work. Two warmed rounds
+/// must poll alike, or the points would not be where they are meant to be.
 #[test]
 fn a_pocket_floor_round_cancelled_while_its_refusal_is_held_is_cancelled() {
     all_fixes();
@@ -797,11 +802,17 @@ fn a_pocket_floor_round_cancelled_while_its_refusal_is_held_is_cancelled() {
         });
         (made, volume(&b).to_bits() == before.to_bits())
     };
-    let counted = cancel::CancelToken::after_polls(u64::MAX);
-    let (built, unchanged) = round(&counted);
-    built.unwrap();
-    assert!(!unchanged, "the round is in the body");
-    let polls = counted.polls().unwrap();
+    let count = || {
+        let counted = cancel::CancelToken::after_polls(u64::MAX);
+        let (built, unchanged) = round(&counted);
+        built.unwrap();
+        assert!(!unchanged, "the round is in the body");
+        counted.polls().unwrap()
+    };
+    count();
+    let polls = count();
+    assert_eq!(count(), polls, "two warmed rounds poll alike");
+    let mut late = false;
     for part in 1..20 {
         let at = polls * part / 20;
         let token = cancel::CancelToken::after_polls(at);
@@ -815,7 +826,12 @@ fn a_pocket_floor_round_cancelled_while_its_refusal_is_held_is_cancelled() {
             "cancelled at poll {at} of {polls}: the body changed"
         );
         assert_eq!(token.polls(), Some(at + 1), "work after the cancel");
+        late |= at * 10 > polls * 9;
     }
+    assert!(
+        late,
+        "a cancel in the last tenth of the work, of {polls} polls"
+    );
 }
 
 /// #29989: closer still, the floor round's rail round a corner of radius c has its ends
