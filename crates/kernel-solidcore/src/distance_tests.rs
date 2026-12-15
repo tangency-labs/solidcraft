@@ -11,10 +11,15 @@ fn v(x: f64, y: f64, z: f64) -> Vec3 {
 
 /// The distance between two bodies, on their display meshes and then their exact faces.
 fn measured(a: &Body, b: &Body) -> BodyDistance {
+    measured_by(a, b, Search::WithCores)
+}
+
+fn measured_by(a: &Body, b: &Body, search: Search) -> BodyDistance {
     let (ta, tb) = (display_tolerance(a.size()), display_tolerance(b.size()));
     let (ma, mb) = (a.mesh(&ta).unwrap(), b.mesh(&tb).unwrap());
     let (sa, sb) = (DistanceShape::new(a, &ma, ta.chord), DistanceShape::new(b, &mb, tb.chord));
-    body_distance(&sa, &sb, f64::INFINITY).unwrap().unwrap()
+    let nearest = sa.mesh_closest(&sb, f64::INFINITY).unwrap();
+    distance_from_mesh(&sa, &sb, nearest, search).unwrap()
 }
 
 /// `a` and `b` are `want` mm apart to `1e-9` of their size, asked in either order, and the points
@@ -134,5 +139,31 @@ fn bodies_overlapping_by_a_hair_are_no_distance_apart() {
         assert_apart(&rod, &other, 0.0, &format!("rods {deep} into each other"));
         let lying = cylinder(v(15.0, 20.0, 30.0 - deep), v(1.0, 0.0, 0.0), 5.0, 30.0).unwrap();
         assert_apart(&plate, &lying, 0.0, &format!("a rod {deep} into a plate"));
+    }
+}
+
+/// A tube coped round another with a gap between them: its whole end is that far off the other's
+/// side. The cope's rims are splines fitted to the curves the walls meet in, and the nearest point
+/// of such a fit is nearer by its error, not by the bodies' shape: the answer is the rounds' own.
+#[test]
+fn a_tube_coped_round_another_stands_off_by_its_gap() {
+    let x = v(1.0, 0.0, 0.0);
+    let y = v(0.0, 1.0, 0.0);
+    let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut).unwrap().unwrap();
+    let tube = |base: Vec3, axis: Vec3, outer: f64, long: f64| {
+        cut(&cylinder(base, axis, outer, long).unwrap(), &cylinder(base - axis, axis, outer - 3.0, long + 2.0).unwrap())
+    };
+    let across = tube(v(-200.0, 0.0, 0.0), x, 20.0, 400.0);
+    for outer in [20.0, 12.0] {
+        let into = tube(v(0.0, 0.0, 0.0), y, outer, 100.0);
+        for gap in [2.0, 0.01] {
+            let coped = cut(&into, &cylinder(v(-100.0, 0.0, 0.0), x, 20.0 + gap, 200.0).unwrap());
+            for (a, b) in [(&across, &coped), (&coped, &across)] {
+                let (d, rounds) = (measured(a, b), measured_by(a, b, Search::RoundsOnly));
+                let what = format!("a tube of radius {outer} coped {gap} off: {} and {} by the rounds", d.distance, rounds.distance);
+                assert!(d.exact && d.distance.to_bits() == rounds.distance.to_bits(), "{what}");
+                assert!((d.distance - gap).abs() < 5e-6, "{what}");
+            }
+        }
     }
 }

@@ -11,10 +11,10 @@
 //! face's boundary) is dropped: the face's edges, offered too, then carry the minimum.
 //!
 //! Two features a small gap apart and curved apart (a rod beside a rod, or along a plate) hardly
-//! turn the points towards each other in a round, so the rounds run out first. Such a pair is
-//! also measured from the [`Core`] of one feature (a cylinder's axis), where the gap is no longer
-//! small. Every pair kept is of two points on the bodies, so a pair found this way can only bring
-//! the answer closer to the minimum.
+//! turn the points towards each other in a round, so the rounds run out first. Where both features
+//! are known in closed form, such a pair is also measured from the [`Core`] of one (a cylinder's
+//! axis), where the gap is no longer small. Every pair kept is of two points on the bodies, so a
+//! pair found this way can only bring the answer closer to the minimum.
 
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
@@ -303,10 +303,28 @@ fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Ve
     Some((Pair::new(p, q)?, moved <= 1e-12 * size))
 }
 
+/// Whether feature `f` of `s` is known in closed form: an analytic surface, or a line, a circle or
+/// an ellipse. A spline edge is most often fitted to the curve two faces meet in, and lies off
+/// both within its tolerance. The rounds stop by such an edge wherever they run out, but a search
+/// for its nearest point finds the deepest place of the fit, and gives the bodies less than
+/// their gap by it (a tube coped round another: 1e-6).
+fn closed_form(s: &DistanceShape, f: Feature) -> bool {
+    match f {
+        Feature::Face(i) => s.surface(i).is_some(),
+        Feature::Edge(i) => {
+            s.body.record().edges.get(i).is_some_and(|e| matches!(e.curve, Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. }))
+        }
+    }
+}
+
 /// The pairs of points on features `fa` of `a` and `fb` of `b` found from the features' cores, for
-/// a pair `slow` whose rounds ran out. Where one lies on the other side of the faces from `slow`,
-/// the faces cross between the two, and the crossing is given too.
+/// a pair `slow` whose rounds ran out: none unless both are known in [`closed_form`]. Where one
+/// lies on the other side of the faces from `slow`, the faces cross between the two, and the
+/// crossing is given too.
 fn settle_from_cores(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, slow: Pair) -> Vec<Pair> {
+    if !closed_form(a, fa) || !closed_form(b, fb) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for pair in from_cores_of_b(a, fa, b, fb, slow.on_b).into_iter().chain(from_cores_of_b(b, fb, a, fa, slow.on_a).into_iter().map(Pair::swapped)) {
         out.extend(crossing(a, fa, b, fb, slow, pair));
