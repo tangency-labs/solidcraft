@@ -2024,7 +2024,8 @@ fn torus_gap2(torus: &Implicit, x: Dv) -> Option<Di> {
     else {
         return None;
     };
-    Some(torus_circle2(centre, axis, major, x) - Di::constant(minor * minor))
+    let r = Di::constant(minor);
+    Some(torus_circle2(centre, axis, major, x) - r * r)
 }
 
 /// `dist(x, C)²` of the points `x` from the circle `C` of radius `R` about `c` square to
@@ -2423,8 +2424,19 @@ fn torus_root_near(torus: &Implicit, x0: Vec3, u: Vec3) -> Option<f64> {
     tau.is_finite().then_some(tau)
 }
 
-/// The certified upper bound of the reach over a piece where a moved plane `(o, ν)` meets
-/// a kept torus in the edge's normal sections ([`local_extension_reach`]). The plane's trace
+/// The parameter [`plane_torus_piece`] looks for the meeting about: [`torus_root_near`] on
+/// the plane's trace in the piece's middle section. `None` where the plane has no trace
+/// there or the meeting is not predicted (the trace runs across the meridian, or its foot is
+/// above or below the tube): a plane along the torus's axis, which is met as a quadric is
+/// ([`quadric_pair_piece`]).
+fn plane_torus_root(mid: (Dv, Dv), plane: Tangent, torus: &Implicit) -> Option<f64> {
+    let line = plane_trace(mid.0, mid.1, plane.point, plane.raw)?;
+    let middle = |d: Dv| Vec3::new(d.x.v.mid(), d.y.v.mid(), d.z.v.mid());
+    torus_root_near(torus, middle(line.x0), middle(line.u))
+}
+
+/// The certified upper bound of the reach over a piece where a plane `(o, ν)` meets
+/// a torus in the edge's normal sections ([`local_extension_reach`]). The plane's trace
 /// there `x0 + τ u` (its foot and squared distance by their mean-value forms over the
 /// piece) is a quartic's line on the torus, so its meeting is not solved but certified:
 /// [`torus_root_near`] predicts it at `τm` in the middle section, and [`torus_gap2`]
@@ -2451,7 +2463,7 @@ fn plane_torus_piece(
         return PieceBound::Unknown;
     };
     let middle = |d: Dv| Vec3::new(d.x.v.mid(), d.y.v.mid(), d.z.v.mid());
-    let Some(tau) = torus_root_near(torus, middle(mline.x0), middle(mline.u)) else {
+    let Some(tau) = plane_torus_root(mid, plane, torus) else {
         return PieceBound::Unknown;
     };
     // the gap at `τ` over the piece, by its mean-value form about the middle section's
@@ -4140,7 +4152,10 @@ fn kept_straight_edge_corner(
 /// A plane beside a torus at an edge: in each normal section the plane's trace
 /// meets the torus between two points where the tube's gap has opposite signs
 /// ([`plane_torus_piece`]), and past the tube's top or bottom (a plane square to its axis)
-/// nowhere, refused naming the room ([`past_extent`]). A torus beside a quadric or another
+/// nowhere, refused naming the room ([`past_extent`]); where that meeting is not predicted
+/// in the meridian (a plane along the torus's axis: an elbow's end face), the plane is met
+/// as a quadric is, its height in a quadric's equation's place ([`quadric_pair_piece`]).
+/// A torus beside a quadric or another
 /// torus: the edge's normal section meets both at a point proved by Krawczyk's operator for
 /// every section of a piece, as two quadrics' ([`quadric_pair_piece`]); a tangent meeting (a
 /// round beside the wall it is tangent to) is not proved there. A moved ring torus's move is
@@ -4526,8 +4541,20 @@ pub fn local_extension_reach_across(
                             return Err(uncertified());
                         }
                     }
+                    // where the trace's meeting is not predicted (a plane along the tube's
+                    // axis, an elbow's end face, runs across its meridians), the plane is
+                    // met as a quadric is, by the three-equation certificate; a piece with
+                    // a prediction is bounded as before, and halved where that fails
+                    let flat = Implicit::Plane {
+                        origin: plane.point,
+                        normal: plane.raw,
+                    };
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_torus_piece(over, mid, dt, plane, torus, tolerance))
+                        if plane_torus_root(mid, plane, torus).is_some() {
+                            Ok(plane_torus_piece(over, mid, dt, plane, torus, tolerance))
+                        } else {
+                            quadric_pair_piece(k, over, mid, dt, &flat, torus)
+                        }
                     };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
@@ -7739,6 +7766,24 @@ mod tests {
                 "d {d}: {volume} against {expected}"
             );
         }
+    }
+
+    /// The torus's equation encloses the rounding of its radii's products. At the centre it is
+    /// `(R² − r²)²`; with `R` the double above `r` = 0.3, `R² − r² = (R − r)(R + r)` and
+    /// `R − r` is exact, while `R * R - r * r` in plain arithmetic is off by a sixth of it.
+    #[test]
+    fn a_toruss_equation_encloses_the_rounding_of_its_radii() {
+        let (major, minor) = (0.1 + 0.2, 0.3);
+        let torus = Implicit::Torus {
+            centre: Vec3::ZERO,
+            axis: Vec3::Z,
+            major,
+            minor,
+        };
+        let (f, _) = quadric::value_and_gradient(&torus, [Ivl::from(0.0); 3]).unwrap();
+        let root = Ivl::from(major - minor) * (Ivl::from(major) + Ivl::from(minor));
+        let want = root * root;
+        assert!(f.lo <= want.lo && want.hi <= f.hi, "{f:?} against {want:?}");
     }
 
     /// A ring's rim on the wall beside it is as far from the moved tube all along it, so

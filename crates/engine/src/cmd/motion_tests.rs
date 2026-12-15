@@ -4466,16 +4466,18 @@ fn saved_route_od_only_supplies_clearance_against_requested_parts() {
     assert!(length_only.get("clearance").is_none(), "{length_only}");
     let err = |s: &mut Session, params: &Value| {
         let e = s.execute("route.check", params).unwrap_err().to_string();
-        // Both refusals: `od` without a target, and a target without `od` (its message names
-        // `against` alone, as before `solved_against` and `wall` existed).
+        // A target without `od` (its message names `against` alone, as before `solved_against`
+        // and `wall` existed).
         assert!(e.contains("give `od`"), "{e}");
     };
+    // `od` alone sizes the fold check (#32658), for a saved route or bare anchors; it asks for no
+    // clearance.
     let mut explicit = check.clone();
     explicit["od"] = json!(6);
-    err(&mut s, &explicit);
+    assert!(run(&mut s, "route.check", explicit.clone()).get("clearance").is_none());
     explicit.as_object_mut().unwrap().remove("route");
     explicit["anchors"] = anchors;
-    err(&mut s, &explicit);
+    assert!(run(&mut s, "route.check", explicit).get("clearance").is_none());
     check["against"] = json!(["A"]);
     assert!(run(&mut s, "route.check", check.clone())["clearance"].is_object());
     run(&mut s, "route.edit", json!({"route": made["route"], "name": "Dress pack"}));
@@ -5802,8 +5804,9 @@ fn solved_against_is_refused_where_it_cannot_run() {
         .unwrap_err()
         .to_string();
     assert!(unlengthed.contains("lengths"), "{unlengthed}");
-    let bare = s.execute("route.check", &json!({"route": "Hinge cable", "od": 2, "joint": "Turn", "from": 0, "to": -10})).unwrap_err().to_string();
-    assert!(bare.contains("od"), "{bare}");
+    // `od` alone sizes the fold check (#32658); it asks for no clearance or overlap check.
+    let bare = run(&mut s, "route.check", json!({"route": "Hinge cable", "od": 2, "joint": "Turn", "from": 0, "to": -10}));
+    assert!(bare["clearance"].is_null() && bare["solved_interference"].is_null(), "{bare}");
 }
 
 fn placed_part(id: u64, component: u64, parent: u64, x: f64) -> solidcraft_doc::Occurrence {
@@ -6103,6 +6106,235 @@ fn an_export_with_model_threads_writes_a_previewed_joints_placement() {
     let (rest, _) = stl(&mut s, "rest.stl", true);
     assert!(rest != threaded, "the preview's turn changes the file");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part of a sub-assembly placed twice is in the export once for each placement, and each
+/// follows its own sub-assembly.
+#[test]
+fn motion_export_lists_each_placement_of_a_shared_part() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sub = occ(&s, "Sub");
+    run(&mut s, "occurrence.copy", json!({"occurrence": sub, "translate": [0, 40, 0]}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    for sample in e["samples"].as_array().unwrap() {
+        let rows: Vec<(&str, f64)> = sample["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["occurrence"].as_str().unwrap(), p["pose"]["origin"][1].as_f64().unwrap().round()))
+            .filter(|(n, _)| n.contains("Part") || n.contains("Sub"))
+            .collect();
+        assert_eq!(rows, [("Sub:1", 0.0), ("Part:1", 0.0), ("Sub:2", 40.0), ("Sub:2/Part:1", 40.0)]);
+    }
+}
+
+/// Sub-assemblies placed twice inside each other give many placements from few occurrences: at
+/// the cap on rows the export stops adding placements and says so.
+#[test]
+fn motion_export_stops_adding_placements_at_its_row_cap() {
+    let mut s = rail();
+    for level in 0..8 {
+        run(&mut s, "component.create", json!({"name": format!("L{level}")}));
+    }
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    for level in (0..8).rev() {
+        let parent = (level > 0).then(|| s.doc.find_component(&format!("L{}", level - 1)).unwrap());
+        run(&mut s, "component.activate", json!({"component": parent.unwrap_or(0)}));
+        let o = occ(&s, &format!("L{level}"));
+        run(&mut s, "occurrence.copy", json!({"occurrence": o, "translate": [0, 10, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
+    // 100 samples leave room for 20 rows in each.
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 100}));
+    assert_eq!(e["samples"].as_array().unwrap().len(), 100);
+    assert_eq!(e["samples"][99]["positions"].as_array().unwrap().len(), 20);
+    assert!(e["warnings"][0].as_str().is_some_and(|w| w.contains("too many placements")), "{e}");
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    assert!(e.get("warnings").is_none(), "{e}");
+    let leaves = e["samples"][0]["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["occurrence"].as_str().is_some_and(|n| n.rsplit('/').next().unwrap().starts_with("L7:")))
+        .count();
+    assert_eq!(leaves, 256);
+}
+
+/// The rows of the occurrences alone can pass the cap: all of them are written, and only the
+/// further placements of a repeated part are left out.
+#[test]
+fn motion_export_writes_every_occurrence_past_its_row_cap() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sub = occ(&s, "Sub");
+    run(&mut s, "occurrence.copy", json!({"occurrence": sub, "translate": [0, 40, 0]}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 500}));
+    assert!(500 * s.doc.occurrences.len() > 2_000);
+    assert_eq!(e["samples"][499]["positions"].as_array().unwrap().len(), s.doc.occurrences.len(), "{e}");
+    assert!(e["warnings"][0].as_str().is_some_and(|w| w.contains("too many placements")), "{e}");
+}
+
+/// A joint inside a sub-assembly placed twice moves both placements, and each row of the shared
+/// part follows its own sub-assembly at every sample.
+#[test]
+fn motion_export_moves_a_shared_part_with_each_sub_assembly() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    for (name, x) in [("Base", 0), ("Slide", 20)] {
+        let sub = s.doc.find_component("Sub").unwrap();
+        run(&mut s, "component.activate", json!({"component": sub}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "name": "Rail"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sub = occ(&s, "Sub");
+    run(&mut s, "occurrence.copy", json!({"occurrence": sub, "translate": [0, 40, 0]}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 0], [2, 7]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 3}));
+    let mut seen = Vec::new();
+    for sample in e["samples"].as_array().unwrap() {
+        let at = |name: &str| {
+            let row = sample["positions"].as_array().unwrap().iter().find(|p| p["occurrence"] == name).unwrap_or_else(|| panic!("{name}: {sample}"));
+            [row["pose"]["origin"][0].as_f64().unwrap(), row["pose"]["origin"][1].as_f64().unwrap()]
+        };
+        let (first, second) = (at("Slide:1"), at("Sub:2/Slide:1"));
+        assert!((second[0] - first[0]).abs() < 1e-9 && (second[1] - first[1] - 40.0).abs() < 1e-9, "{first:?} {second:?}");
+        seen.push(first[0]);
+    }
+    assert!((seen[2] - seen[0]).abs() > 6.0, "the part moves: {seen:?}");
+}
+
+/// A design file can nest more levels than the placement walk goes down: the export still has
+/// a row for each occurrence, and warns only where a repeated sub-assembly is then short of rows.
+#[test]
+fn motion_export_writes_an_assembly_deeper_than_the_placement_walk() {
+    let mut s = rail();
+    let mut levels = Vec::new();
+    for level in 0..70 {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        levels.push(run(&mut s, "component.create", json!({"name": format!("D{level}")}))["component"].as_u64().unwrap());
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // A lone part placed twice: both placements are occurrences, so no row is missing.
+    let lone = occ(&s, "A");
+    run(&mut s, "occurrence.copy", json!({"occurrence": lone, "translate": [0, 80, 0]}));
+    // The commands refuse to nest this deep, so the nesting is made as a file would hold it.
+    for pair in levels.windows(2) {
+        s.doc_mut().occurrences.iter_mut().filter(|o| o.component == pair[1]).for_each(|o| o.parent = pair[0]);
+    }
+    assert!(!s.doc.placements_complete());
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 10], [2, 12]]}]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    assert_eq!(e["samples"][0]["positions"].as_array().unwrap().len(), s.doc.occurrences.len(), "{e}");
+    assert!(e.get("warnings").is_none(), "{e}");
+    run(&mut s, "component.create", json!({"name": "Rep"}));
+    run(&mut s, "component.create", json!({"name": "Inner"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let outer = occ(&s, "Rep");
+    run(&mut s, "occurrence.copy", json!({"occurrence": outer, "translate": [0, 10, 0]}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 2}));
+    assert_eq!(e["samples"][0]["positions"].as_array().unwrap().len(), s.doc.occurrences.len(), "{e}");
+    assert!(e["warnings"][0].as_str().is_some_and(|w| w.contains("too many placements")), "{e}");
+}
+
+/// #32658: a corner whose radius is less than half the cable's outside diameter cannot be bent
+/// without folding the cable's inner side, and Route Check says so on that turn. Half the 8 mm
+/// cable's diameter is 4: a 1 mm corner folds, a 4 mm or 6 mm one does not, and a route with no
+/// diameter is never flagged.
+#[test]
+fn route_check_flags_a_corner_tighter_than_half_the_cable() {
+    let folds = |radius: f64, od: Option<f64>| {
+        let mut s = Session::default();
+        for (name, corner, grounded) in [("A", [0.0, 0.0, 0.0], true), ("B", [60.0, 0.0, 0.0], true), ("C", [60.0, 60.0, 0.0], false)] {
+            s.execute("component.create", &json!({"name": name, "grounded": grounded})).unwrap();
+            s.execute("solid.box", &json!({"corner": corner, "length": 10, "width": 10, "height": 10})).unwrap();
+            s.execute("component.activate", &json!({"component": 0})).unwrap();
+        }
+        s.execute(
+            "joint.create",
+            &json!({"type": "slider", "a": {"occurrence": "A:1", "point": [5, 5, 10], "z": [0, 0, 1]}, "b": {"occurrence": "C:1", "point": [65, 65, 10], "z": [0, 0, 1]}, "name": "S", "flip": true}),
+        )
+        .unwrap();
+        let mut route = json!({"anchors": [
+            {"occurrence": "A:1", "point": [5, 5, 10]},
+            {"occurrence": "B:1", "point": [65, 5, 10], "radius": radius, "round": true},
+            {"occurrence": "C:1", "point": [65, 65, 10]}
+        ]});
+        if let Some(od) = od {
+            route["od"] = json!(od);
+        }
+        s.execute("route.create", &route).unwrap();
+        let r = s.execute("route.check", &json!({"route": "Route1", "joint": "S", "from": 0, "to": 1, "samples": 2})).unwrap();
+        let turn = &r["turns"][0];
+        assert_eq!(turn["anchor"], 1, "{r}");
+        turn["folds"].as_bool().unwrap_or(false)
+    };
+    assert!(folds(1.0, Some(8.0)));
+    // Anchors in line on a diagonal: the turn is rounding noise, not a bend.
+    let mut s = Session::default();
+    for (name, corner, grounded) in [("A", [0.0, 0.0, 0.0], true), ("C", [40.0, 40.0, 0.0], false)] {
+        s.execute("component.create", &json!({"name": name, "grounded": grounded})).unwrap();
+        s.execute("solid.box", &json!({"corner": corner, "length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+    }
+    s.execute("joint.create", &json!({"type": "slider", "a": {"occurrence": "A:1", "point": [0, 0, 10], "z": [0, 0, 1]}, "b": {"occurrence": "C:1", "point": [40, 40, 10], "z": [0, 0, 1]}, "name": "S", "flip": true})).unwrap();
+    s.execute("route.create", &json!({"anchors": [
+        {"occurrence": "A:1", "point": [0, 0, 10]}, {"occurrence": "A:1", "point": [1, 1, 10], "radius": 1}, {"occurrence": "A:1", "point": [2, 2, 10]}
+    ], "od": 8})).unwrap();
+    let r = s.execute("route.check", &json!({"route": "Route1", "joint": "S", "from": 0, "to": 1, "samples": 2})).unwrap();
+    assert!(r["turns"][0]["folds"].is_null(), "a straight run does not fold: {r}");
+
+    // The issue's route, checked by its anchors with `od` alone: the corner folds in `turns`, and
+    // `rounded` does not call it a fit.
+    let mut s = Session::default();
+    for (name, corner, grounded) in [("A", [0.0, 0.0, 0.0], true), ("B", [60.0, 0.0, 0.0], true), ("C", [60.0, 60.0, 0.0], false)] {
+        s.execute("component.create", &json!({"name": name, "grounded": grounded})).unwrap();
+        s.execute("solid.box", &json!({"corner": corner, "length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+    }
+    s.execute("joint.create", &json!({"type": "slider", "a": {"occurrence": "A:1", "point": [5, 5, 10], "z": [0, 0, 1]}, "b": {"occurrence": "C:1", "point": [65, 65, 10], "z": [0, 0, 1]}, "name": "S", "flip": true})).unwrap();
+    let anchors = json!([
+        {"occurrence": "A:1", "point": [5, 5, 10]},
+        {"occurrence": "B:1", "point": [65, 5, 10], "radius": 1, "round": true},
+        {"occurrence": "C:1", "point": [65, 65, 10]}
+    ]);
+    let r = s.execute("route.check", &json!({"anchors": anchors, "od": 8, "joint": "S", "from": 0, "to": 1, "samples": 2})).unwrap();
+    assert_eq!(r["turns"][0]["folds"], true, "{r}");
+    let samples = r["rounded"]["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 2, "{r}");
+    for sample in samples {
+        assert_eq!(sample["result"], "folds", "{r}");
+        assert_eq!(
+            (sample["corner"].as_u64(), sample["radius_mm"].as_f64(), sample["min_radius_mm"].as_f64()),
+            (Some(1), Some(1.0), Some(4.0)),
+            "{r}"
+        );
+    }
+    assert!(r["rounded"]["length"].is_null(), "no pose fits, so no length: {r}");
+    // A 4 mm corner (exactly half) bends without folding: it fits.
+    let anchors = json!([
+        {"occurrence": "A:1", "point": [5, 5, 10]},
+        {"occurrence": "B:1", "point": [65, 5, 10], "radius": 4, "round": true},
+        {"occurrence": "C:1", "point": [65, 65, 10]}
+    ]);
+    let r = s.execute("route.check", &json!({"anchors": anchors, "od": 8, "joint": "S", "from": 0, "to": 1, "samples": 2})).unwrap();
+    assert!(r["rounded"]["samples"].as_array().unwrap().iter().all(|x| x["result"] == "fits"), "{r}");
+    assert!(!folds(4.0, Some(8.0)));
+    assert!(!folds(6.0, Some(8.0)));
+    assert!(!folds(1.0, None));
 }
 
 /// Showing an exploded view and leaving it keeps the moves not captured yet: they are the

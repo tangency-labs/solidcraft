@@ -1,0 +1,1 @@
+make: partial turns close clamped spline ends within tolerance of the axis at a pole (#32364)
