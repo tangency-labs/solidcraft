@@ -4487,6 +4487,38 @@ fn a_band_whose_loop_winds_round_its_cylinder_more_than_once_gets_its_seam() {
     assert!(rel(m.area, want) < 1e-3, "area {} vs {want}", m.area);
 }
 
+/// The cube's bottom and side use separate STEP edges on the same segment. Its topology is
+/// open, but sewing the coincident edges recovers the whole unit cube. The original refusal
+/// remains available for diagnosis; it must not label the resulting solid as surfaces.
+#[test]
+fn a_shell_the_sewing_closes_has_no_incomplete_import_note() {
+    let cube = cube_entities();
+    let edge = "#400=ORIENTED_EDGE('',*,*,#323,.F.);";
+    assert!(cube.contains(edge));
+    let mut t = String::from(HEAD);
+    t += &cube.replacen(edge, "#400=ORIENTED_EDGE('',*,*,#800,.F.);", 1);
+    // Edge #323 runs from vertex #213 to #210 on line #303. Give just its bottom-face
+    // use a distinct identity, leaving its geometry and all six faces unchanged.
+    t += "#800=EDGE_CURVE('',#213,#210,#303,.T.);\n";
+    t += &context(10, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Box',(#101),#10);\n";
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let closed = &imp.bodies[0];
+    assert!(closed.closed && !closed.body.is_surface(), "{:?}", imp.warnings);
+    assert!(closed.refused.as_ref().is_some_and(|why| why.contains("shell is not closed")), "{:?}", imp.warnings);
+    let m = measure(&closed.body).unwrap();
+    assert_eq!(m.faces, 6);
+    // Sewing coincident edges changes no geometry: the unit cube has volume 1 mm³.
+    assert!(rel(m.volume, 1.0) < 1e-9, "volume {}", m.volume);
+    assert!(
+        m.notes.iter().all(|n| !n.contains("imported as surfaces") && !n.contains("faces left out")),
+        "{:?}",
+        m.notes
+    );
+}
+
 /// A solid whose shell the file leaves open (a unit cube written without its top face, as a
 /// MANIFOLD_SOLID_BREP of a CLOSED_SHELL) was refused as a whole when sewing its faces did not
 /// close it. It is now read as one sheet with all five of its faces, which share the edges they

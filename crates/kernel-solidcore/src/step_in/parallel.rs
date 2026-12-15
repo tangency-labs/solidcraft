@@ -58,11 +58,12 @@ pub(super) enum Note {
 /// What `part`'s body says of itself in its notes when it is not the whole solid, so it is never
 /// open without saying why: the import's warning is cut short in the timeline.
 fn missing_note(part: &Part, read: &[Note]) -> Option<String> {
-    if let Some(why) = &part.refused {
-        return Some(format!("imported as surfaces: {why}"));
-    }
+    // Sewing can close a shell whose original topology was refused. Describe the final body.
     if part.closed {
         return None;
+    }
+    if let Some(why) = &part.refused {
+        return Some(format!("imported as surfaces: {why}"));
     }
     let mut left = read.iter().filter_map(|n| match n {
         Note::LeftOut(why) => Some(why),
