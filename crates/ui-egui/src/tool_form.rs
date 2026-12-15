@@ -228,11 +228,14 @@ fn show(
         }
         Element::Choice { label, selected, options, targets, picked } => {
             if let Some(targets) = targets {
-                let response = kit::row(ui, label, |ui| {
+                let mut draw_segments = |ui: &mut egui::Ui| {
                     ui.scope(|ui| {
                         kit::segmented(ui, selected, options, kit::Segments { targets, compact: true, proportional: true, ..Default::default() })
                     })
-                });
+                };
+                // Unlabelled 3+ option mode switches span the full width of the dialog so every
+                // option fits side-by-side without collapsing into a dropdown.
+                let response = if label.is_empty() && options.len() >= 3 { draw_segments(ui) } else { kit::row(ui, label, draw_segments) };
                 *control_rect = Some(response.response.rect);
                 if let Some(picked) = picked {
                     *picked = response.inner;

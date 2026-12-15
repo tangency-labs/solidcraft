@@ -101,7 +101,8 @@ pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
     // for their existing controls. Both sizes derive from the same form/spacing tokens.
     let base = if row_width >= t.form_card_width + t.space_24 * 2.0 { t.form_label_width + t.space_24 + t.space_10 } else { t.form_label_width };
     let natural = label_width(ui, text);
-    let widest = match ui.stack().iter().find(|node| node.tags().contains(FORM)).map(|node| node.unique_id) {
+    let form_node = ui.stack().iter().find(|node| node.tags().contains(FORM));
+    let widest = match form_node.map(|node| node.unique_id) {
         Some(form) => {
             let key = form.with("label_column");
             let pass = ui.ctx().cumulative_pass_nr();
@@ -120,12 +121,16 @@ pub(super) fn label_column(ui: &Ui, text: &str, row_width: f32) -> f32 {
         None => natural,
     };
     let needed = widest + t.space_4;
-    if let Some(&key) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)) {
+    if let Some(&key) = form_node.and_then(|node| node.tags().get_downcast::<egui::Id>(super::layout::GROW_LABEL)) {
         // A growing card (#10620): labels up to the ordinary 1.6x cap keep the design's card
         // width; a longer label grows the column past the cap, and the extra the card must
         // gain is published under `key` so the card widens by the same amount and the
-        // control column keeps its design width.
-        let extra = (needed - base * LABEL_COLUMN_MAX).max(0.0);
+        // control column keeps its design width. Compare against `t.form_label_width` rather than
+        // `base` so widening the card across the wide-card threshold cannot reset `extra` to 0
+        // and oscillate `request_discard` every frame, and read `GROW_LABEL` only from the same
+        // `FORM` node so nested `scope` cards (e.g. reference cards) never overwrite the outer
+        // card's growth key.
+        let extra = (needed - t.form_label_width * LABEL_COLUMN_MAX).max(0.0);
         let previous = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
         if (extra - previous).abs() > 0.5 {
             ui.ctx().request_discard("dialog label column width");

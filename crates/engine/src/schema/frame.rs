@@ -1175,15 +1175,129 @@ impl JsonSchema for NextPair {
     }
 }
 
-/// `sketch` or `pairs` (or both), and one of `profile` and `profile_sketch`, not both, as the
-/// schema says; the type leaves them to the handler's messages.
+/// An external DXF or SolidCraft file section specification for `frame.member` (`profile_file`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ProfileFileParam {
+    /// Path to a DXF or SolidCraft design/part file on disk. Give `path` or `text`.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Inline DXF or JSON design text. Give `text` or `path`.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Optional display file name when supplying `text`.
+    #[serde(default)]
+    pub file_name: Option<String>,
+    /// Optional explicit file format (`"dxf"` or `"solidcraft"`).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// For SolidCraft files: sketch id or name inside the file.
+    #[serde(default)]
+    pub sketch: Option<SketchRef>,
+    /// For DXF files: optional list of layer names to include.
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+    /// For DXF files: unit mode (`"file"`, `"mm"`, `"in"`, or `"cm"`). Default: `"file"`.
+    #[serde(default)]
+    pub units: Option<String>,
+    /// Enclosed area indices to combine into the frame member section (default: all outer material faces).
+    #[serde(default)]
+    pub regions: Option<Vec<usize>>,
+}
+
+/// Embedded custom section geometry for `frame.member` (`profile_custom`), as sent by the Section
+/// Picker dialog and Edit Feature.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ProfileCustomParam {
+    /// Exact 2D section regions in millimetres around the section's origin.
+    pub regions: Vec<Value>,
+    /// Optional human-readable label for default member naming.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Optional provenance metadata from the source DXF or SolidCraft file.
+    #[serde(default)]
+    pub origin: Option<Value>,
+}
+
+/// Parameters for `frame.profile_file.inspect`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ProfileFileInspectParams {
+    /// Path to a DXF or SolidCraft design/part file on disk. Give `path` or `text`.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Inline DXF or JSON design text. Give `text` or `path`.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Optional display file name when supplying `text`.
+    #[serde(default)]
+    pub file_name: Option<String>,
+    /// Optional explicit file format (`"dxf"` or `"solidcraft"`).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// For DXF files: unit mode (`"file"`, `"mm"`, `"in"`, or `"cm"`). Default: `"file"`.
+    #[serde(default)]
+    pub units: Option<String>,
+    /// For DXF files: optional list of layer names to include when detecting enclosed areas.
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+}
+
+/// One DXF layer summary returned by `frame.profile_file.inspect`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectedLayerInfo {
+    pub name: String,
+    pub entities: usize,
+}
+
+/// One enclosed area returned by `frame.profile_file.inspect`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectedRegionInfo {
+    pub index: usize,
+    pub area: f64,
+    pub width: f64,
+    pub height: f64,
+    pub min: [f64; 2],
+    pub max: [f64; 2],
+    pub holes: usize,
+    pub depth: usize,
+}
+
+/// One sketch (or DXF Model Space) returned by `frame.profile_file.inspect`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InspectedSketchInfo {
+    pub id: u64,
+    pub name: String,
+    pub component: String,
+    pub regions: Vec<InspectedRegionInfo>,
+}
+
+/// Result of `frame.profile_file.inspect`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ProfileFileInspectResult {
+    pub file_name: String,
+    pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_unit_mm: Option<f64>,
+    pub layers: Vec<InspectedLayerInfo>,
+    pub sketches: Vec<InspectedSketchInfo>,
+}
+
+/// `sketch` or `pairs` (or both), and one of `profile`, `profile_sketch`, `profile_file`, or
+/// `profile_custom`, not more than one, as the schema says; the type leaves them to the handler's
+/// messages.
 fn member_required(schema: &mut Schema) {
-    let only = |key: &str, other: &str| json!({"required": [key], "not": {"required": [other]}});
+    let sources = ["profile", "profile_sketch", "profile_file", "profile_custom"];
+    let only = |key: &str| {
+        let others: Vec<Value> = sources.iter().filter(|&&o| o != key).map(|&o| json!({"required": [o]})).collect();
+        json!({"required": [key], "not": {"anyOf": others}})
+    };
     schema.insert(
         "allOf".into(),
         json!([
             {"anyOf": [{"required": ["sketch"]}, {"required": ["pairs"]}]},
-            {"anyOf": [only("profile", "profile_sketch"), only("profile_sketch", "profile")]},
+            {"anyOf": sources.iter().map(|&k| only(k)).collect::<Vec<_>>()},
             // With groups, placement keys live inside each group, never beside them.
             {"anyOf": [
                 {"properties": {"groups": {"type": "null"}}},
@@ -1244,10 +1358,20 @@ pub struct FrameMemberKeys {
     #[schemars(with = "ProfileParam")]
     pub profile: Option<ProfileParam>,
     /// The section as a sketch: its profiles, in the sketch's own x and y around its origin. It
-    /// can't be the frame sketch. Give it or `profile`, not both.
+    /// can't be the frame sketch. Give one of `profile`, `profile_sketch`, `profile_file` or `profile_custom`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SketchRef")]
     pub profile_sketch: Option<SketchRef>,
+    /// The section from an external DXF or SolidCraft design/part file. Give one of `profile`,
+    /// `profile_sketch`, `profile_file` or `profile_custom`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ProfileFileParam")]
+    pub profile_file: Option<ProfileFileParam>,
+    /// The section as embedded exact 2D regions (from the Section Picker or Edit Feature). Give
+    /// one of `profile`, `profile_sketch`, `profile_file` or `profile_custom`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ProfileCustomParam")]
+    pub profile_custom: Option<ProfileCustomParam>,
     /// With `profile_sketch`: which of its profiles are the section, as `solid.extrude` takes
     /// them. Default: its material, nested loops alternating, so two circles make a tube. Not
     /// used with `profile`.
@@ -1348,16 +1472,17 @@ impl<'de> Deserialize<'de> for FrameMemberParams {
             }
 
             // A key counts as given when it is there, `null` included, as the handler tests it.
-            match (keys.contains_key("profile"), keys.contains_key("profile_sketch")) {
-                // A built-in profile: the sketch's profile picks are never read.
-                (true, false) => {
+            let sources = ["profile", "profile_sketch", "profile_file", "profile_custom"];
+            let count = sources.iter().filter(|k| keys.contains_key(**k)).count();
+            match (count, keys.contains_key("profile_sketch")) {
+                (1, true) => {}
+                (1, false) => {
                     keys.remove("profiles");
                     keys.remove("exact_regions");
                 }
-                (false, true) => {}
-                // Both or neither: the handler refuses before it reads any of them.
+                // Zero or multiple profile sources: the handler refuses before reading any of them.
                 _ => {
-                    for key in ["profile", "profile_sketch", "profiles", "exact_regions"] {
+                    for key in ["profile", "profile_sketch", "profile_file", "profile_custom", "profiles", "exact_regions"] {
                         keys.remove(key);
                     }
                 }

@@ -12707,3 +12707,174 @@ fn end_plate_mating_hostile_params_never_panic() {
         assert_eq!(s.doc.to_json(), before, "{p} changed the design");
     }
 }
+
+#[test]
+fn frame_member_from_dxf_file_extrudes_selected_enclosed_areas() {
+    use solidcraft_io::Geom2;
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        [
+            Geom2::Line(Vec2::new(x0, y0), Vec2::new(x1, y0)),
+            Geom2::Line(Vec2::new(x1, y0), Vec2::new(x1, y1)),
+            Geom2::Line(Vec2::new(x1, y1), Vec2::new(x0, y1)),
+            Geom2::Line(Vec2::new(x0, y1), Vec2::new(x0, y0)),
+        ]
+    };
+    let mut entities: Vec<(&str, Geom2)> = Vec::new();
+    for g in rect(-20.0, -15.0, 20.0, 15.0) {
+        entities.push(("PROFILE", g));
+    }
+    for g in rect(-15.0, -10.0, 15.0, 10.0) {
+        entities.push(("PROFILE", g));
+    }
+    for g in rect(50.0, 50.0, 60.0, 60.0) {
+        entities.push(("NOTES", g));
+    }
+    let dxf = solidcraft_io::write_dxf_entities(&entities, 4);
+
+    let mut s = Session::default();
+    // Inspect with layer filtering.
+    let info = run(&mut s, "frame.profile_file.inspect", json!({"text": dxf, "file_name": "box.dxf", "layers": ["PROFILE"]}));
+    assert_eq!(info["format"], "dxf");
+    assert_eq!(info["layers"].as_array().unwrap().len(), 2);
+    let regions = info["sketches"][0]["regions"].as_array().unwrap();
+    assert_eq!(regions.len(), 2, "outer hollow wall + inner cavity: {info}");
+    let wall = regions.iter().find(|r| r["depth"] == 0).unwrap();
+    let cavity = regions.iter().find(|r| r["depth"] == 1).unwrap();
+    assert!((wall["width"].as_f64().unwrap() - 40.0).abs() < 1e-2);
+    assert!((wall["height"].as_f64().unwrap() - 30.0).abs() < 1e-2);
+    assert!((wall["area"].as_f64().unwrap() - 600.0).abs() < 1.0);
+    assert!((cavity["area"].as_f64().unwrap() - 600.0).abs() < 1.0);
+
+    // Build a 200 mm frame path line and extrude ONLY the hollow outer wall (600 * 200 = 120,000 mm³).
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let wall_idx = wall["index"].as_u64().unwrap();
+    let cavity_idx = cavity["index"].as_u64().unwrap();
+    run(
+        &mut s,
+        "frame.member",
+        json!({
+            "sketch": "Path",
+            "profile_file": {"text": dxf, "file_name": "box.dxf", "layers": ["PROFILE"], "regions": [wall_idx]},
+            "body_name": "HollowBox"
+        }),
+    );
+    let hollow_vol = s.model.state().body("HollowBox").unwrap().body.volume_at(0.1).unwrap();
+    assert!((hollow_vol - 120_000.0).abs() < 500.0, "expected 120000 mm³, got {hollow_vol}");
+
+    // Select BOTH wall + cavity so they merge into a solid 40x30 bar (1200 * 200 = 240,000 mm³).
+    run(
+        &mut s,
+        "frame.member",
+        json!({
+            "sketch": "Path",
+            "profile_file": {"text": dxf, "file_name": "box.dxf", "layers": ["PROFILE"], "regions": [wall_idx, cavity_idx]},
+            "body_name": "SolidBar"
+        }),
+    );
+    let solid_vol = s.model.state().body("SolidBar").unwrap().body.volume_at(0.1).unwrap();
+    assert!((solid_vol - 240_000.0).abs() < 500.0, "expected 240000 mm³, got {solid_vol}");
+
+    // Unit override: 2x1 unit DXF read as inches -> 50.8 x 25.4 mm.
+    let inch_ents: Vec<(&str, Geom2)> = rect(0.0, 0.0, 2.0, 1.0).into_iter().map(|g| ("0", g)).collect();
+    let unitless_dxf = solidcraft_io::write_dxf_entities(&inch_ents, 0);
+    let in_info = run(&mut s, "frame.profile_file.inspect", json!({"text": unitless_dxf, "file_name": "bar.dxf", "units": "in"}));
+    let r0 = &in_info["sketches"][0]["regions"][0];
+    assert!((r0["width"].as_f64().unwrap() - 50.8).abs() < 0.05);
+    assert!((r0["height"].as_f64().unwrap() - 25.4).abs() < 0.05);
+}
+
+#[test]
+fn frame_member_from_solidcraft_part_file_and_round_trip() {
+    // Create an external SolidCraft part file (.scprt) with two profile sketches.
+    let mut lib = Session::default();
+    run(&mut lib, "sketch.create", json!({"plane": "XY", "name": "Rail Section"}));
+    run(&mut lib, "sketch.rectangle.two_point", json!({"p0": [-25, -10], "p1": [25, 10]}));
+    run(&mut lib, "sketch.rectangle.two_point", json!({"p0": [-15, -5], "p1": [15, 5]}));
+    run(&mut lib, "sketch.finish", json!({}));
+
+    run(&mut lib, "sketch.create", json!({"plane": "XY", "name": "Flat Bar"}));
+    run(&mut lib, "sketch.rectangle.two_point", json!({"p0": [-12.5, -5], "p1": [12.5, 5]}));
+    run(&mut lib, "sketch.finish", json!({}));
+
+    let bytes = solidcraft_io::write_design(&lib.doc).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let part_path = dir.path().join("rails.scprt");
+    std::fs::write(&part_path, &bytes).unwrap();
+    let part_str = part_path.to_string_lossy().into_owned();
+
+    let mut s = Session::default();
+    let info = run(&mut s, "frame.profile_file.inspect", json!({"path": part_str}));
+    assert_eq!(info["format"], "solidcraft");
+    let sketches = info["sketches"].as_array().unwrap();
+    assert_eq!(sketches.len(), 2, "{info}");
+    let rail_sk = sketches.iter().find(|sk| sk["name"] == "Rail Section").unwrap();
+    let rail_wall = rail_sk["regions"].as_array().unwrap().iter().find(|r| r["depth"] == 0).unwrap();
+    assert!((rail_wall["area"].as_f64().unwrap() - 700.0).abs() < 1.0);
+
+    // Create a 100 mm frame path and extrude the Rail Section from the external .scprt file.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let wall_idx = rail_wall["index"].as_u64().unwrap();
+    run(
+        &mut s,
+        "frame.member",
+        json!({
+            "sketch": "Path",
+            "profile_file": {"path": part_str, "sketch": "Rail Section", "regions": [wall_idx]},
+            "body_name": "Rail"
+        }),
+    );
+    let vol = s.model.state().body("Rail").unwrap().body.volume_at(0.1).unwrap();
+    assert!((vol - 70_000.0).abs() < 500.0, "expected 70000 mm³, got {vol}");
+
+    // Delete the external .scprt file and verify the saved design still reopens and evaluates identically.
+    drop(dir);
+    let saved = solidcraft_io::write_design(&s.doc).unwrap();
+    let reopened = solidcraft_io::read_design(&saved).unwrap();
+    let s2 = Session::new(reopened);
+    let vol2 = s2.model.state().body("Rail").unwrap().body.volume_at(0.1).unwrap();
+    assert!((vol2 - 70_000.0).abs() < 500.0, "reopened custom section volume: {vol2}");
+}
+
+#[test]
+fn frame_profile_file_hostile_params_never_panic() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    for p in [
+        json!({}),
+        json!({"path": ""}),
+        json!({"path": "/definitely/does/not/exist/section.dxf"}),
+        json!({"text": ""}),
+        json!({"text": "not a valid dxf or json"}),
+        json!({"text": "0\nEOF\n", "units": "lightyears"}),
+        json!({"text": "0\nEOF\n", "layers": [123]}),
+    ] {
+        match s.execute("frame.profile_file.inspect", &p) {
+            Err(crate::EngineError::Internal(..)) | Ok(_) => panic!("inspect {p} should be refused cleanly"),
+            Err(_) => {}
+        }
+    }
+
+    for p in [
+        json!({"sketch": "Path", "profile_file": {}}),
+        json!({"sketch": "Path", "profile_file": {"text": "0\nEOF\n"}}),
+        json!({"sketch": "Path", "profile_custom": {"regions": []}}),
+        json!({"sketch": "Path", "profile_custom": {"regions": [{"outer": {"segs": []}, "holes": []}]}}),
+        json!({"sketch": "Path", "profile": {"kind": "bar", "width": 10, "height": 10}, "profile_file": {"text": "0\nEOF\n"}}),
+    ] {
+        let before = s.doc.to_json();
+        match s.execute("frame.member", &p) {
+            Err(crate::EngineError::Internal(..)) | Ok(_) => panic!("frame.member {p} should be refused cleanly"),
+            Err(_) => {}
+        }
+        assert_eq!(s.doc.to_json(), before, "{p} modified document on error");
+    }
+}

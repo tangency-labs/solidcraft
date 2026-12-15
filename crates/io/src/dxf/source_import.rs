@@ -66,9 +66,20 @@ impl SourceBudget {
 /// Parse once into the common owned file, under the explicitly named existing
 /// sketch-import admission. Strict read_dxf_file admission remains unchanged.
 pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfShape>> {
+    read_with_scale(parsed, input_bytes, None).map(|(file, _)| file)
+}
+
+/// Like [`read`], optionally overriding the file's `$INSUNITS` millimetre scale and returning the
+/// file's own detected millimetre scale alongside the parsed file.
+pub(super) fn read_with_scale(parsed: ParsedDxf, input_bytes: usize, unit_override_mm: Option<f64>) -> Result<(DxfFile<DxfShape>, f64)> {
     let p = parsed.pairs;
     let mut budget = SourceBudget::new(p.len(), input_bytes)?;
-    let k = units_scale(&p);
+    let detected = units_scale(&p);
+    let k = match unit_override_mm {
+        Some(v) if v.is_finite() && v > 0.0 && v <= 1e6 => v,
+        Some(_) => return Err(IoError::Invalid("DXF unit scale override must be a positive finite number".into())),
+        None => detected,
+    };
     let start = p.iter().position(|(c, v)| *c == 2 && v == "ENTITIES").ok_or_else(|| IoError::Invalid("no ENTITIES section".into()))?;
     let mut file = DxfFile::for_sketch_import()?;
     if let Some(bs) = p.iter().position(|(c, v)| *c == 2 && v == "BLOCKS") {
@@ -100,7 +111,7 @@ pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfS
         file.push_import_record(entity)?;
     }
     file.set_source_work(budget.work);
-    Ok(file)
+    Ok((file, detected))
 }
 
 /// A text's angle in degrees. TEXT holds it in group 50, in degrees; MTEXT's group 50 is in
@@ -335,28 +346,55 @@ impl DxfFile<DxfShape> {
     /// Project the actual imported source records for the sketch consumer.
     /// Block expansion and metadata interpretation happen here, once per call.
     pub fn sketch_geometry(&self) -> Result<Vec<Geom2>> {
-        project(self)
+        project_layers(self, None)
+    }
+
+    /// Like [`sketch_geometry`](Self::sketch_geometry), keeping only top-level entities on the
+    /// listed DXF layers when `allowed` is `Some`.
+    pub fn sketch_geometry_for_layers(&self, allowed: Option<&[String]>) -> Result<Vec<Geom2>> {
+        project_layers(self, allowed)
+    }
+
+    /// Top-level non-omitted entity counts per DXF layer name, sorted by name.
+    pub fn source_layer_counts(&self) -> Vec<(String, usize)> {
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for entity in self.entities() {
+            if matches!(entity.geometry(), DxfShape::SourceOmitted { .. }) {
+                continue;
+            }
+            if let Ok(name) = self.source_layer_name(entity.layer()) {
+                *counts.entry(name.to_string()).or_insert(0) += 1;
+            }
+        }
+        counts.into_iter().collect()
     }
 }
 
-pub(super) fn project(file: &DxfFile<DxfShape>) -> Result<Vec<Geom2>> {
+fn project_layers(file: &DxfFile<DxfShape>, allowed: Option<&[String]>) -> Result<Vec<Geom2>> {
     if !file.is_sketch_import() {
         return Err(IoError::Invalid("sketch source projection requires SketchImport admission".into()));
     }
     let mut out = Vec::new();
     let mut work = file.source_work();
-    project_records(file, file.entities(), 0, &mut out, &mut work)?;
+    project_records(file, file.entities(), allowed, 0, &mut out, &mut work)?;
     Ok(out)
 }
 
 fn project_records(
     file: &DxfFile<DxfShape>,
     records: &[DxfFileEntity<DxfShape>],
+    allowed: Option<&[String]>,
     depth: usize,
     out: &mut Vec<Geom2>,
     work: &mut usize,
 ) -> Result<()> {
     for entity in records {
+        if depth == 0
+            && let Some(layers) = allowed
+            && !file.source_layer_name(entity.layer()).is_ok_and(|name| layers.iter().any(|a| a == name))
+        {
+            continue;
+        }
         visit(work, 1)?;
         match entity.geometry() {
             DxfShape::SourceOmitted { .. } => {}
@@ -366,7 +404,7 @@ fn project_records(
                     continue;
                 }
                 let mut inner = Vec::new();
-                project_records(file, block.entities(), depth + 1, &mut inner, work)?;
+                project_records(file, block.entities(), None, depth + 1, &mut inner, work)?;
                 if inner.is_empty() {
                     continue;
                 }

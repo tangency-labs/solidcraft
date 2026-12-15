@@ -183,6 +183,7 @@ pub use dxf::dxf_text_from_bytes;
 pub use dxf::read_dxf;
 pub use dxf::read_dxf_file;
 pub use dxf::read_dxf_file_with_profile;
+pub use dxf::read_dxf_sketch_file;
 pub use dxf::write_dxf;
 pub use dxf::write_dxf_entities;
 pub use dxf::write_dxf_opts;

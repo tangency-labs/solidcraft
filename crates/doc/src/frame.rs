@@ -388,6 +388,27 @@ pub fn parse_pair_id(id: &str) -> Option<u32> {
     id.strip_prefix("pair")?.parse::<u32>().ok().filter(|n| *n > 0 && pair_id(*n) == id)
 }
 
+/// Provenance of a custom frame section loaded from an external DXF or SolidCraft file.
+/// Kept for display and Edit Feature recall; the feature evaluates from its embedded `regions`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct ProfileSource {
+    /// Display file name (for example `"40x40-tslot.dxf"` or `"rails.scprt"`).
+    pub file_name: String,
+    /// Optional path to the source file on disk so Edit Feature can reload all available sections
+    /// without re-browsing; the feature still evaluates from its embedded `regions` if moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// Optional sketch name inside an external SolidCraft design or part file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch_name: Option<String>,
+    /// Optional DXF unit mode (`"file"`, `"mm"`, `"in"`, or `"cm"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
+    /// Selected enclosed area indices in the source file or sketch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<usize>,
+}
+
 /// Where a frame member's cross-section comes from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "source", rename_all = "snake_case")]
@@ -403,6 +424,14 @@ pub enum MemberProfile {
         #[serde(default = "crate::document::all_profiles")]
         #[walk(profiles_of = sketch)]
         profiles: crate::ProfileSel,
+    },
+    /// A custom section imported from an external DXF or SolidCraft design/part file, stored as
+    /// exact 2D regions in millimetres around its origin so the design stays self-contained.
+    Custom {
+        regions: Vec<Region2>,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ProfileSource>,
     },
 }
 
