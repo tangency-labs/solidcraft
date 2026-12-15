@@ -158,7 +158,11 @@ pub const TABLE: &[(&str, Class)] = &[
     ("views", Class::Shared),
     // apps and tooling
     ("solidcraft", Class::Exempt),
+    // The native Android tablet host shares the engine and touch presenters.
+    ("android", Class::Exempt),
     ("cli", Class::Exempt),
+    // the native iPad host: UIKit/Metal, sandbox files and shared CAD UI
+    ("ios", Class::Exempt),
     ("quicklook", Class::Exempt),
     ("web", Class::Exempt),
     // the UI kit's component gallery (docs.solidcraft.io/kit/), desktop and browser

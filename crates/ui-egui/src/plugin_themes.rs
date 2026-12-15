@@ -55,9 +55,11 @@ pub(crate) fn sync(app: &mut SolveApp) {
         app.ui.dark = true;
         app.set_status(tr!("prefs.plugin_theme_unavailable", name = theme.as_str()), true);
     }
-    for (slot, default) in [(&mut app.preferences.theme_day, "light"), (&mut app.preferences.theme_night, "dark")] {
-        if removed(slot, &plugins) {
-            *slot = default.into();
+    if solidcraft_engine::plugin::available() {
+        for (slot, default) in [(&mut app.preferences.theme_day, "light"), (&mut app.preferences.theme_night, "dark")] {
+            if removed(slot, &plugins) {
+                *slot = default.into();
+            }
         }
     }
 }

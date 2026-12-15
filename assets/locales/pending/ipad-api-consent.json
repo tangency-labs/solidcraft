@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "ipad.api.allow": "أوافق على مشاركة البيانات مع هذه الوجهة",
+    "ipad.api.consent_required": "قبل الاتصال، افتح الإعدادات > الذكاء الاصطناعي > تعديل، وراجع وجهة API ووافق على مشاركة البيانات.",
+    "ipad.api.disclosure": "الوجهة: {endpoint}\nقد يتلقى مزوّد API هذا رسائلك وسجل المحادثة والصور والملفات التي ترفقها والمحددات ونتائج أدوات التصميم المطلوبة. يُرسل مفتاح API للمصادقة. بعد موافقتك، يمكن جلب قائمة النماذج واختبار الاتصال. تنطبق سياسة خصوصية المزوّد. يمكنك سحب الموافقة بتعديل هذه الوجهة وإلغاء التحديد ثم الحفظ؛ ولا تُحذف البيانات التي أُرسلت سابقًا.",
+    "ipad.api.privacy": "استخدام مساعد API اختياري. في الإعدادات > الذكاء الاصطناعي، راجع الوجهة والبيانات ووافق صراحةً قبل الاتصال. تشمل المشاركة المحادثات والمرفقات المختارة ونتائج أدوات التصميم المطلوبة. يمكن سحب الموافقة هناك لكل إعدادات نافذة."
+  },
+  "de": {
+    "ipad.api.allow": "Ich erlaube die Datenübermittlung an diesen Endpunkt",
+    "ipad.api.consent_required": "Öffne vor dem Verbinden Einstellungen > KI > Bearbeiten, prüfe den API-Endpunkt und erlaube dort die Datenübermittlung.",
+    "ipad.api.disclosure": "Ziel: {endpoint}\nDieser API-Anbieter kann deine Nachrichten und den Gesprächsverlauf, angehängte Bilder und Dateien, ausgewählte Elemente sowie angeforderte Modell- und Werkzeugergebnisse erhalten. Der API-Schlüssel dient der Anmeldung. Nach deiner Zustimmung können Modelllisten geladen und Verbindungen getestet werden. Es gilt die Datenschutzerklärung des Anbieters. Zum Widerrufen diesen Endpunkt bearbeiten, das Häkchen entfernen und speichern; bereits übermittelte Daten werden dadurch nicht gelöscht.",
+    "ipad.api.privacy": "Die Nutzung eines API-Assistenten ist freiwillig. In Einstellungen > KI prüfst du Ziel und Daten und stimmst vor der Verbindung ausdrücklich zu. Geteilt werden können Gespräche, gewählte Anhänge und angeforderte Modell- und Werkzeugergebnisse. Dort kannst du die Zustimmung je Fenstereinstellung widerrufen."
+  },
+  "en": {
+    "ipad.api.allow": "I allow data sharing with this endpoint",
+    "ipad.api.consent_required": "Before connecting, open Preferences > AI > Edit, review the API endpoint and allow data sharing there.",
+    "ipad.api.disclosure": "Destination: {endpoint}\nThis API provider may receive your messages and conversation history, attached images and files, selected items, and requested model and tool results. Your API key authenticates requests. After you agree, model lists and connection tests may contact this endpoint. The provider's privacy policy applies. To revoke permission, edit this endpoint, clear the checkbox and save; this does not delete data already sent.",
+    "ipad.api.privacy": "Using an API assistant is optional. In Preferences > AI, review the destination and data and explicitly agree before connecting. Conversations, chosen attachments and requested model and tool results may be shared. You can revoke permission there for each window's settings."
+  },
+  "he": {
+    "ipad.api.allow": "אני מאשר שיתוף נתונים עם כתובת זו",
+    "ipad.api.consent_required": "לפני החיבור, פתח העדפות > AI > עריכה, בדוק את כתובת ה-API ואשר שם את שיתוף הנתונים.",
+    "ipad.api.disclosure": "יעד: {endpoint}\nספק ה-API עשוי לקבל את ההודעות והיסטוריית השיחה שלך, תמונות וקבצים מצורפים, פריטים שנבחרו ותוצאות מודל וכלים שהתבקשו. מפתח ה-API משמש לאימות. לאחר הסכמה, ניתן לפנות ליעד לקבלת רשימות מודלים ובדיקת חיבור. מדיניות הפרטיות של הספק חלה. לביטול ההרשאה, ערוך את היעד, בטל את הסימון ושמור; פעולה זו אינה מוחקת נתונים שכבר נשלחו.",
+    "ipad.api.privacy": "השימוש בעוזר API הוא אופציונלי. בהעדפות > AI יש לבדוק את היעד והנתונים ולאשר במפורש לפני החיבור. ניתן לשתף שיחות, קבצים שנבחרו ותוצאות מודל וכלים שהתבקשו. אפשר לבטל שם את ההרשאה בכל הגדרות חלון."
+  },
+  "ja": {
+    "ipad.api.allow": "この接続先へのデータ共有に同意します",
+    "ipad.api.consent_required": "接続する前に「設定 > AI > 編集」で API の接続先を確認し、データ共有に同意してください。",
+    "ipad.api.disclosure": "送信先: {endpoint}\nこの API プロバイダーには、メッセージと会話履歴、添付した画像やファイル、選択項目、要求したモデルやツールの結果が送信される場合があります。API キーは認証に使用されます。同意後、モデル一覧の取得や接続テストがこの送信先にアクセスします。プロバイダーのプライバシーポリシーが適用されます。同意を取り消すには、この接続先を編集し、チェックを外して保存してください。送信済みのデータは削除されません。",
+    "ipad.api.privacy": "API アシスタントの使用は任意です。「設定 > AI」で送信先とデータを確認し、接続前に明示的に同意してください。会話、選択した添付ファイル、要求したモデルやツールの結果が共有される場合があります。各ウインドウの設定から同意を取り消せます。"
+  },
+  "ko": {
+    "ipad.api.allow": "이 엔드포인트와의 데이터 공유에 동의합니다",
+    "ipad.api.consent_required": "연결하기 전에 환경설정 > AI > 편집에서 API 엔드포인트를 확인하고 데이터 공유에 동의하세요.",
+    "ipad.api.disclosure": "대상: {endpoint}\n이 API 제공업체는 메시지와 대화 기록, 첨부한 이미지와 파일, 선택한 항목 및 요청한 모델·도구 결과를 받을 수 있습니다. API 키는 인증에 사용됩니다. 동의 후 모델 목록과 연결 테스트가 이 대상에 접속할 수 있습니다. 제공업체의 개인정보 처리방침이 적용됩니다. 동의를 철회하려면 이 대상을 편집하고 체크를 해제한 뒤 저장하세요. 이미 전송한 데이터는 삭제되지 않습니다.",
+    "ipad.api.privacy": "API 어시스턴트 사용은 선택 사항입니다. 환경설정 > AI에서 대상과 데이터를 확인하고 연결 전에 명시적으로 동의하세요. 대화, 선택한 첨부 파일 및 요청한 모델·도구 결과가 공유될 수 있습니다. 각 창의 설정에서 동의를 철회할 수 있습니다."
+  },
+  "vi": {
+    "ipad.api.allow": "Tôi cho phép chia sẻ dữ liệu với địa chỉ này",
+    "ipad.api.consent_required": "Trước khi kết nối, mở Tùy chọn > AI > Chỉnh sửa, kiểm tra địa chỉ API và cho phép chia sẻ dữ liệu tại đó.",
+    "ipad.api.disclosure": "Đích đến: {endpoint}\nNhà cung cấp API này có thể nhận tin nhắn và lịch sử hội thoại, ảnh và tệp đính kèm, mục được chọn, cùng kết quả mô hình và công cụ được yêu cầu. Khóa API dùng để xác thực. Sau khi bạn đồng ý, danh sách mô hình và kiểm tra kết nối có thể liên hệ địa chỉ này. Chính sách quyền riêng tư của nhà cung cấp được áp dụng. Để thu hồi quyền, chỉnh sửa địa chỉ này, bỏ chọn rồi lưu; dữ liệu đã gửi không bị xóa.",
+    "ipad.api.privacy": "Sử dụng trợ lý API là tùy chọn. Trong Tùy chọn > AI, hãy kiểm tra đích đến và dữ liệu, rồi đồng ý rõ ràng trước khi kết nối. Hội thoại, tệp đính kèm đã chọn và kết quả mô hình, công cụ được yêu cầu có thể được chia sẻ. Bạn có thể thu hồi quyền tại đó cho cài đặt của từng cửa sổ."
+  },
+  "zh": {
+    "ipad.api.allow": "我同意与此端点共享数据",
+    "ipad.api.consent_required": "连接前，请打开“偏好设置 > AI > 编辑”，检查 API 端点并允许数据共享。",
+    "ipad.api.disclosure": "目标：{endpoint}\n此 API 提供商可能接收你的消息和对话历史、附加的图片和文件、所选项目，以及请求的模型和工具结果。API 密钥用于身份验证。同意后，模型列表和连接测试可能访问此端点。适用提供商的隐私政策。要撤回同意，请编辑此端点，取消勾选并保存；这不会删除已发送的数据。",
+    "ipad.api.privacy": "API 助手为可选功能。在“偏好设置 > AI”中检查目标和数据，并在连接前明确同意。可能共享对话、所选附件以及请求的模型和工具结果。可在各窗口的设置中撤回同意。"
+  }
+}

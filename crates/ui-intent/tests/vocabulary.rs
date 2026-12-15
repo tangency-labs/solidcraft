@@ -105,7 +105,7 @@ fn tree() -> Node {
         node("canvas", canvas(CanvasKind::Chart, node("canvas/fallback", NodeKind::Separator))),
     ];
     let mut root = node("root", NodeKind::Group { purpose: GroupPurpose::Section, label: None, children });
-    root.hints = Hints { density: Some(Density::Compact), continuous: Some(Continuous(true)), ..Hints::default() };
+    root.hints = Hints { density: Some(Density::Compact), continuous: Some(Continuous(true)), selection_applicable: Some(true), ..Hints::default() };
     root
 }
 
@@ -138,6 +138,9 @@ fn round_trip_every_node_kind() {
     assert_eq!(validate(&root), Ok(()));
     let bytes = serde_json::to_string(&root).unwrap();
     assert_eq!(serde_json::from_str::<Node>(&bytes).unwrap(), root);
+    let mut previous = serde_json::to_value(&root).unwrap();
+    previous["hints"].as_object_mut().unwrap().remove("selection_applicable");
+    assert_eq!(serde_json::from_value::<Node>(previous).unwrap().hints.selection_applicable, None);
 }
 
 #[test]

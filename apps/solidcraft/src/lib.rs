@@ -150,6 +150,8 @@ struct App {
     openaxis: openaxis::OpenAxis,
     /// The main window's pointer events with their source, for the app's raw input stream.
     pointers: winit_pointers::WinitPointers,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    x11: x11_pointers::WindowInput,
     /// Where the next file dialog opens: it follows the open design (#7756).
     dialog_folder: DialogFolder,
     /// Settings go to `app.ron` in the frame they change (#8275).
@@ -368,7 +370,7 @@ impl eframe::App for App {
         self.come_forward.tick(ctx, window);
         // X11: the pen and mouse devices for the raw input stream, once the window is there.
         #[cfg(all(unix, not(target_os = "macos")))]
-        self.pointers.attach_x11(window);
+        self.x11.attach(window);
         #[cfg(target_os = "macos")]
         for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {
             self.solve.open_chosen_file(&f);
@@ -431,6 +433,8 @@ impl eframe::App for App {
     fn repaint_on_window_event(&mut self, event: &winit::event::WindowEvent) -> Option<bool> {
         // Every pointer event goes to the raw input stream first, source and all; the answer below
         // is only about painting.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.x11.poll(&mut self.pointers, self.ctx.pixels_per_point());
         self.pointers.note(event, self.ctx.pixels_per_point());
         let winit::event::WindowEvent::CursorMoved { position, .. } = event else {
             return None;
@@ -484,7 +488,9 @@ impl eframe::App for App {
         if let Some(seen) = self.nav_bridge.buttons().or_else(|| self.openaxis.buttons()).or(read) {
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, seen, raw);
         }
-        self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take(ctx.pixels_per_point()));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.x11.poll(&mut self.pointers, ctx.pixels_per_point());
+        self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take());
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
@@ -1420,6 +1426,10 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         // Already an installed app: only the browser build offers to install.
         install_app: None,
         persist_design: None,
+        finish_saved_file: None,
+        share_file: None,
+        clipboard_image_png: None,
+        new_window: None,
         can_restore: None,
         restore_file: None,
         download_design: None,
@@ -1427,6 +1437,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         browser_files: None,
         agent_http: Some(std::sync::Arc::new(agent_http)),
         agent_http_stream: Some(std::sync::Arc::new(agent_http_stream)),
+        agent_mcp: None,
         secrets: Some(std::sync::Arc::new(Keychain("SolidCraft agent chat"))),
         tickets_http: Some(std::sync::Arc::new(tickets_http)),
         #[cfg(feature = "usage-stats")]
@@ -2844,6 +2855,8 @@ pub fn run() -> eframe::Result {
             nav_bridge,
             openaxis,
             pointers: winit_pointers::WinitPointers::default(),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            x11: Default::default(),
             dialog_folder,
             ctx: cc.egui_ctx.clone(),
             #[cfg(target_os = "windows")]

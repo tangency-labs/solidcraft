@@ -96,6 +96,7 @@ impl SolveApp {
     pub fn file_picker_busy(&self) -> bool {
         self.file_picker.is_some()
             || self.saving.is_some()
+            || !self.pending_exports.is_empty()
             || self.disk_prompt
             || self.insert_design_options.is_some()
             || (crate::documents::saving_to_close(self) && crate::save_job::host_pending(self, self.session.uid))

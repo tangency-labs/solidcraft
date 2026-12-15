@@ -117,6 +117,10 @@ fn chars_of(db: &fontdb::Database, id: fontdb::ID) -> Option<Box<[(u32, u32)]>> 
 /// Asks the installed fonts for any character the context's fonts lack, once they are listed.
 /// Once per context.
 pub(crate) fn install(ctx: &egui::Context) {
+    // System font directories are outside the iPad app container. Bundled faces remain usable.
+    if cfg!(target_os = "ios") {
+        return;
+    }
     let id = egui::Id::unique("solidcraft_system_font_fallback");
     if ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
         return;
@@ -126,6 +130,11 @@ pub(crate) fn install(ctx: &egui::Context) {
     let listing = std::thread::Builder::new().name("font-fallback".into()).spawn(move || {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        // fontdb's system discovery covers desktop platforms, not Android's read-only ROM fonts.
+        #[cfg(target_os = "android")]
+        for dir in super::system_font_dirs() {
+            db.load_fonts_dir(dir);
+        }
         // Repaints, and egui asks again for the characters it missed.
         ctx.add_font_provider(Arc::new(SystemFallback::over(db)));
     });

@@ -179,6 +179,38 @@ pub trait TextBuffer {
         cursor_range
     }
 
+    /// Deletes complete characters within UTF-16 budgets on either side of the
+    /// selection. The conversion reads the current text, including preedit text,
+    /// rather than an integration's possibly stale surrounding-text snapshot.
+    fn delete_surrounding_utf16(
+        &mut self,
+        cursor_range: CCursorRange,
+        before_units: usize,
+        after_units: usize,
+    ) -> CCursorRange {
+        fn count_chars(chars: impl Iterator<Item = char>, mut remaining: usize) -> usize {
+            let mut count = 0;
+            for character in chars {
+                let Some(next) = remaining.checked_sub(character.len_utf16()) else {
+                    break;
+                };
+                remaining = next;
+                count += 1;
+            }
+            count
+        }
+        let [min, max] = cursor_range.sorted_cursors();
+        let start = self.byte_index_from_char_index(min.index);
+        let end = self.byte_index_from_char_index(max.index);
+        let text = self.as_str();
+        let before = count_chars(
+            text.get(..start.0).unwrap_or_default().chars().rev(),
+            before_units,
+        );
+        let after = count_chars(text.get(end.0..).unwrap_or_default().chars(), after_units);
+        self.delete_surrounding_chars(cursor_range, before, after)
+    }
+
     fn delete_paragraph_before_cursor(
         &mut self,
         galley: &Galley,
@@ -398,6 +430,40 @@ mod tests {
                 CCursorRange::two(CCursor::new(4), CCursor::new(3))
             )
         );
+    }
+
+    #[test]
+    fn test_delete_surrounding_utf16_preserves_adjacent_characters() {
+        for (input, before, after, expected) in [
+            // A supplementary character is two UTF-16 units, but one Rust char.
+            ("L🙂[]R", 2, 0, "L[]R"),
+            ("L[]🙂R", 0, 2, "L[]R"),
+            ("L🙂[]R", 3, 0, "[]R"),
+            ("L[]🙂R", 0, 3, "L[]"),
+            // BMP text still uses one unit per char, even with multi-byte UTF-8.
+            ("Lü界[]R", 2, 0, "L[]R"),
+            ("L[]界üR", 0, 2, "L[]R"),
+            ("L12[]34R", 2, 2, "L[]R"),
+            // Selection and its direction are preserved, not deleted as Backspace would.
+            ("L🙂[選]🙂R", 2, 2, "L[選]R"),
+            ("L🙂]選[🙂R", 2, 2, "L]選[R"),
+            // Refuse the part of a request that would split a surrogate pair.
+            ("L🙂[]R", 1, 0, "L🙂[]R"),
+            ("L[]🙂R", 0, 1, "L[]🙂R"),
+            ("L🙂a[]R", 2, 0, "L🙂[]R"),
+            // UTF-16 counts are code units, not grapheme clusters.
+            ("La\u{301}[]R", 1, 0, "La[]R"),
+            ("L[]a\u{301}R", 0, 1, "L[]\u{301}R"),
+            ("L🙂[選]🙂R", usize::MAX, usize::MAX, "[選]"),
+        ] {
+            let (mut text, selection) = txt_n_sel(input);
+            let selection = text.delete_surrounding_utf16(selection, before, after);
+            assert_eq!(
+                (text, selection),
+                txt_n_sel(expected),
+                "{input:?}, before={before}, after={after}"
+            );
+        }
     }
 
     #[test]
