@@ -669,9 +669,10 @@ fn nearer_contact(
 }
 
 /// Whether `p_pol` (the 3D-curve intersection point) lies strictly closer to `w.face` and the
-/// two adjacent wall surfaces of `w` than the UV crossing point on `w.face` (#33018). When
-/// either side has no wall surface or a surface drop does not succeed, returns `true` so callers
-/// fall back to the curve-gap check alone.
+/// two adjacent wall surfaces of `w` than the UV crossing point on `w.face` (#33018). When the
+/// face has no surface, either side has no wall surface, or a surface drop does not succeed,
+/// returns `false` so the caller keeps the found UV contact rather than accepting an unverified
+/// polish.
 fn polish_improves_wall_fit(
     kernel: &Kernel,
     b: &Brep,
@@ -680,7 +681,7 @@ fn polish_improves_wall_fit(
     p_pol: Point3,
 ) -> Result<bool> {
     let Some(surface_f) = b.face(w.face)?.surface.as_ref() else {
-        return Ok(true);
+        return Ok(false);
     };
     let uv3_a = w.uvs[0].evaluate_point(kernel, t[0])?;
     let uv3_b = w.uvs[1].evaluate_point(kernel, t[1])?;
@@ -702,10 +703,10 @@ fn polish_improves_wall_fit(
         }
     }
     let Some(before) = surface_group_gap(kernel, b, &surfaces, p_uv)? else {
-        return Ok(true);
+        return Ok(false);
     };
     let Some(after) = surface_group_gap(kernel, b, &surfaces, p_pol)? else {
-        return Ok(true);
+        return Ok(false);
     };
     Ok(after < before)
 }
