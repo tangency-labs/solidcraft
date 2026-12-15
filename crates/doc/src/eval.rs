@@ -11471,6 +11471,9 @@ impl Model {
                             (rigor, _) => (None, rigor),
                         };
                         unretried = first == kernel::rigor::Rigor::Fast && self.preview == PreviewRigor::FastOnly;
+                        // The fast run's refusal that listed faces, its error and its code: given
+                        // in place of a certified run that fails without a list of its own.
+                        let mut fast_refusal = None;
                         let mut at = start_at;
                         loop {
                             // A fast run's refusal is dropped for the certified run: it need not be
@@ -11555,8 +11558,8 @@ impl Model {
                                         next.named_faces.insert(f.id, points.clone());
                                     }
                                     warning = notes.clone();
+                                    fast_refusal = refused_faces.take().map(|faces| (r.clone(), faces, kernel_error_code.clone()));
                                     (import_report, repair, lost_projections, kernel_error_code, apart) = (None, None, None, None, None);
-                                    refused_faces = None;
                                     kernel::failure::clear();
                                     at = kernel::rigor::Rigor::Certified;
                                 }
@@ -11564,6 +11567,18 @@ impl Model {
                                     // A preview's refusal that the certified run would give again
                                     // is the feature's result: cached as any other.
                                     unretried &= !settled;
+                                    // A certified run that fails without listing faces says less
+                                    // than the fast run's refusal that listed them (a facts query
+                                    // the proofs can't finish, C30): that refusal is the result.
+                                    // A panic the kernel caught and a cancel stay as they are.
+                                    let says_less = refused_faces.is_none()
+                                        && matches!(&r, Err(e) if !matches!(e, kernel::KernelError::Internal(_)))
+                                        && !kernel::watch::cancelled()
+                                        && !crate::progress::cancelled();
+                                    if let Some((fast, faces, code)) = fast_refusal.take().filter(|_| says_less) {
+                                        (refused_faces, kernel_error_code) = (Some(faces), code);
+                                        break fast;
+                                    }
                                     break r;
                                 }
                             }
