@@ -10320,6 +10320,26 @@ fn bench_offset_leaves_out_corner_tests() {
     }
 }
 
+/// Refs #3281: rounding a corner of the enlarged offset must trim the corner,
+/// rather than adding an untrimmed circle at it.
+#[test]
+fn enlarged_square_offset_corner_fillets_to_a_closed_profile() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.center", json!({"center":[0,0],"corner":[12.5,12.5]}));
+    run(&mut s, "sketch.offset", json!({"curves":["l1","l2","l3","l4"],"distance":-2}));
+    let rounded = run(&mut s, "sketch.fillet", json!({"a":"l7","b":"l8","radius":2}));
+    assert_eq!(ids(&rounded["curves"]), vec!["a1"]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":5}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(measured["bodies"][0]["closed"], true);
+    // The inner 25 mm square is a hole. One outer r=2 corner loses a square
+    // minus its quarter-disc; a stray full circle cannot produce this area.
+    let expected = (cad_geom::det::powi(29.0_f64, 2) - cad_geom::det::powi(25.0_f64, 2) - (4.0 - std::f64::consts::PI)) * 5.0;
+    assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6, "{measured}");
+}
+
 /// #9015: a sketch command reads a bare number beside a parameter as the rebuild does. In an
 /// inch design with `w` at 0.2 in, `1 - w` is 0.8 in (20.32 mm), not 1 mm less 5.08 mm.
 #[test]
