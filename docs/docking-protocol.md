@@ -365,6 +365,9 @@ guest  note     undock.closed  {}
   held until the move is done, or the guest refuses `undock.out` with the reason.
 - The session's id is the host's answer to `session.hello`'s request id, joined to the app's id
   (`"fieldcraft-1"`); the host keeps it for as long as the session lives.
+- **Known limits (desktop).** While the user drags or resizes the undocked window, macOS and
+  Windows hold the guest in their own move loop: the host's messages wait until the drag ends, and
+  a save or a command asked meanwhile is answered then.
 
 ## Features
 
@@ -1142,6 +1145,12 @@ one leaves out on purpose:
 - **Results on the host's view on the web.** A transparent `iframe` has no depth test. Doing it
   would need the guest to send its layer as an image the host draws with its own depth
   (`OffscreenCanvas` transfer), or the host to draw it from data, which rule 4 excludes.
+- **SolidCraft as an undockable guest.** FieldCraft undocks from SolidCraft; SolidCraft docked in
+  another app does not offer `undock` yet.
+- **Undocking on macOS, Windows and GNOME.** Tested on Linux (Wayland and X11). Not yet run: macOS
+  (the guest's window is one more window of the host's app, with no Dock icon of its own, and may
+  open behind the host), Windows, and GNOME's Wayland (no server-side decorations: the guest's
+  window may have no title bar).
 - **A docked guest's catalogue before it runs.** An agent could find `fieldcraft_` tools before
   FieldCraft starts if the host kept a copy of the catalogue from the last session; version 2 lists
   them only while the guest runs.
