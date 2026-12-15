@@ -227,6 +227,20 @@ the screw images of where their profiles meet in one half-plane. A screw/screw f
 the surface intersection would make today's prism union fast without changing the sweep. It
 belongs to the booleans; the section method stays in the sweep.
 
+**Built (`swept_volume::screw_cut`):** the stock less a tool screwed past it. For a tool of
+flat faces that starts wholly before the stock along the screw and ends wholly past it (a
+thread cut), the swept volume is replaced by the screw sweep of the tool's helical shadow from
+its first angle to its last angle at the end: what that adds lies behind the tool where it
+starts and beyond it where it ends, outside the stock. The shadow's outline is the projection of
+the edges between the faces the screw carries out of the tool and the others, clipped to the
+stock's reach about the axis, each piece a quintic fitted at even parameters through the exact
+projection and checked against it between the points it was fitted through (a measured check,
+not yet a proof). The screw sweep unites the turns that meet in its half-plane. Measured
+(Blacksmith, one test at a time): the fine thread 25 to 29 s down to 3.4 to 3.8 s, the square
+and short bars' threads 1.3 to 1.8 s, every one within 1e-6 of its closed form. What is left is
+the screw sweep's own work on a 21-turn profile whose turns meet (about 3 s): its walls are
+the same each turn, which the next step uses.
+
 ### Sweeping against the stock (planned)
 
 A screw or a turn keeps every cylinder about its axis. If the stock lies within radius R of

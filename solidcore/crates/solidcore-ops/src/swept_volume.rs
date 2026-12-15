@@ -1167,3 +1167,327 @@ fn upright_along(
     ))?)?;
     Ok(swept)
 }
+
+/// The most points [`shadow_curve`] takes along one edge before giving up on the shadow route.
+const SHADOW_MOST_POINTS: usize = 1024;
+
+/// The degree of the spline [`shadow_curve`] fits through an edge's shadow: a helical shadow is
+/// smooth along a straight edge, so a quintic holds it within the tolerance on few points, and
+/// few points are few spans for the screw sweep's walls.
+const SHADOW_DEGREE: usize = 5;
+
+/// `stock` less everything `tool` passes through under `motion`: a thread, a worm or a groove
+/// cut by a tool screwed past the stock, as a lathe cuts a thread. `stock` and `tool` are
+/// unchanged.
+///
+/// The result is `stock` less [`swept_volume`], built faster where it can be exactly: a screw
+/// is a slide in its own coordinates ([`kernel::ScrewFrame`]), so the swept volume lies within
+/// the screw sweep of the tool's **helical shadow** (the tool projected along the helices into
+/// one half-plane) from the tool's first angle to its last angle at the end, and differs from
+/// it only behind the tool where it starts and beyond it where it ends. Where the tool starts
+/// wholly before the stock along the screw and ends wholly past it (it runs in from beyond one
+/// end and out past the other, as a thread is cut), the stock meets the two alike.
+/// The shadow's outline is the projection of the edges between the faces the screw carries out
+/// of the tool and the others; turns of it that meet (a fine thread's crests) are united in the
+/// half-plane by the screw sweep itself ([`crate::sweep::screw_sweep_with`]), so no screw walls
+/// are united in space. That route is taken for a tool of flat faces whose outline is one loop,
+/// each outline curve fitted through the exact projection and checked against it between the
+/// points it was fitted through; any other tool, motion or stock takes `stock` less
+/// [`swept_volume`].
+///
+/// # Errors
+/// Those of [`swept_volume`] and [`crate::boolean::boolean`]; [`Error::Empty`] when nothing of
+/// the stock is left.
+pub fn screw_cut(stock: &Body, tool: &Body, motion: &Motion) -> Result<Body> {
+    if let Some(cut) = screw_cut_by_shadow(stock, tool, motion)? {
+        return Ok(cut);
+    }
+    let swept = swept_volume(tool, motion)?;
+    crate::boolean::boolean(stock.copy()?, swept, crate::boolean::BooleanOp::Subtract)?
+        .ok_or(Error::Empty)
+}
+
+/// [`screw_cut`] by the tool's helical shadow, or `None` where that route does not apply.
+fn screw_cut_by_shadow(stock: &Body, tool: &Body, motion: &Motion) -> Result<Option<Body>> {
+    let Some(frame) = kernel::ScrewFrame::of(motion) else {
+        return Ok(None);
+    };
+    let Ok(Motion::Screw { angle, .. }) = motion.checked() else {
+        return Ok(None);
+    };
+    let (whole, _) = tool.to_record()?;
+    if !whole
+        .faces
+        .iter()
+        .all(|f| matches!(f.surface, Surface::Plane { .. }))
+    {
+        return Ok(None);
+    }
+    let cut = cut_at_characteristics(tool, motion)?;
+    let sorted = sort(&cut, motion)?;
+    let record = &sorted.record;
+    // the angles the tool spans, from one of its corners on
+    let Some(first) = record.vertices.first() else {
+        return Ok(None);
+    };
+    let Some((_, start_angle, _)) = frame.coordinates(first.point, 0.0) else {
+        return Ok(None);
+    };
+    // the outline: each edge between a face the screw carries out of the tool and one it
+    // does not, its two vertices
+    let mut outline: Vec<(usize, [u32; 2])> = Vec::new();
+    for (i, edge) in record.edges.iter().enumerate() {
+        let sides: Vec<bool> = edge
+            .uses
+            .iter()
+            .filter_map(|u| sorted.front.get(u.face as usize).copied())
+            .collect();
+        if sides.len() == 2 && sides.contains(&true) && sides.contains(&false) {
+            outline.push((i, edge.vertices));
+        }
+    }
+    let Some(order) = chain(&outline) else {
+        return Ok(None);
+    };
+    // only the stock's reach about the axis matters: the screw keeps every cylinder about it,
+    // so the tool beyond the stock's farthest point cuts nothing of it
+    let (lo, hi) = stock.bounds()?;
+    let (tool_lo, tool_hi) = tool.bounds()?;
+    if !frame.stock_between(
+        frame.box_heights(lo, hi),
+        frame.box_heights(tool_lo, tool_hi),
+        angle,
+    ) {
+        return Ok(None);
+    }
+    let reach =
+        kernel::clip_reach(stock_reach(&frame, stock)?.unwrap_or_else(|| frame.box_reach(lo, hi)));
+    let corners: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
+    let tolerance = frame.shadow_tolerance(&corners);
+    // each outline edge's shadow within the reach, in loop order, and the angles spanned
+    let mut pieces: Vec<(Shadow, bool, bool)> = Vec::new();
+    let mut theta = [f64::INFINITY, f64::NEG_INFINITY];
+    for &(edge_index, reversed) in &order {
+        let edge = record.edges.get(edge_index).ok_or(Error::Exception)?;
+        if !matches!(edge.curve, solidcore_record::brep::Curve::Line { .. }) {
+            return Ok(None);
+        }
+        let ends = edge
+            .vertices
+            .map(|v| record.vertices.get(v as usize).map(|v| v.point));
+        let [Some(a), Some(b)] = ends else {
+            return Err(Error::Exception);
+        };
+        let (p0, p1) = if reversed { (b, a) } else { (a, b) };
+        let Some(range) = frame.within_reach(p0, p1, reach) else {
+            continue;
+        };
+        let Some(shadow) = shadow_curve(&frame, edge, reversed, range, start_angle, tolerance)?
+        else {
+            return Ok(None);
+        };
+        for &(_, t, _) in &shadow.samples {
+            theta = [theta[0].min(t), theta[1].max(t)];
+        }
+        let [enters, leaves] = kernel::clipped_ends(range);
+        pieces.push((shadow, enters, leaves));
+    }
+    // corners off the outline may reach further round
+    for v in &record.vertices {
+        if let Some((_, t, _)) = frame.coordinates(v.point, start_angle) {
+            theta = [theta[0].min(t), theta[1].max(t)];
+        }
+    }
+    let Some(turns) = frame.shadow_turns(theta, angle) else {
+        return Ok(None);
+    };
+    // the shadow placed in the half-plane at the tool's first angle, swept to its last angle
+    // at the end; where the outline leaves the reach, a straight piece along its edge to where
+    // the outline comes back
+    let mut curves = Vec::new();
+    for (i, (shadow, _, leaves)) in pieces.iter().enumerate() {
+        curves.push(shadow.placed(&frame, theta[0])?);
+        if *leaves {
+            let Some((next, enters, _)) = pieces.get((i + 1) % pieces.len()) else {
+                return Ok(None);
+            };
+            let (Some(&(r0, _, z0)), Some(&(r1, _, z1))) =
+                (shadow.samples.last(), next.samples.first())
+            else {
+                return Ok(None);
+            };
+            if !*enters {
+                return Ok(None);
+            }
+            curves.push(crate::sweep::Curve::Line {
+                start: frame.point(r0, theta[0], z0),
+                end: frame.point(r1, theta[0], z1),
+            });
+        }
+    }
+    if curves.is_empty() {
+        return Ok(None);
+    }
+    let groove = crate::sweep::screw_sweep_with(
+        &curves,
+        frame.origin,
+        frame.axis,
+        frame.pitch(),
+        turns,
+        &crate::sweep::ScrewSweepOptions {
+            law: None,
+            tolerance: 1e-6,
+            walls: crate::sweep::ScrewWalls::Joined,
+        },
+    )?;
+    crate::boolean::boolean(stock.copy()?, groove, crate::boolean::BooleanOp::Subtract)?
+        .ok_or(Error::Empty)
+        .map(Some)
+}
+
+/// How far `stock` reaches from the frame's axis, where its faces and edges let that be known
+/// exactly ([`kernel::ScrewFrame::exact_reach`]).
+fn stock_reach(frame: &kernel::ScrewFrame, stock: &Body) -> Result<Option<f64>> {
+    let (record, _) = stock.to_record()?;
+    let surfaces = record
+        .faces
+        .iter()
+        .map(|f| surface_of(&f.surface))
+        .collect::<Result<Vec<_>>>()?;
+    let curves = record
+        .edges
+        .iter()
+        .map(|e| solidcore_convert::curve(&e.curve).map_err(invalid))
+        .collect::<Result<Vec<_>>>()?;
+    let points: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
+    Ok(frame.exact_reach(&surfaces, &curves, &points))
+}
+
+/// The outline's edges as one loop: each edge's index and whether it runs backwards in it.
+/// `None` for no edge, an edge whose ends are one vertex, or edges that are not one loop.
+fn chain(edges: &[(usize, [u32; 2])]) -> Option<Vec<(usize, bool)>> {
+    let (&(first, [start, mut at]), rest) = edges.split_first()?;
+    if start == at {
+        return None;
+    }
+    let mut left: Vec<(usize, [u32; 2])> = rest.to_vec();
+    let mut out = vec![(first, false)];
+    while !left.is_empty() {
+        let next = left.iter().position(|(_, [a, b])| *a == at || *b == at)?;
+        let (i, [a, b]) = left.swap_remove(next);
+        let reversed = b == at;
+        at = if reversed { a } else { b };
+        out.push((i, reversed));
+    }
+    (at == start).then_some(out)
+}
+
+/// One outline edge's helical shadow: its exact points' screw coordinates and the cubic fitted
+/// through them.
+struct Shadow {
+    /// `(ρ, θ, ζ)` of each point fitted through, along the loop.
+    samples: Vec<(f64, f64, f64)>,
+    /// The fit, in the plane of ρ and ζ (x = ρ, y = 0, z = ζ).
+    fit: solidcore_record::brep::Curve,
+    /// Whether the shadow is the straight segment between its ends.
+    straight: bool,
+}
+
+impl Shadow {
+    /// The fit placed in the half-plane at angle `theta`, as a sweep curve: the straight line
+    /// between its ends where the shadow is straight ([`kernel::shadow_straight`]).
+    fn placed(&self, frame: &kernel::ScrewFrame, theta: f64) -> Result<crate::sweep::Curve> {
+        if self.straight {
+            let (Some(&(r0, _, z0)), Some(&(r1, _, z1))) =
+                (self.samples.first(), self.samples.last())
+            else {
+                return Err(Error::Exception);
+            };
+            return Ok(crate::sweep::Curve::Line {
+                start: frame.point(r0, theta, z0),
+                end: frame.point(r1, theta, z1),
+            });
+        }
+        let solidcore_record::brep::Curve::Spline { knots, points } = &self.fit else {
+            return Err(Error::Exception);
+        };
+        let degree = knots
+            .len()
+            .checked_sub(points.len() + 1)
+            .ok_or(Error::Exception)?;
+        Ok(crate::sweep::Curve::Nurbs {
+            degree,
+            points: points
+                .iter()
+                .map(|&[rho, _, zeta]| {
+                    let [x, y, z] = frame.point(rho, theta, zeta);
+                    [x, y, z, 1.0]
+                })
+                .collect(),
+            knots: knots.clone(),
+        })
+    }
+}
+
+/// The helical shadow of `range` of `edge` (fractions along the loop; the edge runs backwards
+/// along it when `reversed`), fitted through more
+/// points until every exact point halfway between two of them lies within `tolerance` of the
+/// fit; `None` past [`SHADOW_MOST_POINTS`] or for a point on the axis.
+fn shadow_curve(
+    frame: &kernel::ScrewFrame,
+    edge: &Edge,
+    reversed: bool,
+    range: [f64; 2],
+    near: f64,
+    tolerance: f64,
+) -> Result<Option<Shadow>> {
+    let exact = crate::eval_curve::ExactCurve::new(edge.nurbs.as_ref().unwrap_or(&edge.curve))?;
+    let at = |fraction: f64, near: f64| -> Option<(f64, f64, f64)> {
+        let (p, _) = exact.at(edge.interval, fraction)?;
+        frame.coordinates([p.x, p.y, p.z], near)
+    };
+    let mut n = 8usize;
+    while n <= SHADOW_MOST_POINTS {
+        let (nodes, halves) = kernel::shadow_stations(n, reversed, range);
+        let mut samples = Vec::with_capacity(nodes.len());
+        let mut last = near;
+        for &f in &nodes {
+            let Some(s) = at(f, last) else {
+                return Ok(None);
+            };
+            last = s.1;
+            samples.push(s);
+        }
+        let points: Vec<[f64; 3]> = samples.iter().map(|&(r, _, z)| [r, 0.0, z]).collect();
+        let (fit, _) = crate::curve_fit::ep_curve_uniform(&points, SHADOW_DEGREE)?;
+        let mut within = true;
+        for (&f, &(_, t, _)) in halves.iter().zip(&samples) {
+            let Some((r, _, z)) = at(f, t) else {
+                return Ok(None);
+            };
+            // solved well inside the tolerance, so its own error cannot decide the check
+            match crate::curve::closest_point(
+                &fit,
+                [r, 0.0, z],
+                kernel::solve_tolerance(tolerance),
+            )? {
+                Some(c) if c.distance <= tolerance => {}
+                _ => {
+                    within = false;
+                    break;
+                }
+            }
+        }
+        if within {
+            let flat: Vec<[f64; 2]> = samples.iter().map(|&(r, _, z)| [r, z]).collect();
+            let straight = kernel::shadow_straight(&flat, tolerance);
+            return Ok(Some(Shadow {
+                samples,
+                fit,
+                straight,
+            }));
+        }
+        n = n.saturating_mul(2);
+    }
+    Ok(None)
+}

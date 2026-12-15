@@ -1300,6 +1300,293 @@ pub fn section_arc(origin: V, x: V, y: V, ends: [V; 2], middle: V) -> Option<(V,
     [s, e].iter().all(|a| a.is_finite()).then_some((axis, s, e))
 }
 
+/// A screw's own coordinates, in which it is a slide: a point is `(ρ, θ, ζ)`, its distance from
+/// the axis, its angle about it from `x` (right-handed about `axis`) and `ζ = z − lead θ`, its
+/// height along the axis less the rise its angle has made. The screw only adds to θ, so a tool
+/// screwed by Ω is its own `(ρ, θ, ζ)` slid along θ by Ω, and everything it passes through over
+/// a point `(ρ, ζ)` of its **helical shadow** (the tool projected along the helices into one
+/// half-plane) is one interval of θ.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrewFrame {
+    /// A point on the axis.
+    pub origin: V,
+    /// The unit axis.
+    pub axis: V,
+    /// Angle 0, a unit square to the axis.
+    pub x: V,
+    /// Angle π/2: `axis × x`.
+    pub y: V,
+    /// The rise per radian of turn.
+    pub lead: f64,
+}
+
+impl ScrewFrame {
+    /// The frame of a screw motion; `None` for a slide or a turn, or a motion that does not pass
+    /// [`Motion::checked`].
+    #[must_use]
+    pub fn of(motion: &Motion) -> Option<ScrewFrame> {
+        let Ok(Motion::Screw {
+            point,
+            axis,
+            angle,
+            rise,
+        }) = motion.checked()
+        else {
+            return None;
+        };
+        let k = unit(axis)?;
+        let seed = if k[0].abs() < 0.6 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let x = unit(sub(seed, mul(k, dot(seed, k))))?;
+        Some(ScrewFrame {
+            origin: point,
+            axis: k,
+            x,
+            y: cross(k, x),
+            lead: rise / angle,
+        })
+    }
+
+    /// `p`'s `(ρ, θ, ζ)`, θ the one of its angles (whole turns apart) nearest `near`. `None` for
+    /// a point on the axis (no angle).
+    #[must_use]
+    pub fn coordinates(&self, p: V, near: f64) -> Option<(f64, f64, f64)> {
+        let d = sub(p, self.origin);
+        let z = dot(d, self.axis);
+        let (a, b) = (dot(d, self.x), dot(d, self.y));
+        let rho = det::sqrt(a * a + b * b);
+        if rho.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return None;
+        }
+        let tau = core::f64::consts::TAU;
+        let mut theta = det::atan2(b, a);
+        // whole turns towards `near`
+        let turns = ((near - theta) / tau).round();
+        theta += turns * tau;
+        Some((rho, theta, z - self.lead * theta))
+    }
+
+    /// The point with screw coordinates `(ρ, θ, ζ)`.
+    #[must_use]
+    pub fn point(&self, rho: f64, theta: f64, zeta: f64) -> V {
+        let (s, c) = det::sin_cos(theta);
+        add(
+            add(self.origin, mul(add(mul(self.x, c), mul(self.y, s)), rho)),
+            mul(self.axis, zeta + self.lead * theta),
+        )
+    }
+
+    /// The point's height along the axis.
+    #[must_use]
+    pub fn height(&self, p: V) -> f64 {
+        dot(sub(p, self.origin), self.axis)
+    }
+
+    /// The part of the segment from `p0` to `p1` within `reach` of the axis, as the fractions
+    /// `[s0, s1]` along it: the distance from the axis is convex along a line, so it is one
+    /// interval. `None` where no part of it is.
+    #[must_use]
+    pub fn within_reach(&self, p0: V, p1: V, reach: f64) -> Option<[f64; 2]> {
+        let across = |v: V| sub(v, mul(self.axis, dot(v, self.axis)));
+        let a0 = across(sub(p0, self.origin));
+        let d = across(sub(p1, p0));
+        // |a0 + s d|² ≤ reach², a s² + b s + c ≤ 0
+        let a = dot(d, d);
+        let b = 2.0 * dot(a0, d);
+        let c = dot(a0, a0) - reach * reach;
+        let (lo, hi) = if a <= 0.0 {
+            if c <= 0.0 {
+                (0.0, 1.0)
+            } else {
+                return None;
+            }
+        } else {
+            let disc = b * b - 4.0 * a * c;
+            if disc < 0.0 {
+                return None;
+            }
+            let root = det::sqrt(disc);
+            ((-b - root) / (2.0 * a), (-b + root) / (2.0 * a))
+        };
+        let (s0, s1) = (lo.max(0.0), hi.min(1.0));
+        (s0 < s1).then_some([s0, s1])
+    }
+
+    /// How far from the axis a body with faces on `surfaces`, edges on `curves` and corners
+    /// `points` reaches, where that is known exactly: a plane's farthest points lie on its edges,
+    /// a line's at its ends, and a cylinder's, circle's or (with the line of its rim) cone's
+    /// about the axis at its radius. `None` for any other face or edge (the caller bounds the
+    /// body some other way).
+    #[must_use]
+    pub fn exact_reach(&self, surfaces: &[Surface], curves: &[Curve], points: &[V]) -> Option<f64> {
+        let about_axis = |frame: &Frame| {
+            norm(cross(z_of(frame), self.axis)) <= 1e-12 && {
+                let d = sub(frame.origin, self.origin);
+                norm(sub(d, mul(self.axis, dot(d, self.axis)))) <= 1e-12 * (1.0 + norm(d))
+            }
+        };
+        let mut out: f64 = 0.0;
+        for s in surfaces {
+            match s {
+                Surface::Plane { .. } | Surface::PlaneThrough { .. } => {}
+                Surface::Cylinder { frame, radius } if about_axis(frame) => out = out.max(*radius),
+                _ => return None,
+            }
+        }
+        for c in curves {
+            match c {
+                Curve::Line { .. } => {}
+                Curve::Circle { frame, radius } if about_axis(frame) => out = out.max(*radius),
+                _ => return None,
+            }
+        }
+        for p in points {
+            let d = sub(*p, self.origin);
+            out = out.max(norm(sub(d, mul(self.axis, dot(d, self.axis)))));
+        }
+        Some(out)
+    }
+
+    /// How far from the axis a body inside the box from `lo` to `hi` can reach: the farthest of
+    /// its eight corners.
+    #[must_use]
+    pub fn box_reach(&self, lo: V, hi: V) -> f64 {
+        let mut out: f64 = 0.0;
+        for i in 0..8u8 {
+            let corner = [
+                if i & 1 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 4 == 0 { lo[2] } else { hi[2] },
+            ];
+            let d = sub(corner, self.origin);
+            out = out.max(norm(sub(d, mul(self.axis, dot(d, self.axis)))));
+        }
+        out
+    }
+
+    /// The rise per whole turn.
+    #[must_use]
+    pub fn pitch(&self) -> f64 {
+        self.lead * core::f64::consts::TAU
+    }
+
+    /// The turns the shadow of a tool spanning the angles `theta` (lowest, highest) is swept
+    /// through by a screw of `angle`: from its first angle where it starts to its last where it
+    /// ends. `None` where the tool spans a whole turn or more.
+    #[must_use]
+    pub fn shadow_turns(&self, theta: [f64; 2], angle: f64) -> Option<f64> {
+        let tau = core::f64::consts::TAU;
+        let span = theta[1] - theta[0];
+        (span >= 0.0 && span < tau).then_some((angle + span) / tau)
+    }
+
+    /// The distance an outline curve's fit may stray from its exact shadow: 1e-8 of the farthest
+    /// of `points` from the frame's origin, and at least 1e-8.
+    #[must_use]
+    pub fn shadow_tolerance(&self, points: &[V]) -> f64 {
+        1e-8 * points
+            .iter()
+            .map(|p| norm(sub(*p, self.origin)))
+            .fold(1.0, f64::max)
+    }
+
+    /// The lowest and highest heights along the axis of the box from `lo` to `hi`: of its
+    /// eight corners, so every point of a body inside the box lies between them.
+    #[must_use]
+    pub fn box_heights(&self, lo: V, hi: V) -> [f64; 2] {
+        let mut out = [f64::INFINITY, f64::NEG_INFINITY];
+        for i in 0..8u8 {
+            let corner = [
+                if i & 1 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 4 == 0 { lo[2] } else { hi[2] },
+            ];
+            let h = self.height(corner);
+            out = [out[0].min(h), out[1].max(h)];
+        }
+        out
+    }
+
+    /// Whether the stock, its heights along the axis within `stock` (lowest, highest), lies
+    /// between the tool where the screw starts and where it ends: the tool, its heights within
+    /// `tool` where it starts, wholly before the stock along the screw's rise, and wholly past
+    /// it after the screw's `angle`, which lifts every point by `lead · angle`. Then the screw
+    /// sweep of the tool's shadow from its first angle to its last angle at the end meets the
+    /// stock only where the tool passes: what it adds lies behind the tool where it starts
+    /// and beyond it where it ends.
+    #[must_use]
+    pub fn stock_between(&self, stock: [f64; 2], tool: [f64; 2], angle: f64) -> bool {
+        let lift = self.lead * angle;
+        if lift >= 0.0 {
+            stock[0] >= tool[1] && stock[1] <= tool[0] + lift
+        } else {
+            stock[1] <= tool[0] && stock[0] >= tool[1] + lift
+        }
+    }
+}
+
+/// Whether an outline edge's shadow, through its points `(ρ, ζ)`, is the straight segment
+/// between its ends within `tolerance`: an edge along the axis at one angle (a characteristic
+/// line on a face the axis lies in the plane of) shadows a segment along ζ at its radius, which
+/// the screw sweep makes an exact cylinder.
+#[must_use]
+pub fn shadow_straight(points: &[[f64; 2]], tolerance: f64) -> bool {
+    let (Some(a), Some(b)) = (points.first(), points.last()) else {
+        return false;
+    };
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let len = det::sqrt(d[0] * d[0] + d[1] * d[1]);
+    if len.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return false;
+    }
+    points
+        .iter()
+        .all(|p| ((p[0] - a[0]) * d[1] - (p[1] - a[1]) * d[0]).abs() <= tolerance * len)
+}
+
+/// The tolerance a closest-point solve checking a fit against `tolerance` is run to: a tenth
+/// of it.
+#[must_use]
+pub fn solve_tolerance(tolerance: f64) -> f64 {
+    tolerance * 0.1
+}
+
+/// The radius a cut is clipped to about a screw's axis: a little past the stock's reach
+/// `reach`, so the clip's cylinder never lies on the stock's own faces.
+#[must_use]
+pub fn clip_reach(reach: f64) -> f64 {
+    reach * (1.0 + 1e-3) + 1e-3
+}
+
+/// Whether a part `range` of an outline edge comes into the reach at its start and leaves it at
+/// its end, as `[enters, leaves]`: an end short of the edge's own.
+#[must_use]
+pub fn clipped_ends(range: [f64; 2]) -> [bool; 2] {
+    [range[0] > 0.0, range[1] < 1.0]
+}
+
+/// `n + 1` fractions evenly over `range` of an edge (along the loop), and the `n` halfway between
+/// them; each `1 − f` when the edge runs backwards.
+#[must_use]
+pub fn shadow_stations(n: usize, reversed: bool, range: [f64; 2]) -> (Vec<f64>, Vec<f64>) {
+    #[allow(clippy::cast_precision_loss)] // n is at most a few thousand
+    let of = |i: usize, half: f64| {
+        let along = range[0] + (range[1] - range[0]) * (i as f64 + half) / n as f64;
+        if reversed {
+            1.0 - along
+        } else {
+            along
+        }
+    };
+    (
+        (0..=n).map(|i| of(i, 0.0)).collect(),
+        (0..n).map(|i| of(i, 0.5)).collect(),
+    )
+}
+
 /// The slide that carries the point `from` onto `to`: a ball carried along a path drawn from
 /// elsewhere ([`Motion`]'s points all move alike under a slide) has its canal built on the path
 /// and then moved by this onto the ball's centre.

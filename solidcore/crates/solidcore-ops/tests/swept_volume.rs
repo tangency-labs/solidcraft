@@ -17,7 +17,7 @@ use solidcore::math::det;
 use solidcore_ops::boolean::{boolean, BooleanOp};
 use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
 use solidcore_ops::swept_volume::{
-    swept_volume, swept_volume_along, swept_volume_along_curve, Motion, PathPiece,
+    screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, Motion, PathPiece,
 };
 use solidcore_ops::{affine, make_box, make_cylinder, make_sphere, make_torus, Body, Error};
 
@@ -1105,5 +1105,89 @@ fn a_rounded_block_slid_aslant() {
         &swept,
         zv + zs + PI * belt + 4.0 * PI / 3.0,
         zs + 2.0 * PI * belt + 4.0 * PI,
+    );
+}
+
+/// The bar placed by a screw about the z axis at `from` degrees, rising `per_turn` a turn, and
+/// the screw on from there to `to` degrees.
+fn placed_screw(bar: &Body, from: f64, to: f64, per_turn: f64) -> Motion {
+    bar.transform(&affine::rotation([0.0; 3], [0.0, 0.0, 1.0], degrees(from)).unwrap())
+        .unwrap();
+    bar.transform(&affine::translation([0.0, 0.0, per_turn * from / 360.0]).unwrap())
+        .unwrap();
+    Motion::Screw {
+        point: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        angle: degrees(to - from),
+        rise: per_turn * (to - from) / 360.0,
+    }
+}
+
+/// swept/fine-thread-with-sharp-crests by `screw_cut`: the bar's helical shadow is taller than
+/// the pitch past radius 4.5/cos 18°, so its turns meet in the crests, which the screw sweep of
+/// the shadow unites in its half-plane. The bench's closed form,
+/// π ρf²·20 − 20·2π∫ ρ w(ρ) dρ, w(ρ) = 0.9 + acos(4.5/ρ)/π.
+#[test]
+fn a_fine_thread_cut_by_its_shadow() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let bar = make_box([4.5, -8.0, -0.45], [7.5, 16.0, 0.9]).unwrap();
+    let motion = placed_screw(&bar, -180.0, 7380.0, 1.0);
+    let t = std::time::Instant::now();
+    let threaded = screw_cut(&rod, &bar, &motion).unwrap();
+    println!(
+        "fine thread by screw_cut: {:.0} ms",
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    matches(
+        "fine thread by its shadow",
+        &threaded,
+        1_276.702_999_207_806_7,
+        916.120_396_487_611_1,
+    );
+}
+
+/// swept/square-bar-screwed-through-rod and swept/short-bar-screwed-through-rod by
+/// `screw_cut`: shadows whose turns do not meet, against the bench's closed forms.
+#[test]
+fn square_threads_cut_by_their_shadows() {
+    for (name, size, volume, area) in [
+        (
+            "square thread",
+            [8.0, 16.0, 2.0],
+            1_300.550_213_182_866_9,
+            821.167_155_563_891_5,
+        ),
+        (
+            "short bar's thread",
+            [8.0, 3.0, 2.0],
+            1_326.863_560_359_268_4,
+            882.290_972_524_117,
+        ),
+    ] {
+        let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+        let bar = make_box([4.0, -size[1] / 2.0, -1.0], size).unwrap();
+        let motion = placed_screw(&bar, -90.0, 1350.0, 6.0);
+        let t = std::time::Instant::now();
+        let threaded = screw_cut(&rod, &bar, &motion).unwrap();
+        println!(
+            "{name} by screw_cut: {:.0} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        matches(name, &threaded, volume, area);
+    }
+}
+
+/// A box screwed wholly inside a rod (swept/box-screwed-inside-a-rod): the tool starts and
+/// ends inside the stock, so `screw_cut` takes the stock less the whole swept volume.
+#[test]
+fn a_tunnel_inside_the_stock_is_cut_by_the_whole_swept_volume() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let b = make_box([2.5, -0.5, 2.0], [1.0, 1.0, 1.0]).unwrap();
+    let motion = placed_screw(&b, 0.0, 720.0, 4.0);
+    matches(
+        "box screwed inside a rod by screw_cut",
+        &screw_cut(&rod, &b, &motion).unwrap(),
+        1_522.316_218_895,
+        961.137_488_154_5,
     );
 }
