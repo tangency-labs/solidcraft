@@ -6878,6 +6878,11 @@ pub struct LinkTree {
     /// The component here, by the linked design's component id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub components: std::collections::BTreeMap<u64, u64>,
+    /// Components with a suppressed feature, by their ids in the linked design. Its timeline
+    /// stays there, but the bill of materials here still needs to recognize switched-off parts.
+    /// An empty set records that none were suppressed. Older links have no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressing: Option<std::collections::BTreeSet<u64>>,
     /// The occurrence here, by the linked design's occurrence id.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub occurrences: std::collections::BTreeMap<u64, u64>,
@@ -6900,6 +6905,13 @@ pub struct LinkTree {
     /// link is flexible.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub nested: std::collections::BTreeSet<u64>,
+}
+
+impl LinkTree {
+    /// Update Links must read the source to learn which of these parts were switched off.
+    pub fn missing_suppressions(&self) -> bool {
+        !self.components.is_empty() && self.suppressing.is_none()
+    }
 }
 
 impl DesignLink {
