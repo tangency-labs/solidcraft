@@ -7190,14 +7190,16 @@ mod tests {
         // so that wall is two pairs. The rib stands on the floor in a T on y = 20, z = 1 from the
         // wall's halfway plane x = 1 to its free end x = 40, and on the wall in a T on x = 1,
         // y = 20 from z = 1 to 20; its end at x = 40 meets nothing. The eight corners stay.
-        // The build also says four joints were not made: each half of the x = 0 wall with the y
+        // The build also says two joints were not made: each half of the x = 0 wall with the y
         // wall at its far end (the halves share the wall's outside, whose corner edge meets each y
-        // wall, and only the half next to it runs along it). Listed as the build says them.
+        // wall, and only the half next to it runs along it). Each y wall's sheet ends on the line
+        // its halfway plane meets the x = 0 wall's in, which both halves share, so it is joined
+        // to both halves. Listed as the build says them.
         let part = union(&tray(), &cuboid([2.0, 18.5, 0.0], [40.0, 21.5, 20.0]));
         let a = analyze(&part, &opts(5.0)).unwrap();
         assert_eq!(a.pairs.len(), 7, "{:?}", a.pairs);
         let listed = flat_joints_as_built(&part, &a);
-        assert_eq!((listed.len(), made_count(&listed)), (14, 10), "{listed:?}");
+        assert_eq!((listed.len(), made_count(&listed)), (12, 10), "{listed:?}");
         let floor = pairs_where(&a, |p| p.mid.outward[2].abs() > 0.5);
         let rib = pairs_where(&a, |p| (p.thickness - 3.0).abs() < 1e-9);
         let west = pairs_where(&a, |p| p.mid.outward[0].abs() > 0.5 && (p.mid.point[0] - 1.0).abs() < 1e-9);
@@ -7527,9 +7529,13 @@ mod tests {
         assert!(c.accounts_for_every_face(), "{c:?}");
         // The sheet lies on the bisector, its normal half the draft off the y axis, and carries
         // the mean thickness and says the range.
+        // The sheet runs from end to end: its sides there on the lines the bisector meets the end
+        // faces x = 0 and 60 in, half the draft off square to it, 60 / cos(d / 2) apart, more
+        // than the faces share (their ends seen on the bisector lie inside the ends).
         let s = sheets(&body, &a.pairs).unwrap();
         assert_eq!(s.len(), 1, "{s:?}");
-        assert!((area(&s[0].corners) - p.overlap_area).abs() < 1e-3, "{s:?}");
+        let whole = 40.0 * len / (d / 2.0).det_cos();
+        assert!((area(&s[0].corners) - whole).abs() < whole * 1e-9, "{s:?}");
         let n = s[0].normal;
         assert!((n[2]).abs() < 1e-12 && (n[0].abs() - (d / 2.0).det_sin()).abs() < 1e-9, "{n:?}");
         assert!((s[0].thickness - p.thickness).abs() < 1e-12);
@@ -8950,7 +8956,9 @@ mod tests {
         let p = |x: f64, z: f64| Vec2::new(x, -z);
         let section = Loop2::polygon(&[p(0.0, 0.0), p(40.0, 0.0), p(80.0, 40.0 * tan), p(80.0, 40.0 * tan + 2.0 / cos), p(kink, 2.0), p(0.0, 2.0)]);
         let part = extrude(&Plane::XZ, &[Region2 { outer: section, holes: vec![] }], -50.0, 50.0).unwrap().pop().unwrap();
-        let a = analyze(&part, &opts(5.0)).unwrap();
+        // Each part's own faces pair (high); the analysis also pairs one part's face with the
+        // other's across the kink (review, partial): the two chosen are the parts'.
+        let a = choosing(&analyze(&part, &opts(5.0)).unwrap(), |p| p.confidence == Confidence::High);
         assert_eq!(a.pairs.len(), 2, "{:?}", a.pairs);
         let built = sheets(&part, &a.pairs).unwrap();
         for (mine, theirs) in [(0, 1), (1, 0)] {
@@ -9032,8 +9040,10 @@ mod tests {
         // A floor whose top (z = 4) is flat and whose bottom steps: 4 thick where y < 0 (its
         // halfway plane z = 2), 3 where y > 0 (z = 2.5). A rib 2 thick leaning 15 degrees stands
         // across the step, along y. Its foot is one side of its sheet, moved onto one step's
-        // line: (x, z) = (-2 tan 15, 2) or (-1.5 tan 15, 2.5), at both its ends. The joints with
-        // the other step's pairs are not made, and the rib's sheet says so, naming them.
+        // line: (x, z) = (-2 tan 15, 2) or (-1.5 tan 15, 2.5), at both its ends (which one is the
+        // order of the edges: a limit, #32886). The joints with the other step's pairs are not
+        // made, and the rib's sheet says so, naming them: the one it was moved off, and the one
+        // across its other face.
         let tan = 15.0_f64.to_radians().det_tan();
         let floor = union(&cuboid([-40.0, -50.0, 0.0], [40.0, 0.0, 4.0]), &cuboid([-40.0, 0.0, 1.0], [40.0, 50.0, 4.0]));
         let part = union(&floor, &leaning_rib(15.0, 2.0, 4.0, 20.0));
@@ -9052,7 +9062,9 @@ mod tests {
             (3.0, 4.0)
         };
         let named = |t: f64| faces_of_thickness(&a, t).iter().filter(|f| rib.notes.iter().any(|n| n.contains(&format!("{f} was not made")))).count();
-        assert!(named(apart) > 0, "{:?}", rib.notes);
+        // Both of the other step's pairs (the floor's top is in two pieces, either side of the
+        // rib), each once.
+        assert_eq!(named(apart), 2, "{:?}", rib.notes);
         assert_eq!(named(met), 0, "{:?}", rib.notes);
         assert!(rib.notes.iter().any(|n| n.contains(MOVED_OFF) || n.contains(NO_EDGE)), "{:?}", rib.notes);
     }
