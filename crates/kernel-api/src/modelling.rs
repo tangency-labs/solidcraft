@@ -238,8 +238,9 @@ pub enum OffsetCorners {
 pub struct OffsetKeptApart {
     /// The picked faces moved apart, by index in the body's face order.
     pub faces: Vec<usize>,
-    /// What the joined construction found: a gap's kind (`CurveOffSheet`, `EndpointMismatch`,
-    /// ...) or the words of a step of it that failed.
+    /// What the joined construction found, in its own words: a gap's kind (`CurveOffSheet`,
+    /// `EndpointMismatch`, ...) or those of a step of it that failed. The note's text says it
+    /// in the user's.
     pub defect: String,
     /// A face of the body beside the gap, where the construction names one.
     pub face: Option<usize>,
@@ -257,7 +258,14 @@ impl std::fmt::Display for OffsetKeptApart {
             (None, Some(edge)) => write!(f, " at edge {edge}")?,
             (None, None) => {}
         }
-        write!(f, " ({})", self.defect)
+        // the construction's own name for what it found, in the user's words
+        let found = match self.defect.as_str() {
+            "CurveOffSheet" => "an edge could not be proved to lie on its faces",
+            "EndpointMismatch" => "an edge does not reach its corner",
+            defect if defect.contains("collapsed") => "a face closes to nothing there",
+            _ => "a step of the construction failed there",
+        };
+        write!(f, ": {found}")
     }
 }
 

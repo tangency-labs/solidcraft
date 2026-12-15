@@ -221,33 +221,34 @@ fn thicken_and_extract(
     distance: f64,
     options: &ConstructionOptions,
 ) -> Result<Brep> {
+    // S2's refusals of the input (a face that folds, a face not certified, ...) and a
+    // cancellation stay as they are; any other failure of S2 is its own limit, which the
+    // faces are moved apart for, said (the location best-effort: it only names the place)
     let raw = match assemble_raw_offset_surface(k, source, spec, &options.mitre) {
         Ok(raw) => raw,
-        Err(e) if e.offset_failure().is_some_and(OffsetFailure::is_defect) => {
+        Err(e @ SolidError::Cancelled { .. }) => return Err(e),
+        Err(e) if e.offset_failure().is_some_and(|o| !o.is_defect()) => return Err(e),
+        Err(e) => {
             let (face, edge) = match e.entity() {
                 Some(EntityRef::Face(f)) => (Some(f), None),
-                Some(EntityRef::Edge(x)) => {
-                    (edge::faces(source, x, None)?.first().copied(), Some(x))
-                }
+                Some(EntityRef::Edge(x)) => (
+                    edge::faces(source, x, None)
+                        .ok()
+                        .and_then(|on| on.first().copied()),
+                    Some(x),
+                ),
                 _ => (None, None),
             };
             let defect = match e.offset_failure() {
                 Some(OffsetFailure::Defect { why }) => *why,
                 _ => "a step of the construction failed",
             };
-            let status = e.sm_status().unwrap_or(SM_ERR);
-            return Err(
-                Failure::new(OP, OffsetFailure::SheetNotJoined { defect, face, edge })
-                    .with_status(status)
-                    .caused_by(e)
-                    .into_error(),
-            );
+            return Err(failed(OffsetFailure::SheetNotJoined { defect, face, edge }));
         }
-        Err(e) => return Err(e),
     };
     let report = raw.verify_closed(k)?;
     if let Some(defect) = report.defects.first() {
-        let (face, edge) = defect_place(source, &raw, defect)?;
+        let (face, edge) = defect_place(source, &raw, defect).unwrap_or((None, None));
         return Err(failed(OffsetFailure::SheetNotJoined {
             defect: defect_kind(defect),
             face,
@@ -337,10 +338,16 @@ fn defect_place(
             }
         }
     }
-    let face = match (faces.first(), edge) {
-        (Some(f), _) => Some(*f),
-        (None, Some(e)) => edge::faces(source, e, None)?.first().copied(),
-        (None, None) => None,
+    // the face named is one of the edge's, where the edge is named
+    let face = match edge {
+        Some(e) => {
+            let on = edge::faces(source, e, None)?;
+            on.iter()
+                .find(|f| faces.contains(f))
+                .or_else(|| on.first())
+                .copied()
+        }
+        None => faces.first().copied(),
     };
     Ok((face, edge))
 }

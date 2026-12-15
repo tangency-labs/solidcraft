@@ -413,11 +413,13 @@ fn extend_offset_candidate(
 /// A step wall's rail, `curve` over `ivl`, reaching `reach` past each end so it reaches the
 /// mitre vertices it is trimmed to (taken as S2 solved them, never solved again here):
 /// [`extend_offset_candidate`]'s lines and circles, and an open B-spline rail (a curved face's
-/// free edge, #32027) continued along its end tangents (G1). The sheet the rail lies on is
-/// extended ruled, along the same tangents where the rail crosses its domain's edge, so the
-/// continued rail runs on into the extension where the mitre meets it. A closed rail (ends
-/// within `tol`) has no end to reach past; an extension the B-spline refuses leaves the rail
-/// as it was, which the closedness check then reports if the rail falls short.
+/// free edge, #32027) that runs over its whole curve, continued along its end tangents (G1).
+/// The sheet the rail lies on is extended ruled, along the same tangents where the rail
+/// crosses its domain's edge, so the continued rail runs on into the extension where the mitre
+/// meets it. A rail over part of its curve (the curve goes on past the edge, not along the
+/// sheet) or a closed one (ends within `tol`) is left as it is; so is one whose extension the
+/// B-spline refuses. The closedness check reports a rail that then falls short of its vertex,
+/// and the joined offset says so; a cancellation stops.
 ///
 /// # Errors
 ///
@@ -433,9 +435,12 @@ fn extend_step_rail(
         return extend_offset_candidate(k, curve, ivl, reach);
     };
     let natural = curve.natural_interval();
-    let start = curve.evaluate_point(k, natural.min())?;
-    let end = curve.evaluate_point(k, natural.max())?;
-    if !(reach.is_finite() && reach > 0.0) || start.distance(end) <= tol {
+    let slack = natural.length().abs() * 1e-9;
+    let whole =
+        (ivl.min() - natural.min()).abs() <= slack && (ivl.max() - natural.max()).abs() <= slack;
+    let start = curve.evaluate_point(k, ivl.min())?;
+    let end = curve.evaluate_point(k, ivl.max())?;
+    if !whole || !(reach.is_finite() && reach > 0.0) || start.distance(end) <= tol {
         return Ok((curve.clone(), ivl));
     }
     let both = bsp
@@ -452,6 +457,7 @@ fn extend_step_rail(
             let grown_ivl = grown.natural_interval();
             Ok((grown, grown_ivl))
         }
+        Err(e @ SolidError::Cancelled { .. }) => Err(e),
         Ok(None) | Err(_) => Ok((curve.clone(), ivl)),
     }
 }
@@ -2021,13 +2027,19 @@ pub(crate) fn assemble_raw_offset_surface(
             },
         );
 
-        // The wall runs past its rails by the boundary margin, so each rail and end ruling
-        // lies inside its domain for the incidence proof (#32027); the wall is its rails' own.
-        let wall_surf = sheets::extend_analytic_surface(
-            k,
-            &build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl, tol)?,
-            sheets::boundary_margin(tol),
-        )?;
+        // A thicken's plane or cone wall runs past its rails by the boundary margin, so each
+        // rail and end ruling lies inside its domain for the incidence proof (#32027), on the
+        // same exact surface; a ruled B-spline wall is left as it is built.
+        let wall_surf = build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl, tol)?;
+        let wall_surf = if plan.is_thicken
+            && matches!(
+                wall_surf.kind(),
+                SurfaceKind::Plane(_) | SurfaceKind::Cone(_)
+            ) {
+            sheets::extend_analytic_surface(k, &wall_surf, sheets::boundary_margin(tol))?
+        } else {
+            wall_surf
+        };
         let wall_dom = wall_surf.natural_uv_domain_with_nurb(k)?;
         let outward_reversed = step_wall_outward_reversed(
             k, &wall_surf, &wall_dom, &ra_c, ra_ivl, &rb_c, rb_ivl, tol,

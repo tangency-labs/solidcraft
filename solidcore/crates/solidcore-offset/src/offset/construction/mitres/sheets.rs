@@ -763,6 +763,24 @@ fn moved_face_reach(
     Ok(r.unwrap_or(0.0) + d.abs())
 }
 
+/// `extended` (an extension of `base`), or `base` itself where the extension failed and the
+/// sheet is a thicken's unmoved copy (`unmoved_twin`), whose extension is only an aid to the
+/// proof and the trims. A cancellation, and any failure for another sheet, stays an error.
+///
+/// # Errors
+///
+/// `extended`'s error, but for an unmoved copy's that is not a cancellation.
+fn kept_if_unmoved(
+    base: &Surface,
+    extended: Result<Surface>,
+    unmoved_twin: bool,
+) -> Result<Surface> {
+    match extended {
+        Err(e) if unmoved_twin && !matches!(e, SolidError::Cancelled { .. }) => Ok(base.clone()),
+        other => other,
+    }
+}
+
 /// The other side of a thicken's sheets.
 const fn side_across(side: SheetSide) -> SheetSide {
     match side {
@@ -868,6 +886,8 @@ pub fn build_offset_sheets(
         }
     }
 
+    // Each moved sheet's reach, by face and side: a thicken's unmoved twin takes it too.
+    let mut moved_reaches: BTreeMap<(FaceId, SheetSide), f64> = BTreeMap::new();
     let mut plan = SheetPlan {
         sheets: Vec::new(),
         by_face: BTreeMap::new(),
@@ -911,25 +931,41 @@ pub fn build_offset_sheets(
             // walls' rails run to.
             let other = side_across(side);
             let across = match plan.displacements.get(&(face, other)).copied() {
-                Some(other_d) if plan.is_thicken && other_d != 0.0 => moved_face_reach(
-                    k,
-                    brep,
-                    fu,
-                    other_d,
-                    unmoved_by_side.get(&other).map_or(&[][..], Vec::as_slice),
-                    options.tangency_tol_rad,
-                )?,
+                Some(other_d) if plan.is_thicken && other_d != 0.0 => {
+                    if let Some(&r) = moved_reaches.get(&(face, other)) {
+                        r
+                    } else {
+                        let r = moved_face_reach(
+                            k,
+                            brep,
+                            fu,
+                            other_d,
+                            unmoved_by_side.get(&other).map_or(&[][..], Vec::as_slice),
+                            options.tangency_tol_rad,
+                        )?;
+                        moved_reaches.insert((face, other), r);
+                        r
+                    }
+                }
                 _ => 0.0,
             };
             let derived = own.max(across);
-            if derived > 0.0 {
+            if derived > 0.0 || !plan.is_thicken {
                 derived
             } else {
                 boundary_margin(tol)
             }
+        } else if let Some(&r) = moved_reaches.get(&(face, side)) {
+            r
         } else {
-            moved_face_reach(k, brep, fu, d, unmoved_slice, options.tangency_tol_rad)?
+            let r = moved_face_reach(k, brep, fu, d, unmoved_slice, options.tangency_tol_rad)?;
+            moved_reaches.insert((face, side), r);
+            r
         };
+        // A thicken's unmoved copy is extended only as an aid to the proof and the trims: where
+        // its extension fails it keeps its face's own domain, and S2's closedness check says
+        // so if that leaves an edge unproved (the faces then move apart, said).
+        let unmoved_twin = d == 0.0 && plan.is_thicken;
 
         let is_pure_analytic = matches!(
             surface.kind(),
@@ -945,7 +981,11 @@ pub fn build_offset_sheets(
                 plan.spine_faces.insert((face, side));
                 continue;
             };
-            let extended = extend_analytic_surface(k, &base, reach_dist)?;
+            let extended = kept_if_unmoved(
+                &base,
+                extend_analytic_surface(k, &base, reach_dist),
+                unmoved_twin,
+            )?;
             (base, extended, class, 0.0)
         } else {
             let revolved_exact = match surface.kind() {
@@ -957,7 +997,11 @@ pub fn build_offset_sheets(
                         }
                         RevolvedOffset::Exact { surface, class } => {
                             let base = *surface;
-                            let extended = extend_analytic_surface(k, &base, reach_dist)?;
+                            let extended = kept_if_unmoved(
+                                &base,
+                                extend_analytic_surface(k, &base, reach_dist),
+                                unmoved_twin,
+                            )?;
                             Some((base, extended, class, 0.0))
                         }
                         RevolvedOffset::NonCircular => None,
@@ -980,6 +1024,10 @@ pub fn build_offset_sheets(
                             (ext_off, base_bound.max(ext_bound))
                         }
                         Err(SolidError::ExtendRefused { .. }) => (base.clone(), base_bound),
+                        // an unmoved copy keeps its face's own domain (`kept_if_unmoved`)
+                        Err(e) if unmoved_twin && !matches!(e, SolidError::Cancelled { .. }) => {
+                            (base.clone(), base_bound)
+                        }
                         Err(e) => return Err(e),
                     }
                 } else {

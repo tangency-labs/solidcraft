@@ -349,7 +349,7 @@ mod tests {
         let [note] = kept_apart.as_slice() else { panic!("one note: {kept_apart:?}") };
         assert_eq!(note.faces, all, "{note}");
         assert!(note.defect.contains("collapsed"), "{note}");
-        assert!(note.to_string().starts_with("faces 0, 1, 2, 3, 4, 5 kept apart: the joined offset could not be closed"), "{note}");
+        assert_eq!(note.to_string(), "faces 0, 1, 2, 3, 4, 5 kept apart: the joined offset could not be closed: a face closes to nothing there");
     }
 
     /// Row 22: an L whose legs face different ways is refused as a thicken refuses it, naming
