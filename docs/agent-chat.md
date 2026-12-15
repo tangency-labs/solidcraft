@@ -116,8 +116,8 @@ lists attachments by name and skips the draft, thoughts, plans and approval card
   reasoning effort. Changing the model can change or remove the effort choices. A selection is
   shown as applied only after the agent reports it; a rejected change leaves the confirmed
   selection in place and shows an error.
-- **Service tier** shows the speed choices reported by the ACP agent. For endpoints configured
-  with **Use OpenAI Responses API**, choose **Fast** or **Ultrafast**. OpenAI's hosted Chat
+- **Service tier** shows the speed choices reported by the ACP agent. For endpoints whose
+  **API protocol** is **OpenAI Responses**, choose **Fast** or **Ultrafast**. OpenAI's hosted Chat
   Completions endpoint also offers **Fast**. The endpoint choice applies from the next turn.
   Choose **Provider default** to use the endpoint's configured tier. A new chat starts with that
   default. Availability depends on the model and account, and faster tiers can cost more.
@@ -406,34 +406,36 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
 - **Installed agent:** your own entry for an installed agent, for example with other arguments.
 - **Custom command:** any other program that speaks ACP on stdin and stdout, such as
   `my-agent --acp`. SolidCraft starts it directly, not through a shell.
-- **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1`, LM Studio
-  `http://localhost:1234/v1`, Rapid-MLX `http://localhost:8000/v1`, OpenClaw
-  `http://localhost:18789/v1`, OpenAI, Mistral AI
-  `https://api.mistral.ai/v1`, Google Gemini `https://generativelanguage.googleapis.com/v1beta/openai`,
-  Mammouth AI `https://api.mammouth.ai/v1`,
-  OpenCode Go `https://opencode.ai/zen/go/v1`, DeepSeek `https://api.deepseek.com`,
-  Qwen `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Cheaper Inference
-  `https://api.cheaperinference.com/v1`, AI/ML API `https://api.aimlapi.com/v1`, LLMTR
+- **API endpoint:** choose a **Provider** from one list (Ollama `http://localhost:11434/v1`,
+  LM Studio `http://localhost:1234/v1`, Rapid-MLX `http://localhost:8000/v1`, OpenClaw
+  `http://localhost:18789/v1`, OpenAI `https://api.openai.com/v1`, Anthropic
+  `https://api.anthropic.com/v1`, Mistral AI `https://api.mistral.ai/v1`, Google Gemini
+  `https://generativelanguage.googleapis.com/v1beta/openai`, Mammouth AI `https://api.mammouth.ai/v1`,
+  OpenCode Go `https://opencode.ai/zen/go/v1`, DeepSeek `https://api.deepseek.com`, Qwen
+  `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Cheaper Inference
+  `https://api.cheaperinference.com/v1`, UnoRouter `https://api.unorouter.com/v1`, LLMTR
   `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, Atlas Cloud
   `https://api.atlascloud.ai/v1`, Atlara `https://api.atlara.ai/v1`, bf16.ai
-  `https://api.bf16.ai/v1`, OpenRouter `https://openrouter.ai/api/v1`) or a custom URL,
-  the model name, and an optional key.
-  For OpenAI models that need function tools with reasoning, turn on **Use OpenAI Responses API**
-  in the agent's settings. This routes requests to `/responses` and lets the model continue
-  reasoning after a tool call. Keep the base URL at `https://api.openai.com/v1` and choose a
-  reasoning effort the model supports. Turn the option off for endpoints that use Chat Completions.
-  OpenCode Go models are routed to their endpoint by themselves (`/responses`,
-  `/messages` or Gemini for those families, `/chat/completions` for the rest),
-  each conversation request carrying the session header Go asks for, so one
-  preset covers every model.
-  A model the list does not know is retried on the next protocol when Go names
-  the mismatch.
+  `https://api.bf16.ai/v1`, AI/ML API `https://api.aimlapi.com/v1`, OpenRouter
+  `https://openrouter.ai/api/v1`) or **Custom URL**. Enter the model name and an optional key.
+  When the provider offers more than one, choose its **API protocol**:
+  **OpenAI Chat Completions** (`{base}/chat/completions`), **OpenAI Responses** (`{base}/responses`)
+  or **Anthropic Messages** (`{base}/v1/messages`). DeepSeek and Qwen default to OpenAI Chat
+  Completions and also offer Anthropic Messages with their own Anthropic base URLs; Anthropic
+  offers only Anthropic Messages. A Custom URL offers the three protocols.
+  Changing the provider or protocol updates the base URL only while it still matches a preset URL;
+  a base URL you typed is kept.
+  For OpenAI models that need function tools with reasoning, choose **OpenAI Responses** as the API
+  protocol. This routes requests to `/responses` and lets the model continue reasoning after a tool
+  call. Keep the base URL at `https://api.openai.com/v1` and choose a reasoning effort the model
+  supports. Choose **OpenAI Chat Completions** for endpoints that use Chat Completions.
+  OpenCode Go has one protocol choice, **Automatic per model**: its models are routed to their
+  endpoint by themselves (`/responses`, `/messages` or Gemini for those families,
+  `/chat/completions` for the rest), each conversation request carrying the session header Go
+  asks for, so one provider covers every model. A model the list does not know is retried on the
+  next protocol when Go names the mismatch.
   For OpenClaw, turn on its chat endpoint (`gateway.http.endpoints.chatCompletions.enabled` in its
   config) and use its gateway token as the key; the models it lists are its agents, such as `openclaw/default`.
-- **Anthropic-compatible API:** a preset (Anthropic, DeepSeek `https://api.deepseek.com/anthropic`,
-  Qwen `https://dashscope-intl.aliyuncs.com/apps/anthropic`) or a custom URL, for an endpoint that
-  speaks the Anthropic Messages API (`{base}/v1/messages`). This covers Anthropic itself and
-  providers that offer an Anthropic-compatible endpoint, such as DeepSeek and Qwen.
 - The **Model** picker lists the endpoint's models, without a key where the endpoint allows that
   (OpenRouter does), once you leave the address and key fields; opening it asks again after a
   failure. You can also type a model. When an endpoint names the API of each listed model in

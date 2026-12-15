@@ -1,0 +1,66 @@
+{
+  "en": {
+    "ui.ai_provider": "Provider",
+    "ui.ai_api_protocol": "API protocol",
+    "ui.ai_protocol_openai_chat": "OpenAI Chat Completions",
+    "ui.ai_protocol_openai_responses": "OpenAI Responses",
+    "ui.ai_protocol_anthropic_messages": "Anthropic Messages",
+    "ui.ai_protocol_opencode_go_auto": "Automatic per model"
+  },
+  "ar": {
+    "ui.ai_provider": "المزوّد",
+    "ui.ai_api_protocol": "بروتوكول API",
+    "ui.ai_protocol_openai_chat": "OpenAI Chat Completions",
+    "ui.ai_protocol_openai_responses": "OpenAI Responses",
+    "ui.ai_protocol_anthropic_messages": "Anthropic Messages",
+    "ui.ai_protocol_opencode_go_auto": "تلقائي حسب النموذج"
+  },
+  "de": {
+    "ui.ai_provider": "Anbieter",
+    "ui.ai_api_protocol": "API-Protokoll",
+    "ui.ai_protocol_openai_chat": "OpenAI Chat Completions",
+    "ui.ai_protocol_openai_responses": "OpenAI Responses",
+    "ui.ai_protocol_anthropic_messages": "Anthropic Messages",
+    "ui.ai_protocol_opencode_go_auto": "Automatisch je Modell"
+  },
+  "he": {
+    "ui.ai_provider": "ספק",
+    "ui.ai_api_protocol": "פרוטוקול API",
+    "ui.ai_protocol_openai_chat": "OpenAI Chat Completions",
+    "ui.ai_protocol_openai_responses": "OpenAI Responses",
+    "ui.ai_protocol_anthropic_messages": "Anthropic Messages",
+    "ui.ai_protocol_opencode_go_auto": "אוטומטי לפי דגם"
+  },
+  "ja": {
+    "ui.ai_provider": "プロバイダー",
+    "ui.ai_api_protocol": "API プロトコル",
+    "ui.ai_protocol_openai_chat": "OpenAI Chat Completions",
+    "ui.ai_protocol_openai_responses": "OpenAI Responses",
+    "ui.ai_protocol_anthropic_messages": "Anthropic Messages",
+    "ui.ai_protocol_opencode_go_auto": "モデルごとに自動"
+  },
+  "ko": {
+    "ui.ai_provider": "제공자",
+    "ui.ai_api_protocol": "API 프로토콜",
+    "ui.ai_protocol_openai_chat": "OpenAI Chat Completions",
+    "ui.ai_protocol_openai_responses": "OpenAI Responses",
+    "ui.ai_protocol_anthropic_messages": "Anthropic Messages",
+    "ui.ai_protocol_opencode_go_auto": "모델별 자동"
+  },
+  "vi": {
+    "ui.ai_provider": "Nhà cung cấp",
+    "ui.ai_api_protocol": "Giao thức API",
+    "ui.ai_protocol_openai_chat": "OpenAI Chat Completions",
+    "ui.ai_protocol_openai_responses": "OpenAI Responses",
+    "ui.ai_protocol_anthropic_messages": "Anthropic Messages",
+    "ui.ai_protocol_opencode_go_auto": "Tự động theo từng mô hình"
+  },
+  "zh": {
+    "ui.ai_provider": "提供商",
+    "ui.ai_api_protocol": "API 协议",
+    "ui.ai_protocol_openai_chat": "OpenAI Chat Completions",
+    "ui.ai_protocol_openai_responses": "OpenAI Responses",
+    "ui.ai_protocol_anthropic_messages": "Anthropic Messages",
+    "ui.ai_protocol_opencode_go_auto": "按模型自动选择"
+  }
+}
