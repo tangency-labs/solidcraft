@@ -576,12 +576,14 @@ mod imp {
         Ok(super::OpenCorners { sheet, holes })
     }
 
-    /// The body's vertex nearest each point, within the pick tolerance, at its own position in
-    /// the B-rep ([`Body::vertex_point`], which asks the kernel holding a held body). A mesh's
-    /// edge ends are these same points where the body meshes; read here, a body whose mesh fails
-    /// or leaves an edge out still has every corner, and none is meshed to find them.
+    /// The body's vertex nearest each point, within the pick tolerance: of the vertices that end
+    /// its edges (a cone's apex or a sphere's pole names no corner), at its own position in the
+    /// B-rep ([`Body::vertex_point`], which asks the kernel holding a held body). These are the
+    /// points solidcore's mesh puts at its edges' ends; no mesh is made to find them.
     pub(super) fn corner_vertices(body: &Body, picks: impl Iterator<Item = Vec3>) -> Result<Vec<[f64; 3]>> {
-        let vertices: Vec<Vec3> = (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).collect();
+        let topology = body.topology();
+        let ends: BTreeSet<usize> = (0..topology.edge_count()).filter_map(|e| topology.edge_vertices(e)).flatten().map(|v| v as usize).collect();
+        let vertices: Vec<Vec3> = ends.into_iter().filter_map(|v| body.vertex_point(v)).collect();
         let reach = pick_tolerance(body);
         picks
             .map(|p| {
