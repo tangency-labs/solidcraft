@@ -37,7 +37,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONFIGURE_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
         .params(
-        "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
+        "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; occurrences?: [placement ids]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
     ),
     CommandSpec::new("config.table", "Display Configuration Table", crate::checked!("config.table", show_table))
         .at("SOLID", "CONFIGURE")
@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("configuration_table")
         .contract(&COLUMN_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
-        .params("param? | feature? | joint? | material? | appearance? | folder? (target name or id); delete?: bool"),
+        .params("param? | feature? | joint? | occurrence? (id) | material? | appearance? | folder? (target name or id); delete?: bool"),
     CommandSpec::new("config.row", "Configuration Row", crate::checked!("config.row", row))
         .icon("configuration_table")
         .contract(&ROW_EDIT_CONTRACT)
@@ -116,7 +116,8 @@ fn folder_id(s: &Session, value: &Value, cmd: &str) -> Result<ObjectId> {
 }
 
 fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
-    const TARGETS: &[&str] = &["param", "feature", "joint", "material", "appearance", "component_appearance", "face_appearance", "folder"];
+    const TARGETS: &[&str] =
+        &["param", "feature", "joint", "occurrence", "material", "appearance", "component_appearance", "face_appearance", "folder"];
     if TARGETS.iter().filter(|k| p.get(**k).is_some()).count() != 1 {
         let named = TARGETS.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>();
         let mut message = format!("give exactly one configuration target: {} or {}", named[..named.len() - 1].join(", "), named[named.len() - 1]);
@@ -198,6 +199,13 @@ fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
             let body = s.own_body_name(body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
             return Ok(if appearance { Column::Appearance(body) } else { Column::Material(body) });
         }
+    }
+    if let Some(value) = p.get("occurrence") {
+        let id = value.as_u64().ok_or_else(|| bad(cmd, "`occurrence` must be a placement id"))?;
+        if bool_(p, "delete") != Some(true) && !s.doc.occurrences.iter().any(|o| o.id == id) {
+            return Err(bad(cmd, format!("no occurrence {id}")));
+        }
+        return Ok(Column::SuppressOccurrence(id));
     }
     if let Some(value) = p.get("joint") {
         let key = value
@@ -301,9 +309,13 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
             add_column(s, c, cmd)?;
         }
     }
-    for (plural, singular) in
-        [("joints", "joint"), ("component_appearances", "component_appearance"), ("face_appearances", "face_appearance"), ("folders", "folder")]
-    {
+    for (plural, singular) in [
+        ("joints", "joint"),
+        ("occurrences", "occurrence"),
+        ("component_appearances", "component_appearance"),
+        ("face_appearances", "face_appearance"),
+        ("folders", "folder"),
+    ] {
         if let Some(values) = p.get(plural) {
             let values = values
                 .as_array()
@@ -385,6 +397,12 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
         .iter()
         .map(|column| {
             let label = match column {
+                Column::SuppressOccurrence(id) => {
+                    format!(
+                        "Suppress Occurrence: {}",
+                        s.doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.name.clone()).unwrap_or_else(|| id.to_string())
+                    )
+                }
                 Column::SuppressJoint(id) => {
                     format!("Suppress Joint: {}", s.doc.joint(*id).map(|j| j.name.clone()).unwrap_or_else(|| id.to_string()))
                 }
@@ -432,6 +450,13 @@ fn column(s: &mut Session, p: &Value) -> Result<Value> {
             if i < r.cells.len() {
                 r.cells.remove(i);
             }
+        }
+        // Placements have no manual suppression switch. Removing the column releases this
+        // override, while a suppressed pattern can still keep the same placement inactive.
+        if let Column::SuppressOccurrence(id) = c
+            && t.suppressed_occurrences.remove(&id)
+        {
+            s.refresh();
         }
     } else {
         add_column(s, c, cmd)?;
@@ -531,7 +556,11 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                             .doc
                             .timeline_group(*id)
                             .is_some_and(|g| g.name == *k && s.doc.timeline_groups.iter().filter(|other| other.name == g.name).count() == 1),
-                        Column::Material(_) | Column::Appearance(_) | Column::ComponentAppearance(_) | Column::FaceAppearance(_) => false,
+                        Column::SuppressOccurrence(_)
+                        | Column::Material(_)
+                        | Column::Appearance(_)
+                        | Column::ComponentAppearance(_)
+                        | Column::FaceAppearance(_) => false,
                     })
                 })
                 .ok_or_else(|| bad(cmd, format!("`{k}` is not a column (config.column adds one)")))?;
@@ -560,7 +589,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "configuration name already exists"));
     }
     for (column, value) in s.doc.configs.columns.iter().zip(&cells) {
-        if matches!(column, Column::Suppress(_) | Column::SuppressJoint(_) | Column::SuppressFolder(_)) {
+        if matches!(column, Column::Suppress(_) | Column::SuppressJoint(_) | Column::SuppressOccurrence(_) | Column::SuppressFolder(_)) {
             solidcraft_doc::config::suppression_cell(value).map_err(|e| bad(cmd, e.to_string()))?;
         }
     }
@@ -3373,6 +3402,106 @@ mod tests {
         );
         let row = s.doc.configs.rows.iter().find(|r| r.name == "Check").unwrap();
         assert_eq!(row.cells, vec!["true", "false"]);
+    }
+
+    #[test]
+    fn suppress_occurrence_changes_only_one_placement_of_a_linked_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("plate.sc");
+        let parent = dir.path().join("parent.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length":10,"width":5,"height":2}));
+        run(&mut part, "file.save", json!({"path":source}));
+        let mut s = Session::default();
+        let link = run(&mut s, "component.insert_design", json!({"path":source,"name":"Plate"}));
+        let first = s.doc.occurrence_of(link["component"].as_u64().unwrap()).unwrap().id;
+        let copy = run(&mut s, "occurrence.copy", json!({"component":link["component"],"translate":[50,0,0]}))["occurrence"].as_u64().unwrap();
+        let key = format!("suppress_occurrence:{first}");
+        let table = run(&mut s, "config.configure", json!({"occurrences":[first]}));
+        assert_eq!(table["columns"], json!([key]));
+        assert_eq!(table["rows"][0]["values"][&key], "false");
+        assert!(s.execute("config.row", &json!({"name":"One","values":{&key:"maybe"}})).is_err());
+        run(&mut s, "config.row", json!({"name":"One","values":{&key:true}}));
+        run(&mut s, "config.column", json!({"occurrence":copy}));
+        run(&mut s, "config.row", json!({"name":"None","values":{&key:true,format!("suppress_occurrence:{copy}"):true}}));
+        let mass = |s: &mut Session, count: usize| {
+            assert_eq!(s.world_state().unwrap().bodies.len(), count);
+            let bom = run(s, "assembly.bom", json!({"mass":true}));
+            assert_eq!(bom["rows"][0]["count"], count as u64);
+            assert!((volume(s) - 100.0 * count as f64).abs() < 1e-6);
+            bom["total_mass_g"].as_f64().unwrap()
+        };
+        let both = mass(&mut s, 2);
+        // The centre of the bodies the model shows: the plates are equal, so the mean of theirs.
+        let centre = |s: &mut Session| -> [f64; 3] {
+            let measured = run(s, "inspect.measure", json!({}));
+            let bodies = measured["bodies"].as_array().unwrap();
+            let mut sum = [0.0; 3];
+            for body in bodies {
+                for (axis, sum) in sum.iter_mut().enumerate() {
+                    *sum += body["center_of_mass"][axis].as_f64().unwrap();
+                }
+            }
+            sum.map(|v| v / bodies.len() as f64)
+        };
+        // Two equal plates 50 mm apart along X: the pair's centre is midway, so the copy alone is
+        // 25 mm past it and the first alone 25 mm before it, at the same Y and Z.
+        let pair = centre(&mut s);
+        let alone = |s: &mut Session, dx: f64| {
+            let c = centre(s);
+            assert!((c[0] - pair[0] - dx).abs() < 1e-6 && (c[1] - pair[1]).abs() < 1e-6 && (c[2] - pair[2]).abs() < 1e-6, "{c:?} against {pair:?}");
+        };
+        run(&mut s, "config.row", json!({"name":"Copy out","values":{format!("suppress_occurrence:{copy}"):true}}));
+        run(&mut s, "config.activate", json!({"row":"Copy out"}));
+        assert_eq!(s.doc.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), vec![first]);
+        assert!(both > 0.0 && (mass(&mut s, 1) * 2.0 - both).abs() < 1e-6);
+        alone(&mut s, -25.0);
+        run(&mut s, "config.activate", json!({"row":"One"}));
+        assert!(s.doc.configuration_matches());
+        assert_eq!(s.doc.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), vec![copy]);
+        assert!((mass(&mut s, 1) * 2.0 - both).abs() < 1e-6);
+        alone(&mut s, 25.0);
+        for every in [false, true] {
+            let listed = run(&mut s, "assembly.mass_properties", json!({"every_placement":every}));
+            assert_eq!(listed["occurrences"].as_array().unwrap().len(), 2);
+            assert_eq!(listed["occurrences"][1]["occurrence"], copy);
+            assert!((listed["occurrences"][1]["mass"]["mass_kg"].as_f64().unwrap() * 2000.0 - both).abs() < 1e-6);
+        }
+        // Undo goes back to the row before, redo to this one.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.active_occurrences().map(|o| o.id).collect::<Vec<_>>(), vec![first]);
+        alone(&mut s, -25.0);
+        run(&mut s, "edit.redo", json!({}));
+        alone(&mut s, 25.0);
+        run(&mut s, "file.save", json!({"path":parent}));
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path":parent}));
+        assert!(back.doc.configuration_matches());
+        assert!((mass(&mut back, 1) * 2.0 - both).abs() < 1e-6);
+        alone(&mut back, 25.0);
+        // Link this assembly one level deeper. Keep the surviving placement's
+        // frame, and make sure suppressing the parent leaves no orphan mass.
+        let mut outer = Session::default();
+        let top = run(&mut outer, "component.insert_design", json!({"path":parent,"structure":true}));
+        let id = outer.doc.occurrence_of(top["component"].as_u64().unwrap()).unwrap().id;
+        assert!((volume(&mut outer) - 100.0).abs() < 1e-6);
+        alone(&mut outer, 25.0);
+        run(&mut outer, "config.configure", json!({"occurrences":[id]}));
+        run(&mut outer, "config.row", json!({"name":"Empty","values":{format!("suppress_occurrence:{id}"):true}}));
+        run(&mut outer, "config.activate", json!({"row":"Empty"}));
+        assert!(outer.world_state().unwrap().bodies.is_empty());
+        assert_eq!(run(&mut outer, "assembly.mass_properties", json!({}))["occurrences"].as_array().unwrap().len(), 1);
+        run(&mut back, "config.activate", json!({"row":"None"}));
+        assert!(back.world_state().unwrap().bodies.is_empty());
+        assert_eq!(run(&mut back, "assembly.bom", json!({}))["rows"], json!([]));
+        run(&mut back, "config.activate", json!({"row":"Default"}));
+        assert_eq!(mass(&mut back, 2), both);
+        run(&mut back, "config.activate", json!({"row":"One"}));
+        run(&mut back, "config.column", json!({"occurrence":first,"delete":true}));
+        assert_eq!(mass(&mut back, 2), both);
+        back.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([copy]));
+        assert!(back.doc.configs.columns.is_empty());
+        assert!(back.doc.configs.rows.iter().all(|row| row.cells.is_empty()));
     }
 
     #[test]

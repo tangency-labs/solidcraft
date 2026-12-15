@@ -1,8 +1,8 @@
 # Design configurations
 
 The configuration table stores named design variants. Add parameter, feature suppression,
-physical material, body appearance, component appearance, and semantic face appearance columns
-with `config.configure` or `config.column`.
+occurrence suppression, physical material, body appearance, component appearance, and semantic
+face appearance columns with `config.configure` or `config.column`.
 The desktop Configuration Table's **Add Column** menu offers the same targets. Material and
 appearance cells have a **Library** picker; their text fields also accept exact saved values.
 
@@ -49,6 +49,26 @@ An invalid value leaves the table and undo history unchanged; accepted text keep
 
 Body style columns target body names. Assignments remain stored when a row suppresses the
 feature that produces that body, and become visible when it returns.
+
+## Suppress one occurrence
+
+An occurrence column leaves one placement of a component out of a configuration. The other
+occurrences of that component stay, and the component itself is unchanged. Add it from
+**Add Column** (**Suppress occurrence …**) or by the occurrence's id, which `component.list`
+gives:
+
+```json
+{"command":"config.configure","params":{"occurrences":[12]}}
+{"command":"config.row","params":{"name":"Without the spare","values":{"suppress_occurrence:12":true}}}
+{"command":"config.activate","params":{"row":"Without the spare"}}
+```
+
+While a row suppresses an occurrence, the model, the mass properties and the bill of materials
+leave it out, with what it holds and the joints on it; a design that links this one gets the
+same. The occurrence stays in the design, so activating a row that has it unsuppressed brings it
+back with its joints. An occurrence has no suppression switch of its own: deleting the column
+(`config.column` with `occurrence` and `delete: true`) places the occurrence again, and deleting
+the occurrence removes its column.
 
 ## Link several configurations from one file
 

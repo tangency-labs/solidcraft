@@ -2761,7 +2761,10 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     let id = joint_id(s, p.get("joint"), cmd)?;
     let joint = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
     if joint.uses_any_occurrence(&s.doc.inactive_pattern_occurrences()) {
-        return Err(bad(cmd, "the joint refers to an inactive pattern occurrence"));
+        return Err(bad(
+            cmd,
+            "the joint refers to an occurrence that is not placed now (a suppressed or rolled-back pattern's copy, or one the active configuration suppresses)",
+        ));
     }
     let active = s.doc.active_assembly();
     let kind = joint.kind;
