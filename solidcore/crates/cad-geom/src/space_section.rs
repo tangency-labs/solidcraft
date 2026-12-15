@@ -227,10 +227,6 @@ pub fn span_in_frame(span: &PathSpan, frame: &Plane) -> Option<Seg2> {
 /// length on it, or runs across the start of a closed span other than an arc.
 #[must_use]
 pub fn span_part(span: &PathSpan, given: &Seg2, part: &Seg2) -> Option<PathSpan> {
-    let (t0, t1) = (
-        given.closest_param(part.start()),
-        given.closest_param(part.end()),
-    );
     // A part lies along its span, its ends on it.
     let off = JOIN + 1e-9 * given.length();
     if given.distance_to(part.start()) > off || given.distance_to(part.end()) > off {
@@ -239,6 +235,14 @@ pub fn span_part(span: &PathSpan, given: &Seg2, part: &Seg2) -> Option<PathSpan>
     // An open span's part runs the way its ends' parameters do; on a closed one (a full circle)
     // they say nothing, and its tangent does.
     let closed = given.start().dist(given.end()) <= 1e-9 * (1.0 + given.length());
+    let (t0, t1) = if closed {
+        (
+            given.closest_param(part.start()),
+            given.closest_param(part.end()),
+        )
+    } else {
+        open_part_params(given, part, off)?
+    };
     let forward = if closed {
         part.start_tangent().dot(given.derivative(t0)) >= 0.0
     } else {
@@ -302,6 +306,39 @@ pub fn span_part(span: &PathSpan, given: &Seg2, part: &Seg2) -> Option<PathSpan>
     Some(if forward { piece } else { piece.reversed() })
 }
 
+/// The parameters on the open segment `given` of the ends of `part`, a part of it: each end the
+/// closest point to it, or the segment's own end it lies on. A segment that touches itself in the
+/// frame has a point at two parameters, and a closest-point search finds the first: of the
+/// pairings of those, the one whose part of `given` passes through `part`'s points a quarter,
+/// half and three quarters along it (within `off`, whatever either is parameterised by). `None`
+/// when none does: the part cannot be placed on its span.
+fn open_part_params(given: &Seg2, part: &Seg2, off: f64) -> Option<(f64, f64)> {
+    let candidates = |p: Vec2| {
+        let mut ts = vec![given.closest_param(p)];
+        for (end, t) in [(given.start(), 0.0), (given.end(), 1.0)] {
+            if p.dist(end) <= off && !ts.contains(&t) {
+                ts.push(t);
+            }
+        }
+        ts
+    };
+    let (starts, ends) = (candidates(part.start()), candidates(part.end()));
+    let inside = [0.25, 0.5, 0.75].map(|t| part.point_at(t));
+    for &t0 in &starts {
+        for &t1 in &ends {
+            if (t1 - t0).abs() <= END {
+                continue;
+            }
+            let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+            let along = given.part(lo, hi);
+            if inside.iter().all(|p| along.distance_to(*p) <= off) {
+                return Some((t0, t1));
+            }
+        }
+    }
+    None
+}
+
 /// Whether the span evaluates: its points finite, a Bézier span's weights positive.
 fn evaluates(s: &PathSpan) -> bool {
     let finite = Vec3::is_finite;
@@ -346,20 +383,9 @@ fn in_space(s: &PathSpan) -> Option<Vec<PathSpan>> {
                 angle: sweep.abs(),
             }
         }
-        Seg2::Conic { a, apex, b, w: k } => PathSpan::Bezier(SpaceBezier::new(&[
-            HPoint::weighted(w(a), 1.0),
-            HPoint::weighted(w(apex), k),
-            HPoint::weighted(w(b), 1.0),
-        ])?),
-        Seg2::Cubic { p0, p1, p2, p3 } => {
-            PathSpan::Bezier(SpaceBezier::cubic([w(p0), w(p1), w(p2), w(p3)])?)
-        }
-        Seg2::Bezier { n, ref p } => {
-            let pts: Vec<HPoint> = crate::sketch::bezier_controls(n, p)
-                .iter()
-                .map(|q| HPoint::weighted(w(*q), 1.0))
-                .collect();
-            PathSpan::Bezier(SpaceBezier::new(&pts)?)
+        // A free-form span placed as `PathSpan::space_bezier` places it.
+        Seg2::Conic { .. } | Seg2::Cubic { .. } | Seg2::Bezier { .. } => {
+            PathSpan::Bezier(s.space_bezier()?)
         }
     }])
 }

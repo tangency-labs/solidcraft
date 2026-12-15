@@ -288,3 +288,41 @@ fn a_framed_section_says_why_it_has_no_frame() {
     ];
     assert_eq!(frame_section(&lost), Err(FrameRefusal::NotFinite));
 }
+
+/// A span whose projection touches itself: the cubic (0,0)(7,7)(0,−7)(3,0) passes (3,0) at
+/// t = ½ and ends there, rising 9 along z. Its whole part reaches its end, 9 up, not the
+/// touching point 4.5 up; its first half stops there.
+#[test]
+fn a_part_of_a_span_that_touches_itself_ends_where_it_does() {
+    let span = PathSpan::Bezier(
+        SpaceBezier::cubic([
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(7.0, 7.0, 3.0),
+            Vec3::new(0.0, -7.0, 6.0),
+            Vec3::new(3.0, 0.0, 9.0),
+        ])
+        .unwrap(),
+    );
+    let frame = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let given = span_in_frame(&span, &frame).unwrap();
+    assert!(
+        given.point_at(0.5).dist(given.end()) < 1e-12,
+        "it touches itself"
+    );
+    for (what, part, z) in [
+        ("whole", given, 9.0),
+        ("first half", given.part(0.0, 0.5), 4.5),
+        ("whole, backwards", given.reversed(), 0.0),
+    ] {
+        let got = span_part(&span, &given, &part).unwrap();
+        assert!(
+            (at(&got, 1.0).z - z).abs() < 1e-9,
+            "{what}: ends at {:?}",
+            at(&got, 1.0)
+        );
+    }
+}

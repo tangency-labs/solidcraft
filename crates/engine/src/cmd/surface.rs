@@ -4433,6 +4433,27 @@ mod tests {
         let walls = st.body("Quad").unwrap().body.faces(1e-6).unwrap();
         let out = walls.iter().filter(|f| f.plane_normal.unwrap().dot(f.centroid - cad_values::Vec3::new(10.0, 10.0, f.centroid.z)) > 0.0).count();
         assert_eq!(out, 4);
+        // One sheet, its walls joined along their sides: the edges on one face only are the
+        // bottom ring's four and the top ring's four, its two boundary loops.
+        let quad = &st.body("Quad").unwrap().body;
+        assert_eq!(quad.shell_count(), 1, "one sheet");
+        let q = solidcraft_kernel::query::Query::new(quad.record());
+        let (mut low, mut high) = (0, 0);
+        for e in 0..quad.record().edges.len() {
+            if q.edge_faces(e).len() != 1 {
+                continue;
+            }
+            let [t0, t1] = q.edge_interval(e).unwrap();
+            let z = q.edge_at(e, 0.5 * (t0 + t1)).unwrap().0.z;
+            if z < 5.0 {
+                low += 1;
+            } else if z > 29.0 {
+                high += 1;
+            } else {
+                panic!("a side edge on one wall only, at z = {z}");
+            }
+        }
+        assert_eq!((low, high), (4, 4), "the bottom ring and the top ring");
         // Drawn the other way round, and started at another corner.
         let back = space(&mut s, "Back", &[("sketch.line3d", ring([0, 3, 2, 1], 30.0))]);
         loft(&mut s, curves("Lo", &lo), curves("Back", &back), "Wound");
