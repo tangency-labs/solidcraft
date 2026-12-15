@@ -243,6 +243,45 @@ pub fn gap_to_plane(
     Some((h.abs(), v - normal * h, v))
 }
 
+/// The point of a shape given as points (its corners, or samples along it) farthest from a plane
+/// that runs on for ever (through `point`, facing the unit `normal`), on either side. Returns the
+/// distance, the point on the plane and the point on the shape. `None` for no points or one that
+/// isn't finite.
+pub fn farthest_from_plane(
+    point: Vec3,
+    normal: Vec3,
+    points: impl IntoIterator<Item = Vec3>,
+) -> Option<(f64, Vec3, Vec3)> {
+    let mut farthest: Option<(f64, Vec3)> = None;
+    for v in points {
+        let h = (v - point).dot(normal);
+        if !h.is_finite() {
+            return None;
+        }
+        if farthest.is_none_or(|(best, _)| h.abs() > best.abs()) {
+            farthest = Some((h, v));
+        }
+    }
+    farthest.map(|(h, v)| (h.abs(), v - normal * h, v))
+}
+
+/// [`farthest_from_plane`] of a surface inside the box `min`..`max` that reaches from level `low`
+/// to level `high` along `normal`, searched on the surface itself (`closest`, as in
+/// [`lowest_point`]). `None` where the search finds no point at the farther level.
+pub fn farthest_from_plane_in_box(
+    point: Vec3,
+    normal: Vec3,
+    bounds: (Vec3, Vec3),
+    (low, high): (f64, f64),
+    closest: impl Fn(Vec3) -> Option<Vec3>,
+) -> Option<(f64, Vec3, Vec3)> {
+    let far = if high.abs() >= low.abs() { high } else { low };
+    // The farthest point is the one nearest a plane through that level, facing back.
+    let toward = if far < 0.0 { normal } else { -normal };
+    let x = lowest_point_in_box(point + normal * far, toward, bounds, 0.0, closest)?;
+    farthest_from_plane(point, normal, [x])
+}
+
 /// The gap to a plane of a connected shape that reaches from level `low` to level `high` along
 /// the plane's normal, and the side it stands on (1 above, -1 below). `(0, 0)` where the reach
 /// spans the plane.
@@ -468,6 +507,41 @@ mod gap_to_plane_tests {
 
     fn points<const N: usize>(p: [Vec3; N]) -> [[Vec3; 3]; N] {
         p.map(|p| [p, p, p])
+    }
+
+    #[test]
+    fn the_farthest_point_is_the_highest_off_the_plane_on_either_side() {
+        let pts = [
+            Vec3::new(30.0, 40.0, 5.0),
+            Vec3::new(0.0, 0.0, -8.0),
+            Vec3::new(500.0, 0.0, 1.0),
+        ];
+        let (d, on_plane, on_item) =
+            farthest_from_plane(Vec3::ZERO, Vec3::Z, pts).expect("farthest");
+        assert_eq!((d, on_item), (8.0, pts[1]));
+        assert_eq!(on_plane, Vec3::ZERO);
+        assert!(farthest_from_plane(Vec3::ZERO, Vec3::Z, []).is_none());
+        assert!(
+            farthest_from_plane(Vec3::ZERO, Vec3::Z, [Vec3::new(0.0, 0.0, f64::NAN)]).is_none()
+        );
+        // A ball of radius 5 about (0, 0, -20), and one farther off than the search's step.
+        for (centre, want) in [
+            (Vec3::new(0.0, 0.0, -20.0), 25.0),
+            (Vec3::new(3.0, 0.0, 2e4), 2e4 + 5.0),
+        ] {
+            let closest = |p: Vec3| (p - centre).normalized().map(|to| centre + to * 5.0);
+            let reach = (centre.z - 5.0, centre.z + 5.0);
+            let bounds = (
+                centre - Vec3::new(5.0, 5.0, 5.0),
+                centre + Vec3::new(5.0, 5.0, 5.0),
+            );
+            let (d, _, x) = farthest_from_plane_in_box(Vec3::ZERO, Vec3::Z, bounds, reach, closest)
+                .expect("ball");
+            assert!(
+                (d - want).abs() < 1e-6 && (x.dist(centre) - 5.0).abs() < 1e-6,
+                "{d} {x:?}"
+            );
+        }
     }
 
     /// The XY plane drawn at the origin, and points far from it.
