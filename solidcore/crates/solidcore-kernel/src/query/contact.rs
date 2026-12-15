@@ -1011,7 +1011,8 @@ fn directed_penetration(
     tol: f64,
     mut best: f64,
 ) -> Result<(f64, f64)> {
-    let class_tol = brep_zone_tol_3d(k, target, SmallTopoType::NormalSize);
+    // A witness beyond the caller's threshold must lie outside the classification band.
+    let class_tol = brep_zone_tol_3d(k, target, SmallTopoType::NormalSize).min(tol * 0.25);
     let query = BrepQuery::of_brep(target);
     let width = tol * 0.125;
     let pruned = |best: f64| if best > tol { best + width } else { tol };
