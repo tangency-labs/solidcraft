@@ -1233,12 +1233,11 @@ fn a_saved_file_whose_pick_took_the_older_choice_opens_the_same() {
     let mut again = crate::session();
     run(&mut again, "doc.open", json!({"path": path}));
     again.execute("file.save", &json!({"path": cold_path, "cache": false})).unwrap_or_else(|e| panic!("the save without a model fails: {e}"));
-    // The normal open takes the model saved with the file; the other file saved none and the open
-    // is asked not to reuse one, so its features are built again.
+    // Both opens ask not to take a model kept by an earlier open here, so only the file can give one:
+    // the normal file's saved model is taken, and the file that saved none is built again.
     for (cold, file) in [(false, &path), (true, &cold_path)] {
         let mut back = crate::session();
-        let reuse = !cold;
-        run(&mut back, "doc.open", json!({"path": file, "reuse_import": reuse}));
+        run(&mut back, "doc.open", json!({"path": file, "reuse_import": false}));
         let label = if cold { "rebuilt" } else { "saved model" };
         if cold {
             assert!(back.model.recomputed > 0, "{label}: the features are built again");
