@@ -926,6 +926,7 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
     // over the body. Curves are still approximated to the largest; a face's surface is
     // approximated to its own tolerance ([`solidcore_record::brep::approximation_tolerance`]).
     let zone = max_zone_tol(b)?;
+    let brep_tol = b.tolerance();
     let xsect = record_tolerance(b, zone);
     let approx_tol = zone / 2.0;
     let bbox = calculate_bounding_box(k, b, BoundingBoxOptions { approx: false, tight: false, expand_by_zone_tol_3d: false })
