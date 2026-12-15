@@ -4,6 +4,7 @@ use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::measure;
 use solidcraft_sketch::{ConstraintKind, Sketch};
 
+use crate::ids::ObjectId;
 use crate::*;
 #[cfg(test)]
 mod weld_tests {
@@ -1733,6 +1734,7 @@ fn a_cut_that_takes_a_whole_body_away_says_so() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -2245,7 +2247,7 @@ fn a_round_is_not_kept_without_the_note_of_a_body_added_by_its_pick() {
 fn block_with_a_refused_join() -> Document {
     let mut doc = Document::new("refused join");
     boxed(&mut doc, 0, "Before", -60.0, &["Before"]);
-    let step: std::sync::Arc<str> = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+    let step: std::sync::Arc<str> = std::fs::read_to_string(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap().into();
     let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
     let block = doc.add_feature(kind, Some("Block")).unwrap();
     doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
@@ -2797,7 +2799,7 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
         m.evaluate(&doc);
         no_errors(&m);
         let warning = m.result(id).and_then(|r| r.warning.clone());
-        let record = m.state().bodies.first().map(|b| b.body.record().clone()).unwrap();
+        let record = m.state().bodies.first().map(|b| b.body.try_record().unwrap().clone()).unwrap();
         (warning, record)
     };
     let (rolled_warning, rolled) = fillet(crate::FilletOverflow::RollPast);
@@ -3135,6 +3137,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -3221,6 +3224,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: true,
                 blend_copies_together: false,
             },
@@ -3319,6 +3323,7 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
                 placements: Vec::new(),
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
                 body_name_template: None,
@@ -3535,6 +3540,7 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
         placements: Vec::new(),
         components: Vec::new(),
         occurrences: Vec::new(),
+        seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
     };
@@ -3744,7 +3750,13 @@ fn feature_inserted_at_a_marker_inside_a_timeline_folder_joins_it() {
     let first = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() }, Some("First")).unwrap();
     let second =
         doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() }, Some("Second")).unwrap();
-    doc.timeline_groups.push(TimelineGroup { id: 100, name: "Pair".into(), parent: None, features: vec![first, second], joints: vec![] });
+    doc.timeline_groups.push(TimelineGroup {
+        id: ObjectId::numbered(100),
+        name: "Pair".into(),
+        parent: None,
+        features: vec![first, second],
+        joints: vec![],
+    });
     doc.marker = Some(1);
 
     let inserted =
@@ -3768,9 +3780,15 @@ fn a_folder_naming_missing_or_repeated_features_still_opens() {
     let b = doc.add_feature(sketch(), Some("B")).unwrap();
     let c = doc.add_feature(sketch(), Some("C")).unwrap();
     let missing = doc.next_id + 10;
-    doc.timeline_groups.push(TimelineGroup { id: 100, name: "Repeats".into(), parent: None, features: vec![a, b, b], joints: vec![] });
     doc.timeline_groups.push(TimelineGroup {
-        id: 101,
+        id: ObjectId::numbered(100),
+        name: "Repeats".into(),
+        parent: None,
+        features: vec![a, b, b],
+        joints: vec![],
+    });
+    doc.timeline_groups.push(TimelineGroup {
+        id: ObjectId::numbered(101),
         name: "Stale".into(),
         parent: None,
         features: vec![b, c, missing, missing, missing],
@@ -3791,15 +3809,17 @@ fn a_folder_naming_missing_or_repeated_features_still_opens() {
 fn deeply_nested_timeline_folders_open_and_a_cycle_does_not() {
     let mut doc = Document::new("nested folders");
     let n = 10_000u64;
+    let id = ObjectId::numbered;
     doc.timeline_groups = (0..n)
-        .map(|i| TimelineGroup { id: 100 + i, name: "f".into(), parent: (i + 1 < n).then_some(101 + i), features: vec![], joints: vec![] })
+        .map(|i| TimelineGroup { id: id(100 + i), name: "f".into(), parent: (i + 1 < n).then_some(id(101 + i)), features: vec![], joints: vec![] })
         .collect();
     let started = std::time::Instant::now();
     let opened = Document::from_json(&doc.to_json()).expect("the design opens");
     assert_eq!(opened.timeline_groups.len(), n as usize);
     assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
-    doc.timeline_groups =
-        (0..3).map(|i| TimelineGroup { id: 100 + i, name: "f".into(), parent: Some(100 + (i + 1) % 3), features: vec![], joints: vec![] }).collect();
+    doc.timeline_groups = (0..3)
+        .map(|i| TimelineGroup { id: id(100 + i), name: "f".into(), parent: Some(id(100 + (i + 1) % 3)), features: vec![], joints: vec![] })
+        .collect();
     let refused = Document::from_json(&doc.to_json()).unwrap_err().to_string();
     assert!(refused.contains("cyclic timeline folders"), "{refused}");
 }
@@ -4023,6 +4043,7 @@ fn a_plane_square_to_a_sketch_plane_round_trips() {
         direction_only: false,
         pivot: None,
         through_axis: false,
+        auto_base: false,
     };
     let built = PlaneRef::from_one_line(
         construct::GeoRef::SketchPlane { sketch: 7 },
@@ -4042,6 +4063,7 @@ fn a_plane_square_to_a_sketch_plane_round_trips() {
         direction_only,
         pivot: None,
         through_axis: false,
+        auto_base: false,
     };
     assert_eq!(turned(PlaneRef::Origin { name: "XY".into() }, false).one_line(), None, "turned from a picked plane");
     assert_eq!(turned((**base).clone(), true).one_line(), None, "the line's direction only");
@@ -4322,6 +4344,31 @@ fn empty_boolean_targets_name_overlapping_component() {
         assert_eq!(model.state().bodies.len(), 1);
         assert!(rel(measure(&model.state().bodies[0].body).unwrap().volume, 24000.0) < 1e-9);
     }
+}
+
+/// #32655: a cut with the body to cut named in `body_names` (the names of the bodies a feature
+/// makes), from a component the body isn't in, found nothing to cut and said only that there was
+/// no body. It says which field names the body to work on, and names the body. The plate stays whole.
+#[test]
+fn empty_boolean_targets_say_a_body_named_in_body_names_goes_in_targets() {
+    let (mut doc, sketch) = plate_doc();
+    let imported = doc.add_component(Some("Imported STEP"), 0).unwrap();
+    let part = doc.add_component(Some("Part1"), 0).unwrap();
+    doc.features.last_mut().unwrap().component = imported;
+    doc.feature_mut(sketch).unwrap().component = imported;
+    let mut kind = doc.features.last().unwrap().kind.clone();
+    if let FeatureKind::Extrude { operation, .. } = &mut kind {
+        *operation = Operation::Cut;
+    }
+    let cut = doc.add_feature(kind, None).unwrap();
+    doc.feature_mut(cut).unwrap().component = part;
+    doc.feature_mut(cut).unwrap().requested_body_names = vec!["Body1".into()];
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let error = model.result(cut).unwrap().error.as_deref().unwrap();
+    assert!(error.contains("'Body1' is a body already; to cut or intersect it, name it in `targets`"), "{error}");
+    assert_eq!(model.state().bodies.len(), 1);
+    assert!(rel(measure(&model.state().bodies[0].body).unwrap().volume, 24000.0) < 1e-9);
 }
 
 #[test]
@@ -4872,6 +4919,7 @@ fn a_sketch_too_large_to_search_whole_says_profiles_may_be_missing() {
 }
 
 fn browser_group(id: u64, component: u64, folder: &str, parent: Option<u64>, items: &[BrowserEntry]) -> BrowserGroup {
+    let (id, parent) = (ObjectId::numbered(id), parent.map(ObjectId::numbered));
     BrowserGroup { id, name: format!("G{id}"), component, folder: folder.into(), parent, items: items.to_vec() }
 }
 
@@ -4880,7 +4928,7 @@ fn item(key: &str) -> BrowserEntry {
 }
 
 fn group(id: u64) -> BrowserEntry {
-    BrowserEntry::Group(id)
+    BrowserEntry::Group(ObjectId::numbered(id))
 }
 
 /// The design with what `browser_pruned` drops gone (the design itself when nothing is).
@@ -4929,16 +4977,17 @@ fn browser_pruning_cuts_bad_parents_and_drops_stale_and_repeated_entries() {
     doc.browser_order.insert("0/components".into(), vec![item("21"), item("20")]);
     doc.browser_order.insert("99/bodies".into(), vec![item("x")]);
     let after = pruned(&doc);
-    let parent = |id| after.browser_group(id).unwrap().parent;
+    let parent = |id| after.browser_group(ObjectId::numbered(id)).unwrap().parent.and_then(ObjectId::number);
     assert_eq!(after.browser_groups.len(), doc.browser_groups.len(), "no group is dropped");
     assert_eq!([1, 2, 3, 4, 6].map(parent), [None; 5], "a loop, itself, another component, another folder");
     assert_eq!(parent(7), Some(5));
     for i in 0..deep {
         assert_eq!(parent(100 + i), (1..MAX_GROUP_NESTING as u64).contains(&i).then(|| 99 + i), "level {} of a chain {deep} deep", i + 1);
     }
-    assert_eq!(after.browser_group(5).unwrap().items, [item("a"), group(7)]);
-    assert_eq!(after.browser_group(8).unwrap().items, [item("b")], "an item stays in the first group that has it");
-    assert_eq!(after.browser_group(6).unwrap().items, [item(&key)], "the deleted sketch goes");
+    let items = |id| &after.browser_group(ObjectId::numbered(id)).unwrap().items;
+    assert_eq!(*items(5), [item("a"), group(7)]);
+    assert_eq!(*items(8), [item("b")], "an item stays in the first group that has it");
+    assert_eq!(*items(6), [item(&key)], "the deleted sketch goes");
     assert_eq!(after.browser_order["0/bodies"], [item("Lid"), item("Ghost"), group(5)], "body names stay; repeats go");
     assert_eq!(after.browser_order["0/components"], [item("20")], "the deleted placement goes");
     assert!(!after.browser_order.contains_key("99/bodies"));
@@ -4958,16 +5007,17 @@ fn group_levels_and_the_order_of_groups_a_list_does_not_name() {
         browser_group(4, 0, "bodies", Some(1), &[]),
         browser_group(5, 0, "bodies", Some(4), &[]),
     ];
-    assert_eq!([1, 2, 4, 5].map(|id| doc.group_level(id)), [1, 1, 2, 3]);
-    assert!(doc.group_within(5, 1) && doc.group_within(5, 5) && !doc.group_within(1, 5) && !doc.group_within(2, 5));
-    assert_eq!(doc.group_height(1), 3);
+    let g = ObjectId::numbered;
+    assert_eq!([1, 2, 4, 5].map(|id| doc.group_level(g(id))), [1, 1, 2, 3]);
+    assert!(doc.group_within(g(5), g(1)) && doc.group_within(g(5), g(5)) && !doc.group_within(g(1), g(5)) && !doc.group_within(g(2), g(5)));
+    assert_eq!(doc.group_height(g(1)), 3);
     let top = |doc: &Document| doc.ordered_entries(0, "bodies", None);
     assert_eq!(top(&doc), [group(1), group(2), group(3)], "no list: creation order");
     doc.browser_order.insert("0/bodies".into(), vec![item("a")]);
     assert_eq!(top(&doc), [group(1), group(2), group(3), item("a")], "a list of items only: groups above them");
     doc.browser_order.insert("0/bodies".into(), vec![item("a"), group(2), item("b"), group(2), group(9)]);
     assert_eq!(top(&doc), [item("a"), group(2), group(1), group(3), item("b")], "after the last listed; repeats and unknown ignored");
-    assert_eq!(doc.ordered_entries(0, "bodies", Some(1)), [group(4), item("x")], "inside a group too");
+    assert_eq!(doc.ordered_entries(0, "bodies", Some(g(1))), [group(4), item("x")], "inside a group too");
 }
 
 /// Nested groups and a `components` order survive a save and a load, saved as numbers (groups) and
@@ -4991,11 +5041,14 @@ fn browser_data_survives_a_save_and_old_designs_read_unchanged() {
         });
     }
     doc.browser_groups = vec![browser_group(2, 0, "bodies", None, &[item("Lid"), group(3)]), browser_group(3, 0, "bodies", Some(2), &[item("Base")])];
-    doc.browser_order.insert("0/bodies".into(), vec![item("Cap"), group(2)]);
+    // A body named with an id's 26 characters is still an item: only a number is a group.
+    let id_like = "0000000000000000000000000z";
+    doc.browser_order.insert("0/bodies".into(), vec![item("Cap"), group(2), item(id_like)]);
     doc.browser_order.insert("0/components".into(), vec![item("21"), item("20")]);
     let saved = doc.to_json();
     let value: serde_json::Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(value["browser_order"]["0/bodies"], serde_json::json!(["Cap", 2]));
+    assert_eq!(value["browser_order"]["0/bodies"], serde_json::json!(["Cap", 2, id_like]));
+    assert_eq!(value["browser_groups"][0]["id"], serde_json::json!(2));
     assert_eq!((&value["browser_groups"][1]["parent"], value["browser_groups"][0].get("parent")), (&serde_json::json!(2), None));
     let loaded = Document::from_json(&saved).unwrap();
     assert_eq!((&loaded.browser_groups, &loaded.browser_order), (&doc.browser_groups, &doc.browser_order));
@@ -5017,6 +5070,17 @@ fn browser_data_survives_a_save_and_old_designs_read_unchanged() {
         assert_eq!(loaded.ordered_entries(0, "bodies", None), top, "{order}");
         let resaved: serde_json::Value = serde_json::from_str(&loaded.to_json()).unwrap();
         assert_eq!(resaved["browser_groups"], groups, "{order}");
+    }
+
+    // A group's id or parent written as text does not load: after a save, an order list would read
+    // that group back as an item.
+    for text_group in [
+        serde_json::json!({"id": id_like, "name": "G", "component": 0, "folder": "bodies"}),
+        serde_json::json!({"id": 3, "name": "G", "component": 0, "folder": "bodies", "parent": id_like}),
+    ] {
+        let mut old: serde_json::Value = serde_json::from_str(&Document::new("old").to_json()).unwrap();
+        old["browser_groups"] = serde_json::json!([text_group]);
+        assert!(Document::from_json(&old.to_string()).is_err(), "{text_group}");
     }
 }
 
@@ -7485,6 +7549,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                 placements: vec![vec![occ_b]],
                 components: Vec::new(),
                 occurrences: Vec::new(),
+                seeds: Vec::new(),
                 join: false,
                 blend_copies_together: false,
             },
@@ -9052,6 +9117,7 @@ pub(crate) mod copy_lineage {
             placements: Vec::new(),
             components,
             occurrences: Vec::new(),
+            seeds: Vec::new(),
             join,
             blend_copies_together: false,
         }
