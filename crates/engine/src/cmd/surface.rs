@@ -2635,9 +2635,9 @@ mod tests {
         run(s, "surface.loft", json!({"sections": [{"sketch": "S1", "curves": ["s1"]}, {"sketch": "S2", "curves": ["s1"]}], "body_name": "Skin"}));
     }
 
-    /// #32919: a lofted spline face moved by 5 is a net kept with its offset as its definition:
-    /// `face_kernel_info` says `blend: offset`, names the loft's own net as the base and 5 as the
-    /// distance (on the face's side), and gives the net's bound off the exact offset, within the
+    /// #32919: a lofted spline face moved by 2 is a net kept with its offset as its definition:
+    /// `face_kernel_info` says `blend: offset`, names the loft's own net as the base and 2 as the
+    /// distance (on the face's side; 5 folds it, its smallest radius on that side being 2.57), and gives the net's bound off the exact offset, within the
     /// body's tolerance. With Certify geometry on the bound is proved; off (a new design's
     /// default, followed) it is sampled, and says so.
     #[test]
@@ -2645,11 +2645,11 @@ mod tests {
         let info = |s: &mut Session, body: &str| run(s, "inspect.face_kernel_info", json!({"body": body, "face": 0}));
         let check = |s: &mut Session, proved: bool| {
             lofted_skin(s);
-            run(s, "surface.offset", json!({"body": "Skin", "faces": [[15, 1, 15]], "distance": 5, "body_name": "Off"}));
+            run(s, "surface.offset", json!({"body": "Skin", "faces": [[15, 1, 15]], "distance": 2, "body_name": "Off"}));
             let skin = info(s, "Skin");
             let off = info(s, "Off");
             assert_eq!((off["kind"].as_str(), off["blend"].as_str()), (Some("blend"), Some("offset")), "{off}");
-            assert_eq!(off["offset"]["distance"].as_f64().map(f64::abs), Some(5.0), "{off}");
+            assert_eq!(off["offset"]["distance"].as_f64().map(f64::abs), Some(2.0), "{off}");
             assert_eq!(off["offset"]["base"]["points"], skin["net"]["points"], "the loft's own net is the base: {off} {skin}");
             let bound = off["bound"].as_f64().unwrap();
             assert!(bound > 0.0 && bound <= off["tolerance"].as_f64().unwrap(), "{off}");
