@@ -64,6 +64,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<DisplayListResult>)
+        .params("no parameters → states: [{name, snapshot, appearances?}], the design's display states. Read-only.")
         .doc_only(),
 ];
 
