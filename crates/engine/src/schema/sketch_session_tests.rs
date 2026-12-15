@@ -1071,6 +1071,20 @@ fn edit_start_model_and_sheet_receivers_are_explicit_even_after_drawing_focus_ch
     assert_eq!(s.open_drawing, owner);
 }
 
+/// `sketch.solve` on a sheet sketch (drawn on a drawing sheet) gives every field the model sketch's
+/// reply has, so its reply matches the output schema.
+#[test]
+fn a_sheet_sketch_solve_reply_matches_the_output_schema() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    let drawing = run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.sketch.create", json!({"owner": drawing["sheets"][0]["id"]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [20, 10]]}));
+    let r = run(&mut s, "sketch.solve", json!({}));
+    assert!(r["planar_dof"] == r["dof"] && r["wires_solve"].is_null(), "{r}");
+    matches(output_schema_for::<SolveResult>(), "sketch.solve", &r);
+}
+
 /// Where point `id` of sketch `sketch` is, as (x, y), if the sketch has it.
 fn point_at(s: &Session, sketch: u64, id: &str) -> Option<(f64, f64)> {
     let sk = s.doc.sketch(sketch).ok()?;
