@@ -7718,8 +7718,6 @@
   "ui.copy_details_tip": "Kopēt visu ziņojumu, lai to sameklētu vai par to ziņotu.",
   "ui.corner": "Stūris",
   "ui.corners": "Stūri",
-  "ui.cosmetic_thread_markings": "Kosmētisko vītņu apzīmējumi",
-  "ui.cosmetic_thread_markings_help": "Rādīt shematiskus apzīmējumus uz vītņotām cilindriskām sienām. Maina tikai attēlojumu, nekad dizainu vai eksportu.",
   "ui.counterbore": "Cilindrisks padziļinājums",
   "ui.countersink": "Konisks padziļinājums",
   "ui.crash_card.closed": "SolidCraft negaidīti aizvērās",

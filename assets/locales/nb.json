@@ -4397,8 +4397,6 @@
   "ui.copy": "Kopier",
   "ui.corner": "Hjørne",
   "ui.corners": "Hjørner",
-  "ui.cosmetic_thread_markings": "Kosmetiske gjengemarkeringer",
-  "ui.cosmetic_thread_markings_help": "Viser skjematiske markeringer på gjengede sylindriske vegger. Endrer bare visningen, aldri designet eller eksportene.",
   "ui.counterbore": "Sylindrisk forsenkning",
   "ui.countersink": "Konisk forsenkning",
   "ui.create": "Opprett",

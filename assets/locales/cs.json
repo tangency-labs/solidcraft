@@ -7050,8 +7050,6 @@
   "ui.copy_details_tip": "Zkopíruje celou zprávu, abyste ji mohli dohledat nebo nahlásit.",
   "ui.corner": "Roh",
   "ui.corners": "Rohy",
-  "ui.cosmetic_thread_markings": "Kosmetické značení závitů",
-  "ui.cosmetic_thread_markings_help": "Zobrazí schematické značení na válcových stěnách se závitem. Mění jen zobrazení, nikdy návrh ani exporty.",
   "ui.counterbore": "Válcové zahloubení",
   "ui.countersink": "Kuželové zahloubení",
   "ui.create": "Vytvořit",

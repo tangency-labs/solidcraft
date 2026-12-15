@@ -2043,6 +2043,11 @@ mod tests {
     fn left_by_save(h: &crate::scenario::Harness, reply: &Value, path: &std::path::Path) -> Left {
         let path = path.to_string_lossy();
         let named = |text: &str| text.replace(path.as_ref(), "<file>");
+        let mut reply = reply.clone();
+        // Verify the original path before normalizing the saved JSON and display text.
+        if reply["ok"] == true {
+            assert_eq!(reply["result"]["path"], path.as_ref());
+        }
         fn normalize_paths(value: &mut Value, path: &str) {
             match value {
                 Value::String(text) => *text = text.replace(path, "<file>"),
@@ -2051,7 +2056,6 @@ mod tests {
                 _ => {}
             }
         }
-        let mut reply = reply.clone();
         normalize_paths(&mut reply, path.as_ref());
         let status = h.app.status.as_ref().map(|(text, _, error)| (named(text), *error));
         (reply, status, h.app.session.log.last().map(|line| named(line)), h.app.session.is_dirty())

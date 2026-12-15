@@ -4379,8 +4379,6 @@
   "ui.copy": "Kopiëren",
   "ui.corner": "Hoek",
   "ui.corners": "Hoeken",
-  "ui.cosmetic_thread_markings": "Cosmetische schroefdraadmarkeringen",
-  "ui.cosmetic_thread_markings_help": "Toon schematische markeringen op cilindrische wanden met schroefdraad. Wijzigt alleen de weergave, nooit het ontwerp of de exports.",
   "ui.counterbore": "Kopboring",
   "ui.countersink": "Verzinking",
   "ui.create": "Maken",

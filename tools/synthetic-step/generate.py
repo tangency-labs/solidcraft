@@ -197,8 +197,7 @@ def generate(out: Path, count: int | None = None, only: set[str] | None = None, 
             continue
         text, t = build(c)
         p = out / "step" / f"{c['name']}.step"
-        # Hashes are over the UTF-8 text with LF newlines above. Write bytes so
-        # Windows does not translate those newlines to CRLF on disk.
+        # The manifest hashes UTF-8 text with LF newlines. Write bytes to preserve both on every platform.
         p.write_bytes(text.encode("utf-8"))
         total += len(text)
         truth[c["name"]] = {"case": {k: v for k, v in c.items() if k != "name"}, **t}
