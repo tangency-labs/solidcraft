@@ -137,6 +137,34 @@ const PICKED_POINTS: [&str; 7] = [
     "construct.point.average",
 ];
 
+/// The keys whose values name bodies, wherever they are in a command's params: a body name given
+/// with spaces around it is looked up without them. Every `Body` key of `table` is here.
+pub(crate) const BODY_NAME_KEYS: &[&str] = &[
+    "against",
+    "as_mesh",
+    "bodies",
+    "body",
+    "exclude_pairs",
+    "face_body",
+    "ignore",
+    "keep_body",
+    "part",
+    "participants",
+    "path_body",
+    "slot_plate",
+    "slot_plates",
+    "source_body",
+    "tab_plate",
+    "tab_plates",
+    "target",
+    "target_bodies",
+    "target_body",
+    "targets",
+    "tool",
+    "tool_bodies",
+    "tools",
+];
+
 /// The parameters each command takes in world coordinates.
 fn table(id: &str) -> &'static [(&'static str, K)] {
     match id {
@@ -1070,9 +1098,11 @@ impl Mapper<'_> {
                     // (for the part's own body that is the part's plane, at its local position).
                     let doc = self.s.placed_document();
                     let datum = solidcraft_doc::construct::DatumRef::parse_key(&name);
-                    match datum.and_then(|d| solidcraft_doc::construct::resolve_datum(&doc, &d).ok()) {
-                        Some(solidcraft_doc::construct::ConstructGeom::Plane(p)) => (solidcraft_doc::IDENTITY, p),
-                        _ => {
+                    // A name of no plane at all is the command's to refuse, as on any part.
+                    match solidcraft_doc::construct::resolve_datum(&doc, &datum?) {
+                        Ok(solidcraft_doc::construct::ConstructGeom::Plane(p)) => (solidcraft_doc::IDENTITY, p),
+                        Ok(_) => return None,
+                        Err(_) => {
                             refuse(format!(
                                 "plane `{name}` cannot be mapped into the frame of a placed part; use an explicit {{origin, normal}} plane"
                             ));

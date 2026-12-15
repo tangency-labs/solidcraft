@@ -26,6 +26,7 @@ use crate::schema::features::{
 };
 use crate::schema::features::{PatternCircularParams, PatternPathParams, PatternRectangularParams, PatternResult};
 use crate::schema::features::{ThreadFeatureResult, ThreadParams, ThreadResized};
+use crate::schema::hole::HoleParams;
 use crate::schema::inspect::ModelThread;
 use crate::schema::split::{SplitBodyParams, SplitFaceParams};
 use crate::schema::{TypedContract, output_schema_for};
@@ -33,6 +34,7 @@ use crate::{EngineError, Result, Session};
 
 const BOX_CONTRACT: TypedContract<BoxParams> = TypedContract::new();
 const EXTRUDE_CONTRACT: TypedContract<ExtrudeParams> = TypedContract::new();
+const HOLE_CONTRACT: TypedContract<HoleParams> = TypedContract::new();
 const REVOLVE_CONTRACT: TypedContract<RevolveParams> = TypedContract::new();
 const CYLINDER_CONTRACT: TypedContract<CylinderParams> = TypedContract::new();
 const SPHERE_CONTRACT: TypedContract<SphereParams> = TypedContract::new();
@@ -352,10 +354,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin) | ",
             "components: [component or occurrence names] places whole components again as their mirror image (as?: instance|opposite_hand; symmetry?: auto|X|Y|Z; follow?: bool; see component.mirror)",
         )),
-    CommandSpec::new("solid.hole", "Hole", hole).begins_edit()
+    CommandSpec::new("solid.hole", "Hole", crate::checked!("solid.hole", hole)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("hole")
         .key("H")
+        .contract(&HOLE_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "position: [x,y,z] (numbers, or length expressions the hole follows) on a face of a body: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing; an outside position with a direction and a depth or to moves along the direction to the first face hit, and depths including cb_depth are measured from that face (the reply says how far it moved); a position on no face is otherwise refused; from_position?: bool (default false; start at position itself, measuring depths from there, with no run-on above it; give a direction, and omit to; refused when position is already on a face) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
             "flip?: bool (sketch points: drill to the other side); ",
@@ -498,12 +502,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_AT_ANGLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?} (omitted with a body edge as axis: a flat face that meets the edge, so the plane goes through it; omitted with a sketch line {sketch, curve} as axis: the plane goes through the line, square at 0 to its sketch, followed as it changes); ",
+            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}. Without base the plane goes through the axis. At 0 degrees: XY brought onto an origin, construction or {origin, dir} axis (XZ when the sine of the angle to vertical is at most 1e-6); an adjacent flat face along a straight edge; perpendicular to the sketch for a 2D sketch line. Other picks need base; ",
             "axis: X|Y|Z|construction axis name (followed: the plane moves with the axis)|{origin, dir} (origin: [x,y,z] of numbers or length expressions, followed as the parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes) | {sketch, curve} (a line of a sketch, followed as the sketch changes); ",
             "angle: expr; ",
             "direction_only?: bool (default false: turn about the axis as a line; true: project the axis direction onto base and turn about the line through pivot, or the base origin); ",
             "pivot?: point ref (only with direction_only; vertex, sketch point, construction point); ",
-            "through_axis?: bool (default false: the base turns about the axis where it is; true: the base is first brought onto the axis, so the plane goes through it even when it is off the base; not with direction_only); ",
+            "through_axis?: bool (with a base, default false: the base turns about the axis where it is; true: the base is first brought onto the axis, so the plane goes through it even when it is off the base; not with direction_only); ",
             "name?",
         )),
     CommandSpec::new("solid.split_face", "Split Face", crate::checked!("solid.split_face", split_face)).begins_edit()
@@ -1317,6 +1321,27 @@ pub(super) fn add_feature_local(s: &mut Session, p: &Value, kind: FeatureKind) -
     add_feature_in(s, p, kind, false)
 }
 
+/// The body names a command is given, as `body.rename` keeps a name: without the spaces around it
+/// (a blank one is no name, so the body takes its default one), at most 128 characters and no
+/// control character (a line break, a tab). A name with spaces around it showed in the browser as
+/// the one without them, so a second body could look the same, and a name typed without them found
+/// no body.
+pub(super) fn checked_body_names(names: &mut [String]) -> std::result::Result<(), String> {
+    for n in names.iter_mut() {
+        let trimmed = n.trim();
+        if trimmed.chars().count() > super::browser::MAX_BODY_NAME || super::browser::body_name_has_control(trimmed) {
+            return Err(format!(
+                "body name {trimmed:?} must be at most {} characters, without control characters (a line break, a tab)",
+                super::browser::MAX_BODY_NAME
+            ));
+        }
+        if trimmed.len() != n.len() {
+            *n = trimmed.to_string();
+        }
+    }
+    Ok(())
+}
+
 /// `add_feature`; `world` is false when `kind` is already in the active component's frame.
 pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, world: bool) -> Result<Value> {
     let name = str_(p, "name");
@@ -1325,14 +1350,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // `body_names` takes one name as well as a list, so both forms are checked.
     // A value of the wrong type is refused where the names are read below, after the other
     // parameters, so which error comes first does not change.
-    let given = string_list(UNKNOWN_COMMAND, p, "body_names").unwrap_or_default();
-    let mut given_names = str_(p, "body_name").into_iter().chain(given.iter().map(String::as_str));
-    if let Some(n) = given_names.find(|n| n.chars().count() > super::browser::MAX_BODY_NAME || super::browser::body_name_has_control(n)) {
-        return Err(EngineError::Other(format!(
-            "body name {n:?} must be at most {} characters, without control characters (a line break, a tab)",
-            super::browser::MAX_BODY_NAME
-        )));
-    }
+    let mut given = string_list(UNKNOWN_COMMAND, p, "body_names").unwrap_or_default();
+    given.extend(str_(p, "body_name").map(str::to_string));
+    checked_body_names(&mut given).map_err(EngineError::Other)?;
     // What a join makes of pieces that share no face (`Touching`): separate unless asked.
     let touching = match p.get("touching") {
         None | Some(Value::Null) => Touching::Separate,
@@ -1514,6 +1534,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if let Some(b) = str_(p, "body_name") {
         names.insert(0, b.to_string());
     }
+    // As `body.rename` keeps a name: a later feature that names the body gives what the browser shows.
+    checked_body_names(&mut names).map_err(EngineError::Other)?;
     // With the history rolled back, a name a feature after the marker gives its body is numbered
     // as a second body of that name is (`B (2)`): rolled forward, the new body would otherwise take
     // the name and the later features that name it, and the later body would be renamed.
@@ -4152,7 +4174,11 @@ fn separate_placements(
         let made = s.execute("component.paste_new", &json!({"component": comp, "occurrence": occurrence}))?;
         let copy_comp = made["component"].as_u64().ok_or_else(|| bad(cmd, format!("`{name}` could not be copied")))?;
         let copy_occurrence = made["occurrence"].as_u64();
-        s.doc_mut().remove_occurrences(&std::collections::BTreeSet::from([occurrence]));
+        // A pattern copying the part from this placement loses the part, as when the placement is
+        // deleted: left naming a placement that is gone, it would copy the first one instead.
+        let placement = std::collections::BTreeSet::from([occurrence]);
+        s.doc_mut().remove_pattern_seeds(&placement)?;
+        s.doc_mut().remove_occurrences(&placement);
         s.refresh();
         frames = combine_frames(s);
         placements = None;
@@ -5013,8 +5039,9 @@ fn placed_occurrences(s: &Session, reply: &mut Value) {
 
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
 /// Named components keep a managed Pattern so count changes rebuild placements (#12116), and so
-/// do picked placements that are each their component's first, root-level one (#29369). Other
-/// picked placements are placed once beside themselves, and the reply says so.
+/// do picked root-level placements, each of a different component (#29369): the Pattern copies
+/// each component from the placement picked. Other picked placements are placed once beside
+/// themselves, and the reply says so.
 fn finish_pattern(
     s: &mut Session,
     p: &Value,
@@ -5097,6 +5124,7 @@ fn finish_pattern(
             placements,
             components: Vec::new(),
             occurrences: Vec::new(),
+            seeds: Vec::new(),
             join,
             blend_copies_together,
         };
@@ -5128,16 +5156,17 @@ fn finish_pattern(
         return Ok(reply);
     }
     let cmd = "pattern (components)";
-    // Placements picked for a new pattern that are each the first, root-level placement of their
+    // Placements picked for a new pattern that are each a root-level placement of a different
     // component are a pattern of those components, as the Pattern dialog sends them (#22942): a
-    // timeline feature that keeps its name and places its copies from their seed, so they follow
-    // it when a joint moves it (#29369). A body or feature pattern redefined into one does too
-    // (#22942); an edited pattern of components keeps what it is given. So does a
-    // pattern made with a component placed moved or turned active: its feature goes into that
-    // component's frame, while the placements it copies are at the root.
+    // timeline feature that keeps its name and places its copies from the placements picked (its
+    // `seeds` name those that are not their component's first), so they follow them when a joint
+    // moves them (#29369). A body or feature pattern redefined into one does too (#22942); an
+    // edited pattern of components keeps what it is given. So does a pattern made with a component
+    // placed moved or turned active: its feature goes into that component's frame, while the
+    // placements it copies are at the root.
     let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
     let edits_components = s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
-    let firsts = if comps.is_empty() && !edits_components && at_root() { first_root_placements(&s.doc, &paths) } else { None };
+    let picked = if comps.is_empty() && !edits_components && at_root() { root_placements(&s.doc, &paths) } else { None };
     if comps.is_empty() {
         // A placement a linked subassembly keeps is that design's to place, picked by its path too.
         if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
@@ -5145,8 +5174,8 @@ fn finish_pattern(
         }
         shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
     }
-    if !comps.is_empty() || firsts.is_some() {
-        let mut components = firsts.unwrap_or_default();
+    if !comps.is_empty() || picked.is_some() {
+        let (mut components, seeds) = picked.unwrap_or_default();
         for c in &comps {
             // resolve_component (main): ambiguous names error; keep managed Pattern path (#12116).
             let id = s
@@ -5177,6 +5206,7 @@ fn finish_pattern(
                 placements: Vec::new(),
                 components,
                 occurrences: Vec::new(),
+                seeds,
                 join: false,
                 blend_copies_together,
             },
@@ -5211,25 +5241,39 @@ fn finish_pattern(
 }
 
 /// Why a pattern of picked placements made free copies instead of a pattern feature.
-const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of each component's first, root-level \
-     placement, made with no component placed moved or turned active, is kept as a timeline feature, so no feature is made, \
-     `name` is not used, and the copies do not follow the placements they copy when those move";
+const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of root-level placements, each of a \
+     different component and none a copy another pattern places, made with no component placed moved or turned active, is \
+     kept as a timeline feature, so no feature is made, `name` is not used, and the copies do not follow the placements they \
+     copy when those move";
 
-/// The components of `paths` when each is the first, root-level placement of its component and no
-/// component is picked twice: a pattern of those components places the same copies, from the
-/// same seeds (`reconcile_component_patterns` places a component's copies from its first
-/// placement). `None` otherwise, or when there are none.
-fn first_root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<Vec<u64>> {
-    let mut components = Vec::new();
+/// The components of `paths` when each is a root-level placement of its component, no component
+/// is picked twice and none is a copy a pattern places, with the picked placements that are not
+/// their component's first (a Pattern's `seeds`): a pattern of those components, copying each
+/// from the placement picked (`reconcile_component_patterns`), places the same copies. `None`
+/// otherwise, or when there are none.
+fn root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<(Vec<u64>, Vec<u64>)> {
+    let copies: std::collections::HashSet<u64> = doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let (mut components, mut seeds) = (Vec::new(), Vec::new());
     for path in paths {
         let [id] = path.as_slice() else { return None };
         let o = doc.occurrences.iter().find(|o| o.id == *id)?;
-        if o.parent != 0 || doc.occurrence_of(o.component).map(|first| first.id) != Some(*id) || components.contains(&o.component) {
+        if o.parent != 0 || copies.contains(id) || components.contains(&o.component) {
             return None;
+        }
+        if doc.occurrence_of(o.component).map(|first| first.id) != Some(*id) {
+            seeds.push(*id);
         }
         components.push(o.component);
     }
-    (!components.is_empty()).then_some(components)
+    (!components.is_empty()).then_some((components, seeds))
 }
 
 /// The placements a pattern places again (`occurrences`: occurrence paths from the root, each a
@@ -5569,6 +5613,7 @@ impl Session {
             placements,
             components: Vec::new(),
             occurrences: Vec::new(),
+            seeds: Vec::new(),
             join: false,
             blend_copies_together: false,
             body_name_template: None,
@@ -6593,9 +6638,9 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.at_angle";
-    // A sketch line places the plane alone (#17274); a body edge alone is read below (#20233).
+    let base = p.get("base").filter(|b| !b.is_null());
     let sketch_line = p.get("axis").is_some_and(super::construct::is_sketch_curve_ref);
-    if sketch_line && p.get("base").is_none_or(Value::is_null) {
+    if sketch_line && base.is_none() {
         return plane_angle_from_line(s, p, cmd);
     }
     // The plane follows the edge, face, sketch line or construction axis it turns about, or the
@@ -6614,7 +6659,11 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     let angle = req_expr(cmd, p, "angle")?;
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let line = line.map(Box::new);
+    let axis_only = base.is_none() && matches!(line.as_deref(), None | Some(GeoRef::Axis { .. } | GeoRef::Datum { .. }));
     let direction_only = crate::params::bool_(p, "direction_only").unwrap_or(false);
+    if axis_only && direction_only {
+        return Err(bad(cmd, "`direction_only` needs `base`: give the plane to project the axis onto"));
+    }
     // With `direction_only` the plane turns about the pivot and never reads the origin, so a
     // parameter in it would only block deleting that parameter.
     if direction_only && line.is_none() && axis_origin.iter().any(|c| !solidcraft_doc::expr::references(c.as_str()).is_empty()) {
@@ -6628,24 +6677,39 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("through_axis").is_some_and(|v| !v.is_boolean() && !v.is_null()) {
         return Err(bad(cmd, "`through_axis` must be true or false"));
     }
-    let through_axis = crate::params::bool_(p, "through_axis").unwrap_or(false);
+    let through_axis = axis_only || crate::params::bool_(p, "through_axis").unwrap_or(false);
     if through_axis && direction_only {
         return Err(bad(cmd, "`through_axis` and `direction_only` exclude each other: pick one"));
     }
-    let at_angle = |base: solidcraft_doc::PlaneRef| solidcraft_doc::PlaneRef::AtAngle {
+    let at_angle = |base: solidcraft_doc::PlaneRef, line| solidcraft_doc::PlaneRef::AtAngle {
         base: Box::new(base),
-        axis_origin: axis_origin.clone(),
+        axis_origin,
         axis_dir,
-        angle: angle.clone(),
-        line: line.clone(),
+        angle,
+        line,
         direction_only,
-        pivot: pivot.clone(),
+        pivot,
         through_axis,
+        auto_base: axis_only,
     };
+    if axis_only {
+        // A new plane uses world XY, carried into the component with the axis. Editing
+        // in the component's frame keeps that original orientation.
+        let base = if super::component::moves_into_active_frame(s) {
+            solidcraft_doc::PlaneRef::Custom { plane: cad_values::Plane::XY }
+        } else if let Some(FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::AtAngle { base, auto_base: true, .. } }) =
+            s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
+        {
+            (**base).clone()
+        } else {
+            solidcraft_doc::PlaneRef::Origin { name: "XY".into() }
+        };
+        return add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base, line) });
+    }
     // No reference plane, with a body edge as the axis: a flat face that meets the edge, so the
     // plane goes through the edge and the angle is measured from that face (#20233).
     let found;
-    let base = match p.get("base").filter(|b| !b.is_null()) {
+    let base = match base {
         Some(base) => base,
         None => {
             let face = match line.as_deref() {
@@ -6653,7 +6717,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
                     // In the world, where the edge was named and where the face pick below is read.
                     solidcraft_doc::construct::flat_face_at_edge(&*s.world_state()?, edge).map_err(|e| bad(cmd, e.to_string()))?
                 }
-                _ => return Err(bad(cmd, "`base` is required unless `axis` is a body edge: give the plane the angle is measured from")),
+                _ => return Err(bad(cmd, "`base` is required for this pick: give the plane the angle is measured from")),
             };
             let (body, index, at) =
                 face.ok_or_else(|| bad(cmd, "no flat face runs along this edge: give `base`, the plane the angle is measured from"))?;
@@ -6668,7 +6732,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch::face::capture_positions(s, &captured)?;
         // The capture is already in the authoring frame, but the axis and the pivot are still
         // world geometry (#30211): move the plane without its base, then put the capture back.
-        let mut kind = FeatureKind::ConstructionPlane { plane: at_angle(solidcraft_doc::PlaneRef::Origin { name: "XY".into() }) };
+        let mut kind = FeatureKind::ConstructionPlane { plane: at_angle(solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, line) };
         super::component::to_active_frame(s, &mut kind);
         if let FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::AtAngle { base, .. } } = &mut kind {
             **base = captured;
@@ -6676,7 +6740,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
         return add_feature_in(s, p, kind, false);
     }
     let base = plane_param(s, Some(base), cmd)?;
-    add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base) })
+    add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base, line) })
 }
 
 /// Plane at Angle from one sketch line, with no `base` (#17274): through the line, square at 0
@@ -8129,8 +8193,8 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
 
 pub(super) fn face_points(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Vec3>> {
     let a = p.get("faces").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`faces` must be a list of points or face names"))?;
-    if a.is_empty() || a.len() > 1000 {
-        return Err(bad(cmd, "select 1…1000 faces"));
+    if a.is_empty() || a.len() > crate::schema::MAX_FACE_PICKS {
+        return Err(bad(cmd, crate::schema::face_count_message(a.len())));
     }
     a.iter().map(|v| super::face::face_ref(s, v, str_(p, "body"), cmd)).collect()
 }
