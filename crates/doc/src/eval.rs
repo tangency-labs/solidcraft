@@ -33253,7 +33253,10 @@ fn eval_feature_kind(
                     pl
                 }
                 // Old sheet names require a unique exact face at the saved plane and pick.
-                None if crate::sheet::plane_sheet_face(plane).is_some() => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
+                None if crate::sheet::plane_sheet_face(plane).is_some() => {
+                    let fst = state_in_frame(doc, st, f.component)?;
+                    doc.resolve_plane_in(vals, plane, 0, f.component, Some(&fst))?
+                }
                 // A plane of numbers alone reads no body: placing them all is the design's size.
                 None if plane_is_fixed(plane) => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
                 // Picks on bodies of other (moved) components are where those bodies are shown.
