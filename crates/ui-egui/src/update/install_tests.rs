@@ -601,11 +601,14 @@ fn update_max_version_blocks_install_before_package_download() {
     std::fs::write(&target, b"old version").unwrap();
     let mut network = net(Vec::new());
     network.cap = Some(semver::Version::new(1, 0, 0));
+    network.download = Arc::new(|_, _, _| panic!("an unapproved release must never be downloaded"));
     let release = release_with(&[]);
+    let progress = Progress::default();
     let error =
-        run(&release, &InstallKind::AppImage(target.clone()), &Method::AppImage(target.clone()), "x86_64", &network, &dir, &Progress::default())
-            .unwrap_err();
-    assert!(error.contains("approved version"), "{error}");
+        run(&release, &InstallKind::AppImage(target.clone()), &Method::AppImage(target.clone()), "x86_64", &network, &dir, &progress).unwrap_err();
+    // Translation lookup can return the message key before a catalogue is installed.
+    assert_eq!(error, tr!("update.exceeds_approval").to_string());
+    assert!(progress.selection().is_none(), "an unapproved release must never be selected");
     assert_eq!(std::fs::read(target).unwrap(), b"old version");
     std::fs::remove_dir_all(dir).unwrap();
 }
