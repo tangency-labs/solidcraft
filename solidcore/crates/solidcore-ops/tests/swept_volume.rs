@@ -766,6 +766,11 @@ fn a_drum_screwed_about_a_parallel_axis() {
     let theta = degrees(280.0);
     let h = 0.5 / TAU;
     let swept = screwed(&drum, -140.0, 140.0, 0.5);
+    // the walls built on their continued curves pass the kernel's own check, flat corners and all
+    let report = swept
+        .check(solidcore_ops::check::CheckLevel::Basic)
+        .unwrap();
+    assert!(report.is_valid(), "{}", report.text);
     let v = swept.volume(1e-10).unwrap();
     let exact = PI + 20.0 * theta + h * theta * PI;
     assert!(

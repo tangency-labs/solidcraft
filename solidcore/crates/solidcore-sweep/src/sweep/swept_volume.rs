@@ -1126,6 +1126,21 @@ pub fn continued(curve: &Curve, interval: [f64; 2]) -> Result<Curve, Refusal> {
     })
 }
 
+/// The curve a wall on `curve` (over `interval`) is built on: the curve [`continued`] past its
+/// ends where it runs along the motion at one ([`runs_along_at_an_end`]), so that the wall's
+/// parameter corner is not there; otherwise, or where it cannot be continued (a spline not
+/// clamped, a weight that would not stay positive), the curve itself, as before. Never a
+/// refusal of its own.
+#[must_use]
+pub fn wall_carrier(motion: &Motion, curve: &Curve, interval: [f64; 2]) -> Curve {
+    if runs_along_at_an_end(motion, curve, interval) {
+        if let Ok(longer) = continued(curve, interval) {
+            return longer;
+        }
+    }
+    curve.clone()
+}
+
 /// The procedural sweep definition data for a screw wall produced by [`wall`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
@@ -1846,6 +1861,47 @@ mod tests {
             rise: 0.01,
         };
         assert!(runs_along_at_an_end(&about_centre, &arc, [0.0, 1.0]));
+    }
+
+    /// A curve that runs along the motion but cannot be continued (its continuation would take
+    /// a weight below zero) keeps its own curve for the wall: the continuation never adds a
+    /// refusal.
+    #[test]
+    fn a_curve_that_cannot_be_continued_is_kept_as_it_is() {
+        // a rational quadratic from (0, 2, 0) along +x with a heavy middle weight: its weight
+        // function 1 - 2u(1 - u)(w - 1) goes below zero just before u = 0
+        let heavy = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [0.0, 2.0, 0.0, 1.0],
+                [20.0, 40.0, 0.0, 20.0],
+                [2.0, 3.0, 0.0, 1.0],
+            ],
+        };
+        assert_eq!(continued(&heavy, [0.0, 1.0]), Err(Refusal::CurveKind));
+        // a turn about z moves (0, 2, 0) along -x: the curve runs along the motion there
+        let turn = Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+            rise: 0.01,
+        };
+        assert!(runs_along_at_an_end(&turn, &heavy, [0.0, 1.0]));
+        assert_eq!(wall_carrier(&turn, &heavy, [0.0, 1.0]), heavy);
+        // a clamped arc about the turn's own centre is continued
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let arc = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [2.0, 0.0, 0.0, 1.0],
+                [2.0 * w, 2.0 * w, 0.0, w],
+                [0.0, 2.0, 0.0, 1.0],
+            ],
+        };
+        assert_eq!(
+            wall_carrier(&turn, &arc, [0.0, 1.0]),
+            continued(&arc, [0.0, 1.0]).unwrap()
+        );
     }
 
     /// A plane along the axis screwed: its characteristic plane is the turn's, moved off the

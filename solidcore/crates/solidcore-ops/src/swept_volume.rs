@@ -583,11 +583,7 @@ fn assemble(
         let unit = [0.0, 1.0];
         // a wall whose corner runs along the motion is built on its curve continued past the
         // edge, so the corner of its surface is not that one (the face stays the edge's)
-        let along = if kernel::runs_along_at_an_end(motion, &along, t) {
-            kernel::continued(&along, t).map_err(refused)?
-        } else {
-            along
-        };
+        let along = kernel::wall_carrier(motion, &along, t);
         let wall = kernel::wall(motion, &along, t, record.tolerance).map_err(refused)?;
         // a flat wall is the plane it lies in, its trims the kernel's
         let (surface, domain, plane) = match kernel::flat_wall(&wall, [t, unit]) {
