@@ -70,7 +70,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("component")
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<GeneratorInsertResult>)
-        .params("generator: an installed package's id or its folder; code?: the ordering code, or parameters?: field values as generator.parse gives them; placement?: {parent, translate, axis, angle, origin, matrix, to_matrix, tolerance} as component.insert_design takes them → generator, code, component, occurrence?, configuration?, parameters, description?, provenance?, warnings, bodies, volume_mm3?, bbox_mm? [x, y, z], faces?. A new component linked to the generator's parametric design, built with the code's configuration row and parameters, its part number the printed code; one undo step. component.set_link_parameters changes its values later. A refused code is an error and leaves the design as it was"),
+        .params("generator?: an installed package's id or its folder (omit with code to pick the installed generator whose prefixes match it); code?: the ordering code, or parameters?: field values as generator.parse gives them; placement?: {parent, translate, axis, angle, origin, matrix, to_matrix, tolerance} as component.insert_design takes them → generator, code, component, occurrence?, configuration?, parameters, description?, provenance?, warnings, bodies, volume_mm3?, bbox_mm? [x, y, z], faces?. A new component linked to the generator's parametric design, built with the code's configuration row and parameters, its part number the printed code; one undo step. component.set_link_parameters changes its values later. A refused code is an error and leaves the design as it was"),
     CommandSpec::new("generator.check", "Check Generator", crate::checked!("generator.check", check))
         .any_part()
         .icon("list")
@@ -91,8 +91,9 @@ fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
-fn load(cmd: &str, generator: &str) -> Result<Package> {
-    installed::load(generator).map_err(|e| bad(cmd, e))
+fn load(s: &Session, cmd: &str, generator: &str) -> Result<Package> {
+    let base = s.generators_dir.clone().or_else(installed::dir);
+    installed::load_in(base.as_deref(), generator).map_err(|e| bad(cmd, e))
 }
 
 fn to_map(p: Params) -> Map<String, Value> {
@@ -114,17 +115,20 @@ fn provenance(r: &Resolved) -> Option<GeneratorProvenance> {
     })
 }
 
-fn list(_s: &mut Session, p: &Value) -> Result<Value> {
+fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "generator.list";
     let GeneratorListParams {} = params(cmd, p)?;
-    let (generators, skipped) = installed::summaries();
+    let (generators, skipped) = match s.generators_dir.as_deref() {
+        Some(base) => installed::list_in(base),
+        None => installed::summaries(),
+    };
     reply(cmd, GeneratorListResult { generators, skipped, param_warnings: Vec::new() })
 }
 
 fn parse(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "generator.parse";
     let q: GeneratorParseParams = params(cmd, p)?;
-    let g = load(cmd, &q.generator)?;
+    let g = load(s, cmd, &q.generator)?;
     let typed: String = q.code.trim().chars().take(128).collect();
     let resolved = g.parse_with(&q.code, q.options.as_ref()).and_then(|r| {
         super::component_link::validate_generator(s, &g.model, r.configuration.as_deref(), &r.parameters)
@@ -166,10 +170,10 @@ fn parse(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, out)
 }
 
-fn code(_s: &mut Session, p: &Value) -> Result<Value> {
+fn code(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "generator.code";
     let q: GeneratorCodeParams = params(cmd, p)?;
-    let g = load(cmd, &q.generator)?;
+    let g = load(s, cmd, &q.generator)?;
     let (i, printed) = g.code_for(&to_params(q.parameters), q.template.as_deref()).map_err(|e| bad(cmd, e.to_string()))?;
     let template = g.templates.get(i).map(|t| t.template.source().to_string()).unwrap_or_default();
     reply(cmd, GeneratorCodeResult { code: printed, template, param_warnings: Vec::new() })
@@ -301,7 +305,21 @@ fn resolve_for_insert(
 fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "generator.insert";
     let q: GeneratorInsertParams = params(cmd, p)?;
-    let g = load(cmd, &q.generator)?;
+    let g = match q.generator.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+        Some(generator) => load(s, cmd, generator)?,
+        None => {
+            if q.parameters.is_some() {
+                let msg =
+                    if q.code.is_some() { "give `code` or `parameters`, not both" } else { "pass `generator` when inserting from `parameters`" };
+                return Err(bad(cmd, msg));
+            }
+            let code = q.code.as_deref().ok_or_else(|| bad(cmd, "give `code` or `parameters`, not both"))?;
+            if code.trim().is_empty() {
+                return Err(bad(cmd, "ordering code is empty"));
+            }
+            installed::find_by_code(s.generators_dir.as_deref(), code).map_err(|e| bad(cmd, e))?
+        }
+    };
     let r = resolve_for_insert(cmd, &g, q.code.as_deref(), q.parameters, q.options.as_ref())?;
     let made = run_insert(s, cmd, &g, &r, q.placement.as_ref())?;
     reply(
@@ -395,10 +413,10 @@ fn check_example(g: &Package, e: &crate::generator::package::Example) -> Generat
     GeneratorCheckRow { code: e.code.clone(), ok: problems.is_empty(), problems }
 }
 
-fn check(_s: &mut Session, p: &Value) -> Result<Value> {
+fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "generator.check";
     let q: GeneratorCheckParams = params(cmd, p)?;
-    let g = load(cmd, &q.generator)?;
+    let g = load(s, cmd, &q.generator)?;
     let results: Vec<GeneratorCheckRow> = g.examples.iter().map(|e| check_example(&g, e)).collect();
     let passed = results.iter().all(|r| r.ok);
     reply(cmd, GeneratorCheckResult { generator: g.id.clone(), passed, results, param_warnings: Vec::new() })
