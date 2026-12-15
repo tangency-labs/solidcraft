@@ -1210,8 +1210,8 @@ fn a_design_whose_pick_took_the_older_choice_reopens_the_same() {
     assert!((volume(&reopened) - volume(&s)).abs() < 1e-9, "{} against {}", volume(&reopened), volume(&s));
 }
 
-/// The same design saved to a file and opened again, in the open document and in a new one with no
-/// model cache: the saved pick is the one it was drawn with, and it builds the older choice with
+/// The same design saved to a file and opened again, in the open document and in a new one, with the
+/// model saved in the file and rebuilt: the saved pick is the one it was drawn with, and it builds the older choice with
 /// its warning, 5 x 20/41 mm³.
 #[test]
 fn a_saved_file_whose_pick_took_the_older_choice_opens_the_same() {
@@ -1229,11 +1229,22 @@ fn a_saved_file_whose_pick_took_the_older_choice_opens_the_same() {
     s.execute("file.save", &json!({"path": path})).unwrap_or_else(|e| panic!("the save fails: {e}"));
     run(&mut s, "file.new", json!({}));
     run(&mut s, "doc.open", json!({"path": path}));
-    for cold in [false, true] {
+    let cold_path = dir.join("cold.solidcraft").to_string_lossy().to_string();
+    let mut again = crate::session();
+    run(&mut again, "doc.open", json!({"path": path}));
+    again.execute("file.save", &json!({"path": cold_path, "cache": false})).unwrap_or_else(|e| panic!("the save without a model fails: {e}"));
+    // The normal open takes the model saved with the file; the other file saved none and the open
+    // is asked not to reuse one, so its features are built again.
+    for (cold, file) in [(false, &path), (true, &cold_path)] {
         let mut back = crate::session();
-        back.model.no_cache = cold;
-        run(&mut back, "doc.open", json!({"path": path}));
-        let label = if cold { "no cache" } else { "cache" };
+        let reuse = !cold;
+        run(&mut back, "doc.open", json!({"path": file, "reuse_import": reuse}));
+        let label = if cold { "rebuilt" } else { "saved model" };
+        if cold {
+            assert!(back.model.recomputed > 0, "{label}: the features are built again");
+        } else {
+            assert_eq!(back.model.recomputed, 0, "{label}: the saved model is taken");
+        }
         assert_eq!(kind(&back), picked, "{label}: the saved pick is the one drawn");
         assert_eq!(result(&back, "E1"), warning, "{label}");
         assert!((volume(&back) - 5.0 * 20.0 / 41.0).abs() < 1e-6, "{label}: {}", volume(&back));
