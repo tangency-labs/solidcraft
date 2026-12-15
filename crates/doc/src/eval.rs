@@ -20481,12 +20481,44 @@ fn sweep_readers(doc: &Document, profile: u64, path: &[crate::PathEntry], path_s
     owners
 }
 
+/// One 3D sketch curve as a path's piece, as drawn (see [`path_points`]).
+pub(crate) fn wire_piece(wire: &solidcraft_sketch::Wire) -> Result<kernel::PathPiece> {
+    use solidcraft_kernel::api::record::brep::{Curve, Frame};
+    Ok(match wire {
+        // A drawn 3D arc is its circle, from its start counter-clockwise about its normal (its
+        // three fit points define it; a spline through them is not the arc).
+        solidcraft_sketch::Wire { arc: Some(arc), .. } => {
+            let x = (arc.start - arc.center).normalized().ok_or_else(|| DocError::Invalid("a 3D arc of no radius".into()))?;
+            let y = arc.normal.cross(x);
+            let frame = Frame { origin: arc.center.into(), x_axis: x.into(), y_axis: y.into() };
+            let circle = Curve::Circle { frame, radius: arc.radius };
+            kernel::PathPiece::Segs(kernel::curve_path(&circle, [0.0, solidcraft_sketch::arc_sweep(arc)])?)
+        }
+        // A drawn control point spline is its B-spline, as its Bézier spans (a spline through its
+        // control points is another curve).
+        w if w.control.is_some() => {
+            let c = w.control_curve().ok_or_else(|| DocError::Invalid(format!("3D control point spline `{}` has no curve", w.id)))?;
+            kernel::PathPiece::Segs(kernel::curve_path(&c.curve, c.interval)?)
+        }
+        w if w.fit.len() >= 3 => kernel::PathPiece::Spline { fit: w.fit.clone(), reversed: false },
+        w if !w.exact.is_empty() => {
+            let mut segs = Vec::new();
+            for c in &w.exact {
+                segs.extend(kernel::curve_path(&c.curve, c.interval)?);
+            }
+            kernel::PathPiece::Segs(segs)
+        }
+        w => kernel::PathPiece::Polyline(w.pts.clone()),
+    })
+}
+
 /// A path that uses 3D sketch curves (wires), as one chain of pieces put in order from the end
 /// nearest `start` (no start: the first curve runs toward the second): each drawn 3D spline as
 /// its fit points (the kernel has its exact curve), each curve held exactly (a planar sketch
 /// curve, a drawn 3D control point spline, a linked curve with
 /// [`solidcraft_sketch::Wire::exact`]) as its path segments, and a
-/// linked curve known only as points as those points. `None` when the path is all planar curves.
+/// linked curve known only as points as those points ([`wire_piece`]). `None` when the path is all
+/// planar curves.
 fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::PointPath>> {
     if !curves.iter().any(|c| c.ss.sketch.wire_index(&c.id).is_some()) {
         return Ok(None);
@@ -20496,33 +20528,8 @@ fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::Point
     }
     let mut pieces: Vec<kernel::PathPiece> = Vec::with_capacity(curves.len());
     for c in curves {
-        if let Some(wi) = c.ss.sketch.wire_index(&c.id) {
-            pieces.push(match c.ss.sketch.wires.get(wi) {
-                // A drawn 3D arc is its circle, from its start counter-clockwise about its normal
-                // (its three fit points define it; a spline through them is not the arc).
-                Some(solidcraft_sketch::Wire { arc: Some(arc), .. }) => {
-                    let x = (arc.start - arc.center).normalized().ok_or_else(|| DocError::Invalid("a 3D arc of no radius".into()))?;
-                    let y = arc.normal.cross(x);
-                    let frame = solidcraft_kernel::api::record::brep::Frame { origin: arc.center.into(), x_axis: x.into(), y_axis: y.into() };
-                    let circle = solidcraft_kernel::api::record::brep::Curve::Circle { frame, radius: arc.radius };
-                    kernel::PathPiece::Segs(kernel::curve_path(&circle, [0.0, solidcraft_sketch::arc_sweep(arc)])?)
-                }
-                // A drawn control point spline is its B-spline, as its Bézier spans (a spline
-                // through its control points is another curve).
-                Some(w) if w.control.is_some() => {
-                    let c = w.control_curve().ok_or_else(|| DocError::Invalid(format!("3D control point spline `{}` has no curve", w.id)))?;
-                    kernel::PathPiece::Segs(kernel::curve_path(&c.curve, c.interval)?)
-                }
-                Some(w) if w.fit.len() >= 3 => kernel::PathPiece::Spline { fit: w.fit.clone(), reversed: false },
-                Some(w) if !w.exact.is_empty() => {
-                    let mut segs = Vec::new();
-                    for c in &w.exact {
-                        segs.extend(kernel::curve_path(&c.curve, c.interval)?);
-                    }
-                    kernel::PathPiece::Segs(segs)
-                }
-                w => kernel::PathPiece::Polyline(w.map(|w| w.pts.clone()).unwrap_or_default()),
-            });
+        if let Some(wire) = c.ss.sketch.wires.iter().find(|w| w.id == c.id) {
+            pieces.push(wire_piece(wire)?);
         } else {
             let ci = c.ss.sketch.curve_index(&c.id).ok_or_else(|| DocError::Unknown(format!("path curve `{}`", c.id)))?;
             let segs = c.ss.sketch.exact_segs(ci).unwrap_or_else(|| c.ss.sketch.segs(ci));
@@ -20608,7 +20615,8 @@ fn path_segments(ps: &SolvedSketch, ids: &[String], start: Vec3) -> Result<Vec<k
 
 /// What a floating weld follows in `st` (T79): the curves `path` names chained from the first one's
 /// start as a sweep's path is, then the outline of each contour it names, found again as a
-/// feature's profiles are; and the sketch's normal, the weld's up (Q19).
+/// feature's profiles are; and the sketch's normal, the weld's up (Q19). 3D curves come as the arcs
+/// and splines they are, where a sweep's path takes their chords.
 pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result<crate::weld_float::FloatPath> {
     let (sketch, ids) = (path.sketch, &path.curves);
     let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
@@ -20621,7 +20629,10 @@ pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result
         .and_then(|ci| ss.sketch.segs(ci).first().map(|seg| ss.plane.to_world(seg.start())))
         .unwrap_or(ss.plane.origin);
     if !ids.is_empty() {
-        found.paths.push(path_segments(ss, ids, start)?);
+        found.paths.push(match path_points(&curves_in(ss, ids), start)? {
+            Some(path) => path.segs()?,
+            None => path_segments(ss, ids, start)?,
+        });
     }
     for contour in &path.contours {
         for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new() })? {

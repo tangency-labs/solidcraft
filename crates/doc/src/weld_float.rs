@@ -1,5 +1,5 @@
 //! Floating welds (T79): a fillet or groove weld along a sketched path, with no part at all: a
-//! sketch's lines and arcs, a 3D sketch's, or construction lines. The section is the kernel's
+//! sketch's curves, a 3D sketch's, or construction lines. The section is the kernel's
 //! fill of the channel ([`fill_channel`]), as on a part; it is carried along the path piece by
 //! piece, a line extruded and an arc turned about its axis, so every piece is exact; pieces that
 //! carry on one another tangent are swept along together as one body (the kernel's sweep along
@@ -17,6 +17,7 @@
 //! | [`FloatWeld`]     | What [`float_weld`] gives: one body per weld, the fill, the notes    |
 //! | [`FloatNote`]     | What the weld tool tells the user about a weld that built            |
 //! | [`FloatRefusal`]  | Why a path or section is refused                                     |
+//! | [`wire_tangent_chain`] | Tangent Chain on a sketch's 3D curves                           |
 //!
 //! # The frame
 //!
@@ -28,7 +29,8 @@
 //! is turned with it: on the outside of the bend that closes the gap (wrapped round, Q03 a), on the
 //! inside nothing is added and the pieces' overlap is united (Q182, Q198). A path that doubles back
 //! on itself (a U-turn) has no line to turn about: the weld is split there into two (Q182) and the
-//! frame carries on unchanged.
+//! frame carries on unchanged. A part of a path (From/To, a shaped end, a tack) stands as the whole
+//! weld does there ([`up_at`]): a 3D sketch's path may have turned out of its first plane by then.
 //!
 //! # Free curves
 //!
@@ -40,10 +42,16 @@
 //! arcs, which the kernel would not unite piece by piece). The kernel's sweep along the curve itself is fitted,
 //! not proved, so it is not used.
 //!
+//! A 3D sketch's spline that lies in a plane is the same sketch curve on it ([`PathSeg::flat`]) and
+//! is followed as one; one that does not is followed by arcs in space, proved the same way
+//! ([`cad_geom::arc_fit::fit_arcs`]). Along them the section turns only as the path does (it is
+//! never twisted about the path).
+//!
 //! # Not covered
 //!
-//! A 3D sketch's spline is refused as not built yet ([`FloatRefusal::FreeCurve`]): the proved arc
-//! fit takes curves in a plane. An overlap at a corner longer than the pieces beside it is united like any other,
+//! A smooth closed 3D path that leaves its plane comes back to its start with the section turned
+//! about the path, and the weld's two ends do not match there: shortcut: no check, turn the section
+//! back evenly along the path if such a path turns up. An overlap at a corner longer than the pieces beside it is united like any other,
 //! with no notice (Q199 asks for one): shortcut: no check of a piece's length against its
 //! corners' overlap, add one if such a path turns up.
 
@@ -99,10 +107,9 @@ pub enum FloatRefusal {
     /// Piece `joint` does not start where piece `joint - 1` ends.
     #[error("piece {joint} of the path does not start where the piece before it ends")]
     NotJoined { joint: usize },
-    /// Piece `piece` is a free curve the weld cannot follow yet: a 3D sketch's spline, or a
-    /// sketch curve no lines and arcs were proved to follow (one that is not finite, or a conic
-    /// whose weight is not positive).
-    #[error("piece {piece} of the path is a curve the weld cannot follow yet: a 3D sketch's spline, or a sketch curve no arcs were proved to follow")]
+    /// Piece `piece` is a free curve no lines and arcs were proved to follow (one that is not finite
+    /// or has no length, or a conic whose weight is not positive).
+    #[error("piece {piece} of the path is a curve no lines and arcs were proved to follow")]
     FreeCurve { piece: usize },
     /// Arc `piece` turns tighter than the section reaches toward its centre: its `radius` is no
     /// more than `reach`, so the section would cross the arc's axis.
@@ -125,7 +132,7 @@ pub enum FloatRefusal {
 
 type Result<T> = std::result::Result<T, FloatRefusal>;
 
-/// How closely a floating weld follows a sketch's spline or conic (mm): the lines and arcs it is
+/// How closely a floating weld follows a sketch's spline or conic, flat or 3D (mm): the lines and arcs it is
 /// carried along are proved to lie within this of the curve, both ways. The planar fit's
 /// tolerance, as sheet metal's and DXF's arcs are fitted.
 pub const FREE_CURVE_TOL: f64 = solidcraft_kernel::PLANAR_FIT_TOL;
@@ -655,6 +662,7 @@ pub fn float_weld_ended(path: &[PathSeg], up: [f64; 3], section: &FloatSection, 
     let path = exact_path(path)?;
     let length = path_length(&path)?;
     let zone = profiles::zone_tolerance()?;
+    let up_from = |s: f64| up_at(&path, up, s, true);
     let closed = len(station(&path, length)?.0 - station(&path, 0.0)?.0) <= zone;
     let (Some(first), Some(last)) = (path.first(), path.last()) else {
         return Err(FloatRefusal::Invalid("a floating weld needs a path"));
@@ -675,16 +683,17 @@ pub fn float_weld_ended(path: &[PathSeg], up: [f64; 3], section: &FloatSection, 
     let (a, b) = (long(ends[0], first)?, long(ends[1], last)?);
     let (mut welds, mut notes) = (Vec::new(), Vec::new());
     if length - a - b > zone {
-        let middle = float_weld(&sub_path(&path, [a, length - b])?, up, section, options)?;
+        let middle = float_weld(&sub_path(&path, [a, length - b])?, up_from(a)?, section, options)?;
         (welds, notes) = (middle.welds, middle.notes);
     }
     for (at_start, end, l) in [(true, ends[0], a), (false, ends[1], b)] {
         if l <= zone {
             continue;
         }
-        let part = sub_path(&path, if at_start { [0.0, l] } else { [length - l, length] })?;
+        let span = if at_start { [0.0, l] } else { [length - l, length] };
+        let part = sub_path(&path, span)?;
         let [piece] = part[..] else { return Err(FloatRefusal::Invalid("a weld's end over a corner of its path")) };
-        let tip = end_body(piece, l, up, section, options, &shape, end, at_start)?;
+        let tip = end_body(piece, l, up_from(span[0])?, section, options, &shape, end, at_start)?;
         // the start's end goes on the first weld, the last one's on the last (a U-turn splits it)
         let on = if at_start { welds.first_mut() } else { welds.last_mut() };
         match on {
@@ -723,10 +732,8 @@ impl EndShape {
     }
 }
 
-/// The end of a weld along `piece` (one line or arc, `l` long), shaped as `end`: its tip at the
-/// piece's start (`at_start`) or its end.
-// shortcut: `up` is the sketch's, so a shaped end on a 3D sketch's path that has turned out of its
-// plane stands as at the start; carry the frame along when such a path turns up
+/// The end of a weld along `piece` (one line or arc, `l` long, the section's `up` at its start),
+/// shaped as `end`: its tip at the piece's start (`at_start`) or its end.
 #[allow(clippy::too_many_arguments)]
 fn end_body(
     piece: PathSeg,
@@ -742,39 +749,46 @@ fn end_body(
     // the section's axes where the path is at `s`: along it, left of it, up
     let axes = |s: f64| -> Result<(Vec3, [Vec3; 3])> {
         let (p, along) = station(&[piece], s)?;
-        let [t, n] = affine::orthonormal_axes(along.into(), up)?;
+        let [t, n] = affine::orthonormal_axes(along.into(), up_at(&[piece], up, s, false)?)?;
         let (t, n): (Vec3, Vec3) = (t.into(), n.into());
         Ok((p, [t, left_of(t, n)?, n]))
     };
-    let body_along = |piece: PathSeg| float_weld(&[piece], up, section, options)?.welds.into_iter().next().ok_or(NOTHING);
+    let body_along = |piece: PathSeg, up: [f64; 3]| float_weld(&[piece], up, section, options)?.welds.into_iter().next().ok_or(NOTHING);
     let (tip, root) = if at_start { (0.0, l) } else { (l, 0.0) };
     if end == End::Taper {
         let (p, [t, x, n]) = axes(tip)?;
         let outward = if at_start { -t } else { t };
         let raised = x * shape.out.x + n * shape.out.y;
         let plane = Plane::from_normal(p + raised * shape.low, -(outward + raised)).ok_or(NOTHING)?;
-        return half_space(&body_along(piece)?, &plane, true)?.0.ok_or(NOTHING);
+        return half_space(&body_along(piece, up)?, &plane, true)?.0.ok_or(NOTHING);
     }
     // rounded: within half an ellipsoid round the path that ends at its tip; the bead runs on a
     // little past the tip, so the ellipsoid alone ends it
     let on = 0.1 * l;
-    let longer = match piece {
+    let (longer, longer_up) = match piece {
         PathSeg::Line { a, b } => {
             let step = (b - a) * (on / l);
-            if at_start { PathSeg::Line { a: a - step, b } } else { PathSeg::Line { a, b: b + step } }
+            (if at_start { PathSeg::Line { a: a - step, b } } else { PathSeg::Line { a, b: b + step } }, up)
         }
         PathSeg::Arc { a, center, axis, angle } => {
             let more = angle * (on / l);
-            let a = if at_start { affine::apply_point(&affine::rotation(center.into(), axis.into(), -more)?, a.into()).into() } else { a };
-            PathSeg::Arc { a, center, axis, angle: angle + more }
+            // begun before the piece's start, the section as it stands there
+            let (a, up) = if at_start {
+                let back = affine::rotation(center.into(), axis.into(), -more)?;
+                let turn = affine::rotation([0.0; 3], axis.into(), -more)?;
+                (affine::apply_point(&back, a.into()).into(), affine::apply_point(&turn, up))
+            } else {
+                (a, up)
+            };
+            (PathSeg::Arc { a, center, axis, angle: angle + more }, up)
         }
-        free => free,
+        free => (free, up),
     };
     let (p, [t, x, n]) = axes(root)?;
     let axis = |v: Vec3, k: f64| [v.x * k, v.y * k, v.z * k, 0.0];
     let place = [axis(t, l), axis(x, shape.reach), axis(n, shape.reach), [p.x, p.y, p.z, 1.0]];
     let ball = profiles::ball([0.0; 3], 1.0, Some(&place))?;
-    boolean(&body_along(longer)?, &ball, BoolOp::Intersect)?.ok_or(NOTHING)
+    boolean(&body_along(longer, longer_up)?, &ball, BoolOp::Intersect)?.ok_or(NOTHING)
 }
 
 /// What a floating weld follows in the model: its sketch curves chained, then the outline of each
@@ -828,6 +842,45 @@ pub fn station(path: &[PathSeg], s: f64) -> Result<(Vec3, Vec3)> {
     Err(FloatRefusal::Invalid("a floating weld needs a path"))
 }
 
+/// The section's up `s` mm along `path` (lines and arcs, [`exact_path`]), `up` at its start: turned
+/// with each arc and at each corner as [`float_weld`] turns it, so what is built from there on stands
+/// as the whole weld does. A path in the sketch's plane keeps the sketch's normal all along. At a
+/// joint it is the next piece's with `ahead` (a part that starts there), else the one's that ends
+/// there (as [`station`]'s direction).
+///
+/// # Errors
+/// As [`station`]'s.
+pub fn up_at(path: &[PathSeg], up: [f64; 3], s: f64, ahead: bool) -> Result<[f64; 3]> {
+    let zone = profiles::zone_tolerance()?;
+    let (mut up, mut rest) = (up, s);
+    let mut before: Option<Vec3> = None;
+    for piece in path {
+        let l = piece_length(piece)?;
+        let (_, start) = station(std::slice::from_ref(piece), 0.0)?;
+        let start = start * (1.0 / len(start));
+        if let Some(t) = before
+            && len(start - t) > 1e-9
+            && len(start + t) > 1e-9
+        {
+            let (axis, angle) = corner_turn(t, start)?;
+            up = affine::apply_point(&affine::rotation([0.0; 3], axis.into(), angle)?, up);
+        }
+        // (a part leaves out a sliver of the piece before it, as [`sub_path`] does)
+        let within = if ahead { rest < l - zone } else { rest <= l };
+        if let PathSeg::Arc { axis, angle, .. } = *piece {
+            let turned = if within { angle * (rest / l).clamp(0.0, 1.0) } else { angle };
+            up = affine::apply_point(&affine::rotation([0.0; 3], axis.into(), turned)?, up);
+        }
+        if within {
+            return Ok(up);
+        }
+        let (_, end) = station(std::slice::from_ref(piece), l)?;
+        before = Some(end * (1.0 / len(end)));
+        rest -= l;
+    }
+    Ok(up)
+}
+
 /// Floating tacks (T79): at each of `spans` along `path` (from its start, mm) a dome, the half of
 /// the ellipsoid tacks on parts are ([`crate::weld_tack`]: the span's length along the path,
 /// `radius` across) standing on the sketch on its `up` side.
@@ -843,8 +896,9 @@ pub fn float_tacks(path: &[PathSeg], up: [f64; 3], spans: &[[f64; 2]], radius: f
     let axis = |v: Vec3, k: f64| [v.x * k, v.y * k, v.z * k, 0.0];
     let mut out = Vec::with_capacity(spans.len());
     for &[a, b] in spans {
-        let (p, along) = station(&path, (a + b) / 2.0)?;
-        let [t, n] = affine::orthonormal_axes(along.into(), up)?;
+        let middle = (a + b) / 2.0;
+        let (p, along) = station(&path, middle)?;
+        let [t, n] = affine::orthonormal_axes(along.into(), up_at(&path, up, middle, false)?)?;
         let (t, n): (Vec3, Vec3) = (t.into(), n.into());
         let place = [axis(t, (b - a) / 2.0), axis(left_of(t, n)?, radius), axis(n, radius), [p.x, p.y, p.z, 1.0]];
         let ball = profiles::ball([0.0; 3], 1.0, Some(&place))?;
@@ -917,21 +971,22 @@ fn mirrored(wall: &[Seg2], sx: f64, sy: f64) -> Vec<Seg2> {
         .collect()
 }
 
-/// `path` with every piece a line or an arc: a sketch's line or arc as itself, its spline or conic
-/// as the lines and arcs proved within [`FREE_CURVE_TOL`] of it; and for each, the piece of `path`
-/// it follows.
+/// `path` with every piece a line or an arc: a sketch's line or arc as itself, its spline or conic,
+/// flat or 3D, as the lines and arcs proved within [`FREE_CURVE_TOL`] of it; and for each, the piece
+/// of `path` it follows.
 fn lines_and_arcs(path: &[PathSeg]) -> Result<(Vec<PathSeg>, Vec<usize>)> {
     let (mut out, mut from) = (Vec::new(), Vec::new());
     for (i, piece) in path.iter().enumerate() {
-        let pieces = match *piece {
+        let flat = piece.flat();
+        let pieces: Option<Vec<PathSeg>> = match flat.as_ref().unwrap_or(piece) {
             // a sketch's line or arc comes back as itself
-            PathSeg::Curve { plane, seg } => match seg.fit_arcs_within(FREE_CURVE_TOL, None, true) {
-                Some(fitted) => fitted.iter().map(|s| PathSeg::of_sketch(&plane, s)).collect(),
-                None => return Err(FloatRefusal::FreeCurve { piece: i }),
-            },
-            PathSeg::Bezier(_) => return Err(FloatRefusal::FreeCurve { piece: i }),
-            line_or_arc => vec![line_or_arc],
+            PathSeg::Curve { plane, seg } => {
+                seg.fit_arcs_within(FREE_CURVE_TOL, None, true).map(|fitted| fitted.iter().map(|s| PathSeg::of_sketch(plane, s)).collect())
+            }
+            PathSeg::Bezier(span) => cad_geom::arc_fit::fit_arcs(span, FREE_CURVE_TOL),
+            line_or_arc => Some(vec![*line_or_arc]),
         };
+        let pieces = pieces.ok_or(FloatRefusal::FreeCurve { piece: i })?;
         from.extend(std::iter::repeat_n(i, pieces.len()));
         out.extend(pieces);
     }
@@ -1016,11 +1071,7 @@ fn corner(region: &Region2, at: Vec3, t: Vec3, up: Vec3, next: Vec3, zone: f64) 
     if len(next + t) <= 1e-9 {
         return Ok(Corner::UTurn);
     }
-    // frame_axes(t, next) gives x = y × t with y along next's part square to t: x runs along
-    // next × t, so the turn's axis (along t × next) is -x
-    let [x, _] = affine::frame_axes(t.into(), next.into())?;
-    let axis = -Vec3::from(x);
-    let angle = affine::signed_unit_angle(axis.into(), t.into(), next.into())?;
+    let (axis, angle) = corner_turn(t, next)?;
     let turned_up: Vec3 = affine::apply_point(&affine::rotation([0.0; 3], axis.into(), angle)?, up.into()).into();
     let plane = Plane { origin: at, x: left_of(t, up)?, y: up };
     // in the section's plane: the axis through the root, and the side the turn moves forward
@@ -1054,6 +1105,55 @@ fn corner(region: &Region2, at: Vec3, t: Vec3, up: Vec3, next: Vec3, zone: f64) 
     }
     let in_plane = len(axis - up) <= 1e-9 || len(axis + up) <= 1e-9;
     Ok(Corner::Turned { up: turned_up, fill, out_of_plane: (!in_plane).then_some(angle) })
+}
+
+/// The turn from direction `t` to `next` (both unit, neither along the other): its axis, square to
+/// both, and its angle.
+fn corner_turn(t: Vec3, next: Vec3) -> Result<(Vec3, f64)> {
+    // frame_axes(t, next) gives x = y × t with y along next's part square to t: x runs along
+    // next × t, so the turn's axis (along t × next) is -x
+    let [x, _] = affine::frame_axes(t.into(), next.into())?;
+    let axis = -Vec3::from(x);
+    Ok((axis, affine::signed_unit_angle(axis.into(), t.into(), next.into())?))
+}
+
+/// Tangent Chain on a sketch's 3D curves: curve `start` with every 3D curve that carries it on
+/// smoothly, in both directions, as [`crate::sketch::Sketch::tangent_chain`] follows the flat ones:
+/// each ends where the one before does (to 1e-6), turning no more than `tolerance` radians there,
+/// and the chain stops where two curves both carry it on. `start` comes first; a closed or unknown
+/// curve is a chain of its own.
+pub fn wire_tangent_chain(sketch: &solidcraft_sketch::Sketch, start: &str, tolerance: f64) -> Vec<String> {
+    const MEETS: f64 = 1e-6;
+    /// Where a curve ends, and the way out past it.
+    type WireEnd = (Vec3, Vec3);
+    let ends = |wire: &solidcraft_sketch::Wire| -> Option<[WireEnd; 2]> {
+        let piece = crate::eval::wire_piece(wire).ok()?;
+        let segs = solidcraft_kernel::PointPath { pieces: vec![piece] }.segs().ok()?;
+        let (first, last) = (segs.first()?, segs.last()?);
+        Some([(first.start(), -first.tangents()?.0), (last.end(), last.tangents()?.1)])
+    };
+    let mut chain = vec![start.to_string()];
+    let Some(wire) = sketch.wires.iter().find(|w| w.id == start) else { return chain };
+    let Some(own) = ends(wire).filter(|[a, b]| len(a.0 - b.0) > MEETS) else { return chain };
+    // (a world curve and one that follows its component do not share coordinates)
+    let others: Vec<(&str, [WireEnd; 2])> =
+        sketch.wires.iter().filter(|w| w.id != start && w.space == wire.space).filter_map(|w| Some((w.id.as_str(), ends(w)?))).collect();
+    // two unit ways out that run on into each other add to no more than this
+    let straight = 2.0 * (tolerance / 2.0).sin();
+    for mut end in own {
+        loop {
+            let carries_on = |(id, [a, b]): &(&str, [WireEnd; 2])| {
+                let on = |p: &WireEnd| len(p.0 - end.0) <= MEETS && len(p.1 + end.1) <= straight;
+                let far = if on(a) { b } else { Some(a).filter(|_| on(b))? };
+                (!chain.iter().any(|c| c == id)).then(|| (id.to_string(), *far))
+            };
+            let next: Vec<(String, WireEnd)> = others.iter().filter_map(carries_on).collect();
+            let [(id, far)] = &next[..] else { break };
+            chain.push(id.clone());
+            end = *far;
+        }
+    }
+    chain
 }
 
 /// The direction an arc from `a` about `axis` through `center` runs at `a`, for a turn of `angle`.

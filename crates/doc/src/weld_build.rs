@@ -47,7 +47,7 @@ use crate::weld_fillet_apart::fillet_weld_between;
 use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
 use crate::weld_float::{
     FloatPath, FloatSection, edge_section, exact_path, float_layer, float_region, float_tacks, float_weld_ended, groove_sections, path_course,
-    path_length, station, sub_path,
+    path_length, station, sub_path, up_at,
 };
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld_on_backing, groove_weld_to_part_end};
@@ -589,10 +589,10 @@ pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld>
     let shapes = if s.weld_type == "butt" { [End::Square; 2] } else { end_shapes(s) };
     let mut bodies = Vec::new();
     for (k, path) in paths.iter().enumerate() {
-        let lengths = float_lengths(s, path, k == 0, shapes, &mut notices)?;
-        for (j, (part, ends)) in lengths.iter().enumerate() {
+        let lengths = float_lengths(s, path, up, k == 0, shapes, &mut notices)?;
+        for (j, (part, up, ends)) in lengths.iter().enumerate() {
             for (i, section) in sections.iter().enumerate() {
-                let built = float_weld_ended(part, up, section, &options, *ends)?;
+                let built = float_weld_ended(part, *up, section, &options, *ends)?;
                 bodies.extend(built.welds);
                 // a groove prepared from both faces, and each length, turn the same corners: told once
                 if i == 0 && j == 0 {
@@ -604,24 +604,26 @@ pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld>
     Ok(BuiltWeld { bodies, notices })
 }
 
-/// The lengths of `path` a floating weld is built along (T79), each with its end shapes: the whole
-/// of it, or its From/To and intermittent lengths ([`row_of`]) from the path's start, as a weld's on
-/// parts are. `tell`: for the weld's first path, what the Weld panel shows of them.
+/// The lengths of `path` a floating weld is built along (T79), each with the section's up where it
+/// starts (`up` at the path's start) and its end shapes: the whole of it, or its From/To and
+/// intermittent lengths ([`row_of`]) from the path's start, as a weld's on parts are. `tell`: for the
+/// weld's first path, what the Weld panel shows of them.
 // shortcut: a weld round several contours lays the same row along each, and the panel shows and
 // edits the first one's; number them on when someone edits a later one's lengths
 fn float_lengths(
     s: &WeldSettings,
     path: &[PathSeg],
+    up: [f64; 3],
     tell: bool,
     shapes: [End; 2],
     notices: &mut Vec<WeldNotice>,
-) -> Result<Vec<(Vec<PathSeg>, [End; 2])>> {
+) -> Result<Vec<(Vec<PathSeg>, [f64; 3], [End; 2])>> {
     let exact = exact_path(path)?;
     let length = path_length(&exact)?;
     if tell {
         notices.push(WeldNotice::PathLength { length });
     }
-    let Some(row) = row_of(s, 0.0, false) else { return Ok(vec![(path.to_vec(), shapes)]) };
+    let Some(row) = row_of(s, 0.0, false) else { return Ok(vec![(path.to_vec(), up, shapes)]) };
     let mut told = Vec::new();
     let laid = crate::weld_fillet::row_spans(&row, length, 1, &mut told)?;
     let mm = |span: [f64; 2]| span.map(|f| f * length);
@@ -646,7 +648,11 @@ fn float_lengths(
         }
     }
     let shaped = |own: [Option<End>; 2]| [0, 1].map(|k| own[k].filter(|_| s.weld_type != "butt").unwrap_or(shapes[k]));
-    laid.iter().filter(|l| !l.skip).map(|l| Ok((sub_path(&exact, mm(l.span))?, shaped(l.ends)))).collect()
+    let part = |l: &crate::weld_fillet::Laid| -> Result<(Vec<PathSeg>, [f64; 3], [End; 2])> {
+        let along = mm(l.span);
+        Ok((sub_path(&exact, along)?, up_at(&exact, up, along[0], true)?, shaped(l.ends)))
+    };
+    laid.iter().filter(|l| !l.skip).map(part).collect()
 }
 
 /// The points of `path` (lines and arcs) where `span`, in mm along it, starts and ends.

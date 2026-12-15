@@ -494,16 +494,20 @@ fn collect_for_type(d: &mut Dialog) {
 }
 
 /// `sel`, and where it is a sketch's curve every curve that carries it on smoothly (Tangent Chain,
-/// [`solidcraft_engine::doc::sketch::Sketch::tangent_chain`]).
+/// [`solidcraft_engine::doc::sketch::Sketch::tangent_chain`]; a 3D curve's,
+/// [`solidcraft_engine::doc::weld_float::wire_tangent_chain`]).
 pub(crate) fn tangent_curves(s: &solidcraft_engine::Session, sel: &Sel) -> Vec<Sel> {
     let alone = vec![sel.clone()];
     let Some((sketch, id)) = sketch_curve(sel) else { return alone };
     let state = s.model.state();
     let Some(solved) = state.sketch(sketch) else { return alone };
-    let Some(start) = solved.sketch.curve_index(id) else { return alone };
-    let chain = solved.sketch.tangent_chain(start, solidcraft_engine::geom::TANGENT_CHAIN);
-    let on = chain.into_iter().skip(1).filter_map(|c| solved.sketch.curves.get(c));
-    alone.into_iter().chain(on.map(|c| Sel::ExternalSketchCurve { sketch, id: c.id.clone() })).collect()
+    let sk = &solved.sketch;
+    let tolerance = solidcraft_engine::geom::TANGENT_CHAIN;
+    let chain: Vec<String> = match sk.curve_index(id) {
+        Some(start) => sk.tangent_chain(start, tolerance).into_iter().filter_map(|c| sk.curves.get(c)).map(|c| c.id.clone()).collect(),
+        None => solidcraft_engine::doc::weld_float::wire_tangent_chain(sk, id, tolerance),
+    };
+    alone.into_iter().chain(chain.into_iter().skip(1).map(|id| Sel::ExternalSketchCurve { sketch, id })).collect()
 }
 
 /// The sketch a pick of a floating weld's path is in: a curve of it, or a closed contour.

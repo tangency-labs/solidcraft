@@ -7,8 +7,11 @@
 //! whole; a 3D sketch's corner turning up (united) and down (wrapped), each with its notice; a
 //! U-turn split into two welds; along a sketch's conic that is a circle (Pappus) and an S-shaped
 //! cubic (its proved arcs' Pappus), a long, wiggly spline of some 320 arcs as one body, a tangent
-//! run of lines and an arc swept as one, a spline too tight refused as its own piece, and a 3D sketch's
-//! spline refused as not built yet (W16); pieces that do not join and an up direction along the
+//! run of lines and an arc swept as one, a spline too tight refused as its own piece, flat or in
+//! space (W16); a 3D sketch's curves: an arc in a tilted plane (Pappus), a flat spline the same weld as
+//! the sketch's own (W82), a helix's spline one valid weld on the helix, its shaped ends and its parts
+//! standing as the whole weld does there, the curves read as they are from a sketch, and Tangent
+//! Chain on them; pieces that do not join and an up direction along the
 //! path refused; a concave face too deep refused with the depth that builds, which builds; the weld
 //! moved and turned with its path (T216); and a spot built from a sketch point and normal, the same
 //! spot wherever it is placed.
@@ -443,9 +446,10 @@ fn along_a_sketch_spline_the_weld_follows_its_proved_arcs() {
 /// W16: refusals and notes name the piece of the path as given, not of its fitted arcs: a line, then
 /// a cubic too tight for the weld (it turns left within about 1 at its end, the legs reach 6)
 /// refused as piece 1; a line then the S cubic builds; the S cubic then a line starting 1 off its
-/// end is refused at joint 1; a 3D sketch's spline is refused as not built yet.
+/// end is refused at joint 1; a 3D sketch's spline too tight is refused as its own piece too, and one
+/// of no length as a curve nothing follows.
 #[test]
-fn a_spline_too_tight_is_refused_as_its_own_piece_and_a_3d_spline_as_not_built() {
+fn a_spline_too_tight_is_refused_as_its_own_piece() {
     let tight = Seg2::Cubic { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(1.0, 1.0), p2: Vec2::new(2.0, -1.0), p3: Vec2::new(3.0, 0.0) };
     let path = [line(v(-10.0, 0.0, 0.0), v(0.0, 0.0, 0.0)), PathSeg::Curve { plane: Plane::XY, seg: tight }];
     let got = float_weld(&path, UP, &fillet(), &flat());
@@ -455,8 +459,190 @@ fn a_spline_too_tight_is_refused_as_its_own_piece_and_a_3d_spline_as_not_built()
     assert!(notes.is_empty(), "{notes:?}");
     let apart = [PathSeg::Curve { plane: Plane::XY, seg: S_CUBIC }, line(v(31.0, 0.0, 0.0), v(40.0, 0.0, 0.0))];
     assert_eq!(float_weld(&apart, UP, &fillet(), &flat()).unwrap_err(), FloatRefusal::NotJoined { joint: 1 });
-    let spline = cad_geom::bezier::SpaceBezier::cubic([v(0.0, 0.0, 0.0), v(10.0, 10.0, 5.0), v(20.0, -10.0, 5.0), v(30.0, 0.0, 0.0)]).unwrap();
-    assert_eq!(float_weld(&[PathSeg::Bezier(spline)], UP, &fillet(), &flat()).unwrap_err(), FloatRefusal::FreeCurve { piece: 0 });
+    let tight = cubic([v(0.0, 0.0, 0.0), v(1.0, 1.0, 0.5), v(2.0, -1.0, 0.5), v(3.0, 0.0, 0.0)]);
+    let got = float_weld(&[line(v(-10.0, -10.0, 0.0), v(0.0, 0.0, 0.0)), tight], UP, &fillet(), &flat());
+    assert!(matches!(got, Err(FloatRefusal::ArcTighterThanSection { piece: 1, .. })), "{got:?}");
+    let point = cubic([v(1.0, 0.0, 0.0); 4]);
+    assert_eq!(float_weld(&[point], UP, &fillet(), &flat()).unwrap_err(), FloatRefusal::FreeCurve { piece: 0 });
+}
+
+/// The cubic over `p` as a 3D sketch's path piece.
+fn cubic(p: [Vec3; 4]) -> PathSeg {
+    PathSeg::Bezier(cad_geom::bezier::SpaceBezier::cubic(p).unwrap())
+}
+
+/// A 3D sketch's arc in a tilted plane, a quarter turn of radius 50: the weld is exact, its section
+/// turned about the arc's axis (Pappus), its centroid wherever the sketch's up puts it.
+#[test]
+fn along_a_3d_arc_in_a_tilted_plane_the_weld_is_its_section_turned() {
+    let (center, axis) = (v(5.0, 6.0, 7.0), v(0.6, 0.0, 0.8));
+    // from a start along y the arc runs across y, and its weld's left is toward the centre
+    let arc = PathSeg::Arc { a: center + v(0.0, 50.0, 0.0), center, axis, angle: FRAC_PI_2 };
+    let (body, notes) = one(&[arc], &fillet(), &flat());
+    assert!(notes.is_empty(), "{notes:?}");
+    // the direction at the start is axis × y = (-0.8, 0, 0.6): the sketch's up square to it is
+    // (0.6, 0, 0.8), the axis itself, so the first leg points at the centre, its centroid 2 nearer
+    close(volume(&body), AREA * 48.0 * FRAC_PI_2, "a tilted arc");
+}
+
+/// W82: a 3D sketch's spline that lies in a plane is the weld of the same spline drawn on it, on the
+/// sketch's plane and on a tilted one.
+#[test]
+fn along_a_flat_3d_spline_the_weld_is_the_sketch_spline_s() {
+    let Seg2::Cubic { p0, p1, p2, p3 } = S_CUBIC else { panic!("a cubic") };
+    let tilted = Plane::from_normal(v(3.0, -4.0, 5.0), v(1.0, 2.0, 5.0)).unwrap();
+    for plane in [Plane::XY, tilted] {
+        let drawn = PathSeg::Curve { plane, seg: S_CUBIC };
+        let in_space = cubic([p0, p1, p2, p3].map(|p| plane.to_world(p)));
+        let up: [f64; 3] = plane.normal().into();
+        let weld = |piece: PathSeg| float_weld(&[piece], up, &fillet(), &flat()).unwrap();
+        let (want, got) = (weld(drawn), weld(in_space));
+        assert!(got.notes.is_empty() && got.welds.len() == 1, "{:?}", got.notes);
+        check(&got.welds[0], "a flat 3D spline");
+        close(volume(&got.welds[0]), volume(&want.welds[0]), "a flat 3D spline");
+        let (p, q) = (got.welds[0].exact_bounds().unwrap(), want.welds[0].exact_bounds().unwrap());
+        assert!(len(p.min - q.min) < 1e-5 && len(p.max - q.max) < 1e-5, "{p:?} against {q:?}");
+    }
+}
+
+/// A helix of radius 50 rising 80 a turn, half a turn of it, as four cubics tangent end to end: a
+/// spline in no plane.
+fn helix() -> Vec<PathSeg> {
+    let rise = 80.0 / (2.0 * PI);
+    let at = |s: f64| v(50.0 * s.cos(), 50.0 * s.sin(), rise * s);
+    let third = |s: f64| v(-50.0 * s.sin(), 50.0 * s.cos(), rise) * (PI / 12.0);
+    (0..4)
+        .map(|i| {
+            let (s, e) = (f64::from(i) * PI / 4.0, f64::from(i + 1) * PI / 4.0);
+            cubic([at(s), at(s) + third(s), at(e) - third(e), at(e)])
+        })
+        .collect()
+}
+
+/// Along a helix's spline the weld is one valid body with no notice, swept along arcs proved within
+/// [`FREE_CURVE_TOL`] of it, so as long as it, and its volume is those arcs' by Pappus. The From/To
+/// arrows' points lie on the helix.
+#[test]
+fn along_a_helix_s_spline_the_weld_is_one_body_on_it() {
+    let path = helix();
+    let arcs = exact_path(&path).unwrap();
+    assert!(arcs.len() > path.len() && arcs.iter().all(|p| matches!(p, PathSeg::Arc { .. } | PathSeg::Line { .. })), "{} pieces", arcs.len());
+    let want: f64 = path.iter().map(|p| p.length().unwrap()).sum();
+    let length = path_length(&arcs).unwrap();
+    assert!((length - want).abs() < 1e-3 * want, "{length} against {want}");
+    let (body, notes) = one(&path, &fillet(), &flat());
+    assert!(notes.is_empty(), "{notes:?}");
+    // the weld swept as one is its pieces' sections turned, each by Pappus, added up
+    let (mut up, mut pappus) = (UP, 0.0);
+    for piece in &arcs {
+        let (_, along) = station(&[*piece], 0.0).unwrap();
+        let [t, n] = affine::orthonormal_axes(along.into(), up).unwrap();
+        pappus += match *piece {
+            PathSeg::Arc { a, center, angle, .. } => {
+                let centroid = a + left_of(t.into(), n.into()).unwrap() * 2.0 + Vec3::from(n) * 2.0;
+                // how far the centroid stands from the arc's axis: along its radius alone
+                let out = (a - center) * (1.0 / len(a - center));
+                let from_center = centroid - center;
+                AREA * angle * (from_center.x * out.x + from_center.y * out.y + from_center.z * out.z)
+            }
+            _ => AREA * piece_length(piece).unwrap(),
+        };
+        up = up_at(&[*piece], n, piece_length(piece).unwrap(), false).unwrap();
+    }
+    close(volume(&body), pappus, "the helix's arcs");
+    let rise = 80.0 / (2.0 * PI);
+    for (_, p) in path_course(&arcs).unwrap() {
+        let on = v(50.0 * (p[2] / rise).cos(), 50.0 * (p[2] / rise).sin(), p[2]);
+        // (the four cubics keep to the helix within 0.05)
+        assert!(len(Vec3::from(p) - on) < 0.06, "{p:?} off the helix");
+    }
+}
+
+/// How long the helix's spline takes to fit with its proof, and its weld to build: a report, run by
+/// name on its own.
+#[test]
+#[ignore = "a timing, run on its own"]
+fn time_a_weld_along_a_helix_s_spline() {
+    let path = helix();
+    for round in 1..=3 {
+        let from = std::time::Instant::now();
+        let arcs = exact_path(&path).unwrap();
+        let fitted = from.elapsed();
+        let built = float_weld(&arcs, UP, &fillet(), &flat()).unwrap();
+        let whole = from.elapsed();
+        eprintln!("TIME round {round}: {} arcs proved in {fitted:.1?}, {} weld in {whole:.1?} with them", arcs.len(), built.welds.len());
+    }
+}
+
+/// A part of a path that has turned out of its first plane stands as the whole weld does there: the
+/// helix welded from its start to 60 and from 60 on fill what the whole does, with nothing twice;
+/// its shaped ends take off no more than a line's do; and up the side of a frame (a corner out of
+/// the plane) the section is the corner's.
+#[test]
+fn a_part_of_a_3d_path_stands_as_the_whole_weld_does() {
+    let arcs = exact_path(&helix()).unwrap();
+    let length = path_length(&arcs).unwrap();
+    let whole = one(&arcs, &fillet(), &flat()).0;
+    let part = |span: [f64; 2]| {
+        let up = up_at(&arcs, UP, span[0], true).unwrap();
+        let got = float_weld(&sub_path(&arcs, span).unwrap(), up, &fillet(), &flat()).unwrap();
+        check(&got.welds[0], "a part");
+        got.welds[0].clone()
+    };
+    let (before, after) = (part([0.0, 60.0]), part([60.0, length]));
+    close(volume(&before) + volume(&after), volume(&whole), "two parts");
+    close(volume(&united(&[before, after]).unwrap()), volume(&whole), "two parts as one");
+    let ended = float_weld_ended(&arcs, UP, &fillet(), &flat(), [End::Taper; 2]).unwrap();
+    check(&ended.welds[0], "tapered ends");
+    let off = volume(&whole) - volume(&ended.welds[0]);
+    let ramps = 2.0 * AREA * 2.0 * 2f64.sqrt();
+    // (an end is shaped within its path's last piece, here an arc some 5 long)
+    assert!(off > 0.5 * ramps && off < 1.2 * ramps, "the ends take off {off}, {ramps} on a line");
+    // along x, then up z: the sketch's up has turned to -x
+    let corner = lines(&[v(0.0, 0.0, 0.0), v(30.0, 0.0, 0.0), v(30.0, 0.0, 20.0)]);
+    for (s, ahead, want) in [(10.0, true, UP), (30.0, false, UP), (30.0, true, [-1.0, 0.0, 0.0]), (45.0, false, [-1.0, 0.0, 0.0])] {
+        let got = up_at(&corner, UP, s, ahead).unwrap();
+        assert!(len(Vec3::from(got) - Vec3::from(want)) < 1e-12, "{s}: {got:?}");
+    }
+}
+
+/// A sketch's 3D curves, drawn end to end: a line, an arc that leaves it tangent in a plane across
+/// the sketch's, a spline and a control point spline. A weld's path takes them as the arc and the
+/// splines they are, not their chords; Tangent Chain from the line or the arc takes both and stops
+/// at the corner after them.
+#[test]
+fn a_sketch_s_3d_curves_are_followed_as_drawn_and_chained() {
+    use solidcraft_sketch::WireSpace::World;
+    let mut sketch = solidcraft_sketch::Sketch::new();
+    let way = v(0.0, 0.6, 0.8);
+    let side = 50.0 * 0.5f64.sqrt();
+    let start = v(40.0, 0.0, 0.0);
+    // a quarter circle of radius 50 from the line's end along x toward `way`
+    let end = start + v(50.0, 0.0, 0.0) + way * 50.0;
+    let through = start + v(side, 0.0, 0.0) + way * (50.0 - side);
+    let line = sketch.add_drawn_wire_in(&[v(0.0, 0.0, 0.0), start], World).unwrap();
+    let arc = sketch.add_drawn_arc_in(&[end, through, start], World).unwrap();
+    let on = [end, end + v(30.0, 0.0, 0.0), end + v(50.0, 20.0, 10.0), end + v(80.0, 20.0, 30.0)];
+    let spline = sketch.add_drawn_wire_in(&on, World).unwrap();
+    let tolerance = solidcraft_geom::TANGENT_CHAIN;
+    let chain = |id: &str| wire_tangent_chain(&sketch, id, tolerance);
+    assert_eq!(chain(&line), [line.clone(), arc.clone()]);
+    assert_eq!(chain(&arc), [arc.clone(), line.clone()]);
+    assert_eq!(chain(&spline), [spline.clone()], "a corner ends it");
+    assert_eq!(chain("none"), ["none"], "an unknown curve alone");
+
+    let segs = |id: &str| {
+        let wire = sketch.wires.iter().find(|w| w.id == id).unwrap();
+        solidcraft_kernel::PointPath { pieces: vec![crate::eval::wire_piece(wire).unwrap()] }.segs().unwrap()
+    };
+    assert!(matches!(segs(&line)[..], [PathSeg::Line { .. }]));
+    let [piece @ PathSeg::Arc { a, center, .. }] = segs(&arc)[..] else { panic!("the arc itself") };
+    assert!((len(a - center) - 50.0).abs() < 1e-9 && (piece.length().unwrap() - 25.0 * PI).abs() < 1e-9);
+    assert_eq!(segs(&spline).iter().filter(|s| matches!(s, PathSeg::Bezier(_))).count(), 3, "a span between each two points");
+    let controlled = sketch.add_drawn_control_in(&on, 3, World).unwrap();
+    let wire = sketch.wires.iter().find(|w| w.id == controlled).unwrap();
+    let piece = crate::eval::wire_piece(wire).unwrap();
+    assert!(matches!(&piece, solidcraft_kernel::PathPiece::Segs(segs) if matches!(segs[..], [PathSeg::Bezier(_)])), "{piece:?}");
 }
 
 /// W16: a spline dragged nearly straight (a sag of 1e-5 over 100, its radius near 5e7) builds as
