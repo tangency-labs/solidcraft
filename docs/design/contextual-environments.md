@@ -35,6 +35,8 @@ engine's mode row:
 - `context_key()`, `context(app)`, `open(app)`, `entry_tab(app)`, `tab_kept(app)`: when its tab is
   up, which tab is selected on entry, and whether the tab stays shown while closed.
 - `edits(kind)`, `enter_feature(app, id)`: which features a double-click or Edit opens in it.
+- `document_shown()`: how much of the design stays drawn (`Whole` for Sketch and Assemble; `Own`
+  for an environment that draws its own view, which then shows only its own tab).
 
 `ENVIRONMENTS` lists them in precedence order. The tab row, `sync_context`, `contextual_tab`, the
 tab underline, `exit_panel` and `edit_feature_at` all read the list, so a new environment is one
@@ -42,10 +44,16 @@ trait impl plus one engine row and gets the header, the Exit group and the retur
 
 ## Forms
 
-Form becomes an environment: entering it (create, or double-click a Form feature) opens a FORM
-contextual tab with the cage tools and FINISH FORM, and Finish turns a closed cage into a solid and
-an open one into a surface. Cancel discards the Form. Forms has no separate entry point any more;
-existing Form features still open and edit.
+`environment::Form` makes Form an environment. Creating a Form (SURFACE › FORMS) or a double-click
+on a Form feature opens the FORM contextual tab: the cage tools (Insert Edge, Insert Points, Weld,
+Unweld, Make Symmetric) and FINISH FORM (Finish, Cancel) pinned at its right. Form draws its own
+view of the cage (`DocumentShown::Own`), so while it is open the header shows only the FORM tab,
+and the Form panel stays at the right, repeating Finish and Cancel as the sketch panel does. Finish fits the cage:
+a closed cage becomes a solid and an open one a surface. Cancel drops the Form and leaves the
+design as it was. Leaving goes back to the tab Form was started from.
+
+The old way in, a `FORMS_PROTOTYPE` environment variable that started the app inside a Form, is
+gone; Form features saved before still open and edit through the same double-click.
 
 ## T-splines (later)
 

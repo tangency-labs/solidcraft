@@ -904,6 +904,17 @@ pub const SECTIONS: &[Section] = &[
     // opening the four choices, its icon the one chosen.
     Section { tab: ASSEMBLE_MODE_TAB, panel: "DRAG", promoted: 1, ids: &["assembly.drag_scope"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
+    // The tab a Form opens while it is edited (`environment::Form`): the cage tools, and Finish
+    // and Cancel pinned at the right as on SKETCH. The buttons start the Form panel's own tools
+    // (`forms_prototype::start_from_header`).
+    Section {
+        tab: crate::environment::FORM_TAB,
+        panel: "EDIT",
+        promoted: 4,
+        ids: &["form.prototype.insert_edge", "form.prototype.insert_points", "form.prototype.weld", "form.prototype.unweld"],
+    },
+    Section { tab: crate::environment::FORM_TAB, panel: "SYMMETRY", promoted: 1, ids: &["form.prototype.make_symmetric"] },
+    Section { tab: crate::environment::FORM_TAB, panel: "FINISH FORM", promoted: 2, ids: &["form.prototype.commit", "form.prototype.close"] },
     Section {
         tab: "INSERT",
         panel: "FILES",
@@ -1247,6 +1258,9 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("drawing.view.section.planned", "Section View"),
     ("document.units", "Units"),
     ("explode.create", "Explode"),
+    ("form.prototype.insert_edge", "Insert Edge"),
+    ("form.prototype.insert_points", "Insert Point"),
+    ("form.prototype.make_symmetric", "Symmetric"),
     ("frame.rotate_member", "Rotate"),
     ("frame.trim", "Trim"),
     ("generator.insert", "Ordering Code"),
@@ -1564,6 +1578,10 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
     }
     if crate::render_workspace::active(app) {
         return Vec::new();
+    }
+    // An environment drawing its own view (Form) shows only its own tab.
+    if let Some(env) = crate::environment::own_view(app) {
+        return vec![env.tab()];
     }
     if !app.toolbar_custom.tab_order.is_empty() {
         return ordered_tabs(app, &app.toolbar_custom.tab_order);
