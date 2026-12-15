@@ -678,6 +678,178 @@ fn result_only_check_refusal_falls_back_when_sane_and_stays_unchecked_otherwise(
     assert!(matches!(got, super::OverlapOutcome::Unchecked { measure_distance: false, .. }), "{got:?}");
 }
 
+/// A nut seated in its hole: the checked boolean in one order hands back a shared part of
+/// 2 155 723.881 mm³ for a 244.652 mm³ nut (a misread), the other order reads the 0.005 mm³ fit.
+/// The misread no longer ends the pair as not checked: the other order is tried, and its sound
+/// answer is the pair's. A pair no order reads soundly stays not checked, with the misread named.
+#[test]
+fn a_misread_order_falls_through_to_the_other_order() {
+    use std::cell::Cell;
+
+    use solidcraft_geom::Aabb3;
+    use solidcraft_kernel::api::record::Vec3;
+    use solidcraft_kernel::{KernelError, MassMeasure};
+
+    const NUT: f64 = 244.652;
+    const MISREAD: f64 = 2_155_723.881;
+    const FIT: f64 = 0.005;
+    let measure = |&v: &f64| -> solidcraft_kernel::Result<MassMeasure> {
+        Ok(MassMeasure {
+            volume: v,
+            area: 1.0,
+            centroid: Vec3::new(5.0, 5.0, 5.0),
+            bbox: Aabb3 { min: Vec3::new(0.0, 0.0, 0.0), max: Vec3::new(10.0, 10.0, 10.0) },
+            measured_by: "smlib",
+            notes: Vec::new(),
+        })
+    };
+    let bounds = |m: &MassMeasure| -> Option<String> {
+        (m.volume > NUT).then(|| format!("not checked: the shared part measured {:.3} mm³, more than the smaller body's {NUT:.3} mm³", m.volume))
+    };
+    let result_only_err = || KernelError::Failed("SMLib boolean: SMLib's check refuses the result: 9 failed tests:\nSmFace::Test #33".into());
+    let op_err = || KernelError::Failed("SMLib boolean: operation: relate conflict".into());
+
+    // 1. (a, b) misreads, (b, a) reads the fit: the fit is measured.
+    let calls = Cell::new(0usize);
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| {
+            calls.set(calls.get() + 1);
+            Ok::<_, KernelError>(Some(if swapped { FIT } else { MISREAD }))
+        },
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert_eq!(calls.get(), 2, "the other order must be tried after a misread: {got:?}");
+    assert!(matches!(&got, super::OverlapOutcome::Measured(m) if (m.volume - FIT).abs() < 1e-12), "{got:?}");
+
+    // 2. Both orders misread: not checked, with the misread named, never an overlap.
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |_| Ok::<_, KernelError>(Some(MISREAD)),
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(matches!(&got, super::OverlapOutcome::Unchecked { reason, measure_distance: false } if reason.contains("244.652 mm³")), "{got:?}");
+
+    // 3. A misread, then an empty answer: one opinion against another, still not checked...
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| Ok::<_, KernelError>((!swapped).then_some(MISREAD)),
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(matches!(&got, super::OverlapOutcome::Unchecked { reason, .. } if reason.contains("more than the smaller body")), "{got:?}");
+    // ...unless the interiors are certified disjoint.
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| Ok::<_, KernelError>((!swapped).then_some(MISREAD)),
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || true,
+        is_cancelled: || false,
+    });
+    assert!(matches!(got, super::OverlapOutcome::Empty), "{got:?}");
+
+    // 4. A misread, then SMLib's check alone refuses the other order's part: that order's
+    //    sanity-checked measurement is taken; the misread order is never re-run unchecked.
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| if swapped { Err(result_only_err()) } else { Ok(Some(MISREAD)) },
+        run_unchecked: |swapped: bool| {
+            assert!(swapped, "only the refused order is re-run unchecked");
+            Ok(Some(FIT))
+        },
+        measure,
+        check_checked_bounds: bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(matches!(&got, super::OverlapOutcome::Measured(m) if (m.volume - FIT).abs() < 1e-12), "{got:?}");
+
+    // 5. A failed order, then a misread: not checked, the misread named.
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| if swapped { Ok(Some(MISREAD)) } else { Err(op_err()) },
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(
+        matches!(&got, super::OverlapOutcome::Unchecked { reason, measure_distance: false } if reason.contains("more than the smaller body")),
+        "{got:?}"
+    );
+
+    // 6. As `inspect.interference` runs it, the bounds check skips parts under the pair's noise
+    //    floor. A misread, then a part under that floor (never checked): not checked, the misread
+    //    named, never clear. With no misread, such a part is measured as before.
+    const FLOOR: f64 = 0.01;
+    let floored_bounds = |m: &MassMeasure| (m.volume > FLOOR).then(|| bounds(m)).flatten();
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| Ok::<_, KernelError>(Some(if swapped { FIT } else { MISREAD })),
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: floored_bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > FLOOR,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(
+        matches!(&got, super::OverlapOutcome::Unchecked { reason, measure_distance: false } if reason.contains("more than the smaller body")),
+        "{got:?}"
+    );
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |_| Ok::<_, KernelError>(Some(FIT)),
+        run_unchecked: |_| Ok(None),
+        measure,
+        check_checked_bounds: floored_bounds,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > FLOOR,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(matches!(&got, super::OverlapOutcome::Measured(m) if (m.volume - FIT).abs() < 1e-12), "{got:?}");
+
+    // 7. The same from the re-framed retries: after a misread and an empty answer, a re-framed
+    //    part under the floor is no answer either.
+    let got = super::resolve_overlap_with_reframed(
+        super::OverlapOps {
+            run_checked: |swapped: bool| Ok::<_, KernelError>((!swapped).then_some(MISREAD)),
+            run_unchecked: |_| Ok(None),
+            measure,
+            check_checked_bounds: floored_bounds,
+            check_unchecked_bounds: |_: &MassMeasure| None,
+            accept_unchecked_volume: |v| v > FLOOR,
+            is_disjoint: || false,
+            is_cancelled: || false,
+        },
+        || super::super::clearance::ReframedIntersect::Overlap(measure(&FIT).unwrap()),
+    );
+    assert!(
+        matches!(&got, super::OverlapOutcome::Unchecked { reason, measure_distance: false } if reason.contains("more than the smaller body")),
+        "{got:?}"
+    );
+}
+
 /// An expired deadline stops `measure_overlap` and `check_pair` from starting new overlap
 /// attempts or measurements.
 #[test]
@@ -937,6 +1109,138 @@ fn whole_body_overlap_contradicted_rejects_partial_overlap_claiming_entire_body(
     assert_eq!(super::impossible_overlap(&partial_mass, screw, plate), None);
 }
 
+/// A hollow tube (Ø20 / Ø16, 40 long) seated in an annular groove of a
+/// housing, around the housing's pin (0.2 mm clear on both sides), its box inside the housing's.
+/// A shared part claimed equal to the whole tube is refused: the tube's centre and box quarter
+/// points all lie in its own hole, so they can't tell; points in its walls classify outside the
+/// housing. The same tube embedded in a solid block is a genuine whole-tube overlap and stands.
+#[test]
+fn whole_body_overlap_of_a_hollow_tube_is_checked_in_its_walls() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 50, "corner": [-20, -20, 0], "operation": "new", "body_name": "Housing"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10.2, "height": 46, "base": [0, 0, 5], "operation": "cut", "targets": ["Housing"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 7.8, "height": 45, "base": [0, 0, 5], "operation": "join", "targets": ["Housing"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [0, 0, 8], "operation": "new", "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 42, "base": [0, 0, 7], "operation": "cut", "targets": ["Tube"]}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 50, "corner": [-20, -20, 0], "operation": "new", "body_name": "Solid"}));
+
+    let i = run(&mut s, "inspect.interference", json!({"bodies": ["Tube", "Housing"]}));
+    assert_eq!(i["count"], 0, "{i}");
+    let embedded = run(&mut s, "inspect.interference", json!({"bodies": ["Tube", "Solid"]}));
+    assert_eq!(embedded["count"], 1, "{embedded}");
+
+    let st = s.world_state().unwrap();
+    let housing = &st.body("Housing").unwrap().body;
+    let solid = &st.body("Solid").unwrap().body;
+    let tube = &st.body("Tube").unwrap().body;
+    let tube_mass = solidcraft_kernel::measure_mass(tube).unwrap();
+    let want = std::f64::consts::PI * (100.0 - 64.0) * 40.0;
+    assert!((tube_mass.volume - want).abs() < 1e-3 * want, "{}", tube_mass.volume);
+
+    let refused = |r: &Option<String>| r.as_deref().is_some_and(|r| r.contains("interior points classify outside"));
+    let rejected = super::impossible_overlap(&tube_mass, tube, housing);
+    assert!(refused(&rejected), "{rejected:?}");
+    let rejected_swapped = super::impossible_overlap(&tube_mass, housing, tube);
+    assert!(refused(&rejected_swapped), "{rejected_swapped:?}");
+    let rejected_unchecked = super::unchecked_overlap_invalid(&tube_mass, tube, housing);
+    assert!(refused(&rejected_unchecked), "{rejected_unchecked:?}");
+
+    assert_eq!(super::impossible_overlap(&tube_mass, tube, solid), None);
+    assert_eq!(super::unchecked_overlap_invalid(&tube_mass, tube, solid), None);
+    assert!((f(&embedded["interferences"][0]["volume_mm3"]) - tube_mass.volume).abs() < 1e-4 * want, "{embedded}");
+}
+
+/// A genuine near-whole overlap (>= 99.99% of the smaller body) with a tiny protrusion poking out
+/// of the other body must be measured normally, not refused as a boolean misread: a 10 mm cube
+/// with a 1 x 0.1 x 0.1 mm stem inside a box covering the cube and not the stem shares 1000 of
+/// 1000.01 mm³. Even though the stem's input-body material probes classify outside the box, they
+/// do not contradict the genuine 1000 mm³ overlap.
+#[test]
+fn near_whole_overlap_with_protruding_stem_is_measured_not_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "StemCube"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 1, "width": 0.1, "height": 0.1, "corner": [10, 4.95, 4.95], "operation": "join", "targets": ["StemCube"]}),
+    );
+    run(&mut s, "solid.box", json!({"length": 11, "width": 12, "height": 12, "corner": [-1, -1, -1], "operation": "new", "body_name": "Cover"}));
+
+    let i = run(&mut s, "inspect.interference", json!({"bodies": ["StemCube", "Cover"]}));
+    assert_eq!(i["count"], 1, "{i}");
+    assert_eq!(i["unchecked"], json!([]), "{i}");
+    let got = f(&i["interferences"][0]["volume_mm3"]);
+    assert!((got - 1000.0).abs() < 1e-3, "expected ~1000 mm³ overlap, got {got}: {i}");
+
+    let st = s.world_state().unwrap();
+    let stem_cube = &st.body("StemCube").unwrap().body;
+    let cover = &st.body("Cover").unwrap().body;
+    let probes = stem_cube.material_points(super::WHOLE_BODY_PROBE_FACES).unwrap();
+    let classes = cover.classify_points(&probes).unwrap();
+    assert!(classes.contains(&solidcraft_kernel::PointClass::Outside), "stem probes should classify outside Cover: {classes:?}");
+
+    let shared = solidcraft_kernel::boolean(stem_cube, cover, solidcraft_kernel::BoolOp::Intersect).unwrap().unwrap();
+    let shared_mass = solidcraft_kernel::measure_mass(&shared).unwrap();
+    assert_eq!(super::impossible_overlap(&shared_mass, stem_cube, cover), None);
+    assert_eq!(super::impossible_overlap(&shared_mass, cover, stem_cube), None);
+    assert_eq!(super::unchecked_overlap_invalid(&shared_mass, stem_cube, cover), None);
+}
+
+#[cfg(feature = "solidcore")]
+/// A small body with a large tolerance (box diagonal under `1e4 * tol`) must never be silently
+/// accepted when a whole-body overlap is claimed: when a tolerance-sized step still finds material
+/// points, a false whole-body claim against a pocketed housing is refused; when the body is
+/// smaller than its own tolerance so no material point can be taken, both gates report "not
+/// checked" instead of `None`.
+#[test]
+fn whole_body_overlap_with_high_tolerance_small_body_is_never_silently_accepted() {
+    use solidcraft_kernel::api::record::Vec3;
+
+    // 1) 1 mm cube with tolerance 1e-2 (diag ~1.73 < 1e4 * tol = 100) inside a pocket of Housing.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, -5], "operation": "new", "body_name": "Housing"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [-1, -1, -1], "operation": "cut", "targets": ["Housing"]}));
+    let st = s.world_state().unwrap();
+    let housing = &st.body("Housing").unwrap().body;
+
+    let with_tolerance = |body: &solidcraft_kernel::Body, tol: f64| {
+        let mut rec = body.record().clone();
+        rec.tolerance = tol;
+        for e in &mut rec.edges {
+            e.tolerance = tol;
+        }
+        for v in &mut rec.vertices {
+            v.tolerance = tol;
+        }
+        solidcraft_kernel::Body::from_record(rec).unwrap()
+    };
+
+    let base_small = solidcraft_kernel::box_solid(Vec3::new(-0.5, -0.5, -0.5), Vec3::new(0.5, 0.5, 0.5)).unwrap();
+    let small = with_tolerance(&base_small, 1e-2);
+    let small_mass = solidcraft_kernel::measure_mass(&small).unwrap();
+    assert!(!small.material_points(super::WHOLE_BODY_PROBE_FACES).unwrap().is_empty());
+
+    let refused_checked = super::impossible_overlap(&small_mass, &small, housing);
+    assert!(refused_checked.as_deref().is_some_and(|r| r.starts_with("not checked:")), "{refused_checked:?}");
+    let refused_unchecked = super::unchecked_overlap_invalid(&small_mass, &small, housing);
+    assert!(refused_unchecked.as_deref().is_some_and(|r| r.starts_with("not checked:")), "{refused_unchecked:?}");
+
+    // 2) Sub-tolerance 0.005 mm cube with tolerance 1e-2: no material point can be sampled, so a
+    //    claimed whole-body overlap must report "not checked", never `None`.
+    let base_tiny = solidcraft_kernel::box_solid(Vec3::new(-0.0025, -0.0025, -0.0025), Vec3::new(0.0025, 0.0025, 0.0025)).unwrap();
+    let tiny = with_tolerance(&base_tiny, 1e-2);
+    let tiny_mass = solidcraft_kernel::measure_mass(&tiny).unwrap();
+    assert!(tiny.material_points(super::WHOLE_BODY_PROBE_FACES).unwrap().is_empty());
+
+    let unchecked_checked = super::impossible_overlap(&tiny_mass, &tiny, housing);
+    assert!(unchecked_checked.as_deref().is_some_and(|r| r.starts_with("not checked:") && r.contains("no material point")), "{unchecked_checked:?}");
+    let unchecked_fallback = super::unchecked_overlap_invalid(&tiny_mass, &tiny, housing);
+    assert!(
+        unchecked_fallback.as_deref().is_some_and(|r| r.starts_with("not checked:") && r.contains("no material point")),
+        "{unchecked_fallback:?}"
+    );
+}
+
 /// A surface body cutting through a solid is never passed as clear: its pair is listed under
 /// `unchecked` as an open body. A closed pair beside it is still intersected.
 #[test]
@@ -1053,11 +1357,13 @@ fn turned_plates(cols: usize, rows: usize) -> Session {
     Session::new(solidcraft_doc::format::read(&doc.to_json()).unwrap())
 }
 
+#[cfg(feature = "solidcore")]
 /// The bodies of the scene that keep a kernel form.
 fn holding_forms(s: &Session) -> Vec<String> {
     s.world_state().unwrap().bodies.iter().filter(|b| b.body.holds_kernel_form()).map(|b| b.name.clone()).collect()
 }
 
+#[cfg(feature = "solidcore")]
 /// A call keeps none of the kernel forms it makes, but a form a body held before stays; its reply
 /// is the one of the handler that kept them, to the bit, and so is the reply of a call that makes
 /// the forms again.
@@ -1096,6 +1402,7 @@ fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
+#[cfg(feature = "solidcore")]
 /// The kernel forms 48 turned plates keep after a call, and what such forms weigh: once the call
 /// is over every form is let go, then made again on this thread, and the resident memory that
 /// takes is read (indicative: the allocator does not hand freed memory back, so the release
@@ -1785,4 +2092,35 @@ fn contact_meshes_bench() {
         count("mesh"),
         count("mesh_plan")
     );
+}
+
+/// #32155: two linked tori touching along two circles (where B's seam meets the contact circle)
+/// share no volume: `inspect.interference` must report no overlaps and nothing unchecked, and
+/// `inspect.clearance` must report the pair as touching (`distance_mm == 0`) with no overlaps
+/// and nothing unchecked.
+#[test]
+fn issue_32155_linked_tori_interference_and_clearance_are_zero_and_checked() {
+    let mut s = Session::default();
+    run(&mut s, "solid.torus", json!({"center": [0.0, 0.0, 0.0], "major": 30.0, "minor": 15.0, "operation": "new", "name": "A", "body_name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 0.0], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, -1.0, 0.0]}, "name": "sk1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [60.0, 0.0], "radius": 15.0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "sk1", "axis": {"origin": [30.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}, "angle": "360.0 deg", "operation": "new", "name": "B", "body_name": "B"}),
+    );
+
+    let interf = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(interf["interferences"].as_array().map(Vec::len), Some(0), "expected no interference: {interf}");
+    assert_eq!(interf["unchecked"].as_array().map(Vec::len), Some(0), "expected nothing unchecked: {interf}");
+
+    let clear = run(&mut s, "inspect.clearance", json!({"clearance": 1_000_000}));
+    assert_eq!(clear["overlaps"].as_array().map(Vec::len), Some(0), "expected no clearance overlaps: {clear}");
+    assert_eq!(clear["unchecked"].as_array().map(Vec::len), Some(0), "expected nothing unchecked: {clear}");
+    let near = clear["near"].as_array().unwrap();
+    assert_eq!(near.len(), 1, "expected the linked pair in near: {clear}");
+    let pair = [near[0]["a"].as_str().unwrap_or(""), near[0]["b"].as_str().unwrap_or("")];
+    assert!(pair.contains(&"A") && pair.contains(&"B"), "expected pair (A, B): {clear}");
+    assert!(near[0]["distance_mm"].as_f64().is_some_and(|d| d.abs() <= 1e-6), "expected touching distance 0: {clear}");
 }
