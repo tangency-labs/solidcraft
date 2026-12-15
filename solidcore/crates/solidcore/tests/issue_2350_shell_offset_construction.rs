@@ -5678,6 +5678,7 @@ fn s5_thicken_parabolic_sheet_one_sided_symmetric_two_spans_and_fold() {
     for (two_spans, d1, d2, want) in cases {
         let mut k = Kernel::default();
         let mut sheet = parabola_sheet(&mut k, two_spans);
+        let input_tol = sheet.tolerance();
         let mut solid =
             construct_offset_solid(&mut k, &mut sheet, &OffsetSpec::Thicken { d1, d2 }, &opts)
                 .unwrap_or_else(|e| panic!("parabola ({d1}, {d2}, two_spans={two_spans}): {e:?}"));
@@ -5695,8 +5696,14 @@ fn s5_thicken_parabolic_sheet_one_sided_symmetric_two_spans_and_fold() {
             6,
             "parabola thicken ({d1}, {d2}, two_spans={two_spans}) must produce 6 faces"
         );
+        assert!(
+            (solid.tolerance() - input_tol).abs() <= 1e-12,
+            "parabola thicken ({d1}, {d2}, two_spans={two_spans}) widened tolerance: {} vs {}",
+            solid.tolerance(),
+            input_tol
+        );
         let got = volume(&k, &mut solid).unwrap();
-        let vol_tol = solid.tolerance() * 1500.0;
+        let vol_tol = input_tol * 1500.0;
         assert!(
             (got - want).abs() <= vol_tol,
             "parabola ({d1}, {d2}, two_spans={two_spans}): got {got} vs want {want} (tol {vol_tol})"
@@ -5988,5 +5995,125 @@ fn s5_rigs_545_4711_316_cov_shell_again_and_crossing_plate() {
             v_in - v_cavity
         });
         assert!((got - want).abs() <= 5e-4, "316 r={r}: got {got} vs {want}");
+    }
+}
+
+#[test]
+fn s5_ring_torus_outward_offset_refuses_fold_past_major_radius() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::ellipse::{Ellipse, EllipseOptions};
+    use solidcore::error::{ErrorKind, Reason};
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::offset::construction::mitres::sheets::build_offset_sheets;
+    use solidcore::offset::construction::mitres::{MitreOptions, OffsetSpec};
+    use solidcore::offset::construction::sheets::SheetClass;
+    use solidcore::primitive::api_primitives::create_torus;
+    use solidcore::surface::surf_of_revolution::SurfOfRevolution;
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::brep::p1 as bp1;
+
+    let check_body = |k: &mut Kernel, body: &mut Brep| {
+        let faces = bp1::faces(body, None).unwrap();
+        assert_eq!(faces.len(), 1);
+        let torus_face = faces[0];
+
+        // Outward offset within r_major - r_minor = 20 - 5 = 15 builds a Regular exact torus.
+        let plan = build_offset_sheets(
+            k,
+            body,
+            &OffsetSpec::SolidOffset { distance: 14.0 },
+            &MitreOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.sheets.len(), 1);
+        assert_eq!(plan.sheets[0].class, SheetClass::Regular);
+        assert_eq!(plan.sheets[0].tolerance, 0.0);
+        match plan.sheets[0].base_surface.kind() {
+            SurfaceKind::Torus(tor) => {
+                assert!(
+                    (tor.major_radius() - 20.0).abs() <= 1e-9
+                        && (tor.minor_radius() - 19.0).abs() <= 1e-9,
+                    "unexpected torus radii: R={}, r={}",
+                    tor.major_radius(),
+                    tor.minor_radius()
+                );
+            }
+            other => panic!("expected exact Torus offset sheet, got {other:?}"),
+        }
+
+        // At and past d = r_major - r_minor = 15, outward offset is refused naming 15.
+        for bad_d in [15.0_f64, 16.0_f64] {
+            let err = build_offset_sheets(
+                k,
+                body,
+                &OffsetSpec::SolidOffset { distance: bad_d },
+                &MitreOptions::default(),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::OffsetFolds, "d={bad_d}: {err:?}");
+            assert!(
+                matches!(
+                    err.failure().map(|f| &f.reason),
+                    Some(Reason::Offset(OffsetFailure::Folds {
+                        face,
+                        distance,
+                        largest,
+                        ..
+                    })) if *face == torus_face
+                        && (*distance - bad_d).abs() <= 1e-9
+                        && (*largest - 15.0).abs() <= 1e-9
+                ),
+                "d={bad_d}: expected Folds naming face {torus_face:?} and largest 15, got {err:?}"
+            );
+        }
+    };
+
+    // 1. Canonical ring torus (R = 20, r = 5).
+    {
+        let mut k = Kernel::default();
+        let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 5.0).unwrap();
+        tor.refresh_cached_topology();
+        check_body(&mut k, &mut tor);
+    }
+
+    // 2. SurfOfRevolution with a circular generator (R = 20, r = 5).
+    {
+        let mut k = Kernel::default();
+        let gen = Ellipse::new_circle(
+            &k,
+            Point3::new(20.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Extent1d::from_min_max(0.0, 180.0),
+            5.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap();
+        let rev = SurfOfRevolution::create_canonical(
+            &k,
+            Curve::from(gen),
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            false,
+        )
+        .unwrap();
+        let surf = Surface::from(rev);
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let mut rev_brep = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        {
+            let this_face = |f: FaceId| -> ObjectRef { notify_ref(EntityRef::Face(f)) };
+            let mut state = ArenaNotifyState::new(&rev_brep);
+            let mut env = state.env(None);
+            let mut marks = Marks::default();
+            let mut fenv = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &this_face,
+            };
+            create_face_from_surface(&mut k, &mut rev_brep, Some(surf), &dom, &mut fenv).unwrap();
+        }
+        rev_brep.refresh_cached_topology();
+        check_body(&mut k, &mut rev_brep);
     }
 }

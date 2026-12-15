@@ -196,8 +196,14 @@ fn proof_surface_at_displacement(
     }
     let face_sign = if sheet.source_fu_opposite { -1.0 } else { 1.0 };
     let signed_surf_d = face_sign * displacement;
-    if let Some((surf, _)) = offset_analytic_surface(k, &sheet.source_surface, signed_surf_d, tol)?
-    {
+    if let Some((surf, _)) = offset_analytic_surface(
+        k,
+        sheet.source_face,
+        &sheet.source_surface,
+        signed_surf_d,
+        displacement,
+        tol,
+    )? {
         return surface_for_incidence_proof(k, &surf);
     }
     if let Some(def) = sheet.source_surface.offset_definition() {
@@ -975,7 +981,12 @@ fn try_exact_offset_circle(
         return Ok(None);
     }
 
-    let closed = p0.distance(p1) <= geom_tol;
+    let edge_closed = if let Some(e) = eu1::edge(brep, eu)? {
+        edge::is_closed(brep, e)?
+    } else {
+        false
+    };
+    let closed = edge_closed && p0.distance(p1) <= geom_tol;
     let x_axis = v0.unitize()?;
     let mut y_axis = axis.cross(x_axis).unitize()?;
     let vq = pq - new_center;
@@ -988,7 +999,10 @@ fn try_exact_offset_circle(
     } else {
         let v1 = p1 - new_center;
         let mut a1 = det::atan2(v1.dot(y_axis), v1.dot(x_axis));
-        if a1 <= 0.0 {
+        if a1.abs() <= 1e-12 {
+            return Ok(None);
+        }
+        if a1 < 0.0 {
             a1 += 2.0 * PI;
         }
         a1

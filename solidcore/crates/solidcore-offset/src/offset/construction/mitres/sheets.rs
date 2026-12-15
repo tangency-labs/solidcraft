@@ -211,14 +211,37 @@ fn face_displacements(
     }
 }
 
+/// Refuses outward offsets of a ring torus (`r_major > tol`) whose minor radius reaches
+/// `r_major`, where the torus would close into a horn/spindle torus and fold at the inner equator.
+fn check_torus_fold_bound(
+    face: FaceId,
+    requested_d: f64,
+    r_major: f64,
+    r_minor: f64,
+    r_after: f64,
+    tol: f64,
+) -> Result<()> {
+    if r_major > tol && r_after >= r_major - tol {
+        return Err(failed(OffsetFailure::Folds {
+            face,
+            distance: requested_d,
+            largest: (r_major - r_minor).max(0.0),
+            at: None,
+        }));
+    }
+    Ok(())
+}
+
 /// Classifies an analytic surface offset into `Regular`, `Inverted`, or `Spine`, and builds
 /// the exact offset surface when it is not `Spine`.
 ///
 /// `signed_surf_d` is the signed displacement along the surface's own natural normal.
 pub(crate) fn offset_analytic_surface(
     k: &Kernel,
+    face: FaceId,
     surface: &Surface,
     signed_surf_d: f64,
+    requested_d: f64,
     tol: f64,
 ) -> Result<Option<(Surface, SheetClass)>> {
     match surface.kind_with_nurb(k)? {
@@ -231,7 +254,7 @@ pub(crate) fn offset_analytic_surface(
         }
         SurfaceKind::Cone(cone) => offset_cone(k, cone, signed_surf_d, tol),
         SurfaceKind::Sphere(sphere) => offset_sphere(k, sphere, signed_surf_d, tol),
-        SurfaceKind::Torus(torus) => offset_torus(k, torus, signed_surf_d, tol),
+        SurfaceKind::Torus(torus) => offset_torus(k, face, torus, signed_surf_d, requested_d, tol),
         _ => Ok(None),
     }
 }
@@ -247,8 +270,10 @@ enum RevolvedOffset {
 
 fn offset_surf_of_revolution(
     k: &Kernel,
+    face: FaceId,
     rev: &SurfOfRevolution,
     signed_surf_d: f64,
+    requested_d: f64,
     tol: f64,
 ) -> Result<RevolvedOffset> {
     if signed_surf_d == 0.0 {
@@ -294,7 +319,8 @@ fn offset_surf_of_revolution(
                             None,
                         )?
                     };
-                    return match offset_torus(k, &tor_aligned, signed_surf_d, tol)? {
+                    return match offset_torus(k, face, &tor_aligned, signed_surf_d, requested_d, tol)?
+                    {
                         Some((surface, class)) => Ok(RevolvedOffset::Exact {
                             surface: Box::new(surface),
                             class,
@@ -317,7 +343,7 @@ fn offset_surf_of_revolution(
         }
         _ => return Ok(RevolvedOffset::NonCircular),
     };
-    if !(ell.is_circle_class() || (ell.radius_x - ell.radius_y).abs() <= tol * 10.0) {
+    if !ell.is_circle_class() {
         return Ok(RevolvedOffset::NonCircular);
     }
 
@@ -342,6 +368,7 @@ fn offset_surf_of_revolution(
             -1.0
         };
         let r_after = r_minor + sign * signed_surf_d;
+        check_torus_fold_bound(face, requested_d, r_major, r_minor, r_after, tol)?;
         match classify_radius(r_after, tol) {
             SheetClass::Spine => Ok(RevolvedOffset::Spine),
             class @ (SheetClass::Regular | SheetClass::Inverted) => {
@@ -573,8 +600,10 @@ fn torus_offset_sign(torus: &Torus) -> f64 {
 
 fn offset_torus(
     k: &Kernel,
+    face: FaceId,
     torus: &Torus,
     signed_surf_d: f64,
+    requested_d: f64,
     tol: f64,
 ) -> Result<Option<(Surface, SheetClass)>> {
     if signed_surf_d == 0.0 {
@@ -582,6 +611,14 @@ fn offset_torus(
     }
     let sign = torus_offset_sign(torus);
     let r_after = torus.minor_radius() + sign * signed_surf_d;
+    check_torus_fold_bound(
+        face,
+        requested_d,
+        torus.major_radius(),
+        torus.minor_radius(),
+        r_after,
+        tol,
+    )?;
     match classify_radius(r_after, tol) {
         SheetClass::Spine => Ok(None),
         SheetClass::Regular => {
@@ -876,7 +913,8 @@ pub fn build_offset_sheets(
         );
 
         let (base_surface, extended_surface, class, sheet_tol) = if is_pure_analytic {
-            let Some((base, class)) = offset_analytic_surface(k, &surface, signed_surf_d, tol)?
+            let Some((base, class)) =
+                offset_analytic_surface(k, face, &surface, signed_surf_d, d, tol)?
             else {
                 plan.spine_faces.insert((face, side));
                 continue;
@@ -886,7 +924,7 @@ pub fn build_offset_sheets(
         } else {
             let revolved_exact = match surface.kind() {
                 SurfaceKind::SurfOfRevolution(rev) => {
-                    match offset_surf_of_revolution(k, rev, signed_surf_d, tol)? {
+                    match offset_surf_of_revolution(k, face, rev, signed_surf_d, d, tol)? {
                         RevolvedOffset::Spine => {
                             plan.spine_faces.insert((face, side));
                             continue;
