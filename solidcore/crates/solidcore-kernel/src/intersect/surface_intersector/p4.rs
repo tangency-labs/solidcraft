@@ -503,8 +503,13 @@ impl SurfaceIntersector<'_> {
     pub(super) fn set_trace_budget(&mut self, bounded: bool) {
         self.trace_steps_left = if bounded {
             let starts = u64::try_from(self.start_points.len()).unwrap_or(u64::MAX);
-            self.start_loop_trace_steps
-                .saturating_mul(starts.div_ceil(START_POINTS_PER_TRACE_BUDGET).max(1))
+            // One budget for each started [`START_POINTS_PER_TRACE_BUDGET`] start points.
+            let budgets = starts
+                .saturating_add(START_POINTS_PER_TRACE_BUDGET.saturating_sub(1))
+                .checked_div(START_POINTS_PER_TRACE_BUDGET)
+                .unwrap_or(1)
+                .max(1);
+            self.start_loop_trace_steps.saturating_mul(budgets)
         } else {
             u64::MAX
         };
