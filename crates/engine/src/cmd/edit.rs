@@ -14,13 +14,14 @@ use solidcraft_kernel::api::topology::TopoLoop;
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
 use crate::schema::edit::{
-    BrokenFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged,
-    TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams,
-    TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed,
-    TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved,
-    TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult,
-    TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams,
-    TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
+    BrokenFeature, FeatureInfo, FeatureInput, INSPECT_FEATURES_ALONE, InspectFeatures, Inspected, ListedFeature, OmittedField, PickNames,
+    SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams,
+    TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade,
+    TimelineGroupParams, TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams,
+    TimelineMoveToGroupParams, TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams,
+    TimelineRenameParams, TimelineRenameResult, TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany,
+    TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams,
+    TimelineUngrouped,
 };
 use crate::schema::select::{
     EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult,
@@ -256,7 +257,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values; \
          a fillet's and a chamfer's always give tangent_chain), pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
-         inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning",
+         inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning; \
+         or features: \"all\" (every feature, in timeline order) or [ids] (up to 10000; ids only, not names), without feature and group \
+         → document_id, revision (both as document.revision gives them, read in the same call), features: [what feature gives for each, plus component: \
+         its component's id, 0 for the root], missing: [the ids that name no feature]",
     ),
     CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).any_part().icon("select")
         .noundo()
@@ -1884,6 +1888,13 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
 
 fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.inspect";
+    if let Some(features) = p.get("features") {
+        if p.get("feature").is_some() || p.get("group").is_some() {
+            return Err(bad(cmd, INSPECT_FEATURES_ALONE));
+        }
+        let features = InspectFeatures::read(features).map_err(|e| bad(cmd, e))?;
+        return reply(cmd, TimelineInspectResult { inspected: inspect_features(s, &features)?, param_warnings: Vec::new() });
+    }
     if p.get("group").is_some() {
         let id = timeline_group_id(s, p, cmd)?;
         let group = s.doc.timeline_groups.iter().find(|group| group.id == id).ok_or_else(|| bad(cmd, "folder"))?;
@@ -1901,6 +1912,36 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let marker = s.doc.marker.unwrap_or(usize::MAX);
     let info = feature_info(s, &s.doc.features[i], i >= marker)?;
     reply(cmd, TimelineInspectResult { inspected: Inspected::Feature(Box::new(info)), param_warnings: Vec::new() })
+}
+
+/// `timeline.inspect {features}`: each feature asked for as the read of one gives it, with its
+/// component, and the design's revision, all from the design as it is now. An id that names no
+/// feature goes to `missing`. Each feature's place in the timeline is looked up once.
+fn inspect_features(s: &mut Session, features: &InspectFeatures) -> Result<Inspected> {
+    let revision = s.design_revision();
+    let s = &*s;
+    let in_order = s.doc.features.iter().enumerate();
+    let (found, missing): (Vec<(usize, &Feature)>, Vec<u64>) = match features {
+        InspectFeatures::All => (in_order.collect(), Vec::new()),
+        InspectFeatures::Ids(ids) => {
+            let by_id: std::collections::HashMap<u64, (usize, &Feature)> = in_order.map(|(i, f)| (f.id, (i, f))).collect();
+            let mut seen = std::collections::HashSet::new();
+            let (mut found, mut missing) = (Vec::new(), Vec::new());
+            for &id in ids.iter().filter(|id| seen.insert(**id)) {
+                match by_id.get(&id) {
+                    Some(&at) => found.push(at),
+                    None => missing.push(id),
+                }
+            }
+            (found, missing)
+        }
+    };
+    let marker = s.doc.marker.unwrap_or(usize::MAX);
+    let features = found
+        .into_iter()
+        .map(|(i, f)| Ok(ListedFeature { info: feature_info(s, f, i >= marker)?, component: f.component }))
+        .collect::<Result<_>>()?;
+    Ok(Inspected::Features { document_id: s.document_id.clone(), revision, features, missing })
 }
 
 /// Empties the payloads of `kind` that [`heavy_fields`] leaves out for their size, so that a
