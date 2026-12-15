@@ -722,6 +722,92 @@ fn a_feature_that_failed_before_the_run_refuses_it_only_when_the_run_changes_it(
     assert!(matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("`Walls`")), "{refused:?}");
 }
 
+/// Sketches, origin items, Isolate and locks changed inside a transaction land as they do from a
+/// script, on top of what the live session hid or showed meanwhile.
+#[test]
+fn a_transaction_keeps_the_sketches_origin_items_isolate_and_locks_it_changed() {
+    let design = || {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+        let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        (s, sketch)
+    };
+    let sketch = design().1;
+    let show = |visible: bool, items: Value| json!({"items": items, "visible": visible});
+    let isolate = json!({"items": ["Body1"], "visible": true, "isolate": true});
+    let cases = [
+        (vec![], show(false, json!([sketch]))),
+        (vec![show(false, json!([sketch]))], show(true, json!([sketch]))),
+        (vec![], show(false, json!(["XY"]))),
+        (vec![show(false, json!(["XY"]))], show(true, json!(["XY"]))),
+        (vec![], json!({"folder": "all", "visible": false})),
+        (vec![], isolate.clone()),
+        (vec![isolate], json!({"visible": true, "unisolate": true})),
+    ];
+    for (setup, params) in cases {
+        let mut direct = design().0;
+        let mut host = design_host(design().0);
+        for earlier in &setup {
+            direct.execute("browser.visibility", earlier).unwrap();
+            host.session.execute("browser.visibility", earlier).unwrap();
+        }
+        direct.execute("browser.visibility", &params).unwrap();
+        host.begin_transaction().unwrap();
+        host.run_command("browser.visibility", &params).unwrap();
+        host.commit_transaction().unwrap();
+        assert_eq!(host.session.visibility, direct.visibility, "{params}");
+    }
+
+    let mut host = design_host(design().0);
+    host.begin_transaction().unwrap();
+    host.run_command("browser.visibility", &show(false, json!([sketch]))).unwrap();
+    host.session.execute("browser.visibility", &show(false, json!(["XZ"]))).unwrap();
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.visibility.hidden_sketches, [sketch]);
+    assert_eq!(host.session.visibility.hidden_origin, ["XZ"]);
+
+    let mut host = design_host(design().0);
+    host.session.visibility.locked_bodies = vec!["Body1".into()];
+    host.begin_transaction().unwrap();
+    host.run_command("body.rename", &json!({"body": "Body1", "name": "Base"})).unwrap();
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.visibility.locked_bodies, ["Base"]);
+}
+
+/// What a computation hid or showed beside this session's own changes: a sketch the computation
+/// showed is not also hidden, and Isolate that this session ended stays ended after a rename.
+#[test]
+fn accepting_a_computation_keeps_sketch_flags_apart_and_a_live_unisolate() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    let mut computed = s.scratch();
+    computed.visibility.shown_sketches.push(7);
+    s.visibility.hidden_sketches.push(7);
+    s.accept_computed(computed).unwrap();
+    assert!(s.visibility.hidden_sketches.is_empty(), "{:?}", s.visibility);
+    assert_eq!(s.visibility.shown_sketches, [7]);
+
+    let isolate = json!({"items": ["Body1"], "visible": true, "isolate": true});
+    for unisolated in [false, true] {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+        s.execute("browser.visibility", &isolate).unwrap();
+        let mut computed = s.scratch();
+        computed.execute("body.rename", &json!({"body": "Body1", "name": "Base"})).unwrap();
+        if unisolated {
+            s.execute("browser.visibility", &json!({"visible": true, "unisolate": true})).unwrap();
+        }
+        s.accept_computed(computed).unwrap();
+        match &s.visibility.before_isolate {
+            None => assert!(unisolated),
+            Some(before) => assert!(before.shown_bodies.contains("Base"), "{before:?}"),
+        }
+    }
+}
+
 fn panel_host() -> SolidCraftHost {
     let package = Package {
         requested_limits: None,

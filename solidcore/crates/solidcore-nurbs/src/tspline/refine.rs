@@ -20,9 +20,11 @@
 
 use std::collections::BTreeMap;
 
-use super::TSpline;
 use super::mesh::{Grid, TMesh};
-use crate::bspline::{Dir, HPoint, SplineError, SplineResult, invalid, split_basis, split_knots};
+use super::TSpline;
+use super::{invalid, Dir, SplineError, SplineResult};
+use crate::parameter_line::{split_basis, split_knots};
+use cad_geom::bezier::HPoint;
 
 /// Most cuts in one refinement.
 const MAX_CUTS: usize = 1 << 12;
@@ -69,7 +71,10 @@ impl TSpline {
     /// t-extension; Scott et al. 2012).
     pub fn refine(&self, cuts: &[Cut]) -> SplineResult<TSpline> {
         if cuts.len() > MAX_CUTS {
-            return Err(SplineError::TooLarge(format!("{} cuts (at most {MAX_CUTS})", cuts.len())));
+            return Err(SplineError::TooLarge(format!(
+                "{} cuts (at most {MAX_CUTS})",
+                cuts.len()
+            )));
         }
         let mut g = self.mesh.grid.clone();
         let mut smap: Vec<usize> = (0..g.ns()).collect();
@@ -92,10 +97,15 @@ impl TSpline {
                 g = g.transposed();
             }
         }
-        let remap = |idx: &[usize], map: &[usize]| -> Vec<usize> { idx.iter().map(|&x| map.get(x).copied().unwrap_or(x)).collect() };
+        let remap = |idx: &[usize], map: &[usize]| -> Vec<usize> {
+            idx.iter()
+                .map(|&x| map.get(x).copied().unwrap_or(x))
+                .collect()
+        };
         let mut rec: BTreeMap<Key, HPoint> = BTreeMap::new();
         for (b, c) in self.blends.iter().zip(&self.ctrl) {
-            *rec.entry((remap(&b.s, &smap), remap(&b.t, &tmap))).or_insert(HPoint::ZERO) += *c;
+            *rec.entry((remap(&b.s, &smap), remap(&b.t, &tmap)))
+                .or_insert(HPoint::ZERO) += *c;
         }
         // Keep analysis-suitability (Scott et al. 2012): while an s-extension meets a
         // t-extension, carry the s-extension's T-junction across its face, then make the
@@ -113,7 +123,9 @@ impl TSpline {
         let mut seen = vec![false; ctrl.len()];
         for ((s, t), c) in &rec {
             let (ci, cj) = (centre(s), centre(t));
-            let k = mesh.vertex_at(ci, cj).ok_or_else(|| SplineError::Invalid("refinement left a blending function without a vertex".into()))?;
+            let k = mesh.vertex_at(ci, cj).ok_or_else(|| {
+                SplineError::Invalid("refinement left a blending function without a vertex".into())
+            })?;
             if let (Some(slot), Some(f)) = (ctrl.get_mut(k), seen.get_mut(k)) {
                 *slot += *c;
                 *f = true;
@@ -129,8 +141,12 @@ impl TSpline {
         // The records are the refined blending functions, one per vertex.
         for (s, t) in rec.keys() {
             let k = out.mesh.vertex_at(centre(s), centre(t));
-            if k.and_then(|k| out.blends.get(k)).is_none_or(|b| &b.s != s || &b.t != t) {
-                return Err(SplineError::Invalid("refinement did not converge to the refined mesh's blending functions".into()));
+            if k.and_then(|k| out.blends.get(k))
+                .is_none_or(|b| &b.s != s || &b.t != t)
+            {
+                return Err(SplineError::Invalid(
+                    "refinement did not converge to the refined mesh's blending functions".into(),
+                ));
             }
         }
         Ok(out)
@@ -139,7 +155,12 @@ impl TSpline {
 
 /// Carry a T-junction's missing edge across the face beyond it.
 fn extend_t_junction(g: &mut Grid, (i, j): (usize, usize)) {
-    let (l, r, d, u) = (i > 0 && g.h(i - 1, j), g.h(i, j), j > 0 && g.v(i, j - 1), g.v(i, j));
+    let (l, r, d, u) = (
+        i > 0 && g.h(i - 1, j),
+        g.h(i, j),
+        j > 0 && g.v(i, j - 1),
+        g.v(i, j),
+    );
     if !r {
         g.split_row_at(i, j);
     } else if !l {
@@ -158,7 +179,13 @@ fn centre(k: &[usize]) -> usize {
 
 /// Cut the column line `value` into every face it crosses between `range[0]` and `range[1]`,
 /// adding the column if needed.
-fn cut_column(g: &mut Grid, map: &mut [usize], value: f64, range: [f64; 2], dom: [f64; 2]) -> SplineResult<()> {
+fn cut_column(
+    g: &mut Grid,
+    map: &mut [usize],
+    value: f64,
+    range: [f64; 2],
+    dom: [f64; 2],
+) -> SplineResult<()> {
     let [a, b] = range;
     if !(value.is_finite() && a.is_finite() && b.is_finite()) {
         return invalid("a cut needs finite numbers");
@@ -169,16 +196,25 @@ fn cut_column(g: &mut Grid, map: &mut [usize], value: f64, range: [f64; 2], dom:
     if !(value > dom[0] && value < dom[1]) {
         return invalid(format!("the cut at {value} is not inside the domain"));
     }
-    let same: Vec<usize> = (0..g.ns()).filter(|&x| g.s.get(x) == Some(&value)).collect();
+    let same: Vec<usize> = (0..g.ns())
+        .filter(|&x| g.s.get(x) == Some(&value))
+        .collect();
     let (x, new) = match same.as_slice() {
         [] => {
-            let at = g.s.iter().position(|&k| k > value).unwrap_or(g.ns() - 1);
+            let at =
+                g.s.iter()
+                    .position(|&k| k > value)
+                    .unwrap_or_else(|| g.ns() - 1);
             g.insert_column(at, value)?;
             map.iter_mut().filter(|m| **m >= at).for_each(|m| *m += 1);
             (at, true)
         }
         [x] => (*x, false),
-        _ => return Err(SplineError::Unsupported(format!("cutting along the repeated knot {value}"))),
+        _ => {
+            return Err(SplineError::Unsupported(format!(
+                "cutting along the repeated knot {value}"
+            )))
+        }
     };
     let mut added = false;
     for y in 0..g.nt() - 1 {
@@ -186,7 +222,10 @@ fn cut_column(g: &mut Grid, map: &mut [usize], value: f64, range: [f64; 2], dom:
             continue;
         }
         let f = g.face_of_cell(x, y);
-        let (fa, fb) = (g.t.get(f.j0).copied().unwrap_or(0.0), g.t.get(f.j1).copied().unwrap_or(0.0));
+        let (fa, fb) = (
+            g.t.get(f.j0).copied().unwrap_or(0.0),
+            g.t.get(f.j1).copied().unwrap_or(0.0),
+        );
         // Faces overlapping the range, and faces of zero height inside it (so a cut from a
         // clamped domain end runs on through the zero-height frame to the boundary).
         if fb.min(b) - fa.max(a) > 0.0 || (fa == fb && fa >= a && fb <= b) {
@@ -205,7 +244,13 @@ fn close(g: &mut Grid, rec: &mut BTreeMap<Key, HPoint>, degree: [usize; 2]) -> S
     let mut steps = 0usize;
     let mut tick = |n: usize| -> SplineResult<()> {
         steps += n;
-        if steps > MAX_REFINE_STEPS { Err(SplineError::TooLarge("the refinement needs too much work".into())) } else { Ok(()) }
+        if steps > MAX_REFINE_STEPS {
+            Err(SplineError::TooLarge(
+                "the refinement needs too much work".into(),
+            ))
+        } else {
+            Ok(())
+        }
     };
     loop {
         // Violation 1 first (knot insertion into records), until none is left.
@@ -214,16 +259,16 @@ fn close(g: &mut Grid, rec: &mut BTreeMap<Key, HPoint>, degree: [usize; 2]) -> S
             tick(keys.len())?;
             let mut changed = false;
             for key in keys {
-                if let Some(Fix::Split(dir, k)) = check(g, &key, degree)
-                    && let Some(c) = rec.remove(&key)
-                {
-                    for (piece, f) in split(g, &key, dir, k)? {
-                        if f != 0.0 {
-                            *rec.entry(piece).or_insert(HPoint::ZERO) += c * f;
-                        }
+                let Some(Fix::Split(dir, k)) = check(g, &key, degree) else {
+                    continue;
+                };
+                let Some(c) = rec.remove(&key) else { continue };
+                for (piece, f) in split(g, &key, dir, k)? {
+                    if f != 0.0 {
+                        *rec.entry(piece).or_insert(HPoint::ZERO) += c * f;
                     }
-                    changed = true;
                 }
+                changed = true;
             }
             if !changed {
                 break;
@@ -300,10 +345,14 @@ fn split(g: &Grid, key: &Key, dir: Dir, k: usize) -> SplineResult<Vec<(Key, f64)
     let (idx, vals) = dir.pick((&key.0, &g.s), (&key.1, &g.t));
     let value = |x: usize| vals.get(x).copied().unwrap_or(0.0);
     let values: Vec<f64> = idx.iter().map(|&x| value(x)).collect();
-    let (c1, c2) = split_basis(&values, value(k)).ok_or_else(|| SplineError::Invalid("refinement inserted a knot outside a support".into()))?;
+    let (c1, c2) = split_basis(&values, value(k)).ok_or_else(|| {
+        SplineError::Invalid("refinement inserted a knot outside a support".into())
+    })?;
     let mut out = Vec::with_capacity(2);
     for (piece, c) in split_knots(idx, k).into_iter().zip([c1, c2]) {
-        let (Some(&lo), Some(&hi)) = (piece.first(), piece.last()) else { continue };
+        let (Some(&lo), Some(&hi)) = (piece.first(), piece.last()) else {
+            continue;
+        };
         if value(lo) == value(hi) {
             continue;
         }
