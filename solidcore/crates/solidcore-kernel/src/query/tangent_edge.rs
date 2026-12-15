@@ -3665,6 +3665,23 @@ pub fn tube_regularity(
     breaks.sort_by(f64::total_cmp);
     breaks.dedup();
     let sigma = Ivl::from(if outward { side } else { -side });
+    // a circle between two surfaces turned about its axis: the exact closed form
+    if let Some(pair) = pair.as_ref() {
+        if let Some(d_max) = circle_tube_limit(k, b, pair, &cn, sigma.mid(), &ivl)? {
+            // within the tolerance of the pinch the tube's two sides across the axis are
+            // within two tolerances of each other: left to the certificate (a refusal)
+            let margin = (1e-9 * d_max).max(b.tolerance());
+            if d < d_max - margin {
+                return Ok(TubeRegularity::Regular);
+            }
+            if d > d_max + margin {
+                // a radius the closed form itself takes as regular
+                return Ok(TubeRegularity::Folds {
+                    largest: Some(d_max - 2.0 * margin),
+                });
+            }
+        }
+    }
     let least = match tube_run(k, &cn, pair.as_ref(), sigma, d, false, &breaks)? {
         TubeRun::Regular => return Ok(TubeRegularity::Regular),
         TubeRun::Undecided => return Ok(TubeRegularity::NotCertified),
@@ -3690,6 +3707,142 @@ pub fn tube_regularity(
         }
     }
     Ok(TubeRegularity::Folds { largest })
+}
+
+/// The axis of the surface of `f` where it is turned about a line (a plane square to it, a
+/// cylinder, a cone, a sphere, a torus or any surface of revolution): a point of it and its unit direction. A plane gives
+/// its normal through its origin (any parallel line is an axis of it); `None` for any other surface.
+fn revolution_axis(b: &Brep, f: crate::topology::FaceId) -> Result<Option<(Vec3, Vec3, bool)>> {
+    let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let (o, a, plane) = match surface.kind() {
+        SurfaceKind::Plane(p) => (p.position().origin(), p.evaluate_normal(), true),
+        SurfaceKind::Cone(c) => (c.rev.position.origin(), c.rev.position.z_axis(), false),
+        SurfaceKind::Torus(t) => (t.base.position.origin(), t.base.position.z_axis(), false),
+        SurfaceKind::Sphere(s) => (s.base.position.origin(), s.base.position.z_axis(), false),
+        SurfaceKind::SurfOfRevolution(r) => (r.position.origin(), r.position.z_axis(), false),
+        _ => return Ok(None),
+    };
+    let len = a.length();
+    if !(len.is_finite() && len > 0.0) {
+        return Ok(None);
+    }
+    Ok(Some((o, a * (1.0 / len), plane)))
+}
+
+/// Not upstream (#13685's closed form): the radius past which the tube about the edge of `pair`
+/// folds, where the edge is an arc of a circle on two surfaces turned about the circle's axis
+/// (a plane square to it, a coaxial cylinder, cone, sphere or torus; not two planes): `None`
+/// otherwise. There every point of the edge is every other turned about the axis, the normals
+/// and the curvature vector with it, so `max over the arc of u . k` is one value all along it,
+/// read at the edge's middle. The curvature vector points at the axis with length `1 / rho`,
+/// `rho` the edge's distance from the axis, and `u . k = cos(theta) / rho`, `theta` the angle
+/// between `u` and the direction to the axis: the tube folds past `d_max = rho / max cos(theta)`
+/// (infinite where every `u` faces away from the axis, and `rho` where the arc holds the
+/// direction to it). The certificate bounds the edge's NURBS form by intervals, which leaves it
+/// short of this on a circle (2.818 proved of 3).
+fn circle_tube_limit(
+    k: &Kernel,
+    b: &Brep,
+    pair: &Pair,
+    cn: &NurbsCurve,
+    sigma: f64,
+    ivl: &crate::geom::extent1d::Extent1d,
+) -> Result<Option<f64>> {
+    if pair.a.definition.is_some() || pair.c.definition.is_some() {
+        return Ok(None);
+    }
+    let (Some(fa), Some(fc)) = (eu1::face(b, pair.a.eu)?, eu1::face(b, pair.c.eu)?) else {
+        return Ok(None);
+    };
+    let (Some(sa), Some(sc)) = (revolution_axis(b, fa)?, revolution_axis(b, fc)?) else {
+        return Ok(None);
+    };
+    // the axis: of the surface that is not a plane (two planes make a line, not a circle)
+    let ((o, a, _), other) = match (sa.2, sc.2) {
+        (true, true) => return Ok(None),
+        (true, false) => (sc, sa),
+        _ => (sa, sc),
+    };
+    let tol = b.tolerance().max(1e-12);
+    let parallel = a.cross(other.1).length() <= 1e-12;
+    let off = other.0 - o;
+    let on_axis = (off - a * off.dot(a)).length() <= tol;
+    // a plane's normal only needs to be along the axis; another surface's axis is the same line
+    if !parallel || (!other.2 && !on_axis) {
+        return Ok(None);
+    }
+    let s0 = ivl.evaluate(0.5);
+    k.check_cancelled(OP)?;
+    let Ok(ders) = curve_derivs_over(cn, Ivl::from(s0), 0, None) else {
+        return Ok(None);
+    };
+    let Some(p) = ders.first() else {
+        return Ok(None);
+    };
+    let at = Vec3::new(p.x.mid(), p.y.mid(), p.z.mid());
+    let rel = at - o;
+    let w = rel - a * rel.dot(a);
+    let rho = w.length();
+    if !(rho.is_finite() && rho > tol) {
+        return Ok(None);
+    }
+    let towards = w * (-1.0 / rho);
+    let (Ok(na), Ok(nc)) = (pair.a.f(Ivl::from(s0)), pair.c.f(Ivl::from(s0))) else {
+        return Ok(None);
+    };
+    let unit = |n: &I3| -> Option<Vec3> {
+        let v = Vec3::new(n[0].mid(), n[1].mid(), n[2].mid());
+        let l = v.length();
+        (l.is_finite() && l > 0.0).then(|| v * (sigma / l))
+    };
+    let (Some(ua), Some(uc)) = (unit(&na), unit(&nc)) else {
+        return Ok(None);
+    };
+    // both normals in the plane of the axis and the edge's point (the meridian), at angles
+    // from the direction to the axis
+    let e_r = towards * -1.0;
+    let angle = |u: Vec3| -> Option<f64> {
+        let off_plane = u.dot(a.cross(e_r)).abs();
+        (off_plane <= 1e-9).then(|| det::atan2(u.dot(a), u.dot(towards)))
+    };
+    let (Some(ta), Some(tc)) = (angle(ua), angle(uc)) else {
+        return Ok(None);
+    };
+    // the arc between them is the shorter way round (they are not opposite: the edge has a
+    // tube); it holds the direction to the axis (angle 0) where it runs through 0
+    let span = tc - ta;
+    let span = if span > core::f64::consts::PI {
+        span - 2.0 * core::f64::consts::PI
+    } else if span < -core::f64::consts::PI {
+        span + 2.0 * core::f64::consts::PI
+    } else {
+        span
+    };
+    if (span.abs() - core::f64::consts::PI).abs() <= 1e-9 {
+        return Ok(None);
+    }
+    let holds_axis = {
+        let (lo, hi) = if span >= 0.0 {
+            (ta, ta + span)
+        } else {
+            (ta + span, ta)
+        };
+        // some turn of angle 0 in [lo, hi]
+        let n = (lo / (2.0 * core::f64::consts::PI)).ceil();
+        n * 2.0 * core::f64::consts::PI <= hi
+    };
+    let max_cos = if holds_axis {
+        1.0
+    } else {
+        ua.dot(towards).max(uc.dot(towards))
+    };
+    Ok(Some(if max_cos > 0.0 {
+        rho / max_cos
+    } else {
+        f64::INFINITY
+    }))
 }
 
 /// Edge `e`'s curve as NURBS data (a line, a conic or a B-spline curve); `None` for a curve with
