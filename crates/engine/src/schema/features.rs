@@ -2420,7 +2420,7 @@ fn thread_extent_schema(_: &mut SchemaGenerator) -> Schema {
 /// catalogue's name for one; trimmed, any case), with the handler's message for a name it doesn't
 /// know. Blank text is left out, as the handler leaves it out; a value that isn't text, which the
 /// handler reads as left out, is refused.
-fn thread_series<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+pub(super) fn thread_series<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
         Value::String(s) if s.trim().is_empty() => Ok(None),

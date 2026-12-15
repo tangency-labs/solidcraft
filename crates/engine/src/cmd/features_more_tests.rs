@@ -9091,6 +9091,115 @@ fn a_hole_saved_while_its_run_on_read_every_body_says_it_came_out_differently() 
     opens_a_hole_saved_while_its_run_on_read_every_body("hole-run-on-every-body-before-31891.sc");
 }
 
+/// Boundary Fill of two overlapping boxes (40 and 20 long, 30 × 20) in a part moved 100 mm along
+/// x. The cells are picked where the boxes are shown: B alone is 30 × 30 × 20 = 18000 mm³, the
+/// overlap 6000 and T alone 6000, with the root or the part active, and after reopening.
+#[test]
+fn boundary_fill_reads_the_tools_of_a_moved_part_where_they_are_shown() {
+    for part_active in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 20, "corner": [30, 0, 0], "body_name": "T"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+        if part_active {
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+        }
+        run(
+            &mut s,
+            "solid.boundary_fill",
+            json!({"tools": ["B", "T"], "cells": [[135, 15, 10], [110, 15, 10], [145, 15, 10]], "remove_tools": true}),
+        );
+        let check = |s: &Session| {
+            let state = s.world_state().unwrap();
+            let mut got: Vec<(f64, f64, f64)> = state
+                .bodies
+                .iter()
+                .map(|b| {
+                    let bb = b.body.exact_bounds().unwrap();
+                    (bb.min.x, bb.max.x, solidcraft_kernel::measure(&b.body).unwrap().volume)
+                })
+                .collect();
+            got.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let want = [(100.0, 130.0, 18000.0), (130.0, 140.0, 6000.0), (140.0, 150.0, 6000.0)];
+            assert_eq!(got.len(), want.len(), "{part_active}: {got:?}");
+            for (g, w) in got.iter().zip(want) {
+                assert!((g.0 - w.0).abs() < 1e-6 && (g.1 - w.1).abs() < 1e-6 && (g.2 - w.2).abs() < 1e-3, "{part_active}: {got:?}");
+            }
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        // The part moves again: the fill goes with its tools.
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [0, 50, 0]}));
+        assert!((volume(&mut s) - 30000.0).abs() < 1e-3, "{part_active}: {}", volume(&mut s));
+        let state = s.world_state().unwrap();
+        for b in &state.bodies {
+            assert!((b.body.exact_bounds().unwrap().min.y - 50.0).abs() < 1e-6, "{part_active}: {}", b.name);
+        }
+    }
+}
+
+/// A plane tool is a place in the world: with the part moved 100 mm along x, a construction plane
+/// of the root at x = 110 cuts the box's 10 mm end off, a cell of 10 × 30 × 20 = 6000 mm³.
+#[test]
+fn boundary_fill_plane_cuts_the_tool_of_a_moved_part_where_it_is_shown() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 110, "name": "Cut"}));
+    run(&mut s, "solid.boundary_fill", json!({"tools": ["B"], "planes": ["Cut"], "cells": [[105, 15, 10]], "remove_tools": true}));
+    assert!((volume(&mut s) - 6000.0).abs() < 1e-3, "{}", volume(&mut s));
+    let state = s.world_state().unwrap();
+    let bounds = state.bodies[0].body.exact_bounds().unwrap();
+    assert!((bounds.min.x - 100.0).abs() < 1e-6 && (bounds.max.x - 110.0).abs() < 1e-6, "{bounds:?}");
+}
+
+/// Tools in two places: B in a part moved 100 mm along x, T in the root at x 130…150. The overlap
+/// is 10 × 30 × 20 = 6000 mm³ and cuts a 200 × 30 × 20 root block (from x = 0) down to 114000,
+/// whichever tool is listed first.
+#[test]
+fn boundary_fill_cuts_with_tools_placed_apart() {
+    for tools in [json!(["B", "T"]), json!(["T", "B"])] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 20, "corner": [130, 0, 0], "operation": "new_body", "body_name": "T"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 200, "width": 30, "height": 20, "corner": [0, 0, 0], "operation": "new_body", "body_name": "Block"}),
+        );
+        run(&mut s, "solid.boundary_fill", json!({"tools": tools, "cells": [[135, 15, 10]], "operation": "cut"}));
+        let state = s.world_state().unwrap();
+        // The cut takes the slab out of the block's middle, so the block is in two pieces.
+        let block: f64 =
+            state.bodies.iter().filter(|b| b.name.starts_with("Block")).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+        assert!((block - 114000.0).abs() < 1e-3, "{tools}: {block}");
+    }
+}
+
+/// The one tool given as a name, not a list, then Edit Feature on the fill that removed it: the
+/// cell is still picked where the box is shown, 100 mm along x, and fills its 24000 mm³.
+#[test]
+fn boundary_fill_edit_reads_the_cell_of_a_removed_tool() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+    let params = json!({"tools": "B", "cells": [[110, 15, 10]], "remove_tools": true});
+    let made = run(&mut s, "solid.boundary_fill", params.clone());
+    assert!((volume(&mut s) - 24000.0).abs() < 1e-3, "{}", volume(&mut s));
+    run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "solid.boundary_fill", "params": params}));
+    assert!((volume(&mut s) - 24000.0).abs() < 1e-3, "{}", volume(&mut s));
+}
+
 /// #21347: emboss on a face that reaches a pole, and on other freeform faces.
 mod dome_emboss {
     use cad_geom::det::DetMath;
