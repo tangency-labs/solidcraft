@@ -1,4 +1,4 @@
-//! Geometry on already-captured triangle coordinates, without mesh, body or
+//! Geometry on retained triangle coordinates and mesh-body facets, without B-rep or
 //! renderer state. Keep packed binary32 and captured binary64 arithmetic
 //! separate: accepting a new packed winding needs agreement between them.
 
@@ -24,9 +24,36 @@ pub fn largest_triangle_centroid(triangles: impl IntoIterator<Item = [Vec3; 3]>)
     triangles
         .into_iter()
         .max_by(|[a, b, c], [x, y, z]| {
-            ((*b - *a).cross(*c - *a).len()).total_cmp(&((*y - *x).cross(*z - *x).len()))
+            let left_area = (*b - *a).cross(*c - *a).len();
+            let right_area = (*y - *x).cross(*z - *x).len();
+            left_area.total_cmp(&right_area)
         })
         .map(|[a, b, c]| (a + b + c) / 3.0)
+}
+
+/// Interior point of a mesh-body facet: the centroid of its largest triangle.
+/// Invalid triangle indices are skipped; equal areas select the last triangle.
+/// This query is for mesh bodies, never for a B-rep's display tessellation.
+#[must_use]
+pub fn mesh_facet_inside(mesh: &cad_mesh::Mesh, facet: u32) -> Option<Vec3> {
+    largest_triangle_centroid(
+        mesh.triangles
+            .iter()
+            .zip(&mesh.tri_face)
+            .filter(|(_, face)| **face == facet)
+            .filter_map(|(triangle, _)| mesh.tri(triangle)),
+    )
+}
+
+/// Boundary polylines of a mesh-body facet in edge order, excluding seams.
+/// Missing seam flags mean non-seam edges; missing edge polylines are skipped.
+#[must_use]
+pub fn mesh_facet_edges(mesh: &cad_mesh::Mesh, facet: u32) -> Vec<Vec<Vec3>> {
+    mesh.face_edges(facet)
+        .into_iter()
+        .filter(|edge| !mesh.seams.get(*edge).copied().unwrap_or(false))
+        .filter_map(|edge| mesh.edges.get(edge).cloned())
+        .collect()
 }
 
 type Packed = [f32; 3];
@@ -161,6 +188,28 @@ mod tests {
             Some(centre + Vec3::Z)
         );
         assert_eq!(largest_triangle_centroid([]), None);
+    }
+
+    #[test]
+    fn mesh_facet_queries_keep_face_labels_and_skip_missing_data() {
+        let boundary = vec![Vec3::ZERO, Vec3::X];
+        let mesh = cad_mesh::Mesh {
+            positions: vec![Vec3::ZERO, Vec3::X * 3.0, Vec3::Y * 3.0, Vec3::Z],
+            triangles: vec![[0, 1, 3], [0, 1, 2], [0, 1, 99], [0, 1, 2]],
+            tri_face: vec![8, 7, 7],
+            edges: vec![boundary.clone(), vec![Vec3::Y], vec![Vec3::Z]],
+            edge_faces: vec![vec![7], vec![7], vec![8], vec![7]],
+            seams: vec![false, true],
+            ..Default::default()
+        };
+        // Facet 7 has one valid labelled triangle: (0,0,0), (3,0,0), (0,3,0).
+        // Its centroid is the coordinate sum divided by three, (1,1,0).
+        assert_eq!(mesh_facet_inside(&mesh, 7), Some(Vec3::new(1.0, 1.0, 0.0)));
+        assert_eq!(mesh_facet_inside(&mesh, 9), None);
+        assert_eq!(mesh_facet_edges(&mesh, 7), vec![boundary]);
+        assert_eq!(mesh_facet_edges(&mesh, 8), vec![vec![Vec3::Z]]);
+        assert!(mesh_facet_edges(&mesh, 9).is_empty());
+        assert_eq!(mesh_facet_inside(&cad_mesh::Mesh::default(), 7), None);
     }
 
     fn widen(p: Packed) -> Vec3 {

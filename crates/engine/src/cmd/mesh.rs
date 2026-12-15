@@ -564,10 +564,7 @@ pub(crate) fn facet_inside(b: &solidcraft_doc::ModelBody, facet: u32) -> Option<
     if !b.body.is_mesh() {
         return None;
     }
-    let m = b.mesh();
-    cad_geom::retained_triangle::largest_triangle_centroid(
-        m.triangles.iter().zip(&m.tri_face).filter(|(_, tf)| **tf == facet).filter_map(|(t, _)| m.tri(t)),
-    )
+    cad_geom::retained_triangle::mesh_facet_inside(b.mesh(), facet)
 }
 
 /// The polylines of facet `facet`'s edges of the mesh body `b`, seams left out. Empty for a B-rep
@@ -576,8 +573,7 @@ pub(crate) fn facet_edges(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<Vec<
     if !b.body.is_mesh() {
         return Vec::new();
     }
-    let m = b.mesh();
-    m.face_edges(facet).into_iter().filter(|e| !m.seams.get(*e).copied().unwrap_or(false)).filter_map(|e| m.edges.get(e).cloned()).collect()
+    cad_geom::retained_triangle::mesh_facet_edges(b.mesh(), facet)
 }
 
 /// The distance from `p` to the triangle abc (to its nearest side for a degenerate one: infinite).
