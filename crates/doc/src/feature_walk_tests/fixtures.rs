@@ -292,6 +292,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "kind": "partial_overlap", "overlap": "corner.overlap", "gap": "corner.gap"}),
         ),
         ("sheet_hem", json!({"type": "sheet_hem", "edges": [o], "length": "hem.length", "gap": "hem.gap"})),
+        ("sheet_bend_markers", json!({"type": "sheet_bend_markers", "body": "B", "diameter": "bend_markers.diameter", "both_ends": true})),
         (
             "sheet_perforate",
             json!({

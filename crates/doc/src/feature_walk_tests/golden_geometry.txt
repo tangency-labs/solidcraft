@@ -193,6 +193,7 @@ sheet_flange_with_corners
 sheet_corner_join
 sheet_hem
   moves: edges[0][0], edges[0][1], edges[0][2]
+sheet_bend_markers
 sheet_perforate
   profiles: 1 all
 sheet_fold

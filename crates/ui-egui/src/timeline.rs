@@ -494,6 +494,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::ReplaceFace { .. } => "replace_face",
         FeatureKind::Align { .. } => "align",
         FeatureKind::Coil { .. } => "coil",
+        FeatureKind::SheetBendMarkers { .. } => "bend_markers",
         FeatureKind::SheetPerforate { .. } => "perforate",
         FeatureKind::CellGrid { .. } => "perforate",
         FeatureKind::ShaftSpline { .. } => "shaft_spline",

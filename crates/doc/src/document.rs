@@ -3184,6 +3184,13 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
     },
+    /// Circular through-notches at the exterior ends of the current sheet bends.
+    SheetBendMarkers {
+        body: BodyName,
+        #[walk(length = "Diameter")]
+        diameter: Expr,
+        both_ends: bool,
+    },
     /// A perforation field (#732): round holes of `diameter` on a staggered (60°) or square grid of `pitch` over the
     /// whole flat sheet, or inside the closed profiles of `sketch` when it is given, kept `margin` (default: the
     /// diameter) clear of its edges, cut-outs, bend zones and the outline. Stored like a cosmetic thread: the holes go
@@ -5581,6 +5588,7 @@ impl FeatureKind {
                 | FeatureKind::SheetFlange { .. }
                 | FeatureKind::SheetCornerJoin { .. }
                 | FeatureKind::SheetHem { .. }
+                | FeatureKind::SheetBendMarkers { .. }
                 | FeatureKind::SheetPerforate { .. }
                 | FeatureKind::SheetFold { .. }
                 | FeatureKind::SheetPath { .. }
@@ -5676,6 +5684,7 @@ impl FeatureKind {
             FeatureKind::SheetFlange { .. } => "EdgeFlangeFeature",
             FeatureKind::SheetCornerJoin { .. } => "CornerJoinFeature",
             FeatureKind::SheetHem { .. } => "HemFeature",
+            FeatureKind::SheetBendMarkers { .. } => "BendMarkersFeature",
             FeatureKind::SheetPerforate { .. } => "PerforateFeature",
             FeatureKind::SheetFold { .. } => "FoldFeature",
             FeatureKind::SheetPath { .. } => "PathFlangeFeature",
@@ -5788,6 +5797,7 @@ impl FeatureKind {
             FeatureKind::SheetFlange { .. } => "sheet_flange",
             FeatureKind::SheetCornerJoin { .. } => "sheet_corner_join",
             FeatureKind::SheetHem { .. } => "sheet_hem",
+            FeatureKind::SheetBendMarkers { .. } => "sheet_bend_markers",
             FeatureKind::SheetPerforate { .. } => "sheet_perforate",
             FeatureKind::SheetFold { .. } => "sheet_fold",
             FeatureKind::SheetPath { .. } => "sheet_path",
@@ -5901,6 +5911,7 @@ impl FeatureKind {
             "EdgeFlangeFeature" => "sheet_flange",
             "CornerJoinFeature" => "sheet_corner_join",
             "HemFeature" => "sheet_hem",
+            "BendMarkersFeature" => "sheet_bend_markers",
             "PerforateFeature" => "sheet_perforate",
             "FoldFeature" => "sheet_fold",
             "PathFlangeFeature" => "sheet_path",
@@ -6025,6 +6036,7 @@ impl FeatureKind {
             FeatureKind::SheetFlange { .. } => DefaultFeatureKind::EdgeFlange,
             FeatureKind::SheetCornerJoin { .. } => DefaultFeatureKind::CornerJoin,
             FeatureKind::SheetHem { .. } => DefaultFeatureKind::Hem,
+            FeatureKind::SheetBendMarkers { .. } => DefaultFeatureKind::BendMarkers,
             FeatureKind::SheetPerforate { .. } => DefaultFeatureKind::Perforate,
             FeatureKind::SheetFold { .. } => DefaultFeatureKind::Fold,
             FeatureKind::SheetPath { .. } => DefaultFeatureKind::PathFlange,
@@ -6180,6 +6192,7 @@ define_default_feature_kinds!(
     EdgeFlange => ("EdgeFlange", "feature_name.EdgeFlange", None),
     CornerJoin => ("CornerJoin", "feature_name.CornerJoin", Some("cmd.sheet.corner_join")),
     Hem => ("Hem", "feature_name.Hem", Some("cmd.sheet_hem")),
+    BendMarkers => ("BendMarkers", "feature_name.BendMarkers", Some("cmd.sheet_bend_markers")),
     Perforate => ("Perforate", "feature_name.Perforate", Some("cmd.sheet_perforate")),
     Fold => ("Fold", "feature_name.Fold", Some("cmd.sheet_fold")),
     PathFlange => ("PathFlange", "feature_name.PathFlange", Some("cmd.sheet_path_flange")),

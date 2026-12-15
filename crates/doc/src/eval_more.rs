@@ -2369,6 +2369,20 @@ pub(super) fn sheet_eval(
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetPath { edge, body, .. } => Err(no_free_edge(st, body, Some(edge.0))),
+        FeatureKind::SheetBendMarkers { body, diameter, both_ends } => {
+            let i = st
+                .surface_sheets
+                .iter()
+                .position(|s| &s.body == body)
+                .ok_or_else(|| DocError::Invalid(format!("body {body:?} is not a sheet metal body")))?;
+            let radius = val(vals, diameter, Kind::Length)? * 0.5;
+            let sheet = &mut st.surface_sheets[i];
+            let skipped = sheet.add_bend_markers(radius, *both_ends)?;
+            if skipped != 0 {
+                append_warning(warning, format!("{skipped} bend ends do not reach the exterior perimeter"));
+            }
+            rebuild_surface_sheet(st, i)
+        }
         FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body, sketch, profiles, cut } => {
             // Without a body name the field goes on the newest sheet.
             let i = match body {

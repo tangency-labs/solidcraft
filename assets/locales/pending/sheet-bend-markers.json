@@ -1,0 +1,56 @@
+{
+  "ar": {
+    "cmd.sheet_bend_markers": "علامات الثني",
+    "help.sheet.bend_markers": "اقطع شقوقًا دائرية عند النهايات الخارجية لخطوط الثني في الصفيحة. استخدمها لمحاذاة الصفيحة المسطحة على مكبس الثني.",
+    "ui.bend_markers_both_ends": "كلا الطرفين",
+    "ui.bend_markers_title": "علامات الثني"
+  },
+  "de": {
+    "cmd.sheet_bend_markers": "Biegemarkierungen",
+    "help.sheet.bend_markers": "Schneidet runde Kerben an den äußeren Enden der Biegelinien. Damit richten Sie den Blechzuschnitt an der Abkantpresse aus.",
+    "ui.bend_markers_both_ends": "Beide Enden",
+    "ui.bend_markers_title": "Biegemarkierungen"
+  },
+  "en": {
+    "cmd.sheet_bend_markers": "Bend Markers",
+    "help.sheet.bend_markers": "Cut circular notches at the exterior ends of the sheet's bends. Use them to align the blank at the press brake.",
+    "ui.bend_markers_both_ends": "Both ends",
+    "ui.bend_markers_title": "Bend Markers"
+  },
+  "fr": {
+    "cmd.sheet_bend_markers": "Repères de pliage",
+    "help.sheet.bend_markers": "Découpez des encoches circulaires aux extrémités extérieures des plis de la tôle. Elles servent à aligner le flan sur la presse plieuse.",
+    "ui.bend_markers_both_ends": "Les deux extrémités",
+    "ui.bend_markers_title": "Repères de pliage"
+  },
+  "he": {
+    "cmd.sheet_bend_markers": "סימוני כיפוף",
+    "help.sheet.bend_markers": "יוצר מגרעות עגולות בקצוות החיצוניים של קווי הכיפוף בפח. המגרעות משמשות ליישור הפח השטוח במכונת הכיפוף.",
+    "ui.bend_markers_both_ends": "שני הקצוות",
+    "ui.bend_markers_title": "סימוני כיפוף"
+  },
+  "ja": {
+    "cmd.sheet_bend_markers": "曲げマーカー",
+    "help.sheet.bend_markers": "板金の曲げ線が外周と交わる端に円形の切り欠きを作ります。プレスブレーキで板材を位置合わせするために使います。",
+    "ui.bend_markers_both_ends": "両端",
+    "ui.bend_markers_title": "曲げマーカー"
+  },
+  "ko": {
+    "cmd.sheet_bend_markers": "굽힘 마커",
+    "help.sheet.bend_markers": "판금의 굽힘선이 외곽과 만나는 끝에 원형 노치를 냅니다. 프레스 브레이크에서 평판을 정렬할 때 사용합니다.",
+    "ui.bend_markers_both_ends": "양쪽 끝",
+    "ui.bend_markers_title": "굽힘 마커"
+  },
+  "vi": {
+    "cmd.sheet_bend_markers": "Dấu định vị đường uốn",
+    "help.sheet.bend_markers": "Cắt các rãnh khuyết tròn tại các đầu đường uốn trên mép tấm. Dùng các dấu này để căn chỉnh phôi trên máy chấn.",
+    "ui.bend_markers_both_ends": "Cả hai đầu",
+    "ui.bend_markers_title": "Dấu định vị đường uốn"
+  },
+  "zh": {
+    "cmd.sheet_bend_markers": "折弯标记",
+    "help.sheet.bend_markers": "在板料折弯线与外轮廓相交的端部切出圆形缺口。用这些缺口在折弯机上对齐板料。",
+    "ui.bend_markers_both_ends": "两端",
+    "ui.bend_markers_title": "折弯标记"
+  }
+}

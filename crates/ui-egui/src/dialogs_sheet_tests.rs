@@ -2665,6 +2665,39 @@ fn inch_sheet_rule_edit_preserves_stored_lengths_and_dimensionless_k_factor() {
 }
 
 #[test]
+fn bend_markers_toolbar_creates_one_feature_and_restores_the_edit_dialog() {
+    let mut app = plate(crate::ui_kit::LayoutMode::Docked);
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    app.run("sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20})).unwrap();
+    let body = app.session.model.state().surface_sheets[0].body.clone();
+    app.session.selection = vec![Sel::Body { name: body.clone() }];
+    let before = app.session.doc.features.len();
+
+    app.start("sheet.bend_markers");
+    let dialog = app.dialog.as_mut().expect("Bend Markers opens a dialog");
+    let Kind::Sheet(Sm::BendMarkers { diameter, both_ends }) = &mut dialog.kind else { panic!("wrong dialog") };
+    assert_eq!(diameter, "2 mm");
+    assert!(*both_ends);
+    *diameter = "3 mm".into();
+    *both_ends = false;
+
+    let commands = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].0, "sheet.bend_markers");
+    assert_eq!(commands[0].1["body"], body);
+    run_all(&mut app, commands);
+    assert_eq!(app.session.doc.features.len(), before + 1);
+
+    let feature = app.session.doc.features.last().unwrap().id;
+    let dialog = edit_dialog(&app, feature, None).expect("Bend Markers can be edited");
+    let commands = apply_commands(&app, &dialog).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    let params = &commands[0].1["params"];
+    assert_eq!(params["body"], body);
+    assert_eq!(params["diameter"], "3 mm");
+    assert_eq!(params["both_ends"], false);
+}
+
+#[test]
 fn perforate_toolbar_opens_without_running_empty_parameters() {
     for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
         let mut app = plate(mode);

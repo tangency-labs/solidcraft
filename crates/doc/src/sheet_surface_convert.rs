@@ -5840,6 +5840,101 @@ impl SurfaceSheet {
         Ok(())
     }
 
+    /// Keep the notches as cuts in the developed sheet, anchored to each bend's first panel.
+    /// Rebuilding the sheet maps those same cuts to its folded faces.
+    pub(crate) fn add_bend_markers(&mut self, radius: f64, both_ends: bool) -> Result<usize> {
+        const TOL: f64 = 1e-6;
+        if !radius.is_finite() || radius <= TOL {
+            return err("bend marker diameter must be greater than 0.000002 mm");
+        }
+        self.flat_matches_body()?;
+        let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+        let info = self.bend_infos();
+        let mut cuts = Vec::new();
+        let mut centers: Vec<Vec2> = Vec::new();
+        let mut skipped = 0;
+        let mut spans = info.chunk_by(|a, b| a.index == b.index).peekable();
+        for (index, bend) in self.bends.iter().enumerate() {
+            let number = index + 1;
+            let Some(stretches) = spans.next_if(|group| group.first().is_some_and(|b| b.index == number)) else { continue };
+            let (Some(first), Some(last)) = (stretches.first(), stretches.last()) else { continue };
+            let delta = bend.end - bend.start;
+            let direction = delta / delta.len();
+            let joint = self.sheet.joints.get(bend.joint).ok_or_else(|| DocError::Invalid(format!("bend {number} has no joint")))?;
+            let panel = joint.a.panel;
+            let back = dev
+                .placements
+                .get(panel)
+                .copied()
+                .flatten()
+                .ok_or_else(|| DocError::Invalid(format!("bend {number} has no panel placement")))?
+                .inverse();
+            for end in [first.start, last.end] {
+                let probe = [Seg2::Line { a: end - direction * TOL, b: end + direction * TOL }];
+                let mut hits = self.regions.iter().enumerate().flat_map(|(i, region)| {
+                    solidcraft_feature_sheet_metal::crossings(&probe, &region.outer.segs).into_iter().map(move |hit| (i, hit.4))
+                });
+                let Some((outer, center)) = hits.next() else {
+                    skipped += 1;
+                    continue;
+                };
+                if hits.any(|(i, p)| i != outer || p.dist(center) > TOL) {
+                    return err(format!("bend {number} has an ambiguous exterior end"));
+                }
+                let region = &self.regions[outer];
+                if self.regions.iter().enumerate().any(|(i, r)| i != outer && r.outer.contains(center)) {
+                    skipped += 1;
+                    continue;
+                }
+                let (a, b) = (end - direction * TOL * 2.0, end + direction * TOL * 2.0);
+                if crate::sheet_surface_cuts::region_holds(region, a) == crate::sheet_surface_cuts::region_holds(region, b) {
+                    return err(format!("bend {number} does not cross its exterior edge"));
+                }
+                if centers.iter().any(|p| p.dist(center) <= TOL) {
+                    if !both_ends {
+                        break;
+                    }
+                    continue;
+                }
+                if centers.iter().any(|p| p.dist(center) <= 2.0 * radius + TOL) {
+                    return err(format!("bend {number} has overlapping bend markers"));
+                }
+                let disk = Loop2::circle(center, radius);
+                let crossings = |lp: &Loop2| solidcraft_feature_sheet_metal::crossings(&disk.segs, &lp.segs);
+                let touches = |lp: &Loop2| {
+                    lp.contains(center) || lp.segs.first().is_some_and(|seg| seg.mid().dist(center) <= radius + TOL) || !crossings(lp).is_empty()
+                };
+                let mut rim_hits: Vec<Vec2> = Vec::new();
+                for hit in crossings(&region.outer) {
+                    if rim_hits.iter().all(|p| p.dist(hit.4) > TOL) {
+                        rim_hits.push(hit.4);
+                    }
+                }
+                if rim_hits.len() != 2
+                    || self.regions.iter().enumerate().any(|(i, r)| (i != outer && touches(&r.outer)) || r.holes.iter().any(touches))
+                    || self.slits.iter().any(|&[a, b]| {
+                        a.dist(center) <= radius + TOL
+                            || b.dist(center) <= radius + TOL
+                            || !solidcraft_feature_sheet_metal::crossings(&disk.segs, &[Seg2::Line { a, b }]).is_empty()
+                    })
+                {
+                    return err(format!("bend {number} notch intersects other cutting geometry"));
+                }
+                let disk = Region2 { outer: disk, holes: Vec::new() };
+                cuts.push(solidcraft_feature_sheet_metal::Cut { panel, region: back.region(&disk) });
+                centers.push(center);
+                if !both_ends {
+                    break;
+                }
+            }
+        }
+        if cuts.is_empty() {
+            return err("no bend ends reach the exterior perimeter");
+        }
+        self.sheet.cuts.extend(cuts);
+        Ok(skipped)
+    }
+
     /// The bends of the flat as the sheet tools list them, numbered from 1. A bend is listed
     /// where its center line has material that bends: one entry for each stretch the reliefs,
     /// cut-outs and tabs leave of it, all with the bend's number, and none for a bend they take

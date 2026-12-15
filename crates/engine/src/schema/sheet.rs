@@ -772,6 +772,23 @@ pub struct HardwareInfo {
     pub min_edge_distance: f64,
 }
 
+/// Add circular through-notches at the exterior ends of the sheet's bends.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BendMarkersParams {
+    /// The sheet metal body. Default: the newest sheet.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Diameter as a positive length expression. Default: 2 mm.
+    #[serde(default)]
+    pub diameter: Option<LengthExpr>,
+    /// Default: true. False takes the first eligible end in bend direction.
+    #[serde(default)]
+    pub both_ends: Option<bool>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
 /// Add a field of round perforations over a whole flat sheet, or inside a sketch's outline: holes
 /// in the flat pattern, the DXF (layer PERFORATION) and the measured volume, and with `cut: model`
 /// in the solid too. `participants` changes nothing.

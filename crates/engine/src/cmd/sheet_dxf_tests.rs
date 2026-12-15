@@ -2155,3 +2155,46 @@ fn a_sheet_with_press_in_hardware_exports_only_the_sheet_and_its_holes() {
     assert!(!with_step.is_empty());
     assert_eq!(with_step, plain_step);
 }
+
+#[test]
+fn bend_markers_follow_a_bend_and_suppress_as_one_feature() {
+    let mut s = plate_in(sheet_of_2mm(), &[]);
+    run(&mut s, "parameters.change", json!({"name": "WallAngle", "expression": "90 deg"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": "WallAngle"}));
+    let options = json!({"bend_lines": false});
+    let blank = export(&mut s, options.clone());
+    let uncut = run(&mut s, "inspect.measure", json!({}));
+    let marker = run(&mut s, "sheet.bend_markers", json!({}));
+    let feature = marker["feature"].clone();
+    let arcs = |dxf: &str, radius: f64| {
+        let mut centers = Vec::<Vec2>::new();
+        for Entity(_, shape, layer, ..) in entities(dxf) {
+            if let DxfShape::Arc { c, r, .. } = shape {
+                assert_eq!(layer, "OUTLINE");
+                assert!((r - radius).abs() < 1e-6);
+                if centers.iter().all(|p| p.dist(c) > 1e-6) {
+                    centers.push(c);
+                }
+            }
+        }
+        centers
+    };
+    let marked = export(&mut s, options.clone());
+    let before = arcs(&marked, 1.0);
+    assert_eq!(before.len(), 2);
+    let cut = run(&mut s, "inspect.measure", json!({}));
+    assert!(cut["total"]["volume_mm3"].as_f64().unwrap() < uncut["total"]["volume_mm3"].as_f64().unwrap());
+
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+    assert_eq!(export(&mut s, options.clone()), blank);
+    assert_eq!(run(&mut s, "inspect.measure", json!({}))["total"], uncut["total"]);
+
+    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+    run(&mut s, "parameters.change", json!({"name": "WallAngle", "expression": "70 deg"}));
+    let moved = arcs(&export(&mut s, options.clone()), 1.0);
+    assert_eq!(moved.len(), 2);
+    assert!(moved.iter().all(|c| before.iter().all(|p| p.dist(*c) > 0.01)));
+
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"diameter": "3 mm", "both_ends": false}}));
+    assert_eq!(arcs(&export(&mut s, options), 1.5).len(), 1);
+}

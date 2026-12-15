@@ -19,8 +19,8 @@ use super::features::{add_feature, built_length, check_expr, default_extrude_pro
 use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::sheet::{
-    BeadParams, BendTableFormat, BendTableParams, BendTableResult, ConvertParams, CornerJoinParams, DxfFile, ExportDxfParams, ExportDxfResult,
-    FlangeParams, FlatCircle, FlatHardware, FlatPatternParams, FlatPatternResult, FlatSegment, FlatShape, FoldParams, HardwareInfo,
+    BeadParams, BendMarkersParams, BendTableFormat, BendTableParams, BendTableResult, ConvertParams, CornerJoinParams, DxfFile, ExportDxfParams,
+    ExportDxfResult, FlangeParams, FlatCircle, FlatHardware, FlatPatternParams, FlatPatternResult, FlatSegment, FlatShape, FoldParams, HardwareInfo,
     HardwareKindParam, HardwareParams, HardwareResult, HemParams, JogParams, LibraryRule, LibrarySource, ListedRule, ManageRulesParams,
     ManageRulesResult, MeasureBodyParams, PathFlangeParams, PerforateParams, RecognizeParams, RuleFeatureError, RuleLibraryParams, RuleLibraryResult,
     RuleReply, RulesParams, RulesResult, SheetBodyMeasure, TabParams, UnfoldParams,
@@ -30,6 +30,7 @@ use crate::{EngineError, Result, Session};
 
 const FLANGE_CONTRACT: TypedContract<FlangeParams> = TypedContract::new();
 const CORNER_JOIN_CONTRACT: TypedContract<CornerJoinParams> = TypedContract::new();
+const BEND_MARKERS_CONTRACT: TypedContract<BendMarkersParams> = TypedContract::new();
 const PERFORATE_CONTRACT: TypedContract<PerforateParams> = TypedContract::new();
 const HARDWARE_CONTRACT: TypedContract<HardwareParams> = TypedContract::new();
 const HEM_CONTRACT: TypedContract<HemParams> = TypedContract::new();
@@ -117,6 +118,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "covering, covered: central edge names <face>|<face>, e.g. F3:bend.inner:F2:side:l1|F3:bottom:F2:side:l1; kind?: butt (default), partial_overlap or full_overlap; \
              overlap: length expression for partial_overlap only; gap?: length expression (default: sheet rule); body?: sheet body; name?",
         ),
+    CommandSpec::new("sheet.bend_markers", "Bend Markers", crate::checked!("sheet.bend_markers", bend_markers)).begins_edit()
+        .at("SHEET METAL", "CREATE")
+        .icon("bend_markers")
+        .contract(&BEND_MARKERS_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params("body? (default: newest sheet), diameter?: positive length expression (default: 2 mm), both_ends?: bool (default: true). Adds one editable feature with through-notches on the outside perimeter at bend centerline ends."),
     CommandSpec::new("sheet.perforate", "Perforate", crate::checked!("sheet.perforate", perforate)).begins_edit()
         .at("SHEET METAL", "CREATE")
         .icon("perforate")
@@ -1043,6 +1050,15 @@ pub(crate) fn perforation_pattern(t: &str) -> std::result::Result<&str, &'static
         "staggered" | "square" => Ok(t),
         _ => Err("`pattern` is \"staggered\" (60°, default) or \"square\""),
     }
+}
+
+fn bend_markers(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sheet.bend_markers";
+    let diameter = expr(p, "diameter").unwrap_or_else(|| "2 mm".into());
+    check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
+    let body = BodyName::from(surfaces_of(s, p, cmd)?.body);
+    let both_ends = bool_(p, "both_ends").unwrap_or(true);
+    add_feature(s, p, FeatureKind::SheetBendMarkers { body, diameter, both_ends })
 }
 
 /// A perforation's `cut`.

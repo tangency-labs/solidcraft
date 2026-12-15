@@ -386,6 +386,11 @@ pub(crate) fn flange_corner_sources(before: &ModelState, after: &ModelState, edi
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
     pub enum Sm {
+        BendMarkers("sheet.bend_markers", "ui.bend_markers_title", [("Body (last if none)", BODIES | FACES, false)],
+            FeatureKind::SheetBendMarkers { diameter, both_ends, .. }) {
+            diameter: String = "2 mm".into() => diameter.to_string(),
+            both_ends: bool = true => *both_ends,
+        } => json!({"diameter": diameter, "both_ends": both_ends});
         Perforate("sheet.perforate", "ui.perforate_title", [("Body (last if none)", BODIES | FACES, false)],
             FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, cut, .. }) {
             diameter: String = "3 mm".into() => diameter.to_string(),
@@ -1498,6 +1503,15 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
             }
         }
         Sm::Flange { .. } => {} // The shared tool body emits the complete Flange declaration.
+        Sm::BendMarkers { diameter, both_ends } => {
+            enter |= render(
+                host,
+                [
+                    Field::expr("bend_marker_diameter", "ui.diameter", diameter, ""),
+                    Field::toggle("bend_marker_both_ends", "ui.bend_markers_both_ends", both_ends),
+                ],
+            );
+        }
         Sm::Perforate { diameter, pitch, margin, pattern, cut } => {
             enter |= render(
                 host,
@@ -2584,6 +2598,15 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                 None => return Err("select the tab's profile: a closed sketch on a flat face of the sheet".into()),
             }
         }
+        Sm::BendMarkers { .. } => {
+            let mut p = json!({});
+            match items(inputs, 0).first() {
+                Some(Sel::Body { name }) => p["body"] = json!(name),
+                Some(Sel::Face { body, .. }) => p["body"] = json!(body),
+                _ => {}
+            }
+            ("sheet.bend_markers", p)
+        }
         Sm::Perforate { margin, cut, .. } => {
             let mut p = json!({});
             put(&mut p, &[("margin", margin)]);
@@ -2989,6 +3012,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             }
             return Some((Kind::Sheet(Sm::simple_restore(kind)?), ins, extra));
         }
+        FeatureKind::SheetBendMarkers { body, .. } => (Sm::simple_restore(kind)?, vec![Sel::Body { name: body.to_string() }]),
         FeatureKind::SheetPerforate { body, .. } => (Sm::simple_restore(kind)?, body.iter().map(|n| Sel::Body { name: n.to_string() }).collect()),
         FeatureKind::SheetJog { sketch, curve, a, b, fixed, stays, body, .. } => {
             if let Some(bd) = body {
@@ -3081,6 +3105,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
     let id = match &k {
         Sm::Flange { .. } => "sheet.flange",
         Sm::Hem { .. } => "sheet.hem",
+        Sm::BendMarkers { .. } => "sheet.bend_markers",
         Sm::Perforate { .. } => "sheet.perforate",
         Sm::Unfold { refold: false } => "sheet.unfold",
         Sm::Unfold { .. } => "sheet.refold",

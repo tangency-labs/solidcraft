@@ -196,6 +196,7 @@ pub const DOCUMENTED: &[&str] = &[
     "pulley.insert",
     "scan.align",
     "shaft_spline.insert",
+    "sheet.bend_markers",
     "sheet.convert",
     "sheet.corner_join",
     "sheet.export_bend_table",

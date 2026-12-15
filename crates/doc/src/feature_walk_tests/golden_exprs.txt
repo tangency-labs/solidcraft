@@ -539,6 +539,10 @@ sheet_hem
     Length = hem.length (Length)
     Gap = hem.gap (Length)
   expressions: hem.length, hem.gap
+sheet_bend_markers
+  inputs:
+    Diameter = bend_markers.diameter (Length)
+  expressions: bend_markers.diameter
 sheet_perforate
   inputs:
     Diameter = perforate.diameter (Length)

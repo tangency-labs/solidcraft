@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Bend Markers</title>
+  <path d="M3.00 28.00L35.78 46.92L35.78 50.56L3.00 31.64Z" fill="#b8c3cf" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M35.78 46.92L43.72 42.33C40.83 40.66 40.57 38.10 43.15 36.61C45.72 35.13 50.16 35.27 53.06 36.95L61.00 32.36L61.00 36.00L53.06 40.59C50.16 38.91 45.72 38.77 43.15 40.25C40.57 41.74 40.83 44.30 43.72 45.97L35.78 50.56Z" fill="#8e9faf" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M3.00 28.00L35.78 46.92L43.72 42.33C40.83 40.66 40.57 38.10 43.15 36.61C45.72 35.13 50.16 35.27 53.06 36.95L61.00 32.36L28.22 13.44L20.28 18.03C23.17 19.70 23.43 22.26 20.85 23.75C18.28 25.23 13.84 25.09 10.94 23.41Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M22.82 24.88L25.12 26.21M30.69 29.42L32.98 30.75M38.56 33.96L40.85 35.29" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
