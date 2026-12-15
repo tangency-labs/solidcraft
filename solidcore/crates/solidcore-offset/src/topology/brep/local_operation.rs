@@ -68,7 +68,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
 use crate::mass::enclosure::VolumeSign;
-use crate::math::{Point3, Vec3, EFF_ZERO};
+use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
@@ -1962,17 +1962,50 @@ pub(crate) struct Meridian {
 }
 
 impl Meridian {
+    /// Angular tolerance (sine of the axis tilt) for coaxial surfaces over `faces` about
+    /// `origin`: `tolerance / reach`, where `reach` is the farthest vertex of `faces` from
+    /// `origin`, capped at [`EFF_ZERO_SQRT`] so tiny faces still require parallel axes and
+    /// floored at [`EFF_ZERO`] so exact coaxial faces always match.
+    ///
+    /// Far from the origin, fitted analytic frames (such as a short chamfer cone or a small
+    /// plane) carry coordinate-ULP tilt `O(ulp(|origin|) / extent)` that exceeds [`EFF_ZERO`]
+    /// while remaining well within `tolerance` across the faces' own reach (`solidcraft#32347`).
+    pub(crate) fn axis_tol(
+        b: &Brep,
+        faces: &[FaceId],
+        origin: Vec3,
+        tolerance: f64,
+    ) -> Result<f64> {
+        let mut reach = tolerance;
+        for &f in faces {
+            for v in crate::topology::face::p4::vertices(b, f, None, false, None)? {
+                let d = crate::topology::vertex::point(b, v)?.distance(origin);
+                if d.is_finite() && d > reach {
+                    reach = d;
+                }
+            }
+        }
+        #[allow(clippy::manual_clamp)] // `f64::clamp` is a tracked panic site
+        Ok((tolerance / reach).max(EFF_ZERO).min(EFF_ZERO_SQRT))
+    }
+
     /// The meridian of `s` about the axis through `origin` along the unit `axis`: a plane
     /// square to the axis is `z = h`; a cylinder or cone about it (its placement's z axis
     /// along the axis either way, its origin on the axis) is `r - σ tanθ z = R0 - σ tanθ z0`,
     /// from the cone's law `R(v) = R0 + tanθ v` with `v = σ (z - z0)` the height along its
     /// own axis. `None` for any other surface, or one off the axis by more than `tolerance`
-    /// in position or by an angle whose sine is past `EFF_ZERO`.
-    pub(crate) fn of(s: &Surface, origin: Vec3, axis: Vec3, tolerance: f64) -> Option<Self> {
+    /// in position or by an angle whose sine is past `ang_tol`.
+    pub(crate) fn of(
+        s: &Surface,
+        origin: Vec3,
+        axis: Vec3,
+        tolerance: f64,
+        ang_tol: f64,
+    ) -> Option<Self> {
         let height = |p: Vec3| (p - origin).dot(axis);
         let along = |z: Vec3| {
             let sine = z.cross(axis).length();
-            (sine <= EFF_ZERO).then(|| z.dot(axis).signum())
+            (sine <= ang_tol).then(|| z.dot(axis).signum())
         };
         let on_axis = |p: Vec3| {
             let d = p - origin;
@@ -1988,7 +2021,12 @@ impl Meridian {
         match AnalyticSupport::of(s)? {
             AnalyticSupport::Plane { placement, .. } => {
                 along(placement.z_axis())?;
-                line(0.0, 1.0, height(placement.origin()))
+                let n = placement.z_axis();
+                let denom = axis.dot(n);
+                if denom.abs() <= EFF_ZERO {
+                    return None;
+                }
+                line(0.0, 1.0, (placement.origin() - origin).dot(n) / denom)
             }
             AnalyticSupport::Cylinder { placement, radius } => {
                 along(placement.z_axis())?;
@@ -2139,7 +2177,8 @@ fn closing_band(
         let Some((origin, axis)) = axis else {
             continue;
         };
-        let meridian = |s: &Surface| Meridian::of(s, origin, axis, tolerance);
+        let ang_tol = Meridian::axis_tol(b, &[face, p, q], origin, tolerance)?;
+        let meridian = |s: &Surface| Meridian::of(s, origin, axis, tolerance, ang_tol);
         let [Some(lf), Some(lp), Some(lq), Some(mf), Some(mp), Some(mq)] =
             [of, op, oq, nf, np, nq].map(meridian)
         else {
@@ -7513,5 +7552,65 @@ mod tests {
                 at.distance(want)
             );
         }
+    }
+
+    /// solidcraft#32347: `Meridian::of` accepts coaxial analytic surfaces whose fitted frames
+    /// carry coordinate-ULP tilt within `ang_tol` (such as a chamfer cone or small top plane
+    /// far from the origin), computes the plane's height where it meets the axis without
+    /// amplifying a far plane origin by the axis tilt, and rejects genuinely tilted surfaces.
+    #[test]
+    fn issue_32347_meridian_accepts_ulp_tilt_and_rejects_genuinely_tilted_surface() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::math::Vec2;
+        use crate::surface::cone::Cone;
+
+        let origin = Point3::new(100_000.0, -200_000.0, 50_026.0);
+        let tilt = 7.275_957_614_170_191e-12_f64;
+        let tilted_axis = Vec3::new(0.0, -tilt, 1.0).unitize().unwrap();
+        let tol = 1e-6;
+        let ang_tol = (tol / 36.0_f64).clamp(EFF_ZERO, EFF_ZERO_SQRT);
+
+        // Exact plane anchored far from the axis (at (0, 0, 50030)): its height along the
+        // slightly tilted axis is still 4.0, not shifted by 200_000 * tilt = 1.45e-6.
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 50_030.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        let m_plane = Meridian::of(&plane, origin, tilted_axis, tol, ang_tol).unwrap();
+        assert!(
+            (m_plane.c - 4.0).abs() < 1e-12,
+            "plane height={}",
+            m_plane.c
+        );
+
+        // Coaxial cylinder with exact Z axis is accepted against the ULP-tilted cone axis.
+        let cyl = Surface::from(Cone::new_cylinder_bounded(
+            Point3::new(100_000.0, -200_000.0, 50_000.0),
+            Vec3::X,
+            Vec3::Y,
+            20.0,
+            0.0,
+            360.0,
+            30.0,
+            false,
+            false,
+            false,
+        ));
+        let m_cyl = Meridian::of(&cyl, origin, tilted_axis, tol, ang_tol).unwrap();
+        assert!((m_cyl.c - 20.0).abs() < 1e-12, "cyl r={}", m_cyl.c);
+
+        // Negative control: a plane genuinely tilted by 1e-4 rad (> ang_tol) is rejected.
+        let tilted_y = Vec3::new(0.0, 1.0, 1e-4).unitize().unwrap();
+        let bad_plane = Surface::from(Plane::new(
+            Point3::new(100_000.0, -200_000.0, 50_030.0),
+            Vec3::X,
+            tilted_y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        assert!(Meridian::of(&bad_plane, origin, Vec3::Z, tol, ang_tol).is_none());
     }
 }
