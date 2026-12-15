@@ -18,15 +18,9 @@ impl Entry {
         self.color.map_or(tokens.body, solidcraft_theme::srgb)
     }
 }
-/// What the worker builds: the context bodies, and the ghosts of what later features made of
-/// the edited Form.
-struct Built {
-    entries: Vec<Entry>,
-    ghosts: Vec<Arc<Mesh>>,
-}
 struct Pending {
     key: u64,
-    done: std::sync::mpsc::Receiver<Result<Built, String>>,
+    done: std::sync::mpsc::Receiver<Result<Vec<Entry>, String>>,
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -40,6 +34,8 @@ pub(super) struct State {
     /// The edited Form's bodies as the features after it leave them (a join, a fillet), drawn
     /// as edges only: a ghost of the result, never picked and never hiding the cage.
     pub ghosts: Vec<Arc<Mesh>>,
+    /// The ghosts being built beside the context, for the context key they were asked for.
+    ghost_job: Option<(u64, std::sync::mpsc::Receiver<Vec<Arc<Mesh>>>)>,
     pub error: Option<String>,
     pub version: u64,
 }
@@ -108,21 +104,12 @@ fn browser_simple_body(body: &doc::kernel::Body) -> bool {
         && record.edges.iter().all(|edge| edge.nurbs.is_none() && matches!(edge.curve, Curve::Line { .. }))
 }
 
-/// The context and the ghosts, on the worker.
-fn build_all(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -> Result<Built, String> {
-    let ghosts = ghosts(&session)?;
-    Ok(Built { entries: build(session, other, tolerance, matching)?, ghosts })
-}
-
 /// Ghosts: when later features changed what the edited Form made (a join, a fillet), its bodies
 /// as they end up, so the edit can be judged against the finished part.
+/// The browser builds the context on the window's thread and shows no ghosts.
+#[cfg(not(target_arch = "wasm32"))]
 fn ghosts(session: &Session) -> Result<Vec<Arc<Mesh>>, String> {
-    // The browser builds the context on the window's thread: no ghosts there.
-    #[cfg(target_arch = "wasm32")]
-    let _ = session;
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut ghosts = Vec::new();
-    #[cfg(not(target_arch = "wasm32"))]
     if let Some(edited) = session.forms_prototype.as_ref().and_then(|f| f.editing_feature)
         && let Some(result) = session.model.result(edited)
         && !Arc::ptr_eq(&result.state, &session.model.state())
@@ -317,6 +304,19 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         state.ready = None;
         state.version = state.version.wrapping_add(1);
     }
+    if let Some((key, job)) = &state.ghost_job {
+        match job.try_recv() {
+            Ok(ghosts) => {
+                if *key == requested {
+                    state.ghosts = ghosts;
+                    state.version = state.version.wrapping_add(1);
+                }
+                state.ghost_job = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => state.ghost_job = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
     if let Some(pending) = &state.pending {
         let result = match pending.done.try_recv() {
             Ok(r) => Some(r),
@@ -326,9 +326,8 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(result) = result {
             if pending.key == requested {
                 match result {
-                    Ok(Built { entries, ghosts }) => {
+                    Ok(entries) => {
                         state.entries = entries;
-                        state.ghosts = ghosts;
                         state.error = None;
                         state.ready = Some(requested);
                     }
@@ -358,9 +357,13 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (tx, rx) = std::sync::mpsc::channel();
+        let (ghost_tx, ghost_rx) = std::sync::mpsc::channel();
+        state.ghost_job = Some((requested, ghost_rx));
         let wake = ctx.clone();
         match std::thread::Builder::new().name("form-context-preview".into()).spawn(move || {
-            let _ = tx.send(build_all(session, other, tolerance, matching));
+            // A ghost that can't be built is left out: the context still shows.
+            let _ = ghost_tx.send(ghosts(&session).unwrap_or_default());
+            let _ = tx.send(build(session, other, tolerance, matching));
             wake.request_repaint();
         }) {
             Ok(_) => state.pending = Some(Pending { key: requested, done: rx }),
@@ -370,10 +373,9 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        match build_all(session, other, tolerance, matching) {
-            Ok(Built { entries, ghosts }) => {
+        match build(session, other, tolerance, matching) {
+            Ok(entries) => {
                 state.entries = entries;
-                state.ghosts = ghosts;
                 state.ready = Some(requested);
             }
             Err(e) if e == BROWSER_LIMIT => state.error = Some(solidcraft_ui_text::tr_by_id(BROWSER_LIMIT).to_owned()),
