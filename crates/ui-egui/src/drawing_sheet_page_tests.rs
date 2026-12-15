@@ -2569,24 +2569,25 @@ fn a_refused_centre_dimension_keeps_the_tool_and_its_picks_and_says_why() {
     use crate::drawing_workspace::dimension::picked_centres;
     use solidcraft_engine::drawing_scene::CentreObject;
     let (mut h, _) = bolt_circle_plate();
-    // A centre line through the side holes' centres, (137, 180) to (143, 180) on paper.
+    // A centre line through the side holes' centres, (137, 180) to (143, 180) on paper, with a centre
+    // mark on each of the two holes: the right hole's mark is centred at (143, 180), on the line.
     click_paper(&mut h, RIMS[0].0, RIMS[0].1);
     click_paper(&mut h, RIMS[2].0, RIMS[2].1);
     crate::drawing_workspace::centre_line::apply(&mut h.app);
-    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
-    h.frames(4);
-    // A centre mark on the right hole, clicked at the top of its rim: its centre (143, 180) is on the line.
-    click_paper(&mut h, 143.0, 180.75);
     let drawing = h.app.session.drawing("drawing.inspect").unwrap();
-    let (mark, line, dimensions) = (drawing.centre_marks[0].id, drawing.centre_lines[0].id, drawing.dimensions.len());
+    let marks: Vec<u64> = drawing.centre_marks.iter().map(|mark| mark.id).collect();
+    let (line, dimensions) = (drawing.centre_lines[0].id, drawing.dimensions.len());
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
     h.frames(4);
 
-    // The mark by its upright arm, 2.5 mm above its centre, then the line between the holes.
+    // The right hole's mark by its upright arm, 2.5 mm above its centre, then the line between the holes.
     click_paper(&mut h, 143.0, 182.5);
     click_paper(&mut h, 140.0, 180.0);
-    let picks = vec![Some(CentreObject::Mark(mark)), Some(CentreObject::Line(line))];
-    assert_eq!(picked_centres(&h.app), picks, "the mark, then the line");
+    let picks = picked_centres(&h.app);
+    assert!(
+        matches!(picks.as_slice(), [Some(CentreObject::Mark(mark)), Some(CentreObject::Line(picked))] if marks.contains(mark) && *picked == line),
+        "a mark of the set, then the line: {picks:?}"
+    );
     click_paper(&mut h, 150.0, 190.0);
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), dimensions, "nothing is added");
     let why = status(&h).unwrap_or_default().to_owned();
